@@ -1112,17 +1112,20 @@ pub(crate) async fn follow_as_controller(
     guard: crate::meeting::Guard,
     mut left: tokio::sync::watch::Receiver<bool>,
 ) -> Res<&'static str> {
+    // Whether `left` can still say so: once its sender is gone, its branch is off.
+    let mut listening = true;
     loop {
         tokio::select! {
             r = told.changed() => if r.is_err() {
                 // The agent is gone: the daemon ends with it.
                 std::future::pending::<()>().await;
             },
-            ok = async { left.wait_for(|l| *l).await.is_ok() } => if ok {
+            ok = async { left.wait_for(|l| *l).await.is_ok() }, if listening => if ok {
                 return Ok("this controller's membership of the store ended: a controller \
                            recovered alone replaced it");
             } else {
-                std::future::pending::<()>().await;
+                listening = false;
+                continue;
             },
         }
         let Some(json) = told.borrow_and_update().clone() else {
@@ -2063,6 +2066,111 @@ pub(crate) mod tests {
         // As a controller now: only its own leave counts.
         assert_eq!(act(&ctx(d, &ca), &json).await.unwrap(), Outcome::Stay);
         assert!(!switch(d, 2, &uid(1).to_string()).unwrap());
+    }
+
+    /// A controller member of cluster 1 in `d` (member 2), holding the keys, whose list names
+    /// another controller: what a leave acts on.
+    fn controller_member(d: &Path, ca: &Ca) {
+        member(d, 2, false);
+        update_section(d, |m| {
+            m.kind = MemberKind::Controller;
+            (true, ())
+        })
+        .unwrap();
+        hold_keys(d, ca);
+        let mut cfg = crate::node_config(d).unwrap();
+        cfg.role = Role::Controller;
+        write_section(d, &cfg, cfg.member.clone()).unwrap();
+        list(d, &[("ctl", 1, 1)]);
+    }
+
+    /// A controller's leave of its own membership, as the controller tells it.
+    fn own_leave() -> Vec<u8> {
+        serde_json::to_vec(&MemberInstruction {
+            kind: MemberKind::Controller,
+            ..instruction(2, 1, MemberAction::Leave)
+        })
+        .unwrap()
+    }
+
+    /// A controller that answered `left` to a controller recovered alone (its `node.json` written
+    /// by then) ends its run on that signal (#234, 10c).
+    #[tokio::test]
+    async fn a_controller_that_answered_left_ends_its_run() {
+        let data = tempfile::tempdir().unwrap();
+        let (_told, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
+        let (left, left_rx) = tokio::sync::watch::channel(false);
+        let run = tokio::spawn(follow_as_controller(
+            data.path().to_path_buf(),
+            instructions,
+            crate::meeting::Guard::open(),
+            left_rx,
+        ));
+        left.send_replace(true);
+        let ended = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(ended.contains("recovered alone"), "{ended}");
+    }
+
+    /// Code review N9 (10c round 1): once the `left` signal's sender is gone, its branch is off and
+    /// the controller still acts on what it is told (before, it waited forever there).
+    #[tokio::test]
+    async fn a_controller_acts_on_its_leave_once_the_left_signal_is_gone() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        controller_member(d, &Ca::generate().unwrap());
+        let (told, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
+        let (left, left_rx) = tokio::sync::watch::channel(false);
+        let run = tokio::spawn(follow_as_controller(
+            d.to_path_buf(),
+            instructions,
+            crate::meeting::Guard::open(),
+            left_rx,
+        ));
+        drop(left);
+        tokio::task::yield_now().await;
+        told.send_replace(Some(own_leave()));
+        let ended = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("still waiting")
+            .unwrap();
+        assert!(ended.is_ok(), "{ended:?}");
+        let cfg = crate::node_config(d).unwrap();
+        assert_eq!((cfg.role, cfg.member), (Role::Agent, None));
+    }
+
+    /// A standby's leave held by the guard (its process just started, no replica yet) is refused
+    /// with the guard's error and tried again at the guard's pace, not at [`RETRY`]; once the guard
+    /// allows it, the same leave ends its membership.
+    #[tokio::test]
+    async fn a_standby_s_leave_held_by_the_guard_is_tried_again_at_its_pace() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, false);
+        let timing = crate::meeting::Timing::QUICK;
+        let held = Ctx {
+            guard: crate::meeting::Guard::new(tokio::time::Instant::now(), timing),
+            ..ctx(d, &ca)
+        };
+        let e = act(&held, &told(2, MemberAction::Leave)).await.unwrap_err();
+        assert!(e.is::<crate::meeting::Held>(), "{e}");
+        assert_eq!(held.guard.retry_after(&*e, RETRY), timing.sample);
+        let other: Box<dyn std::error::Error + Send + Sync> = "another failure".into();
+        assert_eq!(held.guard.retry_after(&*other, RETRY), RETRY);
+        assert!(
+            crate::node_config(d).unwrap().member.is_some(),
+            "nothing written"
+        );
+        let c = ctx(d, &ca);
+        assert_eq!(
+            act(&c, &told(2, MemberAction::Leave)).await.unwrap(),
+            Outcome::Ended
+        );
+        assert!(crate::node_config(d).unwrap().member.is_none());
     }
 
     /// A node whose role is the controller's (a voter) leaves only on a leave of its own

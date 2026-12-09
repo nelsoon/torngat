@@ -1878,10 +1878,7 @@ async fn run_controller(
     };
     // A forced controller asks the controllers its recovery replaced once before it serves any
     // node (bounded): one that must stand down does so before it serves.
-    let mut first = tokio::select! {
-        _ = tokio::time::timeout(timing.first_round, first_done) => None,
-        s = ending.any() => Some(s),
-    };
+    let mut first = after_first_round(first_done, timing.first_round, ending.any()).await;
     let (stop, services) = loop {
         if let Some(s) = first.take() {
             break (s, None);
@@ -1939,6 +1936,27 @@ async fn run_controller(
     let second = stops.reached(if stop.by_signal { 2 } else { 1 });
     let stopped = race_stop(stopping, second, STOP_LIMIT).await;
     exit_now(stop_result(stop.result, stopped))
+}
+
+/// Waits, before a controller's services start, for the meeting rule's first round (`first`, at
+/// most `bound`), or for the run's `ending`, which is taken first when both are there: `Some`
+/// when the run ends. A first round that ends untold (`first` dropped: the controller stood down,
+/// or its round failed for good) waits for the ending that follows, so the services never start
+/// after it.
+async fn after_first_round<S>(
+    first: tokio::sync::oneshot::Receiver<()>,
+    bound: Duration,
+    ending: impl std::future::Future<Output = S>,
+) -> Option<S> {
+    tokio::pin!(ending);
+    tokio::select! {
+        biased;
+        s = &mut ending => Some(s),
+        r = tokio::time::timeout(bound, first) => match r {
+            Ok(Err(_)) => Some(ending.await),
+            Ok(Ok(())) | Err(_) => None,
+        },
+    }
 }
 
 /// What the controller tells the node's agent of its membership (`agent_cfg.member`), kept from
@@ -4524,6 +4542,42 @@ mod tests {
             }
         }
         store.shutdown().await.unwrap();
+    }
+
+    /// Code review N2 (#234, 10c round 1): a first round that ends untold (the controller stood
+    /// down: `lineage` returned and dropped its sender) never lets the services start: the run's
+    /// ending is waited for; an ending already there is taken before a first round done; a first
+    /// round done, or one past its bound, starts the services.
+    #[tokio::test]
+    async fn the_services_never_start_after_a_controller_stood_down() {
+        let bound = Duration::from_secs(5);
+        let (first, done) = tokio::sync::oneshot::channel::<()>();
+        drop(first);
+        let ending = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            "stood down"
+        };
+        assert_eq!(
+            after_first_round(done, bound, ending).await,
+            Some("stood down")
+        );
+
+        let (first, done) = tokio::sync::oneshot::channel::<()>();
+        first.send(()).unwrap();
+        assert_eq!(
+            after_first_round(done, bound, async { "ended" }).await,
+            Some("ended")
+        );
+
+        let (first, done) = tokio::sync::oneshot::channel::<()>();
+        first.send(()).unwrap();
+        let never = std::future::pending::<&str>();
+        assert_eq!(after_first_round(done, bound, never).await, None);
+
+        let (_first, done) = tokio::sync::oneshot::channel::<()>();
+        let never = std::future::pending::<&str>();
+        let short = Duration::from_millis(50);
+        assert_eq!(after_first_round(done, short, never).await, None);
     }
 
     #[test]

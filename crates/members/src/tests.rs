@@ -1738,6 +1738,7 @@ mod recovery_tests {
             refused_by: Some(RefusedBy {
                 id: 2,
                 node: name("c2"),
+                address: None,
             }),
             ..sample()
         };
@@ -1765,6 +1766,33 @@ mod recovery_tests {
         ] {
             assert!(encode_recovery(&wrong).is_err());
         }
+    }
+
+    /// A void record refused by a leader that is not an old voter of the record (one an old voter
+    /// followed): its address is recorded with it (10c round 1). Known answer, added.
+    #[test]
+    fn the_void_recovery_record_with_the_refusing_address_known_answer() {
+        let text = format!(
+            r#"{{"version":1,"generation":1,"time":"2027-01-01T00:00:00Z","id":1,"forced":{{"term":7,"leader":1,"index":42}},"vote_before":{{"term":6,"node":2,"committed":true}},"old_voters":[{{"id":2,"node":"c2","address":"10.0.0.2:7445","spki_sha256":"{}","state":"waiting"}},{{"id":3,"node":"c3","spki_sha256":"{}","state":"left"}}],"state":"void","refused_by":{{"id":9,"node":"c9","address":"10.0.0.9:7445"}}}}"#,
+            "ab".repeat(32),
+            "cd".repeat(32)
+        );
+        let void = Recovery {
+            state: RecoveryState::Void,
+            refused_by: Some(RefusedBy {
+                id: 9,
+                node: name("c9"),
+                address: Some("10.0.0.9:7445".parse().unwrap()),
+            }),
+            ..sample()
+        };
+        assert_eq!(
+            String::from_utf8(encode_recovery(&void).unwrap()).unwrap(),
+            text
+        );
+        assert_eq!(decode_recovery(text.as_bytes()).unwrap(), void);
+        let bad = text.replace(r#""address":"10.0.0.9:7445""#, r#""address":"x""#);
+        assert!(decode_recovery(bad.as_bytes()).is_err(), "{bad}");
     }
 
     /// The record is changed only for its own generation, by compare-and-swap, and only when the

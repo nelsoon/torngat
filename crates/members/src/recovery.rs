@@ -63,12 +63,17 @@ pub enum RecoveryState {
     Void,
 }
 
-/// The old voter that refused a recovery: the leader of the old membership.
+/// The member that refused a recovery: the leader of the old membership (an old voter, or a
+/// leader an old voter followed that the recovered copy does not hold).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefusedBy {
     pub id: NodeId,
     pub node: Name,
+    /// Its peer address, as the call that it refused reached it (10c round 1; absent in a void
+    /// record written before: the old voter's address then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<SocketAddr>,
 }
 
 /// One old voter: a voter of the memberships the recovery replaced, other than the recovered

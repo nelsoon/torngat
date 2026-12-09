@@ -851,6 +851,59 @@ fn the_old_voters_are_recorded_as_the_applied_log_holds_them() {
     assert_eq!(k3.address, Some(lost.k3.address));
 }
 
+/// Row 31, the real program: a controller that stood down (`recover.json` phase `void`, as the
+/// meeting rule writes it once its recovery was refused) runs, at each start, its control endpoint
+/// alone: the API never listens, its store is not opened (its lock is free while it runs), and it
+/// says why. `torngatd recover-store` refuses on it.
+#[test]
+fn a_void_controller_runs_no_store_and_no_api() {
+    let lost = Lost::new();
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(ok, "{out}");
+    let d = &lost.data;
+    let cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(d.join("node.json")).unwrap()).unwrap();
+    let (id, cluster) = (&cfg["member"]["id"], &cfg["member"]["cluster"]);
+    let void = serde_json::json!({
+        "phase": "void", "version": 1, "cluster": cluster, "id": id,
+        "forced": {"term": 1, "leader": id, "index": 1},
+        "leader": {"id": 2, "node": "k2", "control": "127.0.0.1:9"},
+    });
+    std::fs::write(d.join("recover.json"), void.to_string()).unwrap();
+
+    let addr = || free().to_string();
+    let (api, control, join, api_tls) = (addr(), addr(), addr(), addr());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["run", "--api", &api, "--control", &control, "--join", &join])
+        .args(["--api-tls", &api_tls])
+        .arg("--data")
+        .arg(d)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while TcpStream::connect(&control).is_err() {
+        assert!(child.try_wait().unwrap().is_none(), "torngatd run ended");
+        assert!(Instant::now() < end, "the control endpoint never listened");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(child.try_wait().unwrap().is_none(), "torngatd run ended");
+    for a in [&api, &api_tls, &join] {
+        assert!(TcpStream::connect(a).is_err(), "{a} listens");
+    }
+    let store = torngat_store::lock(&d.join("store"));
+    assert!(store.is_ok(), "the store is open: {:?}", store.err());
+    drop(store);
+    let _ = child.kill();
+    let mut log = String::new();
+    let _ = child.stderr.take().unwrap().read_to_string(&mut log);
+    let _ = child.wait();
+    assert!(log.contains("this controller stood down"), "{log}");
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(!ok && out.contains("stood down"), "{out}");
+}
+
 /// Row 12: another voter answers the probe: refused, every file of the node as it was. An answer
 /// is, at the recorded peer address of a voter (owner's decision, 2026-12-08): the real peer
 /// listener of that voter (its own store, which admits `n1`); a peer certificate of the cluster

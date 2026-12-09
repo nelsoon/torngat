@@ -9,7 +9,7 @@ use torngat_store::LogPosition;
 use super::*;
 use crate::auth::Refusal;
 use crate::dial::CallError;
-use crate::recovered::{Answer, Meeting, Told, tell};
+use crate::recovered::{Answer, Failed, Failure, Followed, Meeting, Recorded, Told, tell};
 use crate::*;
 
 /// A meeting that records what it is told and answers `answer`.
@@ -18,6 +18,7 @@ fn recording(answer: Answer) -> (Meeting, Arc<Mutex<Vec<Told>>>) {
     let s = seen.clone();
     let m: Meeting = Arc::new(move |t| {
         s.lock().unwrap().push(t);
+        let answer = answer.clone();
         async move { answer }.boxed()
     });
     (m, seen)
@@ -33,10 +34,17 @@ fn forced(leader: NodeId) -> LogPosition {
 
 const WAIT: Duration = Duration::from_secs(10);
 
+fn follows(id: NodeId) -> Answer {
+    Answer::Follows(Some(Followed { id, at: None }))
+}
+
 /// The refusal `r` as the caller gets it.
-fn refused(r: Result<Answer, CallError>, want: &tonic::Status) {
+fn refused(r: Result<Answer, Failed>, want: &tonic::Status) {
     match r {
-        Err(CallError::Status { code, message, .. }) => {
+        Err(Failed {
+            error: CallError::Status { code, message, .. },
+            ..
+        }) => {
             assert_eq!((code, message.as_str()), (want.code(), want.message()));
         }
         other => panic!("{other:?}"),
@@ -51,7 +59,7 @@ fn refused(r: Result<Answer, CallError>, want: &tonic::Status) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_a_recorded_voter_may_say_it_was_recovered() {
     let mut c = Cluster::new();
-    let (meeting, seen) = recording(Answer::Follows(Some(1)));
+    let (meeting, seen) = recording(follows(1));
     c.meeting = Some(meeting);
     c.add(1, Kind::Controller).await;
     c.add(2, Kind::Controller).await;
@@ -66,7 +74,7 @@ async fn only_a_recorded_voter_may_say_it_was_recovered() {
     let answer = tell(&c.dialer(2), &to, 3, forced(2), age, WAIT)
         .await
         .unwrap();
-    assert_eq!(answer, Answer::Follows(Some(1)));
+    assert_eq!(answer, follows(1));
     assert_eq!(
         seen.lock().unwrap().as_slice(),
         &[Told {
@@ -79,12 +87,12 @@ async fn only_a_recorded_voter_may_say_it_was_recovered() {
 
     let invalid = tell(&c.dialer(2), &to, 3, forced(1), age, WAIT).await;
     assert!(
-        matches!(&invalid, Err(CallError::Status { code, .. }) if *code == tonic::Code::InvalidArgument),
+        matches!(&invalid, Err(Failed { error: CallError::Status { code, .. }, .. }) if *code == tonic::Code::InvalidArgument),
         "{invalid:?}"
     );
     let zero = tell(&c.dialer(2), &to, 0, forced(2), age, WAIT).await;
     assert!(
-        matches!(&zero, Err(CallError::Status { code, .. }) if *code == tonic::Code::InvalidArgument),
+        matches!(&zero, Err(Failed { error: CallError::Status { code, .. }, .. }) if *code == tonic::Code::InvalidArgument),
         "{zero:?}"
     );
 
@@ -115,18 +123,72 @@ async fn a_listener_without_the_meeting_refuses_the_call_as_unknown() {
     c.add(2, Kind::Controller).await;
     c.start(1, None).await;
     init_voters(c.store(1), &[1, 2]).await;
-    refused(
-        tell(
-            &c.dialer(2),
-            &c.record(1),
-            1,
-            forced(2),
-            Duration::ZERO,
-            WAIT,
-        )
-        .await,
-        &Refusal::UnknownCall.status(),
+    let r = tell(
+        &c.dialer(2),
+        &c.record(1),
+        1,
+        forced(2),
+        Duration::ZERO,
+        WAIT,
+    )
+    .await;
+    assert!(
+        matches!(
+            &r,
+            Err(Failed {
+                failure: Failure::Unknown,
+                ..
+            })
+        ),
+        "{r:?}"
     );
+    refused(r, &Refusal::UnknownCall.status());
+    c.stop_all().await;
+}
+
+/// The caller tells apart why a call got no answer (#234, 10c round 1: what it logs): nothing
+/// listening is unreachable; a connection closed before any TLS byte (a listener that does not
+/// take the caller's address: it was removed there) is told as such; a listener that is not the
+/// member named, or not with its recorded key, fails TLS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_that_fails_says_why() {
+    let mut c = Cluster::new();
+    c.meeting = Some(recording(Answer::Wait).0);
+    c.add(1, Kind::Controller).await;
+    c.add(2, Kind::Controller).await;
+    c.start(1, None).await;
+    init_voters(c.store(1), &[1, 2]).await;
+    let d = c.dialer(2);
+    let call = |to: crate::members::Member| {
+        let d = &d;
+        async move {
+            tell(d, &to, 1, forced(2), Duration::ZERO, WAIT)
+                .await
+                .map_err(|f| f.failure)
+        }
+    };
+    assert_eq!(call(c.record(1)).await, Ok(Answer::Wait));
+
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = closed.local_addr().unwrap();
+    let closing = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = closed.accept().await else {
+                return;
+            };
+            drop(tcp);
+        }
+    });
+    let mut to = c.record(1);
+    to.address = at;
+    assert_eq!(call(to.clone()).await, Err(Failure::ClosedBeforeTls));
+    closing.abort();
+    let _ = closing.await;
+    assert_eq!(call(to).await, Err(Failure::Unreachable));
+
+    let mut to = c.record(1);
+    to.spki_sha256 = "ab".repeat(32);
+    assert_eq!(call(to).await, Err(Failure::Tls));
     c.stop_all().await;
 }
 
@@ -134,15 +196,24 @@ async fn a_listener_without_the_meeting_refuses_the_call_as_unknown() {
 /// leader's own id, and nothing else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_answer_crosses_the_wire() {
+    let at = Recorded {
+        node: Name::new("c7").unwrap(),
+        address: "192.0.2.7:7445".parse().unwrap(),
+        spki_sha256: "7a".repeat(32),
+    };
     for answer in [
-        Answer::Follows(Some(7)),
+        follows(7),
+        Answer::Follows(Some(Followed {
+            id: 7,
+            at: Some(at.clone()),
+        })),
         Answer::Follows(None),
         Answer::Refused,
         Answer::Left,
         Answer::Wait,
     ] {
         let mut c = Cluster::new();
-        c.meeting = Some(recording(answer).0);
+        c.meeting = Some(recording(answer.clone()).0);
         c.add(1, Kind::Controller).await;
         c.add(2, Kind::Controller).await;
         c.start(1, None).await;

@@ -568,11 +568,9 @@ impl ClusterService {
             .map_err(|r| r.status())?;
         let told = crate::recovered::told(caller.id, &msg)?;
         let answer = meeting(told).await;
-        let (answer, leader_id) = crate::recovered::to_wire(answer, self.authority.store().id());
         Ok(Response::new(RecoveredReply {
             envelope: Some(self.authority.answer(&caller, protocol)),
-            answer: answer.into(),
-            leader_id,
+            ..crate::recovered::to_wire(answer, self.authority.store().id())
         }))
     }
 

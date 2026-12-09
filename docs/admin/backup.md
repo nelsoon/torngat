@@ -280,13 +280,16 @@ gone.
 ### The other controllers
 
 The recovered controller calls each of them at its peer address, every 10 seconds (every minute after 10 minutes),
-for as long as one has not answered that it left. A former controller that starts again is called within that time
-and stands down by itself:
+for as long as one has not answered that it left. If you have given the role `controller` to other nodes since and
+leadership moved to one of them, it is handed back to the recovered controller for these calls whenever that one is
+up and caught up. A former controller that starts again is called within that time and stands down by itself:
 
 - if its own copy has no working leader, or a leader that began to lead after the recovery, it leaves: it writes itself
   away as a plain node and deletes its copy of the store and the keys it holds at its next start. One that has had no
   working leader for less than a minute (an election) is asked again;
-- if it follows a working leader, it keeps going: the answer of that leader, a former controller called too, decides;
+- if it follows a working leader, it keeps going: the answer of that leader decides. The recovered controller calls
+  that leader too, also one it does not know (made a controller on that side after the split), where the former
+  controller's records place it;
 - if its leader has led since before the recovery, it refuses. The cluster that never lost its majority wins: see
   [A recovery refused](#a-recovery-refused).
 
@@ -306,17 +309,21 @@ not kept is told to leave, and drops its copy at its next start.
 A former controller whose list of controllers names no other controller does not leave (it answers that it waits,
 and is asked again): reset it by hand. A former controller the recovered controller cannot reach (another network, a
 firewall on its peer port) is not told: two of them started together there form a cluster of their own with the same
-keys until they are reset. A backup made after a recovery holds no trace of it: a restore never calls the former
-controllers.
+keys until they are reset. If the other side removed the recovered controller while they were apart, it refuses
+its calls: the recovered controller logs `an old voter's listener closed the connection before TLS` every minute and
+does not stand down. Decide which side to keep and reset the controllers of the other by hand. A former controller of
+an earlier version does not know the call (logged every minute): upgrade it, or reset it by hand. A restore does not
+carry a recovery over: the restored cluster never calls the former controllers.
 
 ### A recovery refused
 
 When a former controller refuses, the recovered controller stands down for good: it logs `the recovery of this store
 was refused by the leader of the controllers it replaced`, writes `/var/lib/torngat/recover.json` (phase `void`),
 and, at each start, serves no store and no API: its control endpoint only sends nodes to that leader. Nothing it
-accepted since the recovery is kept. `torngatd recover-store` refuses on it. On that node, stop `torngatd`, run
-`torngatd member reset` (type `yes`; on the controller you ran `torngatd init` on, it dials the leader that refused unless you give `--controller`), then give it
-the role `controller` again on that cluster if it should be one.
+accepted since the recovery is kept. Nodes that joined the cluster only after the recovery are unknown to the
+cluster that refused it: join them to it again (a new join token). `torngatd recover-store` refuses on it. On that node, stop `torngatd`, run
+`torngatd member reset` (type `yes`; on the controller you ran `torngatd init` on, it dials the leader that refused
+unless you give `--controller`), then give it the role `controller` again on that cluster if it should be one.
 
 ### Grow back
 

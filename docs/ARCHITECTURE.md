@@ -122,22 +122,28 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   a member again by the reconciler and rejoins by itself (same uid). A restore drops the recovery
   record.
 - The meeting rule (`crates/torngatd/src/meeting.rs`, #234) settles the recovered controller and
-  the old voters. The recovered controller, while it leads its store and its recovery record is
-  `active`, calls each old voter still `waiting` at its recorded peer address (`Recovered`, peer
-  protocol 1: generation, forced position, the recovery's age by its clock), every 10 s, every
-  60 s after 10 min; the first round is awaited (at most 10 s) before its services start. An old
-  voter answers from its own replica alone: `follows` (a working leader), `wait` (no working
-  leader for less than 60 s), `left` (no working leader for 60 s, or a leader that has led for
-  less than the age plus 60 s: it writes itself away as a plain node first, through the same
+  the old voters. While the recovery record is `active` and an old voter with an address is still
+  `waiting`, the recovered controller, when it leads its store, calls each such voter at its
+  recorded peer address, all together (`Recovered`, peer protocol 1: generation, forced position,
+  the recovery's age by its wall clock but never less than its own run time), every 10 s, every
+  60 s after 10 min; another leader of its lineage hands leadership back to it while it is a voter
+  in reach. Only on the recovered controller still alone in its replica is the first round awaited
+  (at most 10 s) before its services start. An old voter answers from its own replica alone:
+  `follows` (a working leader, with that leader's record as its own records hold it; the caller
+  calls a leader that is not an old voter of the record too, in the same round), `wait` (no
+  working leader for less than 60 s), `left` (no working leader for 60 s, or a leader that has led
+  for less than the age plus 60 s: it writes itself away as a plain node first, through the same
   path as a leave), `refused` (a leader that has led for longer). One `refused` makes the record
-  `void`, naming that leader: every controller of the recovered store writes `recover.json`
-  phase `void` and its run ends; at each start a void controller runs its agent and a control
-  endpoint that sends every call to that leader, no store and no API, until `torngatd member
-  reset`. The leave guard (`Guard`, in every controller and standby) holds an instruction that
-  ends this node's membership (a leave, a join of a later id) until the node's own replica
-  confirms it (its record `removing` or `removed` at its last read behind the leader, every 10 s,
-  or out of a committed membership) or has had
-  no working leader for 60 s (counted from the process start while no replica runs).
+  `void`, naming that leader and its address: every controller of the recovered store writes
+  `recover.json` phase `void` and its run ends (its services never start after it); at each start
+  a void controller runs its agent and a control endpoint that sends every call to that leader, no
+  store and no API, until `torngatd member reset`. A call closed before TLS (the old side removed
+  the recovered controller) changes nothing and is logged as an error. The leave guard (`Guard`,
+  in every controller and standby) holds an instruction that ends this node's membership (a leave,
+  a join of a later id) until the node's own replica confirms it (its record `removing` or
+  `removed` at its last read behind the leader, every 10 s, or out of a committed membership) or
+  has had no working leader for 60 s, counted from the later of the process start and the
+  replica's start.
 - Controllers use the same resource API as external clients, never the store directly.
 - Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
   object, each kind on its own (instances, pools, volumes, volume types, images, the image

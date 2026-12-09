@@ -8,15 +8,18 @@
 //!   with a forced entry whose leader is the caller. A listener given no [`Meeting`] (a standby's)
 //!   refuses it as an unknown call, as a member of an earlier release does.
 //! - The caller ([`tell`]) dials a member it names itself (the recovery record's old voter, whose
-//!   record is removed in the caller's own store, so not through [`Dialer::channel`]), verified
-//!   for its name and recorded key as any other, from the caller's own recorded address.
+//!   record is removed in the caller's own store, so not through [`Dialer::channel`]; or the
+//!   leader an old voter follows, as that voter's records hold it), verified for its name and
+//!   recorded key as any other, from the caller's own recorded address.
 //! - The age is the caller's word, measured on its clock: no check here can make it true.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use tonic::Request;
+use torngat_api::Name;
 use torngat_proto::peer::v1::cluster_client::ClusterClient;
 use torngat_proto::peer::v1::recovered_reply::Answer as Wire;
 use torngat_proto::peer::v1::{RecoveredReply, RecoveredRequest};
@@ -24,7 +27,7 @@ use torngat_store::{LogPosition, NodeId};
 
 use crate::MAX_REPLY_BYTES;
 use crate::dial::{CallError, Dialer};
-use crate::members::Member;
+use crate::members::{Kind, Member};
 
 /// What a forced controller tells an old voter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,11 +41,42 @@ pub struct Told {
     pub age: Duration,
 }
 
+/// A member as the answering old voter's records hold it: where the caller can call it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub node: Name,
+    /// Its peer listener.
+    pub address: SocketAddr,
+    /// SHA-256 (lowercase hex) of its recorded key.
+    pub spki_sha256: String,
+}
+
+impl Recorded {
+    /// Member `id`, a controller, at this record: to be dialed with [`tell`].
+    pub fn member(&self, id: NodeId) -> Member {
+        Member {
+            id,
+            node: self.node.clone(),
+            address: self.address,
+            spki_sha256: self.spki_sha256.clone(),
+            kind: Kind::Controller,
+            removed: false,
+        }
+    }
+}
+
+/// The leader an old voter follows: its id, and its record there when the voter has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Followed {
+    pub id: NodeId,
+    pub at: Option<Recorded>,
+}
+
 /// What an old voter answers ([`Meeting`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// It follows a working leader (its id, if known): nothing done.
-    Follows(Option<NodeId>),
+    /// It follows a working leader (if known): nothing done.
+    Follows(Option<Followed>),
     /// It leads, confirmed now, since before the recovery: nothing done; the caller stops.
     Refused,
     /// It ended its membership, written before the answer.
@@ -55,23 +89,49 @@ pub enum Answer {
 /// ([`crate::listen::PeerListener::with_meeting`]).
 pub type Meeting = Arc<dyn Fn(Told) -> BoxFuture<'static, Answer> + Send + Sync>;
 
-/// The answer on the wire, and the leader it names.
-pub(crate) fn to_wire(a: Answer, own: NodeId) -> (Wire, NodeId) {
-    match a {
-        Answer::Follows(l) => (Wire::Follows, l.unwrap_or(0)),
-        Answer::Refused => (Wire::Refused, own),
-        Answer::Left => (Wire::Left, 0),
-        Answer::Wait => (Wire::Wait, 0),
+/// `a` as the reply's fields (the envelope aside), `own` being the answering member.
+pub(crate) fn to_wire(a: Answer, own: NodeId) -> RecoveredReply {
+    let (answer, leader_id, at) = match a {
+        Answer::Follows(None) => (Wire::Follows, 0, None),
+        Answer::Follows(Some(f)) => (Wire::Follows, f.id, f.at),
+        Answer::Refused => (Wire::Refused, own, None),
+        Answer::Left => (Wire::Left, 0, None),
+        Answer::Wait => (Wire::Wait, 0, None),
+    };
+    let at = at.map(|r| (r.node.to_string(), r.address.to_string(), r.spki_sha256));
+    let (leader_node, leader_address, leader_spki_sha256) = at.unwrap_or_default();
+    RecoveredReply {
+        envelope: None,
+        answer: answer.into(),
+        leader_id,
+        leader_node,
+        leader_address,
+        leader_spki_sha256,
     }
 }
 
-fn from_wire(answer: i32, leader: NodeId) -> Option<Answer> {
-    Some(match Wire::try_from(answer).ok()? {
-        Wire::Follows => Answer::Follows((leader != 0).then_some(leader)),
+/// The answer a reply carries; `None` for an answer this release does not know. A leader's
+/// record that does not parse whole (a name, an address, 64 lowercase hex digits) is left out.
+fn from_wire(r: &RecoveredReply) -> Option<Answer> {
+    Some(match Wire::try_from(r.answer).ok()? {
+        Wire::Follows => Answer::Follows((r.leader_id != 0).then(|| Followed {
+            id: r.leader_id,
+            at: recorded(r),
+        })),
         Wire::Refused => Answer::Refused,
         Wire::Left => Answer::Left,
         Wire::Wait => Answer::Wait,
         Wire::Unspecified => return None,
+    })
+}
+
+fn recorded(r: &RecoveredReply) -> Option<Recorded> {
+    let spki = &r.leader_spki_sha256;
+    let hex = spki.len() == 64 && spki.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    Some(Recorded {
+        node: Name::new(&r.leader_node).ok()?,
+        address: r.leader_address.parse().ok()?,
+        spki_sha256: hex.then(|| spki.clone())?,
     })
 }
 
@@ -99,9 +159,76 @@ pub(crate) fn told(caller: NodeId, r: &RecoveredRequest) -> Result<Told, tonic::
     })
 }
 
-/// Tells `to` (an old voter, as the recovery record names it) that this member was recovered
-/// (`generation`, `forced`, `age`), within `wait`: its answer. A member of an earlier release
-/// answers `UNIMPLEMENTED` ([`CallError::Status`]).
+/// Why a call made with [`tell`] got no answer, as far as the caller can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// No connection: refused, timed out, or no route (a member that is off, or not there).
+    Unreachable,
+    /// The connection was closed before any TLS answer: the member's listener does not take this
+    /// member's address (on its side this member is removed, or no member).
+    ClosedBeforeTls,
+    /// TLS failed: not the member named, or not with its recorded key.
+    Tls,
+    /// The member does not know the call (a member of an earlier release, or one with no store).
+    Unknown,
+    /// Anything else (a refusal of the gate, a body refused, an answer not understood...).
+    Other,
+}
+
+/// A call that got no answer ([`tell`]): what the caller saw, and the error.
+#[derive(Debug)]
+pub struct Failed {
+    pub failure: Failure,
+    pub error: CallError,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl From<CallError> for Failed {
+    fn from(error: CallError) -> Self {
+        let failure = match &error {
+            CallError::Timeout(_) => Failure::Unreachable,
+            _ => Failure::Other,
+        };
+        Self { failure, error }
+    }
+}
+
+/// What a status that ended a call says of why ([`Failure`]): its code, then the first I/O
+/// error among its sources (the connection's).
+fn failure_of(s: &tonic::Status) -> Failure {
+    if s.code() == tonic::Code::Unimplemented {
+        return Failure::Unknown;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(s);
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind as K;
+            return match io.kind() {
+                K::ConnectionRefused
+                | K::TimedOut
+                | K::HostUnreachable
+                | K::NetworkUnreachable
+                | K::AddrNotAvailable => Failure::Unreachable,
+                K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe => {
+                    Failure::ClosedBeforeTls
+                }
+                K::InvalidData => Failure::Tls,
+                _ => Failure::Other,
+            };
+        }
+        source = e.source();
+    }
+    Failure::Other
+}
+
+/// Tells `to` (an old voter, as the recovery record names it, or the leader one follows) that
+/// this member was recovered (`generation`, `forced`, `age`), within `wait`: its answer. A member
+/// of an earlier release answers `UNIMPLEMENTED` ([`Failure::Unknown`]).
 pub async fn tell(
     dialer: &Dialer,
     to: &Member,
@@ -109,7 +236,7 @@ pub async fn tell(
     forced: LogPosition,
     age: Duration,
     wait: Duration,
-) -> Result<Answer, CallError> {
+) -> Result<Answer, Failed> {
     let id = to.id;
     let mut client =
         ClusterClient::new(dialer.channel_to(to)?).max_decoding_message_size(MAX_REPLY_BYTES);
@@ -127,8 +254,11 @@ pub async fn tell(
     let reply: RecoveredReply = tokio::time::timeout(wait, client.recovered(req))
         .await
         .map_err(|_| CallError::Timeout(id))?
-        .map_err(|s| CallError::status(id, &s))?
+        .map_err(|s| Failed {
+            failure: failure_of(&s),
+            error: CallError::status(id, &s),
+        })?
         .into_inner();
     dialer.check_answer(id, sent, reply.envelope.as_ref())?;
-    from_wire(reply.answer, reply.leader_id).ok_or(CallError::Answer(id, "no answer it knows"))
+    Ok(from_wire(&reply).ok_or(CallError::Answer(id, "no answer it knows"))?)
 }

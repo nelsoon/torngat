@@ -25,6 +25,7 @@
 //!   any controller of the forced lineage, a void record makes it stand down: `recover.json` phase
 //!   `void` is written and the run ends.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -34,7 +35,7 @@ use tokio::time::Instant;
 use torngat_api::node::MemberState;
 use torngat_members::recovery::{OldVoterState, Recovery, RecoveryState, RefusedBy};
 use torngat_peer::Wired;
-use torngat_peer::recovered::{Answer, Meeting, Told};
+use torngat_peer::recovered::{Answer, Failure, Followed, Meeting, Recorded, Told};
 use torngat_store::NodeId;
 
 use crate::{Res, member};
@@ -71,6 +72,17 @@ impl Timing {
         call: Duration::from_secs(8),
     };
 
+    /// Production's values. What they must keep ([`Timing::holds`], tested):
+    /// - `no_leader` is many election timeouts (openraft elects within about a second), so that
+    ///   an election is never taken for a minute without a leader, and it is the margin a refusing
+    ///   leader must have led by beyond the recovery's age, so a clock step smaller than it never
+    ///   turns a refusal into a leave or back;
+    /// - `sample` is at most a third of `no_leader`: a working leader is confirmed several times
+    ///   within the margin, and a held leave is tried again at that pace;
+    /// - `call` is below `round` and below `first_round`: one round's calls end before the next
+    ///   round starts, and an answer can arrive within the first round;
+    /// - `round` is at most `slow_round`, and `slow_round` at most `no_leader`: an old voter that
+    ///   comes back is called within a minute.
     pub(crate) const DEFAULT: Timing = Timing {
         sample: Duration::from_secs(10),
         no_leader: Duration::from_secs(60),
@@ -80,6 +92,16 @@ impl Timing {
         first_round: Duration::from_secs(10),
         call: Duration::from_secs(8),
     };
+
+    /// Whether these durations keep what [`Timing::DEFAULT`] says they must.
+    #[cfg(test)]
+    pub(crate) fn holds(&self) -> bool {
+        self.sample.saturating_mul(3) <= self.no_leader
+            && self.call < self.round
+            && self.call <= self.first_round
+            && self.round <= self.slow_round
+            && self.slow_round <= self.no_leader
+    }
 }
 
 /// What one replica knows of its leaders ([`Watch::start`]).
@@ -87,14 +109,15 @@ impl Timing {
 pub(crate) struct Watch {
     wired: Arc<Wired>,
     timing: Timing,
-    /// The process start: "no working leader" is counted from here at the latest.
+    /// The later of the process start and this watch's start (a standby's replica started again):
+    /// "no working leader" is counted from here at the latest.
     started: Instant,
     /// The last time a working leader was confirmed.
     working: Mutex<Option<Instant>>,
     /// The term this replica leads in, and since when it has led in it, without a break.
     led: Mutex<Option<(u64, Instant)>>,
-    /// The members whose record was `removing` or `removed` at the last confirmed read.
-    ended: Mutex<std::collections::BTreeSet<NodeId>>,
+    /// The member records as the last confirmed read gave them.
+    records: Mutex<BTreeMap<NodeId, torngat_members::Record>>,
 }
 
 /// What a replica is now, confirmed ([`Watch::now`]).
@@ -110,15 +133,16 @@ pub(crate) enum Now {
 
 impl Watch {
     /// Starts watching `wired`'s replica: its leadership as Raft's metrics show it, and a check of
-    /// a working leader every [`Timing::sample`]. Both end once the store has closed.
+    /// a working leader every [`Timing::sample`]. Both end once the store has closed. "No working
+    /// leader" is counted from now at the latest (`started`, the process start, if later).
     pub(crate) fn start(wired: Arc<Wired>, started: Instant, timing: Timing) -> Arc<Self> {
         let watch = Arc::new(Self {
             wired,
             timing,
-            started,
+            started: started.max(Instant::now()),
             working: Mutex::default(),
             led: Mutex::default(),
-            ended: Mutex::default(),
+            records: Mutex::default(),
         });
         let w = watch.clone();
         tokio::spawn(async move {
@@ -167,7 +191,7 @@ impl Watch {
     }
 
     /// A read behind the leader's read index, now: a working leader if it is made, and the member
-    /// records as that read gives them (the members whose membership ended there).
+    /// records as that read gives them.
     async fn confirm(&self) -> Result<(), torngat_peer::read::ReadError> {
         let read = crate::linearized(&self.wired).await?;
         *self.working.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
@@ -176,13 +200,30 @@ impl Watch {
             .and_then(|p| read.read_prefixes(&[p]).ok());
         if let Some((rows, _)) = rows {
             let members = torngat_members::Members::from_rows(rows);
-            *self.ended.lock().unwrap_or_else(PoisonError::into_inner) = members
-                .records()
-                .filter(|(_, r)| matches!(r.state, MemberState::Removing | MemberState::Removed))
-                .map(|(id, _)| id)
-                .collect();
+            *self.records.lock().unwrap_or_else(PoisonError::into_inner) =
+                members.records().map(|(id, r)| (id, r.clone())).collect();
         }
         Ok(())
+    }
+
+    /// Whether member `id`'s record was `removing` or `removed` at the last confirmed read.
+    fn ended(&self, id: NodeId) -> bool {
+        self.records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .is_some_and(|r| matches!(r.state, MemberState::Removing | MemberState::Removed))
+    }
+
+    /// Member `id` as the last confirmed read holds it, if its record has an address.
+    fn recorded(&self, id: NodeId) -> Option<Recorded> {
+        let records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let r = records.get(&id)?;
+        Some(Recorded {
+            node: r.node.clone(),
+            address: r.address?,
+            spki_sha256: r.spki_sha256.clone(),
+        })
     }
 
     /// How long this replica has had no working leader, as last sampled.
@@ -216,7 +257,7 @@ impl Watch {
 /// leader for `no_leader` or more; one without a working leader for less waits.
 pub(crate) fn decide(now: Now, age: Duration, no_leader: Duration) -> Answer {
     match now {
-        Now::Follows(l) => Answer::Follows(Some(l)),
+        Now::Follows(l) => Answer::Follows(Some(Followed { id: l, at: None })),
         Now::Leads(led) if led > age.saturating_add(no_leader) => Answer::Refused,
         Now::Leads(_) => Answer::Left,
         Now::NoLeader(d) if d >= no_leader => Answer::Left,
@@ -323,11 +364,7 @@ impl std::error::Error for Held {}
 /// replica's committed membership, when that has voters (`votes`: not a voter; otherwise: neither
 /// a voter nor a learner).
 fn confirms(w: &Watch, id: NodeId, votes: bool) -> bool {
-    if w.ended
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(&id)
-    {
+    if w.ended(id) {
         return true;
     }
     let m = w.wired.store.raft().metrics();
@@ -389,6 +426,10 @@ impl OldVoter {
         }
         let now = self.watch.now().await;
         let mut answer = decide(now, told.age, self.timing.no_leader);
+        // Where the caller can call the leader it follows: as this voter's records hold it.
+        if let Answer::Follows(Some(f)) = &mut answer {
+            f.at = self.watch.recorded(f.id);
+        }
         if answer == Answer::Left {
             match member::leave_as_controller(&self.data) {
                 Ok(()) => {
@@ -403,7 +444,7 @@ impl OldVoter {
             }
         }
         tracing::warn!(caller = told.caller, generation = told.generation,
-            forced = %told.forced, age_s = told.age.as_secs(), ?now, ?answer,
+            forced = %told.forced, age_s = told.age.as_secs(), ?now, answer = ?answer,
             "a controller recovered alone (`torngatd recover-store`) says it replaced this \
              membership");
         answer
@@ -425,11 +466,12 @@ impl Pointed {
     /// The old leader a void record names.
     fn of(r: &Recovery) -> Option<Self> {
         let by = r.refused_by.as_ref()?;
-        let address = r
-            .old_voters
-            .iter()
-            .find(|v| v.id == by.id)
-            .and_then(|v| v.address);
+        let address = by.address.or_else(|| {
+            r.old_voters
+                .iter()
+                .find(|v| v.id == by.id)
+                .and_then(|v| v.address)
+        });
         Some(Self {
             id: by.id,
             node: by.node.clone(),
@@ -455,10 +497,15 @@ pub(crate) enum Round {
     Void(torngat_store::LogPosition, Pointed),
 }
 
-/// What a forced controller does with the answers of one round, in the record's order: one
-/// `refused` makes the record void, naming the first voter that refused; `left` marks that
-/// voter; anything else changes nothing.
-pub(crate) fn settle(r: &mut Recovery, answers: &[(NodeId, Answer)]) -> bool {
+/// What a forced controller does with the answers of one round, in the record's order, then
+/// those of the leaders it called beyond the record (`beyond`: as an old voter's records hold
+/// them): one `refused` makes the record void, naming the first that refused, with its address;
+/// `left` marks that old voter; anything else changes nothing.
+pub(crate) fn settle(
+    r: &mut Recovery,
+    answers: &[(NodeId, Answer)],
+    beyond: &BTreeMap<NodeId, Recorded>,
+) -> bool {
     let mut changed = false;
     for (id, a) in answers {
         if *a == Answer::Left
@@ -469,26 +516,189 @@ pub(crate) fn settle(r: &mut Recovery, answers: &[(NodeId, Answer)]) -> bool {
             changed = true;
         }
     }
-    let refused = answers.iter().find(|(_, a)| *a == Answer::Refused);
-    if let Some((id, _)) = refused
+    let by = answers
+        .iter()
+        .filter(|(_, a)| *a == Answer::Refused)
+        .find_map(|(id, _)| {
+            let old = r.old_voters.iter().find(|v| v.id == *id);
+            let by = old.map(|v| (v.node.clone(), v.address));
+            let by = by.or_else(|| beyond.get(id).map(|b| (b.node.clone(), Some(b.address))));
+            by.map(|(node, address)| RefusedBy {
+                id: *id,
+                node,
+                address,
+            })
+        });
+    if let Some(by) = by
         && r.state == RecoveryState::Active
-        && let Some(v) = r.old_voters.iter().find(|v| v.id == *id)
     {
         r.state = RecoveryState::Void;
-        r.refused_by = Some(RefusedBy {
-            id: v.id,
-            node: v.node.clone(),
-        });
+        r.refused_by = Some(by);
         changed = true;
     }
     changed
 }
 
-/// One round on controller `m` of `wired`'s store: the recovery record read behind the leader's
-/// read index (no read, no leader: nothing done); void: [`Round::Void`]. Active, of this
-/// controller, while it leads: every old voter still `waiting` with an address is called, and the
-/// answers settled through Raft ([`settle`]).
-pub(crate) async fn round(wired: &Wired, m: &member::MemberConfig, timing: Timing) -> Res<Round> {
+/// The failed calls already logged, at most once per [`Timing::slow_round`] per member and cause.
+#[derive(Debug, Default)]
+pub(crate) struct Noted(HashMap<(NodeId, &'static str), Instant>);
+
+impl Noted {
+    /// Whether to log `cause` for member `id` now (and it is noted as logged).
+    fn due(&mut self, id: NodeId, cause: &'static str, every: Duration) -> bool {
+        let now = Instant::now();
+        match self.0.get(&(id, cause)) {
+            Some(at) if now.saturating_duration_since(*at) < every => false,
+            _ => {
+                self.0.insert((id, cause), now);
+                true
+            }
+        }
+    }
+}
+
+/// How old a recovery made at `made` is at `now`, as the forced controller states it: by its wall
+/// clock, but never less than `up`, how long this process has run on the monotonic clock (it
+/// started after the recovery). Also whether the wall clock puts the recovery in the future (a
+/// clock that went back).
+pub(crate) fn recovery_age(
+    now: time::OffsetDateTime,
+    made: time::OffsetDateTime,
+    up: Duration,
+) -> (Duration, bool) {
+    let wall = now - made;
+    let age = Duration::try_from(wall).unwrap_or(Duration::ZERO);
+    (age.max(up), wall.is_negative())
+}
+
+/// The results of `set`'s tasks, in the order of their index. A task that panicked or was
+/// cancelled is logged and left out: the others are still taken.
+pub(crate) async fn in_order<T: Send + 'static>(
+    mut set: tokio::task::JoinSet<(usize, T)>,
+) -> Vec<T> {
+    let mut done = Vec::new();
+    while let Some(r) = set.join_next().await {
+        match r {
+            Ok(d) => done.push(d),
+            Err(e) => tracing::error!(error = %e, "a call to an old voter failed: asked again"),
+        }
+    }
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, t)| t).collect()
+}
+
+/// Calls each of `to` together (one that does not answer delays no other), telling it recovery
+/// `r` of age `age`: the answers, in the order of `to`. What failed is logged ([`note`]).
+async fn call_all(
+    wired: &Wired,
+    r: &Recovery,
+    age: Duration,
+    timing: Timing,
+    to: Vec<torngat_peer::Member>,
+    noted: &mut Noted,
+) -> Vec<(NodeId, Answer)> {
+    let mut calls = tokio::task::JoinSet::new();
+    for (i, to) in to.into_iter().enumerate() {
+        let (dialer, generation, forced) = (wired.dialer.clone(), r.generation, r.forced);
+        calls.spawn(async move {
+            let a =
+                torngat_peer::recovered::tell(&dialer, &to, generation, forced, age, timing.call)
+                    .await;
+            (i, (to, a))
+        });
+    }
+    let mut answers = Vec::new();
+    for (to, a) in in_order(calls).await {
+        match a {
+            Ok(a) => {
+                tracing::info!(member = to.id, node = %to.node, answer = ?a,
+                    "an old voter answered this recovered controller");
+                answers.push((to.id, a));
+            }
+            Err(f) => note(noted, &to, &f, timing.slow_round),
+        }
+    }
+    answers
+}
+
+/// Logs a call to `to` that got no answer: unreachable at debug (a member that is off), anything
+/// else at most once per `every` per member and cause.
+fn note(
+    noted: &mut Noted,
+    to: &torngat_peer::Member,
+    f: &torngat_peer::recovered::Failed,
+    every: Duration,
+) {
+    let (member, node) = (to.id, &to.node);
+    let cause = match f.failure {
+        Failure::Unreachable => {
+            tracing::debug!(member, %node, error = %f,
+                "an old voter did not answer this recovered controller: asked again");
+            return;
+        }
+        Failure::ClosedBeforeTls => "closed",
+        Failure::Unknown => "unknown",
+        Failure::Tls => "tls",
+        Failure::Other => "other",
+    };
+    if !noted.due(member, cause, every) {
+        return;
+    }
+    match f.failure {
+        Failure::ClosedBeforeTls => tracing::error!(member, %node, error = %f,
+            "an old voter's listener closed the connection before TLS: on its side this \
+             controller is no member (the old side removed it, as during a split). This \
+             controller does not stand down for that: the two sides are two clusters until one \
+             is reset by hand (`torngatd member reset`)"),
+        Failure::Unknown => tracing::warn!(member, %node, error = %f,
+            "an old voter does not know the call (an earlier release, or it runs no store): \
+             asked again; until it does, it is not told"),
+        Failure::Tls => tracing::warn!(member, %node, error = %f,
+            "an old voter's listener is not that member, or not with its recorded key: asked \
+             again"),
+        _ => tracing::warn!(member, %node, error = %f,
+            "an old voter refused this recovered controller's call: asked again"),
+    }
+}
+
+/// On a leader of the forced lineage that is not the recovered controller `to` (the recovered
+/// cluster grew and leadership moved): hands leadership back to `to`, which alone calls the old
+/// voters, if it is a voter in reach (caught up, heard from); else nothing, logged.
+async fn hand_back(wired: &Wired, to: NodeId, timing: Timing, noted: &mut Noted) {
+    let (raft, _) = torngat_controller::membership::RaftView::of(&wired.store);
+    if !(raft.voters.contains(&to) && raft.in_reach(to)) {
+        if noted.due(to, "hand back", timing.slow_round) {
+            tracing::warn!(
+                member = to,
+                "old voters still wait to be called, and the recovered controller that calls \
+                 them is not a voter in reach: leadership stays here"
+            );
+        }
+        return;
+    }
+    tracing::info!(
+        member = to,
+        "old voters still wait to be called: leadership handed back to the recovered controller"
+    );
+    if let Err(e) = wired.store.transfer_leader(to, timing.call).await {
+        tracing::warn!(member = to, error = %e,
+            "leadership not handed back to the recovered controller: tried again");
+    }
+}
+
+/// One round on controller `m` of `wired`'s store, `up` after its start: the recovery record read
+/// behind the leader's read index (no read, no leader: nothing done); void: [`Round::Void`].
+/// Active, with an old voter still `waiting` with an address, on this lineage's leader: the
+/// recovered controller calls every such voter, then every leader one of them follows that is not
+/// an old voter of the record (where that voter's records place it), and the answers are settled
+/// through Raft ([`settle`]); another leader hands leadership back to it ([`hand_back`]).
+pub(crate) async fn round(
+    wired: &Wired,
+    m: &member::MemberConfig,
+    timing: Timing,
+    up: Duration,
+    noted: &mut Noted,
+) -> Res<Round> {
     let key = torngat_members::recovery::recovery_key()?;
     let read = match crate::linearized(wired).await {
         Ok(r) => r,
@@ -505,51 +715,65 @@ pub(crate) async fn round(wired: &Wired, m: &member::MemberConfig, timing: Timin
     if r.state == RecoveryState::Void {
         return void(r);
     }
-    if r.id != m.id || !wired.store.believes_leader() {
+    let waiting: Vec<_> = r
+        .old_voters
+        .iter()
+        .filter_map(|v| match (v.state, v.address) {
+            (OldVoterState::Waiting, Some(address)) => Some(
+                Recorded {
+                    node: v.node.clone(),
+                    address,
+                    spki_sha256: v.spki_sha256.clone(),
+                }
+                .member(v.id),
+            ),
+            _ => None,
+        })
+        .collect();
+    if waiting.is_empty() || !wired.store.believes_leader() {
         return Ok(Round::On);
     }
-    let age = (time::OffsetDateTime::now_utc() - r.time)
-        .try_into()
-        .unwrap_or(Duration::ZERO);
-    // Called together: one that does not answer delays no other.
-    let mut calls = tokio::task::JoinSet::new();
-    for (i, v) in r.old_voters.iter().enumerate() {
-        let (OldVoterState::Waiting, Some(address)) = (v.state, v.address) else {
+    if r.id != m.id {
+        hand_back(wired, r.id, timing, noted).await;
+        return Ok(Round::On);
+    }
+    let (age, behind) = recovery_age(time::OffsetDateTime::now_utc(), r.time, up);
+    if behind && noted.due(r.id, "clock", timing.slow_round) {
+        tracing::error!(recovery = %r.time,
+            "the recovery is in this controller's future by its wall clock (the clock went \
+             back): the age it states is how long it has run");
+    }
+    let mut answers = call_all(wired, &r, age, timing, waiting, noted).await;
+    // The leaders the old voters follow that the record does not hold: called too.
+    let mut beyond = BTreeMap::new();
+    for (by, a) in &answers {
+        let Answer::Follows(Some(f)) = a else {
             continue;
         };
-        let to = torngat_peer::Member {
-            id: v.id,
-            node: v.node.clone(),
-            address,
-            spki_sha256: v.spki_sha256.clone(),
-            kind: torngat_peer::Kind::Controller,
-            removed: false,
-        };
-        let (dialer, generation, forced) = (wired.dialer.clone(), r.generation, r.forced);
-        calls.spawn(async move {
-            let a =
-                torngat_peer::recovered::tell(&dialer, &to, generation, forced, age, timing.call)
-                    .await;
-            (i, to, a)
-        });
-    }
-    let mut answers = Vec::new();
-    while let Some(Ok((i, to, a))) = calls.join_next().await {
-        match a {
-            Ok(a) => {
-                tracing::info!(member = to.id, node = %to.node, answer = ?a,
-                    "an old voter answered this recovered controller");
-                answers.push((i, to.id, a));
+        if f.id == r.id || r.old_voters.iter().any(|v| v.id == f.id) {
+            continue;
+        }
+        match &f.at {
+            Some(at) => {
+                beyond.entry(f.id).or_insert_with(|| at.clone());
             }
-            Err(e) => tracing::debug!(member = to.id, error = %e,
-                "an old voter did not answer this recovered controller: asked again"),
+            None if noted.due(f.id, "unplaced", timing.slow_round) => {
+                tracing::warn!(
+                    member = by,
+                    leader = f.id,
+                    "an old voter follows a leader that this copy does not hold and its own \
+                     records do not place: that leader is not called"
+                );
+            }
+            None => {}
         }
     }
-    // In the record's order, so that the voter named by a void record does not depend on timing.
-    answers.sort_by_key(|(i, ..)| *i);
-    let answers: Vec<_> = answers.into_iter().map(|(_, id, a)| (id, a)).collect();
+    if !beyond.is_empty() {
+        let to = beyond.iter().map(|(id, at)| at.member(*id)).collect();
+        answers.extend(call_all(wired, &r, age, timing, to, noted).await);
+    }
     let updated = torngat_members::recovery::update_recovery(&wired.store, r.generation, |r| {
-        settle(r, &answers)
+        settle(r, &answers, &beyond)
     })
     .await?;
     match updated {
@@ -559,10 +783,12 @@ pub(crate) async fn round(wired: &Wired, m: &member::MemberConfig, timing: Timin
 }
 
 /// [`round`] on controller `m` for the whole run, every [`Timing::round`] (every
-/// [`Timing::slow_round`] after [`Timing::slow_after`]); `first` is told once the first round is
-/// done. Ends, with why, once the recovery record is void: `recover.json` phase `void` written
-/// first (the run then ends, and `torngatd run` starts only the controller that stood down). A
-/// failed round is logged and tried again.
+/// [`Timing::slow_round`] after [`Timing::slow_after`]). `first` is told once the first round is
+/// done on the only voter of its replica (the forced controller just after `torngatd
+/// recover-store`, whose first round waits for its leadership), at once on any other controller
+/// (no start is held back by it). Ends, with why, once the recovery record is void: `recover.json`
+/// phase `void` written first (the run then ends, and `torngatd run` starts only the controller
+/// that stood down), `first` dropped untold. A failed round is logged and tried again.
 pub(crate) async fn lineage(
     wired: Arc<Wired>,
     data: PathBuf,
@@ -571,14 +797,19 @@ pub(crate) async fn lineage(
     first: tokio::sync::oneshot::Sender<()>,
 ) -> Res<&'static str> {
     let start = Instant::now();
+    let mut noted = Noted::default();
+    let alone = wired.store.membership().voters == std::collections::BTreeSet::from([m.id]);
     let mut first = Some(first);
+    if !alone && let Some(f) = first.take() {
+        let _ = f.send(());
+    }
     loop {
         if first.is_some() {
-            // The first round waits for a leader (the forced controller elects itself at once).
+            // The forced controller elects itself at once.
             let _ =
                 tokio::time::timeout(timing.first_round, crate::leader_known(&wired.store)).await;
         }
-        match round(&wired, &m, timing).await {
+        match round(&wired, &m, timing, start.elapsed(), &mut noted).await {
             Ok(Round::On) => {}
             Ok(Round::Void(forced, p)) => {
                 crate::recover::write_void(&data, &m, forced, &p)?;

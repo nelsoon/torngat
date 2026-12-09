@@ -116,7 +116,10 @@ node; without them no update can be made.
   leader, or a leader newer than the recovery, leaves and is wiped at its next start; one whose leader has led since
   before the recovery refuses it, and the recovered controller then stands down for good (`recover.json` phase `void`:
   it serves no store and no API, its control endpoint sends nodes to that leader; `torngatd member reset` clears it).
-  See [The other controllers](backup.md#the-other-controllers).
+  The leader an old controller follows is called too, also one the recovered controller does not know. If the
+  recovered cluster grew and leadership moved, it is handed back to the recovered controller while old controllers
+  wait. An old side that removed the recovered controller refuses its calls before TLS: logged as an error, nothing
+  stands down. See [The other controllers](backup.md#the-other-controllers).
 - A controller or standby leaves on an instruction only when its own copy of the store confirms that its membership
   ended, or after a minute without a working leader (log: `not acted on, tried again`).
 - Peer protocol: a new call, `Recovered`. A controller of the previous version refuses it as unknown: it is not
