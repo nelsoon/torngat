@@ -11,7 +11,7 @@ recovery. The harness itself is described in [docs/adlc-harness.md](docs/adlc-ha
   `boottrust` boot event log replay, PCR 7 prediction, Secure Boot lists, TPM slot policies ·
   `controller` registry, scheduler, agent control · `hostupdate` checks of a host image update
   bundle (signatures, version, layout) before anything is written · `keys` key hierarchy (platform, project,
-  volume keys) · `local` agent↔controller local socket protocol · `pki` cluster CA,
+  volume keys) · `local` node agent ↔ controller program socket protocol (same node) · `pki` cluster CA,
   certificates, join tokens · `proto` controller↔agent
   protocol · `store` replicated KV on openraft · `torngatd` node daemon (init, join, run).
 - `image/` host OS image (mkosi) · `third_party/` vendored crates · `scripts/` CI helpers.

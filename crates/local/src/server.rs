@@ -50,6 +50,10 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// What the agent does for each request. Its refusals are sent as they are (their detail is cut
 /// to its bound): they must name no secret, and none passes here.
+///
+/// Cancel safety: a call can be dropped at any await, at [`HANDLER_WITHIN`] or when the server is
+/// stopped, and the program may ask again. What a call does must therefore be crash-safe: a
+/// write is whole or absent (a temporary file and a rename), and a call done again does no harm.
 pub trait Handler: Send + Sync + 'static {
     /// What `node.json` says now; `None` when the node has not joined.
     fn hello(&self) -> impl Future<Output = Result<Option<Membership>, Refusal>> + Send;

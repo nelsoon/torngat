@@ -3,8 +3,9 @@
 //! first answer with a current membership and never replaced by a later answer.
 //!
 //! A connection out of step is never used again: after any error but a refusal that keeps the
-//! connection open, every later call returns [`ClientError::Closed`], so that a late answer is
-//! never taken for the next request's. The program connects again.
+//! connection open (`CaChanged` included), and after a call dropped before its answer was read,
+//! every later call returns [`ClientError::Closed`], so that a late answer is never taken for the
+//! next request's. The program connects again.
 
 use std::path::Path;
 use std::time::Duration;
@@ -62,9 +63,44 @@ fn clean(mut r: Refusal) -> Refusal {
     r.detail = r
         .detail
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || format_char(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     r
+}
+
+/// A Unicode format character (general category Cf, Unicode 15.1): bidirectional controls,
+/// zero-width marks, tags and the like, which change how a log line reads without showing.
+fn format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 impl Client {
@@ -91,6 +127,9 @@ impl Client {
         if self.broken {
             return Err(ClientError::Closed);
         }
+        // Out of step until the answer is read: a call dropped before then (an outer timeout, a
+        // `select!`) leaves its answer on the connection.
+        self.broken = true;
         let answer = self.exchange(r).await;
         // The agent closes the connection after a refusal that says so.
         let in_step = match &answer {
@@ -151,7 +190,11 @@ impl Client {
         };
         if let Some(m) = &m {
             match &self.ca {
-                Some(pinned) if !pinned.same_as(&m.ca) => return Err(ClientError::CaChanged),
+                Some(pinned) if !pinned.same_as(&m.ca) => {
+                    // An agent that names another CA is not asked anything more.
+                    self.broken = true;
+                    return Err(ClientError::CaChanged);
+                }
                 Some(_) => {}
                 None if m.member.is_some() && !m.end => self.ca = Some(m.ca.clone()),
                 None => {}
