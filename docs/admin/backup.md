@@ -291,8 +291,9 @@ Until a later version, a former controller that starts without that reset is not
 has no leader and its node reaches the recovered controller, it is told to leave and is wiped at its next start; the
 recovered controller refuses it as a controller. Two of them started together may instead form a cluster of their
 own with the same keys. If the recovery was a mistake (the other voters were up behind a network split), the voters
-of that healthy majority can be told to leave and wiped this way whenever their side has no leader. Reset every
-former controller by hand before you start it.
+of that healthy majority can be told to leave and wiped this way whenever their side has no leader. A former
+controller that was being removed at the time of the recovery is told to leave only once the recovered controller
+has ended its removal, and none is told while its list of controllers names no other controller. Reset every former controller by hand before you start it.
 
 ### Grow back
 
