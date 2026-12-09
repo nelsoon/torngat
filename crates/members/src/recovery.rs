@@ -84,7 +84,8 @@ pub struct OldVoter {
     pub node: Name,
     /// Its peer address, if its record had one.
     pub address: Option<SocketAddr>,
-    /// SHA-256 (lowercase hex) of the key its record names.
+    /// SHA-256 (lowercase hex) of the peer key pinned for it (`platform/raft/peerkeys/<id>`): the
+    /// key its peer listener presents, which the meeting rule dials it for.
     pub spki_sha256: String,
     pub state: OldVoterState,
 }

@@ -140,7 +140,7 @@ impl PeerConn {
                 Call::Vote => election().vote(req).await,
                 Call::PreVote => election().pre_vote(req).await,
                 Call::TransferLeader => election().transfer_leader(req).await,
-                Call::Snapshot | Call::ReadIndex | Call::Recovered => {
+                Call::Snapshot | Call::ReadIndex | Call::Recovered | Call::RenewPeer => {
                     Err(tonic::Status::internal("not a unary Raft call"))
                 }
             }

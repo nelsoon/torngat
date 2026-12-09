@@ -112,6 +112,7 @@ pub struct PeerListener {
     limits: Limits,
     stats: Arc<Stats>,
     meeting: Option<crate::recovered::Meeting>,
+    renewal: Option<crate::renew::Signer>,
 }
 
 impl std::fmt::Debug for PeerListener {
@@ -120,6 +121,7 @@ impl std::fmt::Debug for PeerListener {
             .field("authority", &self.authority)
             .field("limits", &self.limits)
             .field("meeting", &self.meeting.is_some())
+            .field("renewal", &self.renewal.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -133,6 +135,7 @@ impl PeerListener {
             limits: Limits::DEFAULT,
             stats: Arc::default(),
             meeting: None,
+            renewal: None,
         }
     }
 
@@ -140,6 +143,13 @@ impl PeerListener {
     /// call is refused as unknown.
     pub fn with_meeting(mut self, meeting: crate::recovered::Meeting) -> Self {
         self.meeting = Some(meeting);
+        self
+    }
+
+    /// Answers the renewal of a member's peer certificate with `signer` (a member that holds the
+    /// cluster CA); without it the call is refused as unknown.
+    pub fn with_renewal(mut self, signer: crate::renew::Signer) -> Self {
+        self.renewal = Some(signer);
         self
     }
 
@@ -179,6 +189,7 @@ impl PeerListener {
             self.authority.clone(),
             self.stats.clone(),
             self.meeting,
+            self.renewal,
         ))
         .max_decoding_message_size(MAX_CLUSTER_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_REPLY_BYTES);

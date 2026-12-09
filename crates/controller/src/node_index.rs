@@ -148,6 +148,8 @@ enum Kind {
     Identity,
     History,
     Member,
+    /// A member's pinned peer key (`torngat_members::peerkeys`).
+    PeerKey,
 }
 
 /// Where each kind is stored.
@@ -179,6 +181,7 @@ impl Layout {
                 (Kind::Identity, keys::node_identities()?),
                 (Kind::History, keys::sync_history_prefix()?),
                 (Kind::Member, torngat_members::records_prefix()?),
+                (Kind::PeerKey, torngat_members::pins_prefix()?),
             ],
             settings,
             history: keys::sync_history()?,
@@ -369,6 +372,9 @@ pub(crate) struct World {
     /// The member records (`torngat_members`), by key, and by their node.
     members: Table<MemberRow>,
     members_of: Groups<Name>,
+    /// The peer keys pinned for the members (`torngat_members::peerkeys`), by key: the SHA-256
+    /// and the revision of its key (written once).
+    peer_keys: Table<(String, u64)>,
     /// The keys whose value does not decode, logged at that revision (see [`World::noted`]).
     logged: HashMap<Key, u64>,
     /// The highest store revision applied: the read's, then each change's.
@@ -705,6 +711,18 @@ impl World {
                     |_, _| false,
                 );
             }
+            Kind::PeerKey => {
+                let row = value.map(|v| {
+                    torngat_members::peerkeys::decode_pin(v)
+                        .map(|spki| (spki, revision))
+                        .map_err(|_| ((), Category::Data))
+                });
+                let row = self.noted(key, revision, row);
+                self.peer_keys.replace(key, row);
+                // The leader's pin is in every joining member's instruction; pins are written once
+                // per member, so this is rare.
+                t.all = true;
+            }
             Kind::History => {
                 let row = value.map(|v| crate::sync_history::decode_history(v).ok_or(()));
                 if row != self.history {
@@ -868,13 +886,14 @@ impl World {
     /// Raft id is `own` (the leader: it serves streams only then) in the cluster `uid`:
     /// - a member `adding`, `learner` or `ready` (a non-voting member, or a controller that does
     ///   not vote yet): join, of its record's kind, with its own address and this controller as
-    ///   its leader (at the larger of the two records' revisions, which both only rise); a
-    ///   controller `ready` (it holds the keys) is told to run the controller's services
-    ///   (`run_controller`), which the leader waits for before it makes it a voter;
+    ///   its leader, named by the peer key pinned for it (at the largest of the two records' and
+    ///   the pin's revisions, which only rise); a controller `ready` (it holds the keys) is told to
+    ///   run the controller's services (`run_controller`), which the leader waits for before it
+    ///   makes it a voter;
     /// - a node whose records are all removed: leave, for its latest one (a removed record never
     ///   changes again);
     /// - anything else (no record, a voter, a member being removed, a leader without a peer
-    ///   address): nothing.
+    ///   address or without a pin that can be read): nothing.
     ///
     /// `Err` while some record does not decode or a node has two current ones: what the node is
     /// to do cannot be told, and it keeps what it has.
@@ -911,6 +930,12 @@ impl World {
                         let Some(leader_address) = l.record.address else {
                             return Ok(None);
                         };
+                        let pin = torngat_members::pin_key(l.id)
+                            .ok()
+                            .and_then(|k| self.peer_keys.ok(&k));
+                        let Some((leader_key, pin_rev)) = pin else {
+                            return Ok(None);
+                        };
                         let i = MemberInstruction {
                             id: m.id,
                             cluster_uid: uid.to_string(),
@@ -921,13 +946,13 @@ impl World {
                                 id: l.id,
                                 node: l.record.node.clone(),
                                 address: leader_address,
-                                spki_sha256: l.record.spki_sha256.clone(),
+                                spki_sha256: leader_key.clone(),
                             }),
                             // A controller that holds the keys runs the controller's services
                             // before it votes.
                             run_controller: r.kind == MemberKind::Controller && r.state == S::Ready,
                         };
-                        (m.rev.max(l.rev), i)
+                        (m.rev.max(l.rev).max(*pin_rev), i)
                     }
                     _ => return Ok(None),
                 }

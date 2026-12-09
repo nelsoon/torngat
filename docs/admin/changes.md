@@ -386,6 +386,27 @@ booted. It then restarts `torngatd` to run the controller's services, and the le
   that holds them or waits for its report), take the role `controller` away from every node but the first, and wait
   until `torngat member list` no longer lists them; then go back.
 
+## Members of the store use a key of their own (breaking)
+
+The controllers and standby controllers now talk to each other with a key made for that purpose, not with the
+node's key. Each member makes it the first time it joins the store (or at `torngatd init` or `restore`) and keeps
+it in `/var/lib/torngat/member/peer.key`, readable by root only. The leading controller records that key for the
+member the first time it gives it a certificate and never gives a certificate for that member to any other key.
+
+- A member renews its certificate with the leading controller over the members' own connection (their peer
+  addresses), before it expires. A member whose certificate expired (its node was off more than 30 days) asks through its
+  node's connection again, for the same key.
+- A standby that leaves the store deletes its key, and so does `torngatd member reset`. A join cut short keeps
+  it, to ask again with it.
+- The member key is a file, not a key in the TPM: whoever can read the node's `/var/lib/torngat/member/` as root
+  can use it until its certificate expires. Keep that directory as safe as the node's other key files.
+- Update every controller and standby controller together: a member of the previous version cannot get a
+  certificate from a controller of this version (it sends no key of its own), and a member of this version cannot
+  renew with a controller of the previous version. The members of a store made by the previous version have no
+  recorded key and cannot connect to each other on this version: set the cluster up again, or restore a backup
+  on a controller of this version (the restored controller's key is recorded; standbys join again).
+- `torngatd recover-store` refuses a store whose voters have no recorded member key (one of the previous version).
+
 ## Connections resist later decryption by a quantum computer
 
 Every TLS connection of the platform (nodes to the controller, joining, the API and the `torngat` CLI, image

@@ -481,10 +481,16 @@ where
 }
 
 /// This node's member certificates (`IssueMemberCertificates`): its peer certificate chain (PEM,
-/// the cluster CA's certificate last), for the key of its node certificate, and its Raft id as its
-/// member record holds it. Refused unless the node has a member record that is not removed.
-pub async fn member_certificates(cfg: &AgentConfig) -> Result<(String, u64), AgentError> {
-    let answer = member_certificates_with(cfg, Vec::new()).await?;
+/// the cluster CA's certificate last), for the key of `peer_csr_der` (a PKCS#10 CSR, DER, signed by
+/// the member's own peer key, never the node key: the leader pins that key for the member at the
+/// first issuance and signs no other), and its Raft id as its member record holds it. Refused
+/// unless the node has a member record that is not removed, recorded for the node key this
+/// connection authenticates with.
+pub async fn member_certificates(
+    cfg: &AgentConfig,
+    peer_csr_der: Vec<u8>,
+) -> Result<(String, u64), AgentError> {
+    let answer = member_certificates_with(cfg, peer_csr_der, Vec::new()).await?;
     Ok((answer.peer_chain_pem, answer.member_id))
 }
 
@@ -494,16 +500,18 @@ pub async fn member_certificates(cfg: &AgentConfig) -> Result<(String, u64), Age
 /// a `learner` or `ready`. The whole answer.
 pub async fn member_certificates_with(
     cfg: &AgentConfig,
+    peer_csr_der: Vec<u8>,
     controller_csr_der: Vec<u8>,
 ) -> Result<torngat_proto::v1::MemberCertificates, AgentError> {
     to_leader(cfg, |mut client| {
-        let controller_csr_der = controller_csr_der.clone();
+        let (peer_csr_der, controller_csr_der) = (peer_csr_der.clone(), controller_csr_der.clone());
         async move {
             Ok(client
                 .issue_member_certificates(torngat_proto::v1::MemberCertificatesRequest {
                     api_version: torngat_proto::API_VERSION.into(),
                     node: String::new(),
                     controller_csr_der,
+                    peer_csr_der,
                 })
                 .await?
                 .into_inner())

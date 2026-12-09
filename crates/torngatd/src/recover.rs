@@ -20,7 +20,9 @@
 //!    last. It is stopped and synced.
 //! 6. A name for the original's directory under `replaced/` is recorded in phase `forced`, the
 //!    directory is made, and phase `swap` is recorded; the original `store/` and `member/` are
-//!    moved there untouched, the copy is renamed `store/`, and `recover.json` is removed.
+//!    moved there untouched, the copy is renamed `store/`, the member key copied back from the
+//!    original `member/` (the controller goes on as the same member, its key pinned: #144 S1-3),
+//!    and `recover.json` is removed.
 //!
 //! A forced copy either becomes the store (phase `swap`, which only finishing completes) or is
 //! destroyed: a run that finds phase `forced` removes the copy, the directory it names (with
@@ -445,7 +447,8 @@ pub(crate) struct Asked {
     pub admin_keys: AdminKeys,
 }
 
-/// Another voter of the memberships the copy holds, as its record names it.
+/// Another voter of the memberships the copy holds, as its record names it, with the peer key
+/// pinned for it (what its listener presents).
 #[derive(Debug, Clone)]
 struct Other {
     id: NodeId,
@@ -491,10 +494,11 @@ impl Probed {
 }
 
 /// This controller's peer certificate for the probe, as `run` makes it (from the CA it holds, for
-/// its node key), and the CA's certificate. `Err` says why the probe cannot be made.
+/// its member key, `member/peer.key`), and the CA's certificate. `Err` says why the probe cannot be
+/// made.
 async fn probe_cert(data: &Path, cfg: &NodeConfig, ca: Ca) -> Res<(Arc<PeerCert>, Vec<u8>)> {
     let ca_der = ca.cert_der().to_vec();
-    let key = crate::node_key::load(&data.join("identity"), &cfg.key)?;
+    let key = crate::member_key::MemberKey::load(data)?;
     let issuer = member::Issuer::Ca(Arc::new(ca), cfg.name.clone());
     let (cert, _) = member::peer_cert(&issuer, &key).await?;
     Ok((cert, ca_der))
@@ -1004,11 +1008,17 @@ async fn recover_copy(
             .records()
             .find(|(i, _)| i == other)
             .ok_or_else(|| format!("voter {other} has no member record in this store"))?;
+        let pin = members.pin(*other).ok_or_else(|| {
+            format!(
+                "voter {other} has no peer key pinned in this store (a store of an earlier \
+                 release, which this one does not recover)"
+            )
+        })?;
         others.push(Other {
             id: *other,
             node: r.node.clone(),
             address: r.address,
-            spki_sha256: r.spki_sha256.clone(),
+            spki_sha256: pin.to_owned(),
         });
     }
     let named: BTreeSet<Name> = others.iter().map(|o| o.node.clone()).collect();
@@ -1221,17 +1231,19 @@ async fn fix_up(
 ) -> Res<(Recovered, Vec<Name>, Vec<Name>)> {
     let id = recovery.id;
     let written = torngat_members::recovery::write_recovery(store, recovery).await?;
-    // Once it is written the copy's whole log is applied: each old voter's address and key as its
-    // record holds them now (the tail may have changed them), which the meeting rule dials.
+    // Once it is written the copy's whole log is applied: each old voter's address as its record
+    // holds it now and the key pinned for it (the tail may have changed them), which the meeting
+    // rule dials.
     let now = torngat_members::read(store).await?;
     torngat_members::recovery::update_recovery(store, written.generation, |r| {
         let mut changed = false;
         for v in &mut r.old_voters {
             if let Some((_, rec)) = now.records().find(|(i, _)| *i == v.id)
-                && (rec.address != v.address || rec.spki_sha256 != v.spki_sha256)
+                && let Some(pin) = now.pin(v.id)
+                && (rec.address != v.address || pin != v.spki_sha256)
             {
                 v.address = rec.address;
-                v.spki_sha256.clone_from(&rec.spki_sha256);
+                pin.clone_into(&mut v.spki_sha256);
                 changed = true;
             }
         }
@@ -1288,8 +1300,9 @@ async fn fix_up(
 }
 
 /// Step 6 of the module, run again after a cut: the original `store/` and `member/` moved into
-/// `replaced/<aside>/` (those still there), the copy renamed `store/`, `recover.json` removed,
-/// each step synced. Where the original is.
+/// `replaced/<aside>/` (those still there), the copy renamed `store/`, the member key copied back
+/// (written whole and synced, the original left as it was), `recover.json` removed, each step
+/// synced. Where the original is.
 fn finish_swap(data: &Path, aside: &str) -> Res<PathBuf> {
     let to = data.join(replaced::DIR).join(aside);
     let copy = data.join(COPY);
@@ -1314,6 +1327,18 @@ fn finish_swap(data: &Path, aside: &str) -> Res<PathBuf> {
             to.display()
         )
         .into());
+    }
+    // The same member goes on under the same pin: its key, not a new one.
+    let key = crate::member_key::path(data);
+    let kept = to
+        .join(member::MEMBER_DIR)
+        .join(crate::member_key::KEY_FILE);
+    if !key.exists() && kept.exists() {
+        let pem = zeroize::Zeroizing::new(
+            std::fs::read(&kept).map_err(|e| format!("{}: {e}", kept.display()))?,
+        );
+        crate::private_dir(&data.join(member::MEMBER_DIR))?;
+        crate::replace_private(&key, &pem)?;
     }
     remove_state(data)?;
     Ok(to)

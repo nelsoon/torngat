@@ -385,8 +385,14 @@ pub(crate) fn parse_csr(csr_der: &[u8]) -> Result<CertificateSigningRequestParam
 /// Checks a node CSR without signing anything; returns the SHA-256 (hex) of its public key, as
 /// recorded in [`NodeIdentity::spki_sha256`] for a certificate issued from it.
 pub fn csr_spki_sha256(csr_der: &[u8]) -> Result<String, PkiError> {
-    let csr = parse_csr(csr_der)?;
-    Ok(crate::hex_sha256(&csr.public_key.subject_public_key_info()))
+    Ok(crate::hex_sha256(&csr_spki_der(csr_der)?))
+}
+
+/// Checks a node CSR as [`csr_spki_sha256`] does; returns its public key (DER
+/// SubjectPublicKeyInfo, P-256, encoded canonically), whose possession its signature proved: what
+/// [`Ca::sign_peer`] takes for a member's own peer key.
+pub fn csr_spki_der(csr_der: &[u8]) -> Result<Vec<u8>, PkiError> {
+    Ok(parse_csr(csr_der)?.public_key.subject_public_key_info())
 }
 
 use x509_parser::prelude::FromDer;
@@ -411,6 +417,12 @@ pub fn parse_node_key(pem: &str) -> Result<KeyPair, PkiError> {
         return Err(PkiError::UnsupportedKey);
     }
     Ok(k)
+}
+
+/// The public key (DER SubjectPublicKeyInfo) of a node key in PEM ([`parse_node_key`]).
+pub fn node_key_spki(pem: &str) -> Result<Vec<u8>, PkiError> {
+    use rcgen::PublicKeyData;
+    Ok(parse_node_key(pem)?.subject_public_key_info())
 }
 
 /// Generates a node key (P-256).
@@ -542,6 +554,16 @@ mod tests {
             spki_sha256(&issued.cert_der).unwrap()
         );
         assert!(csr_spki_sha256(b"junk").is_err());
+        // The key as a member's peer certificate takes it (#144, S1-3): the one the CSR proves.
+        let spki = csr_spki_der(&csr).unwrap();
+        let peer = ca
+            .sign_peer(&Name::new("n1").unwrap(), &spki, OffsetDateTime::now_utc())
+            .unwrap();
+        assert_eq!(
+            spki_sha256(&peer.cert_der).unwrap(),
+            csr_spki_sha256(&csr).unwrap()
+        );
+        assert!(csr_spki_der(b"junk").is_err());
     }
 
     fn at(unix: i64) -> OffsetDateTime {

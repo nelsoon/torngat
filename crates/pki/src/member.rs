@@ -83,22 +83,34 @@ impl MemberServer {
     }
 }
 
+/// `spki_der` as a peer key: P-256, encoded as given (the certificate carries the key that was
+/// proven). Checked before a key is pinned for a member: a pin is only ever of a key the CA signs.
+pub fn check_peer_key(spki_der: &[u8]) -> Result<(), PkiError> {
+    peer_key(spki_der).map(drop)
+}
+
+fn peer_key(spki_der: &[u8]) -> Result<rcgen::SubjectPublicKeyInfo, PkiError> {
+    let key =
+        rcgen::SubjectPublicKeyInfo::from_der(spki_der).map_err(|_| PkiError::UnsupportedKey)?;
+    // Re-encoded exactly as given: the certificate carries the key that was proven.
+    if key.algorithm() != &PKCS_ECDSA_P256_SHA256 || key.subject_public_key_info() != spki_der {
+        return Err(PkiError::UnsupportedKey);
+    }
+    Ok(key)
+}
+
 impl Ca {
     /// Issues `node`'s peer certificate, from `now` for [`MEMBER_LIFETIME`], for the public key
-    /// `spki_der` (DER SubjectPublicKeyInfo, P-256, encoded canonically): the key of the
-    /// certificate the node authenticated with, whose possession the handshake proved.
+    /// `spki_der` (DER SubjectPublicKeyInfo, P-256, encoded canonically): the member's own peer
+    /// key, whose possession its CSR's signature proved ([`crate::ca::csr_spki_der`]), checked by
+    /// the caller against the key pinned for the member.
     pub fn sign_peer(
         &self,
         node: &Name,
         spki_der: &[u8],
         now: OffsetDateTime,
     ) -> Result<Issued, PkiError> {
-        let key = rcgen::SubjectPublicKeyInfo::from_der(spki_der)
-            .map_err(|_| PkiError::UnsupportedKey)?;
-        // Re-encoded exactly as given: the certificate carries the key that was proven.
-        if key.algorithm() != &PKCS_ECDSA_P256_SHA256 || key.subject_public_key_info() != spki_der {
-            return Err(PkiError::UnsupportedKey);
-        }
+        let key = peer_key(spki_der)?;
         let mut p = leaf_params(
             &peer_dns_name(node),
             &[
