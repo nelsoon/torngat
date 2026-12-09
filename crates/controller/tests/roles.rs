@@ -322,9 +322,9 @@ async fn runs_one(runtime: &FakeRuntime) {
     }
 }
 
-/// A node that joined has no role, keeps that, and runs no guest path; once an administrator gives it `compute` it keeps
-/// the new roles and its agent ends, to start again with its guest paths, which `torngatd` reads
-/// from what it kept. Instances are then placed and started on it.
+/// A node that joined has no role, keeps that, and runs no guest path; once an administrator
+/// gives it `compute` it keeps the new roles and its agent ends, to start again with its guest
+/// paths, which `torngatd` reads from what it kept. Instances are then placed and started on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_node_runs_its_guest_paths_once_it_is_told_compute() {
     let e = env(Vec::new(), false).await;
@@ -403,6 +403,133 @@ async fn roles_without_compute_stop_no_instance() {
     assert_eq!(ends(second).await, Stopped::Roles);
     assert!(runtime.running().await.is_empty());
     assert!(!guests(data.path(), &runtime), "started again without them");
+    e.store.shutdown().await.unwrap();
+}
+
+/// Waits until instance `id` is in `phase`; returns it.
+async fn in_phase(api: &axum::Router, id: &str, phase: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (s, v) = call(api, "GET", &format!("{BASE}/{id}"), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        if v["status"]["phase"] == phase {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "{id} never {phase}: {v}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Sets instance `id`'s power state through the API.
+async fn power(api: &axum::Router, id: &str, state: &str) {
+    let (s, v) = call(
+        api,
+        "PATCH",
+        &format!("{BASE}/{id}"),
+        Some(json!({"spec": {"vcpus": 1, "memory_mib": 256, "power_state": state}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// Waits until instance `id` is gone.
+async fn gone(api: &axum::Router, id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while call(api, "GET", &format!("{BASE}/{id}"), None).await.0 != StatusCode::NOT_FOUND {
+        assert!(Instant::now() < deadline, "{id} was never removed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A node whose `compute` is being removed (its kept roles lack it, instances remain) starts no
+/// instance: neither one placed on it since (the scheduler's race) nor a stopped one a user turns
+/// on again; it reports why. A running one can still be stopped and deleted, and once none
+/// remains its guest paths drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_compute_is_being_removed_starts_no_instance() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
+    let first = start(&cfg, None::<FakeRuntime>);
+    e.wait_active("n2").await;
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ends(first).await, Stopped::Roles);
+    let runtime = FakeRuntime::default();
+    let second = start(&cfg, Some(runtime.clone()));
+    for id in ["vm-1", "vm-2"] {
+        create_instance(&api, id).await;
+        in_phase(&api, id, "running").await;
+    }
+    power(&api, "vm-2", "stopped").await;
+    in_phase(&api, "vm-2", "stopped").await;
+    // A third, not placed yet.
+    create_instance(&api, "vm-3").await;
+
+    // `compute` taken away in the store itself.
+    let mut node = stored(&e, "n2").await;
+    node.spec.roles.clear();
+    e.store
+        .put(
+            torngat_controller::keys::node(&n("n2")).unwrap(),
+            serde_json::to_vec(&node).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    keeps(data.path(), &told(&[])).await;
+
+    // A stopped instance turned on again is not started.
+    power(&api, "vm-2", "running").await;
+    let vm = in_phase(&api, "vm-2", "failed").await;
+    let why = "this node's compute role is being removed";
+    assert!(
+        vm["status"]["message"].as_str().unwrap().contains(why),
+        "{vm}"
+    );
+    // One placed on it now (as the scheduler's race would) is not started either.
+    let scope = torngat_api::Scope::Project {
+        org: n("acme"),
+        project: n("web"),
+    };
+    let key = torngat_controller::keys::instance(&scope, &n("vm-3")).unwrap();
+    let mut vm3: torngat_api::compute::Instance =
+        serde_json::from_slice(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
+    vm3.status.node = Some(n("n2"));
+    vm3.status.phase = torngat_api::compute::InstancePhase::Scheduled;
+    vm3.metadata.etag = None;
+    e.store
+        .put(
+            key,
+            serde_json::to_vec(&vm3).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    let vm = in_phase(&api, "vm-3", "failed").await;
+    assert!(
+        vm["status"]["message"].as_str().unwrap().contains(why),
+        "{vm}"
+    );
+    assert_eq!(runtime.running().await.len(), 1, "only vm-1 runs");
+    assert!(!second.is_finished());
+
+    // The running one is still stopped and deleted on request; once every instance is gone the
+    // guest paths drop.
+    power(&api, "vm-1", "stopped").await;
+    in_phase(&api, "vm-1", "stopped").await;
+    assert!(runtime.running().await.is_empty());
+    for id in ["vm-1", "vm-2", "vm-3"] {
+        let (s, v) = call(&api, "DELETE", &format!("{BASE}/{id}"), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    for id in ["vm-1", "vm-2", "vm-3"] {
+        gone(&api, id).await;
+    }
+    assert_eq!(ends(second).await, Stopped::Roles);
+    assert!(!guests(data.path(), &runtime));
     e.store.shutdown().await.unwrap();
 }
 

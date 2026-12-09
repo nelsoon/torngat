@@ -11,10 +11,10 @@
 //!   instance network, the console) when the kept roles hold `compute`, or while the node still
 //!   has instances of its own (their state on the node: [`crate::Runtime::instances_kept`]), so
 //!   that no instance is ever left without them: losing `compute` drops them only once the last
-//!   instance is gone. No roles file, or one that cannot be read or fails its checks, is no
-//!   `compute`: a node with no instance has no guest path until it is told it has one. The rest
-//!   of the agent (storage, imports, its identity, its connection and its membership) runs
-//!   whatever the roles.
+//!   instance is gone, and meanwhile the node starts no instance (`crate::reconcile`'s `held`).
+//!   No roles file, or one that cannot be read or fails its checks, is no `compute`: a node with
+//!   no instance has no guest path until it is told it has one. The rest of the agent (storage,
+//!   imports, its identity, its connection and its membership) runs whatever the roles.
 //! - **A change** of whether it runs them (new roles kept, or its last instance gone) ends the
 //!   agent ([`crate::Stopped::Roles`]); the daemon starts it again, which decides again.
 
