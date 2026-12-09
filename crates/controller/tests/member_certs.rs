@@ -828,8 +828,8 @@ async fn a_peer_certificate_is_renewed_for_the_pinned_key_only() {
     e.store.shutdown().await.unwrap();
 }
 /// #144 S1-3: the renewal on the peer connection needs, as the control connection's
-/// `identity::authenticate` did, a node still enrolled and not decommissioned: its member record
-/// and pin alone do not renew it.
+/// `identity::authenticate` and the record check did, a node still enrolled, with the key its
+/// member record names, and not decommissioned: its member record and pin alone do not renew it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_certificate_is_not_renewed_for_a_node_decommissioned_or_not_enrolled() {
     use torngat_controller::member_certs::{issue, renew_peer};
@@ -837,7 +837,7 @@ async fn a_peer_certificate_is_not_renewed_for_a_node_decommissioned_or_not_enro
     first(&e).await;
     let now = OffsetDateTime::now_utc();
     let mut ids = Vec::new();
-    for name in ["n1", "n2"] {
+    for name in ["n1", "n2", "n3"] {
         let cfg = node_cfg(&e, name, "active").await;
         let cert = leaf(&cfg);
         let id = member(&e, name, torngat_pki::spki_sha256(&cert).unwrap()).await;
@@ -852,6 +852,19 @@ async fn a_peer_certificate_is_not_renewed_for_a_node_decommissioned_or_not_enro
     e.store
         .delete(
             torngat_controller::keys::node_identity(&n("n2")).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    // n3 enrolled again with another key: its member record names the key it had.
+    let ident = torngat_controller::keys::node_identity(&n("n3")).unwrap();
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&e.store.get(&ident).await.unwrap().unwrap().value).unwrap();
+    v["spki_sha256"] = "0f".repeat(32).into();
+    e.store
+        .put(
+            ident,
+            serde_json::to_vec(&v).unwrap(),
             torngat_store::Precondition::None,
         )
         .await

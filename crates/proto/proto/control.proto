@@ -64,8 +64,10 @@ service Control {
   // controller certificate; the name from the caller's identity, valid for 30 days from the
   // controller's clock. A member renews its peer certificate on its peer connection
   // (`Cluster.RenewPeer`, peer.proto); this call serves its first one, and one asked again once
-  // the one it holds expired, for the pinned key only. At most one a minute per node
-  // (RESOURCE_EXHAUSTED).
+  // the one it holds expired, for the pinned key only. A controller member also calls it for its
+  // controller certificate (torngatd's promotion, before it is given the controller's keys with
+  // GetControllerSecrets): it sends its member key's peer CSR, and drops the peer certificate it
+  // gets. At most one a minute per node (RESOURCE_EXHAUSTED).
   rpc IssueMemberCertificates(MemberCertificatesRequest) returns (MemberCertificates);
   // Added with controller members: the keys a leader needs (the cluster CA's key and the platform
   // key), for the caller, once, while its member record is a controller's that does not vote yet.
