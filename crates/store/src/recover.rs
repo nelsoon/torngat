@@ -169,8 +169,9 @@ pub enum OfflineError {
     /// Another store, in this process or another, holds the directory open.
     #[error("{0}: the store is open")]
     Open(String),
-    /// The directory holds no store, or one that was never initialized (no vote, no log, no
-    /// membership).
+    /// The directory holds no store (no log or no database). [`force_single_voter`] also
+    /// returns it for a store with no vote or no log entry, which was never initialized;
+    /// [`summary`] shows such a store (its [`Summary::vote`] or [`Summary::last_log`] `None`).
     #[error("{0}: no initialized store")]
     NotInitialized(String),
     /// The vote or the last entry is not the one the caller read: the store changed since.
@@ -179,9 +180,10 @@ pub enum OfflineError {
     /// The node named is not a voter in every membership the store holds.
     #[error("member {0} is not a voter in every membership the store holds")]
     NotAVoter(NodeId),
-    /// The state machine applied an entry past the log's last one (a log entry lost in a crash
-    /// after its commit was applied). Raft repairs it at its next start (it purges the log up to
-    /// the applied entry); started once with no network and stopped, the store can be read again.
+    /// The state machine applied an entry above the log's last one, at a higher index (a log
+    /// entry lost in a crash after its commit was applied). Raft repairs it at its next start (it
+    /// purges the log up to the applied entry); started once with no network and stopped, the
+    /// store can be read again.
     #[error(
         "the state machine applied {applied}, past the log's last entry {last}: start the store \
          once with no network so that Raft repairs its log, then read it again"
@@ -193,8 +195,21 @@ pub enum OfflineError {
     /// The vote is below the log's last entry: no Raft replica writes that.
     #[error("the vote ({vote}) is below the log's last entry ({last})")]
     VoteBelowLog { vote: StoredVote, last: LogPosition },
+    /// The log and the state machine disagree in a way Raft would refuse to start with, or could
+    /// not repair; the reason names log positions only.
+    #[error("the store's log and state machine disagree: {0}")]
+    Inconsistent(String),
     #[error("storage: {0}")]
     Io(#[from] io::Error),
+}
+
+/// What [`Opened::read`] found.
+struct Read {
+    summary: Summary,
+    /// The last membership the store holds (what Raft takes at start).
+    membership: Option<Membership<NodeId, Node>>,
+    /// The log's own entry at the applied index, when the log still holds that index.
+    at_applied: Option<LogPosition>,
 }
 
 /// The log and the state machine of a stopped store, opened with no Raft core.
@@ -206,6 +221,12 @@ struct Opened {
 impl Opened {
     /// Opens the store in `dir`, refused while it is open elsewhere. It never makes a store: a
     /// directory without a log and a database is [`OfflineError::NotInitialized`].
+    ///
+    /// The check is not a hold: the directory lock is let go before the log and the database
+    /// open (they take the same locks themselves), so a store opened in between makes one of the
+    /// two opens fail ([`OfflineError::Io`], not [`OfflineError::Open`]), or a store opened after
+    /// them fails. What keeps a running store away is the recovery command, which works on a copy
+    /// and holds its lock for the whole of its run.
     fn open(dir: &Path) -> Result<Self, OfflineError> {
         let name = || dir.display().to_string();
         let (log_dir, sm_dir) = (dir.join("log"), dir.join("sm"));
@@ -232,8 +253,8 @@ impl Opened {
         })
     }
 
-    /// What it holds ([`Summary`]), and the last membership it holds (what Raft takes at start).
-    async fn read(&mut self) -> Result<(Summary, Option<Membership<NodeId, Node>>), OfflineError> {
+    /// What it holds ([`Read`]).
+    async fn read(&mut self) -> Result<Read, OfflineError> {
         let vote = self.log.read_vote().await?;
         let state = self.log.get_log_state().await?;
         let committed = self.log.read_committed().await?;
@@ -257,6 +278,20 @@ impl Opened {
             .max()
             .unwrap_or(0);
         let end = state.last_log_id.as_ref().map_or(0, |l| l.index + 1);
+        // The log's own entry at the applied index, while the log holds that index: it must be
+        // the applied entry itself ([`consistent`]).
+        let mut at_applied = None;
+        if let Some(a) = &applied
+            && state
+                .last_purged_log_id
+                .as_ref()
+                .is_none_or(|p| p.index < a.index)
+            && a.index < end
+        {
+            let entries: Vec<EntryOf<TypeConfig>> =
+                self.log.try_get_log_entries(a.index..a.index + 1).await?;
+            at_applied = entries.first().map(|e| LogPosition::from(&e.log_id));
+        }
         let mut start = from;
         while start < end {
             let to = end.min(start + 64);
@@ -284,7 +319,11 @@ impl Opened {
             applied: applied.as_ref().map(LogPosition::from),
             memberships,
         };
-        Ok((summary, last_membership))
+        Ok(Read {
+            summary,
+            membership: last_membership,
+            at_applied,
+        })
     }
 
     /// Closes both and waits until their directory locks are free again.
@@ -307,7 +346,7 @@ pub async fn summary(dir: &Path) -> Result<Summary, OfflineError> {
     let mut opened = Opened::open(dir)?;
     let read = opened.read().await;
     opened.close().await;
-    Ok(read?.0)
+    Ok(read?.summary)
 }
 
 /// What [`force_single_voter`] wrote, or found already written.
@@ -346,9 +385,11 @@ fn forced(at: LogPosition, node: Node) -> io::Result<(VoteOf<TypeConfig>, EntryO
 ///
 /// Nothing else: no commit, nothing in the state machine, no snapshot. It is what Raft's own
 /// `initialize` writes, at that term and index instead of the first ones. When the store starts
-/// as `id`, its vote is its own and committed, so it campaigns at once a term above, is the only
-/// voter, leads, and its first entry commits everything before it: the whole log after the
-/// applied entry, entries that were never committed included, then the forced entry.
+/// as `id`, its vote names itself and it is the only voter of its membership, so openraft
+/// campaigns at once, with no election timeout and no pre-vote (its `is_single_campaigner`; a
+/// test pins it with leader restore off), a term above; it leads, and its first entry commits
+/// everything before it: the whole log after the applied entry, entries that were never
+/// committed included, then the forced entry.
 ///
 /// Why no other node can hold an entry with the forced entry's log id: the id names its leader
 /// `(term, id)`; only `id` writes entries under its own leader id, and only after it stored a
@@ -360,12 +401,17 @@ fn forced(at: LogPosition, node: Node) -> io::Result<(VoteOf<TypeConfig>, EntryO
 ///   directory without an initialized store;
 /// - [`OfflineError::Moved`] when its vote or its last entry is not what the caller read;
 /// - [`OfflineError::NotAVoter`] when `id` is not a voter in every membership the store holds;
-/// - [`OfflineError::LogBehindApplied`] when its state machine applied past its log;
-/// - [`OfflineError::VoteBelowLog`] for a vote below the log's last entry.
+/// - every state openraft would refuse to start unforced, or could not repair:
+///   [`OfflineError::LogBehindApplied`] when its state machine applied past its log (which
+///   openraft repairs at a start), [`OfflineError::Inconsistent`] when its log and its state
+///   machine disagree otherwise (see [`consistent`]);
+/// - [`OfflineError::VoteBelowLog`] for a vote below the log's last entry;
+/// - [`OfflineError::Io`] when the forced term or index would overflow.
 ///
-/// Run again on a store that already holds this vote and this entry as its last: nothing is
-/// written ([`Forced::written`] `false`). A store that holds the vote and not the entry (a stop
-/// between the two) is [`OfflineError::Moved`]: the copy it was made in is thrown away.
+/// Run again with the same arguments on a store that already holds this vote and this entry as
+/// its last: nothing is written ([`Forced::written`] `false`). A store that holds the vote and
+/// not the entry (a stop between the two) is [`OfflineError::Moved`]: the copy it was made in is
+/// thrown away.
 pub async fn force_single_voter(
     dir: &Path,
     id: NodeId,
@@ -385,17 +431,29 @@ async fn force(
     expected_last: LogPosition,
     expected_vote: StoredVote,
 ) -> Result<Forced, OfflineError> {
-    let (summary, membership) = opened.read().await?;
+    let overflow = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the forced term or index overflows",
+        )
+    };
+    let term = expected_vote.term.checked_add(1).ok_or_else(overflow)?;
+    let index = expected_last.index.checked_add(1).ok_or_else(overflow)?;
+    let Read {
+        summary,
+        membership,
+        at_applied,
+    } = opened.read().await?;
     let done = Forced {
         vote: StoredVote {
-            term: expected_vote.term + 1,
+            term,
             node: id,
             committed: true,
         },
         entry: LogPosition {
-            term: expected_vote.term + 1,
+            term,
             leader: id,
-            index: expected_last.index + 1,
+            index,
         },
         written: false,
     };
@@ -416,11 +474,7 @@ async fn force(
     if vote != expected_vote || last != expected_last {
         return Err(OfflineError::Moved { vote, last });
     }
-    if let Some(applied) = summary.applied
-        && applied.index > last.index
-    {
-        return Err(OfflineError::LogBehindApplied { last, applied });
-    }
+    consistent(&summary, last, at_applied)?;
     if vote.term < last.term {
         return Err(OfflineError::VoteBelowLog { vote, last });
     }
@@ -438,6 +492,77 @@ async fn force(
         written: true,
         ..done
     })
+}
+
+/// Refuses every state of a stopped store whose log ends at `last` that openraft 0.10's start
+/// (`StorageHelper::get_initial_state`) refuses, or that it would not see and that no Raft
+/// replica writes; `at_applied` is the log's own entry at the applied index, when the log holds
+/// that index. Refused:
+///
+/// - a last entry below the purged one (openraft refuses it; `raft-log` does not report one,
+///   kept as a guard);
+/// - an applied entry below the purged one (purged entries the state machine never applied);
+/// - an applied entry at an index past the last one: [`OfflineError::LogBehindApplied`] when it
+///   is above the last one (a hole openraft fills at a start by purging up to the applied entry),
+///   refused as inconsistent when it is below (a later leader's entries before it, which no purge
+///   removes);
+/// - a log entry at the applied index that is not the applied entry (which covers an applied
+///   entry above the last one at an index the log holds, refused by openraft), or, when the
+///   purged entry is at or past the applied index, a purged entry other than the applied one.
+///
+/// Not checked: a commit past the log's last entry, which openraft would fail to re-apply;
+/// `raft-log` refuses to store one.
+fn consistent(
+    s: &Summary,
+    last: LogPosition,
+    at_applied: Option<LogPosition>,
+) -> Result<(), OfflineError> {
+    let no = |reason: String| Err(OfflineError::Inconsistent(reason));
+    let show = |p: Option<LogPosition>| p.map_or_else(|| "none".to_owned(), |p| p.to_string());
+    if s.purged > Some(last) {
+        return no(format!(
+            "the last entry {last} is below the purged one {}",
+            show(s.purged)
+        ));
+    }
+    if s.applied < s.purged {
+        return no(format!(
+            "the applied entry {} is below the purged one {}",
+            show(s.applied),
+            show(s.purged)
+        ));
+    }
+    if let Some(applied) = s.applied {
+        if applied.index > last.index {
+            return if applied > last {
+                Err(OfflineError::LogBehindApplied { last, applied })
+            } else {
+                no(format!(
+                    "the applied entry {applied} is past the last one {last}, of an earlier leader"
+                ))
+            };
+        }
+        // An applied entry above the last one at an index the log holds is caught here too: the
+        // log's entry at that index is at most the last one.
+        match s.purged {
+            Some(p) if p.index >= applied.index => {
+                if p != applied {
+                    return no(format!(
+                        "the purged entry {p} is not the applied one {applied}"
+                    ));
+                }
+            }
+            _ => {
+                if at_applied != Some(applied) {
+                    return no(format!(
+                        "the log holds {} at the applied entry {applied}'s index",
+                        show(at_applied)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -523,5 +648,197 @@ mod tests {
             "{res:?}"
         );
         assert_eq!(summary(dir.path()).await.unwrap(), seen);
+    }
+
+    fn at(term: u64, leader: NodeId, index: u64) -> LogPosition {
+        LogPosition {
+            term,
+            leader,
+            index,
+        }
+    }
+
+    /// A stopped store made by hand in `dir`, whose state machine applied `applied` (with the
+    /// membership voters 1 and 2) and holds no row, and whose log holds `vote`, the purge of
+    /// `purged` and blank entries at `entries`: states no Raft replica of ours writes, as a crash
+    /// or a disk can leave them.
+    async fn hand_made(
+        dir: &Path,
+        vote: VoteOf<TypeConfig>,
+        purged: Option<LogPosition>,
+        entries: &[LogPosition],
+        applied: LogPosition,
+    ) {
+        let mut log = WalLogStore::<TypeConfig>::open(dir.join("log").to_str().unwrap()).unwrap();
+        log.save_vote(&vote).await.unwrap();
+        if let Some(p) = purged {
+            log.purge(p.log_id()).await.unwrap();
+        }
+        let entries = entries.iter().map(|p| EntryOf::<TypeConfig> {
+            log_id: p.log_id(),
+            payload: EntryPayload::Blank,
+        });
+        let (tx, rx) = TypeConfig::oneshot();
+        log.append(entries, IOFlushed::signal(tx)).await.unwrap();
+        rx.await.unwrap().unwrap();
+        let released = log.released();
+        drop(log);
+        let _ = released.await;
+
+        let mut sm = StateMachine::open(dir.join("sm")).unwrap();
+        let membership = Membership::new_with_defaults(vec![BTreeSet::from([1, 2])], []);
+        let meta = openraft::alias::SnapshotMetaOf::<TypeConfig> {
+            last_log_id: Some(applied.log_id()),
+            last_membership: StoredMembershipOf::<TypeConfig>::new(
+                Some(applied.log_id()),
+                membership,
+            ),
+        };
+        let data = crate::snapshot::encode(&BTreeMap::new()).unwrap();
+        sm.install_snapshot(&meta, io::Cursor::new(data))
+            .await
+            .unwrap();
+        let released = sm.released();
+        drop(sm);
+        let _ = released.await;
+    }
+
+    /// Every file under `dir`, with its bytes.
+    fn bytes_under(dir: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    todo.push(p);
+                } else {
+                    out.insert(p.clone(), std::fs::read(&p).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// Forces node 1 of the store in `dir` with what its summary shows; on a refusal, checks
+    /// that nothing was written (same summary, same log bytes).
+    async fn force_as_read(dir: &Path) -> Result<Forced, OfflineError> {
+        let seen = summary(dir).await.unwrap();
+        let log = bytes_under(&dir.join("log"));
+        let res = force_single_voter(dir, 1, seen.last_log.unwrap(), seen.vote.unwrap()).await;
+        if res.is_err() {
+            assert_eq!(summary(dir).await.unwrap(), seen, "{res:?}");
+            assert!(
+                bytes_under(&dir.join("log")) == log,
+                "a refusal wrote: {res:?}"
+            );
+        }
+        res
+    }
+
+    /// Every state of a stopped store that openraft refuses to start, or could not repair, is
+    /// refused, with nothing written; the same store with its log and state machine agreeing is
+    /// forced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_log_that_disagrees_with_its_state_machine_is_refused() {
+        let vote = Vote::new(6, 1);
+        type Case = (&'static str, LogPosition, Vec<LogPosition>, LogPosition);
+        let refused: Vec<Case> = vec![
+            (
+                "another leader's entries at and after the applied index",
+                at(4, 2, 8),
+                vec![at(4, 2, 9), at(4, 2, 10)],
+                at(5, 1, 9),
+            ),
+            (
+                "another leader's entry at the applied index, the last one",
+                at(4, 2, 8),
+                vec![at(4, 2, 9)],
+                at(5, 1, 9),
+            ),
+            (
+                "an applied entry below the purged one",
+                at(4, 2, 8),
+                vec![at(4, 2, 9)],
+                at(3, 1, 5),
+            ),
+            (
+                "a purged entry at the applied index that is not the applied one",
+                at(4, 2, 9),
+                vec![at(4, 2, 10)],
+                at(5, 1, 9),
+            ),
+            (
+                "an applied entry past the last one, of an earlier leader",
+                at(3, 2, 8),
+                vec![at(5, 2, 9)],
+                at(4, 1, 10),
+            ),
+        ];
+        for (what, purged, entries, applied) in refused {
+            let dir = tempfile::TempDir::new().unwrap();
+            hand_made(dir.path(), vote, Some(purged), &entries, applied).await;
+            let res = force_as_read(dir.path()).await;
+            assert!(
+                matches!(res, Err(OfflineError::Inconsistent(_))),
+                "{what}: {res:?}"
+            );
+        }
+
+        // The same, with the log's entry at the applied index the applied one: forced.
+        let dir = tempfile::TempDir::new().unwrap();
+        let entries = [at(4, 2, 9), at(4, 2, 10)];
+        hand_made(dir.path(), vote, Some(at(4, 2, 8)), &entries, at(4, 2, 9)).await;
+        let forced = force_as_read(dir.path()).await.unwrap();
+        assert!(forced.written);
+        assert_eq!(forced.entry, at(7, 1, 11));
+    }
+
+    /// A store whose vote and last entry are the ones a forcing would write, but whose last
+    /// entry is not the forced membership, is not taken as already forced: refused as moved.
+    /// And a term or an index at its maximum is refused, not wrapped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_store_that_only_looks_forced_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let entries = [at(4, 2, 9), at(4, 2, 10), at(6, 1, 11)];
+        hand_made(
+            dir.path(),
+            Vote::new_committed(6, 1),
+            Some(at(4, 2, 8)),
+            &entries,
+            at(4, 2, 9),
+        )
+        .await;
+        let seen = summary(dir.path()).await.unwrap();
+        let log = bytes_under(&dir.path().join("log"));
+        // What a forcing of the store before the blank entry at 11 would have been given.
+        let before = StoredVote {
+            term: 5,
+            node: 1,
+            committed: false,
+        };
+        let res = force_single_voter(dir.path(), 1, at(4, 2, 10), before).await;
+        assert!(matches!(res, Err(OfflineError::Moved { .. })), "{res:?}");
+
+        let last = seen.last_log.unwrap();
+        let vote = seen.vote.unwrap();
+        let top = StoredVote {
+            term: u64::MAX,
+            ..vote
+        };
+        let res = force_single_voter(dir.path(), 1, last, top).await;
+        assert!(matches!(res, Err(OfflineError::Io(_))), "{res:?}");
+        let end = LogPosition {
+            index: u64::MAX,
+            ..last
+        };
+        let res = force_single_voter(dir.path(), 1, end, vote).await;
+        assert!(matches!(res, Err(OfflineError::Io(_))), "{res:?}");
+
+        assert_eq!(summary(dir.path()).await.unwrap(), seen);
+        assert!(
+            bytes_under(&dir.path().join("log")) == log,
+            "a refusal wrote"
+        );
     }
 }

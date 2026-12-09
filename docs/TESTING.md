@@ -239,14 +239,19 @@ holds) and its directory copied; the copy is forced to be the only voter
 (`torngat_store::force_single_voter`) and started alone with no network. It must lead at once, be
 the only voter of its committed membership and take a write, and once it applied its whole log:
 
-8. Durability up to the survivor's applied index: for each key, the last write acknowledged at or
-   below it is there at its revision, or a later write explains the state. Not up to its last log
-   index: an entry past its applied one may be another leader's than the one the cluster
-   committed at that index.
+8. Durability up to the higher of the survivor's applied index and its stored commit index: for
+   each key, the last write acknowledged at or below it is there at its revision, or a later
+   write explains the state (a higher row, or a delete acknowledged above it and at or below the
+   survivor's last log index, or of unknown outcome). Not up to its last log index: an entry past
+   its commit may be another leader's than the one the cluster committed at that index.
 9. No invented row: each row is an acknowledged write at its revision, or one of unknown outcome
    with its value, and none is above the survivor's last log index.
 10. The originals are untouched: every original directory is byte for byte what it was before the
     copy, every node is started again from it, the run goes on, and 1 to 7 are checked at its end.
+    This one checks the harness (it copies before anything is written), not the store's code.
+
+A seed where no voter's copy can be forced fails. At the end the run prints how many seeds forced
+a copy whose log held entries past its applied one, and how many held a membership among them.
 
 The forced copy's cases, one per edge case of the recovery's design, are in
 `crates/store/tests/recover.rs`.

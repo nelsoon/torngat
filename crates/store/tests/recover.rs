@@ -234,6 +234,123 @@ async fn a_forced_copy_leads_alone_and_applies_its_tail() {
     assert_eq!((got.revision, got.value.as_slice()), (tail, &b"2"[..]));
     s.shutdown().await.unwrap();
 }
+/// A write the leader acknowledged with the survivor's copy of it, before the survivor learned
+/// that it committed (everything the leader sent after the survivor's answer is lost): the
+/// survivor holds it, has not applied it and does not know it committed. Its forced copy
+/// commits and applies it: an acknowledged write is not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_acknowledged_before_the_survivor_learned_its_commit_is_kept() {
+    let net = TestNet::default();
+    let dirs = dirs();
+    let stores = three(&net, &dirs).await;
+    let (leader, survivor, other) = roles(&stores).await;
+    // The third is cut off: the leader's quorum is itself and the survivor.
+    net.isolate(other);
+    net.cut_after_next_append(leader, survivor);
+    let r = of(&stores, leader)
+        .put(key("acked"), b"1".to_vec(), Precondition::Absent)
+        .await
+        .unwrap();
+    holds(of(&stores, survivor), r).await;
+    stop(&stores).await;
+
+    let copy = copy_of(dirs[survivor as usize - 1].path());
+    let (seen, forced) = force(copy.path(), survivor).await;
+    assert_eq!(
+        seen.last_log.unwrap().index,
+        r,
+        "the survivor holds the write"
+    );
+    assert!(seen.applied.unwrap().index < r, "not applied: {seen:?}");
+    assert!(
+        seen.committed.is_none_or(|c| c.index < r),
+        "its commit not known: {seen:?}"
+    );
+    let s = open_alone(copy.path(), survivor).await;
+    leads_alone(&s, survivor, &forced).await;
+    let got = s.get(&key("acked")).await.unwrap().unwrap();
+    assert_eq!((got.revision, got.value.as_slice()), (r, &b"1"[..]));
+    s.shutdown().await.unwrap();
+}
+
+/// A stop between the forced vote and the forced entry (only the vote written, by hand here):
+/// the copy is refused as moved when forced again with what was read before, with nothing
+/// written. The command throws such a copy away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_between_the_vote_and_the_entry_is_refused_as_moved() {
+    use openraft::storage::RaftLogStorage;
+    let net = TestNet::default();
+    let dirs = dirs();
+    let stores = three(&net, &dirs).await;
+    let (_, survivor, _) = roles(&stores).await;
+    stop(&stores).await;
+    let copy = copy_of(dirs[survivor as usize - 1].path());
+    let seen = summary(copy.path()).await.unwrap();
+    let (last, vote) = (seen.last_log.unwrap(), seen.vote.unwrap());
+
+    let mut log = openraft_log_wal::WalLogStore::<TypeConfig>::open(
+        copy.path().join("log").to_str().unwrap(),
+    )
+    .unwrap();
+    log.save_vote(&openraft::Vote::new_committed(vote.term + 1, survivor))
+        .await
+        .unwrap();
+    let released = log.released();
+    drop(log);
+    let _ = released.await;
+
+    let half = summary(copy.path()).await.unwrap();
+    assert_eq!(
+        half.vote,
+        Some(StoredVote {
+            term: vote.term + 1,
+            node: survivor,
+            committed: true
+        })
+    );
+    assert_eq!(half.last_log, Some(last));
+    let bytes = files(&copy.path().join("log"));
+    let res = force_single_voter(copy.path(), survivor, last, vote).await;
+    assert!(matches!(res, Err(OfflineError::Moved { .. })), "{res:?}");
+    assert_eq!(summary(copy.path()).await.unwrap(), half);
+    assert!(
+        files(&copy.path().join("log")) == bytes,
+        "a refusal wrote to the log"
+    );
+}
+
+/// "Leads at once": the forced copy leads without waiting for an election timeout (here a
+/// minute). openraft elects at once, with no pre-vote, a node whose vote names itself and that
+/// is the only voter of its effective membership (its `is_single_campaigner`): what the forced
+/// vote and entry make. Leader restore (a committed vote of its own makes it elect at start,
+/// on by default) is turned off here, so that this does not depend on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_copy_leads_before_any_election_timeout() {
+    let net = TestNet::default();
+    let dirs = dirs();
+    let stores = three(&net, &dirs).await;
+    let (_, survivor, _) = roles(&stores).await;
+    stop(&stores).await;
+    let copy = copy_of(dirs[survivor as usize - 1].path());
+    let (_, forced) = force(copy.path(), survivor).await;
+    let config = openraft::Config {
+        election_timeout_min: 60_000,
+        election_timeout_max: 61_000,
+        enable_leader_restore: Some(false),
+        ..default_config()
+    };
+    let s = Store::open(copy.path(), survivor, config, NoNetwork)
+        .await
+        .unwrap();
+    s.raft()
+        .wait(Some(Duration::from_secs(15)))
+        .current_leader(survivor, "leads before an election timeout")
+        .await
+        .unwrap();
+    leads_alone(&s, survivor, &forced).await;
+    s.shutdown().await.unwrap();
+}
+
 /// Row 2: the survivor led when the others were lost. Its copy, forced, leads at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forced_former_leader_leads() {

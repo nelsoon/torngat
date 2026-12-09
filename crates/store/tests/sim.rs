@@ -1220,9 +1220,10 @@ async fn membership_step(
 
 // ---------------------------------------------------------------- run + report
 
-/// What a run leaves behind for the determinism measurement.
+/// What a run leaves behind for the determinism measurement and the recovery count.
 #[derive(Debug, Default, Clone)]
 struct Report {
+    recovered: Recovered,
     acked: usize,
     failed: usize,
     unknown: usize,
@@ -1424,6 +1425,7 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
         fin.learners(),
     );
     Report {
+        recovered,
         acked,
         failed,
         unknown,
@@ -1441,20 +1443,20 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
 
 // ---------------------------------------------------------------- recovery after quorum loss
 
-/// What the recovery scenario did, for the seed's summary line.
-#[derive(Debug)]
+/// What the recovery scenario did, for the seed's summary line and the run's count.
+#[derive(Debug, Default, Clone, Copy)]
 #[expect(dead_code, reason = "read through Debug, in the seed's summary line")]
-enum Recovered {
-    /// No voter's copy could be forced: none was a voter in every membership it held, beside
-    /// another voter.
-    Skipped,
-    Forced {
-        survivor: NodeId,
-        /// Its applied index and last log index before it was forced, and the rows it ended with.
-        applied: u64,
-        last: u64,
-        rows: usize,
-    },
+struct Recovered {
+    survivor: NodeId,
+    /// Its applied index, its stored commit index and its last log index before it was forced,
+    /// and the rows it ended with.
+    applied: u64,
+    committed: u64,
+    last: u64,
+    rows: usize,
+    /// How many entries its log held past its applied one, and whether one was a membership.
+    tail: u64,
+    tail_membership: bool,
 }
 
 /// The recovery after the loss of a majority (#234, `torngat_store::force_single_voter`), once
@@ -1464,8 +1466,10 @@ enum Recovered {
 /// forced and started alone, with no network. It must lead at once, the only voter of its
 /// committed membership, and take a write; its state, once it applied its whole log, is checked
 /// against the history ([`check_recovered`], invariants 8 and 9). Then every original directory
-/// must be byte for byte as it was before the copy (10), and every node is started again from it:
-/// the run goes on as before and invariants 1 to 7 are checked on the originals at its end (10).
+/// must be byte for byte as it was before the copy (10: a check of this harness, which copies
+/// before anything writes, not of the store's code), and every node is started again from it:
+/// the run goes on as before and invariants 1 to 7 are checked on the originals at its end. A
+/// seed where no voter's copy can be forced fails.
 async fn recover_one(sim: &Sim, seed: u64, mut rng: SplitMix64) -> Recovered {
     let voters = sim.voters_now();
     let stopped = sim.started();
@@ -1482,7 +1486,7 @@ async fn recover_one(sim: &Sim, seed: u64, mut rng: SplitMix64) -> Recovered {
         .collect();
 
     let first = rng.below(voters.len() as u64) as usize;
-    let mut recovered = Recovered::Skipped;
+    let mut recovered = None;
     for i in 0..voters.len() {
         let id = voters[(first + i) % voters.len()];
         let copy = TempDir::new().unwrap();
@@ -1523,7 +1527,15 @@ async fn recover_one(sim: &Sim, seed: u64, mut rng: SplitMix64) -> Recovered {
         );
         let dump = s.local_dump().unwrap();
         let applied = seen.applied.map_or(0, |a| a.index);
-        check_recovered(seed, &lock(&sim.hist), id, applied, last.index, &dump);
+        let committed = seen.committed.map_or(0, |c| c.index);
+        check_recovered(
+            seed,
+            &lock(&sim.hist),
+            id,
+            applied.max(committed),
+            last.index,
+            &dump,
+        );
         let written = s
             .put(key("recovered"), b"1".to_vec(), Precondition::None)
             .await;
@@ -1533,12 +1545,15 @@ async fn recover_one(sim: &Sim, seed: u64, mut rng: SplitMix64) -> Recovered {
             "the forced copy of {id} took no write: {written:?}"
         );
         s.shutdown().await.unwrap();
-        recovered = Recovered::Forced {
+        recovered = Some(Recovered {
             survivor: id,
             applied,
+            committed,
             last: last.index,
             rows: dump.len(),
-        };
+            tail: seen.tail_len(),
+            tail_membership: seen.memberships.iter().any(|m| m.at > seen.applied),
+        });
         break;
     }
 
@@ -1553,26 +1568,32 @@ async fn recover_one(sim: &Sim, seed: u64, mut rng: SplitMix64) -> Recovered {
     for id in &stopped {
         sim.start_node(*id).await;
     }
-    recovered
+    recovered.unwrap_or_else(|| {
+        panic!(
+            "sim seed {seed}: no voter's copy could be forced (voters {voters:?}): none was a \
+             voter in every membership it held, beside another voter"
+        )
+    })
 }
 
-/// Verifies the state of a survivor's forced copy, once it applied its whole log (`applied` and
-/// `last` are its applied and last log indexes before it was forced), panicking with the seed on
-/// the first violation:
+/// Verifies the state of a survivor's forced copy, once it applied its whole log (`durable` is
+/// the higher of its applied index and its stored commit index before it was forced, `last` its
+/// last log index then), panicking with the seed on the first violation:
 ///
-/// 8. Durability up to the survivor's applied index: for each key, the last acknowledged write at
-///    or below it is there at its revision, or a later write explains the state (a row at a
-///    higher revision, checked by 9; or no row and a delete, acknowledged above it or of unknown
-///    outcome). Not up to its last log index: an entry of its log past its applied one may be
-///    another leader's than the one the cluster committed at that index, so an acknowledged
-///    write there may be missing.
+/// 8. Durability up to `durable`: for each key, the last acknowledged write at or below it is
+///    there at its revision, or a later write explains the state (a row at a higher revision,
+///    checked by 9; or no row and a delete, acknowledged above it and at or below `last`, or of
+///    unknown outcome). Up to the stored commit too: the survivor's log matched the leader's up
+///    to it. Not up to its last log index: an entry of its log past its commit may be another
+///    leader's than the one the cluster committed at that index, so an acknowledged write there
+///    may be missing.
 /// 9. No row that was never written: each row is an acknowledged write at its revision, or one
 ///    of unknown outcome with its value, and no row is above the survivor's last log index.
 fn check_recovered(
     seed: u64,
     hist: &History,
     survivor: NodeId,
-    applied: u64,
+    durable: u64,
     last: u64,
     dump: &Dump,
 ) {
@@ -1608,12 +1629,12 @@ fn check_recovered(
         );
     }
 
-    // 8. Durable up to the applied index.
+    // 8. Durable up to the applied or committed index.
     for (name, ws) in &by_key {
         let Some((r, w)) = ws
             .iter()
             .filter_map(|w| match w.outcome {
-                Outcome::Acked(r) if r <= applied => Some((r, *w)),
+                Outcome::Acked(r) if r <= durable => Some((r, *w)),
                 _ => None,
             })
             .max_by_key(|(r, _)| *r)
@@ -1624,7 +1645,7 @@ fn check_recovered(
             ws.iter().any(|d| {
                 d.value.is_none()
                     && match d.outcome {
-                        Outcome::Acked(dr) => dr > r,
+                        Outcome::Acked(dr) => dr > r && dr <= last,
                         Outcome::Unknown => true,
                         Outcome::Failed => false,
                     }
@@ -1640,7 +1661,7 @@ fn check_recovered(
             seed,
             explained,
             "the forced copy of {survivor} lost {name}: it holds {:?}, the last write acknowledged \
-             at or below its applied index {applied} is {w:?}",
+             at or below its applied or committed index {durable} is {w:?}",
             state.get(name)
         );
     }
@@ -2287,14 +2308,16 @@ fn run_seeds(config: fn() -> Config) {
         .clamp(1, seeds.len().max(1));
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
+    let recovered = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
                 while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let t = Instant::now();
                     match catch_unwind(AssertUnwindSafe(|| run_in_runtime(seed, config))) {
-                        Ok(_) => {
-                            eprintln!("sim seed {seed}: ok in {:.1}s", t.elapsed().as_secs_f64())
+                        Ok(report) => {
+                            eprintln!("sim seed {seed}: ok in {:.1}s", t.elapsed().as_secs_f64());
+                            lock(&recovered).push((seed, report.recovered));
                         }
                         Err(p) => {
                             eprintln!("sim seed {seed}: FAILED: {}", panic_message(&*p));
@@ -2309,6 +2332,25 @@ fn run_seeds(config: fn() -> Config) {
         "sim: {} seeds on {threads} threads in {:.1}s",
         seeds.len(),
         started.elapsed().as_secs_f64()
+    );
+    let mut recovered = recovered
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    recovered.sort_unstable_by_key(|(seed, _)| *seed);
+    let with = |f: fn(&Recovered) -> bool| {
+        recovered
+            .iter()
+            .filter(|(_, r)| f(r))
+            .map(|(seed, _)| *seed)
+            .collect::<Vec<_>>()
+    };
+    let (tail, membership) = (with(|r| r.tail > 0), with(|r| r.tail_membership));
+    eprintln!(
+        "sim: recovery forced on {} seeds, {} with a tail past the applied entry {tail:?}, {} \
+         with a membership in it {membership:?}",
+        recovered.len(),
+        tail.len(),
+        membership.len()
     );
     let mut failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
     failed.sort_unstable();
