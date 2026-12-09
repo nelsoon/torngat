@@ -418,7 +418,7 @@ of the model from day one.
 - The cluster CA's key (`pki/ca.key`) and the platform key (`keys/platform.key`) are on the first controller, and
   on each controller member once it took them. The member asks the leader on its own peer connection
   (`Cluster.TakeControllerKeys`, `crates/peer/src/keys.rs`; the leader's checks in
-  `crates/controller/src/controller_keys.rs`, `Desk` on the peer listener once its services run; the member's side in
+  `crates/controller/src/controller_keys.rs`, `Desk` on the peer listener while its services run; the member's side in
   `crates/controller/src/key_files.rs` and `crates/torngatd/src/promotion.rs`): the node's agent and its control
   connection are not on their path. Once per member record, given by the confirmed leader to a caller the peer gate
   admitted with its pinned key, whose record is its node's current one, a controller's, a `learner` and caught up

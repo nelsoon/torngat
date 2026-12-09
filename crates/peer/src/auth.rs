@@ -14,10 +14,9 @@
 //!    controller (a standby is a learner by design: it never votes nor leads, even if Raft's
 //!    voters list it), and the meeting rule's `Recovered` from such a voter too; a read index
 //!    and the renewal of a peer certificate (`RenewPeer`) from any member (voter or learner); the
-//!    keys a leader needs (`ControllerKeys`) from a member whose record is a controller's (voter
-//!    or learner: the leader's own checks take only a learner). A
-//!    replica that knows no
-//!    voter yet (a learner before its first data) takes an append or a snapshot only from the
+//!    keys a leader needs (`TakeControllerKeys`) only from a learner whose record is a
+//!    controller's (a voter already holds them; the leader checks its record again). A replica
+//!    that knows no voter yet (a learner before its first data) takes an append or a snapshot only from the
 //!    leader its promotion named ([`Bootstrap`]: its id and pinned key);
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
 //!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
@@ -262,7 +261,8 @@ pub(crate) fn may_call(
             | Call::TransferLeader
             | Call::Recovered => standing.voter && member.kind == Kind::Controller,
             Call::ReadIndex | Call::RenewPeer => true,
-            Call::ControllerKeys => member.kind == Kind::Controller,
+            // `learner` is never a voter.
+            Call::ControllerKeys => standing.learner && member.kind == Kind::Controller,
         }
     };
     if allowed {

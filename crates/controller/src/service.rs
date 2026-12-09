@@ -1584,10 +1584,12 @@ mod tests {
 
     /// The cluster keys reach a controller member on its own peer connection, never through the
     /// agent (#144, S1-4; SECURITY-NOTES, **controller keys**): no message of the control
-    /// protocol has a field for them, no call of the `Control` service carries them, and in this
-    /// crate's code only `controller_keys::send` reads the CA's key or encodes the platform key.
-    /// A source check, on the code without its comments: a key reached another way (a renamed
-    /// method, a field named otherwise) would pass it.
+    /// protocol has a field for them, no call of the `Control` service carries them, in this
+    /// crate's code only `controller_keys::send` reads the CA's key or encodes the platform key,
+    /// and in the node's other crates (`torngatd`, the peer transport, the agent) only the backup
+    /// does (`torngatd`'s `backup.rs`, into the backup). A source check, on the code without its
+    /// comments and tests: a key reached another way (a renamed method, a field named otherwise)
+    /// would pass it.
     #[test]
     fn no_control_rpc_carries_the_cluster_keys() {
         let proto = without_comments(include_str!("../../proto/proto/control.proto"));
@@ -1601,29 +1603,47 @@ mod tests {
         }
         let peer = without_comments(include_str!("../../proto/proto/peer.proto"));
         assert!(peer.contains("rpc TakeControllerKeys(ControllerKeysRequest)"));
-        let mut dirs = vec![std::path::PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src"
-        ))];
-        let mut seen = 0;
-        while let Some(dir) = dirs.pop() {
-            for e in std::fs::read_dir(&dir).unwrap() {
-                let p = e.unwrap().path();
-                if p.is_dir() {
-                    dirs.push(p);
-                    continue;
+        // Where the keys are read or encoded, by file: (`.key_pem()`, `platform_key.encode()`).
+        let allowed = std::collections::BTreeMap::from([
+            ("controller/src/controller_keys.rs", (1, 1)),
+            ("torngatd/src/backup.rs", (2, 1)),
+        ]);
+        let crates = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+        let mut found = std::collections::BTreeMap::new();
+        let mut scanned = 0;
+        for krate in ["controller", "torngatd", "peer", "agent"] {
+            let mut dirs = vec![crates.join(krate).join("src")];
+            while let Some(dir) = dirs.pop() {
+                for e in std::fs::read_dir(&dir).unwrap() {
+                    let p = e.unwrap().path();
+                    // Test modules of their own (`src/tests/`, `tests.rs`) are tests.
+                    if p.ends_with("tests") || p.ends_with("tests.rs") {
+                        continue;
+                    }
+                    if p.is_dir() {
+                        dirs.push(p);
+                        continue;
+                    }
+                    if p.extension().is_none_or(|x| x != "rs") {
+                        continue;
+                    }
+                    scanned += 1;
+                    let src = without_comments(&std::fs::read_to_string(&p).unwrap());
+                    // The code before its tests.
+                    let code = src.find("#[cfg(test)]").map_or(src.as_str(), |t| &src[..t]);
+                    let reads = code.matches(".key_pem()").count();
+                    let encodes = code.matches("platform_key.encode()").count();
+                    if (reads, encodes) != (0, 0) {
+                        let rel = p.strip_prefix(crates).unwrap().to_string_lossy();
+                        found.insert(rel.into_owned(), (reads, encodes));
+                    }
                 }
-                let src = without_comments(&std::fs::read_to_string(&p).unwrap());
-                // The code before its tests.
-                let code = src.find("#[cfg(test)]").map_or(src.as_str(), |t| &src[..t]);
-                let reads = code.matches(".key_pem()").count();
-                let encodes = code.matches("platform_key.encode()").count();
-                let want = usize::from(p.ends_with("src/controller_keys.rs"));
-                seen += want;
-                assert_eq!((reads, encodes), (want, want), "{}", p.display());
             }
         }
-        assert_eq!(seen, 1, "controller_keys.rs scanned");
+        let found: std::collections::BTreeMap<&str, _> =
+            found.iter().map(|(f, n)| (f.as_str(), *n)).collect();
+        assert_eq!(found, allowed);
+        assert!(scanned > 50, "{scanned} files scanned");
     }
 
     /// An attempt given back is free again; only the attempt that was taken is given back.

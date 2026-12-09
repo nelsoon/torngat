@@ -253,15 +253,18 @@ fn every_path_of_both_services_is_a_call_and_no_other_is() {
     assert_eq!(rpcs, 9);
 }
 
-/// The keys a leader needs are asked only by a member whose record is a controller's, in this
-/// replica's membership (a voter or a learner: the leader's own checks take only a learner); a
-/// standby, voter or learner, is refused, and so is anyone while this replica knows no voter
-/// (the bootstrap leader included: it sends only appends and snapshots).
+/// The keys a leader needs are asked only by a member whose record is a controller's and that is
+/// a learner in this replica's membership; a controller voter (it holds them already) is refused,
+/// a standby, voter or learner, too, and so is anyone while this replica knows no voter (the
+/// bootstrap leader included: it sends only appends and snapshots).
 #[test]
 fn the_keys_are_asked_only_by_a_controller_member() {
     use Call::ControllerKeys;
-    may_call(&member(1, Kind::Controller), VOTER, None, ControllerKeys).unwrap();
     may_call(&member(3, Kind::Controller), LEARNER, None, ControllerKeys).unwrap();
+    assert_eq!(
+        may_call(&member(1, Kind::Controller), VOTER, None, ControllerKeys),
+        Err(Refusal::NotAllowed)
+    );
     for standing in [VOTER, LEARNER] {
         assert_eq!(
             may_call(&member(2, Kind::Standby), standing, None, ControllerKeys),

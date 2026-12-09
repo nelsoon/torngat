@@ -483,19 +483,21 @@ async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
         assert!(std::time::Instant::now() < deadline, "no Requests stream");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    // (A desk of its own for each attempt: one a minute per member.)
+    // (A desk of its own for each attempt: one a minute per member; open while it answers.)
     let desk = || {
         let desk = torngat_controller::controller_keys::Desk::default();
-        desk.open(e.ctl.clone());
-        desk.giver()
+        let open = desk.open(e.ctl.clone());
+        (desk.giver(), open)
     };
     let node_key = torngat_peer::auth::Caller {
         id: 2,
         spki_sha256: e.identity("c2").await.spki_sha256,
     };
-    let refused = desk()(node_key).await.unwrap_err();
+    let (give, _open) = desk();
+    let refused = give(node_key).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused:?}");
-    let answer = desk()(torngat_peer::auth::Caller {
+    let (give, _open) = desk();
+    let answer = give(torngat_peer::auth::Caller {
         id: 2,
         spki_sha256: member_key,
     })

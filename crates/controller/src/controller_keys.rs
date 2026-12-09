@@ -9,9 +9,10 @@
 //! here, without anything secret:
 //! 1. the peer gate authenticated a current controller member presenting its pinned key
 //!    (`torngat_peer::auth`: its peer certificate valid, for the key pinned for its member id, its
-//!    record not removed and a controller's, in this replica's membership): the caller is that
-//!    member id and that key, never a name or a key from the request;
-//! 2. it made no attempt in the last minute (counted before anything else, refused or not);
+//!    record not removed and a controller's, a learner in this replica's membership): the caller
+//!    is that member id and that key, never a name or a key from the request;
+//! 2. this controller holds the cluster CA (else refused, the attempt not counted), and that member
+//!    made no attempt in the last minute (counted before anything else, refused or not);
 //! 3. this controller is the confirmed leader (`Store::confirm_leader`);
 //! 4. the caller's member record is the current record of its node, a controller's, `learner` (so
 //!    not removed), and caught up: the leader's own Raft metrics (`Store::group`) say it matched the
@@ -354,11 +355,7 @@ pub async fn clear(ctl: &Controller, caller: &Caller) -> Result<Cleared, NotGive
 /// the keys (its envelope is the peer listener's). A record that changed since it was cleared, or
 /// was given them meanwhile, is refused here and nothing is sent.
 pub async fn send(ctl: &Controller, cleared: Cleared) -> Result<ControllerKeysReply, NotGiven> {
-    let ca = ctl.ca.as_ref().ok_or_else(|| {
-        NotGiven::Failed(Status::unimplemented(
-            "this controller does not hold the cluster CA",
-        ))
-    })?;
+    let ca = ctl.ca.as_ref().ok_or_else(no_ca)?;
     match torngat_members::mark_keys_sent(&ctl.store, cleared.id, OffsetDateTime::now_utc()).await {
         Ok(_) => {}
         Err(MemberError::KeysSent(_)) => return Err(Refusal::AlreadyGiven.into()),
@@ -379,9 +376,17 @@ pub async fn send(ctl: &Controller, cleared: Cleared) -> Result<ControllerKeysRe
     })
 }
 
-/// `Cluster.TakeControllerKeys` for `caller`, which the peer gate admitted (check 1): its attempt
-/// counted in `attempts` (check 2), then [`clear`] and [`send`]. A refusal is logged here with its
-/// reason.
+/// A controller without the cluster CA has no keys to give.
+fn no_ca() -> NotGiven {
+    NotGiven::Failed(Status::unimplemented(
+        "this controller does not hold the cluster CA",
+    ))
+}
+
+/// `Cluster.TakeControllerKeys` for `caller`, which the peer gate admitted (check 1): on a
+/// controller that holds the CA (else refused before anything, the attempt not counted), its
+/// attempt counted in `attempts` (check 2), then [`clear`] and [`send`]. A refusal is logged here
+/// with its reason.
 pub(crate) async fn give(
     ctl: &Controller,
     attempts: &RenewalLimit<NodeId>,
@@ -389,6 +394,9 @@ pub(crate) async fn give(
 ) -> Result<ControllerKeysReply, Status> {
     let member = caller.id;
     let given = async {
+        if ctl.ca.is_none() {
+            return Err(no_ca());
+        }
         if !attempts.allow(&member, Instant::now()) {
             return Err(Refusal::TooSoon.into());
         }
@@ -415,19 +423,38 @@ pub(crate) async fn give(
 }
 
 /// The leader's side of `Cluster.TakeControllerKeys` on a controller that holds the keys: the
-/// controller whose services run (set once they started), and each member's attempts. Its
+/// controller whose services run (from their start until they stop, [`DeskOpen`]), and each
+/// member's attempts. Its
 /// [`Desk::giver`] goes on the peer listener, which runs for the whole life of the process, before
-/// the services start too.
+/// the services start and after they stop too.
 #[derive(Debug, Clone, Default)]
 pub struct Desk {
     ctl: Arc<RwLock<Option<Controller>>>,
     attempts: Arc<RenewalLimit<NodeId>>,
 }
 
+/// A [`Desk`] answering with a controller, until this is dropped: held with the services that
+/// controller's are, so that a controller whose services stopped is never reached.
+#[derive(Debug)]
+#[must_use = "the desk closes when this is dropped"]
+pub struct DeskOpen(Desk);
+
+impl Drop for DeskOpen {
+    fn drop(&mut self) {
+        self.0.set(None);
+    }
+}
+
 impl Desk {
-    /// Answers with `ctl` (its services run: its node index and the nodes' `Requests` streams).
-    pub fn open(&self, ctl: Controller) {
-        *self.ctl.write().unwrap_or_else(PoisonError::into_inner) = Some(ctl);
+    /// Answers with `ctl` (its services run: its node index and the nodes' `Requests` streams),
+    /// until the returned value is dropped.
+    pub fn open(&self, ctl: Controller) -> DeskOpen {
+        self.set(Some(ctl));
+        DeskOpen(self.clone())
+    }
+
+    fn set(&self, ctl: Option<Controller>) {
+        *self.ctl.write().unwrap_or_else(PoisonError::into_inner) = ctl;
     }
 
     /// What the peer listener calls: [`give`] with the open controller; refused (`UNAVAILABLE`,
@@ -546,7 +573,7 @@ mod tests {
     use torngat_api::node::BootReason;
     use torngat_attest::testing::{BOOT_LOG, SoftAk, policy_of};
     use torngat_pki::Ca;
-    use torngat_proto::v1::{BootQuote, Failed, NodeAnswer, node_answer, node_request};
+    use torngat_proto::v1::{BootQuote, Failed, node_answer};
     use torngat_store::testnet::TestNet;
     use torngat_store::{Node, Precondition, Store, default_config};
 
@@ -734,8 +761,7 @@ mod tests {
         }
     }
 
-    /// Plays `c2` on its `Requests` link: at each boot proof request, `before` runs first (what changes
-    /// while the proof is in flight), then `answer` answers it. The number of requests it got.
+    /// Plays `c2` on its `Requests` link ([`Links::answer_proofs`](crate::links::Links::answer_proofs)).
     fn serve<F, Fut>(
         ctl: &Controller,
         before: F,
@@ -745,25 +771,7 @@ mod tests {
         F: Fn() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send,
     {
-        let asked = Arc::new(AtomicUsize::new(0));
-        let (opened, mut rx) = ctl.links.open(&c2());
-        let count = asked.clone();
-        tokio::spawn(async move {
-            while let Some(r) = rx.recv().await {
-                let Some(node_request::Request::ProveBoot(p)) = r.request else {
-                    continue;
-                };
-                count.fetch_add(1, Ordering::SeqCst);
-                before().await;
-                if let Some(a) = answer(p.nonce) {
-                    opened.answer(NodeAnswer {
-                        id: r.id,
-                        answer: Some(a),
-                    });
-                }
-            }
-        });
-        asked
+        ctl.links.answer_proofs(&c2(), before, answer)
     }
 
     /// `c2` answering with a passing proof, nothing changed meanwhile.
@@ -886,6 +894,43 @@ mod tests {
         let later = std::time::Instant::now() + crate::service::RENEWAL_INTERVAL;
         assert!(limit.allow(&2, later));
         check_given(&f, pull(&f.ctl).await.unwrap());
+    }
+
+    /// A controller without the cluster CA has no keys to give: refused before anything, nothing
+    /// asked of the node, nothing marked (a mark would use the record up for keys never sent), and
+    /// the member's attempt not counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_controller_without_the_ca_refuses_before_the_proof() {
+        let f = fixture().await;
+        let without = Controller::new(f.ctl.store.clone(), f.platform.clone());
+        let asked = serve(&without, || async {}, quoting(f.ak.clone()));
+        let limit = RenewalLimit::default();
+        let s = give(&without, &limit, &me()).await.expect_err("refused");
+        assert_eq!(s.code(), tonic::Code::Unimplemented, "{s:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        unmarked(&f).await;
+        assert!(limit.allow(&2, std::time::Instant::now()), "not counted");
+    }
+
+    /// The desk answers with the controller it was opened with only while the value `open` returns
+    /// is held (as the services hold it while they run): before, and once it is dropped,
+    /// `UNAVAILABLE`, with nothing checked or counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_desk_answers_only_while_the_services_run() {
+        let f = fixture().await;
+        let asked = serve_well(&f);
+        let desk = Desk::default();
+        let give = desk.giver();
+        let closed = |r: Result<ControllerKeysReply, Status>| {
+            let s = r.expect_err("closed");
+            assert_eq!(s.code(), tonic::Code::Unavailable, "{s:?}");
+        };
+        closed(give(me()).await);
+        let open = desk.open(f.ctl.clone());
+        check_given(&f, give(me()).await.unwrap());
+        drop(open);
+        closed(give(me()).await);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     /// Check 3: on a replica that does not lead (the learner's), refused; on the leader whose first
