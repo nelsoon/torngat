@@ -256,6 +256,10 @@ impl Runtime for FakeRuntime {
 /// Why a node without the `compute` role does nothing with guests.
 pub const NO_COMPUTE: &str = "this node does not have the compute role";
 
+/// Why a node whose `compute` is being removed (its roles no longer hold it, instances remain)
+/// starts no instance.
+pub const COMPUTE_BEING_REMOVED: &str = "not started: this node's compute role is being removed";
+
 /// The runtime of a node by its roles ([`crate::roles`]): `None` on a node that constructs no guest
 /// path (no `compute` and no instance of its own). It runs nothing, lists nothing, stops nothing,
 /// keeps no instance and refuses every console; the agent does not reconcile instances with it

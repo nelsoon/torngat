@@ -39,7 +39,8 @@ node; without them no update can be made.
   `this controller sends no roles: update the controllers`): it manages the instances it has, also after a restart,
   but takes no new ones once its last instance is gone, until its controller is updated.
 - A node of the previous version under an updated controller works as before.
-- Taking `compute` away never stops an instance: the node keeps the instance side until its last instance is gone.
+- Taking `compute` away never stops an instance: the node keeps the instance side until its last instance is gone,
+  and meanwhile starts none.
 - Going back to the previous version: nothing to undo (`roles.json` is ignored by it).
 
 ## Nodes follow the controller that leads
