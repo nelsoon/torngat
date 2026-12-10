@@ -53,13 +53,28 @@ while IFS= read -r -d '' r; do
   while [[ $d == */* ]]; do d=${d%/*}; dirs[$d]=1; done
 done <"$tmp/index"
 attributes=$(git rev-parse --git-path info/attributes)
+settings='^(core\.(autocrlf|eol)|filter\.)'
+: >"$tmp/attr"
+[[ ! -e $attributes ]] || cat -- "$attributes" >"$tmp/attr"
+git config --get-regexp "$settings" >"$tmp/config" || (($? == 1)) # 1: none set
 {
+  cat -- "$tmp/inputs"
   printf '\0attributes\0'
-  [[ ! -e $attributes ]] || cat -- "$attributes"
+  cat -- "$tmp/attr"
   printf '\0config\0'
-  git config --get-regexp '^(core\.(autocrlf|eol)|filter\.)' || (($? == 1)) # 1: none set
-} >>"$tmp/inputs"
-inputs=$(sha256sum <"$tmp/inputs" | cut -c1-64)
+  cat -- "$tmp/config"
+} >"$tmp/all"
+inputs=$(sha256sum <"$tmp/all" | cut -c1-64)
+
+# For the log, to see which part moved: the hash of each part of the inputs, and where each setting
+# in it comes from. Only keys the pattern above matches are ever printed, never http.*.extraheader,
+# which holds the checkout's token.
+parts() {
+  local f h=()
+  for f in inputs attr config; do h+=("$(sha256sum <"$tmp/$f" | cut -c1-16)"); done
+  echo "ci-mtimes: inputs ${inputs:0:16}: symlinks and attributes records ${h[0]}, info/attributes ${h[1]}, settings ${h[2]}"
+  git config --show-origin --get-regexp "$settings" | sed 's/^/ci-mtimes: setting /' || (($? == 1))
+}
 
 save() {
   local now p r
@@ -77,6 +92,7 @@ save() {
     for p in "${!dirs[@]}"; do [[ -z ${mt[$p]-} ]] || printf 'dir - %s\t%s\0' "${mt[$p]}" "$p"; done
   } >"$manifest.new"
   mv -f -- "$manifest.new" "$manifest"
+  parts
   echo "ci-mtimes: recorded ${#cur[@]} tracked paths and ${#dirs[@]} directories"
 }
 
@@ -84,6 +100,7 @@ restore() {
   local r p meta stamp='' saved='' now n=0 kept=0 fresh=()
   # man[path] = "mode blob" of a file, mdir[path] = 1 for a directory; mt[path] = its mtime.
   declare -A man=() mdir=() mt=() moved=()
+  parts
   unusable() { echo "ci-mtimes: $1: no mtime changed (the workspace crates build cold)"; }
   [[ -f $manifest && -r $manifest ]] || { unusable "no readable manifest"; return 0; }
   while IFS= read -r -d '' r || { [[ -z $r ]] || { unusable "damaged manifest (cut)"; return 0; }; false; }; do
