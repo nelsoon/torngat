@@ -522,6 +522,16 @@ fn agent(
 }
 
 /// The list the node keeps in `dir`, as addresses.
+/// The node's fence, once kept. The list is kept as its message comes, the fence once the node
+/// acted on the comparison: it can come after the list (#261).
+async fn kept_fence(dir: &std::path::Path) -> torngat_agent::controllers::Fence {
+    until("the fence kept", Duration::from_secs(10), || async {
+        torngat_agent::controllers::read_fence(dir).is_some()
+    })
+    .await;
+    torngat_agent::controllers::read_fence(dir).unwrap()
+}
+
 fn kept_list(dir: &std::path::Path) -> Vec<SocketAddr> {
     torngat_agent::controllers::read_list(dir, true)
 }
@@ -886,7 +896,7 @@ async fn a_restored_controller_becomes_the_whole_list() {
         kept_list(dir.path()).len() == 3
     })
     .await;
-    let old = torngat_agent::controllers::read_fence(dir.path()).unwrap();
+    let old = kept_fence(dir.path()).await;
     a.abort();
     let _ = a.await;
     // What the restored store has of the node, as the backup had it.
@@ -1143,7 +1153,7 @@ async fn a_controller_built_earlier_serves_a_node_after_one_built_later() {
     })
     .await;
     let later = (1..=3).find(|id| *id != earlier).unwrap();
-    let before = torngat_agent::controllers::read_fence(dir.path()).unwrap();
+    let before = kept_fence(dir.path()).await;
     // Quiet: nothing written from here on but what the test writes.
     three.stop_schedulers();
     // Writes no index watches: they raise only the applied index.
@@ -1672,10 +1682,22 @@ async fn a_comparison_cut_by_a_leader_change_stops_nothing() {
     synced.apply(put).unwrap();
     let new = (1..=3).find(|id| *id != old).unwrap();
     hand_to(&three, new).await;
+    let deposed = || async { !three.member(old).store.believes_leader() };
     until(
         "the old leader knows it does not lead",
         Duration::from_secs(20),
-        || async { !three.member(old).store.believes_leader() },
+        deposed,
+    )
+    .await;
+    // And stays deposed: cut from the others, it cannot be elected again. A leader whose transfer
+    // is not taken over within an election timeout steps down and starts an election of its own
+    // (openraft), which on a slow runner it can win after the next leader took over: then it leads
+    // again, and its answer goes on (CI: the whole answer, or its `Compared`).
+    three.net.isolate(old);
+    until(
+        "the old leader is cut off deposed",
+        Duration::from_secs(20),
+        deposed,
     )
     .await;
     let mut taken = 1;
@@ -1704,9 +1726,10 @@ async fn a_comparison_cut_by_a_leader_change_stops_nothing() {
     );
     assert!(taken < MANY, "{taken} of {MANY} sent: nothing was cut");
     assert_eq!(synced.lists(), None, "the handlers get nothing from it");
-    // The next leader's comparison is complete.
+    // The next leader's comparison is complete (`new`, or the other one if it took over since).
+    let next = three.leader_id_but(&[old]).await;
     let mut c = connector
-        .at(&three.front(new).to_string())
+        .at(&three.front(next).to_string())
         .connect()
         .await
         .unwrap();
