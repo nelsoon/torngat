@@ -688,7 +688,8 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             // within its retry hint, before the other candidates (the old leader among them).
             if refused.is_none()
                 && let Err(AgentError::Rpc(s)) = &ended.result
-                && let Some(wait) = round.retry_hinted(&addr, s, std::time::Instant::now())
+                && let Some(wait) =
+                    round.retry_hinted(&addr, s, std::time::Instant::now(), backoff::spread_seed())
             {
                 tracing::info!(controller = %addr, ?wait,
                     "the leader a hint named cannot serve yet: it is dialed again");

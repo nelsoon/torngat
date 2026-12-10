@@ -155,8 +155,8 @@ pub fn start_of(name: &str, n: usize) -> usize {
     (h % n as u64) as usize
 }
 
-/// The first wait before a hinted leader that is not ready yet is dialed again; each next one is
-/// twice the last ([`Round::retry_hinted`]).
+/// The first wait before a hinted leader that is not ready yet is dialed again, before its spread;
+/// each next one is twice the last ([`Round::retry_hinted`]).
 pub const HINTED_FIRST_WAIT: Duration = Duration::from_millis(500);
 
 /// The longest a round keeps dialing a hinted leader that is not ready yet, whatever its retry
@@ -178,7 +178,7 @@ struct Hinted {
     addr: String,
     /// Dialed again until then: set at its first answer that it is not ready.
     until: Option<Instant>,
-    /// The wait before it is dialed again next.
+    /// The wait before it is dialed again next, before its spread.
     wait: Duration,
 }
 
@@ -239,13 +239,16 @@ impl Round {
     /// and says that it cannot serve yet (`UNAVAILABLE` with a retry hint, not the refusal of a
     /// controller that does not lead: a leader whose index is not ready just after it took over),
     /// it is dialed again next, after the wait returned. The waits start at [`HINTED_FIRST_WAIT`]
-    /// and double, within its retry hint from its first such answer, at most
+    /// and double, each spread by `random` over its upper half (`[w/2, w)`, as
+    /// [`crate::backoff::phase`]: nodes a leader change sent to one controller do not all dial it
+    /// again at once), within its retry hint from its first such answer, at most
     /// [`HINTED_RETRY_MAX`]; then (`None`) the round goes on, as for any other answer.
     pub fn retry_hinted(
         &mut self,
         addr: &str,
         status: &tonic::Status,
         now: Instant,
+        random: u64,
     ) -> Option<Duration> {
         let h = self.hinted.as_mut().filter(|h| h.addr == addr)?;
         let md = status.metadata();
@@ -257,11 +260,12 @@ impl Round {
             .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
             .map(Duration::from_millis)?;
         let until = *h.until.get_or_insert(now + hint.min(HINTED_RETRY_MAX));
-        let wait = h.wait;
+        let half = h.wait / 2;
+        let wait = half + crate::backoff::phase(h.wait - half, random);
         if now + wait > until {
             return None;
         }
-        h.wait = wait.saturating_mul(2);
+        h.wait = h.wait.saturating_mul(2);
         self.queue.push_front(h.addr.clone());
         Some(wait)
     }
