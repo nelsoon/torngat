@@ -60,7 +60,7 @@ struct Inner {
     /// Directed links to cut once the next append that carries entries is answered on them
     /// ([`TestNet::cut_after_next_append`]).
     cut_after_append: BTreeSet<(NodeId, NodeId)>,
-    /// Directed links to cut once the next vote request is handled on them
+    /// Directed links to cut as the next vote request goes out on them, that request let through
     /// ([`TestNet::cut_after_next_vote`]).
     cut_after_vote: BTreeSet<(NodeId, NodeId)>,
     faults: Option<Faults>,
@@ -139,10 +139,11 @@ impl TestNet {
         self.lock().cut_after_append.insert((from, to));
     }
 
-    /// Cuts the direction from `from` to `to` (as [`Self::cut`]) as soon as `to` has handled
-    /// the next vote request from `from` (not a pre-vote): `to` has seen `from` campaign, and
-    /// nothing `from` sends afterwards reaches it, `from`'s appends as the leader included. The
-    /// answer still reaches `from`.
+    /// Cuts the direction from `from` to `to` (as [`Self::cut`]) as the next vote request from
+    /// `from` (not a pre-vote) goes out, that request let through: `to` sees `from` campaign, and
+    /// nothing `from` sends from then on reaches it, `from`'s appends as the leader included, even
+    /// those sent while `to` still handles the vote. The answer still reaches `from` (it goes
+    /// from `to` to `from`, which stays open).
     pub fn cut_after_next_vote(&self, from: NodeId, to: NodeId) {
         self.lock().cut_after_vote.insert((from, to));
     }
@@ -344,13 +345,13 @@ impl RaftNetworkV2<TypeConfig> for Conn {
         _o: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RpcError> {
         let raft = self.net.vote_request(self.from, self.to).await?;
-        let res = raft.vote(rpc).await.map_err(unreachable)?;
         {
             let mut g = self.net.lock();
             if g.cut_after_vote.remove(&(self.from, self.to)) {
                 g.cut.insert((self.from, self.to));
             }
         }
+        let res = raft.vote(rpc).await.map_err(unreachable)?;
         self.net.respond(self.from, self.to).await?;
         Ok(res)
     }
