@@ -5,10 +5,14 @@
 //!    keeps it) is a peer certificate (the listener's TLS checked its chain to the cluster CA, its
 //!    validity then and the peer profile; [`torngat_pki::member::peer_name`] again here);
 //! 2. it is valid now, on this replica's clock;
-//! 3. the member it names has a record here, which is not removed (a distinct refusal);
+//! 3. the member it names has a record here, which is not removed;
 //! 4. its key is the one pinned for that member (`platform/raft/peerkeys/<id>`, its own peer key,
 //!    never its node key; constant-time comparison of the hashes): a member without a pin is
-//!    refused as one that presents another key;
+//!    refused as one that presents another key. The refusal as removed (a distinct one) is only
+//!    for a key pinned for one of the node's removed records (its membership ended, or an
+//!    earlier one a renewal ended): any other key of a node whose record here is removed is
+//!    refused as another key, so that a leader whose records lag never tells a live member that
+//!    it was removed;
 //! 5. that member is in this replica's Raft membership with the role the call needs: a vote, a
 //!    pre-vote, an append, a snapshot or a leader hand-over from a voter whose record says
 //!    controller (a standby is a learner by design: it never votes nor leads, even if Raft's
@@ -415,8 +419,17 @@ impl Authority {
         if let Some(m) = record {
             *who = Who::Member(m.id);
         }
+        // Refused as removed only for a key pinned for one of the node's removed records: a removal
+        // of the caller's own key, which no later record undoes, so that its replica may keep it
+        // for good (#144 step 1, S1-6b, B1). A leader whose records lag (they hold the node's
+        // earlier, removed record, not yet the one the caller is a member under) refuses another
+        // key as another key.
         if record.is_some_and(|m| m.removed) {
-            return Err(Refusal::Removed);
+            return Err(if records.removed_with_key(&node, &spki) {
+                Refusal::Removed
+            } else {
+                Refusal::KeyChanged
+            });
         }
         // One reading of Raft's membership: the record's standing (none without a record, where
         // only the bootstrap leader can be taken) and whether any voter is known.
@@ -431,6 +444,12 @@ impl Authority {
                 .ok_or(Refusal::NotMember)?,
         };
         if !torngat_pki::digest_eq(&spki, &member.spki_sha256) {
+            // The key of an earlier membership of this node, which ended (a renewal made it a
+            // new member under a key of its own): refused as removed, the refusal that tells its
+            // replica its end for good (#144 step 1, S1-6b: its leave guard's evidence).
+            if records.removed_with_key(&node, &spki) {
+                return Err(Refusal::Removed);
+            }
             return Err(Refusal::KeyChanged);
         }
         may_call(member, standing, bootstrap, call)?;

@@ -522,6 +522,10 @@ impl Store {
     /// leaves the first committed); [`StoreError::Unavailable`] when it did not answer in time (it
     /// may still be committed); [`StoreError::Raft`] for a change Raft refuses (no voter, a voter
     /// that is not a learner, a change in progress).
+    ///
+    /// A production caller must never take out a voter whose member record is current: a member's
+    /// leave guard takes a voter it saw that is no longer one as the evidence that its membership
+    /// ended, kept for good (`torngatd`'s `meeting::Seen`, #144 S1-6b). Today only tests call it.
     pub async fn change_voters_if(
         &self,
         voters: std::collections::BTreeSet<NodeId>,

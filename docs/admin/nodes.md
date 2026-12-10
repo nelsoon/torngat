@@ -253,7 +253,13 @@ Its files are in `/var/lib/torngat-controller`; the agent never opens them.
   place, `new-recovery-code`, `set-admin-key`), stop both: `systemctl stop torngatd torngat-controller`.
 - Logs: `journalctl -u torngatd -u torngat-controller`.
 - When the node's membership ends, the agent stops the controller program and has its directory emptied by
-  `torngat-controller-wipe@.service`, as the controller's user.
+  `torngat-controller-wipe.service`, as the controller's user. The controller program keeps its own copy of the
+  membership in `/var/lib/torngat-controller/member/membership.json`; the directory is emptied only once that copy
+  records why the membership ended (the store removed it, the leading controller refused it as removed, or a
+  recovered controller was answered). A membership that ended otherwise (no controller reachable: after
+  `recover-store` on another controller, or on a node whose copy of the store cannot start) stays until you run
+  `torngatd member reset` on the node ([troubleshooting](troubleshooting.md)).
+- When the agent is stopped or restarting, the controller program runs on from its copy of the membership.
 
 ## Standby controllers
 
@@ -272,8 +278,8 @@ torngat node set-roles n2 compute                                           # ta
 What happens then, by itself, within seconds once the node is connected:
 
 1. The controller tells the node that it is a member, with the controller's identity and peer address.
-2. The node makes a key of its own for its membership (its member key, `/var/lib/torngat-controller/member/peer.key`, which it
-   keeps), asks the controller for a member certificate for that key (the controller then accepts no other key for
+2. The node makes a key of its own for its membership (its member key,
+   `/var/lib/torngat-controller/member/peer-<number>.key`, one for each membership, removed when it ends), asks the controller for a member certificate for that key (the controller then accepts no other key for
    this membership; valid 30 days, renewed after 20), makes an empty copy of the store, and restarts `torngatd` once (its instances keep running: they are units of their own). From then on
    it listens on its peer address.
 3. The controller adds it to the store's group as a member without a vote: the node receives a copy of the whole

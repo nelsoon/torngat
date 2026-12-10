@@ -70,7 +70,7 @@ and join endpoints now run in the controller program, `torngat-controller.servic
   No migration: install a cluster afresh with this version.
 - Logs: the controller's are in `journalctl -u torngat-controller`, the agent's in `journalctl -u torngatd`.
 - Commands run with the controller stopped (`torngatd member reset`, `recover-store`, `restore`, `new-recovery-code`,
-  `set-admin-key`, `backup`): stop both, `systemctl stop torngatd torngat-controller`, then `systemctl start torngatd`
+  `set-admin-key`): stop both, `systemctl stop torngatd torngat-controller`, then `systemctl start torngatd`
   after (it starts the controller program). In this version they still run as root, and the files they write in
   `/var/lib/torngat-controller` are root's: the controller program cannot read them until a later version gives them
   back to its user.
@@ -85,6 +85,21 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - The controller program is started again 2 seconds after any failure, without a limit.
 - A host update's trial boot is marked good on a member of the store only when the controller program has also run
   without restarting for 30 seconds.
+- The controller program keeps its own copy of the node's membership (`member/membership.json`) and runs on it while
+  `torngatd` is stopped or restarting.
+- A member told to leave whose copy of the store has had no leader for a minute no longer leaves by itself: it leaves
+  once the store, or the leading controller, says that it was removed. Otherwise (after `recover-store` on another
+  controller, a member removed while it was stopped, or a node whose copy of the store cannot start) run
+  `torngatd member reset` on it: until then it keeps its copy of the store, and a former controller also the keys a
+  leading controller holds. With those keys anyone can sign certificates for the cluster and read the secrets made
+  from the platform key, and removing the node does not revoke them: when you remove a controller that is
+  decommissioned, stolen or no longer trusted, run `torngatd member reset` on it at once; if its disk cannot be
+  trusted, treat the cluster's CA as exposed.
+- Each membership has a member key of its own (`member/peer-<number>.key`), removed when the membership ends.
+  **Breaking:** the member key of the previous version (`member/peer.key`) is not read: install the cluster afresh
+  with this version (no migration).
+- The controller program and the agent of the previous version refuse each other (a new local protocol number):
+  update both together, as the host image and the platform extension do.
 
 ## A node runs instances only with compute (breaking)
 

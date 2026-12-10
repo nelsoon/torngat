@@ -436,7 +436,7 @@ of the model from day one.
   peer address; or leave, once its records are all removed.
 - Members of the store's Raft group (controllers and standbys) get member certificates from the
   cluster CA, for 30 days each: a peer certificate `<node>.peer.torngat` (server and client
-  authentication, for the member's own key, `member/peer.key`, a file key the controller side
+  authentication, for the member's own key, `member/peer-<id>.key`, a file key the controller side
   makes: `crates/torngatd/src/member_key.rs`), and `<node>.controller.torngat` and
   `api.torngat` (server authentication only, keys of their own). Node certificates stay client
   authentication only. Members speak TLS 1.3 to each other; the dialer checks the exact peer name
@@ -514,7 +514,7 @@ of the model from day one.
   it. In `torngatd` (`crates/torngatd/src/member.rs`, `torngat_peer::Wired`) a member opens its
   store with this transport as its Raft network and its own records as the dialer's and the
   listener's member list, and listens on its recorded peer address (the controller's once it has one). Its
-  peer certificate is its member key's (`member/peer.key`, kept through a join cut short, removed by a leave and by `member reset`): a
+  peer certificate is its member key's (`member/peer-<id>.key`, one per member id, removed with the member directory by every wipe and by `member reset`): a
   controller (the first, or a voter) signs its own with the CA it holds, a member that does not vote asks the
   controller for its first one (`IssueMemberCertificates`); both renew it after two thirds of its life, the one
   that does not vote on its peer connection to the leader (`Cluster.RenewPeer`).
@@ -608,7 +608,8 @@ One executable, two programs:
   certificate is issued for that key. The leader pins the key's hash for the member once, at
   the first issuance, and serves later requests for that member only for the pinned key.
   Renewals go over the member's own peer connection, not through the agent. Done in S1-3 on
-  the single process; since S1-6 the key is `member/peer.key` in the controller's directory.
+  the single process; since S1-6 the key is in the controller's directory, and since S1-6b one per member id
+  (`member/peer-<id>.key`).
 - The cluster keys (CA key and platform key) reach a new controller over its own peer
   connection to the leader, with the conditions of today, two of them
   reworded: the caller is a current controller member presenting its pinned key, and its node's
@@ -619,7 +620,7 @@ One executable, two programs:
   still runs in the node's one process.
 - Where S1-6 stands (its first part, S1-6a): the programs are split, and the controller program
   runs as its user with its units (`torngat-controller.service`, and
-  `torngat-controller-wipe@.service`, which empties its directory as that user). The agent
+  `torngat-controller-wipe.service`, which empties its directory as that user). The agent
   (`crates/torngatd/src/agent_side.rs`) never opens that directory; it decides from `node.json`,
   as the single process did, when the program starts, stops and is restarted, and when the wipe
   unit runs (only with the program stopped and no member section). The program
@@ -628,9 +629,17 @@ One executable, two programs:
   for the section's id. The program keeps the membership of its first `hello` and ends with a
   failure when a later one names another (its unit starts it again); the agent switches the node
   to the controller's role on the program's `keys_held`, from a fresh report. A node without the
-  controller's user (an older base image) runs its agent alone. Still to come: the wipe on the
-  program's own evidence and the CA pinned across restarts (S1-6b), the offline commands' halves
-  as the controller user (S1-7).
+  controller's user (an older base image) runs its agent alone.
+- Where S1-6 stands (S1-6b): the program keeps its own copy of its membership
+  (`member/membership.json`, `crates/torngatd/src/kept.rs`: versioned, the CA pinned in it), made
+  from its first `hello`; started again while the agent is away it runs on that copy, and checks
+  the copy against the agent's next `hello`. Before it tells the agent that its membership may end
+  (`leave_allowed`) or answers `left`, it records its evidence in the copy: its replica's records,
+  the leader's refusal of it as removed, or its answer `left`; time without a leader is no
+  evidence (owner's decision Q6 a). The wipe unit empties the directory only with that record, or
+  with no copy and no store (the program never ran there), and removes the copy last. The member
+  key is one per member id, removed with the member directory by every wipe. Still to come: the
+  offline commands' halves as the controller user (S1-7).
 - A node learns its roles from the controller. The paths that run guests start only on a node
   with the compute role, or while instances of its own remain (see the node's
   roles under Components).

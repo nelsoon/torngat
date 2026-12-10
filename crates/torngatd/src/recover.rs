@@ -531,11 +531,14 @@ impl Probed {
 }
 
 /// This controller's peer certificate for the probe, as `run` makes it (from the CA it holds, for
-/// its member key, `member/peer.key`), and the CA's certificate. `Err` says why the probe cannot be
-/// made.
+/// its member key, `member/peer-<id>.key`), and the CA's certificate. `Err` says why the probe
+/// cannot be made.
 async fn probe_cert(data: &Path, cfg: &NodeConfig, ca: Ca) -> Res<(Arc<PeerCert>, Vec<u8>)> {
     let ca_der = ca.cert_der().to_vec();
-    let key = crate::member_key::MemberKey::load(data)?;
+    let id = member::of(cfg)?
+        .ok_or("this controller has no member section")?
+        .id;
+    let key = crate::member_key::MemberKey::load(data, id)?;
     let issuer = member::Issuer::Ca(Arc::new(ca), cfg.name.clone());
     let (cert, _) = member::peer_cert(&issuer, &key).await?;
     Ok((cert, ca_der))
@@ -888,7 +891,7 @@ async fn recover_with(
     };
     match read_state(data, &m)? {
         Some(State::Swap { aside, forced, .. }) => {
-            let to = finish_swap(data, &aside)?;
+            let to = finish_swap(data, &aside, m.id)?;
             println!(
                 "The recovery cut short was finished: this controller's store is the recovered \
                  one (forced entry {}-{}-{}); the store before it is set aside in {}. Start \
@@ -925,7 +928,7 @@ async fn recover_with(
     let copy = copy_store(data)?;
     match recover_copy(node, data, &cfg, &m, &asked, &mut answer, &copy).await {
         Ok(done) => {
-            let to = finish_swap(data, &done.aside)?;
+            let to = finish_swap(data, &done.aside, m.id)?;
             print_done(&cfg.name, &m, &asked, &done, &to);
             Ok(())
         }
@@ -1349,7 +1352,7 @@ async fn fix_up(
 /// `replaced/<aside>/` (those still there), the copy renamed `store/`, the member key copied back
 /// (written whole and synced, the original left as it was), `recover.json` removed, each step
 /// synced. Where the original is.
-fn finish_swap(data: &Path, aside: &str) -> Res<PathBuf> {
+fn finish_swap(data: &Path, aside: &str, id: torngat_store::NodeId) -> Res<PathBuf> {
     let to = data.join(replaced::DIR).join(aside);
     let copy = data.join(COPY);
     let store = member::store_dir(data);
@@ -1375,10 +1378,10 @@ fn finish_swap(data: &Path, aside: &str) -> Res<PathBuf> {
         .into());
     }
     // The same member goes on under the same pin: its key, not a new one.
-    let key = crate::member_key::path(data);
+    let key = crate::member_key::path(data, id);
     let kept = to
         .join(member::MEMBER_DIR)
-        .join(crate::member_key::KEY_FILE);
+        .join(crate::member_key::file(id));
     if !key.exists() && kept.exists() {
         let pem = zeroize::Zeroizing::new(
             std::fs::read(&kept).map_err(|e| format!("{}: {e}", kept.display()))?,
