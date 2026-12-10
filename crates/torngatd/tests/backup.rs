@@ -289,7 +289,8 @@ fn backup_and_restore() {
     // Not while it runs: the daemon holds the state directory.
     refused(
         torngatd(&["new-recovery-code"], &a, ""),
-        "torngatd is running on this state directory (stop it first)",
+        "torngatd is running on this state directory (stop it first: `systemctl stop torngatd \
+         torngat-controller`)",
     );
     drop(r);
 

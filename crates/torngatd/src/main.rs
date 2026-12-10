@@ -370,6 +370,11 @@ enum Cmd {
         /// --join below.
         #[arg(long, hide = true)]
         controller_child: bool,
+        /// Tests only, refused as root: the controller program is started and stopped by the
+        /// test, as systemd would (not this process's child); this one empties its directory, as
+        /// a child, and serves the socket beside --data.
+        #[arg(long, hide = true, conflicts_with = "controller_child")]
+        controller_external: bool,
         /// With --controller-child only: the program's --api.
         #[arg(long, value_parser = parse_loopback, requires = "controller_child", hide = true)]
         api: Option<SocketAddr>,
@@ -613,7 +618,8 @@ fn hold_state(data: &Path) -> Res<std::fs::File> {
     match dir.try_lock() {
         Ok(()) => Ok(dir),
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
-            "{}: torngatd is running on this state directory (stop it first)",
+            "{}: torngatd is running on this state directory (stop it first: `systemctl stop \
+             torngatd torngat-controller`)",
             data.display()
         )
         .into()),
@@ -1243,7 +1249,12 @@ async fn open_offline(
     member::check_cluster(cdata, m)?;
     let store = open_store_unled(cdata, Cluster::Existing, m.id)
         .await
-        .map_err(|e| format!("cannot open the store, is torngatd running? ({e})"))?;
+        .map_err(|e| {
+            format!(
+                "cannot open the store, is torngatd running? Stop both units first: `systemctl \
+                 stop torngatd torngat-controller` ({e})"
+            )
+        })?;
     let ready = async {
         {
             let voters: Vec<torngat_store::NodeId> = store
@@ -1674,7 +1685,7 @@ where
 async fn run(
     data: PathBuf,
     socket: Option<PathBuf>,
-    child: Option<Vec<std::ffi::OsString>>,
+    child: Option<Option<Vec<std::ffi::OsString>>>,
     control: SocketAddr,
     driver: torngat_agent::storage::Builtin,
 ) -> Res<()> {
@@ -1702,31 +1713,61 @@ async fn run(
         f.own = Some(own_endpoint(control));
     }
     let instructions = member_instructions(&mut agent_cfg);
-    let (supervisor, socket) = supervisor(&data, socket, child)?;
-    let (local, left) = agent_side::Local::new(&data, agent_cfg.clone());
-    let server = torngat_local::server::Server::bind(&socket)
-        .map_err(|e| format!("{}: {e}", socket.path.display()))?;
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let serving = {
-        let mut stopped = stopped.clone();
-        tokio::spawn(server.serve(local.clone(), async move {
-            let _ = stopped.wait_for(|s| *s).await;
-        }))
-    };
-    let expiry = tokio::spawn(agent_side::expire_reports(local.clone()));
-    let ctx = agent_side::ctx(&data, &cfg, &local);
     let member = member::of(&cfg)?.map(|m| m.id);
     tracing::info!(node = %cfg.name, role = ?cfg.role, ?member, "torngatd running (agent)");
+    // The membership stops first (the program stopped or restarted, its directory emptied), then
+    // the socket the program asks on.
+    let (stop_membership, membership_stopped) = tokio::sync::watch::channel(false);
+    let (stop_serving, mut serving_stopped) = tokio::sync::watch::channel(false);
+    // Whether the controller's directory is there (`/var/lib/torngat-controller` beside
+    // `/var/lib/torngat`): a node that never was a member has none, and the agent has none made
+    // for it (the wipe's unit would make it). Its metadata alone: the agent opens nothing in it.
+    let leftovers = controller_dir(&data)?.exists();
+    let (supervisor, mut membership, serving, expiry) = match supervisor(&data, socket, child)? {
+        Some((supervisor, socket)) => {
+            let (local, left) = agent_side::Local::new(&data, agent_cfg.clone());
+            let server = torngat_local::server::Server::bind(&socket)
+                .map_err(|e| format!("{}: {e}", socket.path.display()))?;
+            let serving = tokio::spawn(server.serve(local.clone(), async move {
+                let _ = serving_stopped.wait_for(|s| *s).await;
+            }));
+            let expiry = tokio::spawn(agent_side::expire_reports(local.clone()));
+            let ctx = agent_side::ctx(&data, &cfg, &local);
+            let supervisor = Arc::new(supervisor);
+            let membership = {
+                let supervisor = supervisor.clone();
+                tokio::spawn(async move {
+                    agent_side::membership(
+                        ctx,
+                        &supervisor,
+                        leftovers,
+                        instructions,
+                        left,
+                        membership_stopped,
+                    )
+                    .await
+                })
+            };
+            (Some(supervisor), membership, Some(serving), Some(expiry))
+        }
+        None => {
+            // An older base image: the node's own work goes on; the controller's unit fails on
+            // its own, and no membership is acted on.
+            tracing::error!(
+                "the user torngat-controller is missing (the base image's sysusers.d makes \
+                 it): this node runs no controller program, and acts on no membership of the \
+                 store; update the base image"
+            );
+            let idle = tokio::spawn(async {
+                let _keep = (instructions, membership_stopped);
+                std::future::pending::<Res<Option<&'static str>>>().await
+            });
+            (None, idle, None, None)
+        }
+    };
     // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
     // process ends around it (`exit_now`).
     let agent = tokio::spawn(agent(agent_cfg, driver));
-    let supervisor = Arc::new(supervisor);
-    let mut membership = {
-        let supervisor = supervisor.clone();
-        tokio::spawn(async move {
-            agent_side::membership(ctx, &supervisor, instructions, left, stopped).await
-        })
-    };
     let result: Res<()> = tokio::select! {
         r = agent => Err(format!("agent stopped: {r:?}").into()),
         r = &mut membership => match r {
@@ -1743,18 +1784,33 @@ async fn run(
     if let Err(e) = &result {
         tracing::error!(error = %e, "torngatd stopping");
     }
-    // The socket closes, the program of the child form stops, and the agent's running formats
-    // end. The controller program's unit runs on: a restart of the agent does not stop it.
-    let _ = stop.send(true);
-    expiry.abort();
+    // The membership ends first (a change of the program it was making is finished), then the
+    // socket closes, the program of the child form stops, and the agent's running formats end.
+    // The controller program's unit runs on: a restart of the agent does not stop it.
+    let _ = stop_membership.send(true);
+    if let Some(e) = expiry {
+        e.abort();
+    }
     let finished = membership.is_finished();
+    if supervisor.is_none() {
+        membership.abort();
+    }
     let stopped = race_stop(
         async {
-            if !finished {
+            if !finished && supervisor.is_some() {
                 let _ = membership.await;
             }
-            let _ = serving.await;
-            let (program, ()) = tokio::join!(supervisor.at_agent_stop(), Formats::process().stop());
+            let _ = stop_serving.send(true);
+            if let Some(s) = serving {
+                let _ = s.await;
+            }
+            let program = async {
+                match &supervisor {
+                    Some(s) => s.at_agent_stop().await,
+                    None => Ok(()),
+                }
+            };
+            let (program, ()) = tokio::join!(program, Formats::process().stop());
             program.map_err(|e| e.to_string())
         },
         stop_signal(),
@@ -1765,32 +1821,24 @@ async fn run(
 }
 
 /// How the agent starts the controller program, and its socket: through systemd, the socket
-/// ([`torngat_local::SOCKET`] by default) for the user `torngat-controller` alone; in the child
-/// form (`child`: the program's listener flags; tests, refused as root), as a child process of
-/// this user, with the socket beside the node's directory by default.
+/// ([`torngat_local::SOCKET`] by default) for the user `torngat-controller` alone (`None`
+/// without that user: an older base image); in the child form (`child`: the program's listener
+/// flags; tests, refused as root), as a child process of this user, with the socket beside the
+/// node's directory by default; `Some(None)`: the test starts it ([`agent_side::Supervisor::External`]).
 fn supervisor(
     data: &Path,
     socket: Option<PathBuf>,
-    child: Option<Vec<std::ffi::OsString>>,
-) -> Res<(agent_side::Supervisor, torngat_local::server::Config)> {
+    child: Option<Option<Vec<std::ffi::OsString>>>,
+) -> Res<Option<(agent_side::Supervisor, torngat_local::server::Config)>> {
     let Some(listeners) = child else {
         let passwd = std::fs::read_to_string("/etc/passwd")?;
-        let (uid, gid) = agent_side::user_ids(&passwd, agent_side::CONTROLLER_USER).ok_or(
-            "the user torngat-controller is missing (sysusers.d makes it): the controller \
-             program cannot be admitted",
-        )?;
-        return Ok((
-            agent_side::Supervisor::Systemd,
-            torngat_local::server::Config {
-                path: socket.unwrap_or_else(|| PathBuf::from(torngat_local::SOCKET)),
-                group: gid,
-                peer_uid: uid,
-            },
-        ));
+        return Ok(systemd_supervisor(&passwd, socket));
     };
     let (uid, gid) = (rustix::process::geteuid(), rustix::process::getegid());
     if uid.is_root() {
-        return Err("--controller-child is for tests: refused as root".into());
+        return Err(
+            "--controller-child and --controller-external are for tests: refused as root".into(),
+        );
     }
     // In a directory of its own beside the node's (which holds the node's state only).
     let path = match socket {
@@ -1801,18 +1849,40 @@ fn supervisor(
             dir.join("agent.sock")
         }
     };
+    let external = listeners.is_none();
     let child = agent_side::Child::new(
         std::env::current_exe()?,
         controller_dir(data)?,
         path.clone(),
-        listeners,
+        listeners.unwrap_or_default(),
     );
-    Ok((
-        agent_side::Supervisor::Child(child),
+    let supervisor = if external {
+        agent_side::Supervisor::External(child)
+    } else {
+        agent_side::Supervisor::Child(child)
+    };
+    Ok(Some((
+        supervisor,
         torngat_local::server::Config {
             path,
             group: gid.as_raw(),
             peer_uid: uid.as_raw(),
+        },
+    )))
+}
+
+/// [`supervisor`] through systemd, for the users of `passwd`: `None` without the controller's.
+fn systemd_supervisor(
+    passwd: &str,
+    socket: Option<PathBuf>,
+) -> Option<(agent_side::Supervisor, torngat_local::server::Config)> {
+    let (uid, gid) = agent_side::user_ids(passwd, agent_side::CONTROLLER_USER)?;
+    Some((
+        agent_side::Supervisor::Systemd,
+        torngat_local::server::Config {
+            path: socket.unwrap_or_else(|| PathBuf::from(torngat_local::SOCKET)),
+            group: gid,
+            peer_uid: uid,
         },
     ))
 }
@@ -3190,6 +3260,7 @@ async fn main_async() -> Res<()> {
             socket,
             control,
             controller_child,
+            controller_external,
             api,
             api_tls,
             join,
@@ -3197,7 +3268,11 @@ async fn main_async() -> Res<()> {
             fake_storage_gib,
         } => {
             let driver = storage_drivers(fake_storage, fake_storage_gib);
-            let child = controller_child.then(|| child_flags(control, api, api_tls, join));
+            let child = match (controller_child, controller_external) {
+                (true, _) => Some(Some(child_flags(control, api, api_tls, join))),
+                (false, true) => Some(None),
+                (false, false) => None,
+            };
             run(data, socket, child, control, driver).await
         }
         Cmd::Controller {
@@ -3235,6 +3310,20 @@ async fn main_async() -> Res<()> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// An older base image, without the controller's user: the agent runs on without a
+    /// supervisor (the controller's unit fails alone), instead of the whole agent failing.
+    #[test]
+    fn without_the_controller_user_the_agent_runs_without_a_supervisor() {
+        let without = "root:x:0:0:root:/root:/bin/bash\n";
+        assert!(systemd_supervisor(without, None).is_none());
+        let with = format!("{without}torngat-controller:x:997:996::/:/usr/sbin/nologin\n");
+        let (_, socket) = systemd_supervisor(&with, None).unwrap();
+        assert_eq!(
+            (socket.path, socket.peer_uid, socket.group),
+            (PathBuf::from(torngat_local::SOCKET), 997, 996)
+        );
+    }
 
     /// #144 S1-3: `init` writes the first member's record, then its pin, and `node.json` only once
     /// its setup ended: an `init` cut between the two (or anywhere before `node.json`) leaves a
@@ -4535,6 +4624,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("torngatd is running"), "{e}");
+        // It names both units to stop (#144 step 1, S1-6).
+        assert!(
+            e.contains("systemctl stop torngatd torngat-controller"),
+            "{e}"
+        );
         assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
         drop(running);
     }

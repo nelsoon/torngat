@@ -204,6 +204,12 @@ impl NodeCerts {
     async fn held(&self, due: impl Fn(&[u8]) -> Res<bool>) -> Res<(Vec<u8>, Option<Vec<u8>>)> {
         match self {
             Self::Agent(agent) => {
+                // The chain first; the request (a TPM signature) only when due, with the chain it
+                // was made beside (the agent may have taken another meanwhile).
+                let current = leaf(agent.node_chain().await?.as_bytes())?;
+                if !due(&current)? {
+                    return Ok((current, None));
+                }
                 let (csr, chain) = agent.node_csr().await?;
                 let current = leaf(chain.as_bytes())?;
                 let csr = due(&current)?.then_some(csr);
@@ -306,6 +312,34 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use torngat_api::Name;
+
+    /// The node's key is asked for a request (a TPM signature each) only once its certificate is
+    /// due: a check that finds it not due reads the chain alone.
+    #[tokio::test]
+    async fn the_node_s_key_signs_a_request_only_when_its_certificate_is_due() {
+        use crate::program::tests as p;
+        let dir = tempfile::tempdir().unwrap();
+        let (args, fake) = p::against_fake(dir.path(), Some(p::held(true, false))).await;
+        let ca = Ca::generate().unwrap();
+        let key = torngat_pki::ca::node_key().unwrap();
+        let csr = torngat_pki::ca::node_csr(&key).unwrap();
+        let chain = ca
+            .sign_node_csr(&csr, &Name::new("n1").unwrap())
+            .unwrap()
+            .chain_pem;
+        *fake.node.lock().unwrap() = Some((
+            torngat_local::message::Chain::try_from(chain).unwrap(),
+            torngat_local::message::Csr::try_from(torngat_pki::csr_pem(&csr)).unwrap(),
+        ));
+        let certs = NodeCerts::Agent(p::connected(&args).await);
+        let asked = || fake.node_csrs.load(std::sync::atomic::Ordering::SeqCst);
+        let (_, request) = certs.held(|_| Ok(false)).await.unwrap();
+        assert!(request.is_none());
+        assert_eq!(asked(), 0, "not due: no request of the key");
+        let (_, request) = certs.held(|_| Ok(true)).await.unwrap();
+        assert_eq!(request, Some(csr));
+        assert_eq!(asked(), 1);
+    }
 
     fn write(pki: &Path, ca: &Ca, v: Validity) -> String {
         write_server(pki, ca, ServerRole::Controller, v)

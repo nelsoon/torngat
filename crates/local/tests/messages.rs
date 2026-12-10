@@ -74,20 +74,13 @@ fn request_known_answers() -> Res {
     request(
         Request::ControllerCertificate(ControllerCertificate {
             csr: csr(),
-            peer_csr: None,
-        }),
-        b'C',
-        &format!(r#"{{"csr":{CSR_JSON}}}"#),
-    )?;
-    request(
-        Request::ControllerCertificate(ControllerCertificate {
-            csr: csr(),
-            peer_csr: Some(csr()),
+            peer_csr: csr(),
         }),
         b'C',
         &format!(r#"{{"csr":{CSR_JSON},"peer_csr":{CSR_JSON}}}"#),
     )?;
     request(Request::NodeCsr, b'N', "{}")?;
+    request(Request::NodeChain, b'K', "{}")?;
     request(
         Request::NodeCertificate(NodeCertificate { chain: chain() }),
         b'T',
@@ -108,6 +101,14 @@ fn request_known_answers() -> Res {
         &format!(
             r#"{{"services":true,"peer_protocol":1,"controller_keys":{{"ca_sha256":"{SPKI}","platform_key_id":"{UID}"}}}}"#
         ),
+    )?;
+    request(
+        Request::Report(Report {
+            keys_held: true,
+            ..Report::default()
+        }),
+        b'R',
+        r#"{"keys_held":true}"#,
     )?;
     request(
         Request::Report(Report {
@@ -196,6 +197,11 @@ fn answer_known_answers() -> Res {
         }),
         b'n',
         &format!(r#"{{"csr":{CSR_JSON},"chain":{CERT_JSON}}}"#),
+    )?;
+    answer(
+        Answer::NodeChain(Issued { chain: chain() }),
+        b'k',
+        &format!(r#"{{"chain":{CERT_JSON}}}"#),
     )?;
     answer(Answer::NodeCertificate(Outcome::Taken), b't', r#""taken""#)?;
     answer(Answer::NodeCertificate(Outcome::Kept), b't', r#""kept""#)?;
@@ -322,6 +328,8 @@ fn values_of_the_wrong_form_are_refused() {
     assert!(hello(&"a".repeat(MAX_RELEASE + 1)).is_err());
     assert!(hello(&"a".repeat(MAX_RELEASE)).is_ok());
     assert!(Request::decode(b'P', format!(r#"{{"id":0,"csr":{CSR_JSON}}}"#).as_bytes()).is_err());
+    // A controller certificate is asked with a request of the member key, always.
+    assert!(Request::decode(b'C', format!(r#"{{"csr":{CSR_JSON}}}"#).as_bytes()).is_err());
     for field in ["voters_known", "leave_allowed", "left"] {
         let zero = format!(r#"{{"{field}":0}}"#);
         assert!(Request::decode(b'R', zero.as_bytes()).is_err(), "{field}");

@@ -75,6 +75,9 @@ pub(crate) enum Supervisor {
     Systemd,
     /// A child process of the agent: tests.
     Child(Child),
+    /// Started and stopped by the test, as systemd would, not a child of the agent (which only
+    /// runs the wipe, as a child): process tests of the agent's death or restart.
+    External(Child),
     /// The program's parts in this process (unit tests of the membership loop).
     #[cfg(test)]
     Test(Arc<dyn Program>),
@@ -259,6 +262,7 @@ impl Supervisor {
         match self {
             Self::Systemd => systemctl("start", CONTROLLER_UNIT).await,
             Self::Child(c) => c.start().await,
+            Self::External(_) => Ok(()),
             #[cfg(test)]
             Self::Test(p) => p.start().await,
         }
@@ -272,6 +276,7 @@ impl Supervisor {
                 c.stop().await?;
                 c.start().await
             }
+            Self::External(_) => Ok(()),
             #[cfg(test)]
             Self::Test(p) => {
                 p.stop().await?;
@@ -285,6 +290,7 @@ impl Supervisor {
         match self {
             Self::Systemd => systemctl("stop", CONTROLLER_UNIT).await,
             Self::Child(c) => c.stop().await,
+            Self::External(_) => Ok(()),
             #[cfg(test)]
             Self::Test(p) => p.stop().await,
         }
@@ -297,7 +303,7 @@ impl Supervisor {
             Self::Systemd => {
                 systemctl("start", &format!("{WIPE_UNIT}@{}.service", key.arg())).await
             }
-            Self::Child(c) => c.wipe(key).await,
+            Self::Child(c) | Self::External(c) => c.wipe(key).await,
             #[cfg(test)]
             Self::Test(p) => p.wipe(key).await,
         }
@@ -307,7 +313,7 @@ impl Supervisor {
     /// restart of the agent does not restart the controller program).
     pub(crate) async fn at_agent_stop(&self) -> Res<()> {
         match self {
-            Self::Systemd => Ok(()),
+            Self::Systemd | Self::External(_) => Ok(()),
             Self::Child(c) => c.stop().await,
             #[cfg(test)]
             Self::Test(p) => p.stop().await,
@@ -467,6 +473,12 @@ impl torngat_local::server::Handler for Local {
         Ok(NodeCsr { csr, chain })
     }
 
+    async fn node_chain(&self) -> Result<Chain, Refusal> {
+        let path = self.data.join("identity").join("node.pem");
+        let pem = std::fs::read_to_string(&path).map_err(|e| refused(Code::Unavailable, e))?;
+        Chain::try_from(pem).map_err(|e| refused(Code::Failed, e))
+    }
+
     async fn node_certificate(&self, chain: Chain) -> Result<Outcome, Refusal> {
         let path = self.data.join("identity").join("node.pem");
         match torngat_agent::take_node_certificate(&self.cfg, &path, chain.as_str().as_bytes()) {
@@ -552,10 +564,9 @@ pub(crate) fn ctx(data: &Path, cfg: &NodeConfig, local: &Arc<Local>) -> member::
         ignored_addresses: Mutex::default(),
         ignored_joins: Mutex::default(),
         guard: Arc::new(Reported(local.clone())),
-        keys_held: Arc::new(move || {
-            keys.last_report()
-                .is_some_and(|r| r.controller_keys.is_some())
-        }),
+        // The program's word, from a fresh report only (one older than [`REPORT_STALE`] is not
+        // read: the program stopped or hangs).
+        keys_held: Arc::new(move || keys.last_report().is_some_and(|r| r.keys_held)),
         #[cfg(test)]
         on_loopback: false,
     }
@@ -563,28 +574,44 @@ pub(crate) fn ctx(data: &Path, cfg: &NodeConfig, local: &Arc<Local>) -> member::
 
 /// The node's membership while the agent runs: the controller program started when `node.json`
 /// has a member section, the controller's directory emptied of an ended membership's leftovers
-/// when it has none, and what the controller tells it (`told`) acted on as it changes
+/// when it has none and the directory is there (`leftovers`: a node that never was a member has
+/// none, and gets none made), each tried again every [`RETRY`] until done, and what the controller
+/// tells it (`told`) acted on as it changes
 /// ([`member::act`]). Ends with why the agent restarts after a change of membership (the program
 /// restarted, or stopped and its directory emptied, first), with `None` once `stop` is set, or
 /// when the program reported `left` (`left`, its leave written by the socket's handler).
 pub(crate) async fn membership(
     ctx: member::Ctx,
     supervisor: &Supervisor,
+    leftovers: bool,
     mut told: tokio::sync::watch::Receiver<Option<Vec<u8>>>,
     mut left: tokio::sync::watch::Receiver<bool>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Res<Option<&'static str>> {
-    let started = if ctx.cfg.member.is_some() {
-        supervisor.start().await
-    } else {
-        supervisor.wipe(MemberKey::Keep).await
+    // What the start does with the program, until it is done.
+    let mut at_start = match (ctx.cfg.member.is_some(), leftovers) {
+        (true, _) => Some(false),
+        (false, true) => Some(true),
+        (false, false) => None,
     };
-    if let Err(e) = started {
-        tracing::error!(error = %e, "cannot start the controller program or empty its directory");
-    }
     let mut act_at: Option<tokio::time::Instant> = None;
     let mut listening = true;
     loop {
+        if let Some(wipe) = at_start {
+            let done = if wipe {
+                supervisor.wipe(MemberKey::Keep).await
+            } else {
+                supervisor.start().await
+            };
+            match done {
+                Ok(()) => at_start = None,
+                Err(e) => {
+                    tracing::error!(error = %e,
+                        "cannot start the controller program or empty its directory: tried again");
+                    act_at = Some(tokio::time::Instant::now() + RETRY);
+                }
+            }
+        }
         tokio::select! {
             r = told.changed() => if r.is_err() {
                 std::future::pending::<()>().await;
@@ -798,6 +825,34 @@ mod tests {
         assert!(local.report.lock().unwrap().is_none());
     }
 
+    /// D1 (owner, #144): the switch to the controller's role reads `keys_held` of a fresh report
+    /// only: none, one past its time, or one that gives the ids without `keys_held` say no.
+    #[tokio::test(start_paused = true)]
+    async fn the_switch_reads_keys_held_from_a_fresh_report_only() {
+        let data = tempfile::tempdir().unwrap();
+        let (local, _) = local(data.path());
+        let ctx = ctx(data.path(), &node(None, Role::Agent), &local);
+        assert!(!(ctx.keys_held)(), "no report");
+        let report = |r: Report| {
+            *local.report.lock().unwrap() = Some((r, tokio::time::Instant::now()));
+        };
+        report(Report {
+            controller_keys: Some(torngat_api::node::ControllerKeys {
+                ca_sha256: "ab".repeat(32),
+                platform_key_id: "11".repeat(16),
+            }),
+            ..Report::default()
+        });
+        assert!(!(ctx.keys_held)(), "ids without keys_held");
+        report(Report {
+            keys_held: true,
+            ..Report::default()
+        });
+        assert!((ctx.keys_held)());
+        tokio::time::advance(REPORT_STALE).await;
+        assert!(!(ctx.keys_held)(), "stale");
+    }
+
     fn node(member: Option<MemberConfig>, role: Role) -> NodeConfig {
         NodeConfig {
             role,
@@ -849,9 +904,21 @@ mod tests {
     struct Recorded {
         data: PathBuf,
         calls: Mutex<Vec<(&'static str, bool)>>,
+        /// Its first start or wipe fails.
+        fail_first: std::sync::atomic::AtomicBool,
     }
 
     impl Recorded {
+        fn failed(&self) -> Res<()> {
+            if self
+                .fail_first
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("failed".into());
+            }
+            Ok(())
+        }
+
         fn record(&self, what: &'static str) {
             let held = crate::node_config(&self.data).unwrap().member.is_some();
             self.calls.lock().unwrap().extend([(what, held)]);
@@ -861,7 +928,7 @@ mod tests {
     impl Program for Recorded {
         fn start(&self) -> Pending<'_> {
             self.record("start");
-            Box::pin(async { Ok(()) })
+            Box::pin(async { self.failed() })
         }
         fn stop(&self) -> Pending<'_> {
             self.record("stop");
@@ -872,7 +939,7 @@ mod tests {
                 MemberKey::Keep => "wipe keep",
                 MemberKey::Remove => "wipe remove",
             });
-            Box::pin(async { Ok(()) })
+            Box::pin(async { self.failed() })
         }
     }
 
@@ -887,14 +954,14 @@ mod tests {
     ) -> (Calls, Option<&'static str>) {
         let program = Arc::new(Recorded {
             data: data.to_path_buf(),
-            calls: Mutex::default(),
+            ..Recorded::default()
         });
         let ctx = crate::member::tests::agent_ctx(data, Arc::new(crate::meeting::Guard::open()));
         let (tell, told) = tokio::sync::watch::channel(None);
         let (said_left, left_rx) = tokio::sync::watch::channel(false);
         let (_stop, stopped) = tokio::sync::watch::channel(false);
         let supervisor = Supervisor::Test(program.clone());
-        let run = membership(ctx, &supervisor, told, left_rx, stopped);
+        let run = membership(ctx, &supervisor, true, told, left_rx, stopped);
         tokio::pin!(run);
         tokio::select! {
             r = &mut run => panic!("ended untold: {r:?}"),
@@ -963,6 +1030,49 @@ mod tests {
             [("start", true), ("stop", false), ("wipe keep", false)]
         );
         assert!(why.unwrap().contains("recovered alone"));
+    }
+
+    /// K1 and the start's retry: a plain node whose controller's directory is not there has no
+    /// wipe started (its unit would make the directory); a start of the program, or a wipe, that
+    /// fails is tried again every [`RETRY`], not only logged.
+    #[tokio::test(start_paused = true)]
+    async fn the_start_wipes_only_leftovers_and_tries_again_until_done() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ctx = || crate::member::tests::agent_ctx(d, Arc::new(crate::meeting::Guard::open()));
+        let calls = |p: &Recorded| p.calls.lock().unwrap().clone();
+        for (section, leftovers, first) in [
+            (false, false, None),
+            (false, true, Some(("wipe keep", false))),
+            (true, false, Some(("start", true))),
+        ] {
+            let m = section.then(|| standby(5));
+            write(d, &node(m, Role::Agent));
+            let program = Arc::new(Recorded {
+                data: d.to_path_buf(),
+                fail_first: true.into(),
+                ..Recorded::default()
+            });
+            let (_tell, told) = tokio::sync::watch::channel(None);
+            let (_said_left, left) = tokio::sync::watch::channel(false);
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let supervisor = Supervisor::Test(program.clone());
+            let run = membership(ctx(), &supervisor, leftovers, told, left, stopped);
+            tokio::pin!(run);
+            tokio::select! {
+                r = &mut run => panic!("ended: {r:?}"),
+                () = tokio::time::sleep(RETRY / 2) => {}
+            }
+            assert_eq!(calls(&program), first.into_iter().collect::<Vec<_>>());
+            tokio::select! {
+                r = &mut run => panic!("ended: {r:?}"),
+                () = tokio::time::sleep(RETRY * 2) => {}
+            }
+            let twice: Vec<_> = first.into_iter().chain(first).collect();
+            assert_eq!(calls(&program), twice, "tried again once, then done");
+            stop.send_replace(true);
+            assert_eq!(run.await.unwrap(), None);
+        }
     }
 
     /// What the program reports is acted on in `node.json` for the membership it names only:

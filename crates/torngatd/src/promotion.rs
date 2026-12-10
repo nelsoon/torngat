@@ -98,7 +98,7 @@ async fn attempt(
     let ca_pem = agent.ca_pem();
     if known.is_none() {
         *known = held_at_start(data, ca_pem)?;
-        reports.controller_keys(known.clone());
+        reports.held_keys(known.clone());
     }
     if !torngat_peer::knows_voters(&wired.store).await? {
         return Ok(Step::NoData);
@@ -112,7 +112,7 @@ async fn attempt(
         let ids = keys::install(data, ca_pem, &secrets, &id)?;
         tracing::warn!(ca_sha256 = %ids.ca_sha256, platform_key_id = %ids.platform_key_id,
             "controller member: holds the cluster CA's key and the platform key");
-        reports.controller_keys(Some(ids.clone()));
+        reports.held_keys(Some(ids.clone()));
         *known = Some(ids);
     }
     Ok(Step::Done)

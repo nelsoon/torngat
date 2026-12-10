@@ -15,6 +15,7 @@ pub mod kind {
     pub const PEER_CERTIFICATE: u8 = b'P';
     pub const CONTROLLER_CERTIFICATE: u8 = b'C';
     pub const NODE_CSR: u8 = b'N';
+    pub const NODE_CHAIN: u8 = b'K';
     pub const NODE_CERTIFICATE: u8 = b'T';
     pub const REPORT: u8 = b'R';
     /// Answers (from the agent): the request's kind in lower case, or [`REFUSED`].
@@ -22,6 +23,7 @@ pub mod kind {
     pub const PEER_CERTIFICATE_ANSWER: u8 = b'p';
     pub const CONTROLLER_CERTIFICATE_ANSWER: u8 = b'c';
     pub const NODE_CSR_ANSWER: u8 = b'n';
+    pub const NODE_CHAIN_ANSWER: u8 = b'k';
     pub const NODE_CERTIFICATE_ANSWER: u8 = b't';
     pub const REPORT_ANSWER: u8 = b'r';
     pub const REFUSED: u8 = b'E';
@@ -238,14 +240,13 @@ pub struct PeerCertificate {
 
 /// `controller_certificate`: the leader-issued controller certificate for the request's key.
 /// The leader issues it only with a peer certificate for the member key (one call,
-/// `IssueMemberCertificates`): `peer_csr` is that key's request. The agent refuses a request
-/// without one; the peer certificate the leader issues with it is not passed back.
+/// `IssueMemberCertificates`): `peer_csr` is that key's request, required (a request without
+/// one does not decode); the peer certificate the leader issues with it is not passed back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerCertificate {
     pub csr: Csr,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_csr: Option<Csr>,
+    pub peer_csr: Csr,
 }
 
 /// `node_certificate`: a certificate for the node, which the agent takes under its own rule.
@@ -270,6 +271,11 @@ pub struct Report {
     /// The ids of the keys a leader needs that it holds (never the keys).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_keys: Option<ControllerKeys>,
+    /// It holds the keys a leader needs, as its own check of their files says (the cluster CA's
+    /// key beside its own CA's certificate, the platform key readable): the agent gives the node
+    /// the controller's role only while a fresh report says so. Absent: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keys_held: bool,
     /// The member id whose copy of the store knows a voter: the agent removes the first leader
     /// named (`bootstrap`) from that member's section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -375,6 +381,9 @@ pub enum Request {
     PeerCertificate(PeerCertificate),
     ControllerCertificate(ControllerCertificate),
     NodeCsr,
+    /// The node's current chain alone: what the program reads at each check, the request of the
+    /// node's key (a TPM signature) asked only once the certificate is due.
+    NodeChain,
     NodeCertificate(NodeCertificate),
     Report(Report),
 }
@@ -387,6 +396,7 @@ pub enum Answer {
     PeerCertificate(Issued),
     ControllerCertificate(Issued),
     NodeCsr(NodeCsr),
+    NodeChain(Issued),
     NodeCertificate(Outcome),
     Report,
     Refused(Refusal),
@@ -474,6 +484,7 @@ impl Request {
             Self::PeerCertificate(b) => (PEER_CERTIFICATE, body(b)),
             Self::ControllerCertificate(b) => (CONTROLLER_CERTIFICATE, body(b)),
             Self::NodeCsr => (NODE_CSR, body(&Empty {})),
+            Self::NodeChain => (NODE_CHAIN, body(&Empty {})),
             Self::NodeCertificate(b) => (NODE_CERTIFICATE, body(b)),
             Self::Report(b) => (REPORT, body(b)),
         }
@@ -497,6 +508,10 @@ impl Request {
                 let Empty {} = serde_json::from_slice(b)?;
                 Self::NodeCsr
             }
+            kind::NODE_CHAIN => {
+                let Empty {} = serde_json::from_slice(b)?;
+                Self::NodeChain
+            }
             kind::NODE_CERTIFICATE => Self::NodeCertificate(serde_json::from_slice(b)?),
             kind::REPORT => {
                 let r: Report = serde_json::from_slice(b)?;
@@ -519,6 +534,7 @@ impl Answer {
             Self::PeerCertificate(b) => (PEER_CERTIFICATE_ANSWER, body(b)),
             Self::ControllerCertificate(b) => (CONTROLLER_CERTIFICATE_ANSWER, body(b)),
             Self::NodeCsr(b) => (NODE_CSR_ANSWER, body(b)),
+            Self::NodeChain(b) => (NODE_CHAIN_ANSWER, body(b)),
             Self::NodeCertificate(b) => (NODE_CERTIFICATE_ANSWER, body(b)),
             Self::Report => (REPORT_ANSWER, body(&Empty {})),
             Self::Refused(b) => (REFUSED, body(b)),
@@ -540,6 +556,7 @@ impl Answer {
                 Self::ControllerCertificate(serde_json::from_slice(b)?)
             }
             kind::NODE_CSR_ANSWER => Self::NodeCsr(serde_json::from_slice(b)?),
+            kind::NODE_CHAIN_ANSWER => Self::NodeChain(serde_json::from_slice(b)?),
             kind::NODE_CERTIFICATE_ANSWER => Self::NodeCertificate(serde_json::from_slice(b)?),
             kind::REPORT_ANSWER => {
                 let Empty {} = serde_json::from_slice(b)?;

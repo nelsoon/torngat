@@ -1492,7 +1492,9 @@ pub(crate) mod tests {
     ) -> tokio::task::JoinHandle<Res<Option<&'static str>>> {
         tokio::spawn(async move {
             let supervisor = crate::agent_side::Supervisor::Test(program);
-            let r = crate::agent_side::membership(c.agent, &supervisor, told, left, stopped).await;
+            // The node's directory is the program's here: always there.
+            let r = crate::agent_side::membership(c.agent, &supervisor, true, told, left, stopped)
+                .await;
             supervisor.at_agent_stop().await?;
             r
         })
@@ -1863,6 +1865,31 @@ pub(crate) mod tests {
         assert_eq!(c.standby.reports.now().voters_known, Some(2));
         assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
         standby.stop().await.unwrap();
+        let again = torngat_store::Store::open(
+            store_dir(d),
+            2,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        again.shutdown().await.unwrap();
+    }
+
+    /// A start that fails after its store opened (here: no data and no first leader to take it
+    /// from, a lost store) shuts the store down on that path: it opens again at once. (The point
+    /// of `a_start_that_fails_on_its_section_shuts_its_store_down`, whose failure, the section
+    /// written by the start, no longer exists since #144 step 1, S1-6.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_that_fails_after_its_store_opened_shuts_it_down() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, false);
+        let c = ctx(d, &ca);
+        let m = c.cfg.member.clone().unwrap();
+        let e = Standby::start(&c.standby, &m).await.err().unwrap();
+        assert!(e.to_string().contains("no data and no leader"), "{e}");
         let again = torngat_store::Store::open(
             store_dir(d),
             2,

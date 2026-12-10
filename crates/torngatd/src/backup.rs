@@ -270,11 +270,12 @@ fn in_place_node(data: &Path, cdata: &Path) -> Res<Option<(Box<NodeConfig>, Vec<
     let cfg = crate::node_config(data)?;
     let store = crate::member::store_dir(cdata);
     if store.exists() {
-        drop(
-            torngat_store::lock(&store).map_err(|e| {
-                format!("{e}: is torngatd running? Stop it before `torngatd restore`")
-            })?,
-        );
+        drop(torngat_store::lock(&store).map_err(|e| {
+            format!(
+                "{e}: is torngatd running? Stop both units before `torngatd restore`: \
+                     `systemctl stop torngatd torngat-controller`"
+            )
+        })?);
     }
     Ok(Some((Box::new(cfg), held)))
 }

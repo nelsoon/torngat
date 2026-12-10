@@ -230,7 +230,7 @@ impl Client {
         match self
             .ask(Request::ControllerCertificate(ControllerCertificate {
                 csr,
-                peer_csr: Some(peer_csr),
+                peer_csr,
             }))
             .await?
         {
@@ -243,6 +243,14 @@ impl Client {
     pub async fn node_csr(&mut self) -> Result<NodeCsr, ClientError> {
         match self.ask(Request::NodeCsr).await? {
             Answer::NodeCsr(n) => Ok(n),
+            _ => self.unexpected(),
+        }
+    }
+
+    /// `node_chain`: the node's current chain alone.
+    pub async fn node_chain(&mut self) -> Result<Chain, ClientError> {
+        match self.ask(Request::NodeChain).await? {
+            Answer::NodeChain(i) => Ok(i.chain),
             _ => self.unexpected(),
         }
     }

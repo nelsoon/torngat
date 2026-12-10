@@ -4,6 +4,9 @@
 Description=Torngat controller program (store, API, control and join endpoints)
 Documentation=https://github.com/nelsoon/torngat
 After=network-online.target systemd-sysext.service
+# Started again every 2 s after a failure (RestartSec=), never given up on: a refusal it
+# cannot get past (a recovery cut short) keeps it trying until an operator acts.
+StartLimitIntervalSec=0
 
 [Service]
 # Never root: the program refuses to start as root. The user is made by sysusers.d.

@@ -101,8 +101,12 @@ pub(crate) fn reset_in(
     let void = crate::recover::void_or_refuse(cdata)?;
     let cfg = crate::node_config(data)?;
     let store = member::store_dir(cdata);
-    let _store = torngat_store::lock(&store)
-        .map_err(|e| format!("{e}: is torngatd running? Stop it before `torngatd member reset`"))?;
+    let _store = torngat_store::lock(&store).map_err(|e| {
+        format!(
+            "{e}: is torngatd running? Stop both units before `torngatd member reset`: \
+                 `systemctl stop torngatd torngat-controller`"
+        )
+    })?;
     let dirs = member::member_dirs(cdata);
     let dials = match (cfg.role, controller) {
         (Role::Agent, Some(_)) => {

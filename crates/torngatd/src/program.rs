@@ -141,16 +141,60 @@ async fn hello(path: &Path, ca: Option<Certificate>) -> Res<(Client, Option<Memb
     }
 }
 
-/// The program's connection to the agent, for the membership it started with: connected again
-/// (with a `hello` first) after any failure; a `hello` that names another membership ends the
-/// program, which the agent starts again for the new one.
+/// The program's connections to the agent, for the membership it started with: connected again
+/// (with a `hello` first) after any failure; a `hello` that names another membership than its
+/// first ends the program with a failure, which its unit (or the agent) starts again for the new
+/// one.
 pub(crate) struct Agent {
     path: PathBuf,
     /// The CA of its first `hello`, pinned for this run.
     ca: Certificate,
     ca_pem: String,
-    id: NodeId,
+    started: Started,
+    /// For the relays.
     conn: tokio::sync::Mutex<Option<Client>>,
+    /// For the reports alone: a relay that waits on the leader never holds a report back (the
+    /// agent forgets a report after 30 s).
+    reports: tokio::sync::Mutex<Option<Client>>,
+}
+
+/// What the first `hello` said of the membership, which every later one must say again: its
+/// section (the first leader it names, `bootstrap`, aside: the agent removes it once the store
+/// knows a voter) and whether it runs the controller's services.
+#[derive(Debug, Clone, PartialEq)]
+struct Started {
+    id: NodeId,
+    cluster: String,
+    kind: MemberKind,
+    address: Option<std::net::SocketAddr>,
+    services: bool,
+}
+
+impl Started {
+    fn of(m: &Membership, section: &MemberConfig) -> Self {
+        Self {
+            id: section.id,
+            cluster: section.cluster.clone(),
+            kind: section.kind,
+            address: section.address,
+            services: m.services,
+        }
+    }
+
+    /// Why a later `hello`'s answer `m` is not this membership, if it is not (the agent wrote
+    /// another section, ended it, or switched the node's role, and its restart of the program was
+    /// cut short).
+    fn changed(&self, m: Option<Membership>) -> Option<String> {
+        let now = current(m).map(|(m, s)| Self::of(&m, &s));
+        (now.as_ref() != Some(self)).then(|| match now {
+            None => format!("the agent names no membership now, not member {}", self.id),
+            Some(now) => format!(
+                "the agent names another membership than this program's (member {} with \
+                 services {}, not member {} with services {})",
+                now.id, now.services, self.id, self.services
+            ),
+        })
+    }
 }
 
 /// A certificate request (DER) as the local protocol carries it.
@@ -166,18 +210,26 @@ impl Agent {
             path: path.to_path_buf(),
             ca: Certificate::try_from(ca_pem.to_owned())?,
             ca_pem: ca_pem.to_owned(),
-            id,
+            started: Started {
+                id,
+                cluster: String::new(),
+                kind: MemberKind::Controller,
+                address: None,
+                services: true,
+            },
             conn: tokio::sync::Mutex::new(None),
+            reports: tokio::sync::Mutex::new(None),
         })
     }
 
-    fn new(path: &Path, client: Client, m: &Membership, id: NodeId) -> Self {
+    fn new(path: &Path, client: Client, m: &Membership, section: &MemberConfig) -> Self {
         Self {
             path: path.to_path_buf(),
             ca: m.ca.clone(),
             ca_pem: m.ca.as_str().to_owned(),
-            id,
+            started: Started::of(m, section),
             conn: tokio::sync::Mutex::new(Some(client)),
+            reports: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -186,14 +238,23 @@ impl Agent {
         &self.ca_pem
     }
 
-    /// Runs `call` on the connection, made again first if it was lost. Any failure but a refusal
-    /// drops the connection; a refusal of the protocol, or a membership other than this run's,
-    /// ends the program.
+    /// Runs `call` on the relays' connection ([`Self::ask_on`]).
     async fn ask<T>(
         &self,
         call: impl AsyncFnOnce(&mut Client) -> Result<T, ClientError>,
     ) -> Res<T> {
-        let mut conn = self.conn.lock().await;
+        self.ask_on(&self.conn, call).await
+    }
+
+    /// Runs `call` on the connection `conn`, made again first if it was lost. Any failure but a
+    /// refusal drops the connection; a refusal of the protocol, or a membership other than this
+    /// run's first, ends the program with a failure.
+    async fn ask_on<T>(
+        &self,
+        conn: &tokio::sync::Mutex<Option<Client>>,
+        call: impl AsyncFnOnce(&mut Client) -> Result<T, ClientError>,
+    ) -> Res<T> {
+        let mut conn = conn.lock().await;
         if conn.is_none() {
             // Once: the caller tries again at its own pace.
             let mut c = Client::connect(&self.path, Some(self.ca.clone())).await?;
@@ -204,13 +265,10 @@ impl Agent {
                 .into())),
                 r => r?,
             };
-            if current(m).map(|(_, s)| s.id) != Some(self.id) {
-                tracing::warn!(
-                    member = self.id,
-                    "the agent names another membership than this program's: ending, to be \
-                     started again for it"
-                );
-                crate::exit_now(Ok(()));
+            if let Some(why) = self.started.changed(m) {
+                // A failure: its unit starts it again (`Restart=on-failure`), for what the agent
+                // names now.
+                crate::exit_now(Err(format!("{why}: ending, to be started again").into()));
             }
             *conn = Some(c);
         }
@@ -252,6 +310,14 @@ impl Agent {
         Ok(chain.as_str().to_owned())
     }
 
+    /// The node's current chain (PEM).
+    pub(crate) async fn node_chain(&self) -> Res<String> {
+        let chain = self
+            .ask(async |c: &mut Client| c.node_chain().await)
+            .await?;
+        Ok(chain.as_str().to_owned())
+    }
+
     /// The node's certificate request (DER) and its current chain (PEM).
     pub(crate) async fn node_csr(&self) -> Res<(Vec<u8>, String)> {
         let n = self.ask(async |c: &mut Client| c.node_csr().await).await?;
@@ -266,7 +332,7 @@ impl Agent {
     }
 
     async fn report(&self, r: Report) -> Res<()> {
-        self.ask(async move |c: &mut Client| c.report(r).await)
+        self.ask_on(&self.reports, async move |c: &mut Client| c.report(r).await)
             .await
     }
 }
@@ -301,9 +367,13 @@ impl Reports {
         self.update(|r| r.services = on.then_some(true));
     }
 
-    /// The ids of the keys a leader needs that it holds.
-    pub(crate) fn controller_keys(&self, ids: Option<ControllerKeys>) {
-        self.update(|r| r.controller_keys = ids);
+    /// The ids of the keys a leader needs that it holds, as [`torngat_controller::key_files`]
+    /// read them (`held`) or wrote them (`install`): `keys_held` with them.
+    pub(crate) fn held_keys(&self, ids: Option<ControllerKeys>) {
+        self.update(|r| {
+            r.keys_held = ids.is_some();
+            r.controller_keys = ids;
+        });
     }
 
     /// Member `id`'s store knows a voter.
@@ -383,7 +453,7 @@ pub(crate) async fn controller(a: Args) -> Res<()> {
         tracing::info!("this node holds no membership: the controller program has nothing to run");
         return Ok(());
     };
-    let agent = Arc::new(Agent::new(&a.socket, client, &m, section.id));
+    let agent = Arc::new(Agent::new(&a.socket, client, &m, &section));
     let reports = Reports::default();
     let node = m.node.clone();
     if m.services {
@@ -519,7 +589,7 @@ pub(crate) async fn wipe(data: PathBuf, socket: PathBuf, remove_key: bool) -> Re
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use torngat_local::message::{Code, Refusal};
@@ -550,9 +620,33 @@ mod tests {
 
     /// An agent that answers `hello` with `membership` and refuses everything else, counting
     /// the `hello`s.
-    struct Fake {
+    pub(crate) struct Fake {
         membership: Option<Membership>,
         hellos: std::sync::atomic::AtomicUsize,
+        /// `node_chain` answers only after an hour.
+        slow: bool,
+        reports: std::sync::atomic::AtomicUsize,
+        /// The node's chain and its key's request, when set.
+        pub node: std::sync::Mutex<Option<(Chain, Csr)>>,
+        pub node_csrs: std::sync::atomic::AtomicUsize,
+    }
+
+    /// A `hello` answer: member 5 (a standby) when `member`, with `services`.
+    pub(crate) fn held(member: bool, services: bool) -> Membership {
+        let ca = torngat_pki::Ca::generate().unwrap();
+        Membership {
+            node: Name::new("n1").unwrap(),
+            ca: Certificate::try_from(ca.cert_pem().to_string()).unwrap(),
+            member: member.then(|| torngat_local::message::Member {
+                id: 5,
+                cluster: "11".repeat(16),
+                kind: MemberKind::NonVoting,
+                address: None,
+                bootstrap: None,
+            }),
+            services,
+            end: false,
+        }
     }
 
     impl torngat_local::server::Handler for Fake {
@@ -568,18 +662,39 @@ mod tests {
             Err(Refusal::new(Code::Unavailable, "fake"))
         }
         async fn node_csr(&self) -> Result<torngat_local::message::NodeCsr, Refusal> {
-            Err(Refusal::new(Code::Unavailable, "fake"))
+            self.node_csrs
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (chain, csr) = self
+                .node
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| Refusal::new(Code::Unavailable, "fake"))?;
+            Ok(torngat_local::message::NodeCsr { csr, chain })
+        }
+        async fn node_chain(&self) -> Result<Chain, Refusal> {
+            if self.slow {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+            let node = self.node.lock().unwrap().clone();
+            node.map(|(chain, _)| chain)
+                .ok_or_else(|| Refusal::new(Code::Unavailable, "fake"))
         }
         async fn node_certificate(&self, _: Chain) -> Result<Outcome, Refusal> {
             Err(Refusal::new(Code::Unavailable, "fake"))
         }
         async fn report(&self, _: Report) -> Result<(), Refusal> {
-            Err(Refusal::new(Code::Unavailable, "fake"))
+            self.reports
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
         }
     }
 
     /// The controller program in `dir/c` against a fake agent on `dir/run/agent.sock`.
-    async fn against_fake(dir: &Path, membership: Option<Membership>) -> (Args, Arc<Fake>) {
+    pub(crate) async fn against_fake(
+        dir: &Path,
+        membership: Option<Membership>,
+    ) -> (Args, Arc<Fake>) {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let run = dir.join("run");
         std::fs::create_dir(&run).unwrap();
@@ -592,9 +707,16 @@ mod tests {
             peer_uid: meta.uid(),
         })
         .unwrap();
+        let slow = membership
+            .as_ref()
+            .is_some_and(|m| m.node.as_str() == "slow");
         let fake = Arc::new(Fake {
             membership,
             hellos: Default::default(),
+            slow,
+            reports: Default::default(),
+            node: Default::default(),
+            node_csrs: Default::default(),
         });
         tokio::spawn(server.serve(fake.clone(), std::future::pending()));
         let none: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
@@ -660,20 +782,6 @@ mod tests {
     /// services: the check on the node's role, `node.json`, which the program cannot read.
     #[tokio::test]
     async fn the_wipe_empties_the_directory_only_when_the_agent_says_no_membership() {
-        let ca = torngat_pki::Ca::generate().unwrap();
-        let held = |member: bool, services: bool| Membership {
-            node: Name::new("n1").unwrap(),
-            ca: Certificate::try_from(ca.cert_pem().to_string()).unwrap(),
-            member: member.then(|| torngat_local::message::Member {
-                id: 5,
-                cluster: "11".repeat(16),
-                kind: MemberKind::NonVoting,
-                address: None,
-                bootstrap: None,
-            }),
-            services,
-            end: false,
-        };
         let key = |d: &Path| crate::member_key::path(d);
         let fill = |d: &Path| {
             crate::private_dir(d).unwrap();
@@ -702,6 +810,85 @@ mod tests {
             assert!(!args.data.join("store").exists());
             assert_eq!(key(&args.data).exists(), !remove_key);
         }
+    }
+
+    /// A later `hello` must name the membership of the first, but for the first leader named
+    /// (`bootstrap`, which the agent removes): another section, other services (a switch whose
+    /// restart was cut short), or none end the program.
+    #[test]
+    fn a_later_hello_must_name_the_first_membership() {
+        let first = held(true, false);
+        let (m, s) = current(Some(first.clone())).unwrap();
+        let started = Started::of(&m, &s);
+        assert_eq!(started.changed(Some(first.clone())), None);
+        let mut boot = first.clone();
+        boot.member.as_mut().unwrap().bootstrap = Some(torngat_api::node::MemberLeader {
+            id: 1,
+            node: Name::new("ctl").unwrap(),
+            address: "192.0.2.1:7445".parse().unwrap(),
+            spki_sha256: "ab".repeat(32),
+        });
+        assert_eq!(started.changed(Some(boot)), None);
+        let change = |f: &dyn Fn(&mut Membership)| {
+            let mut m = first.clone();
+            f(&mut m);
+            started.changed(Some(m))
+        };
+        for (what, why) in [
+            ("services", change(&|m| m.services = true)),
+            ("id", change(&|m| m.member.as_mut().unwrap().id = 6)),
+            (
+                "cluster",
+                change(&|m| m.member.as_mut().unwrap().cluster = "22".repeat(16)),
+            ),
+            (
+                "kind",
+                change(&|m| m.member.as_mut().unwrap().kind = MemberKind::Controller),
+            ),
+            (
+                "address",
+                change(&|m| {
+                    m.member.as_mut().unwrap().address = Some("192.0.2.2:7445".parse().unwrap())
+                }),
+            ),
+            ("end", change(&|m| m.end = true)),
+            ("no section", change(&|m| m.member = None)),
+        ] {
+            assert!(why.is_some(), "{what}");
+        }
+        assert!(started.changed(None).is_some());
+    }
+
+    /// The program's connection to the fake agent at `args`.
+    pub(crate) async fn connected(args: &Args) -> Arc<Agent> {
+        let (client, m) = hello(&args.socket, None).await.unwrap();
+        let (m, section) = current(m).unwrap();
+        Arc::new(Agent::new(&args.socket, client, &m, &section))
+    }
+
+    /// A relay that waits on the agent (here an hour) holds no report back: reports have a
+    /// connection of their own, so the agent never takes the program for gone while it relays.
+    #[tokio::test]
+    async fn a_relay_that_waits_holds_no_report_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut slow = held(true, false);
+        slow.node = Name::new("slow").unwrap();
+        let (args, fake) = against_fake(dir.path(), Some(slow)).await;
+        let (client, m) = hello(&args.socket, None).await.unwrap();
+        let (m, section) = current(m).unwrap();
+        let agent = Arc::new(Agent::new(&args.socket, client, &m, &section));
+        let relaying = tokio::spawn({
+            let agent = agent.clone();
+            async move { agent.node_chain().await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(5), agent.report(Report::default()))
+            .await
+            .expect("the report waited on the relay")
+            .unwrap();
+        assert_eq!(fake.reports.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!relaying.is_finished());
+        relaying.abort();
     }
 
     /// N1: its units run it as its own user, never root, with no capabilities, without access to
@@ -737,6 +924,16 @@ mod tests {
                 .unwrap();
             assert!(hidden.split_whitespace().any(|p| p == "-/var/lib/torngat"));
             assert!(!lines.contains(&"[Install]"), "enabled by nothing");
+            if unit.contains("ExecStart=/usr/bin/torngatd controller\n") {
+                // Restarted after each failure, never given up on (the "every 2 s" of the docs).
+                for want in [
+                    "Restart=on-failure",
+                    "RestartSec=2s",
+                    "StartLimitIntervalSec=0",
+                ] {
+                    assert!(lines.contains(&want), "{want}");
+                }
+            }
             assert!(!lines.iter().any(|l| l.starts_with("User=root")));
         }
     }

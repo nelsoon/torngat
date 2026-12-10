@@ -264,37 +264,62 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     drop(r);
 
     // Half a pair: refused, naming both files, and nothing served. (#144 step 1, S1-6: the
-    // controller program refuses and ends with a failure, as its unit would; the agent runs on.)
+    // controller program refuses and ends with a failure, for its unit to start it again; the
+    // agent runs on. The program is run here as its unit runs it, beside an agent that leaves it
+    // to the test.)
     std::fs::remove_file(pki.join("api.key")).unwrap();
-    let (api, api_tls) = (free(), free());
-    let mut c = Running(run(&a, &api, &api_tls));
-    let err = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let mut stderr = c.0.stderr.take().unwrap();
-    let said = err.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = stderr.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            said.lock()
-                .unwrap()
-                .push_str(&String::from_utf8_lossy(&buf[..n]));
-        }
-    });
-    let refusal = "pki/api.pem is there without pki/api.key";
-    let end = Instant::now() + Duration::from_secs(30);
-    while !err.lock().unwrap().contains(refusal) {
-        assert!(Instant::now() < end, "no refusal with half a pair");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        TcpStream::connect(&api).is_err() && TcpStream::connect(&api_tls).is_err(),
-        "an API listener with half a pair"
+    let (api, api_tls, control) = (free(), free(), free());
+    let _agent = Running(
+        Command::new(env!("CARGO_BIN_EXE_torngatd"))
+            .args([
+                "run",
+                "--controller-external",
+                "--control",
+                &control,
+                "--data",
+            ])
+            .arg(&a)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
     );
-    drop(c);
-    let err = err.lock().unwrap().clone();
-    assert!(err.contains(refusal), "{err}");
+    let program = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["controller", "--control", &control, "--join", &free()])
+        .args(["--api", &api, "--api-tls", &api_tls, "--data"])
+        .arg(common::ctl(&a))
+        .arg("--socket")
+        .arg(a.with_extension("run").join("agent.sock"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut program = Running(program);
+    let end = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(s) = program.0.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < end, "still running with half a pair");
+        assert!(
+            TcpStream::connect(&api).is_err() && TcpStream::connect(&api_tls).is_err(),
+            "an API listener with half a pair"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut err = String::new();
+    program
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(!status.success());
+    assert!(
+        err.contains("pki/api.pem is there without pki/api.key"),
+        "{err}"
+    );
     assert!(!pki.join("api.key").exists());
 }
 

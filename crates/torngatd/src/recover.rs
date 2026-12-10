@@ -345,8 +345,12 @@ fn copy_store(data: &Path) -> Res<PathBuf> {
     let store = member::store_dir(data);
     let copy = data.join(COPY);
     remove_copy(data)?;
-    let held = torngat_store::lock(&store)
-        .map_err(|e| format!("{e}: is torngatd running? Stop it first"))?;
+    let held = torngat_store::lock(&store).map_err(|e| {
+        format!(
+            "{e}: is torngatd running? Stop both units first: `systemctl stop torngatd \
+                 torngat-controller`"
+        )
+    })?;
     if let Err(e) = copy_tree(&store, &copy) {
         let e = format!("copying {} to {}: {e}", store.display(), copy.display());
         return Err(match remove_copy(data) {

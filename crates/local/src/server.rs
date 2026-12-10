@@ -44,6 +44,9 @@ pub const IDLE_WITHIN: Duration = Duration::from_secs(300);
 pub const HANDLER_WITHIN: Duration = Duration::from_secs(100);
 /// The least time between two peer certificate requests passed on to the leader.
 pub const PEER_CERTIFICATE_EVERY: Duration = Duration::from_secs(60);
+/// The least time between two requests of the node's key (`node_csr`: a TPM signature each),
+/// for the whole socket.
+pub const NODE_CSR_EVERY: Duration = Duration::from_secs(60);
 /// The wait after an error accepting a connection that may pass (no descriptor left, a
 /// connection given up before it was accepted).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -72,6 +75,8 @@ pub trait Handler: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Chain, Refusal>> + Send;
     /// The node's certificate request and current chain.
     fn node_csr(&self) -> impl Future<Output = Result<NodeCsr, Refusal>> + Send;
+    /// The node's current chain.
+    fn node_chain(&self) -> impl Future<Output = Result<Chain, Refusal>> + Send;
     /// Takes a certificate for the node under the agent's own rule.
     fn node_certificate(
         &self,
@@ -209,6 +214,7 @@ impl Server {
             handler,
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             last_peer_certificate: Mutex::new(None),
+            last_node_csr: Mutex::new(None),
         });
         // Dropped on return: every connection still served is closed.
         let mut connections = JoinSet::new();
@@ -259,6 +265,7 @@ struct Shared<H> {
     handler: Arc<H>,
     slots: Arc<Semaphore>,
     last_peer_certificate: Mutex<Option<Instant>>,
+    last_node_csr: Mutex<Option<Instant>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -332,24 +339,30 @@ async fn answer<H: Handler>(r: Request, said_hello: &mut bool, shared: &Shared<H
                 h.hello().await.map(Answer::Hello)
             }
             _ if !*said_hello => Err(Refusal::new(Code::HelloFirst, "hello first")),
-            Request::PeerCertificate(p) => match peer_certificate_allowed(p.id, shared).await {
-                Ok(()) => h
-                    .peer_certificate(p.id, p.csr)
-                    .await
-                    .map(|chain| Answer::PeerCertificate(Issued { chain })),
-                Err(r) => Err(r),
-            },
-            Request::ControllerCertificate(c) => match c.peer_csr {
-                Some(peer_csr) => h
-                    .controller_certificate(c.csr, peer_csr)
-                    .await
-                    .map(|chain| Answer::ControllerCertificate(Issued { chain })),
-                None => Err(Refusal::new(
-                    Code::Denied,
-                    "a controller certificate is asked with a request of the member key",
-                )),
-            },
-            Request::NodeCsr => h.node_csr().await.map(Answer::NodeCsr),
+            Request::PeerCertificate(p) => relay_peer_certificate(p.id, p.csr, shared)
+                .await
+                .map(|chain| Answer::PeerCertificate(Issued { chain })),
+            Request::ControllerCertificate(c) => h
+                .controller_certificate(c.csr, c.peer_csr)
+                .await
+                .map(|chain| Answer::ControllerCertificate(Issued { chain })),
+            Request::NodeCsr => {
+                let mut last = shared.last_node_csr.lock().await;
+                if last.is_some_and(|t| t.elapsed() < NODE_CSR_EVERY) {
+                    Err(Refusal::new(
+                        Code::TooSoon,
+                        "one request of the node's key a minute",
+                    ))
+                } else {
+                    *last = Some(Instant::now());
+                    drop(last);
+                    h.node_csr().await.map(Answer::NodeCsr)
+                }
+            }
+            Request::NodeChain => h
+                .node_chain()
+                .await
+                .map(|chain| Answer::NodeChain(Issued { chain })),
             Request::NodeCertificate(n) => h
                 .node_certificate(n.chain)
                 .await
@@ -368,8 +381,14 @@ async fn answer<H: Handler>(r: Request, said_hello: &mut bool, shared: &Shared<H
 }
 
 /// A peer certificate request goes on only for the member section's id, while the membership has
-/// not ended, and at most once each [`PEER_CERTIFICATE_EVERY`] for the whole socket.
-async fn peer_certificate_allowed<H: Handler>(id: u64, shared: &Shared<H>) -> Result<(), Refusal> {
+/// not ended, one at a time for the whole socket, and within [`PEER_CERTIFICATE_EVERY`] of a
+/// relay that was answered with a certificate only once that time passed: a relay that failed
+/// (no leader, a refusal) does not use up the minute, so that the program can ask again sooner.
+async fn relay_peer_certificate<H: Handler>(
+    id: u64,
+    csr: Csr,
+    shared: &Shared<H>,
+) -> Result<Chain, Refusal> {
     let current = shared.handler.hello().await?;
     let ours = current
         .as_ref()
@@ -382,14 +401,12 @@ async fn peer_certificate_allowed<H: Handler>(id: u64, shared: &Shared<H>) -> Re
             format!("member {id} is not this node's current membership"),
         ));
     }
+    // Held over the relay: one at a time.
     let mut last = shared.last_peer_certificate.lock().await;
-    let now = Instant::now();
-    if last.is_some_and(|t| now.duration_since(t) < PEER_CERTIFICATE_EVERY) {
-        return Err(Refusal::new(
-            Code::TooSoon,
-            "one peer certificate request a minute",
-        ));
+    if last.is_some_and(|t| t.elapsed() < PEER_CERTIFICATE_EVERY) {
+        return Err(Refusal::new(Code::TooSoon, "one peer certificate a minute"));
     }
-    *last = Some(now);
-    Ok(())
+    let chain = shared.handler.peer_certificate(id, csr).await?;
+    *last = Some(Instant::now());
+    Ok(chain)
 }
