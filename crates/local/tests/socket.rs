@@ -190,6 +190,18 @@ fn start(h: Arc<Fake>, peer_uid: Option<u32>) -> Result<Running, Box<dyn std::er
     })
 }
 
+/// A `hello` of this release's protocol as a raw frame.
+fn hello_frame() -> Vec<u8> {
+    let body = format!(
+        r#"{{"protocol":{},"release":"r"}}"#,
+        torngat_local::PROTOCOL
+    );
+    let mut out = vec![b'H'];
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(body.as_bytes());
+    out
+}
+
 /// Everything the agent sends on a raw connection until it closes it.
 async fn rest(s: &mut UnixStream) -> Vec<u8> {
     let mut out = Vec::new();
@@ -304,15 +316,8 @@ async fn a_key_sent_as_a_request_is_refused_before_the_agent_sees_it() -> Res {
     let fake = Fake::with(Some(membership(2, CA_A, false)));
     let r = start(fake.clone(), None)?;
     let mut s = UnixStream::connect(&r.path).await?;
-    let hello = format!(
-        r#"{{"protocol":{},"release":"r"}}"#,
-        torngat_local::PROTOCOL
-    );
-    let hello = hello.as_bytes();
     let key = r#"{"id":2,"csr":"-----BEGIN PRIVATE KEY-----\nBwgJ\n-----END PRIVATE KEY-----\n"}"#;
-    let mut out = vec![b'H'];
-    out.extend_from_slice(&(hello.len() as u32).to_be_bytes());
-    out.extend_from_slice(hello);
+    let mut out = hello_frame();
     out.push(b'P');
     out.extend_from_slice(&(key.len() as u32).to_be_bytes());
     out.extend_from_slice(key.as_bytes());
@@ -746,8 +751,7 @@ async fn a_refusal_keeps_no_control_character() -> Res {
 async fn an_idle_connection_is_closed_after_a_while() -> Res {
     let r = start(Fake::with(None), None)?;
     let mut c = UnixStream::connect(&r.path).await?;
-    c.write_all(b"H\x00\x00\x00\x1c{\"protocol\":1,\"release\":\"r\"}")
-        .await?;
+    c.write_all(&hello_frame()).await?;
     let t = tokio::time::Instant::now();
     let got = tokio::time::timeout(Duration::from_secs(3600), rest(&mut c)).await?;
     assert_eq!(got.first(), Some(&b'h'));
@@ -767,8 +771,7 @@ async fn a_peer_that_does_not_read_is_closed() -> Res {
     *fake.node_chain.lock().unwrap_or_else(|e| e.into_inner()) = Some(chain(&one.repeat(8)));
     let r = start(fake.clone(), None)?;
     let mut s = UnixStream::connect(&r.path).await?;
-    s.write_all(b"H\x00\x00\x00\x1c{\"protocol\":1,\"release\":\"r\"}")
-        .await?;
+    s.write_all(&hello_frame()).await?;
     const ASKED: usize = 64;
     for _ in 0..ASKED {
         s.write_all(b"N\x00\x00\x00\x02{}").await?;
