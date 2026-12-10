@@ -36,7 +36,7 @@ fn torngatd(args: &[&str], data: &Path, input: &str) -> Output {
 /// The real program, `args` on `data`, as they are.
 fn torngatd_as_given(args: &[&str], data: &Path, input: &str) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(args)
+        .args(common::halves(args))
         .arg("--data")
         .arg(data)
         .stdin(Stdio::piped())
@@ -1470,4 +1470,45 @@ fn a_restore_takes_no_other_node_s_name() {
     let r = run(&b);
     r.wait_node();
     assert_eq!(r.send(None, "GET", "/v1/platform/nodes", "").0, 401);
+}
+
+/// #144 step 1, S1-7a: the recovery code `new-recovery-code` makes crosses from its controller
+/// half to its node half in its own frame only: printed once on standard output, and in nothing
+/// either half writes on standard error, their logs at the debug level included.
+#[test]
+fn the_recovery_code_crosses_only_in_its_own_frame_and_is_never_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let init = [
+        "init",
+        "--name",
+        "n1",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    ok(torngatd(&init, &a, ""));
+    let o = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(common::halves(&["new-recovery-code"]))
+        .arg("--data")
+        .arg(&a)
+        .env("RUST_LOG", "debug")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).to_lowercase();
+    assert!(o.status.success(), "{err}");
+    let out = String::from_utf8(o.stdout).unwrap();
+    let made = code(&out);
+    assert_eq!(out.matches(&made).count(), 1, "{out}");
+    assert!(!err.is_empty(), "the logs were captured");
+    let bare: String = made.chars().filter(|c| *c != '-').collect();
+    for form in [made, bare] {
+        assert!(
+            !err.contains(&form.to_lowercase()),
+            "the code is in the logs"
+        );
+    }
 }

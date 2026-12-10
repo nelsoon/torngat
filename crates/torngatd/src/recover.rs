@@ -2,6 +2,11 @@
 //! as the only voter of its store, the cluster uid and its Raft id kept, a new store history
 //! started. Disaster recovery only.
 //!
+//! What follows runs in the command's controller half, as the controller's user (#144 step 1,
+//! S1-7a, [`crate::offline`]): its node half (root) holds the node's state directory, refuses a
+//! node that is not a controller, sends `node.json` and the node's `identity/ca.pem`, and shows
+//! the prompt and reads the confirmation for it.
+//!
 //! The command works on a copy of the store, never on the original:
 //!
 //! 1. The copy (`store.new/`) is made while the original's locks are held for the whole copy, its
@@ -50,7 +55,8 @@ use torngat_pki::{Ca, PeerCert};
 use torngat_store::{Key, LogPosition, NodeId, Precondition, Prefix, Store, Summary};
 use zeroize::Zeroizing;
 
-use crate::{NodeConfig, Res, Role, member, replaced};
+use crate::offline::Talk;
+use crate::{NodeConfig, Res, member, replaced};
 
 /// The state file of a recovery under way, in the state directory ([`State`]).
 pub(crate) const STATE_FILE: &str = "recover.json";
@@ -250,7 +256,7 @@ pub(crate) fn write_void(
 pub(crate) fn at_run(data: &Path, cfg: &NodeConfig) -> Res<Option<crate::meeting::Pointed>> {
     at_start(
         data,
-        member::of(cfg)?.filter(|_| cfg.role == Role::Controller),
+        member::of(cfg)?.filter(|_| cfg.role == crate::Role::Controller),
     )
 }
 
@@ -482,6 +488,19 @@ pub(crate) struct Asked {
     pub keep: BTreeSet<Name>,
     /// The recovered cluster's one administrator key (`--admin-key`).
     pub admin_keys: AdminKeys,
+}
+
+impl Asked {
+    /// From the command's arguments: `--admin-key` (required), `--without`, `--keep-standby`.
+    pub(crate) fn parse(admin_key: Option<&str>, without: &[String], keep: &[String]) -> Res<Self> {
+        let admin_key = admin_key.ok_or("--admin-key is required")?;
+        let names = |v: &[String]| v.iter().map(|n| crate::node_name(n)).collect::<Res<_>>();
+        Ok(Self {
+            admin_keys: crate::admin_keys_from(admin_key, crate::ADMIN_KEY_NAME)?,
+            without: names(without)?,
+            keep: names(keep)?,
+        })
+    }
 }
 
 /// Another voter of the memberships the copy holds, as its record names it, with the peer key
@@ -829,7 +848,7 @@ fn shown(s: &Summary) -> Vec<String> {
 /// read from a copy made as the recovery makes it and removed after (the original is only read):
 /// to choose, among several surviving controllers, the one to recover (the highest last entry:
 /// term first, then index). Refused while a recovery is under way.
-async fn show(data: &Path, m: &member::MemberConfig) -> Res<()> {
+async fn show(data: &Path, m: &member::MemberConfig, talk: &mut dyn Talk) -> Res<()> {
     refuse_if_cut(data)?;
     member::check_cluster(data, m)?;
     let copy = copy_store(data)?;
@@ -846,53 +865,41 @@ async fn show(data: &Path, m: &member::MemberConfig) -> Res<()> {
             })
             .collect()
     };
-    println!("Cluster {}, this controller member {}:", m.cluster, m.id);
+    talk.out(&format!(
+        "Cluster {}, this controller member {}:",
+        m.cluster, m.id
+    ))?;
     for line in shown(&held.summary) {
-        println!("{line}");
+        talk.out(&line)?;
     }
-    println!("  voters: {}", names(held.summary.voters()).join(", "));
-    println!("Nothing was changed.");
-    Ok(())
+    talk.out(&format!(
+        "  voters: {}",
+        names(held.summary.voters()).join(", ")
+    ))?;
+    talk.out("Nothing was changed.")
 }
 
-/// `torngatd recover-store`: [`recover_with`] the operator's answer on standard input; `None`
-/// is `--show`.
-pub(crate) async fn recover_store(data: PathBuf, asked: Option<Asked>) -> Res<()> {
-    recover_with(&data, asked, crate::read_line).await
-}
-
-/// The recovery of the stopped controller in `data` (see the module), with the operator's typed
-/// confirmation from `answer`; `asked` `None` is `--show`.
-async fn recover_with(
-    node: &Path,
+/// `torngatd recover-store`'s controller half: the recovery of the stopped controller whose
+/// directory is `data` (held by the caller) and whose `node.json` is `cfg` (see the module), its
+/// prompt and confirmation through `talk`; `asked` `None` is `--show`. `own_ca`: the node's
+/// `identity/ca.pem`, which a recovery checks the CA of `pki/` against (required there only).
+pub(crate) async fn recover_with(
+    data: &Path,
+    cfg: &NodeConfig,
+    own_ca: Option<&str>,
     asked: Option<Asked>,
-    mut answer: impl FnMut() -> Res<Zeroizing<String>>,
+    talk: &mut dyn Talk,
 ) -> Res<()> {
-    // Everything but `node.json` and the node's identity is in the controller's directory; this
-    // process opens both until the command runs its controller half as the controller user
-    // (S1-7).
-    let data = &crate::controller_dir(node)?;
-    // The node's directory first: a node that is not a controller has no controller's directory.
-    let _node = crate::hold_state(node)?;
-    let cfg = crate::node_config(node)?;
-    if cfg.role != Role::Controller {
-        return Err(
-            "this node is not a controller: a recovery runs on a controller that was a \
-                    voter of its store"
-                .into(),
-        );
-    }
-    let _held = crate::hold_state(data)?;
-    let m = member::of(&cfg)?
+    let m = member::of(cfg)?
         .ok_or("this controller has no member section")?
         .clone();
     let Some(asked) = asked else {
-        return show(data, &m).await;
+        return show(data, &m, talk).await;
     };
     match read_state(data, &m)? {
         Some(State::Swap { aside, forced, .. }) => {
             let to = finish_swap(data, &aside, m.id)?;
-            println!(
+            return talk.out(&format!(
                 "The recovery cut short was finished: this controller's store is the recovered \
                  one (forced entry {}-{}-{}); the store before it is set aside in {}. Start \
                  torngatd, then make a backup.",
@@ -900,8 +907,7 @@ async fn recover_with(
                 forced.leader,
                 forced.index,
                 to.display()
-            );
-            return Ok(());
+            ));
         }
         Some(State::Void { leader, .. }) => {
             return Err(format!(
@@ -924,13 +930,17 @@ async fn recover_with(
         }
         None => {}
     }
+    // Only a recovery checks the node's CA (a swap cut short is finished without it).
+    let own_ca = own_ca.ok_or(
+        "the node's CA (identity/ca.pem) is missing: a recovery checks this controller's CA \
+         against it",
+    )?;
     member::check_cluster(data, &m)?;
     let copy = copy_store(data)?;
-    match recover_copy(node, data, &cfg, &m, &asked, &mut answer, &copy).await {
+    match recover_copy(own_ca, data, cfg, &m, &asked, talk, &copy).await {
         Ok(done) => {
             let to = finish_swap(data, &done.aside, m.id)?;
-            print_done(&cfg.name, &m, &asked, &done, &to);
-            Ok(())
+            print_done(&cfg.name, &m, &asked, &done, &to, talk)
         }
         Err(e) => Err(abandon(data, e)),
     }
@@ -1015,13 +1025,14 @@ struct Done {
 
 /// Steps 2 to 6 of the module, up to the swap: the copy read, checked, probed, confirmed,
 /// forced, fixed up and stopped, a directory made for the original and phase `swap` recorded.
+/// `own_ca`: the node's `identity/ca.pem`.
 async fn recover_copy(
-    node: &Path,
+    own_ca: &str,
     data: &Path,
     cfg: &NodeConfig,
     m: &member::MemberConfig,
     asked: &Asked,
-    answer: &mut impl FnMut() -> Res<Zeroizing<String>>,
+    talk: &mut dyn Talk,
     copy: &Path,
 ) -> Res<Done> {
     let id = m.id;
@@ -1081,7 +1092,7 @@ async fn recover_copy(
         .into());
     }
     // Early refusals, on what the copy applied: checked again once its tail is applied.
-    check_keys(node, data, &held.stored()?)?;
+    check_keys(own_ca, data, &held.stored()?)?;
     roles_to_take(&held.rows, &me.node, &asked.keep)?;
 
     // The probe: any other voter that answers, or a fault of this node's, refuses the recovery.
@@ -1097,8 +1108,7 @@ async fn recover_copy(
 
     let uid = m.uid()?.to_string();
     let typed = uid.get(..8).ok_or("a cluster uid shorter than 8 digits")?;
-    prompt(&cfg.name, m, s, &others, &probed, asked);
-    let given = answer()?;
+    let given = prompt(&cfg.name, m, s, &others, &probed, asked, talk)?;
     if given.trim().to_ascii_lowercase() != typed {
         return Err(
             "not recovered: the confirmation was not the first 8 digits of the cluster \
@@ -1147,7 +1157,7 @@ async fn recover_copy(
             state: RecoveryState::Active,
             refused_by: None,
         };
-        fix_up(&store, node, data, &me.node, asked, recovery).await
+        fix_up(&store, own_ca, data, &me.node, asked, recovery).await
     }
     .await;
     let stopped = store.shutdown().await;
@@ -1203,8 +1213,9 @@ impl Stored {
 /// The node holds both keys of this cluster: the CA key of `pki/` is the CA of its
 /// `identity/ca.pem`, and its platform key is the one the store records. Its stored settings are
 /// ones this release reads.
-/// `node`: the node's state directory (its identity); `data`: the controller's.
-fn check_keys(node: &Path, data: &Path, stored: &Stored) -> Res<()> {
+/// `own_ca`: the node's `identity/ca.pem`, which its node half sent; `data`: the controller's
+/// directory.
+fn check_keys(own_ca: &str, data: &Path, stored: &Stored) -> Res<()> {
     crate::check_stored_settings(
         crate::StoredSettings {
             roots: stored.roots.as_deref(),
@@ -1213,9 +1224,11 @@ fn check_keys(node: &Path, data: &Path, stored: &Stored) -> Res<()> {
         "this controller's store",
     )?;
     let ca = Ca::load(&data.join("pki"))?;
-    let file = node.join("identity").join("ca.pem");
-    let own = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    if torngat_pki::pem_certs(&own)?.first().map(Vec::as_slice) != Some(ca.cert_der()) {
+    if torngat_pki::pem_certs(own_ca.as_bytes())?
+        .first()
+        .map(Vec::as_slice)
+        != Some(ca.cert_der())
+    {
         return Err(format!(
             "{}: the CA this node holds is not the one of its own identity",
             data.join("pki").display()
@@ -1272,7 +1285,7 @@ fn roles_to_take(
 /// [`torngat_members::recovery::recover`] made and the roles taken.
 async fn fix_up(
     store: &Store,
-    node: &Path,
+    own_ca: &str,
     data: &Path,
     name: &Name,
     asked: &Asked,
@@ -1317,7 +1330,7 @@ async fn fix_up(
         )
         .into());
     }
-    check_keys(node, data, &Stored::read(store).await?)?;
+    check_keys(own_ca, data, &Stored::read(store).await?)?;
     let (nodes, _) = store.read_prefixes(&[keys::nodes()?]).await?;
     let nodes: Vec<(Key, Vec<u8>)> = nodes.into_iter().map(|(k, v)| (k, v.value)).collect();
     let roles = roles_to_take(&nodes, name, &asked.keep)?;
@@ -1394,8 +1407,8 @@ fn finish_swap(data: &Path, aside: &str, id: torngat_store::NodeId) -> Res<PathB
 }
 
 /// The prompt: what the recovery does and loses, the copy's Raft state, the other voters and what
-/// the probe found, and the confirmation asked for. Names and positions only: no key, digest or
-/// token.
+/// the probe found, and the confirmation asked for (through `talk`; its answer returned). Names
+/// and positions only: no key, digest or token.
 fn prompt(
     name: &Name,
     m: &member::MemberConfig,
@@ -1403,24 +1416,23 @@ fn prompt(
     others: &[Other],
     probed: &[Probed],
     asked: &Asked,
-) {
-    eprintln!(
+    talk: &mut dyn Talk,
+) -> Res<Zeroizing<String>> {
+    let mut lines = vec![format!(
         "Recovery of cluster {}: controller {name} (member {}) goes on as the only voter of its \
          store, with what its copy holds. Its copy:",
         m.cluster, m.id
-    );
-    for line in shown(s) {
-        eprintln!("{line}");
-    }
-    eprintln!("It goes on without:");
+    )];
+    lines.extend(shown(s));
+    lines.push("It goes on without:".into());
     for (o, p) in others.iter().zip(probed) {
-        eprintln!("  {} (member {}): {}", o.node, o.id, p.shown());
+        lines.push(format!("  {} (member {}): {}", o.node, o.id, p.shown()));
     }
     if !asked.keep.is_empty() {
         let kept: Vec<&str> = asked.keep.iter().map(Name::as_str).collect();
-        eprintln!("Standby controllers kept: {}.", kept.join(", "));
+        lines.push(format!("Standby controllers kept: {}.", kept.join(", ")));
     }
-    eprintln!(
+    lines.push(format!(
         "No answer proves nothing: if the other controllers are only cut off from this machine, \
          check from a machine that reaches them (`torngat` against their API) before you go on. \
          They must be off for good: if one runs with a majority, there will be two clusters. \
@@ -1430,32 +1442,44 @@ fn prompt(
          tokens are dropped; the administrator key is the one given, alone; nodes start a new \
          history. The store as it is now is set aside, untouched, under {}/.",
         replaced::DIR
-    );
-    eprint!("To go on, type the first 8 digits of the cluster uid shown above: ");
+    ));
+    for line in lines {
+        talk.say(&format!("{line}\n"))?;
+    }
+    talk.ask("To go on, type the first 8 digits of the cluster uid shown above: ")
 }
 
-/// The last words of a recovery made: what was set aside, the old voters and standbys, and what
-/// to do now.
-fn print_done(name: &Name, m: &member::MemberConfig, asked: &Asked, done: &Done, to: &Path) {
-    println!(
-        "Recovered: controller {name} (member {}) is the only voter of cluster {}, its forced \
-         entry {}. Administrator key: {}.",
-        m.id,
-        m.cluster,
-        done.forced,
-        asked
-            .admin_keys
-            .keys()
-            .iter()
-            .map(|k| format!("{} ({})", k.fingerprint, k.name))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    println!(
-        "The store before the recovery is set aside, untouched, in {} (deleted only by \
-         `torngatd member reset --replaced`).",
-        to.display()
-    );
+/// The last words of a recovery made (through `talk`): what was set aside, the old voters and
+/// standbys, and what to do now.
+fn print_done(
+    name: &Name,
+    m: &member::MemberConfig,
+    asked: &Asked,
+    done: &Done,
+    to: &Path,
+    talk: &mut dyn Talk,
+) -> Res<()> {
+    let mut lines = vec![
+        format!(
+            "Recovered: controller {name} (member {}) is the only voter of cluster {}, its forced \
+             entry {}. Administrator key: {}.",
+            m.id,
+            m.cluster,
+            done.forced,
+            asked
+                .admin_keys
+                .keys()
+                .iter()
+                .map(|k| format!("{} ({})", k.fingerprint, k.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        format!(
+            "The store before the recovery is set aside, untouched, in {} (deleted only by \
+             `torngatd member reset --replaced`).",
+            to.display()
+        ),
+    ];
     let ended = |c: &RestoredController| {
         let role = if done.controller_roles_taken.contains(&c.node) {
             "; its role controller taken away"
@@ -1465,20 +1489,19 @@ fn print_done(name: &Name, m: &member::MemberConfig, asked: &Asked, done: &Done,
         format!("    {} (member {}): membership ended{role}", c.node, c.old)
     };
     if !done.others.is_empty() || !done.members.removing_controllers.is_empty() {
-        println!(
+        lines.push(
             "Controllers it went on without: keep each off. Before one starts again, run \
              `torngatd member reset` on it (it removes its copy of the store and the two keys it \
              holds); then give it the role controller again to make it a member under a new id:"
+                .into(),
         );
     }
-    for c in &done.members.controllers {
-        println!("{}", ended(c));
-    }
+    lines.extend(done.members.controllers.iter().map(ended));
     for c in &done.members.removing_controllers {
-        println!(
+        lines.push(format!(
             "    {} (member {}): being removed, ended by this controller once it runs",
             c.node, c.old
-        );
+        ));
     }
     for s in &done.members.standbys {
         let what = if s.kept {
@@ -1487,7 +1510,7 @@ fn print_done(name: &Name, m: &member::MemberConfig, asked: &Asked, done: &Done,
             "not kept: its role standby-controller taken away; it leaves when it next reaches \
              this controller"
         };
-        println!("    standby {} (member {}): {what}", s.node, s.old);
+        lines.push(format!("    standby {} (member {}): {what}", s.node, s.old));
     }
     let others: Vec<&str> = done
         .controller_roles_taken
@@ -1500,15 +1523,19 @@ fn print_done(name: &Name, m: &member::MemberConfig, asked: &Asked, done: &Done,
         .map(Name::as_str)
         .collect();
     if !others.is_empty() {
-        println!(
+        lines.push(format!(
             "Roles controller or standby-controller also taken away from: {}",
             others.join(", ")
-        );
+        ));
     }
-    println!(
+    lines.push(format!(
         "Ids of new members start at {}. Start torngatd, then make a backup now.",
         done.members.next
-    );
+    ));
+    for line in lines {
+        talk.out(&line)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

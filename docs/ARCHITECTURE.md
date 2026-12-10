@@ -174,13 +174,16 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   `void`, naming that leader and its address: every controller of the recovered store writes
   `recover.json` phase `void` and its run ends (its services never start after it); at each start
   a void controller runs its agent and a control endpoint that sends every call to that leader, no
-  store and no API, until `torngatd member reset`. A call closed before TLS (the old side removed
-  the recovered controller) changes nothing and is logged as an error. The leave guard (`Guard`,
+  store and no API, until `torngatd member reset`. A call closed before TLS, or refused as removed
+  (the old side removed the recovered controller) changes nothing and is logged as an error. The
+  leave guard (`Guard`,
   in every controller and standby) holds an instruction that ends this node's membership (a leave,
   a join of a later id) until the node's own replica confirms it (its record `removing` or
-  `removed` at its last read behind the leader, every 10 s, or out of a committed membership) or
-  has had no working leader for 60 s, counted from the later of the process start and the
-  replica's start.
+  `removed` at its last read behind the leader, every 10 s, or out of a committed membership) or a
+  voter of its committed membership refuses its key as removed: the leader at that read or, when
+  no read is made, the one voter it asks at that sample (Q10-2 a′; a voter's peer listener takes
+  a former member's address for this, unless a forced recovery still waits for an old voter).
+  Time without a working leader is no evidence (S1-6b).
 - Controllers use the same resource API as external clients, never the store directly.
 - Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
   object, each kind on its own (instances, pools, volumes, volume types, images, the image
@@ -638,8 +641,16 @@ One executable, two programs:
   the leader's refusal of it as removed, or its answer `left`; time without a leader is no
   evidence (owner's decision Q6 a). The wipe unit empties the directory only with that record, or
   with no copy and no store (the program never ran there), and removes the copy last. The member
-  key is one per member id, removed with the member directory by every wipe. Still to come: the
-  offline commands' halves as the controller user (S1-7).
+  key is one per member id, removed with the member directory by every wipe.
+- Where S1-7 stands (S1-7a, `crates/torngatd/src/offline.rs`): `new-recovery-code`,
+  `set-admin-key`, `recover-store` and `member reset` run in two halves. The node half, the
+  process the operator starts as root, holds the node's directory, `node.json` and the terminal,
+  and opens nothing of the controller's. The controller half (`torngatd controller-half`) runs as
+  a transient unit (`systemd-run --pipe`) with the controller unit's user, sandbox and
+  `StateDirectory=`, and does the command's work in the controller's directory. They talk over
+  the half's standard input and output; the recovery code a command makes is the one secret that
+  crosses, in a frame of its own. Still to come (S1-7b): `init` and `restore`, which still run as
+  root in one process, and the refusal of a recovery cut short in the node's status.
 - A node learns its roles from the controller. The paths that run guests start only on a node
   with the compute role, or while instances of its own remain (see the node's
   roles under Components).

@@ -296,7 +296,9 @@ refused from then on. Giving it the role again makes it a new member, with a new
 
 Members reach each other on their peer address, TCP port 7445 by default, in both directions: the controller connects
 to the standby to send it the store, and the standby to the controller. Allow that port between the members' peer
-addresses, and only there: a member takes a connection only from another member's address. The connection is TLS
+addresses, and only there: a member takes a connection only from another member's address (a controller also from
+the address of a former member, which it then refuses as removed: that is how a member removed while it was stopped
+learns it). The connection is TLS
 1.3 between member certificates; nothing else may use it.
 
 A member listens on its recorded peer address only, and connects from it, so that address must be one of the node's
@@ -665,7 +667,8 @@ told to leave.
 
 A node that held the keys keeps them on its disk until it hears that its membership ended; nothing takes back a key
 once it was copied. A controller removed while it was down, whose node is then deleted, never hears it: it keeps the
-cluster's CA key and platform key. On such a node, stop `torngatd` and run `torngatd member reset`: it shows what it
+cluster's CA key and platform key (one whose node still exists is told when it starts again, and clears itself).
+On such a node, stop `torngatd` and run `torngatd member reset`: it shows what it
 clears and asks you to type `yes`; the node keeps its list of controllers, so `--controller` is not
 needed, but it is needed on a node whose `node.json` has no controller address, such as the first controller (see
 [Clear a standby's copy](#clear-a-standbys-copy)). Or wipe the node. Changing the

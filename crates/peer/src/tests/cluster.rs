@@ -437,3 +437,108 @@ async fn a_learner_installs_a_snapshot_and_reads_behind_the_leaders_read_index()
     );
     c.stop_all().await;
 }
+/// Q10-2 a′, the probe (`ReadIndexClient::removed_at`): standby 4, a learner of voters 1 to 3
+/// whose listeners are voters' (they take a former member's address), asks one voter at a time.
+/// Its own records (its dialer's) hold it as a member throughout; the voters' records change.
+/// - Refused before any dial: itself, a learner, an id of no voter, a voter whose record here is
+///   removed.
+/// - `false` while the voters have not applied its removal (the leader answers an index, a
+///   follower "not the leader"), for another key of its node (refused as another key), and for a
+///   voter that is off.
+/// - `true` from the leader and from a follower once they hold it removed.
+/// - No connection kept: none in its dialer, and each voter takes one connection per member at
+///   most, which the next probe needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_takes_only_a_refusal_as_removed() {
+    let mut c = Cluster::new();
+    c.formers = true;
+    c.limits.connections_per_member = 1;
+    form_three(&mut c).await;
+    let voters_ = stores(&c, &[1, 2, 3]);
+    let refs: Vec<&Store> = voters_.iter().collect();
+    let leader = leader_of(&refs, None).await;
+    c.add(4, Kind::Standby).await;
+    c.add(5, Kind::Standby).await;
+    let named = c.record(leader);
+    c.start(4, Some(Bootstrap { leader: named })).await;
+    for id in [4, 5] {
+        c.store(leader)
+            .raft()
+            .add_learner(id, Node::default(), id == 4)
+            .await
+            .unwrap();
+    }
+    let r = put(&refs, "learners").await;
+    applied(c.store(4), r).await;
+    let follower = (1..=3).find(|i| *i != leader).unwrap();
+    let off = 6 - leader - follower;
+
+    // Standby 4's own records, which hold it as a member.
+    let own = StaticRoster::new(c.roster.members().unwrap().to_vec());
+    let asker = |cert: Arc<PeerCert>| {
+        let dialer = Arc::new(Dialer::new(4, c.uid, c.ca.cert_der(), cert, own.clone()));
+        (
+            ReadIndexClient::new(dialer.clone(), c.store(4).clone()),
+            dialer,
+        )
+    };
+    let (probe, dialer) = asker(c.creds[&4].cert(&c.ca));
+    let soon = || tokio::time::Instant::now() + Duration::from_secs(5);
+
+    // Refused before any dial.
+    for (id, why) in [
+        (4, "this replica"),
+        (5, "not a voter of this replica's committed membership"),
+        (9, "not a voter of this replica's committed membership"),
+    ] {
+        match probe.removed_at(id, soon()).await {
+            Err(crate::read::ReadError::NotAsked(i, w)) => assert_eq!((i, w), (id, why)),
+            r => panic!("{id}: {r:?}"),
+        }
+    }
+    let set_removed = |removed: bool| {
+        own.update(|ms| {
+            for m in ms.iter_mut().filter(|m| m.id == follower) {
+                m.removed = removed;
+            }
+        })
+    };
+    set_removed(true);
+    assert!(matches!(
+        probe.removed_at(follower, soon()).await,
+        Err(crate::read::ReadError::Call(crate::dial::CallError::Removed(i))) if i == follower
+    ));
+    set_removed(false);
+
+    // The voters have not applied its removal: an index, "not the leader".
+    for v in [leader, follower] {
+        assert!(!probe.removed_at(v, soon()).await.unwrap(), "{v}");
+    }
+
+    // Removed on the voters' side.
+    c.change(4, |m| m.removed = true);
+    for v in [leader, follower, leader, follower] {
+        assert!(probe.removed_at(v, soon()).await.unwrap(), "{v}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Another key of its node: refused as another key, not as removed.
+    let other = Cred::new(&c.ca, "m4", OffsetDateTime::now_utc());
+    let (probe_other, _) = asker(other.cert(&c.ca));
+    assert!(!probe_other.removed_at(leader, soon()).await.unwrap());
+    // A voter that is off.
+    c.nodes.get_mut(&off).unwrap().stop().await;
+    assert!(!probe.removed_at(off, soon()).await.unwrap());
+
+    assert!(
+        dialer.dialed().is_empty(),
+        "a connection kept by the dialer"
+    );
+    for v in [leader, follower] {
+        assert_eq!(
+            get(&c.stats(v).refused_connections),
+            0,
+            "{v}: a connection kept"
+        );
+    }
+    c.stop_all().await;
+}

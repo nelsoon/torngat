@@ -52,6 +52,7 @@ mod meeting;
 mod member;
 mod member_key;
 mod node_key;
+mod offline;
 mod program;
 mod promotion;
 mod recover;
@@ -250,6 +251,10 @@ enum Cmd {
     NewRecoveryCode {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
+        /// Tests only, refused as root: the controller half runs as a child process of this
+        /// one, as its user, in the directory beside --data.
+        #[arg(long, hide = true)]
+        controller_child: bool,
     },
     /// Replace the administrator keys by this one, the others refused from then on (stop torngatd
     /// first; a controller that is the only voter of its store): the way back after a lost key,
@@ -263,6 +268,10 @@ enum Cmd {
         /// Its name in the cluster.
         #[arg(long, default_value = "admin")]
         name: String,
+        /// Tests only, refused as root: the controller half runs as a child process of this
+        /// one, as its user, in the directory beside --data.
+        #[arg(long, hide = true)]
+        controller_child: bool,
     },
     /// Set this machine up as the one controller of the cluster a backup was made of: on an empty
     /// state directory, or in place on a stopped node of that cluster (its name, key, volumes and
@@ -324,6 +333,10 @@ enum Cmd {
         /// a copy, and change nothing: to choose which surviving controller to recover.
         #[arg(long, conflicts_with_all = ["without", "keep_standby", "admin_key"])]
         show: bool,
+        /// Tests only, refused as root: the controller half runs as a child process of this
+        /// one, as its user, in the directory beside --data.
+        #[arg(long, hide = true)]
+        controller_child: bool,
     },
     /// This node's membership of the store (a standby controller).
     Member {
@@ -433,6 +446,14 @@ enum Cmd {
         #[arg(long, default_value = torngat_local::SOCKET)]
         socket: PathBuf,
     },
+    /// The controller half of an offline command (#144 step 1, S1-7a): run by the command, as the
+    /// controller's user, on the controller's directory; it talks to the command on its standard
+    /// input and output.
+    #[command(name = "controller-half", hide = true)]
+    ControllerHalf {
+        #[arg(long, default_value = "/var/lib/torngat-controller")]
+        data: PathBuf,
+    },
     /// Write a new host image to this node's other slot, show how an update went, or cancel a
     /// staged one (root only).
     #[command(name = "host-update")]
@@ -475,6 +496,10 @@ enum MemberCmd {
         /// after a confirmation, and nothing else.
         #[arg(long, conflicts_with = "controller")]
         replaced: bool,
+        /// Tests only, refused as root: the controller half runs as a child process of this
+        /// one, as its user, in the directory beside --data.
+        #[arg(long, hide = true)]
+        controller_child: bool,
     },
 }
 
@@ -608,9 +633,9 @@ fn node_name(raw: &str) -> Res<Name> {
 
 /// Holds `data`, the node's state directory, for as long as the file returned is open: an
 /// exclusive `flock` on the directory itself, which `run` holds while the daemon runs (released
-/// with the process) and `member reset` and the offline commands of a controller
-/// (`new-recovery-code`, `set-admin-key`, through [`open_offline`]) take before they read or
-/// change anything. Refused while another process holds it.
+/// with the process) and the node halves of the offline commands ([`offline::node_half`]) take
+/// before they read or change anything; the controller program and the controller halves take the
+/// controller's directory the same way. Refused while another process holds it.
 fn hold_state(data: &Path) -> Res<std::fs::File> {
     let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
     match dir.try_lock() {
@@ -786,36 +811,12 @@ pub(crate) fn admin_keys_from(
 /// The name `init` and `restore` give the administrator key.
 pub(crate) const ADMIN_KEY_NAME: &str = "admin";
 
-/// `torngatd set-admin-key`: replaces the administrator keys of a stopped controller that is the
-/// only voter of its store by one key (a compare-and-swap on the value read, or on its absence: a
-/// store made before administrator keys has none), after deleting the admin token's digest such a
-/// store holds ([`replace_admin_keys`]: a binary made before administrator keys then refuses the
-/// store). Nothing else is written; no secret is made.
+/// `set-admin-key` on the node whose state directory is `data`, its controller half in this
+/// process, on the controller's directory beside it (tests).
+#[cfg(test)]
 async fn set_admin_key_cmd(data: PathBuf, fingerprint: &str, name: &str) -> Res<()> {
-    let keys = admin_keys_from(fingerprint, name)?;
-    let (_running, store) = open_offline(&data, &controller_dir(&data)?).await?;
-
-    let written = replace_admin_keys(&store, &keys).await;
-    let stopped = store.shutdown().await;
-    match (written, stopped) {
-        (Ok(()), stopped) => {
-            println!(
-                "The administrator key is now {fingerprint} ({name}); every other key is refused. \
-                 Start torngatd again."
-            );
-            stopped
-                .map_err(|e| format!("the key was set; stopping the store then failed: {e}").into())
-        }
-        // Not known whether the write was applied: running the command again settles it.
-        (Err(e), Ok(())) => {
-            Err(format!("the administrator key may not be set ({e}): run the command again").into())
-        }
-        (Err(e), Err(s)) => Err(format!(
-            "the administrator key may not be set ({e}): run the command again (stopping the \
-             store failed too: {s})"
-        )
-        .into()),
-    }
+    let launch = offline::Launch::in_process(controller_dir(&data)?, false);
+    offline::node_half::set_admin_key(&data, fingerprint, name, &launch)
 }
 
 /// The writes of `set-admin-key` on `store`: first the admin token's digest of a version before
@@ -1038,7 +1039,7 @@ async fn init(
     torngat_controller::tpm_roots::encode(&roots).map_err(|e| format!("--tpm-ca: {e}"))?;
 
     data_root(&data)?;
-    // Until the offline commands run their controller half as the controller user (S1-7), this
+    // Until `init` runs its controller half as the controller user (S1-7b), this
     // process makes the controller's directory and its files.
     private_dir(&cdata)?;
     let ca = Ca::generate()?;
@@ -1222,28 +1223,15 @@ pub(crate) fn hold_both(data: &Path, cdata: &Path) -> Res<Vec<std::fs::File>> {
     Ok(held)
 }
 
-/// Opens a stopped controller's store (in the controller's directory `cdata`) for an offline
-/// command, as its one voter, with both state directories held as `run`, `controller` and
-/// `member reset` hold them ([`hold_both`], released when the files returned are dropped):
-/// refused when a program holds either, this node is not a controller or not a member, its store
-/// is of another cluster, cannot be opened (the controller program holds it), or whose store's
-/// membership is not this one voter alone (an offline write on one of several voters would not be
-/// the cluster's).
-async fn open_offline(
-    data: &Path,
-    cdata: &Path,
-) -> Res<(Vec<std::fs::File>, torngat_store::Store)> {
-    // The node's directory first: a node that is not a controller has no controller's directory.
-    let mut running = vec![hold_state(data)?];
-    let cfg: NodeConfig = serde_json::from_slice(&std::fs::read(data.join("node.json"))?)?;
-    if cfg.role != Role::Controller {
-        return Err("this node is not a controller".into());
-    }
-    if cdata != data {
-        running.extend([hold_state(cdata)?]);
-    }
+/// Opens a stopped controller's store (in the controller's directory `cdata`, which the caller
+/// holds, as the controller program holds it) for an offline command's controller half, as its
+/// one voter; `cfg` is the node's `node.json`. Refused when a recovery was cut short, the node is
+/// not a member, its store is of another cluster, cannot be opened (the controller program holds
+/// it), or whose store's membership is not this one voter alone (an offline write on one of
+/// several voters would not be the cluster's).
+pub(crate) async fn open_offline(cdata: &Path, cfg: &NodeConfig) -> Res<torngat_store::Store> {
     recover::refuse_if_cut(cdata)?;
-    let m = member::of(&cfg)?.ok_or("this node is not a member of the store")?;
+    let m = member::of(cfg)?.ok_or("this node is not a member of the store")?;
     member::check_cluster(cdata, m)?;
     let store = open_store_unled(cdata, Cluster::Existing, m.id)
         .await
@@ -1297,21 +1285,15 @@ async fn open_offline(
             Err(s) => format!("{e} (stopping the store failed too: {s})").into(),
         });
     }
-    Ok((running, store))
+    Ok(store)
 }
 
+/// `new-recovery-code` on the node whose state directory is `data`, its controller half in this
+/// process, on the controller's directory beside it (tests).
+#[cfg(test)]
 async fn new_recovery_code(data: PathBuf) -> Res<()> {
-    let cdata = controller_dir(&data)?;
-    let (_running, store) = open_offline(&data, &cdata).await?;
-    let made = async {
-        let platform_key = load_platform_key(&store, &cdata).await?;
-        backup::new_code(&store, &platform_key).await
-    }
-    .await;
-    store.shutdown().await?;
-    backup::print_code(&made?)?;
-    println!("Backups made before still need the old code.");
-    Ok(())
+    let launch = offline::Launch::in_process(controller_dir(&data)?, false);
+    offline::node_half::new_recovery_code(&data, &launch)
 }
 
 async fn join(
@@ -1423,7 +1405,7 @@ fn own_endpoint(control: SocketAddr) -> String {
 /// address behind a list of controllers it cannot reach.
 fn set_controller(data: &Path, controller: &str) -> Res<()> {
     let _running = hold_state(data)?;
-    let address = reset::controller_address(controller)?;
+    let address = offline::node_half::controller_address(controller)?;
     let mut cfg = node_config(data)?;
     forget_controllers(data)?;
     cfg.controller = Some(address);
@@ -2174,7 +2156,9 @@ async fn run_controller(
         let (w, own) = (opened.wired.clone(), opened.wired.clone());
         tokio::spawn(member::listen(
             move || {
-                w.listener(None)
+                // A voter's listener: it also takes a former member's address, whose calls its
+                // gate refuses as removed (Q10-2 a′).
+                w.controller_listener()
                     .with_meeting(meeting.clone())
                     .with_renewal(signer.clone())
                     .with_keys(giver.clone())
@@ -3177,12 +3161,24 @@ async fn main_async() -> Res<()> {
             );
             Ok(())
         }
-        Cmd::NewRecoveryCode { data } => new_recovery_code(data).await,
+        Cmd::NewRecoveryCode {
+            data,
+            controller_child,
+        } => offline::node_half::new_recovery_code(
+            &data,
+            &offline::Launch::for_node(&data, controller_child)?,
+        ),
         Cmd::SetAdminKey {
             data,
             fingerprint,
             name,
-        } => set_admin_key_cmd(data, &fingerprint, &name).await,
+            controller_child,
+        } => offline::node_half::set_admin_key(
+            &data,
+            &fingerprint,
+            &name,
+            &offline::Launch::for_node(&data, controller_child)?,
+        ),
         Cmd::Restore {
             data,
             backup,
@@ -3213,20 +3209,20 @@ async fn main_async() -> Res<()> {
             keep_standby,
             admin_key,
             show,
+            controller_child,
         } => {
-            let asked = match (show, admin_key) {
-                (true, _) => None,
-                (false, None) => return Err("--admin-key is required".into()),
-                (false, Some(key)) => {
-                    let names = |v: &[String]| v.iter().map(|n| node_name(n)).collect::<Res<_>>();
-                    Some(recover::Asked {
-                        admin_keys: admin_keys_from(&key, ADMIN_KEY_NAME)?,
-                        without: names(&without)?,
-                        keep: names(&keep_standby)?,
-                    })
-                }
+            // Checked here, before anything is opened; the controller half reads them again.
+            if !show {
+                recover::Asked::parse(admin_key.as_deref(), &without, &keep_standby)?;
+            }
+            let command = offline::wire::Command::RecoverStore {
+                show,
+                admin_key,
+                without,
+                keep: keep_standby,
             };
-            recover::recover_store(data, asked).await
+            let launch = offline::Launch::for_node(&data, controller_child)?;
+            offline::node_half::recover_store(&data, command, &launch)
         }
         Cmd::HostImage { cmd } => host_update(cmd).await,
         Cmd::Member {
@@ -3235,8 +3231,14 @@ async fn main_async() -> Res<()> {
                     data,
                     controller,
                     replaced,
+                    controller_child,
                 },
-        } => reset::run(&data, controller.as_deref(), replaced),
+        } => offline::node_half::reset_cmd(
+            &data,
+            controller.as_deref(),
+            replaced,
+            &offline::Launch::for_node(&data, controller_child)?,
+        ),
         Cmd::DhcpServer { tap, leases } => Ok(torngat_agent::dhcp::serve(&tap, &leases).await?),
         Cmd::MetadataServer { listen, table } => {
             Ok(torngat_agent::metadata::serve(listen, &table).await?)
@@ -3318,6 +3320,7 @@ async fn main_async() -> Res<()> {
             .await
         }
         Cmd::ControllerWipe { data, socket } => program::wipe(data, socket).await,
+        Cmd::ControllerHalf { data } => offline::controller_half::main(data).await,
     }
 }
 
@@ -4389,6 +4392,37 @@ mod tests {
         assert!(services.contains("let keys = desk.open(ctl);"));
         assert_eq!(code.matches(".with_keys(").count(), 1);
         assert_eq!(code.matches(".open(ctl)").count(), 1);
+    }
+
+    /// Q10-2 a′: only a voter's peer listener takes a former member's address. `run_controller`
+    /// (the run of a controller that votes) makes its listener with `controller_listener`, the one
+    /// call of it in this program; the listener of a member that does not vote (`member::run`)
+    /// stays a member's (`listener`). A scan of the source, not a proof (the admission itself:
+    /// `torngat_peer`'s tests).
+    #[test]
+    fn only_the_controller_s_run_takes_former_addresses() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut calls = Vec::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.extend([p]);
+                } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("tests.rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let n = code_of(&text).matches("controller_listener(").count();
+                    calls.extend(std::iter::repeat_n(p.clone(), n));
+                }
+            }
+        }
+        assert_eq!(calls, [src.join("main.rs")], "one call, in main.rs");
+        let text = std::fs::read_to_string(src.join("main.rs")).unwrap();
+        let run = item(code_of(&text), "\nasync fn run_controller(");
+        assert_eq!(run.matches("controller_listener(").count(), 1);
+        assert_eq!(run.matches(".listener(").count(), 0);
+        let text = std::fs::read_to_string(src.join("member.rs")).unwrap();
+        assert!(code_of(&text).contains("move || w.listener(bootstrap.clone()),"));
     }
 
     /// A key file given where a fingerprint goes (a mistake) is refused without being echoed:

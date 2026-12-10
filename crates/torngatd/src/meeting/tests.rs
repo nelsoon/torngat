@@ -180,11 +180,15 @@ struct Member {
     spki: String,
     data: tempfile::TempDir,
     run: Option<Run>,
+    /// Started with no bootstrap leader, its listener is a voter's as `run_controller` makes it
+    /// (`Wired::controller_listener`: it also takes a former member's address, Q10-2 a′).
+    formers: bool,
 }
 
 struct Run {
     wired: Arc<Wired>,
     guard: Guard,
+    stats: Arc<torngat_peer::listen::Stats>,
     stop: tokio::sync::oneshot::Sender<()>,
     serve: tokio::task::JoinHandle<()>,
     left: tokio::sync::watch::Receiver<bool>,
@@ -225,6 +229,7 @@ impl Member {
             spki,
             data,
             run: None,
+            formers: false,
         }
     }
 
@@ -282,9 +287,12 @@ impl Member {
         let watch = guard.follow(wired.clone());
         let (left_tx, left) = tokio::sync::watch::channel(false);
         let meeting = OldVoter::new(watch, self.data.path().to_path_buf(), Q, left_tx).meeting();
-        let listener = wired
-            .listener(bootstrap.map(member::bootstrap))
-            .with_meeting(meeting);
+        let listener = match bootstrap {
+            None if self.formers => wired.controller_listener(),
+            b => wired.listener(b.map(member::bootstrap)),
+        }
+        .with_meeting(meeting);
+        let stats = listener.stats();
         let deadline = Instant::now() + Duration::from_secs(10);
         let tcp = loop {
             match tokio::net::TcpListener::bind(self.addr).await {
@@ -306,6 +314,7 @@ impl Member {
         self.run = Some(Run {
             wired,
             guard,
+            stats,
             stop,
             serve,
             left,
@@ -394,11 +403,18 @@ struct Three {
 
 impl Three {
     async fn form() -> Self {
+        Self::form_with(false).await
+    }
+
+    /// [`Three::form`], each listener a voter's as `run_controller` makes it when `formers`.
+    async fn form_with(formers: bool) -> Self {
         let ca = Arc::new(Ca::generate().unwrap());
         let uid = ClusterUid::from_bytes(torngat_pki::random::<16>().unwrap());
         let mut m = Vec::new();
         for id in 1..=3 {
-            m.push(Member::new(uid, id).await);
+            let mut one = Member::new(uid, id).await;
+            one.formers = formers;
+            m.push(one);
         }
         m[0].start(&ca, uid, None).await;
         let s = m[0].store().clone();
@@ -442,6 +458,17 @@ impl Three {
         let last = put(&[&s], "formed").await;
         for o in &m {
             applied(o.store(), last).await;
+        }
+        if formers {
+            // Voters now: started again as `run_controller` runs a controller that votes, with
+            // a voter's listener, one at a time.
+            for i in 1..3 {
+                m[i].stop().await;
+                m[i].start(&ca, uid, None).await;
+                let stores: Vec<&Store> = m.iter().map(|o| o.store()).collect();
+                let last = put(&stores, &format!("restarted-{}", i + 1)).await;
+                applied(m[i].store(), last).await;
+            }
         }
         Self { ca, uid, m }
     }
@@ -1771,4 +1798,358 @@ async fn a_controller_with_no_membership_is_not_held_back() {
     run.abort();
     let _ = run.await;
     wired.store.shutdown().await.unwrap();
+}
+// ---------- Q10-2 a′: a removed member asks a voter ----------
+
+impl Member {
+    /// Its replica's watch.
+    fn watch(&self) -> Arc<Watch> {
+        let guard = &self.run.as_ref().unwrap().guard;
+        guard.replica.lock().unwrap().clone().unwrap()
+    }
+
+    /// The probes its watch has made so far.
+    fn probes(&self) -> usize {
+        self.watch()
+            .probes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Its listener's full handshakes so far (each probe it is asked makes one).
+    fn handshakes(&self) -> u64 {
+        self.run
+            .as_ref()
+            .unwrap()
+            .stats
+            .full_handshakes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The evidence its guard has for the end of its own membership (`votes`: as a voter's).
+    fn evidence(&self, votes: bool) -> Result<crate::kept::Evidence, Held> {
+        self.run.as_ref().unwrap().guard.evidence(self.id, votes)
+    }
+
+    /// [`Member::evidence`], waited for up to `within`.
+    async fn evidence_within(&self, votes: bool, within: Duration) -> crate::kept::Evidence {
+        let deadline = Instant::now() + within;
+        loop {
+            match self.evidence(votes) {
+                Ok(e) => return e,
+                Err(e) => assert!(Instant::now() < deadline, "member {}: {e}", self.id),
+            }
+            tokio::time::sleep(Q.sample / 2).await;
+        }
+    }
+}
+
+impl Three {
+    /// A standby `c<id>` (the next id): its record a non-voting member's, started from the
+    /// leader of `side` and made its learner, caught up.
+    async fn standby(&mut self, id: NodeId, side: &[NodeId]) {
+        assert_eq!(self.m.len() + 1, id as usize);
+        let (ca, uid) = (self.ca.clone(), self.uid);
+        let one = Member::new(uid, id).await;
+        self.m.extend([one]);
+        let l = leader_of(&self.stores(side), None).await;
+        let s = self.m[l as usize - 1].store().clone();
+        let me = &self.m[id as usize - 1];
+        let record = torngat_members::Record {
+            kind: MemberKind::NonVoting,
+            state: MemberState::Ready,
+            ..me.record()
+        };
+        s.put(
+            torngat_members::record_key(id).unwrap(),
+            torngat_members::encode(&record).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+        torngat_members::pin(&s, id, &me.spki).await.unwrap();
+        let boot = self.m[l as usize - 1].leader();
+        self.m[id as usize - 1].start(&ca, uid, Some(&boot)).await;
+        s.raft()
+            .add_learner(id, Node::default(), true)
+            .await
+            .unwrap();
+        let last = put(&self.stores(side), &format!("standby-{id}")).await;
+        applied(self.m[id as usize - 1].store(), last).await;
+    }
+
+    /// Ends member `id` on the leader of `side` (`id` stopped, so its replica sees none of it):
+    /// out of Raft's membership, then its record `removed`, applied on all of `side`.
+    async fn remove(&self, id: NodeId, side: &[NodeId]) {
+        let l = leader_of(&self.stores(side), None).await;
+        let s = self.m[l as usize - 1].store().clone();
+        let mut voters = s.membership().voters;
+        if voters.remove(&id) {
+            s.change_voters_if(voters, s.membership().id).await.unwrap();
+        }
+        if s.membership().learners.contains(&id) {
+            s.raft()
+                .change_membership(
+                    openraft::ChangeMembers::RemoveNodes(BTreeSet::from([id])),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+        let key = torngat_members::record_key(id).unwrap();
+        let held = s.get(&key).await.unwrap().unwrap();
+        let removed = torngat_members::Record {
+            state: MemberState::Removed,
+            ..torngat_members::decode(&held.value).unwrap()
+        };
+        s.put(
+            key,
+            torngat_members::encode(&removed).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+        let last = put(&self.stores(side), &format!("removed-{id}")).await;
+        for i in side {
+            applied(self.m[*i as usize - 1].store(), last).await;
+        }
+    }
+}
+
+/// Q10-2 a′: a member removed while it was stopped gets its evidence once started: a voter's
+/// listener takes its former address and refuses it as removed, at its read behind the leader it
+/// names, or at the voter its probe asks. First a voter; then a standby whose last leader is
+/// stopped too (its probe asks the other voter, which has no quorum and still refuses it). Before:
+/// closed before TLS, no evidence, held until `torngatd member reset`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_removed_while_stopped_gets_its_evidence_from_a_voter() {
+    let mut t = Three::form_with(true).await;
+    t.standby(4, &[1, 2, 3]).await;
+    let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+    let x = (1..=3).find(|i| *i != l).unwrap();
+    let side: Vec<NodeId> = (1..=3).filter(|i| *i != x).collect();
+    t.m[x as usize - 1].stop().await;
+    t.remove(x, &side).await;
+    t.start(x).await;
+    let within = Duration::from_secs(20);
+    assert_eq!(
+        t.m[x as usize - 1].evidence_within(true, within).await,
+        crate::kept::Evidence::Refused
+    );
+    // A standby whose last leader is stopped too.
+    t.m[3].stop().await;
+    t.remove(4, &side).await;
+    let l = leader_of(&t.stores(&side), None).await;
+    t.m[l as usize - 1].stop().await;
+    t.start(4).await;
+    assert_eq!(
+        t.m[3].evidence_within(false, within).await,
+        crate::kept::Evidence::Refused
+    );
+    t.stop().await;
+}
+
+/// Q10-2 a′, rule against option d (guard): a live standby and the one voter left without a
+/// quorum. The standby's read is never made, so it asks a voter at each sample: the live voter
+/// takes it as a member and refuses nothing, the others are off. However long, no evidence for
+/// either, and no time without a leader counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_without_a_refusal_gives_no_evidence_however_long() {
+    let mut t = Three::form_with(true).await;
+    t.standby(4, &[1, 2, 3]).await;
+    let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+    for i in (1..=3).filter(|i| *i != l) {
+        t.m[i as usize - 1].stop().await;
+    }
+    let asked = t.m[3].probes();
+    let end = Instant::now() + Q.no_leader * 3;
+    while Instant::now() < end {
+        assert!(t.m[3].evidence(false).is_err(), "the live standby");
+        assert!(t.m[l as usize - 1].evidence(true).is_err(), "the voter");
+        tokio::time::sleep(Q.sample / 2).await;
+    }
+    assert!(t.m[3].probes() > asked, "the standby asked no voter");
+    t.stop().await;
+}
+
+/// Q10-2 a′, the probe's bounds: a member whose read behind its leader is made asks no voter
+/// (none of the voters' listeners sees a new connection); one whose read fails asks one voter per
+/// sample at most, the voters in turn (the one voter left running is asked about one sample in
+/// three).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_with_a_working_leader_asks_no_voter_and_one_without_asks_one_per_sample() {
+    let mut t = Three::form_with(true).await;
+    t.standby(4, &[1, 2, 3]).await;
+    let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+    // A working leader.
+    tokio::time::sleep(Q.sample * 3).await;
+    let (asked, shakes): (usize, Vec<u64>) = (
+        t.m[3].probes(),
+        t.m[..3].iter().map(Member::handshakes).collect(),
+    );
+    tokio::time::sleep(Q.sample * 20).await;
+    assert_eq!(t.m[3].probes(), asked, "a probe with a working leader");
+    assert_eq!(
+        t.m[..3].iter().map(Member::handshakes).collect::<Vec<_>>(),
+        shakes,
+        "a voter's listener saw a new connection"
+    );
+    // No working leader: the voters but `l` stopped.
+    for i in (1..=3).filter(|i| *i != l) {
+        t.m[i as usize - 1].stop().await;
+    }
+    let (asked, shakes, since) = (
+        t.m[3].probes(),
+        t.m[l as usize - 1].handshakes(),
+        Instant::now(),
+    );
+    let deadline = since + Duration::from_secs(30);
+    while t.m[3].probes() < asked + 9 {
+        assert!(Instant::now() < deadline, "the standby asks too few voters");
+        tokio::time::sleep(Q.sample).await;
+    }
+    let (probes, elapsed) = (t.m[3].probes() - asked, since.elapsed());
+    let samples = elapsed.as_millis() / Q.sample.as_millis() + 1;
+    assert!(
+        probes as u128 <= samples,
+        "{probes} probes in {samples} samples"
+    );
+    let at_l = t.m[l as usize - 1].handshakes() - shakes;
+    assert!(at_l >= 1, "the running voter never asked");
+    assert!(
+        at_l as usize <= probes / 3 + 1,
+        "{at_l} of {probes} probes to one voter of three"
+    );
+    t.stop().await;
+}
+
+/// Q10-2 a′ (guard): the refusal, once noted, is never cleared: later samples whose read is not
+/// made ask no voter, and the evidence stays, however long. A live standby whose voters but one
+/// are off: it probes at each sample until its latch is set, then never again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_refused_latch_outlives_a_later_probe() {
+    let mut t = Three::form_with(true).await;
+    t.standby(4, &[1, 2, 3]).await;
+    let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+    for i in (1..=3).filter(|i| *i != l) {
+        t.m[i as usize - 1].stop().await;
+    }
+    let s = &t.m[3];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while s.probes() < 2 {
+        assert!(Instant::now() < deadline, "no probe");
+        tokio::time::sleep(Q.sample).await;
+    }
+    assert!(s.evidence(false).is_err());
+    s.watch()
+        .refused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // A probe in progress when the latch was set ends within its bound.
+    tokio::time::sleep(Q.call + Q.sample).await;
+    let asked = s.probes();
+    let end = Instant::now() + Q.no_leader * 2;
+    while Instant::now() < end {
+        assert_eq!(s.evidence(false).unwrap(), crate::kept::Evidence::Refused);
+        tokio::time::sleep(Q.sample / 2).await;
+    }
+    assert_eq!(s.probes(), asked, "a probe once refused");
+    t.stop().await;
+}
+
+/// Q10-2-a4: after a forced recovery, a member of the side it replaced (here a standby, stopped
+/// through the recovery) gets no evidence from the recovered controller while an old voter still
+/// waits: its listener closes the former address before TLS (guard). Once every old voter has
+/// left, it takes it and refuses it as removed: evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_evidence_from_a_recovered_controller_while_an_old_voter_waits() {
+    let mut t = Three::form_with(true).await;
+    t.standby(4, &[1, 2, 3]).await;
+    t.m[3].stop().await;
+    t.m[2].stop().await;
+    t.m[1].stop().await;
+    t.recover_c1().await;
+    let closed = t.m[0].run.as_ref().unwrap().stats.clone();
+    let refused_before = closed
+        .refused_source
+        .load(std::sync::atomic::Ordering::SeqCst);
+    t.start(4).await;
+    let end = Instant::now() + Q.no_leader * 2;
+    while Instant::now() < end {
+        assert!(t.m[3].evidence(false).is_err(), "while an old voter waits");
+        tokio::time::sleep(Q.sample / 2).await;
+    }
+    assert!(
+        closed
+            .refused_source
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > refused_before,
+        "the standby never reached the recovered controller"
+    );
+    let r = torngat_members::recovery::update_recovery(t.m[0].store(), 1, |r| {
+        for v in &mut r.old_voters {
+            v.state = OldVoterState::Left;
+        }
+        true
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(all_left(&r) && r.state == RecoveryState::Active);
+    assert_eq!(
+        t.m[3].evidence_within(false, Duration::from_secs(20)).await,
+        crate::kept::Evidence::Refused
+    );
+    t.stop().await;
+}
+
+/// Owner's decision 3 (10c round 1) with Q10-2 a′: the old side removed `c1` during the split,
+/// and its voters' listeners, as `run_controller` makes them, take `c1`'s former address and
+/// refuse it as removed (before: closed before TLS, `an_old_side_that_removed_the_recovered_
+/// controller_does_not_stop_it`). Told apart as such, and logged as before; `c1` does not stand
+/// down for it, nor does anyone leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_side_that_removed_the_recovered_controller_refuses_it_as_removed() {
+    let mut t = Three::form_with(true).await;
+    t.m[0].stop().await;
+    // A write committed first: a new leader changes no membership before its own first entry is.
+    put(&t.stores(&[2, 3]), "elected").await;
+    t.remove(1, &[2, 3]).await;
+    t.recover_c1().await;
+    let f = torngat_peer::recovered::tell(
+        &t.m[0].wired().dialer,
+        &torngat_peer::recovered::Recorded {
+            node: t.m[1].node.clone(),
+            address: t.m[1].addr,
+            spki_sha256: t.m[1].spki.clone(),
+        }
+        .member(2),
+        1,
+        torngat_store::LogPosition {
+            term: 1,
+            leader: 1,
+            index: 1,
+        },
+        Duration::ZERO,
+        Q.call,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(f.failure, Failure::Removed, "{f}");
+    let section = t.m[0].section();
+    let mut noted = Noted::default();
+    for _ in 0..5 {
+        let r = round(t.m[0].wired(), &section, Q, Duration::ZERO, &mut noted)
+            .await
+            .unwrap();
+        assert_eq!(r, Round::On);
+        tokio::time::sleep(Q.round).await;
+    }
+    let r = t.record(&[1]).await;
+    assert_eq!(r.state, RecoveryState::Active);
+    assert!(
+        r.old_voters
+            .iter()
+            .all(|v| v.state == OldVoterState::Waiting)
+    );
+    assert!(!t.m[1].is_plain() && !t.m[2].is_plain());
+    t.stop().await;
 }

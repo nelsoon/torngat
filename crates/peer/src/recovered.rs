@@ -167,6 +167,9 @@ pub enum Failure {
     /// The connection was closed before any TLS answer: the member's listener does not take this
     /// member's address (on its side this member is removed, or no member).
     ClosedBeforeTls,
+    /// The member's gate refused this member as removed ([`crate::auth::Refusal::Removed`]): on its
+    /// side this member is removed, and its voter's listener took the former address (Q10-2 a′).
+    Removed,
     /// TLS failed: not the member named, or not with its pinned key.
     Tls,
     /// The member does not know the call (a member of an earlier release, or one with no store).
@@ -203,6 +206,9 @@ impl From<CallError> for Failed {
 fn failure_of(s: &tonic::Status) -> Failure {
     if s.code() == tonic::Code::Unimplemented {
         return Failure::Unknown;
+    }
+    if crate::read::refused_as_removed(s) {
+        return Failure::Removed;
     }
     let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(s);
     while let Some(e) = source {
