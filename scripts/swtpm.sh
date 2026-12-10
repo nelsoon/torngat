@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Starts a throwaway software TPM (swtpm) with an endorsement key certificate, for the TPM tests.
-#   eval "$(scripts/swtpm.sh start)"   # exports TORNGAT_TEST_TCTI and TORNGAT_TEST_EK_CA
+#   out=$(scripts/swtpm.sh start) && eval "$out"   # exports TORNGAT_TEST_TCTI and TORNGAT_TEST_EK_CA
+#   (not eval "$(...)": it hides a failed start)
 #   scripts/swtpm.sh stop
 set -euo pipefail
 cd "$(dirname "$0")/.."
