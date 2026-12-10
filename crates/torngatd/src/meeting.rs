@@ -12,9 +12,11 @@
 //!   membership (a leave of its id, a join of a later id) is acted on only when its own replica
 //!   agrees (its record `removing` or `removed` at its last read behind the leader, or it is
 //!   no longer in its replica's committed membership after it was seen there: not a voter for a
-//!   controller, not a voter nor a learner for a member that does not vote), or the leader
-//!   refuses its key as a removed member's. Each is a fact no later state undoes (but for a
-//!   standby re-added under the same id: [`Seen`]), kept for good once recorded (S1-6b, B1).
+//!   controller, not a voter nor a learner for a member that does not vote), or a voter of its
+//!   committed membership refuses its key as a removed member's: the leader at its read, or, when
+//!   no read was made, the one voter it asks at that sample (Q10-2 a′, [`Watch::probe`]). Each is
+//!   a fact no later state undoes (but for a standby re-added under the same id: [`Seen`]), kept
+//!   for good once recorded (S1-6b, B1).
 //!   Otherwise it is refused and tried again. Since #144 step 1, S1-6b (owner's decision Q6 a,
 //!   2026-12-10), a replica without a working leader for [`Timing::no_leader`] no longer allows
 //!   it: an old standby of a forced recovery, or a voter the recovered controller never called,
@@ -130,10 +132,12 @@ pub(crate) struct Watch {
     /// The member records as the last confirmed read gave them, each with the key pinned for it
     /// ([`records_of`]).
     records: Mutex<BTreeMap<NodeId, Record>>,
-    /// Set for good once the leader refused this replica's read as a removed member's: a key
-    /// pinned for a removed record of its node, the member's own (the gate's rule), and a removed
-    /// record never comes back.
+    /// Set for good once a voter refused this replica's member as removed (the leader at a read,
+    /// or the voter a probe asked): a key pinned for a removed record of its node, the member's own
+    /// (the gate's rule), and a removed record never comes back. Never cleared.
     refused: std::sync::atomic::AtomicBool,
+    /// How many probes this watch has made: the next voter asked ([`Watch::probe`]).
+    probes: std::sync::atomic::AtomicUsize,
     /// The members this replica has seen in its committed membership ([`Watch::see_membership`]).
     seen: Mutex<Seen>,
 }
@@ -184,6 +188,7 @@ impl Watch {
             led: Mutex::default(),
             records: Mutex::default(),
             refused: std::sync::atomic::AtomicBool::new(false),
+            probes: std::sync::atomic::AtomicUsize::new(0),
             seen: Mutex::default(),
         });
         let w = watch.clone();
@@ -201,11 +206,12 @@ impl Watch {
         tokio::spawn(async move {
             loop {
                 let Some(w) = w.upgrade() else { return };
-                if let Err(torngat_peer::read::ReadError::Store(
-                    torngat_store::StoreError::Closed,
-                )) = w.confirm().await
-                {
-                    return;
+                match w.confirm().await {
+                    Err(torngat_peer::read::ReadError::Store(
+                        torngat_store::StoreError::Closed,
+                    )) => return,
+                    Err(e) => w.probe(&e).await,
+                    Ok(()) => {}
                 }
                 let every = w.timing.sample;
                 drop(w);
@@ -271,6 +277,46 @@ impl Watch {
             *self.records.lock().unwrap_or_else(PoisonError::into_inner) = records_of(rows);
         }
         Ok(())
+    }
+
+    /// After a read behind a leader that was not made with `failed` (no leader named, a leader
+    /// that is not a voter, or a call that failed), while no refusal is noted: asks one voter of
+    /// this replica's committed membership other than itself whether it refuses this member as
+    /// removed ([`torngat_peer::read::ReadIndexClient::removed_at`], within [`Timing::call`]); a
+    /// refusal is noted for good, as at a read (Q10-2 a′). The voters in id order, one per sample,
+    /// in turn. Nothing else is taken from it, and nothing from time without a leader: a probe
+    /// that gets no refusal gives nothing, however long.
+    async fn probe(&self, failed: &torngat_peer::read::ReadError) {
+        use std::sync::atomic::Ordering;
+        use torngat_peer::read::ReadError;
+        if !matches!(
+            failed,
+            ReadError::NoLeader | ReadError::NotVoter(_) | ReadError::Call(_)
+        ) || self.refused.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let own = self.wired.store.id();
+        let mut voters: Vec<NodeId> = self.committed().0;
+        voters.retain(|v| *v != own);
+        voters.sort_unstable();
+        if voters.is_empty() {
+            return;
+        }
+        let voter = voters[self.probes.fetch_add(1, Ordering::SeqCst) % voters.len()];
+        let asked = torngat_peer::read::ReadIndexClient::new(
+            self.wired.dialer.clone(),
+            self.wired.store.clone(),
+        )
+        .removed_at(voter, Instant::now() + self.timing.call)
+        .await;
+        if matches!(asked, Ok(true)) && !self.refused.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                voter,
+                "a voter of this replica's membership refuses this member as removed: its \
+                 membership is over (the leave guard's evidence), though no leader was reached"
+            );
+        }
     }
 
     /// Whether member `id`'s record was `removing` or `removed` at the last confirmed read.
@@ -407,8 +453,10 @@ impl Guard {
     /// The evidence that member `id`'s membership ended, if its replica has it: its own record
     /// `removing` or `removed` at the last read behind the leader, or it is out of the committed
     /// membership after it was seen in it (not a voter when `votes`, in it neither as a voter nor
-    /// as a learner otherwise; [`confirms`]); or the leader refused its key as a removed member's. A member without a replica has none (S1-6b:
-    /// time without a working leader is no evidence). `Err`: why not, to be tried again.
+    /// as a learner otherwise; [`confirms`]); or a voter refused its key as a removed member's (the
+    /// leader at a read, or the voter a probe asked: [`Watch::probe`]). A member without a replica
+    /// has none (S1-6b: time without a working leader is no evidence). `Err`: why not, to be tried
+    /// again.
     pub(crate) fn evidence(&self, id: NodeId, votes: bool) -> Result<Evidence, Held> {
         #[cfg(test)]
         if self.open {
@@ -465,11 +513,11 @@ impl std::error::Error for Held {}
 
 /// What `w`'s replica says that member `id`'s membership is over, if it does, each a fact no later
 /// state undoes but for a standby re-added under the same id ([`Seen`]; B1: the evidence is kept
-/// for good): the leader refused this replica's own member
-/// as removed ([`Evidence::Refused`]); its own record was `removing` or `removed` at the last read
-/// behind the leader's read index, or it is out of the replica's committed membership after the
-/// replica saw it in it (`votes`: as a voter; otherwise: as a voter or a learner; [`Seen`])
-/// ([`Evidence::Records`]).
+/// for good): a voter (the leader at a read, or the voter a probe asked) refused this replica's own
+/// member as removed ([`Evidence::Refused`]); its own record was `removing` or `removed` at the
+/// last read behind the leader's read index, or it is out of the replica's committed membership
+/// after the replica saw it in it (`votes`: as a voter; otherwise: as a voter or a learner;
+/// [`Seen`]) ([`Evidence::Records`]).
 fn confirms(w: &Watch, id: NodeId, votes: bool) -> Option<Evidence> {
     if id == w.wired.store.id() && w.refused.load(std::sync::atomic::Ordering::SeqCst) {
         return Some(Evidence::Refused);
@@ -813,6 +861,7 @@ fn note(
             return;
         }
         Failure::ClosedBeforeTls => "closed",
+        Failure::Removed => "removed",
         Failure::Unknown => "unknown",
         Failure::Tls => "tls",
         Failure::Other => "other",
@@ -821,11 +870,14 @@ fn note(
         return;
     }
     match f.failure {
-        Failure::ClosedBeforeTls => tracing::error!(member, %node, error = %f,
-            "the connection to an old voter closed before TLS: its side removed this controller \
-             (as during a split), or its listener closed the connection (it was stopping). If its \
-             side removed this controller, this controller does not stand down for that: the two \
-             sides are two clusters until one is reset by hand (`torngatd member reset`)"),
+        // The same message for both (Q10-2 a′: a voter's listener now takes a former member's
+        // address, and its gate refuses it as removed, where before it closed it before TLS).
+        Failure::ClosedBeforeTls | Failure::Removed => tracing::error!(member, %node, error = %f,
+            "the connection to an old voter closed before TLS, or it refused this controller as \
+             removed: its side removed this controller (as during a split), or its listener \
+             closed the connection (it was stopping). If its side removed this controller, this \
+             controller does not stand down for that: the two sides are two clusters until one \
+             is reset by hand (`torngatd member reset`)"),
         Failure::Unknown => tracing::warn!(member, %node, error = %f,
             "an old voter does not know the call (an earlier release, or it runs no store): \
              asked again; until it does, it is not told"),

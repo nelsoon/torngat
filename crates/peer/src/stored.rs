@@ -23,6 +23,15 @@
 //! once wait for the one in progress, and no read starts while another runs. The source filter
 //! before TLS never waits: it starts a refresh in the background ([`Roster::refresh_soon`]).
 //!
+//! Former addresses (Q10-2 a′, [`Roster::with_formers`]): the records read with the recovery record
+//! (`platform/raft/recovery`), from the same view. The address of a removed record may reach a
+//! voter's handshake only when that view holds no recovery record, or one that is `active` with
+//! every old voter `left` (Q10-2-a4: while an old voter waits, the side the recovery replaced may
+//! still win, and its removals are not facts yet). Not while it cannot tell: before the first
+//! read, after a failed one, a copy not read from a view, a recovery record that does not decode,
+//! or one that is `void`. The recovery writes its record before it ends any member, so a view
+//! that holds those removals holds the record.
+//!
 //! What a record becomes: its id, node, the key pinned for it (`platform/raft/peerkeys/<id>`,
 //! [`torngat_members::peerkeys`]: the member's own peer key, never the node key its record names)
 //! and kind (`controller`, or `non_voting` as a [`Kind::Standby`]); `removed` for a
@@ -39,6 +48,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use torngat_api::node::{MemberKind, MemberState};
+use torngat_members::recovery::{OldVoterState, RecoveryState};
 use torngat_store::{Store, StoreError};
 
 use crate::members::{Kind, Member, Roster};
@@ -94,6 +104,8 @@ impl Default for StoredRoster {
 struct Held {
     /// `None`: refuse everything.
     members: Option<Arc<Vec<Member>>>,
+    /// Whether the view `members` was read from lets former addresses be taken ([`formers`]).
+    formers: bool,
     /// The applied index of the view the copy was read from: a read never replaces a copy read
     /// from a later view (the task's read and a refresh can finish in either order).
     index: Option<u64>,
@@ -114,6 +126,11 @@ impl Roster for StoredRoster {
             .unwrap_or_else(PoisonError::into_inner)
             .members
             .clone()
+    }
+
+    fn with_formers(&self) -> Option<Arc<Vec<Member>>> {
+        let g = self.held.read().unwrap_or_else(PoisonError::into_inner);
+        g.members.clone().filter(|_| g.formers)
     }
 
     /// Reads the records again now, unless a refresh started less than `every` ago (by a
@@ -157,7 +174,7 @@ impl Roster for StoredRoster {
             };
             let failed = match tokio::task::spawn_blocking(read).await {
                 Ok(Ok((rows, index))) => {
-                    self.set_view(members(rows), index);
+                    self.set_view(rows, index);
                     return;
                 }
                 Ok(Err(e)) => e,
@@ -255,6 +272,7 @@ impl StoredRoster {
         let mut g = self.held.write().unwrap_or_else(PoisonError::into_inner);
         g.ended = true;
         g.members = None;
+        g.formers = false;
     }
 
     /// A roster of `store`'s records, kept by a task on the current runtime, which ends when the
@@ -297,13 +315,13 @@ impl StoredRoster {
         })
     }
 
-    /// The read of `store`'s records and pins as this replica applied them.
+    /// The read of `store`'s records, pins and recovery record (all under the members' prefix) as
+    /// this replica applied them, in one view.
     pub(crate) fn local_read(store: Store) -> Read {
         Arc::new(move || {
-            let records = torngat_members::records_prefix().map_err(|e| e.to_string())?;
-            let pins = torngat_members::pins_prefix().map_err(|e| e.to_string())?;
+            let raft = torngat_members::raft_prefix().map_err(|e| e.to_string())?;
             store
-                .local_view(&[records, pins])
+                .local_view(&[raft])
                 .map(|v| {
                     let index = v.applied_index();
                     (v.into_stale_rows(), index)
@@ -351,22 +369,28 @@ impl StoredRoster {
         roster
     }
 
-    /// Takes `members`, read from a view at `index`, unless the copy is from a later view or the
-    /// keeping task has ended.
-    fn set_view(&self, members: Vec<Member>, index: Option<u64>) {
+    /// Takes the records in `rows`, read from a view at `index`, and whether that view lets
+    /// former addresses be taken, unless the copy is from a later view or the keeping task has
+    /// ended.
+    fn set_view(&self, rows: torngat_store::Rows, index: Option<u64>) {
+        let formers = formers(&rows);
+        let members = members(rows);
         let mut g = self.held.write().unwrap_or_else(PoisonError::into_inner);
         if !g.ended && index >= g.index {
             g.members = Some(Arc::new(members));
+            g.formers = formers;
             g.index = index;
         }
     }
 
     /// Replaces the copy (`None`: refuse everything), keeping the index of the last view read;
-    /// nothing once the keeping task has ended.
+    /// nothing once the keeping task has ended. A copy not read from a view takes no former
+    /// address.
     pub(crate) fn set(&self, members: Option<Vec<Member>>) {
         let mut g = self.held.write().unwrap_or_else(PoisonError::into_inner);
         if !g.ended {
             g.members = members.map(Arc::new);
+            g.formers = false;
         }
     }
 
@@ -384,7 +408,7 @@ impl StoredRoster {
                 .and_then(|rows| rows);
             let failed = match rows {
                 Ok((rows, index)) => {
-                    self.set_view(members(rows), index);
+                    self.set_view(rows, index);
                     retry = RETRY_FIRST;
                     false
                 }
@@ -452,6 +476,21 @@ pub async fn stored_level(
     Ok(read
         .map(|v| torngat_members::level::decode(&v.value))
         .transpose()?)
+}
+
+/// Whether the view of `rows` lets former addresses be taken (the module's documentation): no
+/// recovery record, or one `active` with every old voter `left`.
+fn formers(rows: &torngat_store::Rows) -> bool {
+    let Ok(key) = torngat_members::recovery::recovery_key() else {
+        return false;
+    };
+    let Some((_, v)) = rows.iter().find(|(k, _)| *k == key) else {
+        return true;
+    };
+    torngat_members::recovery::decode_recovery(&v.value).is_ok_and(|r| {
+        r.state == RecoveryState::Active
+            && r.old_voters.iter().all(|o| o.state == OldVoterState::Left)
+    })
 }
 
 /// What the transport knows of the records in `rows`.

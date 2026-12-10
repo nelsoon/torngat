@@ -18,7 +18,6 @@ use torngat_pki::PeerCert;
 use torngat_proto::peer::v1::Envelope;
 use torngat_store::{ClusterUid, NodeId};
 
-use crate::auth::Refusal;
 use crate::members::{Member, Records, Roster};
 use crate::{
     CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, LogLimit, Protocol,
@@ -196,10 +195,24 @@ impl Dialer {
         Ok(channel)
     }
 
+    /// The record of `target` here, if it has one that is not removed.
+    pub(crate) fn current(&self, target: NodeId) -> Result<Member, CallError> {
+        match self
+            .roster
+            .members()
+            .ok_or(CallError::Unavailable)?
+            .by_id(target)
+        {
+            Some(m) if !m.removed => Ok(m.clone()),
+            Some(_) => Err(CallError::Removed(target)),
+            None => Err(CallError::NotMember(target)),
+        }
+    }
+
     /// A new connection to `member` as the caller names it, not as this replica's records hold
     /// it (the meeting rule's call to an old voter, whose record is removed here:
     /// [`crate::recovered::tell`]), verified for its name and pinned key, from this member's own
-    /// recorded address. Not kept: one per call.
+    /// recorded address. Not kept: one per call (also the probe's, [`crate::read`]).
     pub(crate) fn channel_to(&self, member: &Member) -> Result<Channel, CallError> {
         let source = self
             .roster
@@ -217,10 +230,7 @@ impl Dialer {
     pub(crate) fn report(&self, e: &CallError) {
         let (cause, who) = match e {
             CallError::TooLarge(..) => ("too large", Who::Unknown),
-            CallError::Status { id, code, message }
-                if *code == tonic::Code::PermissionDenied
-                    && message == &Refusal::Removed.to_string() =>
-            {
+            CallError::Status { id, code, message } if crate::read::is_removed(*code, message) => {
                 ("removed", Who::Member(*id))
             }
             CallError::Status { id, code, message }
