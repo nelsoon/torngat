@@ -5,6 +5,12 @@
 # Nothing is retried and nothing is skipped: the same tests run as with `cargo test`, and
 # `#[ignore]` tests stay ignored.
 
+[profile.default]
+# A test still running after 10 minutes is ended and counts as failed (TIMEOUT): a hang fails the
+# run then, not after hours. The slowest test takes about 90 s on CI; slow ones are named each
+# minute.
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 [test-groups]
 # One software TPM (scripts/swtpm.sh, one port) serves every TPM test, and a TPM without a
 # resource manager has room for very few loaded objects: one TPM test at a time.

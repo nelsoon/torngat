@@ -37,7 +37,7 @@ and join endpoints now run in the controller program, `torngat-controller.servic
   No migration: install a cluster afresh with this version.
 - Logs: the controller's are in `journalctl -u torngat-controller`, the agent's in `journalctl -u torngatd`.
 - Commands run with the controller stopped (`torngatd member reset`, `recover-store`, `restore`, `new-recovery-code`,
-  `set-admin-key`, `backup`): stop both, `systemctl stop torngatd torngat-controller`, then `systemctl start torngatd`
+  `set-admin-key`): stop both, `systemctl stop torngatd torngat-controller`, then `systemctl start torngatd`
   after (it starts the controller program). In this version they still run as root, and the files they write in
   `/var/lib/torngat-controller` are root's: the controller program cannot read them until a later version gives them
   back to its user.
