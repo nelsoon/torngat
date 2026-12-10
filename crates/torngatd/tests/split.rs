@@ -24,7 +24,14 @@ fn free() -> String {
 fn init(dir: &Path) -> PathBuf {
     let a = dir.join("a");
     let out = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(["init", "--admin-key", &KEY.1, "--name", "n1"])
+        .args([
+            "init",
+            "--controller-child",
+            "--admin-key",
+            &KEY.1,
+            "--name",
+            "n1",
+        ])
         .args([
             "--tpm",
             "optional",

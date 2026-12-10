@@ -9,14 +9,21 @@
 //!   names, addresses), `node.json`, the node's CA certificate, text for the terminal, the
 //!   operator's answers to questions that are not secrets (`yes`, the digits of a cluster uid),
 //!   paths.
-//! - The recovery code made by `new-recovery-code` is the one secret that crosses (in S1-7a), in a
-//!   frame of its own ([`MADE_CODE`]): its body is the code's text alone, written from the code's
-//!   own zeroized text and read into a zeroized buffer, parsed at once into a
-//!   [`RecoveryCode`]. [`MadeCode`] and [`Incoming`] have no `Debug` and no `Display`
+//! - The one secret that crosses is a recovery code, in a frame of its own ([`CODE`]), in either
+//!   direction: the code `init` and `new-recovery-code` make (controller half to node half), the
+//!   code typed for `restore` (node half to controller half). Its body is the code's text alone,
+//!   written from the code's own zeroized text and read into a zeroized buffer, parsed at once
+//!   into a [`RecoveryCode`]. [`Code`] and [`Incoming`] have no `Debug` and no `Display`
 //!   (`secret_frames_have_no_debug`).
+//! - The backup a `restore` opens crosses from the node half in frames of raw bytes ([`BLOB`]),
+//!   then [`ToHalf::BlobEnd`] with its length: sealed (it opens only with the recovery code), with
+//!   no limit of size but the half's memory, as when `restore` read the file itself.
+//! - The join token `init` makes never crosses: the node half makes it, keeps it and sends its
+//!   record only (a hash of its secret).
 //! - Nothing here logs a body, and a refusal names what was wrong, never what was sent.
 
 use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
@@ -25,15 +32,20 @@ use torngat_keys::RecoveryCode;
 use torngat_local::frame::MAX_FRAME;
 use zeroize::Zeroizing;
 
+use torngat_api::Name;
+
+use crate::member::MemberConfig;
 use crate::{NodeConfig, Res};
 
 /// The version of this protocol, in `start`.
 pub(crate) const OFFLINE: u32 = 1;
 /// A JSON message's frame.
 const MESSAGE: u8 = b'm';
-/// The frame of a recovery code made by the controller half.
-const MADE_CODE: u8 = b'c';
-/// The largest body of [`MADE_CODE`]: a code is 49 characters.
+/// The frame of a recovery code: made by the controller half, or typed for `restore`.
+const CODE: u8 = b'c';
+/// A part of the sealed backup `restore` opens, as it is (node half to controller half).
+const BLOB: u8 = b'b';
+/// The largest body of [`CODE`]: a code is 49 characters.
 const CODE_MAX: usize = 256;
 
 /// The release both halves must be of.
@@ -61,6 +73,56 @@ pub(crate) enum Command {
     },
     Reset,
     ResetReplaced,
+    Init(Box<Init>),
+    Restore(Box<Restore>),
+}
+
+/// What `init`'s node half asks its controller half to set up: its public arguments, what it read
+/// on the node (the boot policy from the event log, the TPM vendor roots from `--tpm-ca`), the
+/// request for the node's key it made, and the record of the join token it made (the token stays
+/// in the node half).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Init {
+    pub name: Name,
+    /// `--admin-key`: a fingerprint.
+    pub admin_key: String,
+    /// Whether nodes must hold their key in an attested TPM.
+    pub tpm_required: bool,
+    pub boot_policy: torngat_pki::BootPolicy,
+    /// The `--tpm-ca` files, as PEM text, each read and checked as PEM certificates.
+    pub tpm_ca: Vec<String>,
+    pub roles: std::collections::BTreeSet<torngat_api::node::Role>,
+    #[serde(default)]
+    pub peer_address: Option<SocketAddr>,
+    pub key: KeyMade,
+    pub join_token: torngat_pki::JoinTokenRecord,
+}
+
+/// What `restore`'s node half asks of its controller half: its public arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Restore {
+    #[serde(default)]
+    pub peer_address: Option<SocketAddr>,
+    #[serde(default)]
+    pub keep: Vec<Name>,
+    /// `--name`, on an empty state directory only.
+    #[serde(default)]
+    pub name: Option<Name>,
+    /// `--admin-key`: a fingerprint.
+    pub admin_key: String,
+}
+
+/// The node's key, as its node half made it: a request for a certificate (DER), how it is held,
+/// and the SHA-256 of its TPM's endorsement key (a TPM key). Never the key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeyMade {
+    pub csr: Vec<u8>,
+    pub storage: torngat_pki::KeyStorage,
+    #[serde(default)]
+    pub ek_sha256: Option<String>,
 }
 
 /// The first message, from the node half.
@@ -72,21 +134,26 @@ pub(crate) struct Start {
     /// [`release`].
     pub release: String,
     pub command: Command,
-    /// `node.json`.
-    pub node: NodeConfig,
-    /// The node's `identity/ca.pem` (a recovery only).
+    /// `node.json`: none for `init` and a `restore` on an empty state directory.
+    #[serde(default)]
+    pub node: Option<NodeConfig>,
+    /// The node's `identity/ca.pem` (a recovery, a restore in place).
     #[serde(default)]
     pub ca: Option<String>,
+    /// The node's `identity/node.pem` (a restore in place).
+    #[serde(default)]
+    pub node_pem: Option<String>,
 }
 
 impl Start {
-    pub(crate) fn new(command: Command, node: NodeConfig, ca: Option<String>) -> Self {
+    pub(crate) fn new(command: Command, node: Option<NodeConfig>, ca: Option<String>) -> Self {
         Self {
             offline: OFFLINE,
             release: release().to_owned(),
             command,
             node,
             ca,
+            node_pem: None,
         }
     }
 }
@@ -102,6 +169,12 @@ pub(crate) enum ToHalf {
     },
     /// The node half wrote its part after `found`: the controller half goes on.
     Commit,
+    /// The end of the backup's [`BLOB`] frames, and how many bytes they held.
+    BlobEnd {
+        len: u64,
+    },
+    /// The node's key, made when the controller half asked ([`FromHalf::MakeKey`]).
+    Key(Box<KeyMade>),
 }
 
 /// What the controller half found before it changes anything (`member reset`, its
@@ -151,19 +224,52 @@ pub(crate) enum FromHalf {
     },
     Found(Found),
     Done(Done),
+    /// `restore`: the node half asks the operator for the recovery code, reads the backup, and
+    /// sends both: the code ([`CODE`]), then the backup ([`BLOB`] frames, [`ToHalf::BlobEnd`]).
+    AskBackup,
+    /// `restore` on an empty state directory: the node half makes the node's key (in the TPM, or
+    /// in a file when the backup's cluster allows file keys and there is no TPM) and answers with
+    /// [`ToHalf::Key`].
+    MakeKey {
+        tpm_required: bool,
+    },
+    /// The end of `init` and `restore`: what the node half checks, then writes in its own
+    /// directory.
+    SetUp(Box<SetUp>),
     /// The command was refused or failed: why.
     Refused {
         text: String,
     },
 }
 
-/// The recovery code the controller half made. No `Debug`, no `Display`.
-pub(crate) struct MadeCode(pub RecoveryCode);
+/// What the controller half of `init` or `restore` set up, for the node half to write in its own
+/// directory once it checked it ([`super::check_set_up`]).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetUp {
+    /// The node's name.
+    pub name: Name,
+    /// The cluster CA's certificate.
+    pub ca_pem: String,
+    /// The node's certificate and the CA's, for the key the node half made (none in place: the
+    /// node keeps its own).
+    #[serde(default)]
+    pub chain_pem: Option<String>,
+    /// `node.json`'s member section: the controller voter the store was set up with.
+    pub member: MemberConfig,
+    /// Lines for the operator's standard output, once `node.json` is written.
+    #[serde(default)]
+    pub lines: Vec<String>,
+}
 
-/// A frame read: a message, or the code made. No `Debug`, no `Display`.
+/// A recovery code that crossed in its own frame. No `Debug`, no `Display`.
+pub(crate) struct Code(pub RecoveryCode);
+
+/// A frame read: a message, a recovery code, or a part of a backup. No `Debug`, no `Display`.
 pub(crate) enum Incoming<T> {
     Message(T),
-    MadeCode(MadeCode),
+    Code(Code),
+    Blob(Vec<u8>),
 }
 
 /// Writes one frame and flushes it.
@@ -184,9 +290,22 @@ pub(crate) fn send(w: &mut (impl Write + ?Sized), m: &impl Serialize) -> Res<()>
     put(w, MESSAGE, &serde_json::to_vec(m)?)
 }
 
-/// Sends the recovery code made, in its own frame, from its own zeroized text.
+/// Sends a recovery code, in its own frame, from its own zeroized text.
 pub(crate) fn send_code(w: &mut (impl Write + ?Sized), code: &RecoveryCode) -> Res<()> {
-    put(w, MADE_CODE, code.encode()?.as_bytes())
+    put(w, CODE, code.encode()?.as_bytes())
+}
+
+/// Sends `bytes` (a sealed backup) in [`BLOB`] frames, then [`ToHalf::BlobEnd`].
+pub(crate) fn send_blob(w: &mut (impl Write + ?Sized), bytes: &[u8]) -> Res<()> {
+    for part in bytes.chunks(MAX_FRAME) {
+        put(w, BLOB, part)?;
+    }
+    send(
+        w,
+        &ToHalf::BlobEnd {
+            len: bytes.len() as u64,
+        },
+    )
 }
 
 /// The next frame; `None` at the end of the input (between frames). A frame cut short, too large,
@@ -215,7 +334,7 @@ pub(crate) fn read<T: DeserializeOwned>(r: &mut (impl Read + ?Sized)) -> Res<Opt
                 .map_err(|e| format!("a message that does not read ({:?})", e.classify()))?;
             Ok(Some(Incoming::Message(m)))
         }
-        MADE_CODE => {
+        CODE => {
             if len > CODE_MAX {
                 return Err(format!("a recovery code frame of {len} bytes").into());
             }
@@ -225,7 +344,15 @@ pub(crate) fn read<T: DeserializeOwned>(r: &mut (impl Read + ?Sized)) -> Res<Opt
                 .ok()
                 .and_then(|text| RecoveryCode::parse(text).ok())
                 .ok_or("a recovery code frame that does not hold a recovery code")?;
-            Ok(Some(Incoming::MadeCode(MadeCode(code))))
+            Ok(Some(Incoming::Code(Code(code))))
+        }
+        BLOB => {
+            if len > MAX_FRAME {
+                return Err(format!("a frame of {len} bytes, more than {MAX_FRAME}").into());
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body)?;
+            Ok(Some(Incoming::Blob(body)))
         }
         k => Err(format!("a frame of unknown kind {k}").into()),
     }
@@ -277,7 +404,8 @@ mod tests {
     #[test]
     fn secret_frames_have_no_debug() {
         const { assert!(DebugOf::<String>::IS && DisplayOf::<String>::IS) };
-        const { assert!(!DebugOf::<MadeCode>::IS && !DisplayOf::<MadeCode>::IS) };
+        const { assert!(!DebugOf::<Code>::IS && !DisplayOf::<Code>::IS) };
+        const { assert!(!DebugOf::<Incoming<ToHalf>>::IS && !DisplayOf::<Incoming<ToHalf>>::IS) };
         const { assert!(!DebugOf::<Incoming<FromHalf>>::IS && !DisplayOf::<Incoming<FromHalf>>::IS) };
         const { assert!(!DebugOf::<FromHalf>::IS && !DebugOf::<ToHalf>::IS) };
     }
@@ -294,10 +422,9 @@ mod tests {
         let mut out = Vec::new();
         send_code(&mut out, &c).unwrap();
         let text = c.encode().unwrap();
-        assert_eq!(out[0], MADE_CODE);
+        assert_eq!(out[0], CODE);
         assert_eq!(&out[5..], text.as_bytes());
-        let Some(Incoming::MadeCode(MadeCode(back))) =
-            read::<FromHalf>(&mut out.as_slice()).unwrap()
+        let Some(Incoming::Code(Code(back))) = read::<FromHalf>(&mut out.as_slice()).unwrap()
         else {
             panic!("not a code");
         };
@@ -341,7 +468,7 @@ mod tests {
         let node: NodeConfig =
             serde_json::from_str(r#"{"role":"agent","name":"n1","controller":"192.0.2.1:7443"}"#)
                 .unwrap();
-        let mut s = Start::new(Command::Reset, node, None);
+        let mut s = Start::new(Command::Reset, Some(node), None);
         assert!(check(&s).is_ok());
         s.release = "2020.1.0 (old)".into();
         let e = check(&s).unwrap_err().to_string();

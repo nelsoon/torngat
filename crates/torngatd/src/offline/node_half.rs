@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
-use super::wire::{Command, Done, Found, FromHalf, Incoming, Start, ToHalf};
+use super::wire::{Code, Command, Done, Found, FromHalf, Incoming, KeyMade, SetUp, Start, ToHalf};
 use super::{Launch, Running, clean};
+use crate::node_key::{self, KeyConfig};
 use crate::reset::Reset;
 use crate::{NodeConfig, Res, Role, member};
 
@@ -26,21 +27,32 @@ type Answer<'a> = &'a mut dyn FnMut() -> Res<Zeroizing<String>>;
 /// What the controller half said that ends a step of the command.
 enum Heard {
     Found(Found),
-    Code(super::wire::MadeCode),
+    Code(Code),
     Done(Done),
+    /// `restore`: the operator's recovery code and the backup are due.
+    AskBackup,
+    /// `restore` on an empty state directory: the node's key is due.
+    MakeKey(bool),
+    SetUp(Box<SetUp>),
 }
 
 /// Whether `command` takes `frame` from its controller half: each command its own list.
 fn takes(command: &Command, frame: &Incoming<FromHalf>) -> bool {
+    let set_up = matches!(command, Command::Init(_) | Command::Restore(_));
+    let restore = matches!(command, Command::Restore(_));
     match frame {
-        Incoming::Message(FromHalf::Done(_) | FromHalf::Refused { .. }) => true,
+        Incoming::Message(FromHalf::Refused { .. }) => true,
+        Incoming::Message(FromHalf::Done(_)) => !set_up,
+        Incoming::Message(FromHalf::SetUp(_)) => set_up,
         Incoming::Message(FromHalf::Out { .. } | FromHalf::Say { .. } | FromHalf::Ask { .. }) => {
-            matches!(command, Command::RecoverStore { .. })
+            restore || matches!(command, Command::RecoverStore { .. })
         }
+        Incoming::Message(FromHalf::AskBackup | FromHalf::MakeKey { .. }) => restore,
         Incoming::Message(FromHalf::Found(_)) => {
             matches!(command, Command::Reset | Command::ResetReplaced)
         }
-        Incoming::MadeCode(_) => matches!(command, Command::NewRecoveryCode),
+        Incoming::Code(_) => matches!(command, Command::NewRecoveryCode | Command::Init(_)),
+        Incoming::Blob(_) => false,
     }
 }
 
@@ -69,7 +81,14 @@ fn hear(half: &mut Running, command: &Command, answer: Answer<'_>) -> Res<Heard>
             Incoming::Message(FromHalf::Refused { text }) => return Err(clean(&text).into()),
             Incoming::Message(FromHalf::Found(f)) => return Ok(Heard::Found(f)),
             Incoming::Message(FromHalf::Done(d)) => return Ok(Heard::Done(d)),
-            Incoming::MadeCode(c) => return Ok(Heard::Code(c)),
+            Incoming::Message(FromHalf::AskBackup) => return Ok(Heard::AskBackup),
+            Incoming::Message(FromHalf::MakeKey { tpm_required }) => {
+                return Ok(Heard::MakeKey(tpm_required));
+            }
+            Incoming::Message(FromHalf::SetUp(s)) => return Ok(Heard::SetUp(s)),
+            Incoming::Code(c) => return Ok(Heard::Code(c)),
+            // Never taken (`takes`).
+            Incoming::Blob(_) => return Err("the controller half sent a backup: refused".into()),
         }
     }
 }
@@ -129,7 +148,11 @@ fn new_code_shown(
 ) -> Res<()> {
     let _held = crate::hold_state(data)?;
     let command = Command::NewRecoveryCode;
-    let mut half = launch.start(Start::new(command.clone(), controller_node(data)?, None))?;
+    let mut half = launch.start(Start::new(
+        command.clone(),
+        Some(controller_node(data)?),
+        None,
+    ))?;
     let code = match hear(&mut half, &command, &mut unasked)? {
         Heard::Code(c) => c,
         _ => return Err("the controller half made no recovery code".into()),
@@ -163,7 +186,11 @@ pub(crate) fn set_admin_key(
         fingerprint: fingerprint.into(),
         name: name.into(),
     };
-    let mut half = launch.start(Start::new(command.clone(), controller_node(data)?, None))?;
+    let mut half = launch.start(Start::new(
+        command.clone(),
+        Some(controller_node(data)?),
+        None,
+    ))?;
     done(&mut half, &command, &mut unasked)?;
     half.finish();
     println!(
@@ -198,7 +225,7 @@ pub(crate) fn recover_store(data: &Path, command: Command, launch: &Launch) -> R
         }
         _ => None,
     };
-    let mut half = launch.start(Start::new(command.clone(), cfg, ca))?;
+    let mut half = launch.start(Start::new(command.clone(), Some(cfg), ca))?;
     done(&mut half, &command, &mut crate::read_line)?;
     half.finish();
     Ok(())
@@ -243,7 +270,7 @@ pub(crate) fn reset(
         (_, c) => c.map(controller_address).transpose()?,
     };
     let command = Command::Reset;
-    let mut half = launch.start(Start::new(command.clone(), cfg.clone(), None))?;
+    let mut half = launch.start(Start::new(command.clone(), Some(cfg.clone()), None))?;
     let found = found(&mut half, &command)?;
     // Written in node.json below: a socket address, as `recover.json` holds it, or refused.
     let void = found
@@ -350,7 +377,11 @@ pub(crate) fn reset_replaced(
 ) -> Res<Vec<PathBuf>> {
     let _running = crate::hold_state(data)?;
     let command = Command::ResetReplaced;
-    let mut half = launch.start(Start::new(command.clone(), crate::node_config(data)?, None))?;
+    let mut half = launch.start(Start::new(
+        command.clone(),
+        Some(crate::node_config(data)?),
+        None,
+    ))?;
     let found = found(&mut half, &command)?;
     eprintln!("Copies of old stores set aside by a restore (they hold wrapped keys):");
     for p in &found.replaced {
@@ -406,5 +437,298 @@ pub(crate) fn reset_cmd(
     Ok(())
 }
 
+/// Makes the node's key in `ident` as `cfg` says (in the TPM, or a file), and what the controller
+/// half needs of it: its request, how it is held, its TPM's endorsement key; with the SHA-256 of
+/// its public key, to check the certificate the half hands back. The key, and the TPM with it, is
+/// closed before this returns: tpm2-tss opens the TPM without close-on-exec, and the controller
+/// half this process starts must never hold it (`the_tpm_is_closed_before_the_half_starts`).
+fn make_key(ident: &Path, cfg: &KeyConfig) -> Res<(KeyMade, String)> {
+    crate::private_dir(ident)?;
+    let (key, _) = node_key::create_or_resume(ident, cfg, node_key::SaveTpmKey::Now)?;
+    let made = KeyMade {
+        csr: key.csr()?,
+        storage: key.storage(),
+        ek_sha256: None,
+    };
+    let spki = torngat_pki::hex_sha256(&key.spki()?);
+    // Closed first: some TPM transports take one client at a time.
+    drop(key);
+    let ek_sha256 = match cfg {
+        KeyConfig::Tpm { tcti } => node_key::ek_pin(tcti).ok(),
+        KeyConfig::File => None,
+    };
+    Ok((KeyMade { ek_sha256, ..made }, spki))
+}
+
+/// `torngatd init`'s arguments.
+pub(crate) struct InitArgs {
+    pub name: String,
+    pub admin_key: String,
+    pub tpm: crate::TpmRequirement,
+    pub boot_proof: crate::boot::BootProof,
+    pub tpm_device: String,
+    pub tpm_ca: Vec<PathBuf>,
+    pub roles: Vec<crate::NodeRole>,
+    pub peer_address: Option<std::net::SocketAddr>,
+    /// The boot event log ([`torngat_agent::BOOT_EVENT_LOG`] on a node).
+    pub boot_log: PathBuf,
+}
+
+/// `torngatd init` on the empty state directory `data`: the arguments checked, the node's key and
+/// its request made (and closed), the boot policy read from the boot event log, the `--tpm-ca`
+/// files read and a join token made, here; the cluster set up by the controller half, which
+/// hands back the CA, the node's certificate, its member section and the recovery code; then,
+/// once that is checked, `identity/ca.pem`, `identity/node.pem`, `node.json`, the roles and the
+/// join token's file written here (`node.json` before the last two, as before the split).
+pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
+    let name = crate::node_name(&a.name)?;
+    crate::admin_keys_from(&a.admin_key, crate::ADMIN_KEY_NAME)?;
+    crate::fresh_node(data)?;
+    let required = a.tpm == crate::TpmRequirement::Required;
+    let key_cfg = node_key::for_controller(required, &a.tpm_device)?;
+    let (boot_policy, boot_line) = crate::boot::for_init(a.boot_proof, required, &a.boot_log)?;
+    let mut tpm_ca = Vec::new();
+    let mut roots = 0;
+    for f in &a.tpm_ca {
+        let pem = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        roots += torngat_pki::pem_certs(pem.as_bytes())
+            .map_err(|_| format!("{}: expected PEM certificates", f.display()))?
+            .len();
+        tpm_ca.push(pem);
+    }
+    crate::data_root(data)?;
+    let _held = crate::hold_state(data)?;
+    let ident = data.join("identity");
+    let (key, spki) = make_key(&ident, &key_cfg)?;
+    // Made here, kept here: only its record crosses.
+    let token = torngat_pki::JoinToken::generate()?;
+    let roles: std::collections::BTreeSet<torngat_api::node::Role> =
+        a.roles.iter().copied().map(Into::into).collect();
+    let command = Command::Init(Box::new(super::wire::Init {
+        name: name.clone(),
+        admin_key: a.admin_key.clone(),
+        tpm_required: required,
+        boot_policy,
+        tpm_ca,
+        roles: roles.clone(),
+        peer_address: a.peer_address,
+        key,
+        join_token: token.record(
+            None,
+            torngat_pki::token::DEFAULT_TTL,
+            "created by init".into(),
+        ),
+    }));
+    let mut half = launch.start(Start::new(command.clone(), None, None))?;
+    let Heard::Code(code) = hear(&mut half, &command, &mut unasked)? else {
+        return Err("the controller half made no recovery code: refused".into());
+    };
+    let Heard::SetUp(set_up) = hear(&mut half, &command, &mut unasked)? else {
+        return Err("the controller half did not end its setup: refused".into());
+    };
+    half.finish();
+    let ca_der = super::check_set_up(&set_up, &name, Some(&spki), None)?;
+    let chain = set_up.chain_pem.as_deref().unwrap_or_default();
+    crate::write_private(&ident.join("ca.pem"), set_up.ca_pem.as_bytes())?;
+    crate::write_private(&ident.join("node.pem"), chain.as_bytes())?;
+    let cfg = NodeConfig {
+        role: Role::Controller,
+        name: name.clone(),
+        controller: None,
+        key: key_cfg.clone(),
+        member: Some(set_up.member),
+        cleared_member: None,
+    };
+    crate::write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
+    // Its roles, as its agent keeps them when told: it starts with them at once.
+    torngat_agent::roles::write(data, &torngat_api::node::NodeRoles::new(roles))?;
+    let join_token = data.join("join-token");
+    let ca = torngat_pki::CaHash::of(&ca_der);
+    crate::write_private(&join_token, token.encode(&ca).as_bytes())?;
+
+    let api = crate::API_TLS_PORT;
+    println!("Cluster created; this node is {name}.");
+    println!("  CA:          {ca}");
+    println!("  Node key:    {key_cfg}");
+    match a.peer_address {
+        Some(at) => println!("  Peer address: {at} (member 1 of the store)"),
+        None => println!(
+            "  Peer address: none (member 1 of the store): no other controller or standby \
+             controller can be added until it is set, once: torngat node set-roles {name} <its \
+             roles> --peer-address <ip>"
+        ),
+    }
+    println!(
+        "  Roles:       {}",
+        a.roles
+            .iter()
+            .filter_map(|r| clap::ValueEnum::to_possible_value(r).map(|v| v.get_name().to_owned()))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    println!(
+        "  TPM policy:  {}",
+        if required {
+            "required (only attested TPM keys may join)"
+        } else {
+            "optional (file keys allowed)"
+        }
+    );
+    println!("  Boot proof:  {boot_line}");
+    if required && roots == 0 {
+        println!(
+            "  No TPM vendor roots (--tpm-ca): joins need a token pinned to the TPM (ek_sha256, see `torngatd tpm-pin`)."
+        );
+    }
+    println!("  Admin key:   {} (admin)", a.admin_key);
+    println!(
+        "  Join token:  {} (single use, expires in 24 h)",
+        join_token.display()
+    );
+    println!(
+        "  API:         https://<this host>:{api} (clients check the CA above); \
+         https://127.0.0.1:8080 on this machine (torngat's default)"
+    );
+    println!(
+        "On the administrator's machine, take the CA with: torngat trust --api \
+         https://<this host>:{api} --ca-fingerprint {ca}"
+    );
+    println!(
+        "Start this node with: torngatd run --data {}",
+        data.display()
+    );
+    println!(
+        "Add a node: copy the join token to it, then run\n  torngatd join --controller <this host> --token-file <file>"
+    );
+    println!(
+        "More join tokens: torngat with the administrator's key (POST /v1/platform/joinTokens)."
+    );
+    println!();
+    crate::backup::print_code(&code.0)?;
+    Ok(())
+}
+
+/// `torngatd restore`'s arguments.
+pub(crate) struct RestoreArgs {
+    pub backup: PathBuf,
+    pub tpm_device: String,
+    pub peer_address: Option<std::net::SocketAddr>,
+    pub keep: Vec<torngat_api::Name>,
+    pub name: Option<String>,
+    pub admin_key: String,
+}
+
+/// `torngatd restore` on the state directory `data`: on an empty one, or in place on a stopped
+/// node (its `node.json`, held). This half reads the backup and streams it, sealed, to the
+/// controller half, which opens it with the recovery code read here (`answer`), checks it, asks
+/// for the confirmation, and sets the controller up; on an empty directory, the node's key is made
+/// here when the half asks, after the confirmation (in the TPM the backup's cluster requires). Once
+/// what the half hands back is checked, this half writes `node.json` (and, on an empty directory,
+/// the node's certificates) and shows what the half said.
+pub(crate) fn restore(
+    data: &Path,
+    a: &RestoreArgs,
+    answer: Answer<'_>,
+    launch: &Launch,
+) -> Res<()> {
+    crate::admin_keys_from(&a.admin_key, crate::ADMIN_KEY_NAME)?;
+    let name = a.name.as_deref().map(crate::node_name).transpose()?;
+    let ident = data.join("identity");
+    let mut held = None;
+    let mut start_node = None;
+    let mut own = (None, None);
+    if data.join("node.json").exists() {
+        if name.is_some() {
+            return Err(
+                "--name is for a restore on an empty directory: in place, the node keeps its name"
+                    .into(),
+            );
+        }
+        held = Some(crate::hold_state(data)?);
+        start_node = Some(crate::node_config(data)?);
+        let read = |f: &str| {
+            let file = ident.join(f);
+            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))
+        };
+        own = (Some(read("ca.pem")?), Some(read("node.pem")?));
+    } else {
+        crate::fresh_node(data)?;
+    }
+    let command = Command::Restore(Box::new(super::wire::Restore {
+        peer_address: a.peer_address,
+        keep: a.keep.clone(),
+        name: name.clone(),
+        admin_key: a.admin_key.clone(),
+    }));
+    let mut start = Start::new(command.clone(), start_node.clone(), own.0.clone());
+    start.node_pem = own.1;
+    let mut half = launch.start(start)?;
+    let mut made = None;
+    let set_up = loop {
+        match hear(&mut half, &command, answer)? {
+            Heard::AskBackup => {
+                eprint!("Recovery code: ");
+                let code = torngat_keys::RecoveryCode::parse(&answer()?)?;
+                let sealed =
+                    std::fs::read(&a.backup).map_err(|e| format!("{}: {e}", a.backup.display()))?;
+                half.send_code(&code)?;
+                half.send_blob(&sealed)?;
+            }
+            Heard::MakeKey(required) if start_node.is_none() && made.is_none() => {
+                let cfg = node_key::for_controller(required, &a.tpm_device)?;
+                crate::data_root(data)?;
+                held = Some(crate::hold_state(data)?);
+                let (key, spki) = make_key(&ident, &cfg)?;
+                half.send(&ToHalf::Key(Box::new(key)))?;
+                made = Some((cfg, spki));
+            }
+            Heard::SetUp(s) => break s,
+            _ => {
+                return Err(
+                    "the controller half sent what this command does not take: refused, nothing \
+                     more is done"
+                        .into(),
+                );
+            }
+        }
+    };
+    half.finish();
+    let _held = held;
+    match (start_node, made) {
+        (Some(node), None) => {
+            super::check_set_up(&set_up, &node.name, None, own.0.as_deref())?;
+            // Its agent dials its own control endpoint: no controller address.
+            let cfg = NodeConfig {
+                role: Role::Controller,
+                controller: None,
+                member: Some(set_up.member),
+                cleared_member: None,
+                ..node
+            };
+            crate::replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
+        }
+        (None, Some((key_cfg, spki))) => {
+            let name = name.unwrap_or_else(|| set_up.name.clone());
+            super::check_set_up(&set_up, &name, Some(&spki), None)?;
+            let chain = set_up.chain_pem.as_deref().unwrap_or_default();
+            crate::write_private(&ident.join("ca.pem"), set_up.ca_pem.as_bytes())?;
+            crate::write_private(&ident.join("node.pem"), chain.as_bytes())?;
+            let cfg = NodeConfig {
+                role: Role::Controller,
+                name,
+                controller: None,
+                key: key_cfg,
+                member: Some(set_up.member),
+                cleared_member: None,
+            };
+            crate::write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
+        }
+        _ => return Err("the controller half set up no node key: refused, nothing written".into()),
+    }
+    for line in &set_up.lines {
+        println!("{}", clean(line));
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests;

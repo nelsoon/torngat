@@ -92,6 +92,11 @@ pub(crate) trait Talk {
     fn say(&mut self, text: &str) -> Res<()>;
     /// Shows `prompt` and reads the operator's answer: never a secret.
     fn ask(&mut self, prompt: &str) -> Res<Zeroizing<String>>;
+    /// The recovery code the operator types and the sealed backup, whole, the node half reads
+    /// (`restore`).
+    fn backup(&mut self) -> Res<(torngat_keys::RecoveryCode, Vec<u8>)>;
+    /// The node's key, made by the node half (a `restore` on an empty state directory).
+    fn node_key(&mut self, tpm_required: bool) -> Res<wire::KeyMade>;
 }
 
 /// The body of a controller half run in this process (unit tests): its input, its output.
@@ -277,6 +282,72 @@ pub(crate) fn clean(text: &str) -> String {
         .collect()
 }
 
+/// What the node half of `init` or `restore` says of a state directory `data` that holds what an
+/// interrupted setup left: the two directories to remove, the node's and the controller's (owner's
+/// decision S7-8 a). Named only: the node half opens nothing in the controller's.
+pub(crate) fn partial_setup(data: &Path) -> Res<String> {
+    Ok(format!(
+        "{} holds a partial setup (of an `init` or a `restore` cut short): remove it and {} to \
+         start over",
+        data.display(),
+        crate::controller_dir(data)?.display()
+    ))
+}
+
+/// What the node half of `init` or `restore` takes from its controller half's `set_up` before it
+/// writes anything: the CA's certificate (in place, `own_ca`, the node's `identity/ca.pem`, must
+/// be that one) and, when one was made, the node's certificate chain, whose leaf must be for the
+/// node's own key (`spki`, the SHA-256 of its public key), carry the name `name` and be signed by
+/// that CA. The CA's certificate (DER).
+pub(crate) fn check_set_up(
+    set_up: &wire::SetUp,
+    name: &torngat_api::Name,
+    spki: Option<&str>,
+    own_ca: Option<&str>,
+) -> Res<Vec<u8>> {
+    let refused = |what: &str| -> Res<Vec<u8>> {
+        Err(format!("the controller half handed back {what}: refused, nothing written").into())
+    };
+    let first = |pem: &str| {
+        torngat_pki::pem_certs(pem.as_bytes())
+            .ok()
+            .and_then(|c| c.into_iter().next())
+    };
+    let Some(ca) = first(&set_up.ca_pem) else {
+        return refused("no CA certificate");
+    };
+    if own_ca.is_some_and(|own| first(own).as_deref() != Some(&ca)) {
+        return refused("another CA than this node's");
+    }
+    if set_up.name != *name {
+        return refused("another node's name");
+    }
+    if set_up.member.kind != torngat_api::node::MemberKind::Controller
+        || crate::member::parse_uid(&set_up.member.cluster).is_none()
+    {
+        return refused("a member section that is not a controller's");
+    }
+    match (&set_up.chain_pem, spki) {
+        (None, None) => {}
+        (Some(chain), Some(spki)) => {
+            let Some(leaf) = first(chain) else {
+                return refused("no node certificate");
+            };
+            if !torngat_pki::spki_sha256(&leaf).is_ok_and(|s| torngat_pki::digest_eq(&s, spki)) {
+                return refused("a node certificate for another key");
+            }
+            if torngat_controller::identity::node_name(&leaf).ok().as_ref() != Some(name) {
+                return refused("a node certificate for another name");
+            }
+            if !torngat_pki::issued_by(&leaf, &ca) {
+                return refused("a node certificate the CA did not sign");
+            }
+        }
+        _ => return refused("a node certificate where none was asked, or none where one was"),
+    }
+    Ok(ca)
+}
+
 /// The most of the controller half's standard error [`copy_clean`] holds at once: a longer line
 /// is copied in parts.
 const COPY_CHUNK: u64 = 64 * 1024;
@@ -298,6 +369,9 @@ fn copy_clean(from: impl Read, mut to: impl Write) {
         }
     }
 }
+
+/// The most frames read after a half's input closed, looking for its refusal.
+const MAX_FRAMES_AFTER_END: usize = 64;
 
 /// How a started controller half ends.
 enum End {
@@ -339,11 +413,41 @@ impl Running {
 
     /// Sends `m`; when the half is gone, why.
     pub(crate) fn send(&mut self, m: &ToHalf) -> Res<()> {
+        self.put(|to| wire::send(to, m))
+    }
+
+    /// Sends the recovery code typed for `restore`, in its own frame.
+    pub(crate) fn send_code(&mut self, code: &torngat_keys::RecoveryCode) -> Res<()> {
+        self.put(|to| wire::send_code(to, code))
+    }
+
+    /// Sends the sealed backup `restore` opens.
+    pub(crate) fn send_blob(&mut self, bytes: &[u8]) -> Res<()> {
+        self.put(|to| wire::send_blob(to, bytes))
+    }
+
+    /// Writes to the half with `write`; when the half is gone, why: its refusal if it sent one
+    /// (a half that refuses ends, and its input with it, while it may still be sent a backup).
+    fn put(&mut self, write: impl FnOnce(&mut Box<dyn Write + Send>) -> Res<()>) -> Res<()> {
         let sent = match self.to.as_mut() {
-            Some(to) => wire::send(to, m),
+            Some(to) => write(to),
             None => Err("closed".into()),
         };
-        sent.map_err(|_| self.gone())
+        sent.map_err(|_| {
+            self.to = None;
+            // The frames it sent before it ended (its input closed: it no longer waits for any).
+            for _ in 0..MAX_FRAMES_AFTER_END {
+                match wire::read::<FromHalf>(&mut self.from) {
+                    Ok(Some(Incoming::Message(FromHalf::Refused { text }))) => {
+                        self.wait();
+                        return clean(&text).into();
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            self.gone()
+        })
     }
 
     /// The next frame; when the half is gone without a word, why.

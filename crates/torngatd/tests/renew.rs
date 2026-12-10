@@ -124,6 +124,7 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
     let (key, fp) = common::admin_key();
     ok(torngatd(&[
         "init",
+        "--controller-child",
         "--admin-key",
         &fp,
         "--data",
