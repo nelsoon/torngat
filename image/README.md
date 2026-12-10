@@ -248,7 +248,7 @@ signatures, pools of other machines, and LUKS2 on a zvol.
 
 ## Image import test
 
-`image/test/images.sh IMAGE`, same environment, with internet access: imports the Debian 13 cloud image (checksum from
+`CERT=FILE SSH_KEY=KEY image/test/images.sh IMAGE`, same environment, with internet access: imports the Debian 13 cloud image (checksum from
 Debian's `SHA512SUMS`) through the API, and checks that a wrong checksum fails, a private address is never fetched, and
 deleting the image deletes its volume; an instance boots from a boot disk made from it. With `DRIVER=zfs` (an image built
 with `--zfs`) the pool is a ZFS pool, exported first so that `torngatd` imports it. `crates/agent/tests/image_tool.rs`
@@ -257,7 +257,7 @@ with `--zfs`) the pool is a ZFS pool, exported first so that `torngatd` imports 
 
 ## Recovery test
 
-`image/test/recovery.sh IMAGE`, same environment, plus `qemu-img`, `mtools` and `sfdisk`: a Debian guest (the cloud
+`CERT=FILE SSH_KEY=KEY image/test/recovery.sh IMAGE`, same environment, plus `qemu-img`, `mtools` and `sfdisk`: a Debian guest (the cloud
 image with a NoCloud seed for cloud-init on its EFI partition, uploaded through the API) writes numbered records to its
 data disk, each flushed before it says so on its console. Then `torngatd` is restarted (QEMU goes on), the node is
 rebooted (the guest is shut down first, then started again) and its power is cut (QEMU of the node killed): each time the

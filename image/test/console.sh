@@ -29,3 +29,12 @@ no_ordering_cycle() { # SERIAL-LOG
   esac
   return 1
 }
+
+# A UEFI variable store (for SECURE_BOOT_VARS) in which Secure Boot is on and only CERT is trusted.
+# Needs work (a directory for the log) and fail; virt-fw-vars is in python3-virt-firmware.
+only_trusts() { # CERT VARS
+  local owner=7a3f2c1e-5d0b-4f6a-9c38-1b2e4d6f8a90
+  virt-fw-vars -i /usr/share/OVMF/OVMF_VARS_4M.fd -o "$2" --secure-boot --set-pk "$owner" "$1" \
+    --add-kek "$owner" "$1" --add-db "$owner" "$1" >"$work/vars.log" 2>&1 ||
+    { cat "$work/vars.log" >&2; fail "virt-fw-vars"; }
+}
