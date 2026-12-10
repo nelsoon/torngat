@@ -42,10 +42,12 @@
 //!   stream.
 //! - A stream that ends because this replica no longer serves ends with the refusal of a
 //!   controller that does not lead, which names the leader when known ([`NodeIndex::lost`]).
-//!   While no leader can be named (an election; a leader whose record is not applied yet) it
-//!   first waits, at most the bound its caller gives (the store's longest election timeout), so
-//!   the node is told where to go. That wait is one per loss, shared by every stream, and ends
-//!   once a leader is named, this replica leads again, the bound passes or the store closes.
+//!   While no leader can be named (an election; a leader whose record is not applied yet; this
+//!   replica told it does not lead while its Raft state still says it does, as during a
+//!   hand-over) it first waits, at most the bound its caller gives (the store's longest election
+//!   timeout), so the node is told where to go. That wait is one per loss, shared by every
+//!   stream, and ends once a leader is named, this replica is confirmed as the leader again, the
+//!   bound passes or the store closes.
 //!
 //! The sets it builds equal those of the full read kept as its tests' oracle
 //! (`node_index::oracle`, today's code), which its property test checks over generated store
@@ -1420,6 +1422,19 @@ impl Shared {
         self.leader.get().map(crate::leader::Leader::leading)
     }
 
+    /// Whether a stream that ends now would be refused without the leader's address, though another
+    /// member leads or will: no leader known, one whose record this replica has not applied, or
+    /// this replica while it still takes itself for the leader after a confirmation said
+    /// definitely that it does not lead (as while it hands the lead over).
+    fn unnamed(&self, leading: Option<&crate::leader::Leading>) -> bool {
+        use crate::leader::{Known, Leading};
+        match leading {
+            Some(Leading::Nobody | Leading::Other(Known { control: None, .. })) => true,
+            Some(Leading::Me) => self.current.told_not_leader(),
+            _ => false,
+        }
+    }
+
     /// The wait for a leader to name of this loss: the one running or over, or one started now,
     /// which ends at most `bound` from now.
     fn naming(self: &Arc<Self>, bound: Duration) -> watch::Receiver<bool> {
@@ -1471,19 +1486,10 @@ impl Drop for Gone {
     }
 }
 
-/// Whether a stream that ends now would be refused without the leader's address, though another
-/// member leads or will: no leader known, or one whose record this replica has not applied.
-fn unnamed(leading: Option<&crate::leader::Leading>) -> bool {
-    use crate::leader::{Known, Leading};
-    matches!(
-        leading,
-        Some(Leading::Nobody | Leading::Other(Known { control: None, .. }))
-    )
-}
-
-/// Waits until a leader can be named ([`unnamed`] no longer holds: one is named, or this replica
-/// leads again), at most `bound`, or until the store closes; then tells every stream that waits.
-/// Woken by the Raft metrics (a leader learnt, an entry applied) and every [`NAMING_POLL`].
+/// Waits until a leader can be named ([`Shared::unnamed`] no longer holds: one is named, or this
+/// replica is confirmed as the leader again), at most `bound`, or until the store closes; then
+/// tells every stream that waits. Woken by the Raft metrics (a leader learnt, an entry applied)
+/// and every [`NAMING_POLL`] (also for the confirmations, every [`CONFIRM_EVERY`]).
 async fn name_leader(shared: Arc<Shared>, bound: Duration, over: watch::Sender<bool>) {
     use openraft::async_runtime::WatchReceiver as _;
     let until = tokio::time::Instant::now() + bound;
@@ -1491,7 +1497,7 @@ async fn name_leader(shared: Arc<Shared>, bound: Duration, over: watch::Sender<b
     loop {
         // Raft stopped (the store closes): no leader will be learnt here.
         let stopped = metrics.borrow_watched().running_state.is_err();
-        if stopped || !unnamed(shared.leading().as_ref()) {
+        if stopped || !shared.unnamed(shared.leading().as_ref()) {
             break;
         }
         tokio::select! {
@@ -1584,12 +1590,14 @@ impl NodeIndex {
     /// How a stream ends when this controller no longer serves: `UNAVAILABLE`, "retry"; once
     /// this replica does not take itself for the leader, the refusal of a controller that does
     /// not lead ([`crate::leader::not_leader`]), which names the leader when known. While no
-    /// leader can be named (none known, or its record has no address yet) it first waits for one,
-    /// at most `bound` (one wait per loss, shared by every stream: [`name_leader`]); past it, the
-    /// refusal names whom it knows then.
+    /// leader can be named ([`Shared::unnamed`]: none known, its record has no address yet, or
+    /// this replica still takes itself for the leader though told it does not lead) it first
+    /// waits for one, or for this replica to be confirmed again, at most `bound` (one wait per
+    /// loss, shared by every stream: [`name_leader`]); past it, the refusal names whom it knows
+    /// then.
     pub(crate) async fn lost(&self, bound: Duration) -> tonic::Status {
         let mut leading = self.shared.leading();
-        if unnamed(leading.as_ref()) {
+        if self.shared.unnamed(leading.as_ref()) {
             // A wait whose task is gone (the runtime stops) is over too.
             let _ = self.shared.naming(bound).wait_for(|over| *over).await;
             leading = self.shared.leading();

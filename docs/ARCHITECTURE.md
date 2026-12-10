@@ -48,8 +48,8 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   handler (`crates/controller/src/leader.rs`, the interceptor of `serve`) with `UNAVAILABLE` and the
   leader's node and endpoint in metadata; a `Sync` stream it ends because it no longer leads
   ends with the same refusal, after waiting at most the store's longest election timeout (1.2 s)
-  for a leader it can name. The agent dials that hint next and never keeps it
-  (`crates/agent/src/controllers.rs`). Calls made once (member certificates,
+  for a leader it can name (or to be confirmed as the leader again). The agent dials that hint
+  next and never keeps it (`crates/agent/src/controllers.rs`). Calls made once (member certificates,
   the host target) go through the same rounds (`to_leader`). The agent keeps a fence on disk (the
   store history and the highest revision it acted on) and refuses a comparison of that history
   below it. Only a whole round without a session waits. They connect again after a random

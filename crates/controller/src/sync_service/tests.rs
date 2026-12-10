@@ -2109,9 +2109,9 @@ async fn a_stream_with_no_leader_to_name_ends_after_the_bound_without_one() {
     fx.store.shutdown().await.unwrap();
 }
 
-/// Q9 test 3: a controller that leads again during the wait ends the stream at once, with the
-/// plain `UNAVAILABLE` of a controller that may serve again (the node dials it again), not the
-/// refusal of one that does not lead.
+/// Q9 test 3: a controller that leads again during the wait (confirmed again, not only taking
+/// itself for the leader) ends the stream at once, with the plain `UNAVAILABLE` of a controller
+/// that may serve again (the node dials it again), not the refusal of one that does not lead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_waiting_to_name_the_leader_ends_at_once_when_this_replica_leads_again() {
     let faults = deposable();
@@ -2126,8 +2126,14 @@ async fn a_stream_waiting_to_name_the_leader_ends_at_once_when_this_replica_lead
     sees(&faults, crate::leader::Leading::Nobody);
     depose(&fx, &faults).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let back = std::time::Instant::now();
+    // Takes itself for the leader again, still told it does not lead: it waits on.
     sees(&faults, crate::leader::Leading::Me);
+    p.quiet(Duration::from_millis(500)).await;
+    // Confirmed again.
+    let back = std::time::Instant::now();
+    faults
+        .not_leader
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     let end = p.ended().await;
     assert!(
         back.elapsed() < Duration::from_secs(5),
@@ -2136,6 +2142,29 @@ async fn a_stream_waiting_to_name_the_leader_ends_at_once_when_this_replica_lead
     );
     assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
     assert_eq!(hint(&end), (None, None), "{end:?}");
+    fx.store.shutdown().await.unwrap();
+}
+
+/// Q9-4 (owner, 2026-12-10): a replica told definitely that it does not lead while its Raft state
+/// still says it does (as while it hands the lead over) does not take itself for the leader: it
+/// waits for a leader to name, and the stream ends naming it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_told_it_does_not_lead_waits_to_name_the_leader_though_it_takes_itself_for_one() {
+    let faults = deposable();
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    let cx = SyncCtx {
+        naming_wait: Duration::from_secs(30),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    sees(&faults, crate::leader::Leading::Me);
+    depose(&fx, &faults).await;
+    p.quiet(Duration::from_millis(200)).await;
+    sees(&faults, ctl_2());
+    let end = p.ended().await;
+    assert_eq!(hint(&end), (Some("1"), Some("192.0.2.2:7443")), "{end:?}");
     fx.store.shutdown().await.unwrap();
 }
 
