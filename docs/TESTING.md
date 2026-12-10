@@ -20,6 +20,13 @@ process-wide lock in a test program does not hold. The same file ends a test sti
 10 minutes (`slow-timeout`; the slowest takes about 90 s on CI): it fails as `TIMEOUT`, so a hang
 fails the run instead of holding it for hours.
 
+The TPM tests need the software TPM (`out=$(scripts/swtpm.sh start) && eval "$out"` sets
+`TORNGAT_TEST_TCTI`). Without it, a TPM test prints "skipping TPM test" and passes on a developer
+machine, but it fails when `TORNGAT_REQUIRE_TPM=1` or `CI` is set, so a run that lost the TPM cannot
+go green. CI and `scripts/ci-local.sh` set `TORNGAT_REQUIRE_TPM=1`; `scripts/test-ci-workflow.sh`
+checks that they do. The rule is one file, `crates/agent/tests/support/tpm_env.rs`, included by
+each TPM test program.
+
 A test that needs an address before something listens there (a member's recorded peer address, a
 port given to the real program) does not pick a port and let it go: another test can take it in
 between. It keeps a socket bound there with `SO_REUSEADDR` that does not listen (`free()` in

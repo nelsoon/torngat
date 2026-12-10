@@ -28,6 +28,8 @@ scripts/test-notes-map.sh --lenient | grep -v '^ok'
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy -p torngatd --no-default-features --locked -- -D warnings
+# A TPM test fails, not skips, when the swtpm variables are missing (as in CI).
+export TORNGAT_REQUIRE_TPM=1
 # The trap first: a start that fails halfway leaves no swtpm running.
 trap 'scripts/swtpm.sh stop' EXIT
 # Not eval of a command substitution: it returns 0 when the start fails, and the TPM tests would skip and pass.

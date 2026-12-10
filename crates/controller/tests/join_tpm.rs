@@ -1,13 +1,15 @@
 //! TPM enrollment end to end, against a real (software) TPM: attested join, then mTLS with the
 //! TPM-held key; and boot proof, at join and on request. Needs `--features tpm-tests` and
 //! `TORNGAT_TEST_TCTI` / `TORNGAT_TEST_EK_CA` (`out=$(scripts/swtpm.sh start) && eval "$out"`); skipped
-//! without them.
+//! without them, unless `TORNGAT_REQUIRE_TPM=1` or `CI` is set (then the test fails).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 #[path = "common/joins.rs"]
 mod joins;
+#[path = "../../agent/tests/support/tpm_env.rs"]
+mod tpm_env;
 
 use common::{env, n};
 use torngat_agent::inventory::DiskProtection;
@@ -59,8 +61,7 @@ async fn join(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tpm_join_and_mtls_with_the_tpm_key() {
     let _one = TPM.lock().await;
-    let Ok(tcti) = std::env::var("TORNGAT_TEST_TCTI") else {
-        eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
+    let Some(tcti) = tpm_env::tcti_or_skip() else {
         return;
     };
     let (key, _blob) = TpmKey::create(&tcti).unwrap();
@@ -152,8 +153,7 @@ async fn boot_proof_at_join_and_on_request() {
     use torngat_proto::v1::join_client::JoinClient;
     use torngat_proto::v1::{RootDisk, TpmJoinAnswer, TpmJoinRequest};
     let _one = TPM.lock().await;
-    let Ok(tcti) = std::env::var("TORNGAT_TEST_TCTI") else {
-        eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
+    let Some(tcti) = tpm_env::tcti_or_skip() else {
         return;
     };
     let (tpm_key, _blob) = TpmKey::create(&tcti).unwrap();
@@ -353,8 +353,7 @@ async fn boot_proof_at_join_and_on_request() {
 async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
     use torngat_api::node::{MemberKind, MemberState, Role};
     let _one = TPM.lock().await;
-    let Ok(tcti) = std::env::var("TORNGAT_TEST_TCTI") else {
-        eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
+    let Some(tcti) = tpm_env::tcti_or_skip() else {
         return;
     };
     let (tpm_key, _blob) = TpmKey::create(&tcti).unwrap();
@@ -590,8 +589,7 @@ async fn three() -> joins::Joins {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tpm_join_through_a_follower() {
     let _one = TPM.lock().await;
-    let Ok(tcti) = std::env::var("TORNGAT_TEST_TCTI") else {
-        eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
+    let Some(tcti) = tpm_env::tcti_or_skip() else {
         return;
     };
     let (key, _blob) = TpmKey::create(&tcti).unwrap();
@@ -619,8 +617,7 @@ async fn a_tpm_join_through_a_follower() {
 async fn a_join_cut_by_a_leader_change_spends_nothing() {
     use torngat_proto::v1::{RootDisk, TpmJoinAnswer, TpmJoinRequest};
     let _one = TPM.lock().await;
-    let Ok(tcti) = std::env::var("TORNGAT_TEST_TCTI") else {
-        eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
+    let Some(tcti) = tpm_env::tcti_or_skip() else {
         return;
     };
     let (tpm_key, _blob) = TpmKey::create(&tcti).unwrap();
