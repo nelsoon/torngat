@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use time::OffsetDateTime;
+use torngat_store::NodeId;
 use zeroize::Zeroizing;
 
 use crate::Res;
@@ -103,7 +104,7 @@ async fn attempt(
     if !torngat_peer::knows_voters(&wired.store).await? {
         return Ok(Step::NoData);
     }
-    certificate(data, agent).await?;
+    certificate(data, agent, wired.store.id()).await?;
     if known.is_none() {
         keys::prepare(data)?;
         let id = platform_key_id(wired).await?;
@@ -144,7 +145,7 @@ async fn platform_key_id(wired: &torngat_peer::Wired) -> Res<String> {
 /// Its controller certificate, kept in the member directory: asked for (with a CSR for its key,
 /// made once and kept) through the agent when there is none, or once two thirds of its life have
 /// passed.
-async fn certificate(data: &Path, agent: &crate::program::Agent) -> Res<()> {
+async fn certificate(data: &Path, agent: &crate::program::Agent, id: NodeId) -> Res<()> {
     let dir = data.join("member");
     let chain = dir.join(CERT_CHAIN);
     if let Ok(pem) = std::fs::read(&chain)
@@ -157,7 +158,7 @@ async fn certificate(data: &Path, agent: &crate::program::Agent) -> Res<()> {
     let csr = csr(&key(&dir.join(CERT_KEY))?)?;
     let ours = torngat_pki::ca::csr_spki_sha256(&csr)?;
     // The call issues a peer certificate too, for the member key (the one pinned): not kept here.
-    let peer_csr = crate::member_key::MemberKey::load(data)?.csr()?;
+    let peer_csr = crate::member_key::MemberKey::load(data, id)?.csr()?;
     let chain_pem = agent.controller_certificate(&csr, &peer_csr).await?;
     // Ours: for this key.
     let leaf = torngat_pki::pem_certs(chain_pem.as_bytes())?

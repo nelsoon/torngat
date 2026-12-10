@@ -21,9 +21,8 @@ use crate::{NodeConfig, Res, Role, member};
 
 /// The controller program's unit.
 pub(crate) const CONTROLLER_UNIT: &str = "torngat-controller.service";
-/// The unit that empties the controller's directory once a membership ended (a template: its
-/// instance says what becomes of the member key, [`MemberKey`]).
-pub(crate) const WIPE_UNIT: &str = "torngat-controller-wipe";
+/// The unit that empties the controller's directory once a membership ended.
+pub(crate) const WIPE_UNIT: &str = "torngat-controller-wipe.service";
 /// The controller program's user (and group).
 pub(crate) const CONTROLLER_USER: &str = "torngat-controller";
 
@@ -50,25 +49,6 @@ pub(crate) fn user_ids(passwd: &str, user: &str) -> Option<(u32, u32)> {
     })
 }
 
-/// What a wipe of the controller's directory does with the member key, as `run` did before the
-/// split: kept at a start and at a join (a join cut short asks again with the key the leader may
-/// have pinned), and when a controller's membership ends; removed when a standby's ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MemberKey {
-    Keep,
-    Remove,
-}
-
-impl MemberKey {
-    /// Its `--member-key` value, and the wipe unit's instance.
-    pub(crate) fn arg(self) -> &'static str {
-        match self {
-            Self::Keep => "keep",
-            Self::Remove => "remove",
-        }
-    }
-}
-
 /// How the agent starts and stops the controller program.
 pub(crate) enum Supervisor {
     /// Its units, through systemd: a node.
@@ -88,7 +68,7 @@ pub(crate) enum Supervisor {
 pub(crate) trait Program: Send + Sync {
     fn start(&self) -> Pending<'_>;
     fn stop(&self) -> Pending<'_>;
-    fn wipe(&self, key: MemberKey) -> Pending<'_>;
+    fn wipe(&self) -> Pending<'_>;
 }
 
 #[cfg(test)]
@@ -191,9 +171,9 @@ impl Child {
 
     /// `torngatd controller-wipe`, waited for (it does not follow the agent's end: short, and its
     /// standard input is closed at once).
-    async fn wipe(&self, key: MemberKey) -> Res<()> {
+    async fn wipe(&self) -> Res<()> {
         let status = tokio::process::Command::new(&self.exe)
-            .args(["controller-wipe", "--member-key", key.arg()])
+            .arg("controller-wipe")
             .args(&self.at)
             .stdin(std::process::Stdio::null())
             .status()
@@ -297,15 +277,14 @@ impl Supervisor {
     }
 
     /// Empties what an ended membership left in the controller's directory, as the controller user
-    /// (`torngatd controller-wipe`), and waits until it ended.
-    pub(crate) async fn wipe(&self, key: MemberKey) -> Res<()> {
+    /// (`torngatd controller-wipe`, which refuses without the program's own evidence that the
+    /// membership ended), and waits until it ended.
+    pub(crate) async fn wipe(&self) -> Res<()> {
         match self {
-            Self::Systemd => {
-                systemctl("start", &format!("{WIPE_UNIT}@{}.service", key.arg())).await
-            }
-            Self::Child(c) | Self::External(c) => c.wipe(key).await,
+            Self::Systemd => systemctl("start", WIPE_UNIT).await,
+            Self::Child(c) | Self::External(c) => c.wipe().await,
             #[cfg(test)]
-            Self::Test(p) => p.wipe(key).await,
+            Self::Test(p) => p.wipe().await,
         }
     }
 
@@ -535,9 +514,10 @@ impl member::Allows for Reported {
         match self.0.last_report() {
             Some(r) if r.leave_allowed == Some(id) => Ok(()),
             Some(_) => Err(Box::new(Held(format!(
-                "the controller program's copy of the store does not allow the end of member \
-                 {id} yet (it still holds it as a member and has had a working leader within \
-                 the last minute): not acted on, tried again"
+                "the controller program does not allow the end of member {id} yet (it has no \
+                 evidence that the membership ended: its copy of the store still holds it as a \
+                 member and the leader has not refused it as removed): not acted on, tried \
+                 again"
             )))),
             None => Err(Box::new(Held(format!(
                 "the controller program has not reported on member {id} yet: not acted on, \
@@ -573,10 +553,11 @@ pub(crate) fn ctx(data: &Path, cfg: &NodeConfig, local: &Arc<Local>) -> member::
 }
 
 /// The node's membership while the agent runs: the controller program started when `node.json`
-/// has a member section, the controller's directory emptied of an ended membership's leftovers
-/// when it has none and the directory is there (`leftovers`: a node that never was a member has
-/// none, and gets none made), each tried again every [`RETRY`] until done, and what the controller
-/// tells it (`told`) acted on as it changes
+/// has a member section; when it has none and the controller's directory is there (`leftovers`: a
+/// node that never was a member has none, and gets none made), the program stopped (a leave cut
+/// before the agent stopped it) and the directory emptied of an ended membership's leftovers
+/// (refused without the program's own evidence that it ended); each tried again every [`RETRY`]
+/// until done, and what the controller tells it (`told`) acted on as it changes
 /// ([`member::act`]). Ends with why the agent restarts after a change of membership (the program
 /// restarted, or stopped and its directory emptied, first), with `None` once `stop` is set, or
 /// when the program reported `left` (`left`, its leave written by the socket's handler).
@@ -599,7 +580,7 @@ pub(crate) async fn membership(
     loop {
         if let Some(wipe) = at_start {
             let done = if wipe {
-                supervisor.wipe(MemberKey::Keep).await
+                ended(supervisor).await
             } else {
                 supervisor.start().await
             };
@@ -624,7 +605,7 @@ pub(crate) async fn membership(
             } => {}
             ok = async { left.wait_for(|l| *l).await.is_ok() }, if listening => {
                 if ok {
-                    ended(supervisor, MemberKey::Keep).await?;
+                    ended(supervisor).await?;
                     return Ok(Some("this controller's membership of the store ended: a \
                                     controller recovered alone replaced it"));
                 }
@@ -652,7 +633,7 @@ pub(crate) async fn membership(
             member::Outcome::Stay => continue,
             member::Outcome::Joins(m) => {
                 // What an earlier membership left goes first; the section last.
-                if let Err(e) = supervisor.wipe(MemberKey::Keep).await {
+                if let Err(e) = supervisor.wipe().await {
                     tracing::error!(error = %e, "cannot empty the controller's directory: tried again");
                     act_at = Some(tokio::time::Instant::now() + RETRY);
                     continue;
@@ -674,13 +655,7 @@ pub(crate) async fn membership(
                 "this node runs the controller's services from now on"
             }
             member::Outcome::Ended => {
-                // A controller's member key stays, as it did at its restart as a plain node; a
-                // standby's goes with its membership.
-                let key = match ctx.cfg.role {
-                    Role::Controller => MemberKey::Keep,
-                    Role::Agent => MemberKey::Remove,
-                };
-                ended(supervisor, key).await?;
+                ended(supervisor).await?;
                 "this node's membership of the store ended"
             }
         };
@@ -689,9 +664,9 @@ pub(crate) async fn membership(
 }
 
 /// After a membership ended on disk: the program stopped, then its directory emptied.
-async fn ended(supervisor: &Supervisor, key: MemberKey) -> Res<()> {
+async fn ended(supervisor: &Supervisor) -> Res<()> {
     supervisor.stop().await?;
-    supervisor.wipe(key).await
+    supervisor.wipe().await
 }
 #[cfg(test)]
 mod tests {
@@ -934,11 +909,8 @@ mod tests {
             self.record("stop");
             Box::pin(async { Ok(()) })
         }
-        fn wipe(&self, key: MemberKey) -> Pending<'_> {
-            self.record(match key {
-                MemberKey::Keep => "wipe keep",
-                MemberKey::Remove => "wipe remove",
-            });
+        fn wipe(&self) -> Pending<'_> {
+            self.record("wipe");
             Box::pin(async { self.failed() })
         }
     }
@@ -983,58 +955,54 @@ mod tests {
 
     /// #144 step 1, S1-6: the agent has the controller program's directory emptied only once the
     /// program is stopped and `node.json` holds no section, and writes a new section only once the
-    /// directory is emptied; the member key goes only with a standby's membership, as before the
-    /// split.
+    /// directory is emptied. S1-6b: the member key goes with every wipe (a key serves one member
+    /// id), and the start stops the program before it empties the directory (L1: a leave cut
+    /// before the agent stopped it).
     #[tokio::test]
     async fn the_agent_empties_the_controller_s_directory_only_with_no_section_and_the_program_stopped()
      {
         let data = tempfile::tempdir().unwrap();
         let d = data.path();
-        // A plain node: emptied at the start (its member key kept); a join empties it again
-        // before its section is written, then starts the program.
+        // A plain node: the program stopped and the directory emptied at the start; a join
+        // empties it again before its section is written, then starts the program.
         write(d, &node(None, Role::Agent));
         let join = told(5, MemberAction::Join, MemberKind::NonVoting);
         let (calls, why) = run_once(d, Some(join), false).await;
         assert_eq!(
             calls,
-            [("wipe keep", false), ("wipe keep", false), ("start", true)]
+            [
+                ("stop", false),
+                ("wipe", false),
+                ("wipe", false),
+                ("start", true)
+            ]
         );
         assert!(why.is_some());
         assert_eq!(crate::node_config(d).unwrap().member.unwrap().id, 5);
-        // A standby told to leave: started, then stopped and emptied with its key, its section
-        // gone first.
+        // A standby told to leave: started, then stopped and emptied, its section gone first.
         write(d, &node(Some(standby(5)), Role::Agent));
         let leave = told(5, MemberAction::Leave, MemberKind::NonVoting);
         let (calls, why) = run_once(d, Some(leave), false).await;
-        assert_eq!(
-            calls,
-            [("start", true), ("stop", false), ("wipe remove", false)]
-        );
+        assert_eq!(calls, [("start", true), ("stop", false), ("wipe", false)]);
         assert!(why.is_some());
-        // A voter told to leave (its list names another controller): its key kept.
+        // A voter told to leave (its list names another controller).
         let voter = MemberConfig::controller(5, crate::member::parse_uid(&uid()).unwrap());
         write(d, &node(Some(voter.clone()), Role::Controller));
         crate::member::tests::list(d, &[("ctl", 1, 1)]);
         let leave = told(5, MemberAction::Leave, MemberKind::Controller);
         let (calls, _) = run_once(d, Some(leave), false).await;
-        assert_eq!(
-            calls,
-            [("start", true), ("stop", false), ("wipe keep", false)]
-        );
+        assert_eq!(calls, [("start", true), ("stop", false), ("wipe", false)]);
         assert_eq!(crate::node_config(d).unwrap().role, Role::Agent);
         // A voter that answered `left` (its leave written by the socket's handler first).
         write(d, &node(Some(voter), Role::Controller));
         let (calls, why) = run_once(d, None, true).await;
-        assert_eq!(
-            calls,
-            [("start", true), ("stop", false), ("wipe keep", false)]
-        );
+        assert_eq!(calls, [("start", true), ("stop", false), ("wipe", false)]);
         assert!(why.unwrap().contains("recovered alone"));
     }
 
     /// K1 and the start's retry: a plain node whose controller's directory is not there has no
-    /// wipe started (its unit would make the directory); a start of the program, or a wipe, that
-    /// fails is tried again every [`RETRY`], not only logged.
+    /// wipe started (its unit would make the directory); a start of the program, or a wipe (the
+    /// program stopped first), that fails is tried again every [`RETRY`], not only logged.
     #[tokio::test(start_paused = true)]
     async fn the_start_wipes_only_leftovers_and_tries_again_until_done() {
         let data = tempfile::tempdir().unwrap();
@@ -1042,9 +1010,9 @@ mod tests {
         let ctx = || crate::member::tests::agent_ctx(d, Arc::new(crate::meeting::Guard::open()));
         let calls = |p: &Recorded| p.calls.lock().unwrap().clone();
         for (section, leftovers, first) in [
-            (false, false, None),
-            (false, true, Some(("wipe keep", false))),
-            (true, false, Some(("start", true))),
+            (false, false, &[][..]),
+            (false, true, &[("stop", false), ("wipe", false)][..]),
+            (true, false, &[("start", true)][..]),
         ] {
             let m = section.then(|| standby(5));
             write(d, &node(m, Role::Agent));
@@ -1063,12 +1031,12 @@ mod tests {
                 r = &mut run => panic!("ended: {r:?}"),
                 () = tokio::time::sleep(RETRY / 2) => {}
             }
-            assert_eq!(calls(&program), first.into_iter().collect::<Vec<_>>());
+            assert_eq!(calls(&program), first);
             tokio::select! {
                 r = &mut run => panic!("ended: {r:?}"),
                 () = tokio::time::sleep(RETRY * 2) => {}
             }
-            let twice: Vec<_> = first.into_iter().chain(first).collect();
+            let twice = [first, first].concat();
             assert_eq!(calls(&program), twice, "tried again once, then done");
             stop.send_replace(true);
             assert_eq!(run.await.unwrap(), None);

@@ -11,10 +11,15 @@
 //! - [`Guard`] (the leave guard, on every member): an instruction that ends this member's
 //!   membership (a leave of its id, a join of a later id) is acted on only when its own replica
 //!   agrees (its record `removing` or `removed` at its last read behind the leader, or it is
-//!   not in its replica's committed membership: not a voter for a controller, not a voter nor a
-//!   learner for a member that does not vote), or its replica has had no working leader for
-//!   [`Timing::no_leader`], counted from the process start. Otherwise it is refused and tried
-//!   again.
+//!   no longer in its replica's committed membership after it was seen there: not a voter for a
+//!   controller, not a voter nor a learner for a member that does not vote), or the leader
+//!   refuses its key as a removed member's. Each is a fact no later state undoes (but for a
+//!   standby re-added under the same id: [`Seen`]), kept for good once recorded (S1-6b, B1).
+//!   Otherwise it is refused and tried again. Since #144 step 1, S1-6b (owner's decision Q6 a,
+//!   2026-12-10), a replica without a working leader for [`Timing::no_leader`] no longer allows
+//!   it: an old standby of a forced recovery, or a voter the recovered controller never called,
+//!   keeps its copy until `torngatd member reset`. What allows it is the evidence the program
+//!   records before it tells the agent ([`crate::kept::Evidence`]).
 //! - [`OldVoter`] (on every controller's peer listener): the answer to `Cluster.Recovered`
 //!   ([`decide`]); a voter that answers `left` writes its leave first, and never answers otherwise
 //!   again.
@@ -39,6 +44,7 @@ use torngat_peer::Wired;
 use torngat_peer::recovered::{Answer, Failure, Followed, Meeting, Recorded, Told};
 use torngat_store::NodeId;
 
+use crate::kept::Evidence;
 use crate::{Res, member};
 
 /// The rule's durations. [`Timing::DEFAULT`] is production's (spec §6.2, proposed starting values,
@@ -47,8 +53,10 @@ use crate::{Res, member};
 pub(crate) struct Timing {
     /// How often a replica checks that it has a working leader.
     pub sample: Duration,
-    /// How long without a working leader before a member leaves when told (or answers `left`),
-    /// and the margin a leader must have led by beyond the recovery's age to refuse it.
+    /// How long without a working leader before an old voter answers `left` to a controller
+    /// recovered alone, and the margin a leader must have led by beyond the recovery's age to
+    /// refuse it. (Before S1-6b, also how long before a member told to leave left without its
+    /// replica's agreement.)
     pub no_leader: Duration,
     /// How often the forced controller calls the old voters, then after `slow_after`.
     pub round: Duration,
@@ -122,6 +130,34 @@ pub(crate) struct Watch {
     /// The member records as the last confirmed read gave them, each with the key pinned for it
     /// ([`records_of`]).
     records: Mutex<BTreeMap<NodeId, Record>>,
+    /// Set for good once the leader refused this replica's read as a removed member's: a key
+    /// pinned for a removed record of its node, the member's own (the gate's rule), and a removed
+    /// record never comes back.
+    refused: std::sync::atomic::AtomicBool,
+    /// The members this replica has seen in its committed membership ([`Watch::see_membership`]).
+    seen: Mutex<Seen>,
+}
+
+/// The members a replica has seen in its committed membership since its watch started: as voters,
+/// and in it at all (voters and learners). Out of the membership is evidence only for a member
+/// seen in it first (#144 step 1, S1-6b, B1): a learner that replays its log from the start goes
+/// through earlier memberships that do not hold it yet.
+///
+/// - A voter taken out does not come back as a voter while its record is current: only a record
+///   `removing` is demoted (`torngat_controller::membership::demotion`). This relies on no
+///   production caller of `Store::change_voters_if` (openraft's `ReplaceAllVoters`), which can
+///   take out any voter: today only tests call it. In a joint membership `voter_ids()` is the
+///   union of both sets, so a voter is out only once the joint change is over.
+/// - A learner taken out can come back under the same id: the membership reconciler adds again a
+///   learner whose record is current when Raft no longer has it (after a restore, or a snapshot
+///   of an older lineage). For a standby, out after in is therefore not always for good, and its
+///   `Records` evidence, once recorded, outlives such a re-add. That only weakens the check behind
+///   a later leave, an authenticated instruction of its own cluster's controller (which may end
+///   the membership anyway): no unauthenticated actor gains anything.
+#[derive(Debug, Default)]
+struct Seen {
+    voters: std::collections::BTreeSet<NodeId>,
+    members: std::collections::BTreeSet<NodeId>,
 }
 
 /// What a replica is now, confirmed ([`Watch::now`]).
@@ -147,12 +183,15 @@ impl Watch {
             working: Mutex::default(),
             led: Mutex::default(),
             records: Mutex::default(),
+            refused: std::sync::atomic::AtomicBool::new(false),
+            seen: Mutex::default(),
         });
         let w = watch.clone();
         tokio::spawn(async move {
             let mut metrics = w.wired.store.raft().metrics();
             loop {
                 w.see_leadership();
+                w.see_membership(&w.committed());
                 if metrics.changed().await.is_err() {
                     return;
                 }
@@ -194,10 +233,36 @@ impl Watch {
         }
     }
 
+    /// This replica's committed membership, from one borrow of Raft's metrics: its voters, and all
+    /// its members (voters and learners). The borrow ends here: no lock is ever taken while Raft's
+    /// metrics are borrowed (a writer-preferring lock that Raft's core waits on to publish: held
+    /// across another lock, it could block that core; S1-6b fix round 3, B3).
+    fn committed(&self) -> (Vec<NodeId>, Vec<NodeId>) {
+        let m = self.wired.store.raft().metrics();
+        let m = m.borrow_watched();
+        let committed = m.committed_membership_config.membership();
+        (
+            committed.voter_ids().collect(),
+            committed.nodes().map(|(id, _)| *id).collect(),
+        )
+    }
+
+    /// Notes the members of `committed` ([`Watch::committed`]) as seen ([`Seen`]).
+    fn see_membership(&self, (voters, members): &(Vec<NodeId>, Vec<NodeId>)) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.voters.extend(voters);
+        seen.members.extend(members);
+    }
+
     /// A read behind the leader's read index, now: a working leader if it is made, and the member
-    /// records as that read gives them.
+    /// records as that read gives them; a refusal of this member as removed noted for good.
     async fn confirm(&self) -> Result<(), torngat_peer::read::ReadError> {
-        let read = crate::linearized(&self.wired).await?;
+        let read = crate::linearized(&self.wired).await.inspect_err(|e| {
+            if e.removed() {
+                self.refused
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })?;
         *self.working.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         let rows = torngat_members::raft_prefix()
             .ok()
@@ -300,6 +365,9 @@ pub(crate) struct Guard {
     started: Instant,
     timing: Timing,
     replica: Arc<Mutex<Option<Arc<Watch>>>>,
+    /// Tests: allows every leave ([`Guard::open`]).
+    #[cfg(test)]
+    open: bool,
 }
 
 impl Guard {
@@ -309,16 +377,19 @@ impl Guard {
             started,
             timing,
             replica: Arc::default(),
+            #[cfg(test)]
+            open: false,
         }
     }
 
-    /// Tests: a guard with no replica whose process started [`Timing::QUICK`]'s `no_leader` ago:
-    /// it allows every leave (for tests of what a leave does, not of the guard).
+    /// Tests: a guard with no replica that allows every leave, with the evidence of its records
+    /// (for tests of what a leave does, not of the guard).
     #[cfg(test)]
     pub(crate) fn open() -> Self {
-        let t = Timing::QUICK;
-        let now = Instant::now();
-        Self::new(now.checked_sub(t.no_leader).unwrap_or(now), t)
+        Self {
+            open: true,
+            ..Self::new(Instant::now(), Timing::QUICK)
+        }
     }
 
     /// Watches `wired`, its replica from now on ([`Watch::start`], from the process start).
@@ -328,36 +399,40 @@ impl Guard {
         watch
     }
 
-    /// Whether member `id` may act on an instruction that ends its membership: its own replica
-    /// agrees (its record `removing` or `removed` at the last read behind the leader, or it is
-    /// out of the committed membership: not a voter when `votes`, in it neither as a voter nor as
-    /// a learner otherwise), or its
-    /// replica has had no working leader for [`Timing::no_leader`] (from the process start at the
-    /// latest; a member without a replica counts from there). `Err`: why not, to be tried again.
+    /// Whether member `id` may act on an instruction that ends its membership ([`Self::evidence`]).
     pub(crate) fn allows(&self, id: NodeId, votes: bool) -> Result<(), Held> {
+        self.evidence(id, votes).map(drop)
+    }
+
+    /// The evidence that member `id`'s membership ended, if its replica has it: its own record
+    /// `removing` or `removed` at the last read behind the leader, or it is out of the committed
+    /// membership after it was seen in it (not a voter when `votes`, in it neither as a voter nor
+    /// as a learner otherwise; [`confirms`]); or the leader refused its key as a removed member's. A member without a replica has none (S1-6b:
+    /// time without a working leader is no evidence). `Err`: why not, to be tried again.
+    pub(crate) fn evidence(&self, id: NodeId, votes: bool) -> Result<Evidence, Held> {
+        #[cfg(test)]
+        if self.open {
+            return Ok(Evidence::Records);
+        }
         let replica = self
             .replica
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let without = match &replica {
-            Some(w) => {
-                if confirms(w, id, votes) {
-                    return Ok(());
-                }
-                w.without_leader()
-            }
-            None => Instant::now().saturating_duration_since(self.started),
-        };
-        if without >= self.timing.no_leader {
-            return Ok(());
+        if let Some(why) = replica.as_ref().and_then(|w| confirms(w, id, votes)) {
+            return Ok(why);
         }
         Err(Held(format!(
-            "this member's own copy of the store still holds it as a member and has had a working \
-             leader {}s ago (a member leaves on an instruction its copy does not confirm only \
-             after {}s without one): not acted on, tried again",
-            without.as_secs(),
-            self.timing.no_leader.as_secs()
+            "this member's own copy of the store {} and the leader has not refused it as a \
+             removed member: not acted on, tried again (if the membership is over for good, \
+             `torngatd member reset` clears it)",
+            match &replica {
+                Some(w) => format!(
+                    "still holds it as a member (it had a working leader {}s ago),",
+                    w.without_leader().as_secs()
+                ),
+                None => "is not running,".to_owned(),
+            }
         )))
     }
 
@@ -388,27 +463,30 @@ impl std::fmt::Display for Held {
 
 impl std::error::Error for Held {}
 
-/// Whether `w`'s replica says that member `id`'s membership is over: its own record was
-/// `removing` or `removed` at the last read behind the leader's read index, or it is out of the
-/// replica's committed membership, when that has voters (`votes`: not a voter; otherwise: neither
-/// a voter nor a learner).
-fn confirms(w: &Watch, id: NodeId, votes: bool) -> bool {
+/// What `w`'s replica says that member `id`'s membership is over, if it does, each a fact no later
+/// state undoes but for a standby re-added under the same id ([`Seen`]; B1: the evidence is kept
+/// for good): the leader refused this replica's own member
+/// as removed ([`Evidence::Refused`]); its own record was `removing` or `removed` at the last read
+/// behind the leader's read index, or it is out of the replica's committed membership after the
+/// replica saw it in it (`votes`: as a voter; otherwise: as a voter or a learner; [`Seen`])
+/// ([`Evidence::Records`]).
+fn confirms(w: &Watch, id: NodeId, votes: bool) -> Option<Evidence> {
+    if id == w.wired.store.id() && w.refused.load(std::sync::atomic::Ordering::SeqCst) {
+        return Some(Evidence::Refused);
+    }
     if w.ended(id) {
-        return true;
+        return Some(Evidence::Records);
     }
-    let m = w.wired.store.raft().metrics();
-    let m = m.borrow_watched();
-    let committed = m.committed_membership_config.membership();
-    // A replica that has committed no membership yet (it knows no voter) confirms nothing.
-    if committed.voter_ids().next().is_none() {
-        return false;
-    }
-    let voter = committed.voter_ids().any(|v| v == id);
-    if votes {
-        !voter
+    let committed = w.committed();
+    w.see_membership(&committed);
+    let (voters, members) = committed;
+    let seen = w.seen.lock().unwrap_or_else(PoisonError::into_inner);
+    let out = if votes {
+        seen.voters.contains(&id) && !voters.contains(&id)
     } else {
-        !voter && committed.get_node(&id).is_none()
-    }
+        seen.members.contains(&id) && !members.contains(&id)
+    };
+    out.then_some(Evidence::Records)
 }
 
 /// How a controller that answers `left` writes its node's leave first.
@@ -416,9 +494,15 @@ pub(crate) enum Leave {
     /// In `node.json` of the node's state directory, by this process (tests of one process).
     #[cfg(test)]
     Node(PathBuf),
-    /// Through the agent (#144 step 1, S1-6): the controller program reports `left` for member
-    /// `id`, and the agent writes `node.json` before it answers the report.
-    Agent(Arc<crate::program::Agent>, crate::program::Reports, NodeId),
+    /// Through the agent (#144 step 1, S1-6): the controller program records its answer as the
+    /// evidence that member `id`'s membership ended, in its directory `data` (S1-6b), then
+    /// reports `left`, and the agent writes `node.json` before it answers the report.
+    Agent {
+        agent: Arc<crate::program::Agent>,
+        reports: crate::program::Reports,
+        id: NodeId,
+        data: PathBuf,
+    },
 }
 
 /// A controller's answer to the meeting rule's call ([`OldVoter::meeting`]).
@@ -484,7 +568,12 @@ impl OldVoter {
             let written = match &self.leave {
                 #[cfg(test)]
                 Leave::Node(data) => member::leave_as_controller(data, None),
-                Leave::Agent(agent, reports, id) => reports.left(agent, *id).await,
+                Leave::Agent {
+                    agent,
+                    reports,
+                    id,
+                    data,
+                } => reports.left(agent, data, *id).await,
             };
             match written {
                 Ok(()) => {

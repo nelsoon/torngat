@@ -20,8 +20,15 @@ pub mod frame;
 pub mod message;
 pub mod server;
 
-/// The protocol version this release speaks. Only this one is accepted.
-pub const PROTOCOL: u32 = 1;
+/// The protocol version this release speaks. Only this one is accepted, so that an agent and a
+/// controller program of different releases refuse each other (fail closed).
+///
+/// - 1: #144 step 1, S1-6a.
+/// - 2: S1-6b. The messages are unchanged, but `leave_allowed` changed meaning: it is reported
+///   only once the program has recorded its own evidence that the membership ended, never on
+///   time without a working leader, and the wipe then needs that evidence. An S1-6a program
+///   beside an S1-6b agent would report on the old rule.
+pub const PROTOCOL: u32 = 2;
 
 /// The agent's socket on a node.
 pub const SOCKET: &str = "/run/torngat/agent.sock";
