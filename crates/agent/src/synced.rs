@@ -33,6 +33,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use torngat_proto::API_VERSION;
+use torngat_proto::protocol::Speaks;
 use torngat_proto::v1::{HeartbeatRequest, Kind, SyncDown, SyncUp};
 
 use crate::sync::{Action, SyncError, SyncState};
@@ -113,6 +114,13 @@ impl Synced {
                         .collect()
                 } else {
                     Vec::new()
+                },
+                // First page only: judged by the controller that serves this stream.
+                protocol: if i == 0 { Speaks::THIS_RELEASE.own } else { 0 },
+                protocol_oldest: if i == 0 {
+                    Speaks::THIS_RELEASE.oldest
+                } else {
+                    0
                 },
             })
             .collect()
@@ -231,6 +239,7 @@ mod tests {
             Msg::Start(Start {
                 history: vec![7],
                 stream: 9,
+                ..Default::default()
             }),
         ))
         .unwrap();
@@ -336,6 +345,7 @@ mod tests {
         let mut msgs = vec![Msg::Start(Start {
             history: vec![7],
             stream: 10,
+            ..Default::default()
         })];
         msgs.extend((0..10).map(|i| put(Kind::Instance, &format!("i{i}"), 3, b"{}")));
         msgs.push(Msg::Compared(Compared { revision: 3 }));
@@ -361,6 +371,7 @@ mod tests {
             Msg::Start(Start {
                 history: vec![history],
                 stream: 9,
+                ..Default::default()
             }),
         ))
         .unwrap();
@@ -475,6 +486,7 @@ mod tests {
             Msg::Start(Start {
                 history: vec![7],
                 stream: 10,
+                ..Default::default()
             }),
         ))
         .unwrap();

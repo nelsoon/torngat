@@ -21,7 +21,9 @@
 //!   controller's store history (random, not a time). A message that is malformed for where the
 //!   stream is (a second `Start` or `Compared`, an id that is too long, empty for a normal kind or
 //!   not empty for a one-object kind, a revision of `u64::MAX`, a history identifier of 0 or more
-//!   than 32 bytes) is refused with [`SyncError::Protocol`].
+//!   than 32 bytes) is refused with [`SyncError::Protocol`]. A `Start` whose control protocol
+//!   numbers share none with this node's, or are not of their form, is refused with
+//!   [`SyncError::ControlProtocol`]: the stream ends before anything is applied.
 //! - **Revisions never go back within one history.** A `Put` below the held revision, and a
 //!   `Remove` below it, are refused ([`SyncError::Stale`]). When a stream's history differs from
 //!   the one of the last stream that reached `Compared` (a controller restored from an older
@@ -61,6 +63,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use torngat_proto::protocol::{Mismatch, Speaks};
 use torngat_proto::sync::{KNOWN_KINDS, is_single_object, known_kind as known, leaf, xor};
 use torngat_proto::v1::sync_down::Msg;
 use torngat_proto::v1::{Held, Kind, SyncDown};
@@ -132,6 +135,10 @@ pub enum SyncError {
     /// acted on: a controller behind the leader (a deposed one).
     #[error("a comparison at revision {got}, below the revision {fence} this node acted on")]
     BelowFence { fence: u64, got: u64 },
+    /// A `Start` whose control protocol numbers share none with this node's, or are not of their
+    /// form: nothing of the stream is taken.
+    #[error("{0}")]
+    ControlProtocol(Mismatch),
 }
 
 /// What the node should do about an applied message, for the handler of the object's kind.
@@ -278,6 +285,8 @@ impl SyncState {
                 if st.stream == 0 {
                     return Err(SyncError::Protocol("a stream number of 0"));
                 }
+                Mismatch::check(Speaks::THIS_RELEASE, st.protocol, st.protocol_oldest)
+                    .map_err(SyncError::ControlProtocol)?;
                 // As the controller decides it: another history, or none yet while holding
                 // something (a first comparison that was cut).
                 self.rebase = match &self.history {

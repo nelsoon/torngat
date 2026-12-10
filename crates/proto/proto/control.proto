@@ -12,6 +12,24 @@ import "storage.proto";
 // before anything else is read, with UNAVAILABLE and the response metadata `torngat-not-leader: 1`,
 // plus `torngat-leader: <node>` and `torngat-leader-address: <ip:port>` (its control endpoint) when
 // it knows them. A controller of an earlier release answers UNAVAILABLE without them.
+//
+// The control protocol number (`torngat_proto::protocol`). This service, as a node's agent and a
+// controller speak it on port 7443 (its calls, its messages, the meaning of Sync and the JSON forms
+// carried in it), has a number. A release speaks two numbers, its own and the one before it; number
+// 1 speaks 1 and "none" (0: a release from before numbers). The node announces its own number and
+// the oldest it speaks in RegisterRequest and on the first SyncUp page, the controller in
+// RegisterResponse and in Start. A session is spoken in the highest number both speak: the lower of
+// the two own numbers, if it is not below either side's oldest. With none in common the controller
+// refuses Register and Sync with FAILED_PRECONDITION and the response metadata
+// `torngat-control-protocol: <own>` and `torngat-control-protocol-oldest: <oldest>` (its own numbers,
+// decimal); numbers not of their form (above 1024, or the oldest above the own) are refused with
+// INVALID_ARGUMENT. This refusal's form, and how a node reads it, never change.
+//
+// When the number is raised: a change that a peer of the current number could misread, or could
+// not do without (a field that must be understood, a changed meaning, a call removed, a change of
+// `api_version`), takes the next number. A change that a peer of the current number skips safely (a
+// new Sync kind, which the node declares; a new call with a stated fallback on UNIMPLEMENTED) does
+// not. See docs/TESTING.md.
 service Control {
   // Report (or refresh) this node's inventory. Idempotent.
   rpc Register(RegisterRequest) returns (RegisterResponse);
@@ -114,8 +132,16 @@ message RegisterRequest {
   string api_version = 1;
   // JSON of torngat_api::node::NodeStatus.
   bytes node_status_json = 2;
+  // The node's control protocol number and the oldest it speaks. 0 and 0: a release before numbers.
+  uint32 protocol = 3;
+  uint32 protocol_oldest = 4;
 }
-message RegisterResponse {}
+message RegisterResponse {
+  // The controller's control protocol number and the oldest it speaks. 0 and 0: a release before
+  // numbers.
+  uint32 protocol = 1;
+  uint32 protocol_oldest = 2;
+}
 
 message HeartbeatRequest {
   // 1 was a cursor of what the node recorded, used only by removal records (gone).
@@ -176,6 +202,10 @@ message SyncUp {
   // First page only. The kinds this node handles. The controller plans, sends and digests only
   // objects of these kinds.
   repeated Kind kinds = 5;
+  // First page only. The node's control protocol number and the oldest it speaks, judged by the
+  // controller that serves this stream. 0 and 0: a release before numbers.
+  uint32 protocol = 6;
+  uint32 protocol_oldest = 7;
 }
 message Held {
   Kind kind = 1;
@@ -215,6 +245,10 @@ message Start {
   // A number the controller gives this stream, never 0. The node repeats it in its heartbeats, so
   // a late heartbeat of an earlier stream is not taken for this one.
   uint64 stream = 2;
+  // The control protocol number of the controller that serves this stream and the oldest it
+  // speaks. 0 and 0: a release before numbers.
+  uint32 protocol = 3;
+  uint32 protocol_oldest = 4;
 }
 message Put {
   Kind kind = 1;

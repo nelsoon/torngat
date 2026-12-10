@@ -651,9 +651,11 @@ impl Outgoing {
         for ((kind, id), rev) in &self.wanted {
             xor(&mut self.digest, &leaf(*kind, id, *rev));
         }
+        // The control protocol numbers are the serving controller's: set by its stream.
         Ok(self.number(Msg::Start(Start {
             history: history.to_vec(),
             stream,
+            ..Default::default()
         })))
     }
 

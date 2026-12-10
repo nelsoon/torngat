@@ -56,6 +56,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tower = { version = "0.5", features = ["util"] }
 tonic = { version = "0.14", default-features = false, features = ["transport", "tls-aws-lc", "channel"] }
 pem = "4"
+prost = "0.14"
 rcgen = "0.14"
 tempfile = "3.4"
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "test-util"] }

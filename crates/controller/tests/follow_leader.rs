@@ -25,6 +25,7 @@ use torngat_controller::leader::{Leader, Records};
 use torngat_controller::{CertSlot, Controller, Stop, TlsConfig, keys};
 use torngat_pki::Ca;
 use torngat_proto::leader::{LEADER, LEADER_ADDRESS, NOT_LEADER};
+use torngat_proto::protocol::Speaks;
 use torngat_store::testnet::TestNet;
 use torngat_store::{Node, NodeId, Precondition, Store};
 use uuid::Uuid;
@@ -308,11 +309,22 @@ impl Three {
         id: NodeId,
         store: &Store,
     ) -> (Controller, SocketAddr, Vec<tokio::task::JoinHandle<()>>) {
+        self.serve_speaking(id, store, Speaks::THIS_RELEASE).await
+    }
+
+    /// [`Three::serve`], the controller speaking the control protocol numbers `speaks`.
+    async fn serve_speaking(
+        &self,
+        id: NodeId,
+        store: &Store,
+        speaks: Speaks,
+    ) -> (Controller, SocketAddr, Vec<tokio::task::JoinHandle<()>>) {
         let leader = Leader::new(store.clone(), records()).with_ports(self.port, 8443);
         let uploads = torngat_uploads::Uploads::new(self.uploads.path().join(format!("m{id}")));
         let ctl = Controller::new(store.clone(), self.platform.clone())
             .with_leader(leader)
-            .with_uploads(uploads);
+            .with_uploads(uploads)
+            .with_control_protocol(speaks);
         let l = tokio::net::TcpListener::bind(SocketAddr::new(ip(id), 0))
             .await
             .unwrap();
@@ -336,8 +348,14 @@ impl Three {
     /// Restarts member `id`'s controller on the same store: its node index is built again, as of
     /// now; its gate relays to the new one.
     async fn restart(&mut self, id: NodeId) {
+        self.restart_speaking(id, Speaks::THIS_RELEASE).await;
+    }
+
+    /// [`Three::restart`], the new controller speaking the control protocol numbers `speaks`: a
+    /// controller updated to (or sent back to) another release.
+    async fn restart_speaking(&mut self, id: NodeId, speaks: Speaks) {
         let store = self.member(id).store.clone();
-        let (ctl, back, tasks) = self.serve(id, &store).await;
+        let (ctl, back, tasks) = self.serve_speaking(id, &store, speaks).await;
         let m = self.members.get_mut(&id).unwrap();
         for t in m.tasks.drain(..) {
             t.abort();
@@ -439,6 +457,7 @@ impl Three {
                 first: Duration::from_millis(100),
                 max: Duration::from_secs(1),
                 healthy: Duration::from_secs(2),
+                refused: Duration::from_secs(60),
             },
             member: None,
             follow: Some(torngat_agent::controllers::Follow {
@@ -1743,6 +1762,53 @@ async fn a_comparison_cut_by_a_leader_change_stops_nothing() {
         synced.apply(m).unwrap();
     }
     assert_eq!(synced.lists().unwrap().instances.len(), MANY);
+}
+
+/// Spec 7c, cases 6 and 7: a rolling update across leader changes. Three controllers, one of the
+/// next release (2, which also speaks 1) and one that announces none (this release with its
+/// numbers set to none: as a node at 1 sees a controller before numbers, not that release
+/// itself), the third of this one; a node of this release with a running instance. Leadership
+/// moves to the
+/// controller at 2 (the node one number older), to the one at "none" (the node one number newer)
+/// and back: the node gets a session each time, its instance is never stopped or started again,
+/// and its record's number stays 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_keeps_its_instances_across_leaders_of_two_numbers() {
+    let mut three = Three::form().await;
+    three
+        .restart_speaking(2, Speaks { own: 2, oldest: 1 })
+        .await;
+    three.restart_speaking(3, Speaks::NONE).await;
+    let dir = TempDir::new().unwrap();
+    let cfg = three.node("n1", 1, dir.path()).await;
+    let runtime = FakeRuntime::default();
+    let _a = agent(cfg, &runtime);
+    let uid = three.instance("vm-1", "n1").await;
+    three
+        .served_by_leader("n1", &[], Duration::from_secs(20))
+        .await;
+    until("vm-1 running", Duration::from_secs(20), || {
+        running(&runtime, uid)
+    })
+    .await;
+    let number = || async {
+        let key = keys::node(&n("n1")).unwrap();
+        let v = three.leader().await.get(&key).await.ok()??;
+        let o: serde_json::Value = serde_json::from_slice(&v.value).unwrap();
+        o["status"]["control_protocol"].as_u64()
+    };
+    for to in [2, 3, 1] {
+        hand_to(&three, to).await;
+        until(
+            &format!("served by m{to}"),
+            Duration::from_secs(30),
+            || async { three.member(to).ctl.links.stream_of(&n("n1")).is_some() },
+        )
+        .await;
+        assert_eq!(number().await, Some(1), "after m{to}");
+        assert!(running(&runtime, uid).await, "after m{to}");
+        assert_eq!(runtime.starts(uid), 1, "never started again (m{to})");
+    }
 }
 
 /// The status of instance `name` as the leader has it now (`None` while it cannot tell).

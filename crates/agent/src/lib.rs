@@ -45,6 +45,7 @@ use torngat_api::Scope;
 use torngat_api::compute::{Instance, PowerState, Runtime as RuntimeKind};
 use torngat_api::image::{Image, image_volume, staging_volume};
 use torngat_proto::API_VERSION;
+use torngat_proto::protocol::{Mismatch, Speaks};
 use torngat_proto::v1::control_client::ControlClient;
 use torngat_proto::v1::*;
 use uuid::Uuid;
@@ -269,6 +270,29 @@ pub enum AgentError {
     Tls(String),
     #[error("sync: {0}")]
     Sync(#[from] sync::SyncError),
+    /// The controller's control protocol numbers share none with this node's, or are not of
+    /// their form: this node ends the session.
+    #[error("{0}")]
+    ControlProtocol(Mismatch),
+}
+
+impl AgentError {
+    /// Why this node and the controller do not speak, for the control protocol: the controller
+    /// refused it with its numbers ([`torngat_proto::protocol::refused_by`]), or the node refused
+    /// the controller's numbers (its `Register` answer, or a `Start`). Anything else is not.
+    pub fn control_protocol(&self) -> Option<Mismatch> {
+        match self {
+            AgentError::Rpc(s) => {
+                torngat_proto::protocol::refused_by(s).map(|controller| Mismatch::Gap {
+                    node: Speaks::THIS_RELEASE,
+                    controller,
+                })
+            }
+            AgentError::ControlProtocol(m)
+            | AgentError::Sync(sync::SyncError::ControlProtocol(m)) => Some(*m),
+            _ => None,
+        }
+    }
 }
 
 fn tls_err(e: impl std::fmt::Display) -> AgentError {
@@ -611,9 +635,13 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut compare_again = false;
     // The certificate file as it was before the last attempt.
     let mut before = cert_stamp(&cfg);
+    // The last round ended for the control protocol, and when that was last said.
+    let mut protocol_refused = false;
+    let mut said_refused: Option<std::time::Instant> = None;
     loop {
         // The controller asked for a new comparison: at once, at most once per
-        // [`COMPARE_AGAIN_SPACING`]; otherwise after the usual wait.
+        // [`COMPARE_AGAIN_SPACING`]; otherwise after the usual wait. A round refused for the
+        // control protocol waits [`backoff::Policy::refused`] more.
         let now = std::time::Instant::now();
         let wait = if moved.is_some()
             && controllers::spaced(&mut quick_move, now, COMPARE_AGAIN_SPACING)
@@ -622,6 +650,11 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             Duration::ZERO
         } else {
             waits.next(held, backoff::spread_seed())
+        };
+        let wait = if std::mem::take(&mut protocol_refused) {
+            cfg.reconnect.refused.saturating_add(wait)
+        } else {
+            wait
         };
         tracing::debug!(
             ?wait,
@@ -680,6 +713,25 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                 }
                 break;
             }
+            // No number of the control protocol in common with this controller (or its numbers
+            // not of their form): the round ends here, and the next waits longer. Nothing the node
+            // runs or keeps is touched.
+            if let Some(m) = ended
+                .result
+                .as_ref()
+                .err()
+                .and_then(AgentError::control_protocol)
+            {
+                protocol_refused = true;
+                if controllers::spaced(
+                    &mut said_refused,
+                    std::time::Instant::now(),
+                    controllers::SAY_EVERY,
+                ) {
+                    say_refused(&m, &addr);
+                }
+                break;
+            }
             let refused = match &ended.result {
                 Err(AgentError::Rpc(s)) => controllers::refusal(s, loopback),
                 _ => None,
@@ -725,6 +777,22 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                      it gets a session there (its port 7443)");
             }
         }
+    }
+}
+
+/// Says why the node is not served for the control protocol, by the controller at `addr`: the
+/// numbers of both sides only.
+fn say_refused(m: &Mismatch, addr: &str) {
+    match m {
+        Mismatch::Gap { .. } if m.node_is_older() => tracing::error!(controller = %addr,
+            refused = %m, "control protocol refused: this node is not served until it is updated; \
+             what it runs keeps running"),
+        Mismatch::Gap { .. } => tracing::error!(controller = %addr, refused = %m,
+            "control protocol refused: this node is not served until this controller is updated; \
+             what it runs keeps running"),
+        Mismatch::Form(_) => tracing::error!(controller = %addr, refused = %m,
+            "control protocol refused: this controller's numbers are not of their form; this \
+             node is not served by it; what it runs keeps running"),
     }
 }
 
@@ -1528,6 +1596,16 @@ impl Kept {
     }
 }
 
+/// A `Register` of the node's status (`json`), with this release's control protocol numbers.
+fn register_request(json: Vec<u8>) -> RegisterRequest {
+    RegisterRequest {
+        api_version: API_VERSION.into(),
+        node_status_json: json,
+        protocol: Speaks::THIS_RELEASE.own,
+        protocol_oldest: Speaks::THIS_RELEASE.oldest,
+    }
+}
+
 /// Sends `now` when it differs from what the controller has (`last`), which it then becomes. A
 /// failure is tried again at the next look.
 async fn report(
@@ -1542,12 +1620,7 @@ async fn report(
     match serde_json::to_vec(&now) {
         Err(e) => tracing::error!(error = %e, "cannot encode the inventory"),
         Ok(json) => {
-            let r = client
-                .register(RegisterRequest {
-                    api_version: API_VERSION.into(),
-                    node_status_json: json,
-                })
-                .await;
+            let r = client.register(register_request(json)).await;
             match r {
                 Ok(_) => {
                     kept.reported(&now);
@@ -1663,12 +1736,21 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 .await
                 .unwrap_or_default(),
         };
-        client
-            .register(RegisterRequest {
-                api_version: API_VERSION.into(),
-                node_status_json: serde_json::to_vec(&status)?,
-            })
-            .await?;
+        let answer = client
+            .register(register_request(serde_json::to_vec(&status)?))
+            .await?
+            .into_inner();
+        // The controller's control protocol numbers, judged before anything else of the session
+        // starts: with none in common (or not of their form) it ends here, before its first
+        // heartbeat, its renewal, `Sync` and `Requests`.
+        let theirs = Speaks {
+            own: answer.protocol,
+            oldest: answer.protocol_oldest,
+        };
+        let spoken = Mismatch::check(Speaks::THIS_RELEASE, theirs.own, theirs.oldest)
+            .map_err(AgentError::ControlProtocol)?;
+        tracing::info!(controller = %connector.addr(), session = spoken, speaks = %theirs,
+            "control protocol of this session (what this controller speaks)");
         kept.reported(&status);
         // Renewed over this connection; used from the next one on.
         let _renewal = Aborting(tokio::spawn(keep_certificate_renewed(
@@ -1767,7 +1849,11 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             // A refused message changes nothing; a new stream compares again.
                             // A message out of order is the node asking for that at once.
                             compare_again = matches!(e, sync::SyncError::CompareAgain { .. });
-                            tracing::error!(error = %e, "a message from the controller is refused: the stream ends");
+                            // A `Start` refused for the control protocol is said by the round,
+                            // at most once a minute.
+                            if !matches!(e, sync::SyncError::ControlProtocol(_)) {
+                                tracing::error!(error = %e, "a message from the controller is refused: the stream ends");
+                            }
                             return Err(AgentError::Sync(e));
                         }
                         // During a comparison only the state changes; the handlers run once it is
@@ -2349,6 +2435,52 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp = dial(&l.local_addr().unwrap().to_string()).await.unwrap();
         assert!(tcp.nodelay().unwrap());
+    }
+
+    /// What ends a round for the control protocol: the controller's refusal with its marker, or
+    /// the node's own refusal of a controller's numbers. A marker not of its form (or on another
+    /// code) is a plain failure: the round goes on, at the usual wait.
+    #[test]
+    fn a_refusal_marker_not_of_its_form_is_a_plain_failure() {
+        use torngat_proto::protocol::{PROTOCOL, PROTOCOL_OLDEST, refusal};
+        let three = Speaks { own: 3, oldest: 2 };
+        let refused = AgentError::Rpc(refusal(three, Speaks::THIS_RELEASE));
+        let m = refused.control_protocol().unwrap();
+        assert_eq!(
+            m,
+            Mismatch::Gap {
+                node: Speaks::THIS_RELEASE,
+                controller: three
+            }
+        );
+        assert!(m.node_is_older());
+        let marker = |code: tonic::Code, own: &str, oldest: &str| {
+            let mut s = tonic::Status::new(code, "refused");
+            s.metadata_mut().insert(PROTOCOL, own.parse().unwrap());
+            s.metadata_mut()
+                .insert(PROTOCOL_OLDEST, oldest.parse().unwrap());
+            AgentError::Rpc(s)
+        };
+        for plain in [
+            marker(tonic::Code::FailedPrecondition, "3", "4"),
+            marker(tonic::Code::FailedPrecondition, "1025", "0"),
+            marker(tonic::Code::FailedPrecondition, "x", "0"),
+            marker(tonic::Code::Unavailable, "3", "2"),
+            AgentError::Rpc(tonic::Status::failed_precondition("api_version mismatch")),
+            AgentError::Tls("refused".into()),
+        ] {
+            assert_eq!(plain.control_protocol(), None, "{plain}");
+        }
+        // The node's own refusals, of the answer and of a `Start`.
+        let form = Mismatch::check(Speaks::THIS_RELEASE, 1, 2).unwrap_err();
+        assert_eq!(
+            AgentError::ControlProtocol(form).control_protocol(),
+            Some(form)
+        );
+        assert_eq!(
+            AgentError::Sync(sync::SyncError::ControlProtocol(form)).control_protocol(),
+            Some(form)
+        );
     }
 
     fn follow(dir: &std::path::Path) -> controllers::Follow {

@@ -250,6 +250,7 @@ impl Sim {
             last: true,
             history: l.node.history().to_vec(),
             kinds: l.declared_kinds(),
+            ..Default::default()
         };
         let declared = Declared::from_first_page(&first, &history_bytes);
         let wanted = store.wanted_for(n);

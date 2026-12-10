@@ -752,6 +752,7 @@ fn first_page(history: &[u8], kinds: &[i32]) -> SyncUp {
         last: true,
         history: history.to_vec(),
         kinds: kinds.to_vec(),
+        ..Default::default()
     }
 }
 

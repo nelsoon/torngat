@@ -176,6 +176,7 @@ async fn register(c: &mut ControlClient<Channel>, status: Value) -> Result<(), t
     c.register(RegisterRequest {
         api_version: API_VERSION.into(),
         node_status_json: serde_json::to_vec(&status).unwrap(),
+        ..Default::default()
     })
     .await
     .map(|_| ())

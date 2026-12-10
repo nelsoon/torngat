@@ -212,6 +212,7 @@ async fn an_agent_cannot_set_its_certificate_status() {
     c.register(RegisterRequest {
         api_version: API_VERSION.into(),
         node_status_json: serde_json::to_vec(&status).unwrap(),
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -235,6 +236,7 @@ async fn an_agent_cannot_set_its_certificate_status() {
         c.register(RegisterRequest {
             api_version: API_VERSION.into(),
             node_status_json: serde_json::to_vec(&status).unwrap(),
+            ..Default::default()
         })
         .await
         .unwrap();

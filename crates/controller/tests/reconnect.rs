@@ -150,6 +150,7 @@ async fn the_reconnect_cap_resets_only_after_a_session_that_got_its_set_and_last
         first: Duration::from_millis(100),
         max: Duration::from_secs(2),
         healthy: Duration::from_secs(2),
+        refused: Duration::from_secs(60),
     };
     // Held for `healthy` and a second more: healthy.
     let (_, cap) = one_session(&e, &waits, "n1", policy, Duration::from_secs(3)).await;
