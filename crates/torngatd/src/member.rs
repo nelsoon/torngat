@@ -910,7 +910,8 @@ pub(crate) enum Outcome {
 }
 
 /// Acts on `json`, what the controller tells this node of its membership. A leave, or a join of
-/// the membership this node holds, counts only in this node's cluster; a join of another id ends
+/// the membership this node holds, counts only in this node's cluster; a join of a later id, or a
+/// leave of its id or a later one ([`ends`]), ends
 /// the membership held. On a node whose role is the controller's, only the instructions that end
 /// its membership count ([`act_as_controller`]).
 pub(crate) fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
@@ -987,8 +988,21 @@ pub(crate) fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
                 bootstrap: i.leader.clone(),
             })))
         }
-        (MemberAction::Leave, Some(id)) if id == i.id && same_cluster => end(ctx, id),
+        (MemberAction::Leave, Some(id)) if same_cluster && ends(i.action, i.id, id) => end(ctx, id),
         (MemberAction::Leave, _) => Ok(Outcome::Stay),
+    }
+}
+
+/// Whether an instruction of the node's own cluster for member `told` ends the membership `held`:
+/// a join of a later id (the one held is over), or a leave of its id or a later one. The controller
+/// names the node's latest record in a leave, which may be one the node never took (renewed and
+/// removed while it was stopped, #144 Q10, owner's decision Q10-1 b); a leave is sent only once
+/// every record of the node is removed, and ids only grow, so a later id's leave ends the one held
+/// too. A leave of a lower id is an earlier membership's: nothing.
+pub(crate) fn ends(action: MemberAction, told: NodeId, held: NodeId) -> bool {
+    match action {
+        MemberAction::Leave => told >= held,
+        MemberAction::Join => told > held,
     }
 }
 
@@ -1028,9 +1042,9 @@ fn switch(data: &Path, id: NodeId, cluster: &str, keys_held: bool) -> Res<bool> 
 }
 
 /// On a node whose role is the controller's, the instructions that count are those that end its
-/// membership, in its own cluster: a leave of its own id, which the controller sends only once
-/// every record of the node is removed, and a join for a later id (ids only grow in a cluster: the
-/// one held is over, as for a member that does not vote, [`act`]). The cluster's first controller
+/// membership, in its own cluster: a leave of its own id or a later one, which the controller
+/// sends only once every record of the node is removed, and a join for a later id (ids only grow
+/// in a cluster: the one held is over, as for a member that does not vote, [`act`]; [`ends`]). The cluster's first controller
 /// is no exception. Its `node.json` is written back from disk with the role of an agent and no
 /// section, before anything is wiped (then the controller program is stopped and its directory
 /// emptied, as a plain node's: [`wipe`]). Only when the
@@ -1054,11 +1068,7 @@ pub(crate) fn act_as_controller(
     let Some(held) = cfg.member.as_ref().filter(|m| m.cluster == i.cluster_uid) else {
         return Ok(Outcome::Stay);
     };
-    let ended = match i.action {
-        MemberAction::Leave => i.id == held.id,
-        MemberAction::Join => i.id > held.id,
-    };
-    if cfg.role != Role::Controller || !ended {
+    if cfg.role != Role::Controller || !ends(i.action, i.id, held.id) {
         return Ok(Outcome::Stay);
     }
     guard.allows(held.id, true)?;
@@ -1580,10 +1590,67 @@ pub(crate) mod tests {
         write_section(data, &cfg, None).unwrap();
     }
 
+    /// #144 Q10 (owner's decision Q10-1 b): the comparison. A leave ends the membership held for
+    /// its id or a later one, a join only for a later one; a lower id is an earlier membership's.
+    #[test]
+    fn a_leave_ends_the_membership_held_for_its_id_or_a_later_one() {
+        use MemberAction::{Join, Leave};
+        for (action, told, ends_it) in [
+            (Leave, 5, true),
+            (Leave, 6, true),
+            (Leave, 4, false),
+            (Join, 6, true),
+            (Join, 5, false),
+            (Join, 4, false),
+        ] {
+            assert_eq!(ends(action, told, 5), ends_it, "{action:?} of {told}");
+        }
+    }
+
+    /// #144 Q10: a standby told to leave a later id of its own cluster (its latest record, which
+    /// it never took) leaves; a later id of another cluster does not; and so does a controller
+    /// member, once its guard allows the end of the id it holds.
+    #[tokio::test]
+    async fn a_leave_of_a_later_id_of_its_own_cluster_ends_the_membership_held() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, false);
+        let c = ctx(d, &ca);
+        let other = serde_json::to_vec(&instruction(3, 9, MemberAction::Leave)).unwrap();
+        assert_eq!(act(&c, &other).await.unwrap(), Outcome::Stay);
+        assert!(crate::node_config(d).unwrap().member.is_some());
+        assert_eq!(
+            act(&c, &told(3, MemberAction::Leave)).await.unwrap(),
+            Outcome::Ended
+        );
+        assert!(crate::node_config(d).unwrap().member.is_none());
+
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        controller_member(d, &ca);
+        let later = MemberInstruction {
+            kind: MemberKind::Controller,
+            ..instruction(3, 1, MemberAction::Leave)
+        };
+        let held =
+            crate::meeting::Guard::new(tokio::time::Instant::now(), crate::meeting::Timing::QUICK);
+        assert!(
+            act_as_controller(d, &later, &held).is_err(),
+            "the guard asked"
+        );
+        assert_eq!(
+            act_as_controller(d, &later, &crate::meeting::Guard::open()).unwrap(),
+            Outcome::Ended
+        );
+        assert!(crate::node_config(d).unwrap().member.is_none());
+    }
+
     /// What a member does with what it is told: its own membership again changes nothing; its
     /// removal, or another membership than its own, ends it (its section written away; the store
-    /// is wiped once the standby stopped); a leave of another id, or of its id in another cluster,
-    /// changes nothing; a join of another cluster, whatever its id, is refused, its replica and
+    /// is wiped once the standby stopped); a leave of a lower id, or of its id in another cluster,
+    /// changes nothing (before Q10: a leave of any other id); a join of another cluster, whatever
+    /// its id, is refused, its replica and
     /// section kept as they are (owner's decision); a controller node takes no instruction.
     #[tokio::test]
     async fn a_member_leaves_only_its_own_membership_in_its_own_cluster() {
@@ -1595,7 +1662,7 @@ pub(crate) mod tests {
         let other_cluster = |a| serde_json::to_vec(&instruction(2, 9, a)).unwrap();
         for json in [
             told(2, MemberAction::Join),
-            told(3, MemberAction::Leave),
+            told(1, MemberAction::Leave),
             other_cluster(MemberAction::Leave),
         ] {
             assert_eq!(act(&c, &json).await.unwrap(), Outcome::Stay);
@@ -1666,9 +1733,12 @@ pub(crate) mod tests {
         write_section(d, &ctl, ctl.member.clone()).unwrap();
         let c = ctx(d, &ca);
         let other_cluster = serde_json::to_vec(&instruction(2, 9, MemberAction::Join)).unwrap();
-        for json in [told(2, MemberAction::Leave), other_cluster] {
-            assert_eq!(act(&c, &json).await.unwrap(), Outcome::Stay);
-        }
+        assert_eq!(act(&c, &other_cluster).await.unwrap(), Outcome::Stay);
+        // A leave of a later id of its cluster ends its membership (#144 Q10; before: nothing):
+        // here refused, its list naming no other controller, and nothing written.
+        let before = std::fs::read(d.join("node.json")).unwrap();
+        assert!(act(&c, &told(2, MemberAction::Leave)).await.is_err());
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
     }
 
     /// A running node ([`running`]): the sender of instructions, the stop and the task.
@@ -2436,7 +2506,7 @@ pub(crate) mod tests {
             kind: MemberKind::Controller,
             ..instruction(2, 1, MemberAction::Join)
         };
-        for other in [join, leave_of(3, 1), leave_of(2, 2)] {
+        for other in [join, leave_of(1, 1), leave_of(2, 2)] {
             assert_eq!(
                 act_as_controller(d, &other, &crate::meeting::Guard::open()).unwrap(),
                 Outcome::Stay,
