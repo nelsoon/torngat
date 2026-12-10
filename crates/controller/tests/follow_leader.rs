@@ -521,7 +521,6 @@ fn agent(
     ))
 }
 
-/// The list the node keeps in `dir`, as addresses.
 /// The node's fence, once kept. The list is kept as its message comes, the fence once the node
 /// acted on the comparison: it can come after the list (#261).
 async fn kept_fence(dir: &std::path::Path) -> torngat_agent::controllers::Fence {
@@ -532,6 +531,7 @@ async fn kept_fence(dir: &std::path::Path) -> torngat_agent::controllers::Fence 
     torngat_agent::controllers::read_fence(dir).unwrap()
 }
 
+/// The list the node keeps in `dir`, as addresses.
 fn kept_list(dir: &std::path::Path) -> Vec<SocketAddr> {
     torngat_agent::controllers::read_list(dir, true)
 }

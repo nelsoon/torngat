@@ -13,7 +13,16 @@ to `cargo test` with a notice. The same tests run either way. `.config/nextest.t
 not run in parallel: the TPM tests, which share the one software TPM (one at a time), and the store
 simulation (alone on the machine). A new test that uses a shared resource (the software TPM, a
 fixed port, a fixed path) joins that file; nextest runs every test in its own process, so a
-process-wide lock in a test program does not hold.
+process-wide lock in a test program does not hold. The same file ends a test still running after
+10 minutes (`slow-timeout`; the slowest takes about 90 s on CI): it fails as `TIMEOUT`, so a hang
+fails the run instead of holding it for hours.
+
+A test that needs an address before something listens there (a member's recorded peer address, a
+port given to the real program) does not pick a port and let it go: another test can take it in
+between. It keeps a socket bound there with `SO_REUSEADDR` that does not listen (`free()` in
+`crates/torngatd/tests/recover.rs`): a dial there is refused, no other process is given the port,
+and listeners that bind with `SO_REUSEADDR` (tokio's `TcpListener::bind`, the controller's
+`tls::listen`) still bind it.
 
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on
