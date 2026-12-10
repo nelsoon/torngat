@@ -38,12 +38,14 @@ check_row() { # check_row N: run the hook on queued row N, write its report to N
   local n=$1 want agent cwd cmd json err rc out
   want=$(<"$rows/$n.want") agent=$(<"$rows/$n.agent") cwd=$(<"$rows/$n.cwd") cmd=$(<"$rows/$n.cmd")
   if [ "$agent" = - ]; then
-    json=$(jq -n --arg c "$cmd" --arg d "$cwd" '{tool_name:"Bash",cwd:$d,tool_input:{command:$c}}')
+    json=$(jq -n --arg c "$cmd" --arg d "$cwd" '{tool_name:"Bash",cwd:$d,tool_input:{command:$c}}') || json=
   else
-    json=$(jq -n --arg c "$cmd" --arg a "$agent" --arg d "$cwd" '{tool_name:"Bash",agent_type:$a,cwd:$d,tool_input:{command:$c}}')
+    json=$(jq -n --arg c "$cmd" --arg a "$agent" --arg d "$cwd" '{tool_name:"Bash",agent_type:$a,cwd:$d,tool_input:{command:$c}}') || json=
   fi
   rc=0; err=$("$hook" <<<"$json" 2>&1 >/dev/null) || rc=$?
-  if [ "$want" = allow ] && [ "$rc" = 0 ] && [ -z "$err" ]; then
+  if [ -z "$json" ]; then # jq failed: an empty input is refused by the hook, which must not pass a row
+    out="FAIL  jq failed: [$agent] ($cwd) $cmd"
+  elif [ "$want" = allow ] && [ "$rc" = 0 ] && [ -z "$err" ]; then
     out="ok    allow  [$agent] ($cwd) $cmd"
   elif [ "$want" = refuse ] && [ "$rc" = 2 ] && [ -n "$err" ]; then
     out="ok    refuse [$agent] ($cwd) $cmd"
@@ -56,7 +58,7 @@ flush_rows() {
   local n res
   export hook rows
   export -f check_row
-  seq 1 "$nrows" | xargs -P "$(nproc)" -n 25 bash -c 'for n; do check_row "$n"; done' _ || true
+  seq 1 "$nrows" | xargs -P "$(nproc)" -n 25 bash -c 'set -euo pipefail; for n; do check_row "$n"; done' _ || true
   for ((n = 1; n <= nrows; n++)); do
     if ! [ -f "$rows/$n.res" ]; then
       echo "FAIL  no result (job crashed or killed): [$(<"$rows/$n.agent")] ($(<"$rows/$n.cwd")) $(<"$rows/$n.cmd")" >&2
