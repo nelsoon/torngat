@@ -8,6 +8,10 @@
 //! answer are bound to this cluster's uid and to a nonce of this request alone; the index is used
 //! for one read and never leaves this module ([`torngat_store::Store::linearized`] takes it by
 //! value); this member sets the deadline of its wait.
+//!
+//! [`ReadIndexClient::removed_at`] (Q10-2 a′, the probe) sends the same request to another voter
+//! of this replica's committed membership, only to learn whether that voter refuses this member as
+//! removed: its answer, if any, is dropped undecoded, and no index leaves this module.
 
 use std::sync::Arc;
 
@@ -27,6 +31,9 @@ pub enum ReadError {
     NoLeader,
     #[error("the leader {0} is not a voter of this replica's committed membership")]
     NotVoter(NodeId),
+    /// The probe ([`ReadIndexClient::removed_at`]) does not ask that member; nothing was dialed.
+    #[error("member {0} is not asked: {1}")]
+    NotAsked(NodeId, &'static str),
     #[error("randomness unavailable")]
     Random,
     #[error(transparent)]
@@ -42,13 +49,24 @@ impl ReadError {
     /// membership, another cluster, another key, ...) and a read not made now are not. The kind
     /// crosses the wire only as the refusal's code and fixed text, both compared here.
     pub fn removed(&self) -> bool {
-        let removed = crate::auth::Refusal::Removed.status();
         matches!(
             self,
-            ReadError::Call(CallError::Status { code, message, .. })
-                if *code == removed.code() && message == removed.message()
+            ReadError::Call(CallError::Status { code, message, .. }) if is_removed(*code, message)
         )
     }
+}
+
+/// Whether a status of `code` and `message` is the gate's refusal as removed
+/// ([`Refusal::Removed`](crate::auth::Refusal::Removed)): its code and fixed text.
+pub(crate) fn is_removed(code: tonic::Code, message: &str) -> bool {
+    let removed = crate::auth::Refusal::Removed.status();
+    code == removed.code() && message == removed.message()
+}
+
+/// Whether the status `s` that ended a call is the gate's refusal as removed (as
+/// [`ReadError::removed`] compares it).
+pub(crate) fn refused_as_removed(s: &tonic::Status) -> bool {
+    is_removed(s.code(), s.message())
 }
 
 /// Reads on this replica behind the leader's read index.
@@ -88,6 +106,54 @@ impl ReadIndexClient {
         let (sent, reply) = self.ask(leader, &nonce, deadline).await?;
         let index = self.dialer.accept_read_index(leader, sent, &nonce, reply)?;
         Ok(self.store.linearized(index, deadline).await?)
+    }
+
+    /// Whether `voter` refuses this replica's member as removed, by `deadline` (Q10-2 a′, the
+    /// probe of a replica whose read behind a leader was not made). Refused before any dial
+    /// ([`ReadError::NotAsked`], or the record's [`CallError`]): `voter` is this replica, is not a
+    /// voter of its committed membership, or has no record here that is not removed. Otherwise one
+    /// `Cluster.ReadIndex` with a fresh nonce over a connection of its own, not kept (the voter's
+    /// name and pinned key verified, from this member's recorded address): `true` only for the
+    /// gate's refusal as removed, compared as [`ReadError::removed`] compares it; any other
+    /// outcome (an answer, "not the leader", another refusal, a TLS failure, a timeout) is
+    /// `false`. An answer is dropped undecoded: no index is taken and no read made from it.
+    pub async fn removed_at(
+        &self,
+        voter: NodeId,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, ReadError> {
+        if voter == self.store.id() {
+            return Err(ReadError::NotAsked(voter, "this replica"));
+        }
+        let is_voter = {
+            let m = self.store.raft().metrics();
+            let m = m.borrow_watched();
+            m.committed_membership_config
+                .membership()
+                .voter_ids()
+                .any(|v| v == voter)
+        };
+        if !is_voter {
+            return Err(ReadError::NotAsked(
+                voter,
+                "not a voter of this replica's committed membership",
+            ));
+        }
+        let member = self.dialer.current(voter)?;
+        let nonce = torngat_pki::random::<NONCE_LEN>().map_err(|_| ReadError::Random)?;
+        let mut client = ClusterClient::new(self.dialer.channel_to(&member)?)
+            .max_decoding_message_size(MAX_REPLY_BYTES);
+        let mut req = Request::new(ReadIndexRequest {
+            envelope: Some(self.dialer.envelope(voter)),
+            nonce: nonce.to_vec(),
+        });
+        req.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        Ok(
+            match tokio::time::timeout_at(deadline, client.read_index(req)).await {
+                Ok(Err(s)) => refused_as_removed(&s),
+                Ok(Ok(_)) | Err(_) => false,
+            },
+        )
     }
 
     async fn ask(

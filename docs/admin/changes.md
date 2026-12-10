@@ -59,8 +59,10 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - The controller program keeps its own copy of the node's membership (`member/membership.json`) and runs on it while
   `torngatd` is stopped or restarting.
 - A member told to leave whose copy of the store has had no leader for a minute no longer leaves by itself: it leaves
-  once the store, or the leading controller, says that it was removed. Otherwise (after `recover-store` on another
-  controller, a member removed while it was stopped, or a node whose copy of the store cannot start) run
+  once the store, or a controller, says that it was removed. A member removed while it was stopped is told so by a
+  controller once it starts again, if it reaches one from its recorded address. Otherwise (after `recover-store` on
+  another controller while a former controller has not answered, a standby stopped for more than 30 days, a member
+  whose address changed, a node whose copy of the store cannot start, or a node that was deleted) run
   `torngatd member reset` on it: until then it keeps its copy of the store, and a former controller also the keys a
   leading controller holds. With those keys anyone can sign certificates for the cluster and read the secrets made
   from the platform key, and removing the node does not revoke them: when you remove a controller that is

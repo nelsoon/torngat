@@ -59,6 +59,15 @@ pub trait Roster: Send + Sync + std::fmt::Debug + 'static {
     /// [`Roster::refresh`] started in the background, never waited for (the accept loop's miss).
     /// By default nothing.
     fn refresh_soon(self: Arc<Self>) {}
+
+    /// The records, as [`Roster::members`] gives them, when the address of a removed record may
+    /// reach a voter's handshake (Q10-2 a′: a member removed while it was stopped is then refused
+    /// as removed, its leave guard's evidence); `None` when it may not, or this replica cannot
+    /// tell. One copy for both answers, so the records and the permission are of one view. By
+    /// default `None`.
+    fn with_formers(&self) -> Option<Arc<Vec<Member>>> {
+        None
+    }
 }
 
 /// Lookups in a set of records.
@@ -73,6 +82,8 @@ pub(crate) trait Records {
     fn removed_with_key(&self, node: &Name, spki: &str) -> bool;
     /// Whether `ip` is the address of a member that is not removed.
     fn admits(&self, ip: IpAddr) -> bool;
+    /// Whether `ip` is the address of a removed record (a former member's).
+    fn admits_former(&self, ip: IpAddr) -> bool;
 }
 
 impl Records for [Member] {
@@ -103,6 +114,11 @@ impl Records for [Member] {
     fn admits(&self, ip: IpAddr) -> bool {
         self.iter()
             .any(|m| !m.removed && same_ip(m.address.ip(), ip))
+    }
+
+    fn admits_former(&self, ip: IpAddr) -> bool {
+        self.iter()
+            .any(|m| m.removed && same_ip(m.address.ip(), ip))
     }
 }
 
@@ -142,5 +158,10 @@ impl Roster for StaticRoster {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
         )
+    }
+
+    /// Records held in memory hold no recovery: former addresses may be taken.
+    fn with_formers(&self) -> Option<Arc<Vec<Member>>> {
+        self.members()
     }
 }

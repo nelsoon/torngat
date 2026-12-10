@@ -3,16 +3,18 @@
 //!
 //! Before TLS: a connection is taken only from the address of a member that is not removed (the
 //! listener's key may be the node's TPM key, which signs in each full handshake before the client
-//! has shown its certificate, about ten a second), and only while fewer than
-//! [`Limits::handshakes`] handshakes are in progress (more connections are closed at once), each
-//! within [`Limits::handshake_timeout`]. Connections done and not yet taken by the server count as
-//! in progress. After TLS, a connection is kept only while its member (by its certificate's name)
-//! has fewer than [`Limits::connections_per_member`] connections and the listener fewer than
+//! has shown its certificate, about ten a second; on a voter's listener also from the address of a
+//! removed record, while its roster allows it: [`crate::Wired::controller_listener`]), and only
+//! while fewer than [`Limits::handshakes`] handshakes are in progress (more connections are closed
+//! at once), each within [`Limits::handshake_timeout`]; former addresses share those places.
+//! Connections done and not yet taken by the server count as in progress. After TLS, a connection
+//! is kept only while its member (by its certificate's name) has fewer than [`Limits::connections_per_member`] connections and the listener fewer than
 //! [`Limits::connections`]; its places go when it closes.
 //!
 //! The address filter stops strangers that are not on the path to a member: a host on the same
-//! network segment that takes a member's address reaches the handshake, and can make the
-//! listener's key (the TPM) sign up to the handshake cap. Nothing is authorized by address.
+//! network segment that takes a member's address (or, on a voter, a former member's) reaches the
+//! handshake, and can make the listener's key (the TPM) sign up to the handshake cap. Nothing is
+//! authorized by address.
 //!
 //! The TLS configuration is the pki crate's (`peer_server_config`) and the listener's own: its
 //! session storage is made here, for it alone, so a session resumed here was verified here (a
@@ -55,7 +57,8 @@ pub enum ListenError {
 /// What the listener did, for tests and diagnostics.
 #[derive(Debug, Default)]
 pub struct Stats {
-    /// Connections closed before TLS: not from a member's address.
+    /// Connections closed before TLS: not from an address taken (a member's, or a former one's
+    /// on a voter's listener).
     pub refused_source: AtomicU64,
     /// Connections closed before TLS: too many handshakes in progress.
     pub shed: AtomicU64,

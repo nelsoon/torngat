@@ -311,8 +311,45 @@ async fn only_members_addresses_reach_the_handshake() {
     assert_eq!(signed.load(Ordering::SeqCst), 1);
 }
 
+/// Q10-2 a′: on a voter's listener (`Wired::controller_listener`'s authority), a removed member's
+/// own address reaches the handshake, and its call is refused there as removed (before: closed
+/// before TLS). An address of no record is still closed before TLS, the key signing nothing for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_s_listener_takes_a_former_member_s_address_and_refuses_it_as_removed() {
+    let mut c = Cluster::new();
+    c.formers = true;
+    for id in 1..=2 {
+        c.add(id, Kind::Controller).await;
+    }
+    let (cert, signed) = c.creds[&1].counting_cert(&c.ca);
+    c.start_with_cert(1, None, cert).await;
+    init_voters(c.store(1), &[1, 2]).await;
+    let stats = c.stats(1);
+    c.change(2, |m| m.removed = true);
+    let config = peer_config(&c, 2, 1);
+    refused_with(
+        ask_read_index(dial(&c, &config, 1, 2), envelope(&c.uid, 2, 1)).await,
+        Refusal::Removed,
+    );
+    assert_eq!(get(&stats.refused_source), 0, "its own address taken");
+    assert_eq!(get(&stats.full_handshakes), 1);
+    assert_eq!(signed.load(Ordering::SeqCst), 1);
+    // Guard: an address of no record, current or removed.
+    assert!(
+        ask_read_index(dial(&c, &config, 1, 9), envelope(&c.uid, 2, 1))
+            .await
+            .is_err()
+    );
+    until("closed before TLS", || get(&stats.refused_source) == 1).await;
+    assert_eq!(
+        signed.load(Ordering::SeqCst),
+        1,
+        "the key signed for a stranger"
+    );
+}
+
 /// Whether the server has closed `s` within `within`.
-async fn closed(s: &mut tokio::net::TcpStream, within: Duration) -> bool {
+pub(super) async fn closed(s: &mut tokio::net::TcpStream, within: Duration) -> bool {
     use tokio::io::AsyncReadExt;
     let mut b = [0u8; 64];
     matches!(
@@ -321,7 +358,7 @@ async fn closed(s: &mut tokio::net::TcpStream, within: Duration) -> bool {
     )
 }
 
-async fn connect_from(source: u8, to: SocketAddr) -> tokio::net::TcpStream {
+pub(super) async fn connect_from(source: u8, to: SocketAddr) -> tokio::net::TcpStream {
     crate::dial::tcp_connect(to, Some(ip(source)))
         .await
         .unwrap()

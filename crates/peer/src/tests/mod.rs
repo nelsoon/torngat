@@ -213,6 +213,9 @@ pub(crate) struct Cluster {
     /// The giver of the keys a leader needs of the listeners started from now on (none: they
     /// refuse the call).
     pub keys: Option<crate::keys::Giver>,
+    /// The listeners started from now on are voters' (`Wired::controller_listener`'s authority):
+    /// they also take a former member's address (Q10-2 a′).
+    pub formers: bool,
 }
 
 impl Cluster {
@@ -231,6 +234,7 @@ impl Cluster {
             meeting: None,
             renewal: None,
             keys: None,
+            formers: false,
         }
     }
 
@@ -311,6 +315,9 @@ impl Cluster {
         let mut authority = self.authority(&store);
         if let Some(b) = bootstrap {
             authority = authority.with_bootstrap(b);
+        }
+        if self.formers {
+            authority = authority.with_formers();
         }
         let mut listener =
             PeerListener::new(Arc::new(authority), self.ca.cert_der(), listener_cert)

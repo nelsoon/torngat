@@ -203,6 +203,9 @@ pub struct Authority {
     ended: Arc<BootstrapEnded>,
     clock: Clock,
     protocol: Protocol,
+    /// A voter's listener (`torngatd`'s controller run): the address of a removed record also
+    /// reaches the handshake, while the roster allows it ([`Roster::with_formers`]; Q10-2 a′).
+    formers: bool,
 }
 
 /// A one-way latch: once a replica has known a voter, its bootstrap leader is never taken again,
@@ -286,7 +289,17 @@ impl Authority {
             ended: Arc::default(),
             clock: Arc::new(OffsetDateTime::now_utc),
             protocol: Protocol::current(),
+            formers: false,
         }
+    }
+
+    /// The authority of a voter's listener: a connection from the address of a removed record
+    /// also reaches the handshake, while the roster allows it ([`Roster::with_formers`]), so that
+    /// a member removed while it was stopped is refused there as removed (its leave guard's
+    /// evidence, Q10-2 a′). Nothing is authorized by address: every call goes through the gate.
+    pub(crate) fn with_formers(mut self) -> Self {
+        self.formers = true;
+        self
     }
 
     /// Names the leader this replica takes its first data from (its promotion's instruction).
@@ -347,13 +360,22 @@ impl Authority {
     }
 
     /// Whether a connection from `ip` may start a TLS handshake: the address of a member that is
-    /// not removed (or of the bootstrap leader, while this replica knows no membership). Decided
-    /// at once from the copy, never waiting (the accept loop calls it): on a miss once this replica
-    /// knows voters, a refresh is started in the background ([`Roster::refresh_soon`]), so that a
-    /// member this replica has just learned of (its first data) is taken when its dialer tries
-    /// again.
+    /// not removed (or of the bootstrap leader, while this replica knows no membership; or, on a
+    /// voter's listener, of a removed record while the roster allows it: [`Self::with_formers`]).
+    /// Decided at once from the copy, never waiting (the accept loop calls it): on a miss once
+    /// this replica knows voters, a refresh is started in the background
+    /// ([`Roster::refresh_soon`]), so that a member this replica has just learned of (its first
+    /// data) is taken when its dialer tries again.
     pub(crate) fn admits_source(&self, ip: std::net::IpAddr) -> bool {
         if self.roster.members().is_some_and(|m| m.admits(ip)) {
+            return true;
+        }
+        if self.formers
+            && self
+                .roster
+                .with_formers()
+                .is_some_and(|m| m.admits_former(ip))
+        {
             return true;
         }
         let Some((_, knows)) = self.standing(None) else {

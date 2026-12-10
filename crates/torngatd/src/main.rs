@@ -2156,7 +2156,9 @@ async fn run_controller(
         let (w, own) = (opened.wired.clone(), opened.wired.clone());
         tokio::spawn(member::listen(
             move || {
-                w.listener(None)
+                // A voter's listener: it also takes a former member's address, whose calls its
+                // gate refuses as removed (Q10-2 a′).
+                w.controller_listener()
                     .with_meeting(meeting.clone())
                     .with_renewal(signer.clone())
                     .with_keys(giver.clone())
@@ -4390,6 +4392,37 @@ mod tests {
         assert!(services.contains("let keys = desk.open(ctl);"));
         assert_eq!(code.matches(".with_keys(").count(), 1);
         assert_eq!(code.matches(".open(ctl)").count(), 1);
+    }
+
+    /// Q10-2 a′: only a voter's peer listener takes a former member's address. `run_controller`
+    /// (the run of a controller that votes) makes its listener with `controller_listener`, the one
+    /// call of it in this program; the listener of a member that does not vote (`member::run`)
+    /// stays a member's (`listener`). A scan of the source, not a proof (the admission itself:
+    /// `torngat_peer`'s tests).
+    #[test]
+    fn only_the_controller_s_run_takes_former_addresses() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut calls = Vec::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.extend([p]);
+                } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("tests.rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let n = code_of(&text).matches("controller_listener(").count();
+                    calls.extend(std::iter::repeat_n(p.clone(), n));
+                }
+            }
+        }
+        assert_eq!(calls, [src.join("main.rs")], "one call, in main.rs");
+        let text = std::fs::read_to_string(src.join("main.rs")).unwrap();
+        let run = item(code_of(&text), "\nasync fn run_controller(");
+        assert_eq!(run.matches("controller_listener(").count(), 1);
+        assert_eq!(run.matches(".listener(").count(), 0);
+        let text = std::fs::read_to_string(src.join("member.rs")).unwrap();
+        assert!(code_of(&text).contains("move || w.listener(bootstrap.clone()),"));
     }
 
     /// A key file given where a fingerprint goes (a mistake) is refused without being echoed:
