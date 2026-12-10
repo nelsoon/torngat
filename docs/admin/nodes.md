@@ -253,7 +253,7 @@ torngat node set-roles n2 compute                                           # ta
 What happens then, by itself, within seconds once the node is connected:
 
 1. The controller tells the node that it is a member, with the controller's identity and peer address.
-2. The node makes a key of its own for its membership (its member key, `/var/lib/torngat/member/peer.key`, which it
+2. The node makes a key of its own for its membership (its member key, `/var/lib/torngat-controller/member/peer.key`, which it
    keeps), asks the controller for a member certificate for that key (the controller then accepts no other key for
    this membership; valid 30 days, renewed after 20), makes an empty copy of the store, and restarts `torngatd` once (its instances keep running: they are units of their own). From then on
    it listens on its peer address.
@@ -326,7 +326,7 @@ to: when it leaves there, or when that cluster gives it a new number (its role t
 number of the same cluster is ignored. Anything another cluster tells it (after a restore, for example) is refused and
 logged, and its copy is kept.
 
-A standby whose copy of the store is lost (its disk replaced, `/var/lib/torngat/store` deleted) does not start its
+A standby whose copy of the store is lost (its disk replaced, `/var/lib/torngat-controller/store` deleted) does not start its
 copy again: it runs on as a plain node (its instances and the rest of its work go on) and says so in its log every 30
 seconds. To repair it, [renew it](#give-a-standby-a-fresh-copy) from the controller. The same applies to a standby
 whose copy cannot start for another reason that its log names, as long as the cluster it belongs to is the one the
@@ -368,12 +368,12 @@ standby with `torngatd` stopped, it deletes the node's copy of the store, its me
 node's membership in `/var/lib/torngat/node.json`:
 
 ```sh
-systemctl stop torngatd
+systemctl stop torngatd torngat-controller
 torngatd member reset
 systemctl start torngatd
 ```
 
-It prints what it removed (`/var/lib/torngat/store`, `/var/lib/torngat/member` with the member key, and the
+It prints what it removed (`/var/lib/torngat-controller/store`, `/var/lib/torngat-controller/member` with the member key, and the
 membership). Nothing else is
 touched: the node's identity and key, its instances, volumes and pools stay as they are. On any node, it also deletes
 the admin token files that an earlier version wrote, if there are any (`admin-token`, `admin-token.new`): on a node
@@ -392,7 +392,7 @@ dial, and the reset is refused without it:
 torngatd member reset --controller 192.0.2.10:7443
 ```
 
-Copies of an old store that a [restore in place](backup.md#restore) set aside in `/var/lib/torngat/replaced/` are
+Copies of an old store that a [restore in place](backup.md#restore) set aside in `/var/lib/torngat-controller/replaced/` are
 left as they are and listed. `torngatd member reset --replaced` deletes them, after you type `yes`, and nothing else.
 After a `torngatd recover-store`, the controller's member key is in two places until then: in `member/` and in the
 directory set aside under `replaced/`; that copy is as secret as the first.
@@ -509,7 +509,7 @@ address, and no DNS name in its `node.json` that points at it), give it the new 
 `torngatd` stopped (instances keep running):
 
 ```sh
-systemctl stop torngatd
+systemctl stop torngatd torngat-controller
 torngatd set-controller 10.0.0.9:7443
 systemctl start torngatd
 ```
@@ -547,8 +547,8 @@ What happens then, by itself, once the node is connected:
 3. Once it has caught up, the node asks the leading controller for the keys, over the members' own connection (their
    peer addresses, port 7445), with its member key: they never travel on the node's connection to the controller. The
    controller first asks the node, again, to prove what it booted (its TPM signs it), and checks the answer. If everything holds, the controller marks the membership and sends
-   the keys. The node checks them and writes them as the first controller keeps them (`/var/lib/torngat/pki/ca.key`,
-   `/var/lib/torngat/keys/platform.key`, readable by root only). The node's log says `holds the cluster CA's key and the
+   the keys. The node checks them and writes them as the first controller keeps them (`/var/lib/torngat-controller/pki/ca.key`,
+   `/var/lib/torngat-controller/keys/platform.key`, readable by root only). The node's log says `holds the cluster CA's key and the
    platform key`.
 4. The node reports that it holds them; the controller compares that with its own keys and marks the membership
    `ready`.
@@ -556,7 +556,7 @@ What happens then, by itself, once the node is connected:
    `/var/lib/torngat/node.json` (its log says `this node runs the controller's services from its next start`) and
    restarts `torngatd`. Its instances keep running through the restart. It then starts its own services, signs its own
    certificates with the CA key it holds, and reports that it runs them. It also deletes the controller certificate
-   the leading controller issued it in step 2 (`/var/lib/torngat/member/controller.pem` and `controller.key`; its log
+   the leading controller issued it in step 2 (`/var/lib/torngat-controller/member/controller.pem` and `controller.key`; its log
    says `removed the controller certificate a leader issued`): nothing revokes a certificate, so a copy of it taken
    before stays valid until it expires (30 days). If the deletion fails, the log says so and it is tried again at the
    next start.

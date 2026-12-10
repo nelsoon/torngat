@@ -26,6 +26,29 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The controller runs as a program of its own (breaking)
+
+On a controller, and on a node that keeps a copy of the store, the store, the keys, the certificates and the API, control
+and join endpoints now run in the controller program, `torngat-controller.service` (`torngatd controller`), as the user
+`torngat-controller`, never root. The node's agent, `torngatd.service` (`torngatd run`), starts and stops it.
+
+- What the controller keeps moved from `/var/lib/torngat` to `/var/lib/torngat-controller`: `store/`, `pki/`, `keys/`,
+  `member/`, `uploads/`, `replaced/` and `recover.json`. `/var/lib/torngat` keeps `node.json` and the node's identity.
+  No migration: install a cluster afresh with this version.
+- Logs: the controller's are in `journalctl -u torngat-controller`, the agent's in `journalctl -u torngatd`.
+- Commands run with the controller stopped (`torngatd member reset`, `recover-store`, `restore`, `new-recovery-code`,
+  `set-admin-key`, `backup`): stop both, `systemctl stop torngatd torngat-controller`, then `systemctl start torngatd`
+  after (it starts the controller program). In this version they still run as root, and the files they write in
+  `/var/lib/torngat-controller` are root's: the controller program cannot read them until a later version gives them
+  back to its user.
+- Options of the API and the endpoints (`--api`, `--api-tls`, `--control`, `--join`) are the controller program's: set
+  them in a drop-in of `torngat-controller.service` ([install](install.md)).
+- While a recovery is cut short (`/var/lib/torngat-controller/recover.json`) the controller program refuses to start and
+  is started again every 2 seconds; the agent runs on.
+- The base image must have the `torngat-controller` user (made at boot by `systemd-sysusers` from the image): an
+  extension of this version on an older base image cannot start the controller program.
+- `torngat-install-extension` restarts the controller program too, after `torngatd`.
+
 ## A node runs instances only with compute (breaking)
 
 - The controller now tells each node its roles, and the node keeps them (`/var/lib/torngat/roles.json`). It runs
