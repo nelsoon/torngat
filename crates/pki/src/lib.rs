@@ -343,6 +343,11 @@ pub fn cert_pem(der: &[u8]) -> String {
     pem::encode(&pem::Pem::new("CERTIFICATE", der.to_vec()))
 }
 
+/// A certificate request (DER) as PEM.
+pub fn csr_pem(der: &[u8]) -> String {
+    pem::encode(&pem::Pem::new("CERTIFICATE REQUEST", der.to_vec()))
+}
+
 /// A fresh random secret: 32 bytes, lowercase hex.
 pub fn random_secret() -> Result<String, PkiError> {
     Ok(hex(&random::<32>()?))

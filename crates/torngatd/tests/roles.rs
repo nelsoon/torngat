@@ -33,8 +33,7 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::stop(&mut self.child);
     }
 }
 
@@ -48,7 +47,16 @@ fn run(data: &Path) -> Running {
     };
     let (api, control, join, api_tls) = (free(), free(), free(), free());
     let child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(["run", "--api", &api, "--control", &control, "--join", &join])
+        .args([
+            "run",
+            "--controller-child",
+            "--api",
+            &api,
+            "--control",
+            &control,
+            "--join",
+            &join,
+        ])
         .args(["--api-tls", &api_tls])
         .arg("--data")
         .arg(data)

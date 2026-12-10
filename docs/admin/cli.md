@@ -125,7 +125,7 @@ them in `status.host` (see [A node's host image and last update](changes.md#a-no
 `node renewal-token` makes a one-time token that gives a node whose certificate has expired a new one (`torngatd
 renew` on that node, see [A node whose certificate has expired](nodes.md#a-node-whose-certificate-has-expired)). It
 writes the token to `--out`, a file it makes with mode 0600 (it refuses one that exists), and never prints it. It is
-refused for the controller's own node, whose certificate `torngatd run` renews when it starts.
+refused for the controller's own node, whose certificate its controller program renews when it starts.
 
 ## Administrator keys
 

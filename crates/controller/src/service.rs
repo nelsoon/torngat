@@ -1640,7 +1640,8 @@ mod tests {
         let crates = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
         let mut found = std::collections::BTreeMap::new();
         let mut scanned = 0;
-        for krate in ["controller", "torngatd", "peer", "agent"] {
+        // `local`: the agent's socket (#144 step 1, S1-6), which carries no key either.
+        for krate in ["controller", "torngatd", "peer", "agent", "local"] {
             let mut dirs = vec![crates.join(krate).join("src")];
             while let Some(dir) = dirs.pop() {
                 for e in std::fs::read_dir(&dir).unwrap() {

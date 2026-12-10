@@ -9,7 +9,15 @@ Wants=network-online.target
 After=network-online.target systemd-sysext.service
 
 [Service]
+# The node's agent. On a member of the store it starts the controller program
+# (torngat-controller.service), which asks it over /run/torngat/agent.sock: a restart of the agent
+# does not restart the program.
 ExecStart=/usr/bin/torngatd run
+# /run/torngat: the agent's socket and its ready marker (the initrd writes root-unlock there too).
+# Kept when the agent stops: it is not the agent's alone.
+RuntimeDirectory=torngat
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=120s

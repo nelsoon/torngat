@@ -81,8 +81,7 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::stop(&mut self.child);
     }
 }
 
@@ -110,7 +109,16 @@ fn run_as(data: &Path, key: &str) -> Running {
         // The API's network listener cannot be turned off: on a free port, not 8443.
         let (api, control, join, api_tls) = (free(), free(), free(), free());
         let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-            .args(["run", "--api", &api, "--control", &control, "--join", &join])
+            .args([
+                "run",
+                "--controller-child",
+                "--api",
+                &api,
+                "--control",
+                &control,
+                "--join",
+                &join,
+            ])
             .args(["--api-tls", &api_tls])
             .arg("--data")
             .arg(data)
@@ -274,14 +282,15 @@ fn backup_and_restore() {
     let file = dir.path().join("backup");
     std::fs::write(&file, &backup).unwrap();
     // None of it can be read.
-    let platform = std::fs::read(a.join("keys/platform.key")).unwrap();
+    let platform = std::fs::read(common::ctl(&a).join("keys/platform.key")).unwrap();
     for secret in [&platform[..], b"acme", b"PRIVATE KEY"] {
         assert!(!backup.windows(secret.len()).any(|w| w == secret));
     }
     // Not while it runs: the daemon holds the state directory.
     refused(
         torngatd(&["new-recovery-code"], &a, ""),
-        "torngatd is running on this state directory (stop it first)",
+        "torngatd is running on this state directory (stop it first: `systemctl stop torngatd \
+         torngat-controller`)",
     );
     drop(r);
 
@@ -324,7 +333,7 @@ fn backup_and_restore() {
         "is not the backup's CA",
     );
     assert_eq!(std::fs::read(other.join("node.json")).unwrap(), node_json);
-    assert!(!other.join(REPLACED).exists());
+    assert!(!common::ctl(&other).join(REPLACED).exists());
     assert!(!b.exists());
 
     let said = ok(torngatd(
@@ -346,17 +355,20 @@ fn backup_and_restore() {
         "--name is for a restore on an empty directory",
     );
     assert_eq!(
-        std::fs::read(b.join("keys/platform.key")).unwrap(),
+        std::fs::read(common::ctl(&b).join("keys/platform.key")).unwrap(),
         platform
     );
-    let same = |f: &str| std::fs::read(a.join(f)).unwrap() == std::fs::read(b.join(f)).unwrap();
+    let same = |f: &str| {
+        std::fs::read(common::file_of(&a, f)).unwrap()
+            == std::fs::read(common::file_of(&b, f)).unwrap()
+    };
     assert!(same("pki/ca.pem") && same("pki/ca.key"));
     assert!(!same("identity/node.key"));
     // The API's key is not in the backup: the restored controller has a new one, and a
     // certificate for it from the same CA.
     assert!(!same("pki/api.key") && !same("pki/api.pem"));
-    let api = std::fs::read(b.join("pki/api.pem")).unwrap();
-    let ca = std::fs::read_to_string(b.join("pki/ca.pem")).unwrap();
+    let api = std::fs::read(common::ctl(&b).join("pki/api.pem")).unwrap();
+    let ca = std::fs::read_to_string(common::ctl(&b).join("pki/ca.pem")).unwrap();
     let ca_der = torngat_pki::pem_certs(ca.as_bytes()).unwrap().remove(0);
     let api_der = torngat_pki::pem_certs(&api).unwrap().remove(0);
     assert!(torngat_pki::issued_by(&api_der, &ca_der));
@@ -567,7 +579,7 @@ fn a_restore_refuses_a_backup_with_a_node_record_it_cannot_read() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let s = torngat_store::Store::open(
-            a.join("store"),
+            common::ctl(&a).join("store"),
             1,
             torngat_store::default_config(),
             torngat_store::nonet::NoNetwork,
@@ -620,7 +632,7 @@ fn in_store<T>(
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let s = torngat_store::Store::open(
-            data.join("store"),
+            common::ctl(data).join("store"),
             id,
             torngat_store::default_config(),
             torngat_store::nonet::NoNetwork,
@@ -781,7 +793,7 @@ fn node_json(data: &Path) -> serde_json::Value {
 
 /// The copies set aside in `data`, by name.
 fn set_aside(data: &Path) -> Vec<String> {
-    let mut names: Vec<String> = match std::fs::read_dir(data.join(REPLACED)) {
+    let mut names: Vec<String> = match std::fs::read_dir(common::ctl(data).join(REPLACED)) {
         Ok(d) => d
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect(),
@@ -825,7 +837,7 @@ fn a_restore_in_place_keeps_the_node_and_its_key_and_takes_the_key_given() {
     let file = dir.path().join("backup");
     std::fs::write(&file, r.backup()).unwrap();
     drop(r);
-    let old_uid = std::fs::read_to_string(a.join("store/cluster")).unwrap();
+    let old_uid = std::fs::read_to_string(common::ctl(&a).join("store/cluster")).unwrap();
     let kept = |f: &str| std::fs::read(a.join(f)).unwrap();
     let (key, cert) = (kept("identity/node.key"), kept("identity/node.pem"));
     let args = [
@@ -837,12 +849,12 @@ fn a_restore_in_place_keeps_the_node_and_its_key_and_takes_the_key_given() {
         "--allow-unsealed-root",
     ];
     // Every restore takes the key: in place too, refused before anything is written.
-    let before = tree(&a);
+    let before = trees(&a);
     refused(
         torngatd_as_given(&args, &a, &format!("{first}\nyes\n")),
         "--admin-key",
     );
-    assert!(tree(&a) == before, "nothing written");
+    assert!(trees(&a) == before, "nothing written");
     refused(
         torngatd(&args, &a, &format!("{first}\nno\n")),
         "not restored",
@@ -861,13 +873,13 @@ fn a_restore_in_place_keeps_the_node_and_its_key_and_takes_the_key_given() {
         copies[0].starts_with(&format!("{uid}-")),
         "{copies:?} {old_uid}"
     );
-    let copy = a.join(REPLACED).join(&copies[0]);
+    let copy = common::ctl(&a).join(REPLACED).join(&copies[0]);
     assert!(copy.join("store").is_dir() && copy.join("section.json").is_file());
     let section: serde_json::Value =
         serde_json::from_slice(&std::fs::read(copy.join("section.json")).unwrap()).unwrap();
     assert_eq!(section["member"]["id"], json(1));
     assert_ne!(
-        std::fs::read_to_string(a.join("store/cluster")).unwrap(),
+        std::fs::read_to_string(common::ctl(&a).join("store/cluster")).unwrap(),
         old_uid,
         "a new cluster uid"
     );
@@ -902,7 +914,10 @@ fn a_restore_in_place_keeps_the_node_and_its_key_and_takes_the_key_given() {
     let out = ok(torngatd(&["member", "reset", "--replaced"], &a, "yes\n"));
     assert!(out.contains("Deleted"), "{out}");
     assert!(set_aside(&a).is_empty());
-    assert!(a.join("store").is_dir(), "its own store untouched");
+    assert!(
+        common::ctl(&a).join("store").is_dir(),
+        "its own store untouched"
+    );
 }
 
 /// A restore in place on a plain node of the cluster: the node keeps its name and key, becomes
@@ -1040,20 +1055,19 @@ fn a_reset_makes_the_first_controller_a_plain_node() {
         )
     );
     for gone in ["store", "pki", "keys/platform.key"] {
-        assert!(!a.join(gone).exists(), "{gone}");
+        assert!(!common::ctl(&a).join(gone).exists(), "{gone}");
     }
     assert!(a.join("identity/node.key").exists());
     // It runs as a plain node: it does not stop (its agent tries its controller again).
     let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(["run", "--data"])
+        .args(["run", "--controller-child", "--data"])
         .arg(&a)
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
     std::thread::sleep(Duration::from_secs(3));
     let status = child.try_wait().unwrap();
-    let _ = child.kill();
-    let _ = child.wait();
+    common::stop(&mut child);
     assert!(status.is_none(), "it stopped: {status:?}");
 }
 
@@ -1088,6 +1102,16 @@ fn restore_args(file: &Path) -> Vec<String> {
 fn torngatd_with(args: &[String], data: &Path, input: &str) -> Output {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     torngatd(&args, data, input)
+}
+
+/// [`tree`] of the node's directory `data` and of its controller's.
+fn trees(
+    data: &Path,
+) -> (
+    std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+    std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+) {
+    (tree(data), tree(&common::ctl(data)))
 }
 
 /// Every file under `dir`, with its content.
@@ -1155,7 +1179,12 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
     ok(torngatd(&other_init, &other, ""));
     let from_other = |f: &'static str| {
         let other = other.clone();
-        move |a: &Path| write_private(&a.join(f), &std::fs::read(other.join(f)).unwrap())
+        move |a: &Path| {
+            write_private(
+                &common::ctl(a).join(f),
+                &std::fs::read(common::ctl(&other).join(f)).unwrap(),
+            )
+        }
     };
     let other_ca = |a: &Path| {
         from_other("pki/ca.pem")(a);
@@ -1196,14 +1225,19 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
             "holds its key in a file while the backup's cluster requires TPMs",
         ),
     ];
+    // The node's identity in its directory, the rest in the controller's.
+    let at = |f: &str| match f.starts_with("identity/") {
+        true => a.join(f),
+        false => common::ctl(&a).join(f),
+    };
     for (file, touched, change, why) in cases {
         let saved: Vec<_> = touched
             .iter()
-            .map(|f| (a.join(f), std::fs::read(a.join(f)).ok()))
+            .map(|f| (at(f), std::fs::read(at(f)).ok()))
             .collect();
         change(&a);
-        let before = tree(&a);
-        assert!(a.join("store").is_dir() && a.join("node.json").is_file());
+        let before = trees(&a);
+        assert!(common::ctl(&a).join("store").is_dir() && a.join("node.json").is_file());
         refused(
             torngatd_with(
                 &restore_args(&dir.path().join(file)),
@@ -1212,8 +1246,11 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
             ),
             why,
         );
-        assert!(tree(&a) == before, "{why}: nothing moved or written");
-        assert!(!a.join(REPLACED).exists(), "{why}: nothing set aside");
+        assert!(trees(&a) == before, "{why}: nothing moved or written");
+        assert!(
+            !common::ctl(&a).join(REPLACED).exists(),
+            "{why}: nothing set aside"
+        );
         for (p, bytes) in saved {
             if p.is_dir() {
                 std::fs::remove_dir(&p).unwrap();
@@ -1243,7 +1280,7 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
         )],
         async |_| (),
     );
-    let before = tree(&a);
+    let before = trees(&a);
     let o = torngatd_with(
         &restore_args(&dir.path().join("backup")),
         &a,
@@ -1255,8 +1292,11 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
         "{said}"
     );
     assert!(!said.contains("The old store"), "answered no: {said}");
-    assert!(tree(&a) == before, "answered no: nothing moved or written");
-    assert!(!a.join(REPLACED).exists(), "answered no: nothing set aside");
+    assert!(trees(&a) == before, "answered no: nothing moved or written");
+    assert!(
+        !common::ctl(&a).join(REPLACED).exists(),
+        "answered no: nothing set aside"
+    );
     let said = String::from_utf8(
         torngatd_with(
             &restore_args(&dir.path().join("backup")),
@@ -1291,14 +1331,20 @@ fn a_restore_in_place_cut_part_way_converges_when_run_again() {
     let args = restore_args(&dir.path().join("backup"));
     let a2 = dir.path().join("a2");
     let a3 = dir.path().join("a3");
+    // Each copy with its controller's directory (#144 step 1, S1-6).
     for copy in [&a2, &a3] {
-        let copied = Command::new("cp")
-            .arg("-a")
-            .arg(&a)
-            .arg(copy)
-            .status()
-            .unwrap();
-        assert!(copied.success());
+        for (from, to) in [
+            (a.clone(), copy.to_path_buf()),
+            (common::ctl(&a), common::ctl(copy)),
+        ] {
+            let copied = Command::new("cp")
+                .arg("-a")
+                .arg(&from)
+                .arg(&to)
+                .status()
+                .unwrap();
+            assert!(copied.success());
+        }
     }
     let converged = |d: &Path, copies: usize| {
         let cfg = node_json(d);
@@ -1318,9 +1364,11 @@ fn a_restore_in_place_cut_part_way_converges_when_run_again() {
     };
 
     // Cut after the set-aside.
-    let uid = std::fs::read_to_string(a.join("store/cluster")).unwrap();
+    let uid = std::fs::read_to_string(common::ctl(&a).join("store/cluster")).unwrap();
     let uid = uid.split_whitespace().nth(2).unwrap().to_owned();
-    let cut = a.join(REPLACED).join(format!("{uid}-20000101T000000Z"));
+    let cut = common::ctl(&a)
+        .join(REPLACED)
+        .join(format!("{uid}-20000101T000000Z"));
     std::fs::create_dir_all(&cut).unwrap();
     let section = serde_json::json!({
         "version": 1,
@@ -1332,8 +1380,8 @@ fn a_restore_in_place_cut_part_way_converges_when_run_again() {
         &serde_json::to_vec(&section).unwrap(),
     );
     for d in ["store", "member"] {
-        if a.join(d).exists() {
-            std::fs::rename(a.join(d), cut.join(d)).unwrap();
+        if common::ctl(&a).join(d).exists() {
+            std::fs::rename(common::ctl(&a).join(d), cut.join(d)).unwrap();
         }
     }
     ok(torngatd_with(&args, &a, &format!("{first}\nyes\n")));
@@ -1352,11 +1400,11 @@ fn a_restore_in_place_cut_part_way_converges_when_run_again() {
 
     // Cut between the CA's two files: `pki/ca.pem` written (the backup's), `pki/ca.key` not. The
     // rerun takes the half pair as the backup's and writes the other file.
-    let key = std::fs::read(a3.join("pki/ca.key")).unwrap();
-    std::fs::remove_file(a3.join("pki/ca.key")).unwrap();
+    let key = std::fs::read(common::ctl(&a3).join("pki/ca.key")).unwrap();
+    std::fs::remove_file(common::ctl(&a3).join("pki/ca.key")).unwrap();
     ok(torngatd_with(&args, &a3, &format!("{first}\nyes\n")));
     assert!(
-        std::fs::read(a3.join("pki/ca.key")).unwrap() == key,
+        std::fs::read(common::ctl(&a3).join("pki/ca.key")).unwrap() == key,
         "the backup's CA key"
     );
     converged(&a3, 1);

@@ -29,7 +29,7 @@ refresh() {
 # install compares this with the version it put in place.
 merged_version() { sed -n 's/^SYSEXT_VERSION_ID=//p' /usr/lib/extension-release.d/extension-release.torngat-platform 2>/dev/null || true; }
 # Commands printed for the operator: each can be pasted as it is and stops at the first failure.
-merge_cmd="systemctl reset-failed systemd-sysext && systemctl restart systemd-sysext && systemctl try-restart torngatd"
+merge_cmd="systemctl reset-failed systemd-sysext && systemctl restart systemd-sysext && systemctl try-restart torngatd && systemctl try-restart torngat-controller"
 why_not="journalctl -u systemd-sysext says why it does not merge."
 # Putting the previous file back failed: say what is where, keep what is left, stop.
 stuck() { # WHAT WHERE-THINGS-ARE COMMAND [HINT]
@@ -37,9 +37,10 @@ stuck() { # WHAT WHERE-THINGS-ARE COMMAND [HINT]
     "$1" "$2" "${4:-}" "$3" >&2
   exit 1
 }
-# torngatd is restarted on the way out (also after a refusal) once an extension was put in place.
+# torngatd is restarted on the way out (also after a refusal) once an extension was put in place,
+# then the controller program if it runs (the agent first: it serves the program's socket).
 restart=
-trap '[ -z "$restart" ] || systemctl try-restart torngatd.service || true' EXIT
+trap '[ -z "$restart" ] || { systemctl try-restart torngatd.service || true; systemctl try-restart torngat-controller.service || true; }' EXIT
 
 # The argument first: a bad one changes nothing. A regular file (cp would read a pipe or a device
 # without end) of at most 1 GiB (the extension is a few tens of MiB).

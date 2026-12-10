@@ -19,6 +19,8 @@ clap = { version = "4.5", features = ["derive"] }
 openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
 rmp-serde = "1.3"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# The controller program's user (never root) and the stop of its child form (tests).
+rustix = { version = "1.1", features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
@@ -31,6 +33,7 @@ torngat-apiserver = { path = "../apiserver" }
 torngat-attest = { path = "../attest" }
 torngat-controller = { path = "../controller" }
 torngat-keys = { path = "../keys" }
+torngat-local = { path = "../local" }
 torngat-members = { path = "../members" }
 torngat-peer = { path = "../peer" }
 torngat-pki = { path = "../pki" }
