@@ -1,8 +1,11 @@
-//! TPM tests against a real (software) TPM. Skipped unless `TORNGAT_TEST_TCTI` is set; start one
-//! with `out=$(scripts/swtpm.sh start) && eval "$out"`. `TORNGAT_TEST_EK_CA` names the EK issuer (PEM).
+//! TPM tests against a real (software) TPM. Skipped unless `TORNGAT_TEST_TCTI` is set (it fails instead where `TORNGAT_REQUIRE_TPM=1` or `CI`
+//! is set); start one with `out=$(scripts/swtpm.sh start) && eval "$out"`. `TORNGAT_TEST_EK_CA` names the EK issuer (PEM).
 
 #![cfg(feature = "tpm")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "support/tpm_env.rs"]
+mod tpm_env;
 
 use torngat_agent::tpm::TpmKey;
 
@@ -10,11 +13,7 @@ use torngat_agent::tpm::TpmKey;
 static TPM: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn tcti() -> Option<String> {
-    let t = std::env::var("TORNGAT_TEST_TCTI").ok();
-    if t.is_none() {
-        eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
-    }
-    t
+    tpm_env::tcti_or_skip()
 }
 
 fn anchors() -> Vec<Vec<u8>> {
