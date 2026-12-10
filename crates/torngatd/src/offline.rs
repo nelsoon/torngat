@@ -1,0 +1,475 @@
+//! The offline commands in two halves (#144 step 1, S1-7a): `new-recovery-code`, `set-admin-key`,
+//! `recover-store` (and its `--show`), `member reset` (and its `--replaced`). `init` and `restore`
+//! still run in one process as root (S1-7b).
+//!
+//! - The process the operator starts, as root, is the **node half** ([`node_half`]): it holds the
+//!   terminal, the node's directory (`/var/lib/torngat`, its lock and `node.json`), and opens
+//!   nothing under the controller's directory (a scan of its source:
+//!   `the_node_half_names_nothing_of_the_controller`).
+//! - What the command does in the controller's directory is done by the **controller half**
+//!   ([`controller_half`], `torngatd controller-half`), as the controller's user. On a node it is
+//!   a transient unit (`systemd-run --pipe`) with the controller unit's user, sandbox and
+//!   `StateDirectory=` ([`HALF_UNIT`], held equal to `torngat-controller.service` by a test): no
+//!   root process opens that directory, and nothing written there is root's. It has no terminal
+//!   and no environment but systemd's; its standard error is the command's (the operator's
+//!   terminal).
+//! - They talk over the controller half's standard input and output ([`wire`]); every question to
+//!   the operator is asked by the node half. The half ends at once when its input closes (the node
+//!   half gone): as if killed, a state the commands' cut tests already cover.
+//! - Before it starts the half, the node half refuses while any process of the controller's user
+//!   runs (a scan of `/proc`: such a process could read what the half holds). A check, not a lock:
+//!   a process started after it is not seen.
+//!
+//! Tests run both halves as processes of the test's user (`--controller-child`, refused as root),
+//! the controller's directory beside the node's ([`crate::controller_dir`]), or in one process
+//! (unit tests).
+
+pub(crate) mod controller_half;
+pub(crate) mod node_half;
+pub(crate) mod wire;
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use zeroize::Zeroizing;
+
+use crate::Res;
+use crate::agent_side::CONTROLLER_USER;
+use wire::{FromHalf, Incoming, Start, ToHalf};
+
+/// The node's state directory on a node: the only one the controller half's unit pairs with.
+const NODE_DATA: &str = "/var/lib/torngat";
+/// The transient unit of the controller half.
+pub(crate) const HALF_UNIT_NAME: &str = "torngat-controller-half";
+const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
+/// The controller half's program on a node: the installed one, whatever copy the operator ran
+/// (`start` refuses another release).
+const PROGRAM: &str = "/usr/bin/torngatd";
+
+/// The controller half's unit: `torngat-controller.service`'s `[Service]` lines but those that
+/// start and restart its program (`its_unit_is_the_controller_unit_s_sandbox`).
+pub(crate) const HALF_UNIT: &[&str] = &[
+    "User=torngat-controller",
+    "Group=torngat-controller",
+    "StateDirectory=torngat-controller",
+    "StateDirectoryMode=0700",
+    "LimitCORE=0",
+    "LimitNOFILE=65536",
+    "MemorySwapMax=0",
+    "UMask=0077",
+    "NoNewPrivileges=yes",
+    "CapabilityBoundingSet=",
+    "AmbientCapabilities=",
+    "PrivateDevices=yes",
+    "PrivateTmp=yes",
+    "ProtectSystem=strict",
+    "ProtectHome=yes",
+    "ProtectProc=invisible",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectControlGroups=yes",
+    "ProtectClock=yes",
+    "ProtectHostname=yes",
+    "RestrictRealtime=yes",
+    "RestrictSUIDSGID=yes",
+    "RestrictNamespaces=yes",
+    "LockPersonality=yes",
+    "MemoryDenyWriteExecute=yes",
+    "SystemCallArchitectures=native",
+    "SystemCallFilter=@system-service",
+    "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+    "InaccessiblePaths=-/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot",
+];
+
+/// How a controller half talks to the operator, through the node half.
+pub(crate) trait Talk {
+    /// A line on the operator's standard output.
+    fn out(&mut self, line: &str) -> Res<()>;
+    /// Text on the operator's terminal (standard error), as it is.
+    fn say(&mut self, text: &str) -> Res<()>;
+    /// Shows `prompt` and reads the operator's answer: never a secret.
+    fn ask(&mut self, prompt: &str) -> Res<Zeroizing<String>>;
+}
+
+/// The body of a controller half run in this process (unit tests): its input, its output.
+#[cfg(test)]
+pub(crate) type InProcess =
+    std::sync::Arc<dyn Fn(std::io::PipeReader, std::io::PipeWriter) + Send + Sync>;
+
+/// How the node half starts its controller half.
+pub(crate) enum Launch {
+    /// A node: a transient unit, as the controller's user.
+    Systemd,
+    /// Tests (`--controller-child`, refused as root): a child process of the same user, on the
+    /// controller's directory `data`.
+    Child { exe: PathBuf, data: PathBuf },
+    /// Unit tests: a thread of this process.
+    #[cfg(test)]
+    Thread(InProcess),
+}
+
+impl Launch {
+    /// The form for a command run with `--data data`; `child` is `--controller-child`.
+    pub(crate) fn for_node(data: &Path, child: bool) -> Res<Self> {
+        Self::choose(rustix::process::geteuid().is_root(), data, child)
+    }
+
+    /// [`Launch::for_node`] for a process that is root or not.
+    fn choose(root: bool, data: &Path, child: bool) -> Res<Self> {
+        match (root, child) {
+            (true, true) => Err("--controller-child is for tests: refused as root".into()),
+            (false, true) => Ok(Self::Child {
+                exe: std::env::current_exe()?,
+                data: crate::controller_dir(data)?,
+            }),
+            (false, false) => Err(format!(
+                "run this command as root: it does its work in the controller's directory as the \
+                 user {CONTROLLER_USER}, which only root can start"
+            )
+            .into()),
+            (true, false) if data != Path::new(NODE_DATA) => Err(format!(
+                "--data {}: on a node the controller's directory is the one of its unit, which \
+                 goes with {NODE_DATA} only",
+                data.display()
+            )
+            .into()),
+            (true, false) => Ok(Self::Systemd),
+        }
+    }
+
+    /// The controller half, run in this process on the controller's directory `cdata`; `shared`:
+    /// `cdata` is the node's directory too, which the node half holds (tests of one directory).
+    #[cfg(test)]
+    #[allow(clippy::expect_used)]
+    pub(crate) fn in_process(cdata: PathBuf, shared: bool) -> Self {
+        Self::Thread(std::sync::Arc::new(move |input, mut output| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let inbox = controller_half::Inbox::spawn(input, false);
+            let _ = rt.block_on(controller_half::serve(&cdata, inbox, &mut output, shared));
+        }))
+    }
+
+    /// Starts the controller half and sends it `start`.
+    pub(crate) fn start(&self, start: Start) -> Res<Running> {
+        let mut running = match self {
+            Self::Systemd => {
+                let passwd = std::fs::read_to_string("/etc/passwd")?;
+                let uid = controller_uid(&passwd)?;
+                refuse_while_running(Path::new("/proc"), uid)?;
+                Running::spawn(systemd_run())?
+            }
+            Self::Child { exe, data } => Running::spawn(child(exe, data))?,
+            #[cfg(test)]
+            Self::Thread(body) => {
+                let (half_in, to) = std::io::pipe()?;
+                let (from, half_out) = std::io::pipe()?;
+                let body = body.clone();
+                Running {
+                    to: Some(Box::new(to)),
+                    from: Box::new(from),
+                    end: End::Thread(Some(std::thread::spawn(move || body(half_in, half_out)))),
+                }
+            }
+        };
+        running.send(&ToHalf::Start(Box::new(start)))?;
+        Ok(running)
+    }
+}
+
+/// The uid of the controller's user in `passwd`; refused on a base image without it.
+fn controller_uid(passwd: &str) -> Res<u32> {
+    let (uid, _) = crate::agent_side::user_ids(passwd, CONTROLLER_USER).ok_or_else(|| {
+        format!(
+            "this node's base image has no user {CONTROLLER_USER}: install the node again from \
+             this release's host image"
+        )
+    })?;
+    Ok(uid)
+}
+
+/// `systemd-run`, for the controller half as a transient unit: its standard input and output the
+/// pipes, its standard error this process's, waited for and unloaded once it ended.
+fn systemd_run() -> std::process::Command {
+    let mut c = std::process::Command::new(SYSTEMD_RUN);
+    c.args([
+        "--pipe",
+        "--wait",
+        "--quiet",
+        "--collect",
+        "--service-type=exec",
+    ])
+    .arg(format!("--unit={HALF_UNIT_NAME}"));
+    for line in HALF_UNIT {
+        c.arg("--property").arg(line);
+    }
+    c.args(["--", PROGRAM, "controller-half"]);
+    c
+}
+
+/// The controller half as a child process (tests): this executable, on the controller's
+/// directory `data`, with no environment but the library path and the log filter.
+fn child(exe: &Path, data: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(exe);
+    c.args(["controller-half", "--data"]).arg(data).env_clear();
+    for kept in ["LD_LIBRARY_PATH", "RUST_LOG"] {
+        if let Some(v) = std::env::var_os(kept) {
+            c.env(kept, v);
+        }
+    }
+    c
+}
+
+/// The processes of the user `uid` under `proc` (`/proc`): their pids, in order. A process that
+/// ends while it is read is left out.
+fn processes_of(proc: &Path, uid: u32) -> Res<Vec<u32>> {
+    let entries = std::fs::read_dir(proc).map_err(|e| format!("{}: {e}", proc.display()))?;
+    let mut found = Vec::new();
+    for e in entries.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(status) = std::fs::read_to_string(e.path().join("status")) else {
+            continue;
+        };
+        let ids = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .unwrap_or_default();
+        if ids
+            .split_whitespace()
+            .any(|id| id.parse::<u32>().is_ok_and(|id| id == uid))
+        {
+            found.push(pid);
+        }
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
+/// Refuses while a process of the controller's user `uid` runs (under `proc`).
+fn refuse_while_running(proc: &Path, uid: u32) -> Res<()> {
+    let pids = processes_of(proc, uid)?;
+    if pids.is_empty() {
+        return Ok(());
+    }
+    let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+    Err(format!(
+        "processes of the user {CONTROLLER_USER} run (pid {}): stop both units first (`systemctl \
+         stop torngatd torngat-controller`) and end any other process of that user",
+        pids.join(", ")
+    )
+    .into())
+}
+
+/// How a started controller half ends.
+enum End {
+    Process(std::process::Child),
+    #[cfg(test)]
+    Thread(Option<std::thread::JoinHandle<()>>),
+}
+
+/// A controller half that runs: its input, its output, its end. Dropped, its input is closed (it
+/// ends at once) and it is waited for.
+pub(crate) struct Running {
+    to: Option<Box<dyn Write + Send>>,
+    from: Box<dyn Read + Send>,
+    end: End,
+}
+
+impl Running {
+    fn spawn(mut c: std::process::Command) -> Res<Self> {
+        let mut p = c
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("cannot start the controller half ({e})"))?;
+        let (Some(to), Some(from)) = (p.stdin.take(), p.stdout.take()) else {
+            return Err("the controller half has no pipes".into());
+        };
+        Ok(Self {
+            to: Some(Box::new(to)),
+            from: Box::new(from),
+            end: End::Process(p),
+        })
+    }
+
+    /// Sends `m`; when the half is gone, why.
+    pub(crate) fn send(&mut self, m: &ToHalf) -> Res<()> {
+        let sent = match self.to.as_mut() {
+            Some(to) => wire::send(to, m),
+            None => Err("closed".into()),
+        };
+        sent.map_err(|_| self.gone())
+    }
+
+    /// The next frame; when the half is gone without a word, why.
+    pub(crate) fn read(&mut self) -> Res<Incoming<FromHalf>> {
+        match wire::read(&mut self.from) {
+            Ok(Some(f)) => Ok(f),
+            Ok(None) => Err(self.gone()),
+            Err(e) => Err(format!("the controller half: {e}").into()),
+        }
+    }
+
+    /// Closes its input and waits for its end: its exit status, as text.
+    fn wait(&mut self) -> String {
+        self.to = None;
+        match &mut self.end {
+            End::Process(p) => match p.wait() {
+                Ok(s) => s.to_string(),
+                Err(e) => e.to_string(),
+            },
+            #[cfg(test)]
+            End::Thread(t) => {
+                if let Some(t) = t.take() {
+                    let _ = t.join();
+                }
+                "ended".into()
+            }
+        }
+    }
+
+    /// Why a half that said nothing more is gone.
+    fn gone(&mut self) -> Box<dyn std::error::Error + Send + Sync> {
+        format!(
+            "the controller half ended without an answer ({}): its messages, if any, are above",
+            self.wait()
+        )
+        .into()
+    }
+
+    /// Waits for its end, once it answered.
+    pub(crate) fn finish(mut self) {
+        self.wait();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+
+    /// The controller half's unit has the controller unit's user, directory and sandbox: every
+    /// `[Service]` line of `torngat-controller.service` but those that start and restart the
+    /// program, and nothing else.
+    #[test]
+    fn its_unit_is_the_controller_unit_s_sandbox() {
+        let unit = include_str!(
+            "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller.service"
+        );
+        let service: Vec<&str> = unit
+            .split("[Service]")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter(|l| {
+                !["ExecStart=", "Restart=", "RestartSec=", "TimeoutStopSec="]
+                    .iter()
+                    .any(|k| l.starts_with(k))
+            })
+            .collect();
+        assert_eq!(service, HALF_UNIT);
+        let args: Vec<String> = systemd_run()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for line in HALF_UNIT {
+            let at = args.iter().position(|a| a == line).unwrap();
+            assert_eq!(args[at - 1], "--property");
+        }
+        assert!(args.contains(&"--pipe".to_owned()) && args.contains(&"--wait".to_owned()));
+        assert_eq!(args[args.len() - 3..], ["--", PROGRAM, "controller-half"]);
+    }
+
+    /// The controller half gets a fixed argument list and no environment but the library path and
+    /// the log filter: nothing secret can be there.
+    #[test]
+    fn the_half_s_arguments_and_environment_are_fixed() {
+        let c = child(Path::new("/x/torngatd"), Path::new("/x/torngat-controller"));
+        let args: Vec<&std::ffi::OsStr> = c.get_args().collect();
+        assert_eq!(args, ["controller-half", "--data", "/x/torngat-controller"]);
+        for (k, _) in c.get_envs() {
+            assert!(k == "LD_LIBRARY_PATH" || k == "RUST_LOG", "{k:?}");
+        }
+    }
+
+    /// The form: the transient unit as root on the node's directory only; the child form only
+    /// when asked and never as root; nothing as another user.
+    #[test]
+    fn the_half_runs_as_its_unit_as_root_and_as_a_child_in_tests_only() {
+        let node = Path::new(NODE_DATA);
+        assert!(matches!(
+            Launch::choose(true, node, false),
+            Ok(Launch::Systemd)
+        ));
+        let e = Launch::choose(true, node, true).err().unwrap().to_string();
+        assert!(e.contains("refused as root"), "{e}");
+        let e = Launch::choose(true, Path::new("/tmp/n"), false)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains(NODE_DATA), "{e}");
+        assert!(Launch::choose(false, node, false).is_err());
+        let Ok(Launch::Child { data, .. }) = Launch::choose(false, Path::new("/tmp/n"), true)
+        else {
+            panic!("not the child form");
+        };
+        assert_eq!(data, Path::new("/tmp/n-controller"));
+    }
+
+    /// V3: a base image without the controller's user is refused, naming the host image.
+    #[test]
+    fn a_base_image_without_the_controller_s_user_is_refused() {
+        let e = controller_uid("root:x:0:0:root:/root:/bin/bash\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("host image"), "{e}");
+        assert_eq!(
+            controller_uid("torngat-controller:x:997:996::/:/usr/sbin/nologin\n").unwrap(),
+            997
+        );
+    }
+
+    /// R-o2: while any process of the controller's user runs (its real, effective, saved or file
+    /// system uid), the half is not started and the pids are named; other users' processes and
+    /// entries that are not processes do not count.
+    #[test]
+    fn the_node_half_refuses_while_the_controller_s_user_runs_anything() {
+        let proc = tempfile::tempdir().unwrap();
+        let p = proc.path();
+        let task = |pid: &str, uid: &str| {
+            std::fs::create_dir_all(p.join(pid)).unwrap();
+            std::fs::write(
+                p.join(pid).join("status"),
+                format!("Name:\tx\nUid:\t{uid}\nGid:\t0\t0\t0\t0\n"),
+            )
+            .unwrap();
+        };
+        task("1", "0\t0\t0\t0");
+        task("self", "997\t997\t997\t997");
+        std::fs::create_dir_all(p.join("77")).unwrap();
+        assert!(refuse_while_running(p, 997).is_ok());
+        task("812", "0\t997\t0\t0");
+        task("40", "997\t997\t997\t997");
+        assert_eq!(processes_of(p, 997).unwrap(), [40, 812]);
+        let e = refuse_while_running(p, 997).unwrap_err().to_string();
+        assert!(
+            e.contains("pid 40, 812") && e.contains("torngat-controller"),
+            "{e}"
+        );
+    }
+}
