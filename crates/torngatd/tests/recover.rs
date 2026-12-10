@@ -5,10 +5,10 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use rcgen::PublicKeyData;
@@ -59,11 +59,21 @@ fn said(o: &Output) -> (bool, String) {
     )
 }
 
+/// A loopback address kept for this test program until it ends: a socket bound there with
+/// `SO_REUSEADDR` that does not listen. A dial there is refused, as at an address where nothing
+/// runs; no other process is given the port (a bind to port 0 or a dial's own port skips it),
+/// while a listener of this test or of the program it runs binds it whenever it serves (each binds
+/// with `SO_REUSEADDR` too: tokio's `TcpListener::bind`, `torngat_controller::tls::listen`). A
+/// port picked and let go at once could be taken by another test before it is bound, or answer
+/// where nothing should.
 fn free() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    static KEPT: Mutex<Vec<tokio::net::TcpSocket>> = Mutex::new(Vec::new());
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
+    KEPT.lock().unwrap().push(socket);
+    address
 }
 
 /// Every file (its bytes) and directory (`None`) under `dir`, by path relative to `dir`.
@@ -262,6 +272,11 @@ impl Lost {
                 .current_leader(1, "leads")
                 .await
                 .unwrap();
+            // Written first: a leader changes no membership before its own first entry in its term
+            // is committed (`UncommittedLeaderLog`), and a write committed is committed after it.
+            for (k, v) in rows {
+                s.put(k, v, Precondition::None).await.unwrap();
+            }
             for id in [2, 3] {
                 s.raft()
                     .add_learner(id, torngat_store::Node::default(), true)
@@ -271,9 +286,6 @@ impl Lost {
             s.change_voters_if([1, 2, 3].into(), s.membership().id)
                 .await
                 .unwrap();
-            for (k, v) in rows {
-                s.put(k, v, Precondition::None).await.unwrap();
-            }
             // Its own peer address, on loopback (which `init --peer-address` refuses).
             let own = torngat_members::record_key(1).unwrap();
             let mut r =
