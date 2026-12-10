@@ -558,3 +558,83 @@ fn a_heartbeat_that_succeeds_clears_the_hint() {
     hint.note(&Ok::<(), tonic::Status>(()), false);
     assert_eq!(hint.get(), None, "served: cleared");
 }
+/// A not-ready answer of a controller (`UNAVAILABLE`, "retry", with a retry hint of `ms`).
+fn not_ready(ms: u64) -> tonic::Status {
+    let mut s = tonic::Status::unavailable("sync is unavailable, retry");
+    s.metadata_mut()
+        .insert("torngat-retry-after-ms", ms.to_string().parse().unwrap());
+    s
+}
+
+/// Q9-5 (owner, 2026-12-10): a hinted leader that cannot serve yet (its index is not ready just
+/// after it took over) is dialed again within its retry hint, at 0.5 s doubling, before the round
+/// goes on to its other candidates, the old leader among them. Only the hint followed last, and
+/// only for a not-ready answer with a retry hint; at most 10 s whatever the hint says.
+#[test]
+fn a_hinted_leader_not_ready_yet_is_dialed_again_within_its_retry_hint() {
+    let list = [a("192.0.2.1:7443"), a("192.0.2.2:7443")];
+    let mut round = Round::new("n1", None, None, &list, None);
+    let first = round.next().unwrap();
+    let hint = a("198.51.100.9:7443");
+    assert!(round.follow(hint));
+    assert_eq!(round.next(), Some(hint.to_string()));
+    // Not ready, hint 10 s: dialed again after 0.5, 1, 2 and 4 s (7.5 s in all; 8 more would pass
+    // the hint), then the round goes on.
+    let mut t = Instant::now();
+    let mut waits = Vec::new();
+    while let Some(w) = round.retry_hinted(&hint.to_string(), &not_ready(10_000), t) {
+        waits.extend([w]);
+        t += w;
+        assert_eq!(round.next(), Some(hint.to_string()), "dialed again next");
+    }
+    let s = Duration::from_millis;
+    assert_eq!(waits, [s(500), s(1000), s(2000), s(4000)]);
+    let rest = all(round);
+    assert_eq!(rest.len(), 1);
+    assert!(!rest.contains(&first));
+
+    let fresh = || {
+        let mut r = Round::new("n1", None, None, &list, None);
+        r.next();
+        assert!(r.follow(hint));
+        r.next();
+        r
+    };
+    let now = Instant::now();
+    // Another candidate than the hint, another answer, or no retry hint: the round goes on.
+    assert_eq!(fresh().retry_hinted(&first, &not_ready(10_000), now), None);
+    let mut not_leader = refused(Some("ctl-9"), Some("198.51.100.8:7443"));
+    not_leader
+        .metadata_mut()
+        .insert("torngat-retry-after-ms", "10000".parse().unwrap());
+    let other = fresh().retry_hinted(&hint.to_string(), &not_leader, now);
+    assert_eq!(
+        other, None,
+        "the refusal of a controller that does not lead"
+    );
+    let plain = tonic::Status::unavailable("sync is unavailable, retry");
+    assert_eq!(fresh().retry_hinted(&hint.to_string(), &plain, now), None);
+    let mut gone = tonic::Status::permission_denied("no");
+    gone.metadata_mut()
+        .insert("torngat-retry-after-ms", "10000".parse().unwrap());
+    assert_eq!(fresh().retry_hinted(&hint.to_string(), &gone, now), None);
+    // A short hint (1 s): once.
+    let mut r = fresh();
+    assert_eq!(
+        r.retry_hinted(&hint.to_string(), &not_ready(1000), now),
+        Some(s(500))
+    );
+    assert_eq!(
+        r.retry_hinted(&hint.to_string(), &not_ready(1000), now + s(500)),
+        None
+    );
+    // A long one: 10 s at most (0.5 + 1 + 2 + 4 = 7.5; 8 more would pass 10).
+    let mut r = fresh();
+    let mut t = now;
+    let mut n = 0;
+    while let Some(w) = r.retry_hinted(&hint.to_string(), &not_ready(3_600_000), t) {
+        t += w;
+        n += 1;
+    }
+    assert_eq!(n, 4);
+}

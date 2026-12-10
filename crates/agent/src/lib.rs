@@ -684,6 +684,17 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                 Err(AgentError::Rpc(s)) => controllers::refusal(s, loopback),
                 _ => None,
             };
+            // The leader a hint named cannot serve yet (just after it took over): dialed again
+            // within its retry hint, before the other candidates (the old leader among them).
+            if refused.is_none()
+                && let Err(AgentError::Rpc(s)) = &ended.result
+                && let Some(wait) = round.retry_hinted(&addr, s, std::time::Instant::now())
+            {
+                tracing::info!(controller = %addr, ?wait,
+                    "the leader a hint named cannot serve yet: it is dialed again");
+                tokio::time::sleep(wait).await;
+                continue;
+            }
             if let Some(n) = named.as_mut()
                 && n.1.to_string() == addr
                 && refused.is_none()

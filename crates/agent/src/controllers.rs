@@ -16,7 +16,10 @@
 //!   file); a round follows at most as many hints as it had candidates. A hinted controller that
 //!   served a complete comparison becomes the last controller, in memory only, as any other
 //!   would. A session that was served and then refused with a hint (the leader moved) starts the
-//!   next round with the hint, at once.
+//!   next round with the hint, at once. A hinted leader that cannot serve yet (`UNAVAILABLE` with
+//!   a retry hint: its index is not ready just after it took over) is dialed again before the
+//!   round goes on, within its retry hint and at most [`HINTED_RETRY_MAX`]
+//!   ([`Round::retry_hinted`]).
 //! - **The fence** (`<data>/sync-fence.json`, [`Fence`]): the store history and the highest
 //!   revision the node acted on in it. A comparison of that history made at a lower revision (a
 //!   leader deposed but not yet told, which the node meets after a restart) is refused: the node
@@ -152,12 +155,34 @@ pub fn start_of(name: &str, n: usize) -> usize {
     (h % n as u64) as usize
 }
 
+/// The first wait before a hinted leader that is not ready yet is dialed again; each next one is
+/// twice the last ([`Round::retry_hinted`]).
+pub const HINTED_FIRST_WAIT: Duration = Duration::from_millis(500);
+
+/// The longest a round keeps dialing a hinted leader that is not ready yet, whatever its retry
+/// hint says.
+pub const HINTED_RETRY_MAX: Duration = Duration::from_secs(10);
+
+/// The retry hint of a controller's refusal, in milliseconds.
+const RETRY_AFTER: &str = "torngat-retry-after-ms";
+
 /// The candidates of one round, in order, and the hints it may still follow.
 #[derive(Debug, Clone)]
 pub struct Round {
     queue: VecDeque<String>,
     /// Hints it may still follow.
     hints: usize,
+    /// The hint followed last, and its retries while it is not ready yet.
+    hinted: Option<Hinted>,
+}
+
+#[derive(Debug, Clone)]
+struct Hinted {
+    addr: String,
+    /// Dialed again until then: set at its first answer that it is not ready.
+    until: Option<Instant>,
+    /// The wait before it is dialed again next.
+    wait: Duration,
 }
 
 impl Round {
@@ -194,6 +219,7 @@ impl Round {
         Self {
             hints: queue.len(),
             queue,
+            hinted: None,
         }
     }
 
@@ -204,7 +230,43 @@ impl Round {
         }
         self.hints -= 1;
         self.queue.push_front(hint.to_string());
+        self.hinted = Some(Hinted {
+            addr: hint.to_string(),
+            until: None,
+            wait: HINTED_FIRST_WAIT,
+        });
         true
+    }
+
+    /// After `addr` gave no session, with `status`, at `now`: if `addr` is the hint followed last
+    /// and says that it cannot serve yet (`UNAVAILABLE` with a retry hint, not the refusal of a
+    /// controller that does not lead: a leader whose index is not ready just after it took over),
+    /// it is dialed again next, after the wait returned. The waits start at [`HINTED_FIRST_WAIT`]
+    /// and double, within its retry hint from its first such answer, at most
+    /// [`HINTED_RETRY_MAX`]; then (`None`) the round goes on, as for any other answer.
+    pub fn retry_hinted(
+        &mut self,
+        addr: &str,
+        status: &tonic::Status,
+        now: Instant,
+    ) -> Option<Duration> {
+        let h = self.hinted.as_mut().filter(|h| h.addr == addr)?;
+        let md = status.metadata();
+        if status.code() != tonic::Code::Unavailable || md.get(NOT_LEADER).is_some() {
+            return None;
+        }
+        let hint = md
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .map(Duration::from_millis)?;
+        let until = *h.until.get_or_insert(now + hint.min(HINTED_RETRY_MAX));
+        let wait = h.wait;
+        if now + wait > until {
+            return None;
+        }
+        h.wait = wait.saturating_mul(2);
+        self.queue.push_front(h.addr.clone());
+        Some(wait)
     }
 }
 
