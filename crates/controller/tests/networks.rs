@@ -313,7 +313,7 @@ async fn nodes_get_their_networks() {
         .await
         .unwrap();
     let mut stream = common::sync(&mut c).await.unwrap();
-    let set = stream.message().await.unwrap().unwrap();
+    let mut set = stream.message().await.unwrap().unwrap();
     assert!(!set.networks_unavailable);
     // Its instance, without what only its guest needs.
     assert_eq!(set.instances_json.len(), 1);
@@ -395,7 +395,6 @@ async fn nodes_get_their_networks() {
     // By then its interfaces have addresses: none of the allocations reach the node. The address
     // can be made before the stream opens (a slow runner): then the comparison has it already,
     // and no change comes after it.
-    let mut set = set;
     let egress = loop {
         let got: NodeNetworks = serde_json::from_slice(&set.networks_json).unwrap();
         assert!(got.networks.iter().all(|x| x.status.allocations.is_empty()));
