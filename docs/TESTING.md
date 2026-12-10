@@ -20,6 +20,13 @@ process-wide lock in a test program does not hold. The same file ends a test sti
 10 minutes (`slow-timeout`; the slowest takes about 90 s on CI): it fails as `TIMEOUT`, so a hang
 fails the run instead of holding it for hours.
 
+The TPM tests need the software TPM (`out=$(scripts/swtpm.sh start) && eval "$out"` sets
+`TORNGAT_TEST_TCTI`). Without it, a TPM test prints "skipping TPM test" and passes on a developer
+machine, but it fails when `TORNGAT_REQUIRE_TPM=1` or `CI` is set, so a run that lost the TPM cannot
+go green. CI and `scripts/ci-local.sh` set `TORNGAT_REQUIRE_TPM=1`; `scripts/test-ci-workflow.sh`
+checks that they do. The rule is one file, `crates/agent/tests/support/tpm_env.rs`, included by
+each TPM test program.
+
 A test that needs an address before something listens there (a member's recorded peer address, a
 port given to the real program) does not pick a port and let it go: another test can take it in
 between. It keeps a socket bound there with `SO_REUSEADDR` that does not listen (`free()` in
@@ -69,8 +76,11 @@ understood, a changed meaning, a call removed, a change of `API_VERSION`), raise
 `torngat_proto::CONTROL_PROTOCOL` (and the oldest number to the one before it). A change of the
 meaning of a field of those JSON forms raises it too. A change that a peer of the current number
 skips safely (a new `Sync` kind, which a node declares; a new call with a stated fallback on
-`UNIMPLEMENTED`) does not. The rule is in the header of `control.proto`; no test
-enforces it yet. The tests of the rule use numbers injected in tests
+`UNIMPLEMENTED`) does not. The rule is in the header of `control.proto`. A test enforces that a
+decision was made (`crates/proto/tests/protocol_number.rs`): every PR that changes `control.proto`
+appends one line to `crates/proto/proto/control.proto.hashes` (the number, the file's SHA-256, and
+"number raised: …" or "same number: …" with the reason); the test prints the line to add. It does
+not judge the reason, and does not see the JSON forms. The tests of the rule use numbers injected in tests
 (`Controller::with_control_protocol`): a cluster of one build cannot produce a refusal.
 
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a

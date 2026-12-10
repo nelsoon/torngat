@@ -1,0 +1,5 @@
+# SHA-256 of control.proto, one line per change of that file, newest last:
+#   <control protocol number> <sha256 of the file> <reason>
+# The reason starts with "number raised:" or "same number:" and says why a peer of the current
+# number reads the change safely. Checked by crates/proto/tests/protocol_number.rs.
+1 c601f527b412bf7ce08ab3fc009611000c2b3544d9ff44313ba50a5d6bdbd6a0 number raised: the number introduced (7c, #358)

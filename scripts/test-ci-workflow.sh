@@ -9,6 +9,7 @@
 #    and the system packages, not the runner image version; every action is pinned to a full SHA;
 #  - a pull request's older run is cancelled, never a run on main;
 #  - the commands the jobs run are the ones of scripts/ci-local.sh, each once.
+#  - the paths of the risk gate in test-integrity.yml are the "Gate paths:" that CLAUDE.md lists.
 # Each check is also run against a mutated copy of the workflow (or of ci-local.sh or
 # .config/nextest.toml), which must fail it.
 # Needs python3 with PyYAML (python3-yaml). Usage: scripts/test-ci-workflow.sh
@@ -120,6 +121,8 @@ m = re.fullmatch(r'out=\$\(scripts/swtpm\.sh start\) && eval "\$out" && cargo ne
                  nxl[0]) if len(nxl) == 1 else None
 # `eval "$(scripts/swtpm.sh start)"` returns 0 when the start fails (eval of ""), and the TPM tests skip and pass.
 bad("test: the swtpm start is not eval \"$(...)\" (a failed start would pass)", len(nxl) == 1 and 'eval "$(' not in nxl[0])
+bad("test: the job sets TORNGAT_REQUIRE_TPM to 1 for its steps (a TPM test must fail, not skip, without a TPM)",
+    str(tj.get("env", {}).get("TORNGAT_REQUIRE_TPM")) == "1" and not any("TORNGAT_REQUIRE_TPM" in s.get("env", {}) for s in steps("test")))
 bad("test: the nextest line is the workspace, all features, locked and --partition hash:${{ matrix.shard }}/N, with no filter and no --no-run", m is not None)
 bad("test: the shards are 1 to N with no gap, N being the denominator",
     m is not None and isinstance(shards, list) and shards == list(range(1, int(m.group(1)) + 1)) and len(shards) >= 2)
@@ -241,6 +244,9 @@ lt = open(localp).read().splitlines()
 bad("ci-local.sh: the swtpm start is `out=$(scripts/swtpm.sh start)` then `eval \"$out\"`, never eval \"$(...)\"",
     "out=$(scripts/swtpm.sh start)" in lt and lt.index("out=$(scripts/swtpm.sh start)") + 1 < len(lt)
     and lt[lt.index("out=$(scripts/swtpm.sh start)") + 1] == 'eval "$out"' and not any('eval "$(' in l for l in lt))
+bad("ci-local.sh: `export TORNGAT_REQUIRE_TPM=1` before the swtpm start (a TPM test must fail, not skip)",
+    "export TORNGAT_REQUIRE_TPM=1" in lt and "out=$(scripts/swtpm.sh start)" in lt
+    and lt.index("export TORNGAT_REQUIRE_TPM=1") < lt.index("out=$(scripts/swtpm.sh start)"))
 bad("ci-local.sh has the script tests, fmt, clippy twice, nextest and the doc tests", len(local) >= 17)
 for line in out:
     print(line)
@@ -339,6 +345,10 @@ mutant 'a skipped --no-run build in save' 'no step of a job that check needs' 's
 # The swtpm start whose failure must fail the step:
 mutant 'the old eval "$(...)" start on the test line' 'test: the swtpm start is not eval' 's|out=\$(scripts/swtpm.sh start) \&\& eval "\$out"|eval "$(scripts/swtpm.sh start)"|'
 mutant 'the old eval "$(...)" start in ci-local.sh' 'ci-local.sh: the swtpm start' '/^out=\$(scripts\/swtpm.sh start)$/d; s|^eval "\$out"$|eval "$(scripts/swtpm.sh start)"|' "$loc"
+# A TPM test must fail, not skip, without a TPM:
+mutant 'TORNGAT_REQUIRE_TPM removed from the test job' 'test: the job sets TORNGAT_REQUIRE_TPM' '/^      TORNGAT_REQUIRE_TPM: "1"$/d'
+mutant 'TORNGAT_REQUIRE_TPM set to 0 on the test job' 'test: the job sets TORNGAT_REQUIRE_TPM' 's|^      TORNGAT_REQUIRE_TPM: "1"$|      TORNGAT_REQUIRE_TPM: "0"|'
+mutant 'TORNGAT_REQUIRE_TPM removed from ci-local.sh' 'ci-local.sh: `export TORNGAT_REQUIRE_TPM=1`' '/^export TORNGAT_REQUIRE_TPM=1$/d' "$loc"
 # The partitions:
 mutant 'a shard dropped from the list' 'test: the shards are 1 to N' 's/shard: \[1, 2, 3\]/shard: [1, 3]/'
 mutant 'a gap in the shards' 'test: the shards are 1 to N' 's/shard: \[1, 2, 3\]/shard: [1, 3, 4]/'
@@ -376,6 +386,46 @@ mutant 'a grep filter on a script line in ci.yml' 'no command line in ci.yml has
 mutant 'a command run twice' 'scripts, lint and test run the commands' 's|^      - run: scripts/test-boot-check.sh$|&\n      - run: scripts/test-boot-check.sh|'
 mutant 'a command in the wrong job' 'scripts, lint and test run the commands' '/^      - run: cargo fmt --all --check$/d; s|^      - run: cargo test --workspace --all-features --locked --doc$|&\n      - run: cargo fmt --all --check|'
 mutant 'apt in the scripts job' 'scripts: no cache, no apt, no nextest' 's|^      - run: scripts/test-push-guard.sh$|      - run: sudo apt-get update\n&|'
+
+# The paths of the risk gate (.github/workflows/test-integrity.yml) and the High paths that CLAUDE.md
+# lists ("Gate paths:") are the same set; one line "fail<TAB>label" when they differ.
+gate_paths() { # gate_paths TEST-INTEGRITY-YML CLAUDE-MD
+  python3 -I - "$1" "$2" <<'PY'
+import re, sys
+ti, cm = open(sys.argv[1]).read(), open(sys.argv[2]).read()
+g = re.findall(r"grep -zE '\^\((.*)\)' \|", ti)
+c = re.search(r"^ *Gate paths:((?:.*\n)*?)(?:\s*\n|\Z)", cm, re.M)
+if len(g) != 1 or not c:
+    print("fail\tthe risk-gate path pattern or the CLAUDE.md 'Gate paths:' list is not found")
+    sys.exit()
+gate = set()
+for alt in re.split(r"\|(?![^()]*\))", g[0]):
+    m = re.fullmatch(r"(crates)/\(([\w|]+)\)/", alt)
+    gate.update([f"crates/{x}/" for x in m.group(2).split("|")] if m else [alt.replace("\\.", ".").removesuffix("$")])
+doc = set(re.findall(r"`([^`]+)`", c.group(1)))
+if gate != doc:
+    print("fail\tthe risk-gate paths and the CLAUDE.md Gate paths differ: only in the gate: %s; only in CLAUDE.md: %s"
+          % (sorted(gate - doc), sorted(doc - gate)))
+PY
+}
+ti=.github/workflows/test-integrity.yml
+got=$(gate_paths "$ti" CLAUDE.md) || got="Python stopped"
+report "" "$got" "the risk-gate paths equal the CLAUDE.md Gate paths"
+gate_mutant() { # gate_mutant LABEL SED-SCRIPT FILE: caught when gate_paths reports a difference
+  local m="$tmp/g.txt" got=caught r
+  sed -e "$2" "$3" >"$m"
+  if cmp -s "$m" "$3"; then got="unchanged: the mutation does not apply"
+  elif [ "$3" = "$ti" ]; then r=$(gate_paths "$m" CLAUDE.md 2>&1) || r="Python stopped"
+  else r=$(gate_paths "$ti" "$m" 2>&1) || r="Python stopped"
+  fi
+  if [ "$got" = caught ] && ! grep -Fq "$(printf 'fail\t')the risk-gate paths and the CLAUDE.md Gate paths differ" <<<"$r"; then got="not caught: ${r:-nothing reported}"; fi
+  report caught "$got" "mutant caught: $1"
+}
+gate_mutant 'a path dropped from the gate' 's/|\\\.config\///' "$ti"
+gate_mutant 'a crates path dropped from the gate' 's/(keys|pki|attest|proto)/(keys|pki|attest)/' "$ti"
+gate_mutant 'a path dropped from CLAUDE.md' 's/`\.config\/`, //' CLAUDE.md
+gate_mutant 'a crates path dropped from CLAUDE.md' 's/`crates\/pki\/`, //' CLAUDE.md
+gate_mutant 'a path only in CLAUDE.md' 's/`api\/`, /`api\/`, `docs\/`, /' CLAUDE.md
 
 echo "ci-workflow: $passes passed, $fails failed"
 ((fails == 0))

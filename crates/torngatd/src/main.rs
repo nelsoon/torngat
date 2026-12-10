@@ -3324,6 +3324,11 @@ async fn main_async() -> Res<()> {
     }
 }
 
+/// The rule for a TPM test without a software TPM, shared with the other TPM test programs.
+#[cfg(test)]
+#[path = "../../agent/tests/support/tpm_env.rs"]
+mod tpm_env;
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -3423,13 +3428,8 @@ mod tests {
             use torngat_controller::{CertSlot, JoinService, Stop, keys};
             use torngat_store::testnet::TestNet;
             use torngat_store::{Node, Precondition, Store, default_config};
-            let (Ok(tcti), Ok(ek_ca)) = (
-                std::env::var("TORNGAT_TEST_TCTI"),
-                std::env::var("TORNGAT_TEST_EK_CA"),
-            ) else {
-                eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
-                return None;
-            };
+            let tcti = crate::tpm_env::tcti_or_skip()?;
+            let ek_ca = std::env::var("TORNGAT_TEST_EK_CA").expect("TORNGAT_TEST_EK_CA");
             let dir = tempfile::tempdir().unwrap();
             let net = TestNet::default();
             let store = Store::open(
