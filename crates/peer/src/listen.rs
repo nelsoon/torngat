@@ -7,8 +7,8 @@
 //! removed record, while its roster allows it: [`crate::Wired::controller_listener`]), and only
 //! while fewer than [`Limits::handshakes`] handshakes are in progress (more connections are closed
 //! at once), each within [`Limits::handshake_timeout`]; former addresses share those places.
-//! Connections done and not yet taken by the server count as in progress. After TLS, a connection is kept only while its member (by its certificate's name)
-//! has fewer than [`Limits::connections_per_member`] connections and the listener fewer than
+//! Connections done and not yet taken by the server count as in progress. After TLS, a connection
+//! is kept only while its member (by its certificate's name) has fewer than [`Limits::connections_per_member`] connections and the listener fewer than
 //! [`Limits::connections`]; its places go when it closes.
 //!
 //! The address filter stops strangers that are not on the path to a member: a host on the same

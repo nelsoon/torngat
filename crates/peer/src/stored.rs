@@ -7,7 +7,8 @@
 //! seen by the gate only once this replica has applied it, and a member removed since still looks
 //! like one until then (see [`crate::members`]).
 //!
-//! A task keeps a copy: it watches the records' prefix, and reads them all again at its start, at
+//! A task keeps a copy: it watches `platform/raft` (the records, the pins and the recovery record),
+//! and reads them all again at its start, at
 //! each change and whenever the watch lagged (a snapshot installed included). A read follows the
 //! change it is woken by, so the copy is never older than the last change it was woken for once
 //! that read is done; between a change's apply and that read, the copy is the one before it.
@@ -223,7 +224,7 @@ pub const CATCH_UP: Duration = Duration::from_secs(2);
 /// can make this replica read (ten views a second at most, whether or not it waits for them).
 pub const MIN_REFRESH: Duration = Duration::from_millis(100);
 
-/// How this replica's records are read: the rows under the records' prefix and the applied index
+/// How this replica's records are read: the rows under `platform/raft` and the applied index
 /// of their view, or why not.
 pub(crate) type Read =
     Arc<dyn Fn() -> Result<(torngat_store::Rows, Option<u64>), String> + Send + Sync>;
@@ -287,7 +288,7 @@ impl StoredRoster {
     /// Keeps this roster (made before its store: the store's Raft network needs it) by a task on
     /// the current runtime from `store`'s records. Until then it answers `None`.
     pub fn follow(self: &Arc<Self>, store: Store) {
-        // The records and the pins: both are under the members' prefix.
+        // The records, the pins and the recovery record: all under `platform/raft`.
         let watch = torngat_members::raft_prefix().map(|p| store.watch(p));
         if let Ok(watch) = watch {
             let read = Self::local_read(store.clone());
@@ -316,7 +317,7 @@ impl StoredRoster {
         })
     }
 
-    /// The read of `store`'s records, pins and recovery record (all under the members' prefix) as
+    /// The read of `store`'s records, pins and recovery record (all under `platform/raft`) as
     /// this replica applied them, in one view.
     pub(crate) fn local_read(store: Store) -> Read {
         Arc::new(move || {
