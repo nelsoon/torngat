@@ -116,8 +116,10 @@ bad("test: fail-fast is false (one run shows every failing partition)", tj.get("
 bad("test: the matrix is one list `shard` and nothing else", list(tj.get("strategy", {}).get("matrix", {})) == ["shard"])
 nxl = [r for r in runs("test") if "cargo nextest run" in r]
 bad("test: exactly one nextest line", len(nxl) == 1)
-m = re.fullmatch(r'eval "\$\(scripts/swtpm\.sh start\)" && cargo nextest run --workspace --all-features --locked --partition hash:\$\{\{ matrix\.shard \}\}/(\d+)',
+m = re.fullmatch(r'out=\$\(scripts/swtpm\.sh start\) && eval "\$out" && cargo nextest run --workspace --all-features --locked --partition hash:\$\{\{ matrix\.shard \}\}/(\d+)',
                  nxl[0]) if len(nxl) == 1 else None
+# `eval "$(scripts/swtpm.sh start)"` returns 0 when the start fails (eval of ""), and the TPM tests skip and pass.
+bad("test: the swtpm start is not eval \"$(...)\" (a failed start would pass)", len(nxl) == 1 and 'eval "$(' not in nxl[0])
 bad("test: the nextest line is the workspace, all features, locked and --partition hash:${{ matrix.shard }}/N, with no filter and no --no-run", m is not None)
 bad("test: the shards are 1 to N with no gap, N being the denominator",
     m is not None and isinstance(shards, list) and shards == list(range(1, int(m.group(1)) + 1)) and len(shards) >= 2)
@@ -215,7 +217,7 @@ bad("concurrency: cancel-in-progress only for a pull request",
 # --- The commands are ci-local.sh's, each once ---------------------------------------------------
 def norm(c, local=False):
     c = c.strip()
-    c = re.sub(r'^eval "\$\(scripts/swtpm\.sh start\)" && ', "", c)
+    c = re.sub(r'^out=\$\(scripts/swtpm\.sh start\) && eval "\$out" && ', "", c)
     c = re.sub(r" --partition hash:.*$", "", c)
     # Only ci-local.sh may filter a command's output: in ci.yml a pipe would give the step the
     # status of the last command (the default shell has no pipefail), and a failure would pass.
@@ -235,6 +237,10 @@ for n in ("scripts", "lint", "test"):
 for n in ("scripts", "lint", "test", "save"):
     bad("no command line in ci.yml has a pipe (the step would take the status of the last command)",
         not any("|" in r for r in runs(n) if is_cmd(norm(r))))
+lt = open(localp).read().splitlines()
+bad("ci-local.sh: the swtpm start is `out=$(scripts/swtpm.sh start)` then `eval \"$out\"`, never eval \"$(...)\"",
+    "out=$(scripts/swtpm.sh start)" in lt and lt.index("out=$(scripts/swtpm.sh start)") + 1 < len(lt)
+    and lt[lt.index("out=$(scripts/swtpm.sh start)") + 1] == 'eval "$out"' and not any('eval "$(' in l for l in lt))
 bad("ci-local.sh has the script tests, fmt, clippy twice, nextest and the doc tests", len(local) >= 17)
 for line in out:
     print(line)
@@ -326,10 +332,13 @@ mutant 'continue-on-error on test' 'no job or step continues on error' "${in_tes
 mutant 'a condition on lint' 'a job that check needs has no condition' "${in_lint}"'s|^    runs-on: ubuntu-26.04$|&\n    if: github.event_name != '"'"'schedule'"'"'|'
 mutant 'a matrix exclude' 'a job that check needs has no matrix include or exclude' 's|^        shard: \[1, 2, 3\]$|&\n        exclude:\n          - shard: 2|'
 mutant 'fail-fast left on' 'test: fail-fast is false' '/^      fail-fast: false$/d'
-mutant 'a skipped nextest step in test' 'no step of a job that check needs' 's|^      - run: eval |      - if: false\n        run: eval |'
+mutant 'a skipped nextest step in test' 'no step of a job that check needs' 's|^      - run: out=|      - if: false\n        run: out=|'
 mutant 'skipped doc tests in lint' 'no step of a job that check needs' 's|^      - run: cargo test --workspace --all-features --locked --doc$|      - if: false\n        run: cargo test --workspace --all-features --locked --doc|'
 mutant 'a schedule-only script step' 'no step of a job that check needs' "s|^      - run: scripts/test-push-guard.sh\$|      - if: github.event_name == 'schedule'\n        run: scripts/test-push-guard.sh|"
 mutant 'a skipped --no-run build in save' 'no step of a job that check needs' 's|^      - run: cargo nextest run --workspace --all-features --locked --no-run$|      - if: false\n        run: cargo nextest run --workspace --all-features --locked --no-run|'
+# The swtpm start whose failure must fail the step:
+mutant 'the old eval "$(...)" start on the test line' 'test: the swtpm start is not eval' 's|out=\$(scripts/swtpm.sh start) \&\& eval "\$out"|eval "$(scripts/swtpm.sh start)"|'
+mutant 'the old eval "$(...)" start in ci-local.sh' 'ci-local.sh: the swtpm start' '/^out=\$(scripts\/swtpm.sh start)$/d; s|^eval "\$out"$|eval "$(scripts/swtpm.sh start)"|' "$loc"
 # The partitions:
 mutant 'a shard dropped from the list' 'test: the shards are 1 to N' 's/shard: \[1, 2, 3\]/shard: [1, 3]/'
 mutant 'a gap in the shards' 'test: the shards are 1 to N' 's/shard: \[1, 2, 3\]/shard: [1, 3, 4]/'

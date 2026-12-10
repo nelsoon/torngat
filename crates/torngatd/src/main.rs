@@ -3401,7 +3401,7 @@ mod tests {
     static TPM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// A controller whose cluster requires TPMs, with one join token, for `torngatd join` with a
-    /// software TPM (`eval "$(scripts/swtpm.sh start)"`).
+    /// software TPM (`out=$(scripts/swtpm.sh start) && eval "$out"`).
     #[cfg(feature = "tpm")]
     struct TpmCluster {
         dir: tempfile::TempDir,
