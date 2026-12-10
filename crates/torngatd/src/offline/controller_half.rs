@@ -439,6 +439,13 @@ mod tests {
             "platform_key_path",
             "remove_if_any",
             "replace_private",
+            // `init` and `restore` (S1-7b).
+            "fresh_controller",
+            "set_up_controller",
+            "open_store",
+            "open_store_unled",
+            "store_uid",
+            "check_admin_keys",
         ] {
             assert_eq!(prints(body(main, f)), None, "main.rs: {f}");
         }
@@ -448,9 +455,78 @@ mod tests {
             "role_holders_in",
             "set_roles",
             "without_renewal_token",
+            // `restore` (S1-7b).
+            "restore_half",
+            "decode",
+            "check_in_place",
+            "identity_in_place",
+            "record_of_key",
+            "ca_held",
+            "keys_in_place",
+            "old_controllers",
+            "old_controllers_note",
+            "check",
+            "fill",
+            "standby_lines",
+            "controller_lines",
         ] {
             assert_eq!(prints(body(backup, f)), None, "backup.rs: {f}");
         }
+    }
+
+    /// B2 (#144 step 1, S1-7b): a backup larger than a frame crosses whole, after the code, in
+    /// frames of at most 64 KiB; one whose end does not count the bytes that crossed is refused as
+    /// a damaged backup, and one whose node half is gone before its end is refused too.
+    #[test]
+    fn a_backup_crosses_in_frames_whole_or_not_at_all() {
+        use super::*;
+        use torngat_local::frame::MAX_FRAME;
+        let backup: Vec<u8> = (0..3 * MAX_FRAME + 7).map(|i| (i % 251) as u8).collect();
+        let half = |write: &dyn Fn(&mut std::io::PipeWriter)| {
+            let (r, mut w) = std::io::pipe().unwrap();
+            let inbox = Inbox::spawn(r, false);
+            write(&mut w);
+            drop(w);
+            let mut out = Vec::new();
+            let mut half = Half {
+                inbox,
+                out: &mut out,
+            };
+            let got = half.backup().map(|(_, b)| b);
+            // It asked for them first.
+            assert!(out.starts_with(b"m"));
+            got
+        };
+        let code = RecoveryCode::generate().unwrap();
+        let whole = half(&|w| {
+            wire::send_code(w, &code).unwrap();
+            wire::send_blob(w, &backup).unwrap();
+        });
+        assert!(whole.unwrap() == backup, "not whole");
+        let short = half(&|w| {
+            wire::send_code(w, &code).unwrap();
+            for part in backup[..2 * MAX_FRAME].chunks(MAX_FRAME) {
+                w.write_all(&[b'b']).unwrap();
+                w.write_all(&(part.len() as u32).to_be_bytes()).unwrap();
+                w.write_all(part).unwrap();
+            }
+            wire::send(
+                w,
+                &ToHalf::BlobEnd {
+                    len: backup.len() as u64,
+                },
+            )
+            .unwrap();
+        });
+        let e = short.unwrap_err().to_string();
+        assert!(e.contains("did not cross whole"), "{e}");
+        let cut = half(&|w| {
+            wire::send_code(w, &code).unwrap();
+            // A frame of 4 bytes, cut after 2.
+            w.write_all(&[b'b', 0, 0, 0, 4, 1, 2]).unwrap();
+        });
+        let e = cut.unwrap_err().to_string();
+        assert!(e.contains("node half is gone"), "{e}");
     }
 
     /// N1: the controller half refuses to run as root before it reads anything (the first thing
