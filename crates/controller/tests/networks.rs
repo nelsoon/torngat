@@ -313,7 +313,7 @@ async fn nodes_get_their_networks() {
         .await
         .unwrap();
     let mut stream = common::sync(&mut c).await.unwrap();
-    let set = stream.message().await.unwrap().unwrap();
+    let mut set = stream.message().await.unwrap().unwrap();
     assert!(!set.networks_unavailable);
     // Its instance, without what only its guest needs.
     assert_eq!(set.instances_json.len(), 1);
@@ -392,9 +392,10 @@ async fn nodes_get_their_networks() {
     );
 
     // Its instance is on a private network: the node gets an address on the egress network.
-    // By then its interfaces have addresses: none of the allocations reach the node.
+    // By then its interfaces have addresses: none of the allocations reach the node. The address
+    // can be made before the stream opens (a slow runner): then the comparison has it already,
+    // and no change comes after it.
     let egress = loop {
-        let set = stream.message().await.unwrap().unwrap();
         let got: NodeNetworks = serde_json::from_slice(&set.networks_json).unwrap();
         assert!(got.networks.iter().all(|x| x.status.allocations.is_empty()));
         assert!(
@@ -405,6 +406,11 @@ async fn nodes_get_their_networks() {
         if let Some(e) = got.egress {
             break e;
         }
+        set = tokio::time::timeout(Duration::from_secs(20), stream.message())
+            .await
+            .expect("the node's egress address within 20 s")
+            .unwrap()
+            .unwrap();
     };
     let lan: Network = read(&e, keys::network(&p, &n("lan")).unwrap())
         .await
@@ -428,4 +434,17 @@ async fn nodes_get_their_networks() {
         out.status.allocations.is_empty()
     })
     .await;
+    // Released after the stream opened, whatever the runner's speed: the open stream is sent a
+    // set without it (the push path, which the address above may not have taken).
+    loop {
+        set = tokio::time::timeout(Duration::from_secs(20), stream.message())
+            .await
+            .expect("a set without the node's egress address within 20 s")
+            .unwrap()
+            .unwrap();
+        let got: NodeNetworks = serde_json::from_slice(&set.networks_json).unwrap();
+        if got.egress.is_none() {
+            break;
+        }
+    }
 }
