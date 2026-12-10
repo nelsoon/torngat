@@ -189,6 +189,32 @@ known_hash() {
 }
 known_hash
 
+# The order the settings are written in is no change: a runner image that writes /etc/gitconfig in
+# another order must not make every path new. A changed value still does. The expected hash is a
+# known answer for the sorted settings (key and value lines, C locale), added to the one above.
+settings_order() {
+  local d=$T/so r1 r2 r3
+  rm -rf "$d" && mkdir "$d" && cd "$d" && g init -q -b main
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+  echo a >a.txt && g add -A && g commit -q -m one
+  g config filter.lfs.smudge 'git-lfs smudge' && g config filter.lfs.clean 'git-lfs clean' && g config core.eol lf
+  "$S" save >/dev/null
+  r1=$(tr '\0' '\n' <target/ci-mtimes | sed -n 's/^inputs //p')
+  g config --unset-all filter.lfs.smudge && g config --unset-all filter.lfs.clean && g config --unset core.eol
+  g config core.eol lf && g config filter.lfs.clean 'git-lfs clean' && g config filter.lfs.smudge 'git-lfs smudge'
+  "$S" save >/dev/null
+  r2=$(tr '\0' '\n' <target/ci-mtimes | sed -n 's/^inputs //p')
+  g config filter.lfs.smudge 'git-lfs smudge2'
+  "$S" save >/dev/null
+  r3=$(tr '\0' '\n' <target/ci-mtimes | sed -n 's/^inputs //p')
+  unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM
+  report 0df3eba885f1de669fda2d9bdfe0563d74234306df61c6c635fa3d3e52a1bb43 "$r1" "the inputs hash of unsorted settings is the known one of the sorted ones"
+  report "$r1" "$r2" "the same settings in another order: the same inputs hash"
+  [[ $r3 != "$r1" ]] && r=moved || r=same
+  report moved "$r" "a changed setting value: another inputs hash"
+}
+settings_order
+
 race() { # the checkout is older than the manifest (a main run saved between checkout and restore)
   checkout "$O" "$c2" "$T/cache1.tar"
   local now
@@ -358,6 +384,7 @@ mutant 'the settings left out of the inputs' inputs '/git config --get-regexp/d'
 mutant 'every setting printed, a token too' diagnostics 's/--show-origin --get-regexp "\$settings"/--show-origin --list/'
 mutant 'the parts not printed' diagnostics '/^  parts$/d'
 mutant 'the parts all hash the same file' diagnostics 's/<"\$tmp\/\$f"/<"$tmp\/inputs"/'
+mutant 'the settings not sorted' settings_order 's/ | sort >"\$tmp\/config"/ >"$tmp\/config"/'
 mutant 'the inputs hash changed' known_hash 's/printf .\\0config\\0./printf "\\0config\\0\\n"/'
 mutant 'a retargeted symlink in a crate kept' link_cargo 's/if \[\[ \$saved != "\$inputs" \]\]; then/if false; then/'
 mutant 'deleted recorded paths not marked' run2 '/|| mark "\$p"; done$/d'

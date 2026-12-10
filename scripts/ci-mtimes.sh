@@ -56,7 +56,8 @@ attributes=$(git rev-parse --git-path info/attributes)
 settings='^(core\.(autocrlf|eol)|filter\.)'
 : >"$tmp/attr"
 [[ ! -e $attributes ]] || cat -- "$attributes" >"$tmp/attr"
-git config --get-regexp "$settings" >"$tmp/config" || (($? == 1)) # 1: none set
+# Sorted: runner images write /etc/gitconfig in different orders, which is no change of setting.
+{ git config --get-regexp "$settings" || (($? == 1)); } | sort >"$tmp/config" # 1: none set
 {
   cat -- "$tmp/inputs"
   printf '\0attributes\0'
