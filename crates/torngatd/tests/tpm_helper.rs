@@ -1,8 +1,12 @@
 //! The node key through `torngatd tpm-helper`, against a real (software) TPM. Skipped unless
-//! `TORNGAT_TEST_TCTI` is set (`out=$(scripts/swtpm.sh start) && eval "$out"`).
+//! `TORNGAT_TEST_TCTI` is set (`out=$(scripts/swtpm.sh start) && eval "$out"`); fails instead
+//! where `TORNGAT_REQUIRE_TPM=1` or `CI` is set.
 
 #![cfg(feature = "tpm")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[path = "../../agent/tests/support/tpm_env.rs"]
+mod tpm_env;
 
 use std::path::Path;
 
@@ -11,8 +15,7 @@ use torngat_agent::tpm_helper::TpmHelper;
 
 #[test]
 fn the_helper_signs_with_the_node_key() {
-    let Ok(tcti) = std::env::var("TORNGAT_TEST_TCTI") else {
-        eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
+    let Some(tcti) = tpm_env::tcti_or_skip() else {
         return;
     };
     let (key, blob) = TpmKey::create(&tcti).unwrap();
