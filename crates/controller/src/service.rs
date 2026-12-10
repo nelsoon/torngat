@@ -151,6 +151,8 @@ struct Report {
     controller_keys: Option<torngat_api::node::ControllerKeys>,
     #[serde(default)]
     runs_controller: Option<bool>,
+    #[serde(default)]
+    controller_refusal: Option<String>,
     // decides-nothing: begin
     #[serde(default)]
     host: Option<Box<serde_json::value::RawValue>>,
@@ -180,6 +182,8 @@ impl Report {
             controller_keys: self.controller_keys,
             // Untrusted too: only lets the leader try to make this node's member a voter.
             runs_controller: self.runs_controller,
+            // Untrusted too, validated with the rest: shown, acted on by nothing.
+            controller_refusal: self.controller_refusal,
             // decides-nothing: begin
             host: None,
         };

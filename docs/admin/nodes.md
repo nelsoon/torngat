@@ -250,7 +250,8 @@ Its files are in `/var/lib/torngat-controller`; the agent never opens them.
 - Restart the controller program alone with `systemctl restart torngat-controller`. Restarting `torngatd` does not
   restart it.
 - Before a command that works on the store with the controller stopped (`member reset`, `recover-store`, `restore` in
-  place, `new-recovery-code`, `set-admin-key`), stop both: `systemctl stop torngatd torngat-controller`.
+  place, `new-recovery-code`, `set-admin-key`), stop both: `systemctl stop torngatd torngat-controller`. Run them, and
+  `init`, as root: each does its work in `/var/lib/torngat-controller` as the user `torngat-controller` by itself.
 - Logs: `journalctl -u torngatd -u torngat-controller`.
 - When the node's membership ends, the agent stops the controller program and has its directory emptied by
   `torngat-controller-wipe.service`, as the controller's user. The controller program keeps its own copy of the
@@ -482,6 +483,12 @@ roles can be stored without the membership they ask for. The call is then refuse
   `active`, no address can be used). Take the role away, or set the roles again once the reason is gone.
 - "node … holds the role, but its member record … is being removed": the role was taken away by another change in the
   meantime. Wait until the membership is removed, then set the roles again.
+
+If `status.controller_refusal` shows on a node, its controller program refuses to start: `recovery_cut_short` says a
+`torngatd recover-store` was cut short ([A recovery cut short](backup.md#a-recovery-cut-short)). It is what the node
+reports, a hint, and nothing acts on it: before you run `recover-store`, check on the node that
+`/var/lib/torngat-controller/recover.json` exists, or that `journalctl -u torngat-controller` has the line
+`... was cut short on this node`.
 
 If `status.member_error` shows on the nodes, a membership record cannot be read (written by another version, or
 damaged): no node's membership can be told, and no member can be added until it is repaired.

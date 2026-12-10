@@ -154,15 +154,36 @@ impl State {
 /// as such whatever its membership): [`at_start`] tells what that one does, once the membership is
 /// known.
 pub(crate) fn refuse_if_cut_short(data: &Path) -> Res<()> {
-    let raw = match std::fs::read(data.join(STATE_FILE)) {
+    match cut_short(data)? {
+        Some(why) => Err(why.into()),
+        None => Ok(()),
+    }
+}
+
+/// Why a recovery cut short refuses on `data` (`recover.json` read, of any phase but `void`, or
+/// not a state this release reads): `None` without one. A file that cannot be read is an error of
+/// its own (it refuses too, but is not known to be a recovery cut short).
+pub(crate) fn cut_short(data: &Path) -> Res<Option<String>> {
+    let path = data.join(STATE_FILE);
+    let raw = match std::fs::read(&path) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return refuse_if_cut(data),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
     };
     match serde_json::from_slice::<State>(&raw) {
-        Ok(State::Void { .. }) => Ok(()),
-        _ => refuse_if_cut(data),
+        Ok(State::Void { .. }) => Ok(None),
+        _ => Ok(Some(cut_text(&path))),
     }
+}
+
+/// The refusal of a recovery cut short, its state file at `path`.
+fn cut_text(path: &Path) -> String {
+    format!(
+        "{}: a recovery of the store (`torngatd recover-store`) was cut short on this node: run \
+         `torngatd recover-store` again, which finishes it, or throws its copy away if it was cut \
+         before its swap",
+        path.display()
+    )
 }
 
 /// Refuses while a recovery is under way on the controller's directory `data` (`recover.json`):
@@ -173,13 +194,7 @@ pub(crate) fn refuse_if_cut_short(data: &Path) -> Res<()> {
 pub(crate) fn refuse_if_cut(data: &Path) -> Res<()> {
     let path = data.join(STATE_FILE);
     match std::fs::symlink_metadata(&path) {
-        Ok(_) => Err(format!(
-            "{}: a recovery of the store (`torngatd recover-store`) was cut short on this node: \
-             run `torngatd recover-store` again, which finishes it, or throws its copy away if it \
-             was cut before its swap",
-            path.display()
-        )
-        .into()),
+        Ok(_) => Err(cut_text(&path).into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }

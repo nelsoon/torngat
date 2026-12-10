@@ -25,9 +25,8 @@
 //!   what an ended membership left in the directory, only with the program's own evidence that it
 //!   ended (or no copy, the program never ran there, and no store).
 //!
-//! What it does not do yet (S1-7b): `init` and `restore` still open its directory as root; the
-//! other offline commands do their work there in a controller half as its user
-//! ([`crate::offline`], S1-7a).
+//! The offline commands, `init` and `restore` included, do their work in its directory in a
+//! controller half as its user ([`crate::offline`], S1-7a and S1-7b): no root process opens it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -68,6 +67,19 @@ pub(crate) struct Args {
     /// gone.
     pub with_parent: bool,
 }
+
+/// The program's refusal to start while a recovery of the store was cut short: `torngatd` ends
+/// with [`crate::EXIT_RECOVERY_CUT_SHORT`] on it, which the agent relays in the node's status.
+#[derive(Debug)]
+pub(crate) struct CutShort(String);
+
+impl std::fmt::Display for CutShort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CutShort {}
 
 /// Refused as root: the controller program runs as its own user (N1).
 pub(crate) fn refuse_root() -> Res<()> {
@@ -554,7 +566,11 @@ pub(crate) async fn controller(a: Args) -> Res<()> {
     let _running = crate::hold_state(&a.data)?;
     // A recovery cut short refuses before anything else, the agent not asked (a controller that
     // stood down is told apart below, once its membership is known).
-    crate::recover::refuse_if_cut_short(&a.data)?;
+    // Its own exit status only for a state file read that says so; a file that cannot be read
+    // refuses too, with the status of any failure.
+    if let Some(why) = crate::recover::cut_short(&a.data)? {
+        return Err(CutShort(why).into());
+    }
     let Some((client, m)) = start(&a.data, &a.socket).await? else {
         tracing::info!("this node holds no membership: the controller program has nothing to run");
         return Ok(());
@@ -859,6 +875,33 @@ pub(crate) mod tests {
         for made in ["store", "pki", "keys", "member"] {
             assert!(!data.join(made).exists(), "{made}");
         }
+    }
+
+    /// #144 step 1, S1-7b (Q16 a): the program's refusal on a recovery cut short is the one error
+    /// `torngatd` ends with [`crate::EXIT_RECOVERY_CUT_SHORT`] on, whatever the state file holds
+    /// (a phase that refuses, or text that does not parse); any other failure ends with 1.
+    #[tokio::test]
+    async fn a_recovery_cut_short_ends_the_program_with_its_own_status() {
+        // A state file that cannot be read (here, a directory) refuses, with the status of any
+        // failure: it is not known to be a recovery cut short.
+        let dir = tempfile::tempdir().unwrap();
+        let (args, _fake) = against_fake(dir.path(), None).await;
+        crate::private_dir(&args.data).unwrap();
+        std::fs::create_dir(args.data.join("recover.json")).unwrap();
+        let e = controller(args).await.unwrap_err();
+        assert!(!e.is::<CutShort>(), "{e}");
+        assert_eq!(crate::exit_status(&*e), 1);
+        for state in [&br#"{"phase":"swap","version":1}"#[..], b"not json"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (args, _fake) = against_fake(dir.path(), None).await;
+            crate::private_dir(&args.data).unwrap();
+            std::fs::write(args.data.join("recover.json"), state).unwrap();
+            let e = controller(args).await.unwrap_err();
+            assert!(e.is::<CutShort>(), "{e}");
+            assert_eq!(crate::exit_status(&*e), crate::EXIT_RECOVERY_CUT_SHORT);
+        }
+        let other: Box<dyn std::error::Error + Send + Sync> = "the socket is gone".into();
+        assert_eq!(crate::exit_status(&*other), 1);
     }
 
     /// A recovery cut short (`recover.json`, of any phase but `void`) refuses before the agent

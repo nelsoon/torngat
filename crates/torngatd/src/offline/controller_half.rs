@@ -11,8 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use zeroize::Zeroizing;
 
+use torngat_keys::RecoveryCode;
+use torngat_pki::{Ca, TpmPolicy};
+
 use super::Talk;
-use super::wire::{self, Command, Done, Found, FromHalf, Incoming, ToHalf};
+use super::wire::{self, Command, Done, Found, FromHalf, Incoming, Init, KeyMade, SetUp, ToHalf};
+use crate::member::MemberConfig;
 use crate::{NodeConfig, Res};
 
 /// `torngatd controller-half`, on the controller's directory `data`.
@@ -33,41 +37,43 @@ pub(crate) async fn main(data: PathBuf) -> Res<()> {
 /// closes before it answered (`exit`), whatever it is doing; without `exit` (a half in a test's
 /// process) the next read fails instead.
 pub(crate) struct Inbox {
-    messages: std::sync::mpsc::Receiver<Res<ToHalf>>,
+    frames: std::sync::mpsc::Receiver<Incoming<ToHalf>>,
     answered: Arc<AtomicBool>,
 }
 
 impl Inbox {
     pub(crate) fn spawn(mut input: impl Read + Send + 'static, exit: bool) -> Self {
-        let (tx, messages) = std::sync::mpsc::channel();
+        let (tx, frames) = std::sync::mpsc::channel();
         let answered = Arc::new(AtomicBool::new(false));
         let done = answered.clone();
         std::thread::spawn(move || {
-            loop {
-                let m = match wire::read::<ToHalf>(&mut input) {
-                    Ok(Some(Incoming::Message(m))) => Ok(m),
-                    Ok(Some(Incoming::MadeCode(_))) => {
-                        Err("a frame a controller half never takes".into())
-                    }
-                    Ok(None) | Err(_) => break,
-                };
-                let bad = m.is_err();
-                if tx.send(m).is_err() || bad {
+            // A frame that does not read ends the input: what was taken before stays.
+            while let Ok(Some(f)) = wire::read::<ToHalf>(&mut input) {
+                if tx.send(f).is_err() {
                     return;
                 }
             }
+            drop(tx);
             if exit && !done.load(Ordering::SeqCst) {
                 std::process::exit(1);
             }
         });
-        Self { messages, answered }
+        Self { frames, answered }
+    }
+
+    /// The next frame.
+    fn frame(&self) -> Res<Incoming<ToHalf>> {
+        self.frames
+            .recv()
+            .map_err(|_| "the node half is gone: nothing more is done".into())
     }
 
     /// The next message.
     fn next(&self) -> Res<ToHalf> {
-        self.messages
-            .recv()
-            .map_err(|_| "the node half is gone: nothing more is done")?
+        match self.frame()? {
+            Incoming::Message(m) => Ok(m),
+            _ => Err("the node half sent a frame where a message was due: refused".into()),
+        }
     }
 }
 
@@ -80,6 +86,30 @@ struct Half<'a> {
 impl Half<'_> {
     fn send(&mut self, m: &FromHalf) -> Res<()> {
         wire::send(self.out, m)
+    }
+
+    /// Bytes the node half sends in [`wire::BLOB`] frames, whole: their end must count them, and
+    /// more than `max` bytes is refused (`what` names them).
+    fn blob(&mut self, max: usize, what: &str) -> Res<Vec<u8>> {
+        let mut bytes = Vec::new();
+        loop {
+            match self.inbox.frame()? {
+                Incoming::Blob(part) if bytes.len().saturating_add(part.len()) <= max => {
+                    bytes.extend_from_slice(&part);
+                }
+                Incoming::Blob(_) => return Err(format!("{what}: more than {max} bytes").into()),
+                Incoming::Message(ToHalf::BlobEnd { len }) if len == bytes.len() as u64 => {
+                    return Ok(bytes);
+                }
+                Incoming::Message(ToHalf::BlobEnd { .. }) => {
+                    return Err(format!(
+                        "{what} did not cross whole: it is refused, as damaged ones are"
+                    )
+                    .into());
+                }
+                _ => return Err(format!("the node half did not send {what}").into()),
+            }
+        }
     }
 
     /// Says what it found and waits for the node half's `commit`.
@@ -110,7 +140,36 @@ impl Talk for Half<'_> {
             _ => Err("the node half did not answer the question".into()),
         }
     }
+
+    fn backup(&mut self) -> Res<(RecoveryCode, Vec<u8>)> {
+        self.send(&FromHalf::AskBackup)?;
+        let Incoming::Code(wire::Code(code)) = self.inbox.frame()? else {
+            return Err("the node half did not send the recovery code".into());
+        };
+        // No limit but the half's memory (owner's decision Q15 a).
+        Ok((code, self.blob(usize::MAX, "the backup")?))
+    }
+
+    fn check_key(&mut self, tpm_required: bool) -> Res<()> {
+        self.send(&FromHalf::CheckKey { tpm_required })
+    }
+
+    fn later(&mut self, line: &str) -> Res<()> {
+        self.send(&FromHalf::Later { line: line.into() })
+    }
+
+    fn node_key(&mut self, tpm_required: bool) -> Res<KeyMade> {
+        self.send(&FromHalf::MakeKey { tpm_required })?;
+        match self.inbox.next()? {
+            ToHalf::Key(k) => Ok(*k),
+            _ => Err("the node half did not send the node's key".into()),
+        }
+    }
 }
+
+/// The most PEM text of `--tpm-ca` the half takes: four times the most DER the store keeps
+/// (`tpm_roots::MAX_ROOTS_BYTES`), room for base64, headers and other text.
+const MAX_ROOTS_PEM: usize = 4 * torngat_controller::tpm_roots::MAX_ROOTS_BYTES;
 
 /// The half on the controller's directory `data`, with its messages in `inbox`, its answers on
 /// `out`: the command `start` names, then `done`, or `refused` with why (also returned).
@@ -124,7 +183,7 @@ pub(crate) async fn serve(
 ) -> Res<()> {
     let mut half = Half { inbox, out };
     let (last, result) = match run(&mut half, data, shared).await {
-        Ok(done) => (FromHalf::Done(done), Ok(())),
+        Ok(last) => (last, Ok(())),
         Err(e) => {
             let text = e.to_string();
             (FromHalf::Refused { text }, Err(e))
@@ -135,8 +194,8 @@ pub(crate) async fn serve(
     result
 }
 
-/// The command of the first message, on `data` held.
-async fn run(half: &mut Half<'_>, data: &Path, shared: bool) -> Res<Done> {
+/// The command of the first message, on `data` held: its last word, `done` or `set_up`.
+async fn run(half: &mut Half<'_>, data: &Path, shared: bool) -> Res<FromHalf> {
     let start = match half.inbox.next()? {
         ToHalf::Start(s) => *s,
         _ => return Err("the node half did not begin with `start`".into()),
@@ -149,32 +208,145 @@ async fn run(half: &mut Half<'_>, data: &Path, shared: bool) -> Res<Done> {
         crate::private_dir(data)?;
         Some(crate::hold_state(data)?)
     };
-    let node = &start.node;
-    match start.command {
+    let node = || {
+        start
+            .node
+            .as_ref()
+            .ok_or("the node half sent no node.json for a command that needs it")
+    };
+    let done = match start.command {
         Command::NewRecoveryCode => {
-            let code = new_code(data, node).await?;
+            let code = new_code(data, node()?).await?;
             wire::send_code(half.out, &code)?;
-            Ok(Done::default())
+            Done::default()
         }
-        Command::SetAdminKey { fingerprint, name } => {
-            set_admin_key(data, node, &fingerprint, &name).await?;
-            Ok(Done::default())
+        Command::SetAdminKey {
+            ref fingerprint,
+            ref name,
+        } => {
+            set_admin_key(data, node()?, fingerprint, name).await?;
+            Done::default()
         }
         Command::RecoverStore {
             show,
-            admin_key,
-            without,
-            keep,
+            ref admin_key,
+            ref without,
+            ref keep,
         } => {
             let asked = (!show)
-                .then(|| crate::recover::Asked::parse(admin_key.as_deref(), &without, &keep))
+                .then(|| crate::recover::Asked::parse(admin_key.as_deref(), without, keep))
                 .transpose()?;
-            crate::recover::recover_with(data, node, start.ca.as_deref(), asked, half).await?;
-            Ok(Done::default())
+            crate::recover::recover_with(data, node()?, start.ca.as_deref(), asked, half).await?;
+            Done::default()
         }
-        Command::Reset => crate::reset::controller_half(data, |f| half.found(f)),
-        Command::ResetReplaced => crate::reset::replaced_half(data, |f| half.found(f)),
+        Command::Reset => crate::reset::controller_half(data, |f| half.found(f))?,
+        Command::ResetReplaced => crate::reset::replaced_half(data, |f| half.found(f))?,
+        Command::Init(ref init) => {
+            let (code, set_up) = init_half(data, init, half).await?;
+            wire::send_code(half.out, &code)?;
+            return Ok(FromHalf::SetUp(Box::new(set_up)));
+        }
+        Command::Restore(ref asked) => {
+            let set_up = crate::backup::restore_half(data, &start, asked, half).await?;
+            return Ok(FromHalf::SetUp(Box::new(set_up)));
+        }
+    };
+    Ok(FromHalf::Done(done))
+}
+
+/// `init`'s half, in the controller's directory `data`, which must hold nothing of a controller:
+/// the cluster CA, its server certificates and the node's certificate (for the key the node half
+/// made), the store as its first member's, its member key and pin, the platform key, a recovery
+/// code, and every setting of the cluster. The code made, and what the node half writes.
+async fn init_half(data: &Path, init: &Init, half: &mut Half<'_>) -> Res<(RecoveryCode, SetUp)> {
+    crate::fresh_controller(data)?;
+    let admin_keys = crate::admin_keys_from(&init.admin_key, crate::ADMIN_KEY_NAME)?;
+    // Vendor roots for TPM endorsement certificates (the `--tpm-ca` files, PEM): checked as the
+    // store keeps them before the node's key is asked for, so that a refusal leaves nothing of
+    // the node nor of the controller.
+    let pem = half.blob(MAX_ROOTS_PEM, "--tpm-ca")?;
+    let roots = if pem.is_empty() {
+        Vec::new()
+    } else {
+        torngat_pki::pem_certs(&pem).map_err(|_| "--tpm-ca: expected PEM certificates")?
+    };
+    torngat_controller::tpm_roots::encode(&roots).map_err(|e| format!("--tpm-ca: {e}"))?;
+    let key = half.node_key(init.tpm_required)?;
+    let ca = Ca::generate()?;
+    let (identity, chain_pem) = crate::set_up_controller(data, &ca, &init.name, &key)?;
+    let store = crate::open_store(data, crate::Cluster::New, torngat_members::FIRST_ID).await?;
+    let setup = async {
+        // Its own peer key, written durably before its pin (#144, S1-3).
+        let member_key =
+            crate::member_key::MemberKey::load_or_make(data, torngat_members::FIRST_ID)?;
+        let platform_key = crate::load_platform_key(&store, data).await?;
+        let code = crate::backup::new_code(&store, &platform_key).await?;
+        let put = |key, value| store.put(key, value, torngat_store::Precondition::Absent);
+        put(
+            torngat_controller::keys::tpm_policy()?,
+            serde_json::to_vec(&TpmPolicy {
+                required: init.tpm_required,
+            })?,
+        )
+        .await?;
+        put(
+            torngat_controller::keys::boot_policy()?,
+            serde_json::to_vec(&init.boot_policy)?,
+        )
+        .await?;
+        // The administrator key's fingerprint (the key is only on the administrator's machine)
+        // and the TPM vendor roots: cluster state, which backups carry.
+        put(
+            torngat_apiserver::admin_keys::admin_keys_key()?,
+            admin_keys.encode()?,
+        )
+        .await?;
+        torngat_controller::tpm_roots::write(&store, &roots).await?;
+        // The cluster level starts at this release: the only member runs it.
+        let level = torngat_controller::level::own().ok_or("this build has no release version")?;
+        torngat_members::level::write_first(&store, level).await?;
+        torngat_controller::identity::enroll(&store, &init.name, &identity).await?;
+        // This node is the store's first member (Raft id 1, as the store was opened), a
+        // controller voter; the next member takes id 2. Without a peer address it takes no part
+        // in the peer transport, and no other member can be added.
+        torngat_members::init_first(
+            &store,
+            torngat_members::NewMember {
+                node: init.name.clone(),
+                kind: torngat_api::node::MemberKind::Controller,
+                address: init.peer_address,
+                spki_sha256: identity.spki_sha256.clone(),
+            },
+            time::OffsetDateTime::now_utc(),
+        )
+        .await?;
+        // Its member key, pinned with its record: its peer certificates are only for it.
+        torngat_members::pin(&store, torngat_members::FIRST_ID, &member_key.spki_sha256()).await?;
+        // The store's history: every node's `Sync` stream names it.
+        torngat_controller::sync_history::ensure_history(&store).await?;
+        // Server-side, so that the agent's registration only finds it and keeps its roles.
+        torngat_controller::create_first_node(&store, &init.name, init.roles.clone()).await?;
+        // The join token the node half made: its record only (a hash of its secret).
+        put(
+            torngat_controller::keys::join_token(&init.join_token.id)?,
+            serde_json::to_vec(&init.join_token)?,
+        )
+        .await?;
+        Res::Ok(code)
     }
+    .await;
+    store.shutdown().await?;
+    let code = setup?;
+    let member = MemberConfig::controller(torngat_members::FIRST_ID, crate::store_uid(data)?);
+    Ok((
+        code,
+        SetUp {
+            name: init.name.clone(),
+            ca_pem: ca.cert_pem().to_owned(),
+            chain_pem: Some(chain_pem),
+            member,
+        },
+    ))
 }
 
 /// `new-recovery-code`'s half: a new code registered in the store of the stopped controller
@@ -287,6 +459,13 @@ mod tests {
             "platform_key_path",
             "remove_if_any",
             "replace_private",
+            // `init` and `restore` (S1-7b).
+            "fresh_controller",
+            "set_up_controller",
+            "open_store",
+            "open_store_unled",
+            "store_uid",
+            "check_admin_keys",
         ] {
             assert_eq!(prints(body(main, f)), None, "main.rs: {f}");
         }
@@ -296,9 +475,85 @@ mod tests {
             "role_holders_in",
             "set_roles",
             "without_renewal_token",
+            // `restore` (S1-7b).
+            "restore_half",
+            "decode",
+            "check_in_place",
+            "identity_in_place",
+            "record_of_key",
+            "ca_held",
+            "keys_in_place",
+            "old_controllers",
+            "old_controllers_note",
+            "check",
+            "fill",
+            "standby_lines",
+            "controller_lines",
         ] {
             assert_eq!(prints(body(backup, f)), None, "backup.rs: {f}");
         }
+    }
+
+    /// B2 (#144 step 1, S1-7b): a backup larger than a frame crosses whole, after the code, in
+    /// frames of at most 64 KiB; one whose end does not count the bytes that crossed is refused as
+    /// a damaged backup, and one whose node half is gone before its end is refused too.
+    #[test]
+    fn a_backup_crosses_in_frames_whole_or_not_at_all() {
+        use super::*;
+        use torngat_local::frame::MAX_FRAME;
+        let backup: Vec<u8> = (0..3 * MAX_FRAME + 7).map(|i| (i % 251) as u8).collect();
+        let half = |write: &dyn Fn(&mut std::io::PipeWriter)| {
+            let (r, mut w) = std::io::pipe().unwrap();
+            let inbox = Inbox::spawn(r, false);
+            write(&mut w);
+            drop(w);
+            let mut out = Vec::new();
+            let mut half = Half {
+                inbox,
+                out: &mut out,
+            };
+            let got = half.backup().map(|(_, b)| b);
+            // It asked for them first.
+            assert!(out.starts_with(b"m"));
+            got
+        };
+        let code = RecoveryCode::generate().unwrap();
+        let whole = half(&|w| {
+            wire::send_code(w, &code).unwrap();
+            wire::send_blob(w, &backup).unwrap();
+        });
+        assert!(whole.unwrap() == backup, "not whole");
+        let short = half(&|w| {
+            wire::send_code(w, &code).unwrap();
+            for part in backup[..2 * MAX_FRAME].chunks(MAX_FRAME) {
+                w.write_all(b"b").unwrap();
+                w.write_all(&(part.len() as u32).to_be_bytes()).unwrap();
+                w.write_all(part).unwrap();
+            }
+            wire::send(
+                w,
+                &ToHalf::BlobEnd {
+                    len: backup.len() as u64,
+                },
+            )
+            .unwrap();
+        });
+        // Never the backup in a failure's message: it is 196 KiB.
+        let Err(e) = short else {
+            panic!("a short backup was taken");
+        };
+        let e = e.to_string();
+        assert!(e.contains("did not cross whole"), "{e}");
+        let cut = half(&|w| {
+            wire::send_code(w, &code).unwrap();
+            // A frame of 4 bytes, cut after 2.
+            w.write_all(&[b'b', 0, 0, 0, 4, 1, 2]).unwrap();
+        });
+        let Err(e) = cut else {
+            panic!("a cut backup was taken");
+        };
+        let e = e.to_string();
+        assert!(e.contains("node half is gone"), "{e}");
     }
 
     /// N1: the controller half refuses to run as root before it reads anything (the first thing

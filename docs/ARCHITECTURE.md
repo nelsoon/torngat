@@ -640,7 +640,8 @@ One executable, two programs:
   as the single process did, when the program starts, stops and is restarted, and when the wipe
   unit runs (only with the program stopped and no member section). The program
   (`crates/torngatd/src/program.rs`) refuses root, refuses a recovery cut short before it asks the
-  agent, takes its membership from `hello` and reports its state; the agent acts on a report only
+  agent (since S1-7b with exit status 78, which the agent relays as `status.controller_refusal`,
+  a hint, not evidence), takes its membership from `hello` and reports its state; the agent acts on a report only
   for the section's id. The program keeps the membership of its first `hello` and ends with a
   failure when a later one names another (its unit starts it again); the agent switches the node
   to the controller's role on the program's `keys_held`, from a fresh report. A node without the
@@ -654,15 +655,19 @@ One executable, two programs:
   evidence (owner's decision Q6 a). The wipe unit empties the directory only with that record, or
   with no copy and no store (the program never ran there), and removes the copy last. The member
   key is one per member id, removed with the member directory by every wipe.
-- Where S1-7 stands (S1-7a, `crates/torngatd/src/offline.rs`): `new-recovery-code`,
-  `set-admin-key`, `recover-store` and `member reset` run in two halves. The node half, the
+- Where S1-7 stands (S1-7a and S1-7b, `crates/torngatd/src/offline.rs`): `init`, `restore`,
+  `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` run in two halves. The node half, the
   process the operator starts as root, holds the node's directory, `node.json` and the terminal,
   and opens nothing of the controller's. The controller half (`torngatd controller-half`) runs as
   a transient unit (`systemd-run --pipe`) with the controller unit's user, sandbox and
   `StateDirectory=`, and does the command's work in the controller's directory. They talk over
-  the half's standard input and output; the recovery code a command makes is the one secret that
-  crosses, in a frame of its own. Still to come (S1-7b): `init` and `restore`, which still run as
-  root in one process, and the refusal of a recovery cut short in the node's status.
+  the half's standard input and output; a recovery code (made by `init` or `new-recovery-code`,
+  typed for `restore`) is the one secret that crosses, in a frame of its own. For `init` and
+  `restore` the node half makes the node's key (only once the half runs and asked for it, after
+  its checks), the join token (only its record crosses) and reads the backup (it crosses sealed);
+  the controller half does the CA, the store and the backup's checks and hands back the CA, the
+  node's certificate and its member section, which the node half checks before it writes
+  `identity/` and `node.json`. No root process opens the controller's directory any more.
 - A node learns its roles from the controller. The paths that run guests start only on a node
   with the compute role, or while instances of its own remain (see the node's
   roles under Components).

@@ -1512,3 +1512,197 @@ fn the_recovery_code_crosses_only_in_its_own_frame_and_is_never_logged() {
         );
     }
 }
+/// `torngatd run` on `data` (the child form), until its standard error holds `want` (30 s at most),
+/// then `linger` longer: what it wrote, then it is stopped.
+fn run_until_said(data: &Path, want: &str, linger: Duration) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["run", "--controller-child", "--data"])
+        .arg(data)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let into = said.clone();
+    std::thread::spawn(move || {
+        let mut b = [0u8; 4096];
+        while let Ok(n @ 1..) = stderr.read(&mut b) {
+            into.lock().unwrap().extend_from_slice(&b[..n]);
+        }
+    });
+    let text = || String::from_utf8_lossy(&said.lock().unwrap()).into_owned();
+    let end = Instant::now() + Duration::from_secs(30);
+    while !text().contains(want) && Instant::now() < end {
+        if child.try_wait().unwrap().is_some() {
+            std::thread::sleep(Duration::from_millis(200));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if text().contains(want) {
+        std::thread::sleep(linger);
+    }
+    common::stop(&mut child);
+    text()
+}
+
+/// O1 (#144 step 1, S1-7b): an `init` cut between its halves (the controller half done, the node
+/// half killed before it wrote its certificates and `node.json`: here the files the node half
+/// writes after the controller half's answer removed) leaves no node: `run` has nothing to start
+/// and says so, and the next `init` refuses the partial setup and names the two directories to
+/// remove (owner's decision S7-8 a); with both removed, `init` runs again.
+#[test]
+fn an_init_cut_between_its_halves_starts_nothing_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    ok(torngatd(&INIT_N1, &a, ""));
+    for f in [
+        "node.json",
+        "identity/ca.pem",
+        "identity/node.pem",
+        "roles.json",
+        "join-token",
+    ] {
+        std::fs::remove_file(a.join(f)).unwrap();
+    }
+    assert!(common::ctl(&a).join("store").is_dir() && a.join("identity/node.key").is_file());
+    let said = run_until_said(&a, "run init or join first", Duration::ZERO);
+    assert!(said.contains("run init or join first"), "{said}");
+    let o = torngatd(&INIT_N1, &a, "");
+    let e = String::from_utf8(o.stderr).unwrap();
+    assert!(
+        !o.status.success()
+            && e.contains("holds a partial setup")
+            && e.contains(&a.display().to_string())
+            && e.contains(&common::ctl(&a).display().to_string()),
+        "{e}"
+    );
+    std::fs::remove_dir_all(&a).unwrap();
+    std::fs::remove_dir_all(common::ctl(&a)).unwrap();
+    ok(torngatd(&INIT_N1, &a, ""));
+}
+
+/// O2a (#144 step 1, S1-7b; M2): a restore in place cut between its halves (the controller half
+/// done, a new store of a new cluster uid, the node half killed before `node.json`: here
+/// `node.json` put back as it was) leaves `node.json` naming the old cluster: the controller
+/// program refuses that store, its cluster check, before it opens it; `restore` run again sets
+/// the half-restored store aside and finishes.
+#[test]
+fn a_restore_in_place_cut_between_its_halves_refuses_to_start_and_is_redone() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = controller_with_backup(dir.path(), "backup");
+    let a = dir.path().join("a");
+    let args = restore_args(&dir.path().join("backup"));
+    let before = std::fs::read(a.join("node.json")).unwrap();
+    ok(torngatd_with(&args, &a, &format!("{first}\nyes\n")));
+    write_private(&a.join("node.json"), &before);
+    let said = run_until_said(&a, "not of this node's cluster", Duration::ZERO);
+    assert!(said.contains("not of this node's cluster"), "{said}");
+    ok(torngatd_with(&args, &a, &format!("{first}\nyes\n")));
+    let cfg = node_json(&a);
+    assert_eq!(
+        (&cfg["role"], &cfg["member"]["id"]),
+        (&json("controller"), &json(2))
+    );
+    assert_eq!(set_aside(&a).len(), 2, "{:?}", set_aside(&a));
+    let r = run(&a);
+    r.wait_node();
+    assert_eq!(r.member()["state"], "voter");
+}
+
+/// #144 step 1, S1-7b: the recovery code `init` makes crosses from its controller half in its own
+/// frame and is printed once on standard output; the code typed for `restore` crosses to its
+/// controller half in its own frame; neither is in anything either half writes on standard
+/// error, their logs at the debug level included.
+#[test]
+fn the_recovery_code_of_init_and_restore_is_never_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let debug = |args: &[&str], data: &Path, input: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+            .args(common::halves(args))
+            .args(["--admin-key", KEY.1.as_str()])
+            .arg("--data")
+            .arg(data)
+            .env("RUST_LOG", "debug")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = c.stdin.take().unwrap().write_all(input.as_bytes());
+        c.wait_with_output().unwrap()
+    };
+    let o = debug(&INIT_N1, &a, "");
+    let err = String::from_utf8_lossy(&o.stderr).to_lowercase();
+    assert!(o.status.success(), "{err}");
+    let out = String::from_utf8(o.stdout).unwrap();
+    let made = code(&out);
+    assert_eq!(out.matches(&made).count(), 1, "{out}");
+    let bare = |c: &str| c.chars().filter(|c| *c != '-').collect::<String>();
+    for form in [made.clone(), bare(&made)] {
+        assert!(
+            !err.contains(&form.to_lowercase()),
+            "init: the code in the logs"
+        );
+    }
+    let r = run(&a);
+    r.wait_node();
+    let file = dir.path().join("backup");
+    std::fs::write(&file, r.backup()).unwrap();
+    drop(r);
+    let args = restore_args(&file);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = debug(&args, &dir.path().join("b"), &format!("{made}\nyes\n"));
+    let err = String::from_utf8_lossy(&o.stderr).to_lowercase();
+    assert!(o.status.success(), "{err}");
+    assert!(
+        err.contains("debug"),
+        "the logs at the debug level were captured"
+    );
+    let out = String::from_utf8(o.stdout).unwrap();
+    for form in [made.clone(), bare(&made)] {
+        let form = form.to_lowercase();
+        assert!(!err.contains(&form), "restore: the code in the logs");
+        assert!(
+            !out.to_lowercase().contains(&form),
+            "restore: the code shown"
+        );
+    }
+}
+
+/// #144 step 1, S1-7b (Q16 a), the child form: a controller program that refuses to start because a
+/// recovery of the store was cut short ends with its own exit status (78), and the agent relays it
+/// as `recovery_cut_short` (the node's status), logged once while the program is started again
+/// every 2 s. (Through systemd the agent reads the unit's `ExecMainStatus`: not covered here.)
+#[test]
+fn a_recovery_cut_short_is_relayed_from_the_program_s_exit_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    ok(torngatd(&INIT_N1, &a, ""));
+    let cluster = node_json(&a)["member"]["cluster"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(
+        common::ctl(&a).join("recover.json"),
+        format!(
+            r#"{{"phase":"forced","version":1,"cluster":"{cluster}","id":1,"forced":{{"term":9,"leader":1,"index":99}}}}"#
+        ),
+    )
+    .unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["controller", "--socket", "/nonexistent", "--data"])
+        .arg(common::ctl(&a))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(78), "{e}");
+    assert!(e.contains("was cut short"), "{e}");
+    let relayed = "the controller program refuses to start";
+    // Two looks of the agent (every 5 s) and several starts of the program after the first word.
+    let said = run_until_said(&a, relayed, Duration::from_secs(12));
+    assert!(said.contains("recovery_cut_short"), "{said}");
+    assert_eq!(said.matches(relayed).count(), 1, "{said}");
+}

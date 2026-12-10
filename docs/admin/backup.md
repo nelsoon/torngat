@@ -53,7 +53,8 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
    systemctl start torngatd
    ```
 
-   Every restore takes `--admin-key`, on a new machine and in place: the restored cluster's one administrator key
+   Run it as root: it does the controller's part of its work in `/var/lib/torngat-controller` as the user
+   `torngat-controller` by itself. Every restore takes `--admin-key`, on a new machine and in place: the restored cluster's one administrator key
    (named `admin`). The backup's keys are not restored, so a key removed since the backup does not come back. Without
    it the restore is refused before anything is written.
 
@@ -89,8 +90,8 @@ place makes another such directory. Delete them when you no longer need them, wi
 torngatd member reset --replaced
 ```
 
-If a restore on an empty `/var/lib/torngat` fails halfway, remove what it made there before trying again: it will not
-run over a partial setup. If a restore in place stops part-way (a crash, a power cut, an error after you confirmed),
+If a restore on an empty `/var/lib/torngat` fails halfway, remove what it made in `/var/lib/torngat` and
+`/var/lib/torngat-controller` before trying again (its message names both): it will not run over a partial setup. If a restore in place stops part-way (a crash, a power cut, an error after you confirmed),
 run the same restore again: it sets aside what the interrupted one left (one more directory in `replaced/`) and
 finishes. The node's copy of the old store is in the first of those directories; move it back from `replaced/` if you
 want the old store again. A copy may then be split across two directories (`store/` in one, `member/` in the other),
@@ -343,7 +344,11 @@ voters, the cluster tolerates the loss of one again.
 ### A recovery cut short
 
 If `recover-store` stops part-way (a crash, a power cut, an error after you typed the confirmation), `torngatd` does
-not start on that node, nor do the commands that change the store: they name `/var/lib/torngat-controller/recover.json`. Run
+not start on that node, nor do the commands that change the store: they name `/var/lib/torngat-controller/recover.json`.
+The node's status hints at it, `controller_refusal: recovery_cut_short` (`torngat node show <node>`), while the
+controller program is not running; the agent and the node's own work go on. The status is the program's word, not
+evidence: before you run anything, check on the node that `/var/lib/torngat-controller/recover.json` exists, or that
+`journalctl -u torngat-controller` has the line `... was cut short on this node`. Then run
 `torngatd recover-store` again with the same arguments. If it was cut before it swapped the stores, that run throws
 its copy away (and the directory it may have made for the store under `replaced/`), removes `recover.json` and
 stops, the store as it was: run it once more to recover (it asks again). If
