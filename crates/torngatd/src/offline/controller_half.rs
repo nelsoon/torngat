@@ -88,6 +88,30 @@ impl Half<'_> {
         wire::send(self.out, m)
     }
 
+    /// Bytes the node half sends in [`wire::BLOB`] frames, whole: their end must count them, and
+    /// more than `max` bytes is refused (`what` names them).
+    fn blob(&mut self, max: usize, what: &str) -> Res<Vec<u8>> {
+        let mut bytes = Vec::new();
+        loop {
+            match self.inbox.frame()? {
+                Incoming::Blob(part) if bytes.len().saturating_add(part.len()) <= max => {
+                    bytes.extend_from_slice(&part);
+                }
+                Incoming::Blob(_) => return Err(format!("{what}: more than {max} bytes").into()),
+                Incoming::Message(ToHalf::BlobEnd { len }) if len == bytes.len() as u64 => {
+                    return Ok(bytes);
+                }
+                Incoming::Message(ToHalf::BlobEnd { .. }) => {
+                    return Err(format!(
+                        "{what} did not cross whole: it is refused, as damaged ones are"
+                    )
+                    .into());
+                }
+                _ => return Err(format!("the node half did not send {what}").into()),
+            }
+        }
+    }
+
     /// Says what it found and waits for the node half's `commit`.
     fn found(&mut self, found: Found) -> Res<()> {
         self.send(&FromHalf::Found(found))?;
@@ -122,23 +146,16 @@ impl Talk for Half<'_> {
         let Incoming::Code(wire::Code(code)) = self.inbox.frame()? else {
             return Err("the node half did not send the recovery code".into());
         };
-        let mut bytes = Vec::new();
-        loop {
-            match self.inbox.frame()? {
-                Incoming::Blob(part) => bytes.extend_from_slice(&part),
-                Incoming::Message(ToHalf::BlobEnd { len }) if len == bytes.len() as u64 => {
-                    return Ok((code, bytes));
-                }
-                Incoming::Message(ToHalf::BlobEnd { .. }) => {
-                    return Err(
-                        "the backup did not cross whole: it is refused, as a damaged \
-                                backup is"
-                            .into(),
-                    );
-                }
-                _ => return Err("the node half did not send the backup".into()),
-            }
-        }
+        // No limit but the half's memory (owner's decision Q15 a).
+        Ok((code, self.blob(usize::MAX, "the backup")?))
+    }
+
+    fn check_key(&mut self, tpm_required: bool) -> Res<()> {
+        self.send(&FromHalf::CheckKey { tpm_required })
+    }
+
+    fn later(&mut self, line: &str) -> Res<()> {
+        self.send(&FromHalf::Later { line: line.into() })
     }
 
     fn node_key(&mut self, tpm_required: bool) -> Res<KeyMade> {
@@ -149,6 +166,10 @@ impl Talk for Half<'_> {
         }
     }
 }
+
+/// The most PEM text of `--tpm-ca` the half takes: four times the most DER the store keeps
+/// (`tpm_roots::MAX_ROOTS_BYTES`), room for base64, headers and other text.
+const MAX_ROOTS_PEM: usize = 4 * torngat_controller::tpm_roots::MAX_ROOTS_BYTES;
 
 /// The half on the controller's directory `data`, with its messages in `inbox`, its answers on
 /// `out`: the command `start` names, then `done`, or `refused` with why (also returned).
@@ -221,7 +242,7 @@ async fn run(half: &mut Half<'_>, data: &Path, shared: bool) -> Res<FromHalf> {
         Command::Reset => crate::reset::controller_half(data, |f| half.found(f))?,
         Command::ResetReplaced => crate::reset::replaced_half(data, |f| half.found(f))?,
         Command::Init(ref init) => {
-            let (code, set_up) = init_half(data, init).await?;
+            let (code, set_up) = init_half(data, init, half).await?;
             wire::send_code(half.out, &code)?;
             return Ok(FromHalf::SetUp(Box::new(set_up)));
         }
@@ -237,21 +258,22 @@ async fn run(half: &mut Half<'_>, data: &Path, shared: bool) -> Res<FromHalf> {
 /// the cluster CA, its server certificates and the node's certificate (for the key the node half
 /// made), the store as its first member's, its member key and pin, the platform key, a recovery
 /// code, and every setting of the cluster. The code made, and what the node half writes.
-async fn init_half(data: &Path, init: &Init) -> Res<(RecoveryCode, SetUp)> {
+async fn init_half(data: &Path, init: &Init, half: &mut Half<'_>) -> Res<(RecoveryCode, SetUp)> {
     crate::fresh_controller(data)?;
     let admin_keys = crate::admin_keys_from(&init.admin_key, crate::ADMIN_KEY_NAME)?;
-    // Vendor roots for TPM endorsement certificates: checked as the store keeps them, before
-    // anything is written.
-    let mut roots = Vec::new();
-    for pem in &init.tpm_ca {
-        roots.extend(
-            torngat_pki::pem_certs(pem.as_bytes())
-                .map_err(|_| "--tpm-ca: expected PEM certificates")?,
-        );
-    }
+    // Vendor roots for TPM endorsement certificates (the `--tpm-ca` files, PEM): checked as the
+    // store keeps them before the node's key is asked for, so that a refusal leaves nothing of
+    // the node nor of the controller.
+    let pem = half.blob(MAX_ROOTS_PEM, "--tpm-ca")?;
+    let roots = if pem.is_empty() {
+        Vec::new()
+    } else {
+        torngat_pki::pem_certs(&pem).map_err(|_| "--tpm-ca: expected PEM certificates")?
+    };
     torngat_controller::tpm_roots::encode(&roots).map_err(|e| format!("--tpm-ca: {e}"))?;
+    let key = half.node_key(init.tpm_required)?;
     let ca = Ca::generate()?;
-    let (identity, chain_pem) = crate::set_up_controller(data, &ca, &init.name, &init.key)?;
+    let (identity, chain_pem) = crate::set_up_controller(data, &ca, &init.name, &key)?;
     let store = crate::open_store(data, crate::Cluster::New, torngat_members::FIRST_ID).await?;
     let setup = async {
         // Its own peer key, written durably before its pin (#144, S1-3).
@@ -323,7 +345,6 @@ async fn init_half(data: &Path, init: &Init) -> Res<(RecoveryCode, SetUp)> {
             ca_pem: ca.cert_pem().to_owned(),
             chain_pem: Some(chain_pem),
             member,
-            lines: Vec::new(),
         },
     ))
 }

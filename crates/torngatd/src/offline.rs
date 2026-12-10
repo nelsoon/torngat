@@ -19,9 +19,10 @@
 //!   the operator is asked by the node half. The half ends at once when its input closes (the node
 //!   half gone): as if killed, a state the commands' cut tests already cover.
 //! - `init` and `restore` make the node's own key, its request and (`init`) its join token in the
-//!   node half, which holds the TPM only before it starts the half (`init`) or only once the half
-//!   runs (`restore`): tpm2-tss opens it without close-on-exec. The join token never crosses, only
-//!   its record; the backup `restore` opens crosses sealed, in frames ([`wire::send_blob`]). The
+//!   node half, which opens the TPM only once the half runs and the half asked for the key, after
+//!   its checks: tpm2-tss opens it without close-on-exec, and a refusal before then leaves nothing
+//!   of the node. The join token never crosses, only its record; the backup `restore` opens and
+//!   `init`'s `--tpm-ca` certificates cross in frames ([`wire::send_blob`]). The
 //!   controller half hands back the CA, the node's certificate and its member section, which the
 //!   node half checks ([`check_set_up`]) before it writes `identity/` and `node.json`. One cut
 //!   before that leaves a partial setup, which the next `init` or `restore` refuses, naming both
@@ -103,8 +104,13 @@ pub(crate) trait Talk {
     /// The recovery code the operator types and the sealed backup, whole, the node half reads
     /// (`restore`).
     fn backup(&mut self) -> Res<(torngat_keys::RecoveryCode, Vec<u8>)>;
-    /// The node's key, made by the node half (a `restore` on an empty state directory).
+    /// The node's key, made by the node half (`init`, a `restore` on an empty state directory).
     fn node_key(&mut self, tpm_required: bool) -> Res<wire::KeyMade>;
+    /// Has the node half check, before the confirmation, that it can make the key
+    /// [`Talk::node_key`] will ask for (a `restore` on an empty state directory).
+    fn check_key(&mut self, tpm_required: bool) -> Res<()>;
+    /// A line for the operator's standard output, shown once the node half wrote `node.json`.
+    fn later(&mut self, line: &str) -> Res<()>;
 }
 
 /// The body of a controller half run in this process (unit tests): its input, its output.
@@ -302,29 +308,54 @@ pub(crate) fn partial_setup(data: &Path) -> Res<String> {
     ))
 }
 
+/// The certificates of a set-up, as [`check_set_up`] checked them (DER).
+#[derive(Debug)]
+pub(crate) struct Checked {
+    /// The cluster CA's certificate.
+    pub ca: Vec<u8>,
+    /// The node's certificate, then the CA's if the chain holds it (none in place).
+    pub chain: Option<Vec<Vec<u8>>>,
+}
+
+impl Checked {
+    /// `identity/ca.pem`, made again from the checked certificate (never the half's text).
+    pub(crate) fn ca_pem(&self) -> String {
+        torngat_pki::cert_pem(&self.ca)
+    }
+
+    /// `identity/node.pem`, made again from the checked chain.
+    pub(crate) fn chain_pem(&self) -> Option<String> {
+        self.chain
+            .as_ref()
+            .map(|c| c.iter().map(|der| torngat_pki::cert_pem(der)).collect())
+    }
+}
+
 /// What the node half of `init` or `restore` takes from its controller half's `set_up` before it
-/// writes anything: the CA's certificate (in place, `own_ca`, the node's `identity/ca.pem`, must
-/// be that one) and, when one was made, the node's certificate chain, whose leaf must be for the
-/// node's own key (`spki`, the SHA-256 of its public key), carry the name `name` and be signed by
-/// that CA. The CA's certificate (DER).
+/// writes anything: the CA's certificate, exactly one (in place, `own_ca`, the node's
+/// `identity/ca.pem`, must be that one) and, when one was made, the node's certificate chain, the
+/// node's certificate and at most the CA's after it, whose leaf must be for the node's own key
+/// (`spki`, the SHA-256 of its public key), carry the name `name` and be signed by that CA. The
+/// certificates as checked, to be written made again from their DER.
+///
+/// The name is read with `torngat_controller::identity::node_name`, a parse of the certificate
+/// alone (it opens nothing): the node half's scan (`the_node_half_names_nothing_of_the_controller`)
+/// covers `node_half.rs`, not this module, and `torngat_pki` has no such parse.
 pub(crate) fn check_set_up(
     set_up: &wire::SetUp,
     name: &torngat_api::Name,
     spki: Option<&str>,
     own_ca: Option<&str>,
-) -> Res<Vec<u8>> {
-    let refused = |what: &str| -> Res<Vec<u8>> {
+) -> Res<Checked> {
+    let refused = |what: &str| -> Res<Checked> {
         Err(format!("the controller half handed back {what}: refused, nothing written").into())
     };
-    let first = |pem: &str| {
-        torngat_pki::pem_certs(pem.as_bytes())
-            .ok()
-            .and_then(|c| c.into_iter().next())
+    let certs = |pem: &str| torngat_pki::pem_certs(pem.as_bytes()).unwrap_or_default();
+    let ca = match <[Vec<u8>; 1]>::try_from(certs(&set_up.ca_pem)) {
+        Ok([ca]) => ca,
+        Err(_) => return refused("no CA certificate, or more than one"),
     };
-    let Some(ca) = first(&set_up.ca_pem) else {
-        return refused("no CA certificate");
-    };
-    if own_ca.is_some_and(|own| first(own).as_deref() != Some(&ca)) {
+    if own_ca.is_some_and(|own| certs(own).first() != Some(&ca)) {
         return refused("another CA than this node's");
     }
     if set_up.name != *name {
@@ -335,25 +366,30 @@ pub(crate) fn check_set_up(
     {
         return refused("a member section that is not a controller's");
     }
-    match (&set_up.chain_pem, spki) {
-        (None, None) => {}
+    let chain = match (&set_up.chain_pem, spki) {
+        (None, None) => None,
         (Some(chain), Some(spki)) => {
-            let Some(leaf) = first(chain) else {
-                return refused("no node certificate");
+            let chain = certs(chain);
+            let leaf = match chain.as_slice() {
+                [leaf] => leaf,
+                [leaf, then] if *then == ca => leaf,
+                [] => return refused("no node certificate"),
+                _ => return refused("a chain that is not the node's certificate and the CA's"),
             };
-            if !torngat_pki::spki_sha256(&leaf).is_ok_and(|s| torngat_pki::digest_eq(&s, spki)) {
+            if !torngat_pki::spki_sha256(leaf).is_ok_and(|s| torngat_pki::digest_eq(&s, spki)) {
                 return refused("a node certificate for another key");
             }
-            if torngat_controller::identity::node_name(&leaf).ok().as_ref() != Some(name) {
+            if torngat_controller::identity::node_name(leaf).ok().as_ref() != Some(name) {
                 return refused("a node certificate for another name");
             }
-            if !torngat_pki::issued_by(&leaf, &ca) {
+            if !torngat_pki::issued_by(leaf, &ca) {
                 return refused("a node certificate the CA did not sign");
             }
+            Some(chain)
         }
         _ => return refused("a node certificate where none was asked, or none where one was"),
-    }
-    Ok(ca)
+    };
+    Ok(Checked { ca, chain })
 }
 
 /// The most of the controller half's standard error [`copy_clean`] holds at once: a longer line

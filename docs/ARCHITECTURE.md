@@ -650,8 +650,8 @@ One executable, two programs:
   `StateDirectory=`, and does the command's work in the controller's directory. They talk over
   the half's standard input and output; a recovery code (made by `init` or `new-recovery-code`,
   typed for `restore`) is the one secret that crosses, in a frame of its own. For `init` and
-  `restore` the node half makes the node's key (closed before the half starts, or made only once
-  it runs), the join token (only its record crosses) and reads the backup (it crosses sealed);
+  `restore` the node half makes the node's key (only once the half runs and asked for it, after
+  its checks), the join token (only its record crosses) and reads the backup (it crosses sealed);
   the controller half does the CA, the store and the backup's checks and hands back the CA, the
   node's certificate and its member section, which the node half checks before it writes
   `identity/` and `node.json`. No root process opens the controller's directory any more.

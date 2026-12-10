@@ -130,6 +130,35 @@ fn next(i: &mut PipeReader) -> ToHalf {
     }
 }
 
+/// The bytes the fake half is sent in blob frames, to their end.
+fn blob(i: &mut PipeReader) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    loop {
+        match wire::read::<ToHalf>(i).unwrap() {
+            Some(Incoming::Blob(part)) => bytes.extend_from_slice(&part),
+            Some(Incoming::Message(ToHalf::BlobEnd { .. })) => return bytes,
+            _ => panic!("no blob"),
+        }
+    }
+}
+
+/// `init`'s fake half after `start`: takes the `--tpm-ca` certificates, asks for the node's key and
+/// takes it.
+fn key_of_init(i: &mut PipeReader, o: &mut PipeWriter) -> wire::KeyMade {
+    blob(i);
+    wire::send(
+        o,
+        &FromHalf::MakeKey {
+            tpm_required: false,
+        },
+    )
+    .unwrap();
+    let ToHalf::Key(key) = next(i) else {
+        panic!("no key");
+    };
+    *key
+}
+
 fn refuse(_: &mut PipeReader, o: &mut PipeWriter) {
     let _ = wire::send(o, &FromHalf::Refused { text: "x".into() });
 }
@@ -358,15 +387,27 @@ fn init_args(dir: &Path) -> InitArgs {
     }
 }
 
-/// O1b (#144 step 1, S1-7b): an `init` whose controller half dies before it answers writes no
-/// `node.json` and nothing of the node's but its key: a partial setup, which the next `init`
-/// refuses before it starts any half, naming the two directories to remove (owner's decision
-/// S7-8 a).
+/// O1b (#144 step 1, S1-7b): an `init` whose controller half dies before it asks for the node's
+/// key writes nothing of the node (`identity/` included: `init` runs again); one whose half dies
+/// after the key writes no `node.json` and nothing of the node's but its key: a partial setup,
+/// which the next `init` refuses before it starts any half, naming the two directories to remove
+/// (owner's decision S7-8 a).
 #[test]
 fn an_init_whose_controller_half_dies_writes_no_node() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("torngat");
     let e = init(&data, &init_args(dir.path()), &fake(|_, _| {}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("ended without an answer"), "{e}");
+    assert!(
+        !data.join("identity").exists(),
+        "identity/ made before the key was asked"
+    );
+    let after_key = fake(|i, o| {
+        key_of_init(i, o);
+    });
+    let e = init(&data, &init_args(dir.path()), &after_key)
         .unwrap_err()
         .to_string();
     assert!(e.contains("ended without an answer"), "{e}");
@@ -409,9 +450,10 @@ fn set_up_half(
         let wire::Command::Init(init) = start.command else {
             panic!("not init");
         };
+        let key = key_of_init(&mut i, &mut o);
         let ca = torngat_pki::Ca::generate().unwrap();
         wire::send_code(&mut o, &torngat_keys::RecoveryCode::generate().unwrap()).unwrap();
-        let set_up = answer(&ca, &init.key.csr, &init.name);
+        let set_up = answer(&ca, &key.csr, &init.name);
         wire::send(&mut o, &FromHalf::SetUp(Box::new(set_up))).unwrap();
     }))
 }
@@ -423,7 +465,6 @@ fn honest(ca: &torngat_pki::Ca, csr: &[u8], name: &Name) -> wire::SetUp {
         ca_pem: ca.cert_pem().to_owned(),
         chain_pem: Some(ca.sign_node_csr(csr, name).unwrap().chain_pem),
         member: section(1, MemberKind::Controller),
-        lines: Vec::new(),
     }
 }
 
@@ -444,9 +485,19 @@ fn the_node_half_checks_the_set_up_its_controller_half_hands_it() {
         chain_pem: honest(ca, csr, &Name::new("x9").unwrap()).chain_pem,
         ..honest(ca, csr, name)
     };
-    let other_ca = |ca: &torngat_pki::Ca, csr: &[u8], name: &Name| wire::SetUp {
-        ca_pem: torngat_pki::Ca::generate().unwrap().cert_pem().to_owned(),
-        ..honest(ca, csr, name)
+    // The node's certificate alone (with the CA's after it, a CA that is not the one handed back
+    // is refused by the chain's shape first).
+    let other_ca = |ca: &torngat_pki::Ca, csr: &[u8], name: &Name| {
+        let set_up = honest(ca, csr, name);
+        let leaf = set_up
+            .chain_pem
+            .as_ref()
+            .map(|c| torngat_pki::cert_pem(&torngat_pki::pem_certs(c.as_bytes()).unwrap()[0]));
+        wire::SetUp {
+            ca_pem: torngat_pki::Ca::generate().unwrap().cert_pem().to_owned(),
+            chain_pem: leaf,
+            ..set_up
+        }
     };
     let no_chain = |ca: &torngat_pki::Ca, csr: &[u8], name: &Name| wire::SetUp {
         chain_pem: None,
@@ -498,7 +549,6 @@ fn the_node_half_checks_the_set_up_its_controller_half_hands_it() {
         ca_pem: ca.cert_pem().to_owned(),
         chain_pem: None,
         member: section(2, MemberKind::Controller),
-        lines: Vec::new(),
     };
     let other = torngat_pki::Ca::generate().unwrap();
     let n1 = Name::new("n1").unwrap();
@@ -510,10 +560,11 @@ fn the_node_half_checks_the_set_up_its_controller_half_hands_it() {
 }
 
 /// M6 (#144 step 1, S1-7b; SECURITY-NOTES, the TPM's file descriptor): tpm2-tss opens the TPM
-/// without close-on-exec, so the node half never holds it while it starts its controller half.
-/// `init` makes (and closes) the node's key before it starts the half; `restore` touches the TPM
-/// only once the half runs; and the key is closed in `make_key` before it returns, which hands
-/// back no key. A scan of the code, not a proof.
+/// without close-on-exec, so the node half never holds it while it starts its controller half or
+/// any other process. `init` and `restore` make the node's key only once the half runs, and start
+/// no process after (no other `launch.start(`, no `Command::new`); `init`'s `for_controller` (a
+/// probe of the TPM, closed when it returns) comes before the half; and the key is closed in
+/// `make_key` before it returns, which hands back no key. A scan of the code, not a proof.
 #[test]
 fn the_tpm_is_closed_before_the_half_starts() {
     let text = include_str!("../node_half.rs");
@@ -530,7 +581,7 @@ fn the_tpm_is_closed_before_the_half_starts() {
             .unwrap_or_else(|| panic!("no {what} in {}", &body[..40]))
     };
     let init = body("init");
-    assert!(at(init, "make_key(") < at(init, "launch.start("));
+    assert!(at(init, "launch.start(") < at(init, "make_key("));
     assert!(at(init, "for_controller(") < at(init, "launch.start("));
     let restore = body("restore");
     let started = at(restore, "launch.start(");
@@ -539,6 +590,15 @@ fn the_tpm_is_closed_before_the_half_starts() {
             started < at(restore, tpm),
             "restore: {tpm} before the half starts"
         );
+    }
+    for (name, body) in [("init", init), ("restore", restore)] {
+        let after = &body[at(body, "make_key(")..];
+        for spawn in ["launch.start(", "Command::new", "std::process::"] {
+            assert!(
+                !after.contains(spawn),
+                "{name}: {spawn} after the key is made"
+            );
+        }
     }
     let make = body("make_key");
     assert!(
@@ -551,4 +611,259 @@ fn the_tpm_is_closed_before_the_half_starts() {
         3,
         "the key used only before it is dropped"
     );
+}
+/// `restore`'s arguments, an empty state directory's or in place, the backup a file never read.
+fn restore_args() -> RestoreArgs {
+    RestoreArgs {
+        backup: PathBuf::from("/nonexistent"),
+        tpm_device: "none".into(),
+        peer_address: None,
+        keep: Vec::new(),
+        name: None,
+        admin_key: format!("torngatk1-sha256:{}", "ab".repeat(32)),
+    }
+}
+
+/// `restore`'s fake half on an empty state directory: asks for the node's key and takes it.
+fn key_of_restore(i: &mut PipeReader, o: &mut PipeWriter) -> wire::KeyMade {
+    wire::send(
+        o,
+        &FromHalf::MakeKey {
+            tpm_required: false,
+        },
+    )
+    .unwrap();
+    let ToHalf::Key(key) = next(i) else {
+        panic!("no key");
+    };
+    *key
+}
+
+/// H-o3 (S1-7b's part, code review S3): `init` and `restore` take only their own frames, and a
+/// frame out of its place ends them with nothing of the node written: `init` refuses a `done`, a
+/// line to show, and a recovery code before it asked for the node's key; `restore` refuses a
+/// recovery code and backup bytes from its half, a key asked for twice, and on a node in place a
+/// key asked for at all.
+#[test]
+fn init_and_restore_take_only_their_own_frames() {
+    let code = |_: &mut PipeReader, o: &mut PipeWriter| {
+        wire::send_code(o, &torngat_keys::RecoveryCode::generate().unwrap()).unwrap();
+    };
+    let done = |_: &mut PipeReader, o: &mut PipeWriter| {
+        wire::send(o, &FromHalf::Done(Done::default())).unwrap();
+    };
+    let out = |_: &mut PipeReader, o: &mut PipeWriter| {
+        wire::send(o, &FromHalf::Out { line: "x".into() }).unwrap();
+    };
+    for (what, launch) in [
+        ("done", fake(done)),
+        ("out", fake(out)),
+        ("code", fake(code)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("torngat");
+        let e = init(&data, &init_args(dir.path()), &launch)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("refused"), "init, {what}: {e}");
+        assert!(
+            !data.join("identity").exists(),
+            "init, {what}: identity/ made"
+        );
+    }
+    let blob = |_: &mut PipeReader, o: &mut PipeWriter| {
+        wire::send_blob(o, b"x").unwrap();
+    };
+    let twice = |i: &mut PipeReader, o: &mut PipeWriter| {
+        key_of_restore(i, o);
+        wire::send(
+            o,
+            &FromHalf::MakeKey {
+                tpm_required: false,
+            },
+        )
+        .unwrap();
+    };
+    for (what, launch) in [
+        ("code", fake(code)),
+        ("blob", fake(blob)),
+        ("twice", fake(twice)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("torngat");
+        let e = restore(&data, &restore_args(), &mut no, &launch)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("does not take"), "restore, {what}: {e}");
+        assert!(
+            !data.join("node.json").exists(),
+            "restore, {what}: node.json written"
+        );
+    }
+    // In place: the node keeps its key, so none is asked for.
+    let d = dirs(&node(
+        Role::Controller,
+        Some(section(1, MemberKind::Controller)),
+        None,
+    ));
+    let ident = d.node.join("identity");
+    crate::private_dir(&ident).unwrap();
+    for f in ["ca.pem", "node.pem"] {
+        std::fs::write(ident.join(f), "x").unwrap();
+    }
+    let json = std::fs::read(d.node.join("node.json")).unwrap();
+    let in_place = fake(|i, o| {
+        key_of_restore(i, o);
+    });
+    let e = restore(&d.node, &restore_args(), &mut no, &in_place)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("does not take"), "{e}");
+    assert_eq!(std::fs::read(d.node.join("node.json")).unwrap(), json);
+    assert!(!ident.join("node.key").exists(), "a key made in place");
+}
+
+/// H-o2 for `restore` on an empty state directory (code review S3): the set-up its half hands
+/// back is checked as `init`'s, before anything but the key is written: a certificate for another
+/// key is refused, and `node.json` and `identity/` hold nothing else.
+#[test]
+fn an_empty_restore_checks_the_set_up_its_controller_half_hands_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("torngat");
+    let launch = fake(|i, o| {
+        key_of_restore(i, o);
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let other = torngat_pki::ca::node_csr(&torngat_pki::ca::node_key().unwrap()).unwrap();
+        let set_up = honest(&ca, &other, &Name::new("c1").unwrap());
+        wire::send(o, &FromHalf::SetUp(Box::new(set_up))).unwrap();
+    });
+    let e = restore(&data, &restore_args(), &mut no, &launch)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("for another key") && e.contains("nothing written"),
+        "{e}"
+    );
+    for f in ["node.json", "identity/ca.pem", "identity/node.pem"] {
+        assert!(!data.join(f).exists(), "{f} written");
+    }
+}
+
+/// Security nit 1, senior N4 (S1-7b): the CA handed back is exactly one certificate, and the
+/// node's chain is its certificate and at most the CA's: more is refused. What is written in
+/// `identity/` is the certificates as checked, made again from their DER, never the half's text
+/// (here, with text around the certificates).
+#[test]
+fn the_node_half_writes_only_the_certificates_it_checked() {
+    let two_cas = |ca: &torngat_pki::Ca, csr: &[u8], name: &Name| wire::SetUp {
+        ca_pem: format!(
+            "{}{}",
+            ca.cert_pem(),
+            torngat_pki::Ca::generate().unwrap().cert_pem()
+        ),
+        ..honest(ca, csr, name)
+    };
+    let long_chain = |ca: &torngat_pki::Ca, csr: &[u8], name: &Name| {
+        let set_up = honest(ca, csr, name);
+        let other = torngat_pki::Ca::generate().unwrap();
+        wire::SetUp {
+            chain_pem: set_up
+                .chain_pem
+                .as_ref()
+                .map(|c| format!("{c}{}", other.cert_pem())),
+            ..set_up
+        }
+    };
+    type Bad = fn(&torngat_pki::Ca, &[u8], &Name) -> wire::SetUp;
+    let cases: [(Bad, &str); 2] = [
+        (two_cas, "more than one"),
+        (long_chain, "not the node's certificate and the CA's"),
+    ];
+    for (bad, why) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("torngat");
+        let e = init(&data, &init_args(dir.path()), &set_up_half(bad))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(why) && e.contains("nothing written"),
+            "{why}: {e}"
+        );
+        assert!(!data.join("node.json").exists(), "{why}: node.json written");
+    }
+    let noisy = |ca: &torngat_pki::Ca, csr: &[u8], name: &Name| {
+        let set_up = honest(ca, csr, name);
+        wire::SetUp {
+            ca_pem: format!("written by the half\n{}", set_up.ca_pem),
+            chain_pem: set_up
+                .chain_pem
+                .as_ref()
+                .map(|c| format!("{c}\ntrailing text\n")),
+            ..set_up
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("torngat");
+    init(&data, &init_args(dir.path()), &set_up_half(noisy)).unwrap();
+    for f in ["ca.pem", "node.pem"] {
+        let written = std::fs::read_to_string(data.join("identity").join(f)).unwrap();
+        let again: String = torngat_pki::pem_certs(written.as_bytes())
+            .unwrap()
+            .iter()
+            .map(|der| torngat_pki::cert_pem(der))
+            .collect();
+        assert_eq!(
+            written, again,
+            "{f}: not made again from the checked certificates"
+        );
+    }
+}
+
+/// Fix round 1, item 3 (S1-7b): what `init`'s controller half refuses before it asks for the
+/// node's key leaves nothing of the node, so `init` runs again: a controller directory that is
+/// not empty, more `--tpm-ca` certificates than the store keeps. And `--tpm-ca` text larger than
+/// one frame (64 certificates and their comments, over 64 KiB) crosses and is taken.
+#[test]
+fn what_init_refuses_before_the_key_leaves_nothing() {
+    let roots = |dir: &Path, n: usize, comment: usize| {
+        let mut pem = String::new();
+        for _ in 0..n {
+            pem.push_str(&"# a vendor's comment line, kept out of the store\n".repeat(comment));
+            pem.push_str(torngat_pki::Ca::generate().unwrap().cert_pem());
+        }
+        let f = dir.join("roots.pem");
+        std::fs::write(&f, pem).unwrap();
+        f
+    };
+    // A leftover controller directory.
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("torngat");
+    let cdata = crate::controller_dir(&data).unwrap();
+    crate::private_dir(&cdata.join("store")).unwrap();
+    let launch = Launch::in_process(cdata.clone(), false);
+    let e = init(&data, &init_args(dir.path()), &launch)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains(&cdata.display().to_string()), "{e}");
+    assert!(!data.join("identity").exists(), "identity/ made");
+    // Too many roots.
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("torngat");
+    let args = InitArgs {
+        tpm_ca: vec![roots(dir.path(), 65, 0)],
+        ..init_args(dir.path())
+    };
+    let launch = Launch::in_process(crate::controller_dir(&data).unwrap(), false);
+    let e = init(&data, &args, &launch).unwrap_err().to_string();
+    assert!(e.contains("--tpm-ca") && e.contains("64"), "{e}");
+    assert!(!data.join("identity").exists(), "identity/ made");
+    // 64 roots with their comments, more than a frame: taken.
+    let file = roots(dir.path(), 64, 25);
+    assert!(std::fs::metadata(&file).unwrap().len() > 64 * 1024);
+    let args = InitArgs {
+        tpm_ca: vec![file],
+        ..init_args(dir.path())
+    };
+    init(&data, &args, &launch).unwrap();
+    assert_eq!(crate::node_config(&data).unwrap().role, Role::Controller);
 }

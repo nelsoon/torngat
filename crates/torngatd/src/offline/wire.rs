@@ -15,9 +15,11 @@
 //!   written from the code's own zeroized text and read into a zeroized buffer, parsed at once
 //!   into a [`RecoveryCode`]. [`Code`] and [`Incoming`] have no `Debug` and no `Display`
 //!   (`secret_frames_have_no_debug`).
-//! - The backup a `restore` opens crosses from the node half in frames of raw bytes ([`BLOB`]),
-//!   then [`ToHalf::BlobEnd`] with its length: sealed (it opens only with the recovery code), with
-//!   no limit of size but the half's memory, as when `restore` read the file itself.
+//! - Bytes larger than a message cross from the node half in frames of raw bytes ([`BLOB`]), then
+//!   [`ToHalf::BlobEnd`] with their length ([`send_blob`]): the backup a `restore` opens, sealed
+//!   (it opens only with the recovery code), with no limit of size but the half's memory, as when
+//!   `restore` read the file itself; and the `--tpm-ca` certificates of `init` (public), which the
+//!   half bounds.
 //! - The join token `init` makes never crosses: the node half makes it, keeps it and sends its
 //!   record only (a hash of its secret).
 //! - Nothing here logs a body, and a refusal names what was wrong, never what was sent.
@@ -37,7 +39,10 @@ use torngat_api::Name;
 use crate::member::MemberConfig;
 use crate::{NodeConfig, Res};
 
-/// The version of this protocol, in `start`.
+/// The version of this protocol, in `start`. It stays 1 while it changes within a release (as for
+/// S1-7b's `init` and `restore`): both halves are one executable, and `start` also names the
+/// release, so a half of another build is refused whatever this number says. It is raised only
+/// if two builds of one release could ever talk.
 pub(crate) const OFFLINE: u32 = 1;
 /// A JSON message's frame.
 const MESSAGE: u8 = b'm';
@@ -90,13 +95,14 @@ pub(crate) struct Init {
     /// Whether nodes must hold their key in an attested TPM.
     pub tpm_required: bool,
     pub boot_policy: torngat_pki::BootPolicy,
-    /// The `--tpm-ca` files, as PEM text, each read and checked as PEM certificates.
-    pub tpm_ca: Vec<String>,
     pub roles: std::collections::BTreeSet<torngat_api::node::Role>,
     #[serde(default)]
     pub peer_address: Option<SocketAddr>,
-    pub key: KeyMade,
+    /// The record of the join token the node half made and keeps (a hash of its secret).
     pub join_token: torngat_pki::JoinTokenRecord,
+    // Not here: the `--tpm-ca` certificates, which follow `start` in [`BLOB`] frames (they can be
+    // larger than a message), and the node's key, made once the half asked for it
+    // ([`FromHalf::MakeKey`]), after its checks: a refusal leaves nothing of the node.
 }
 
 /// What `restore`'s node half asks of its controller half: its public arguments.
@@ -227,11 +233,22 @@ pub(crate) enum FromHalf {
     /// `restore`: the node half asks the operator for the recovery code, reads the backup, and
     /// sends both: the code ([`CODE`]), then the backup ([`BLOB`] frames, [`ToHalf::BlobEnd`]).
     AskBackup,
-    /// `restore` on an empty state directory: the node half makes the node's key (in the TPM, or
-    /// in a file when the backup's cluster allows file keys and there is no TPM) and answers with
-    /// [`ToHalf::Key`].
+    /// `init`, once its checks passed, and `restore` on an empty state directory, once confirmed:
+    /// the node half makes the node's key (in the TPM, or in a file when the cluster allows file
+    /// keys and there is no TPM) and answers with [`ToHalf::Key`].
     MakeKey {
         tpm_required: bool,
+    },
+    /// `restore` on an empty state directory, before the confirmation: the node half checks that
+    /// it can make the key [`FromHalf::MakeKey`] will ask for (a TPM the backup's cluster
+    /// requires), and ends the command if not. No answer.
+    CheckKey {
+        tpm_required: bool,
+    },
+    /// `restore`: a line for the operator's standard output, shown once `node.json` is written
+    /// (one frame each: a cluster's summary can be larger than a message).
+    Later {
+        line: String,
     },
     /// The end of `init` and `restore`: what the node half checks, then writes in its own
     /// directory.
@@ -257,9 +274,6 @@ pub(crate) struct SetUp {
     pub chain_pem: Option<String>,
     /// `node.json`'s member section: the controller voter the store was set up with.
     pub member: MemberConfig,
-    /// Lines for the operator's standard output, once `node.json` is written.
-    #[serde(default)]
-    pub lines: Vec<String>,
 }
 
 /// A recovery code that crossed in its own frame. No `Debug`, no `Display`.

@@ -576,7 +576,11 @@ pub(crate) async fn restore_half(
                 crate::replaced::DIR
             )
         }
-        None => format!("this machine, as node {name}"),
+        None => {
+            // A TPM the cluster requires and this machine lacks: refused before the question.
+            talk.check_key(policy.required)?;
+            format!("this machine, as node {name}")
+        }
     };
     let confirmed = talk.ask(&format!(
         "Restore it on {here}, which becomes the cluster's one controller? Changes made since \
@@ -696,12 +700,16 @@ pub(crate) async fn restore_half(
         &removing_controllers,
         &controller_roles_taken,
     ));
+    let member = crate::member::MemberConfig::controller(id, crate::store_uid(data)?);
+    // One frame each, before the set-up: shown once `node.json` is written.
+    for line in &lines {
+        talk.later(line)?;
+    }
     Ok(SetUp {
         name,
         ca_pem: ca.cert_pem().to_owned(),
         chain_pem,
-        member: crate::member::MemberConfig::controller(id, crate::store_uid(data)?),
-        lines,
+        member,
     })
 }
 /// What became of the backup's controller members (ended, or being removed: none kept) and of the
