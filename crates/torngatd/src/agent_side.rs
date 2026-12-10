@@ -263,7 +263,7 @@ async fn exec_main_status() -> Option<i32> {
 }
 
 /// [`exec_main_status`] from `systemctl show`'s `text`: the status only when the unit is in
-/// `auto-restart` or `failed` and its main process exited (`ExecMainCode` 1, `CLD_EXITED`: not
+/// `auto-restart` (or `auto-restart-queued`) or `failed` and its main process exited (`ExecMainCode` 1, `CLD_EXITED`: not
 /// killed by a signal).
 fn ended_status(text: &str) -> Option<i32> {
     let value = |name: &str| {
@@ -271,7 +271,11 @@ fn ended_status(text: &str) -> Option<i32> {
             .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
             .map(str::trim)
     };
-    let waiting = matches!(value("SubState"), Some("auto-restart" | "failed"));
+    // `auto-restart-queued`: systemd 254 and later, once the restart's timer ran out.
+    let waiting = matches!(
+        value("SubState"),
+        Some("auto-restart" | "auto-restart-queued" | "failed")
+    );
     (waiting && value("ExecMainCode") == Some("1"))
         .then(|| value("ExecMainStatus")?.parse().ok())
         .flatten()
@@ -783,10 +787,6 @@ mod tests {
     use torngat_api::Name;
     use torngat_api::node::{MemberAction, MemberInstruction, MemberKind, MemberLeader};
 
-    /// H-o4 (#144 step 1, S1-7b): the refusal in the node's status is the controller program's
-    /// word, read from its exit status alone: its own status for a recovery cut short gives
-    /// `recovery_cut_short`; any other status (a success, any failure, a signal, none known)
-    /// gives none.
     /// Fix round 1 (S1-7b, spec section 7): once reported, the refusal stays until a fresh report
     /// of the program or until `node.json` has no member section; a status that tells no refusal
     /// (none known, a process started again and running, another failure) does not clear it, so it
@@ -818,6 +818,7 @@ mod tests {
         };
         assert_eq!(ended_status(&show("auto-restart", 1, 78)), Some(78));
         assert_eq!(ended_status(&show("failed", 1, 78)), Some(78));
+        assert_eq!(ended_status(&show("auto-restart-queued", 1, 78)), Some(78));
         assert_eq!(ended_status(&show("running", 1, 78)), None);
         assert_eq!(ended_status(&show("running", 0, 0)), None);
         assert_eq!(ended_status(&show("start", 1, 78)), None);
@@ -870,6 +871,10 @@ mod tests {
         supervisor.stop().await.unwrap();
     }
 
+    /// H-o4 (#144 step 1, S1-7b): the refusal in the node's status is the controller program's
+    /// word, read from its exit status alone: its own status for a recovery cut short gives
+    /// `recovery_cut_short`; any other status (a success, any failure, a signal, none known)
+    /// gives none.
     #[test]
     fn a_refusal_is_the_program_s_word_from_its_exit_status() {
         assert_eq!(

@@ -641,7 +641,8 @@ fn key_of_restore(i: &mut PipeReader, o: &mut PipeWriter) -> wire::KeyMade {
 
 /// H-o3 (S1-7b's part, code review S3): `init` and `restore` take only their own frames, and a
 /// frame out of its place ends them with nothing of the node written: `init` refuses a `done`, a
-/// line to show, and a recovery code before it asked for the node's key; `restore` refuses a
+/// line to show (now, or once `node.json` is written: `restore`'s alone), and a recovery code
+/// before it asked for the node's key; `restore` refuses a
 /// recovery code and backup bytes from its half, a key asked for twice, and on a node in place a
 /// key asked for at all.
 #[test]
@@ -655,9 +656,13 @@ fn init_and_restore_take_only_their_own_frames() {
     let out = |_: &mut PipeReader, o: &mut PipeWriter| {
         wire::send(o, &FromHalf::Out { line: "x".into() }).unwrap();
     };
+    let later = |_: &mut PipeReader, o: &mut PipeWriter| {
+        wire::send(o, &FromHalf::Later { line: "x".into() }).unwrap();
+    };
     for (what, launch) in [
         ("done", fake(done)),
         ("out", fake(out)),
+        ("later", fake(later)),
         ("code", fake(code)),
     ] {
         let dir = tempfile::tempdir().unwrap();

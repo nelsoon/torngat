@@ -633,7 +633,8 @@ One executable, two programs:
   as the single process did, when the program starts, stops and is restarted, and when the wipe
   unit runs (only with the program stopped and no member section). The program
   (`crates/torngatd/src/program.rs`) refuses root, refuses a recovery cut short before it asks the
-  agent, takes its membership from `hello` and reports its state; the agent acts on a report only
+  agent (since S1-7b with exit status 78, which the agent relays as `status.controller_refusal`,
+  a hint, not evidence), takes its membership from `hello` and reports its state; the agent acts on a report only
   for the section's id. The program keeps the membership of its first `hello` and ends with a
   failure when a later one names another (its unit starts it again); the agent switches the node
   to the controller's role on the program's `keys_held`, from a fresh report. A node without the
