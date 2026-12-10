@@ -1751,8 +1751,8 @@ async fn run(
             (Some(supervisor), membership, Some(serving), Some(expiry))
         }
         None => {
-            // An older base image: the node's own work goes on; the controller's unit fails on
-            // its own, and no membership is acted on.
+            // An older base image: the node's own work goes on; nothing starts the controller's
+            // unit, and no membership is acted on.
             tracing::error!(
                 "the user torngat-controller is missing (the base image's sysusers.d makes \
                  it): this node runs no controller program, and acts on no membership of the \
@@ -3324,8 +3324,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
-    /// An older base image, without the controller's user: the agent runs on without a
-    /// supervisor (the controller's unit fails alone), instead of the whole agent failing.
     /// The stop order: the membership task ends before the socket stops serving (a restart or a
     /// wipe of the program under way is finished while the program can still ask the agent).
     #[tokio::test(start_paused = true)]
@@ -3359,6 +3357,8 @@ mod tests {
         );
     }
 
+    /// An older base image, without the controller's user: the agent runs on without a
+    /// supervisor (nothing starts the controller's unit), instead of the whole agent failing.
     #[test]
     fn without_the_controller_user_the_agent_runs_without_a_supervisor() {
         let without = "root:x:0:0:root:/root:/bin/bash\n";

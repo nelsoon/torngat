@@ -382,15 +382,15 @@ impl Reports {
     }
 
     /// Member `id` (a controller) answers `left` to a controller recovered alone: reported at once,
-    /// and taken only once the agent wrote the node's leave (it answers the report then). A
-    /// refusal takes it back: the answer is asked again.
+    /// and taken only once the agent wrote the node's leave (it answers the report then). Only
+    /// then is it in the reports sent again ([`report`]): a refusal leaves it out, and the answer
+    /// is asked again.
     pub(crate) async fn left(&self, agent: &Agent, id: NodeId) -> Res<()> {
+        let mut r = self.now();
+        r.left = Some(id);
+        agent.report(r).await?;
         self.update(|r| r.left = Some(id));
-        let sent = agent.report(self.now()).await;
-        if sent.is_err() {
-            self.update(|r| r.left = None);
-        }
-        sent
+        Ok(())
     }
 }
 
@@ -623,7 +623,7 @@ pub(crate) mod tests {
     pub(crate) struct Fake {
         membership: Option<Membership>,
         hellos: std::sync::atomic::AtomicUsize,
-        /// `node_chain` answers only after an hour.
+        /// `node_chain`, and a report that says `left`, answer only after an hour.
         slow: bool,
         reports: std::sync::atomic::AtomicUsize,
         /// The node's chain and its key's request, when set.
@@ -683,7 +683,10 @@ pub(crate) mod tests {
         async fn node_certificate(&self, _: Chain) -> Result<Outcome, Refusal> {
             Err(Refusal::new(Code::Unavailable, "fake"))
         }
-        async fn report(&self, _: Report) -> Result<(), Refusal> {
+        async fn report(&self, r: Report) -> Result<(), Refusal> {
+            if self.slow && r.left.is_some() {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
             self.reports
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
@@ -889,6 +892,27 @@ pub(crate) mod tests {
         assert_eq!(fake.reports.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!relaying.is_finished());
         relaying.abort();
+    }
+
+    /// A `left` goes into the reports sent again (every [`REPORT_AGAIN`], or at any change) only
+    /// once the agent took it: while its own report waits on the agent, the others do not carry
+    /// it, so that a failure of its own cannot come after the agent acted on another's.
+    #[tokio::test]
+    async fn left_is_sent_again_only_once_the_agent_took_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut slow = held(true, false);
+        slow.node = Name::new("slow").unwrap();
+        let (args, _fake) = against_fake(dir.path(), Some(slow)).await;
+        let agent = connected(&args).await;
+        let reports = Reports::default();
+        let sending = tokio::spawn({
+            let reports = reports.clone();
+            async move { reports.left(&agent, 5).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!sending.is_finished());
+        assert_eq!(reports.now().left, None, "carried before the agent took it");
+        sending.abort();
     }
 
     /// N1: its units run it as its own user, never root, with no capabilities, without access to
