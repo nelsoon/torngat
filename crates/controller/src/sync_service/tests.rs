@@ -2015,6 +2015,231 @@ async fn an_answer_stops_when_leadership_is_lost() {
     fx.store.shutdown().await.unwrap();
 }
 
+// ---------- a stream that ends for lost leadership names the leader ----------
+
+/// Faults for a controller whose leadership a test takes away (confirmations every 100 ms), and
+/// whose view of who leads the test sets.
+fn deposable() -> Arc<Faults> {
+    Arc::new(Faults {
+        timing: Some(quick(Duration::from_millis(300), Duration::from_secs(60))),
+        ..Default::default()
+    })
+}
+
+/// This replica sees `leading` as who leads from now on.
+fn sees(faults: &Faults, leading: crate::leader::Leading) {
+    *faults.leading.lock().unwrap() = Some(leading);
+}
+
+/// Another member leads, and its record is applied here: its control endpoint is known.
+fn ctl_2() -> crate::leader::Leading {
+    crate::leader::Leading::Other(crate::leader::Known {
+        id: 2,
+        node: Some(n("ctl-2")),
+        control: Some("192.0.2.2:7443".parse().unwrap()),
+        api: Some("192.0.2.2:8443".parse().unwrap()),
+        join: Some("192.0.2.2:7444".parse().unwrap()),
+    })
+}
+
+/// The hint a stream's end carries: the not-leader marker and the leader's control endpoint.
+fn hint(end: &Status) -> (Option<&str>, Option<&str>) {
+    let get = |k| end.metadata().get(k).map(|v| v.to_str().unwrap());
+    (
+        get(torngat_proto::leader::NOT_LEADER),
+        get(torngat_proto::leader::LEADER_ADDRESS),
+    )
+}
+
+/// Takes the leadership away (definitely) and waits until the index sees it.
+async fn depose(fx: &Fx, faults: &Faults) {
+    faults
+        .not_leader
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    until(|| matches!(fx.index.serving(), crate::node_index::View::Unavailable)).await;
+}
+
+/// Q9 test 1: a served stream of a controller deposed while no leader is known yet waits for one;
+/// known 200 ms later, the stream ends naming it, so the node dials it first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_ended_for_lost_leadership_waits_to_name_the_leader() {
+    let faults = deposable();
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    let cx = SyncCtx {
+        naming_wait: Duration::from_secs(30),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    sees(&faults, crate::leader::Leading::Nobody);
+    depose(&fx, &faults).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sees(&faults, ctl_2());
+    let end = p.ended().await;
+    assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+    assert_eq!(hint(&end), (Some("1"), Some("192.0.2.2:7443")), "{end:?}");
+    fx.store.shutdown().await.unwrap();
+}
+
+/// Q9 test 2: with no leader known for the whole bound (the store's longest election timeout by
+/// default), the stream ends once the bound has passed, as it did before the wait: the marker,
+/// no address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_with_no_leader_to_name_ends_after_the_bound_without_one() {
+    let faults = deposable();
+    let fx = Fx::with(faults.clone()).await;
+    // The store's `election_timeout_max`.
+    assert_eq!(fx.cx.naming_wait, Duration::from_millis(1200));
+    let cert = fx.node("n1").await;
+    let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    sees(&faults, crate::leader::Leading::Nobody);
+    // Before the loss: the stream's wait starts after this.
+    let lost = std::time::Instant::now();
+    depose(&fx, &faults).await;
+    let end = p.ended().await;
+    let took = lost.elapsed();
+    assert_eq!(hint(&end), (Some("1"), None), "{end:?}");
+    assert!(took >= fx.cx.naming_wait, "ended after {took:?}");
+    assert!(
+        took < fx.cx.naming_wait + Duration::from_secs(5),
+        "ended after {took:?}"
+    );
+    fx.store.shutdown().await.unwrap();
+}
+
+/// Q9 test 3: a controller that leads again during the wait ends the stream at once, with the
+/// plain `UNAVAILABLE` of a controller that may serve again (the node dials it again), not the
+/// refusal of one that does not lead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_waiting_to_name_the_leader_ends_at_once_when_this_replica_leads_again() {
+    let faults = deposable();
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    let cx = SyncCtx {
+        naming_wait: Duration::from_secs(30),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    sees(&faults, crate::leader::Leading::Nobody);
+    depose(&fx, &faults).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let back = std::time::Instant::now();
+    sees(&faults, crate::leader::Leading::Me);
+    let end = p.ended().await;
+    assert!(
+        back.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        back.elapsed()
+    );
+    assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+    assert_eq!(hint(&end), (None, None), "{end:?}");
+    fx.store.shutdown().await.unwrap();
+}
+
+/// Q9 test 4: an answer cut by the loss gives its share of the answers' budget back before the
+/// stream waits for a leader to name: the budget is whole while the stream still waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_cut_by_lost_leadership_gives_its_budget_back_before_the_wait() {
+    let faults = deposable();
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    for k in 0..SEND_QUEUE * 3 {
+        fx.put(&format!("x{k}"), Some("n1")).await;
+    }
+    let cx = SyncCtx {
+        send_wait: Duration::from_secs(60),
+        naming_wait: Duration::from_secs(30),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    until(|| p.down.len() == SEND_QUEUE).await;
+    assert!(cx.answers.available_permits() < ANSWER_BUDGET_MIB as usize);
+    sees(&faults, crate::leader::Leading::Nobody);
+    depose(&fx, &faults).await;
+    // The node takes what was queued; the stream then sees the loss, and waits.
+    while let Ok(m) = tokio::time::timeout(Duration::from_secs(1), p.down.recv()).await {
+        assert!(
+            matches!(m, Some(Ok(_))),
+            "ended before a leader is known: {m:?}"
+        );
+    }
+    until(|| cx.answers.available_permits() == ANSWER_BUDGET_MIB as usize).await;
+    assert!(p.down.is_empty(), "still waiting for a leader to name");
+    sees(&faults, ctl_2());
+    let end = p.ended().await;
+    assert_eq!(hint(&end), (Some("1"), Some("192.0.2.2:7443")), "{end:?}");
+    fx.store.shutdown().await.unwrap();
+}
+
+/// Q9 test 5: every stream of a deposed controller ends with the same hint, after one wait for a
+/// leader to name shared by them all, not one each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_stream_ends_naming_the_leader_after_one_shared_wait() {
+    const STREAMS: usize = 50;
+    let faults = deposable();
+    let fx = Fx::with(faults.clone()).await;
+    let cx = SyncCtx {
+        naming_wait: Duration::from_secs(30),
+        ..fx.cx.clone()
+    };
+    let mut peers = Vec::new();
+    for k in 0..STREAMS {
+        let node = format!("n{k}");
+        let cert = fx.node(&node).await;
+        let mut p = Peer::open(&cx, &node, &cert, Synced::new());
+        p.compared().await;
+        peers.push(p);
+    }
+    sees(&faults, crate::leader::Leading::Nobody);
+    depose(&fx, &faults).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sees(&faults, ctl_2());
+    for p in &mut peers {
+        let end = p.ended().await;
+        assert_eq!(
+            hint(&end),
+            (Some("1"), Some("192.0.2.2:7443")),
+            "{}: {end:?}",
+            p.node
+        );
+    }
+    assert_eq!(
+        faults.namings.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one wait for every stream"
+    );
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A wait for a leader to name ends when the store closes (the controller stops, within its 1 s
+/// grace): the stream ends then with what is known, not at the bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_to_name_the_leader_ends_when_the_store_closes() {
+    let faults = deposable();
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    let cx = SyncCtx {
+        naming_wait: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    sees(&faults, crate::leader::Leading::Nobody);
+    depose(&fx, &faults).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let closed = std::time::Instant::now();
+    fx.store.shutdown().await.unwrap();
+    let end = p.ended().await;
+    assert!(
+        closed.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        closed.elapsed()
+    );
+    assert_eq!(hint(&end), (Some("1"), None), "{end:?}");
+}
 /// An answer being sent stops when its node's identity no longer admits its certificate (the node
 /// was revoked): the stream ends with the refusal, not at the answer's deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -60,6 +60,9 @@ struct Inner {
     /// Directed links to cut once the next append that carries entries is answered on them
     /// ([`TestNet::cut_after_next_append`]).
     cut_after_append: BTreeSet<(NodeId, NodeId)>,
+    /// Directed links to cut once the next vote request is handled on them
+    /// ([`TestNet::cut_after_next_vote`]).
+    cut_after_vote: BTreeSet<(NodeId, NodeId)>,
     faults: Option<Faults>,
     /// Nodes removed from the cluster: every message from or to one is refused, as the peer
     /// service refuses a member whose record says `removed`. Never undone (ids are not reused).
@@ -136,10 +139,19 @@ impl TestNet {
         self.lock().cut_after_append.insert((from, to));
     }
 
+    /// Cuts the direction from `from` to `to` (as [`Self::cut`]) as soon as `to` has handled
+    /// the next vote request from `from` (not a pre-vote): `to` has seen `from` campaign, and
+    /// nothing `from` sends afterwards reaches it, `from`'s appends as the leader included. The
+    /// answer still reaches `from`.
+    pub fn cut_after_next_vote(&self, from: NodeId, to: NodeId) {
+        self.lock().cut_after_vote.insert((from, to));
+    }
+
     pub fn heal(&self) {
         let mut g = self.lock();
         g.cut.clear();
         g.cut_after_append.clear();
+        g.cut_after_vote.clear();
     }
 
     /// Marks `node` as removed from the cluster, for good: from now on every message it sends,
@@ -333,6 +345,12 @@ impl RaftNetworkV2<TypeConfig> for Conn {
     ) -> Result<VoteResponse<TypeConfig>, RpcError> {
         let raft = self.net.vote_request(self.from, self.to).await?;
         let res = raft.vote(rpc).await.map_err(unreachable)?;
+        {
+            let mut g = self.net.lock();
+            if g.cut_after_vote.remove(&(self.from, self.to)) {
+                g.cut.insert((self.from, self.to));
+            }
+        }
         self.net.respond(self.from, self.to).await?;
         Ok(res)
     }

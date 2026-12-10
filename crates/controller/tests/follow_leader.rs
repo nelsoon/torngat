@@ -228,6 +228,11 @@ fn scope() -> torngat_api::Scope {
 
 impl Three {
     async fn form() -> Self {
+        Self::form_with(|_| torngat_store::default_config()).await
+    }
+
+    /// The same, member `id`'s Raft configured with `config(id)`.
+    async fn form_with(config: impl Fn(NodeId) -> openraft::Config) -> Self {
         let net = TestNet::default();
         let ca = Arc::new(Ca::generate().unwrap());
         let c = ca.issue_controller().unwrap();
@@ -243,14 +248,9 @@ impl Three {
         let mut stores = BTreeMap::new();
         for id in 1..=3 {
             let dir = TempDir::new().unwrap();
-            let store = Store::open(
-                dir.path(),
-                id,
-                torngat_store::default_config(),
-                net.factory(id),
-            )
-            .await
-            .unwrap();
+            let store = Store::open(dir.path(), id, config(id), net.factory(id))
+                .await
+                .unwrap();
             net.register(id, store.raft().clone());
             stores.insert(id, (store, dir));
         }
@@ -1289,6 +1289,95 @@ async fn a_served_node_follows_the_new_leader_at_once() {
     );
 }
 
+/// Q9 test 6, on real Raft: a leader deposed while it knows no leader keeps a served node's
+/// stream until it learns who leads, then ends it naming that leader. It hands leadership away,
+/// and nothing the next leader sends after its vote request reaches it: it has seen that member
+/// campaign (its vote is no longer a leader's) but not win. Its election timeouts (15 to 20 s
+/// here) keep it from campaigning meanwhile, and the longest bounds the wait: the cut is healed
+/// more than a confirmation period (1 s) after it stepped down, within the bound. (Cutting it off
+/// before it hands over is not enough: with pre-vote, a leader whose transfer is not taken over
+/// stays the leader until a pre-vote succeeds. Cutting only the next leader's messages to it is
+/// not either: the replies to its own heartbeats tell it the next leader at once.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_ended_by_a_leader_that_knew_no_successor_names_it_once_known() {
+    const OLD: NodeId = 1;
+    let three = Three::form_with(|id| {
+        let mut c = torngat_store::default_config();
+        if id == OLD {
+            c.election_timeout_min = 15_000;
+            c.election_timeout_max = 20_000;
+        }
+        c
+    })
+    .await;
+    three.stop_schedulers();
+    hand_to(&three, OLD).await;
+    let dir = TempDir::new().unwrap();
+    let cfg = three.node("n1", OLD, dir.path()).await;
+    let connector = torngat_agent::Connector::new(&cfg).unwrap();
+    let mut c = connector
+        .at(&three.front(OLD).to_string())
+        .connect()
+        .await
+        .unwrap();
+    let mut synced = torngat_agent::Synced::new();
+    let mut down = first_message(&mut c, &mut synced).await;
+    while !synced.due() {
+        let m = tokio::time::timeout(Duration::from_secs(20), down.message())
+            .await
+            .expect("a complete comparison")
+            .unwrap()
+            .expect("the stream ended before its comparison");
+        synced.apply(m).unwrap();
+    }
+    let new = (1..=3).find(|id| *id != OLD).unwrap();
+    three.net.cut_after_next_vote(new, OLD);
+    hand_to(&three, new).await;
+    until(
+        "the old leader steps down knowing no leader",
+        Duration::from_secs(30),
+        || async {
+            let s = &three.member(OLD).store;
+            !s.believes_leader() && s.known_leader().is_none()
+        },
+    )
+    .await;
+    // More than a confirmation period: its streams have seen the loss, and wait.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let early = tokio::time::timeout(Duration::from_millis(10), down.message()).await;
+    assert!(
+        early.is_err(),
+        "the stream ended knowing no leader: {early:?}"
+    );
+    three.net.heal();
+    let end = loop {
+        match tokio::time::timeout(Duration::from_secs(20), down.message())
+            .await
+            .expect("the stream ends within its bound")
+        {
+            Ok(Some(m)) => {
+                synced.apply(m).unwrap();
+            }
+            Ok(None) => panic!("ended without a status"),
+            Err(s) => break s,
+        }
+    };
+    let get = |k| {
+        end.metadata()
+            .get(k)
+            .map(|v| v.to_str().unwrap().to_owned())
+    };
+    assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+    assert_eq!(get(NOT_LEADER).as_deref(), Some("1"), "{end:?}");
+    // The leader it learnt: `new`, unless leadership moved again on the heal.
+    let named = three.leader_id_but(&[OLD]).await;
+    assert!(
+        [new, named]
+            .map(|id| Some(three.front(id).to_string()))
+            .contains(&get(LEADER_ADDRESS)),
+        "{end:?}"
+    );
+}
 /// The API of member `id`, on plain HTTP whose every request is the administrator's (as
 /// `serve_tls` marks a connection whose client proved a stored key), its consoles reached through
 /// its controller's links, whether it leads as its controller sees it.
