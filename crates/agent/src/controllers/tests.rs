@@ -559,3 +559,216 @@ fn a_heartbeat_that_succeeds_clears_the_hint() {
     hint.note(&Ok::<(), tonic::Status>(()), false);
     assert_eq!(hint.get(), None, "served: cleared");
 }
+/// A not-ready answer of a controller (`UNAVAILABLE`, "retry", with a retry hint of `ms`).
+fn not_ready(ms: u64) -> tonic::Status {
+    let mut s = tonic::Status::unavailable("sync is unavailable, retry");
+    s.metadata_mut()
+        .insert(RETRY_AFTER, ms.to_string().parse().unwrap());
+    s
+}
+
+/// The most times a hinted leader that is not ready yet is dialed again, whatever the spread: at
+/// the bottom of it, 0.25 + 0.5 + 1 + 2 + 4 = 7.75 s, and the next wait (4 s at least) would pass
+/// 10 s. The tests' loops stop on it: a wait that does not move time on (zero) fails them, it does
+/// not grow their lists without end (a mutation that did took 10 GB, 2026-12-10).
+const MOST_HINTED_RETRIES: usize = 5;
+
+/// Q9-5 (owner, 2026-12-10): a hinted leader that cannot serve yet (its index is not ready just
+/// after it took over) is dialed again within its retry hint, at 0.5 s doubling, before the round
+/// goes on to its other candidates, the old leader among them. Only the hint followed last, and
+/// only for a not-ready answer with a retry hint; at most 10 s whatever the hint says. Q9-6
+/// (owner, 2026-12-10): each wait is spread over the upper half of its step, so the exact waits
+/// are checked at the top and the bottom of the spread, and the bounds for any spread.
+#[test]
+fn a_hinted_leader_not_ready_yet_is_dialed_again_within_its_retry_hint() {
+    let list = [a("192.0.2.1:7443"), a("192.0.2.2:7443")];
+    let mut round = Round::new("n1", None, None, &list, None);
+    let first = round.next().unwrap();
+    let hint = a("198.51.100.9:7443");
+    assert!(round.follow(hint));
+    assert_eq!(round.next(), Some(hint.to_string()));
+    // Not ready, hint 10 s, at the top of the spread: dialed again after 0.5, 1, 2 and 4 s (less
+    // a nanosecond each, 7.5 s in all; about 8 more would pass the hint), then the round goes on.
+    let mut t = Instant::now();
+    let mut waits = Vec::new();
+    while let Some(w) = round.retry_hinted(&hint.to_string(), &not_ready(10_000), t, u64::MAX) {
+        waits.extend([w]);
+        assert!(waits.len() <= MOST_HINTED_RETRIES, "{waits:?}");
+        t += w;
+        assert_eq!(round.next(), Some(hint.to_string()), "dialed again next");
+    }
+    let s = Duration::from_millis;
+    let ns = Duration::from_nanos(1);
+    assert_eq!(
+        waits,
+        [s(500) - ns, s(1000) - ns, s(2000) - ns, s(4000) - ns]
+    );
+    let rest = all(round);
+    assert_eq!(rest.len(), 1);
+    assert!(!rest.contains(&first));
+
+    let fresh = || {
+        let mut r = Round::new("n1", None, None, &list, None);
+        r.next();
+        assert!(r.follow(hint));
+        r.next();
+        r
+    };
+    let now = Instant::now();
+    let any = crate::backoff::spread_seed();
+    // Another candidate than the hint, another answer, or no retry hint: the round goes on.
+    assert_eq!(
+        fresh().retry_hinted(&first, &not_ready(10_000), now, any),
+        None
+    );
+    let mut not_leader = refused(Some("ctl-9"), Some("198.51.100.8:7443"));
+    not_leader
+        .metadata_mut()
+        .insert(RETRY_AFTER, "10000".parse().unwrap());
+    let other = fresh().retry_hinted(&hint.to_string(), &not_leader, now, any);
+    assert_eq!(
+        other, None,
+        "the refusal of a controller that does not lead"
+    );
+    let plain = tonic::Status::unavailable("sync is unavailable, retry");
+    assert_eq!(
+        fresh().retry_hinted(&hint.to_string(), &plain, now, any),
+        None
+    );
+    let mut gone = tonic::Status::permission_denied("no");
+    gone.metadata_mut()
+        .insert(RETRY_AFTER, "10000".parse().unwrap());
+    assert_eq!(
+        fresh().retry_hinted(&hint.to_string(), &gone, now, any),
+        None
+    );
+    // A short hint (1 s), at the top of the spread: once.
+    let mut r = fresh();
+    assert_eq!(
+        r.retry_hinted(&hint.to_string(), &not_ready(1000), now, u64::MAX),
+        Some(s(500) - ns)
+    );
+    assert_eq!(
+        r.retry_hinted(&hint.to_string(), &not_ready(1000), now + s(500), u64::MAX),
+        None
+    );
+    // The waits of a fresh round answered not ready with a hint of `hint_ms` each time, all
+    // drawn from `random`.
+    let waits_of = |hint_ms: u64, random: u64| {
+        let mut r = fresh();
+        let mut t = now;
+        let mut waits = Vec::new();
+        while let Some(w) = r.retry_hinted(&hint.to_string(), &not_ready(hint_ms), t, random) {
+            t += w;
+            waits.extend([w]);
+            assert!(
+                waits.len() <= MOST_HINTED_RETRIES,
+                "{hint_ms} ms: {waits:?}"
+            );
+        }
+        waits
+    };
+    // A long one: 10 s at most (0.5 + 1 + 2 + 4 = 7.5; about 8 more would pass 10).
+    assert_eq!(waits_of(3_600_000, u64::MAX).len(), 4);
+    // At the bottom of the spread: half of each step, one more within 10 s (3.75 s, then 4).
+    assert_eq!(
+        waits_of(3_600_000, 0),
+        [s(250), s(500), s(1000), s(2000), s(4000)]
+    );
+    // Whatever the spread: each wait in the upper half of its step (0.5 s doubling), at least one,
+    // all of them within the hint and within 10 s.
+    let mut randoms: Vec<u64> = vec![0, 1, 1 << 63, u64::MAX];
+    randoms.extend((0..50).map(|_| crate::backoff::spread_seed()));
+    for random in randoms {
+        for hint_ms in [1000, 2500, 10_000, 3_600_000] {
+            let waits = waits_of(hint_ms, random);
+            assert!(!waits.is_empty(), "{hint_ms} ms, {random}");
+            let mut step = HINTED_FIRST_WAIT;
+            for w in &waits {
+                assert!(*w >= step / 2 && *w < step, "{w:?} of {step:?}, {random}");
+                step *= 2;
+            }
+            let total: Duration = waits.iter().sum();
+            assert!(
+                total <= s(hint_ms).min(HINTED_RETRY_MAX),
+                "{total:?} for {hint_ms} ms, {random}"
+            );
+        }
+    }
+}
+
+/// S1 (pre-PR review): a hint named again right after keeps its wait. A hinted leader whose
+/// retries ran out, hinted again by another candidate in the same round, is dialed once more at
+/// once (a hint is followed as before) but not dialed again on its not-ready answer: its wait is
+/// over, it does not start another one.
+#[test]
+fn a_hinted_leader_followed_again_in_the_same_round_gets_no_second_wait() {
+    let list = [
+        a("192.0.2.1:7443"),
+        a("192.0.2.2:7443"),
+        a("192.0.2.3:7443"),
+    ];
+    let mut round = Round::new("n1", None, None, &list, None);
+    round.next();
+    let hint = a("198.51.100.9:7443");
+    assert!(round.follow(hint));
+    assert_eq!(round.next(), Some(hint.to_string()));
+    let mut t = Instant::now();
+    let mut retries = 0;
+    while let Some(w) = round.retry_hinted(&hint.to_string(), &not_ready(10_000), t, u64::MAX) {
+        retries += 1;
+        assert!(retries <= MOST_HINTED_RETRIES);
+        t += w;
+        assert_eq!(round.next(), Some(hint.to_string()));
+    }
+    assert_eq!(retries, 4);
+    // The round goes on; the next candidate names the same leader again.
+    assert!(round.next().is_some());
+    assert!(round.follow(hint));
+    assert_eq!(round.next(), Some(hint.to_string()), "followed at once");
+    assert_eq!(
+        round.retry_hinted(&hint.to_string(), &not_ready(10_000), t, u64::MAX),
+        None,
+        "no second wait in the same round"
+    );
+    // Another hint followed meanwhile is a wait of its own.
+    let other = a("198.51.100.8:7443");
+    assert!(round.follow(other));
+    assert_eq!(round.next(), Some(other.to_string()));
+    assert_eq!(
+        round.retry_hinted(&other.to_string(), &not_ready(10_000), t, u64::MAX),
+        Some(Duration::from_millis(500) - Duration::from_nanos(1))
+    );
+}
+
+/// Q9-6: nodes that a leader change sends to the same hinted leader, not ready yet, do not dial it
+/// again at the same time: the waits differ with the random value, within their bounds.
+#[test]
+fn the_waits_before_a_hinted_leader_is_dialed_again_differ_from_node_to_node() {
+    let list = [a("192.0.2.1:7443")];
+    let hint = a("198.51.100.9:7443");
+    let now = Instant::now();
+    let first_wait = |random: u64| {
+        let mut r = Round::new("n1", None, None, &list, None);
+        r.next();
+        assert!(r.follow(hint));
+        r.next();
+        r.retry_hinted(&hint.to_string(), &not_ready(10_000), now, random)
+            .unwrap()
+    };
+    let s = Duration::from_millis;
+    let (low, high) = (first_wait(0), first_wait(u64::MAX));
+    assert_ne!(low, high);
+    for w in [low, high] {
+        assert!(w >= s(250) && w < s(500), "{w:?}");
+    }
+    // The system's values: 20 nodes do not all draw the same wait.
+    let drawn: std::collections::BTreeSet<Duration> = (0..20)
+        .map(|_| first_wait(crate::backoff::spread_seed()))
+        .collect();
+    assert!(drawn.len() > 1, "{drawn:?}");
+    assert!(
+        drawn.iter().all(|w| *w >= s(250) && *w < s(500)),
+        "{drawn:?}"
+    );
+}

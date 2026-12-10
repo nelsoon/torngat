@@ -46,8 +46,13 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   controller, the controller of its last comparison, its list from a place taken from its name, its
   `node.json` address. A controller that does not lead refuses every control call before its
   handler (`crates/controller/src/leader.rs`, the interceptor of `serve`) with `UNAVAILABLE` and the
-  leader's node and endpoint in metadata; the agent dials that hint next and never keeps it
-  (`crates/agent/src/controllers.rs`). Calls made once (member certificates,
+  leader's node and endpoint in metadata; a `Sync` stream it ends because it no longer leads
+  ends with the same refusal, after waiting at most the store's longest election timeout (1.2 s)
+  for a leader it can name (or to be confirmed as the leader again). The agent dials that hint
+  next and never keeps it (`crates/agent/src/controllers.rs`); a hinted leader that cannot serve
+  yet (a retry hint) is dialed again, after spread waits (0.5 s doubling, each drawn over the
+  upper half of its step), within that hint and at most 10 s, before the round goes on. Calls
+  made once (member certificates,
   the host target) go through the same rounds (`to_leader`). The agent keeps a fence on disk (the
   store history and the highest revision it acted on) and refuses a comparison of that history
   below it. Only a whole round without a session waits. They connect again after a random

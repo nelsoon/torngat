@@ -40,6 +40,14 @@
 //!   older than [`CONFIRM_GRACE`] streams end. A definite answer (another leader, or the replica
 //!   knows of one; Raft stopped) ends them at once. Every change of what it may do wakes every
 //!   stream.
+//! - A stream that ends because this replica no longer serves ends with the refusal of a
+//!   controller that does not lead, which names the leader when known ([`NodeIndex::lost`]).
+//!   While no leader can be named (an election; a leader whose record is not applied yet; this
+//!   replica told it does not lead while its Raft state still says it does, as during a
+//!   hand-over) it first waits, at most the bound its caller gives (the store's longest election
+//!   timeout), so the node is told where to go. That wait is one per loss, shared by every
+//!   stream, and ends once a leader is named, this replica is confirmed as the leader again, the
+//!   bound passes or the store closes.
 //!
 //! The sets it builds equal those of the full read kept as its tests' oracle
 //! (`node_index::oracle`, today's code), which its property test checks over generated store
@@ -1255,6 +1263,10 @@ const CONFIRMED_FOR: Duration = torngat_members::leader::CONFIRMED_FOR;
 /// elects another leader within about a second) loses its streams after this ([`Current`]).
 const CONFIRM_GRACE: Duration = torngat_members::leader::CONFIRM_GRACE;
 
+/// How often a wait for a leader to name looks again, besides the Raft metrics that wake it: the
+/// leader's record comes from a copy of the member records, kept apart from the metrics.
+const NAMING_POLL: Duration = Duration::from_millis(25);
+
 /// Most changes the index holds between its watch and itself (its own queue, filled while it
 /// reads, builds or confirms; the store's own buffer is 4,096 per watcher). Past it, or past
 /// [`FEED_BYTES`], it is rebuilt. Sixteen times the store's buffer: a minute of a thousand
@@ -1330,6 +1342,13 @@ struct Shared {
     /// Who leads, as the control service refuses with it ([`NodeIndex::follow_leader`]): a
     /// stream that ends because this replica no longer leads names the leader.
     leader: std::sync::OnceLock<crate::leader::Leader>,
+    /// The wait for a leader to name since this replica last served ([`NodeIndex::lost`]): `true`
+    /// once it is over. One per loss, shared by every stream; dropped when the index serves again
+    /// ([`Lead::Serving`]), and only then. A replica elected again and deposed again before its
+    /// first confirmation so finds the last wait over, and its streams end at once with whom it
+    /// knows then: as before this wait existed, and no stream of that term was ever served (a
+    /// stream opens only while the index serves).
+    naming: Mutex<Option<watch::Receiver<bool>>>,
 }
 
 impl Shared {
@@ -1372,6 +1391,10 @@ impl Shared {
             && st.status == Status::Ready
             && st.world.history.is_none();
         drop(st);
+        if after == Lead::Serving {
+            // The next loss waits for a leader to name again.
+            *self.naming.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
         if no_history {
             self.make_history.notify_one();
         }
@@ -1392,6 +1415,43 @@ impl Shared {
             }
             self.wake_all();
         }
+    }
+
+    /// Who leads, as this replica sees it now; `None` without a [`crate::leader::Leader`].
+    fn leading(&self) -> Option<crate::leader::Leading> {
+        #[cfg(test)]
+        if let Some(l) = self.hooks.leading() {
+            return Some(l);
+        }
+        self.leader.get().map(crate::leader::Leader::leading)
+    }
+
+    /// Whether a stream that ends now would be refused without the leader's address, though another
+    /// member leads or will: no leader known, one whose record this replica has not applied, or
+    /// this replica while it still takes itself for the leader after a confirmation said
+    /// definitely that it does not lead (as while it hands the lead over).
+    fn unnamed(&self, leading: Option<&crate::leader::Leading>) -> bool {
+        use crate::leader::{Known, Leading};
+        match leading {
+            Some(Leading::Nobody | Leading::Other(Known { control: None, .. })) => true,
+            Some(Leading::Me) => self.current.told_not_leader(),
+            _ => false,
+        }
+    }
+
+    /// The wait for a leader to name of this loss: the one running or over, or one started now,
+    /// which ends at most `bound` from now.
+    fn naming(self: &Arc<Self>, bound: Duration) -> watch::Receiver<bool> {
+        let mut naming = self.naming.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(done) = &*naming {
+            return done.clone();
+        }
+        let (tx, done) = watch::channel(false);
+        *naming = Some(done.clone());
+        drop(naming);
+        self.hooks.naming_started();
+        tokio::spawn(name_leader(self.clone(), bound, tx));
+        done
     }
 
     fn wake(&self, t: Touched) {
@@ -1428,6 +1488,31 @@ impl Drop for Gone {
     fn drop(&mut self) {
         self.0.set_status(Status::Unavailable);
     }
+}
+
+/// Waits until a leader can be named ([`Shared::unnamed`] no longer holds: one is named, or this
+/// replica is confirmed as the leader again), at most `bound`, or until the store closes; then
+/// tells every stream that waits. Woken by the Raft metrics (a leader learnt, an entry applied)
+/// and every [`NAMING_POLL`] (also for the confirmations, every [`CONFIRM_EVERY`]).
+async fn name_leader(shared: Arc<Shared>, bound: Duration, over: watch::Sender<bool>) {
+    use openraft::async_runtime::WatchReceiver as _;
+    let until = tokio::time::Instant::now() + bound;
+    let mut metrics = shared.store.raft().metrics();
+    loop {
+        // Raft stopped (the store closes): no leader will be learnt here.
+        let stopped = metrics.borrow_watched().running_state.is_err();
+        if stopped || !shared.unnamed(shared.leading().as_ref()) {
+            break;
+        }
+        tokio::select! {
+            changed = metrics.changed() => if changed.is_err() {
+                break;
+            },
+            () = tokio::time::sleep(NAMING_POLL) => {}
+            () = tokio::time::sleep_until(until) => break,
+        }
+    }
+    let _ = over.send(true);
 }
 
 /// The per-node index of one controller (see the module's documentation).
@@ -1508,9 +1593,20 @@ impl NodeIndex {
 
     /// How a stream ends when this controller no longer serves: `UNAVAILABLE`, "retry"; once
     /// this replica does not take itself for the leader, the refusal of a controller that does
-    /// not lead ([`crate::leader::not_leader`]), which names the leader when known.
-    pub(crate) fn lost(&self) -> tonic::Status {
-        match self.shared.leader.get().map(crate::leader::Leader::leading) {
+    /// not lead ([`crate::leader::not_leader`]), which names the leader when known. While no
+    /// leader can be named ([`Shared::unnamed`]: none known, its record has no address yet, or
+    /// this replica still takes itself for the leader though told it does not lead) it first
+    /// waits for one, or for this replica to be confirmed again, at most `bound` (one wait per
+    /// loss, shared by every stream: [`name_leader`]); past it, the refusal names whom it knows
+    /// then.
+    pub(crate) async fn lost(&self, bound: Duration) -> tonic::Status {
+        let mut leading = self.shared.leading();
+        if self.shared.unnamed(leading.as_ref()) {
+            // A wait whose task is gone (the runtime stops) is over too.
+            let _ = self.shared.naming(bound).wait_for(|over| *over).await;
+            leading = self.shared.leading();
+        }
+        match leading {
             Some(l) if l != crate::leader::Leading::Me => crate::leader::not_leader(&l),
             _ => tonic::Status::unavailable("sync is unavailable, retry"),
         }
@@ -1543,6 +1639,7 @@ impl NodeIndex {
             counters: sync::Counters::default(),
             started: Instant::now(),
             leader: std::sync::OnceLock::new(),
+            naming: Mutex::default(),
         });
         let task = tokio::spawn(supervise(shared.clone(), sync_rx));
         let history = tokio::spawn(sync::make_history(shared.clone()));
@@ -2046,6 +2143,10 @@ pub(crate) struct Faults {
     pub history_wait: Option<Duration>,
     /// Every store call that makes the history fails.
     pub history_fails: std::sync::atomic::AtomicBool,
+    /// Who leads, instead of the `Leader` (or its absence), when set.
+    pub leading: Mutex<Option<crate::leader::Leading>>,
+    /// How many waits for a leader to name were started.
+    pub namings: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -2171,6 +2272,23 @@ impl Hooks {
         #[cfg(test)]
         if let Some(f) = &self.0 {
             f.crash_now();
+        }
+    }
+
+    #[cfg(test)]
+    fn leading(&self) -> Option<crate::leader::Leading> {
+        self.0.as_ref().and_then(|f| {
+            f.leading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    fn naming_started(&self) {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            f.namings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
