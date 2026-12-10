@@ -1677,6 +1677,8 @@ mod level_tests {
     }
 }
 
+mod role_removal;
+
 mod recovery_tests {
     use super::*;
     use crate::recovery::*;
