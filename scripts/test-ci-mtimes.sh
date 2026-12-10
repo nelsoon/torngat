@@ -236,7 +236,7 @@ k_old=$(branch old "$month_ago" 'echo "pub fn b3() {}" >>base/src/lib.rs')
 k_add=$(branch add "$now" 'echo three >gen/data/three.txt')
 k_rm=$(branch rm "$now" 'g rm -q gen/data/two.txt')
 k_link=$(branch link "$now" 'ln -sfn b.txt inc/data.txt')
-built() { cargo build --offline --workspace 2>&1 | sed -n 's/^ *Compiling \([a-z]*\) .*/\1/p' | sort | tr '\n' ' '; }
+built() { cargo build --offline --workspace --color never 2>&1 | sed -n 's/^ *Compiling \([a-z]*\) .*/\1/p' | sort | tr '\n' ' '; }
 
 checkout "$C" "$k1"
 report "app base gen inc mid other " "$(built)" "cargo: the first run compiles every crate"
