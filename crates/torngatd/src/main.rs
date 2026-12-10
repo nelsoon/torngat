@@ -4227,7 +4227,7 @@ mod tests {
         let text = std::fs::read_to_string(src.join("program.rs")).unwrap();
         let program = code_of(&text);
         assert_eq!(program.matches("run_controller(").count(), 1, "one call");
-        let services = program.find("if m.services {").unwrap();
+        let services = program.find("if m.services \u{7b}").unwrap();
         let to_controller = program.find("run_controller(").unwrap();
         assert!(services < to_controller);
     }

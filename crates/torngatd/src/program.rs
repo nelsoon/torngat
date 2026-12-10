@@ -537,15 +537,14 @@ mod tests {
         // First thing done by both of its commands.
         let text = include_str!("program.rs");
         let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+        // (Signatures without their opening brace: the source scans of other tests count braces.)
         for start in [
-            "pub(crate) async fn controller(a: Args) -> Res<()> {\n",
-            "pub(crate) async fn wipe(data: PathBuf, socket: PathBuf, remove_key: bool) -> Res<()> {\n",
+            "pub(crate) async fn controller(a: Args) -> Res<()>",
+            "pub(crate) async fn wipe(data: PathBuf, socket: PathBuf, remove_key: bool) -> Res<()>",
         ] {
             let at = code.find(start).expect(start) + start.len();
-            assert!(
-                code[at..].trim_start().starts_with("refuse_root()?;"),
-                "{start}"
-            );
+            let body = code[at..].trim_start().strip_prefix('\u{7b}').expect(start);
+            assert!(body.trim_start().starts_with("refuse_root()?;"), "{start}");
         }
     }
 
