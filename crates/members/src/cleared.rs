@@ -66,13 +66,6 @@ pub enum How {
     Restore,
 }
 
-impl How {
-    /// An administrator's act: the only marks that may name one ([`Mark::by`]).
-    fn by_an_administrator(self) -> bool {
-        matches!(self, How::Forgotten | How::Forced)
-    }
-}
-
 /// A cleared mark: how the wait ended, when (the writer's clock), and for an administrator's act
 /// whose key, if known.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +87,8 @@ impl Mark {
     }
 
     fn well_formed(&self) -> bool {
-        self.by.is_none() || self.how.by_an_administrator()
+        // Only an administrator's act names one.
+        self.by.is_none() || matches!(self.how, How::Forgotten | How::Forced)
     }
 }
 
@@ -128,10 +122,7 @@ pub fn encode_mark(m: &Mark) -> Result<Vec<u8>, FormatError> {
 /// The mark a stored value holds.
 pub fn decode_mark(value: &[u8]) -> Result<Mark, FormatError> {
     let v: MarkValue = serde_json::from_slice(value).map_err(|_| FormatError)?;
-    let by =
-        v.by.map(|b| AdminFingerprint::parse(&b))
-            .transpose()
-            .map_err(|_| FormatError)?;
+    let by = crate::admin_fingerprint(v.by)?;
     let m = Mark {
         how: v.how,
         time: v.time,

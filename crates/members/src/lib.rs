@@ -670,6 +670,17 @@ impl Members {
     }
 }
 
+/// The administrator's key a stored `by` names, in the API's form
+/// (`torngatk1-sha256:<64 lowercase hex>`, [`torngat_pki::admin::AdminFingerprint`], #141):
+/// `None` without one; an error for anything else, an empty text included.
+fn admin_fingerprint(
+    by: Option<String>,
+) -> Result<Option<torngat_pki::admin::AdminFingerprint>, FormatError> {
+    by.map(|b| torngat_pki::admin::AdminFingerprint::parse(&b))
+        .transpose()
+        .map_err(|_| FormatError)
+}
+
 /// A [`MemberError::BadForm`] about `what` at `key`.
 fn bad_form<'a>(what: &'static str, key: &'a str) -> impl FnOnce(FormatError) -> MemberError + 'a {
     move |_| MemberError::BadForm {

@@ -178,10 +178,7 @@ pub fn decode_removal(value: &[u8]) -> Result<Removal, FormatError> {
         (None, None) => None,
         _ => return Err(FormatError),
     };
-    let by =
-        v.by.map(|b| AdminFingerprint::parse(&b))
-            .transpose()
-            .map_err(|_| FormatError)?;
+    let by = crate::admin_fingerprint(v.by)?;
     let r = Removal {
         number: v.number,
         requested: v.requested,
