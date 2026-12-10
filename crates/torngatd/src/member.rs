@@ -945,7 +945,7 @@ fn wipe_keeping(data: &Path, keep_key: bool) -> Res<Vec<PathBuf>> {
                 .into(),
         );
     }
-    let mut removed = torngat_agent::controller_keys::remove(data)
+    let mut removed = torngat_controller::key_files::remove(data)
         .map_err(|e| format!("{}: {e}", data.display()))?;
     for p in &removed {
         tracing::warn!(path = %p.display(), "removed (no longer a member)");
@@ -1093,7 +1093,7 @@ pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
 /// Makes this controller member's `node.json` give it the controller's role (member `id` of
 /// `cluster`), read and written back from disk under the section's lock, only when its role is an
 /// agent's, its section is that membership's, a controller's, and it holds the keys a leader needs
-/// ([`torngat_agent::controller_keys::held`]: both files there, the CA certificate beside them its
+/// ([`torngat_controller::key_files::held`]: both files there, the CA certificate beside them its
 /// own CA's, the platform key readable). Whether it wrote it. Its `controller` address stays: its
 /// agent tries it after its own endpoint and its list.
 fn switch(data: &Path, id: NodeId, cluster: &str) -> Res<bool> {
@@ -1109,7 +1109,7 @@ fn switch(data: &Path, id: NodeId, cluster: &str) -> Res<bool> {
         return Ok(false);
     }
     let ca_pem = std::fs::read_to_string(data.join("identity").join("ca.pem"))?;
-    if torngat_agent::controller_keys::held(data, &ca_pem)?.is_none() {
+    if torngat_controller::key_files::held(data, &ca_pem)?.is_none() {
         tracing::warn!(
             member = id,
             "told to run the controller's services without holding the keys: not yet"

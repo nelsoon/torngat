@@ -1,9 +1,10 @@
-//! The keys a leader needs (the cluster CA's key and the platform key), on a node whose member
-//! record is a controller's that does not vote yet: asked of the leader once
-//! (`GetControllerSecrets`, [`fetch`]), checked, and written where and as the first controller
-//! keeps them ([`install`], all or nothing, after [`prepare`] did everything that can fail before
-//! the one delivery); then their ids are reported in the node's status ([`held`],
-//! `inventory::set_controller_keys`).
+//! The keys a leader needs (the cluster CA's key and the platform key), on the controller side of a
+//! node whose member record is a controller's that does not vote yet: asked of the leader once, on
+//! the member's own peer connection (`torngat_peer::keys::take`; moved here from the agent crate
+//! with #144, S1-4: the agent is not on their path), checked, and written where and as the first
+//! controller keeps them ([`install`], all or nothing, after [`prepare`] did everything that can
+//! fail before the one delivery); then their ids are reported in the node's status ([`held`],
+//! the agent's `inventory::set_controller_keys`, which carries the ids only).
 //!
 //! They are held in memory that is zeroed when dropped, from the answer to the files; never logged,
 //! never in an error's text. On disk, as on the first controller: `pki/ca.pem` and `pki/ca.key`,
@@ -19,9 +20,8 @@ use std::path::{Path, PathBuf};
 use torngat_api::node::ControllerKeys;
 use torngat_keys::PlatformKey;
 use torngat_pki::Ca;
+use torngat_proto::peer::v1::ControllerKeysReply;
 use zeroize::{Zeroize, Zeroizing};
-
-use crate::{AgentConfig, AgentError, to_leader};
 
 /// Where the first controller keeps the CA (`ca.pem`, `ca.key`), under the state directory.
 pub const PKI_DIR: &str = "pki";
@@ -42,7 +42,7 @@ impl std::fmt::Debug for Secrets {
 
 impl Secrets {
     /// The keys out of the answer (its buffers emptied; the answer zeroes what is left).
-    pub fn take(mut answer: torngat_proto::v1::ControllerSecrets) -> Result<Self, KeysError> {
+    pub fn take(mut answer: ControllerKeysReply) -> Result<Self, KeysError> {
         Ok(Self {
             ca_key_pem: text(std::mem::take(&mut answer.ca_key_pem))?,
             platform_key: text(std::mem::take(&mut answer.platform_key))?,
@@ -77,30 +77,6 @@ pub enum KeysError {
     Io(String, std::io::Error),
     #[error("{0}: {1}")]
     Read(String, String),
-}
-
-/// Asks the leader for the keys (`GetControllerSecrets`, on a connection of its own); refused
-/// unless this node's member record is a controller's that may take them now (each refusal says
-/// why).
-pub async fn fetch(cfg: &AgentConfig) -> Result<Secrets, FetchError> {
-    let answer = to_leader(cfg, |mut client| async move {
-        Ok(client
-            .get_controller_secrets(torngat_proto::v1::ControllerSecretsRequest {
-                api_version: torngat_proto::API_VERSION.into(),
-            })
-            .await?
-            .into_inner())
-    })
-    .await?;
-    Ok(Secrets::take(answer)?)
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum FetchError {
-    #[error(transparent)]
-    Agent(#[from] AgentError),
-    #[error(transparent)]
-    Keys(#[from] KeysError),
 }
 
 /// The ids of `ca_pem` (a CA certificate, PEM) and `platform`, as the node reports them.
@@ -331,8 +307,9 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn answer(ca: &Ca, platform: &PlatformKey) -> torngat_proto::v1::ControllerSecrets {
-        torngat_proto::v1::ControllerSecrets {
+    fn answer(ca: &Ca, platform: &PlatformKey) -> ControllerKeysReply {
+        ControllerKeysReply {
+            envelope: None,
             ca_key_pem: ca.key_pem().as_bytes().to_vec(),
             platform_key: platform.encode().as_bytes().to_vec(),
         }
@@ -482,7 +459,8 @@ mod tests {
             assert!(!s.contains(&body[..24]), "{s}");
         }
         assert!(matches!(
-            Secrets::take(torngat_proto::v1::ControllerSecrets {
+            Secrets::take(ControllerKeysReply {
+                envelope: None,
                 ca_key_pem: vec![0xff, 0xfe],
                 platform_key: Vec::new(),
             }),

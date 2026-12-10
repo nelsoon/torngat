@@ -167,6 +167,16 @@ impl Cluster {
 
     /// Starts member `id` from its directory: its store and its listener.
     async fn start(&self, id: NodeId, bootstrap: Option<Bootstrap>) -> Running {
+        self.start_giving(id, bootstrap, None).await
+    }
+
+    /// [`Cluster::start`], its listener giving the keys a leader needs with `keys`.
+    async fn start_giving(
+        &self,
+        id: NodeId,
+        bootstrap: Option<Bootstrap>,
+        keys: Option<torngat_peer::keys::Giver>,
+    ) -> Running {
         let wired = Arc::new(
             Wired::open(
                 self.dirs[&id].path(),
@@ -192,7 +202,10 @@ impl Cluster {
                 Err(e) => panic!("{e}"),
             }
         };
-        let listener = wired.listener(bootstrap);
+        let mut listener = wired.listener(bootstrap);
+        if let Some(k) = keys {
+            listener = listener.with_keys(k);
+        }
         let stats = listener.stats();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -214,7 +227,12 @@ impl Cluster {
     /// Member 1 as `torngatd init` makes it: the only voter, leading, with its record (a
     /// controller at its address) and the id counter.
     async fn first(&self) -> Running {
-        let r = self.start(1, None).await;
+        self.first_giving(None).await
+    }
+
+    /// [`Cluster::first`], its listener giving the keys a leader needs with `keys`.
+    async fn first_giving(&self, keys: Option<torngat_peer::keys::Giver>) -> Running {
+        let r = self.start_giving(1, None, keys).await;
         let s = r.store();
         s.initialize(BTreeMap::from([(1, Node::default())]))
             .await
@@ -1298,6 +1316,138 @@ async fn a_standby_made_a_controller_meanwhile_is_not_made_ready() {
         (r.kind, r.state),
         (MemberKind::Controller, MemberState::Learner)
     );
+    leader.stop().await;
+}
+
+/// The keys a leader needs on the real peer transport (#144, S1-4): a controller member that does
+/// not vote yet (`m2`, a learner that caught up, its node key recorded as held in its TPM) asks the
+/// leader on its own peer connection (`torngat_peer::keys::take`); the leader's listener hears it
+/// as the gate admitted it and answers with its own checks (`Desk::giver`, `UNAVAILABLE` until its
+/// services run). Every check before the proof passes for it, so the leader asks its node to prove
+/// its boot, over the node's `Requests` stream: with no stream open, the proof fails, the member is
+/// told why on its peer connection, and nothing is marked; its next attempt within the minute is
+/// refused before anything is checked. A minute later (here a desk of its own), with its node's
+/// stream answering a passing proof (a software attestation key), the keys cross the peer
+/// transport: the member's side checks the envelope, takes them (`Secrets::take`) and writes them
+/// as the first controller keeps them, and they are the leader's; the record is marked. Nothing
+/// votes. (The gate's refusals: `crates/peer`'s `keys` tests; with a software TPM through the
+/// node's agent: `a_controller_member_proves_its_boot_and_takes_the_keys` in `join_tpm.rs`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_member_asks_for_the_keys_on_its_peer_connection() {
+    use torngat_attest::testing::{BOOT_LOG, SoftAk, policy_of};
+    use torngat_controller::controller_keys::Desk;
+    use torngat_peer::dial::CallError;
+    use torngat_peer::keys::{TakeError, take};
+    use torngat_proto::v1::{BootQuote, node_answer};
+    let c = Cluster::new().await;
+    // The desk the leader's listener answers with, changed below for "a minute later".
+    let desks = Arc::new(std::sync::Mutex::new(Desk::default()));
+    let giver: torngat_peer::keys::Giver = {
+        let desks = desks.clone();
+        Arc::new(move |caller| {
+            let give = desks.lock().unwrap().giver();
+            give(caller)
+        })
+    };
+    let mut leader = c.first_giving(Some(giver)).await;
+    let s = leader.store().clone();
+    s.put(
+        torngat_controller::keys::boot_policy().unwrap(),
+        serde_json::to_vec(&policy_of(BOOT_LOG)).unwrap(),
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    c.member_record_of(&s, 2, MemberKind::Controller).await;
+    // Its node key held in its TPM, with an attestation key.
+    let ak = Arc::new(SoftAk::new());
+    let node = c.creds[&2].node.clone();
+    let ik = torngat_controller::keys::node_identity(&node).unwrap();
+    let v = s.get(&ik).await.unwrap().unwrap();
+    let mut ident: NodeIdentity = serde_json::from_slice(&v.value).unwrap();
+    ident.key_storage = KeyStorage::Tpm;
+    ident.ak_sha256 = Some(torngat_attest::boot::ak_sha256(ak.public()));
+    s.put(ik, serde_json::to_vec(&ident).unwrap(), Precondition::None)
+        .await
+        .unwrap();
+    let mut member = c.start(2, Some(c.bootstrap())).await;
+    reconcile_until(&s, 2, MemberState::Learner).await;
+    let last = put(&s, "caught-up").await;
+    applied(member.store(), last).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while s.group().followers.get(&2).and_then(|(m, _)| *m) < Some(last) {
+        assert!(tokio::time::Instant::now() < deadline, "never caught up");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = |r: Result<_, TakeError>| match r {
+        Err(TakeError::Call(CallError::Status { code, message, .. })) => (code, message),
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("given"),
+    };
+    let wait = Duration::from_secs(30);
+    // Before the services run, nothing is checked, and the attempt is not counted.
+    let (code, _) = status(take(&member.wired.dialer, member.store(), wait).await);
+    assert_eq!(code, tonic::Code::Unavailable);
+    let platform = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
+    let ca = Arc::new(Ca::from_pem(c.ca.cert_pem(), &c.ca.key_pem()).unwrap());
+    let ctl = torngat_controller::Controller::new(s.clone(), platform.clone()).with_ca(ca.clone());
+    let open = desks.lock().unwrap().open(ctl);
+    let (code, message) = status(take(&member.wired.dialer, member.store(), wait).await);
+    assert_eq!(code, tonic::Code::PermissionDenied);
+    assert!(
+        message.starts_with("this node's boot proof did not pass"),
+        "{message}"
+    );
+    let m = torngat_members::read(&s).await.unwrap();
+    let (_, r) = m.records().find(|(id, _)| *id == 2).unwrap();
+    assert_eq!(r.keys_sent, None, "nothing marked");
+    // Within the minute: refused before anything is checked.
+    let (code, _) = status(take(&member.wired.dialer, member.store(), wait).await);
+    assert_eq!(code, tonic::Code::ResourceExhausted);
+
+    // A minute later, its node's `Requests` stream answering a passing proof.
+    drop(open);
+    let ctl = torngat_controller::Controller::new(s.clone(), platform.clone()).with_ca(ca);
+    let quoting = {
+        let ak = ak.clone();
+        move |nonce: Vec<u8>| {
+            let p = ak.prove(&nonce, BOOT_LOG);
+            Some(node_answer::Answer::BootQuote(BootQuote {
+                quote: p.quote,
+                signature: p.signature,
+                pcr7: p.pcr7.to_vec(),
+                pcr11: p.pcr11.to_vec(),
+                event_log: BOOT_LOG.to_vec(),
+                ak_public: ak.public().to_vec(),
+            }))
+        }
+    };
+    let asked = ctl.links.answer_proofs(&node, || async {}, quoting);
+    let own = torngat_controller::controller_keys::own_ids(&ctl).unwrap();
+    let later = Desk::default();
+    let _open = later.open(ctl);
+    *desks.lock().unwrap() = later;
+    let answer = take(&member.wired.dialer, member.store(), wait)
+        .await
+        .unwrap();
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let secrets = torngat_controller::key_files::Secrets::take(answer).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    torngat_controller::key_files::prepare(data.path()).unwrap();
+    let ids = torngat_controller::key_files::install(
+        data.path(),
+        c.ca.cert_pem(),
+        &secrets,
+        &own.platform_key_id,
+    )
+    .unwrap();
+    assert_eq!(ids, own, "the leader's own keys");
+    let m = torngat_members::read(&s).await.unwrap();
+    let (_, r) = m.records().find(|(id, _)| *id == 2).unwrap();
+    assert!(r.keys_sent.is_some(), "marked");
+    let (raft, _) = RaftView::of(&s);
+    assert_eq!(raft.voters, BTreeSet::from([1]));
+    member.stop().await;
     leader.stop().await;
 }
 

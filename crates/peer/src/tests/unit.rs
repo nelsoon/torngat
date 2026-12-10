@@ -228,6 +228,10 @@ fn every_path_of_both_services_is_a_call_and_no_other_is() {
         ("/torngat.peer.v1.Cluster/ReadIndex", Call::ReadIndex),
         ("/torngat.peer.v1.Cluster/Recovered", Call::Recovered),
         ("/torngat.peer.v1.Cluster/RenewPeer", Call::RenewPeer),
+        (
+            "/torngat.peer.v1.Cluster/TakeControllerKeys",
+            Call::ControllerKeys,
+        ),
     ] {
         assert_eq!(Call::from_path(path), Some(call));
     }
@@ -246,7 +250,36 @@ fn every_path_of_both_services_is_a_call_and_no_other_is() {
         .lines()
         .filter(|l| l.trim_start().starts_with("rpc "))
         .count();
-    assert_eq!(rpcs, 8);
+    assert_eq!(rpcs, 9);
+}
+
+/// The keys a leader needs are asked only by a member whose record is a controller's and that is
+/// a learner in this replica's membership; a controller voter (it holds them already) is refused,
+/// a standby, voter or learner, too, and so is anyone while this replica knows no voter (the
+/// bootstrap leader included: it sends only appends and snapshots).
+#[test]
+fn the_keys_are_asked_only_by_a_controller_member() {
+    use Call::ControllerKeys;
+    may_call(&member(3, Kind::Controller), LEARNER, None, ControllerKeys).unwrap();
+    assert_eq!(
+        may_call(&member(1, Kind::Controller), VOTER, None, ControllerKeys),
+        Err(Refusal::NotAllowed)
+    );
+    for standing in [VOTER, LEARNER] {
+        assert_eq!(
+            may_call(&member(2, Kind::Standby), standing, None, ControllerKeys),
+            Err(Refusal::NotAllowed)
+        );
+    }
+    assert_eq!(
+        may_call(&member(5, Kind::Controller), OUTSIDE, None, ControllerKeys),
+        Err(Refusal::NotInMembership)
+    );
+    let leader = member(1, Kind::Controller);
+    assert_eq!(
+        may_call(&leader, OUTSIDE, Some(&leader), ControllerKeys),
+        Err(Refusal::NotAllowed)
+    );
 }
 
 /// The refusals' status codes: a caller can tell who it is not from what it may not do.

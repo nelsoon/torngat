@@ -43,8 +43,6 @@ pub struct ControlService {
     renewals: Arc<RenewalLimit>,
     /// When each node last asked for its member certificates.
     member_certs: Arc<RenewalLimit>,
-    /// When each node last asked for the keys a leader needs (`GetControllerSecrets`).
-    key_pulls: Arc<RenewalLimit>,
     /// Why each node's host status was last not accepted, to warn once per cause.
     host_faults: Arc<HostFaults>,
     /// What reaches each node, from which its streams' sets are built.
@@ -201,7 +199,6 @@ impl ControlService {
             ctl,
             renewals: Arc::default(),
             member_certs: Arc::default(),
-            key_pulls: Arc::default(),
             host_faults: Arc::default(),
             index,
         }
@@ -1034,16 +1031,6 @@ impl Control for ControlService {
         }))
     }
 
-    async fn get_controller_secrets(
-        &self,
-        req: Request<ControllerSecretsRequest>,
-    ) -> Result<Response<ControllerSecrets>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
-        check_version(&req.get_ref().api_version)?;
-        let given = crate::controller_keys::give(&self.ctl, &self.key_pulls, &me).await?;
-        Ok(Response::new(given))
-    }
-
     async fn get_volume_key(
         &self,
         req: Request<VolumeKeyRequest>,
@@ -1399,6 +1386,35 @@ mod tests {
         assert_eq!(f.last.lock().unwrap().len(), 2);
     }
 
+    /// `src` before its first inline test module (`#[cfg(test)]` on a `mod` with its body, not a `mod x;`); an item of its
+    /// own under `#[cfg(test)]` (a constant, a function) is kept, read like the rest.
+    fn before_test_module(src: &str) -> &str {
+        const MARK: &str = "#[cfg(test)]";
+        let mut from = 0;
+        while let Some(i) = src[from..].find(MARK) {
+            let at = from + i;
+            let item = src[at + MARK.len()..].trim_start();
+            let line = item.lines().next().unwrap_or_default().trim_end();
+            if line.split_whitespace().any(|w| w == "mod") && !line.ends_with(';') {
+                return &src[..at];
+            }
+            from = at + MARK.len();
+        }
+        src
+    }
+
+    /// The scan's cut: a test module ends the code, a single item under `#[cfg(test)]` does not.
+    #[test]
+    fn only_a_test_module_ends_the_scanned_code() {
+        let src = "fn a() {}\n#[cfg(test)]\nconst Q: u8 = 1;\nfn b() { x.key_pem(); }\n\
+                   #[cfg(test)]\nmod tests;\nfn c() {}\n#[cfg(test)]\npub(crate) mod tests {\n}\n";
+        let code = before_test_module(src);
+        assert!(code.contains("fn b() { x.key_pem(); }"));
+        assert!(code.contains("fn c() {}"));
+        assert!(!code.contains("pub(crate) mod tests"));
+        assert_eq!(before_test_module("fn a() {}\n"), "fn a() {}\n");
+    }
+
     /// `src` without its comments (`//` to the end of the line, `/* */`), string and character
     /// literals kept as they are: what the compiler reads.
     fn without_comments(src: &str) -> String {
@@ -1495,7 +1511,7 @@ mod tests {
             .skip(1)
             .map(|r| snake(r.split('(').next().unwrap_or_default().trim()))
             .collect();
-        assert_eq!(rpcs.len(), 16, "the Control service's RPCs: {rpcs:?}");
+        assert_eq!(rpcs.len(), 15, "the Control service's RPCs: {rpcs:?}");
 
         let src = without_comments(include_str!("service.rs"));
         let start = src
@@ -1593,6 +1609,69 @@ mod tests {
                 .find(step)
                 .unwrap_or_else(|| panic!("heartbeat_check lacks {step:?}"));
         }
+    }
+
+    /// The cluster keys reach a controller member on its own peer connection, never through the
+    /// agent (#144, S1-4; SECURITY-NOTES, **controller keys**): no message of the control
+    /// protocol has a field for them, no call of the `Control` service carries them, in this
+    /// crate's code only `controller_keys::send` reads the CA's key or encodes the platform key,
+    /// and in the node's other crates (`torngatd`, the peer transport, the agent) only the backup
+    /// does (`torngatd`'s `backup.rs`, into the backup). A source check, on the code without its
+    /// comments and tests: a key reached another way (a renamed method, a field named otherwise)
+    /// would pass it.
+    #[test]
+    fn no_control_rpc_carries_the_cluster_keys() {
+        let proto = without_comments(include_str!("../../proto/proto/control.proto"));
+        for name in [
+            "ca_key",
+            "platform_key",
+            "ControllerSecrets",
+            "ControllerKeys",
+        ] {
+            assert!(!proto.contains(name), "control.proto names {name}");
+        }
+        let peer = without_comments(include_str!("../../proto/proto/peer.proto"));
+        assert!(peer.contains("rpc TakeControllerKeys(ControllerKeysRequest)"));
+        // Where the keys are read or encoded, by file: (`.key_pem()`, `platform_key.encode()`).
+        let allowed = std::collections::BTreeMap::from([
+            ("controller/src/controller_keys.rs", (1, 1)),
+            ("torngatd/src/backup.rs", (2, 1)),
+        ]);
+        let crates = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+        let mut found = std::collections::BTreeMap::new();
+        let mut scanned = 0;
+        for krate in ["controller", "torngatd", "peer", "agent"] {
+            let mut dirs = vec![crates.join(krate).join("src")];
+            while let Some(dir) = dirs.pop() {
+                for e in std::fs::read_dir(&dir).unwrap() {
+                    let p = e.unwrap().path();
+                    // Test modules of their own (`src/tests/`, `tests.rs`) are tests.
+                    if p.ends_with("tests") || p.ends_with("tests.rs") {
+                        continue;
+                    }
+                    if p.is_dir() {
+                        dirs.push(p);
+                        continue;
+                    }
+                    if p.extension().is_none_or(|x| x != "rs") {
+                        continue;
+                    }
+                    scanned += 1;
+                    let src = without_comments(&std::fs::read_to_string(&p).unwrap());
+                    let code = before_test_module(&src);
+                    let reads = code.matches(".key_pem()").count();
+                    let encodes = code.matches("platform_key.encode()").count();
+                    if (reads, encodes) != (0, 0) {
+                        let rel = p.strip_prefix(crates).unwrap().to_string_lossy();
+                        found.insert(rel.into_owned(), (reads, encodes));
+                    }
+                }
+            }
+        }
+        let found: std::collections::BTreeMap<&str, _> =
+            found.iter().map(|(f, n)| (f.as_str(), *n)).collect();
+        assert_eq!(found, allowed);
+        assert!(scanned > 50, "{scanned} files scanned");
     }
 
     /// An attempt given back is free again; only the attempt that was taken is given back.

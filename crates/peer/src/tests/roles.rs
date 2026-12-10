@@ -50,7 +50,9 @@ async fn raft_call(
                 .install_snapshot(Request::new(tokio_stream::iter([first])))
                 .await
         }
-        Call::ReadIndex | Call::Recovered | Call::RenewPeer => unreachable!("not a Raft call"),
+        Call::ReadIndex | Call::Recovered | Call::RenewPeer | Call::ControllerKeys => {
+            unreachable!("not a Raft call")
+        }
     };
     r.map(tonic::Response::into_inner)
 }
@@ -220,7 +222,11 @@ async fn sends_nothing_raft(c: &Cluster, from: NodeId, calls: &[Call]) {
             Call::Append => append(from),
             Call::Vote | Call::PreVote => vote(from),
             Call::TransferLeader => transfer(from, 1),
-            Call::Snapshot | Call::ReadIndex | Call::Recovered | Call::RenewPeer => vec![],
+            Call::Snapshot
+            | Call::ReadIndex
+            | Call::Recovered
+            | Call::RenewPeer
+            | Call::ControllerKeys => vec![],
         };
         let s = raft_call(c, &ch, from, *call, body).await.unwrap_err();
         let want = Refusal::NotAllowed.status();

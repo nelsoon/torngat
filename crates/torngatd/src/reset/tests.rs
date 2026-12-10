@@ -1558,7 +1558,8 @@ async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
         control: unused,
         join: unused,
     };
-    let started = crate::start_services(d, &cfg, &agent_cfg, at, &opened).await;
+    let started =
+        crate::start_services(d, &cfg, &agent_cfg, at, &opened, &Default::default()).await;
     let after = match &started {
         Ok(_) => panic!("the services of a removed member started"),
         Err(e) => (crate::after_start(&**e), e.to_string()),

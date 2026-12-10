@@ -47,7 +47,7 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   `node.json` address. A controller that does not lead refuses every control call before its
   handler (`crates/controller/src/leader.rs`, the interceptor of `serve`) with `UNAVAILABLE` and the
   leader's node and endpoint in metadata; the agent dials that hint next and never keeps it
-  (`crates/agent/src/controllers.rs`). Calls made once (member certificates, the controller keys,
+  (`crates/agent/src/controllers.rs`). Calls made once (member certificates,
   the host target) go through the same rounds (`to_leader`). The agent keeps a fence on disk (the
   store history and the highest revision it acted on) and refuses a comparison of that history
   below it. Only a whole round without a session waits. They connect again after a random
@@ -432,12 +432,16 @@ of the model from day one.
   connection to the leader (`Cluster.RenewPeer`, `crates/peer/src/renew.rs`), for the pinned key
   only; once it expired, through the control connection again.
 - The cluster CA's key (`pki/ca.key`) and the platform key (`keys/platform.key`) are on the first controller, and
-  on each controller member once it took them (`crates/controller/src/controller_keys.rs`, `GetControllerSecrets`;
-  the node's side in `crates/agent/src/controller_keys.rs` and `crates/torngatd/src/promotion.rs`): once per member
-  record, given by the confirmed leader to a controller record that is a `learner` and caught up (the leader's own
-  Raft metrics), whose node key is in its TPM, while the boot setting's `boot` and `db` lists are set, after a boot
-  proof asked for that call that passed, with the node's identity and `Requests` stream unchanged after it and the
-  leadership confirmed again; the record is marked (`keys_sent`, compare-and-swap) before they are sent. The node
+  on each controller member once it took them. The member asks the leader on its own peer connection
+  (`Cluster.TakeControllerKeys`, `crates/peer/src/keys.rs`; the leader's checks in
+  `crates/controller/src/controller_keys.rs`, `Desk` on the peer listener while its services run; the member's side in
+  `crates/controller/src/key_files.rs` and `crates/torngatd/src/promotion.rs`): the node's agent and its control
+  connection are not on their path. Once per member record, given by the confirmed leader to a caller the peer gate
+  admitted with its pinned key, whose record is its node's current one, a controller's, a `learner` and caught up
+  (the leader's own Raft metrics), whose node key is in its TPM, while the boot setting's `boot` and `db` lists are
+  set, after a boot proof asked of its node (over the node's `Requests` stream) for that call that passed, with the
+  node's identity, the record, the pin and the `Requests` stream unchanged after it and the leadership confirmed
+  again; the record is marked (`keys_sent`, compare-and-swap) before they are sent. The member
   checks them against its CA certificate and the store's platform key id (read on its replica behind the leader's
   read index), writes them as the first controller does, and reports their ids (`status.controller_keys`); the
   leader's housekeeping then marks the record `ready`. Leaving its membership, the node removes them.
@@ -592,7 +596,10 @@ One executable, two programs:
   connection to the leader, with the conditions of today, two of them
   reworded: the caller is a current controller member presenting its pinned key, and its node's
   key is in its TPM. The boot proof is still asked of the node through the agent during the
-  call, but the agent never sees the keys.
+  call, but the agent never sees the keys. Done in S1-4 on the single process: the control call
+  that carried them is removed, the call is `Cluster.TakeControllerKeys`, and the code that takes and
+  writes them moved out of the agent crate (`crates/controller/src/key_files.rs`); until S1-6 it
+  still runs in the node's one process.
 - A node learns its roles from the controller. The paths that run guests start only on a node
   with the compute role, or while instances of its own remain (see the node's
   roles under Components).

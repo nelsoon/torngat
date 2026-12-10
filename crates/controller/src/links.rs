@@ -112,6 +112,42 @@ impl Links {
         self.lock().get(node).map_or(0, |l| lock(&l.pending).len())
     }
 
+    /// For tests, here and in other crates (feature `test-util`): plays `node` on a `Requests`
+    /// stream opened as its agent's would be. At each boot proof request, `before` runs first (what
+    /// changes while the proof is in flight), then `answer` answers it (nothing for `None`). The
+    /// number of boot proof requests it got.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn answer_proofs<F, Fut>(
+        &self,
+        node: &Name,
+        before: F,
+        answer: impl Fn(Vec<u8>) -> Option<node_answer::Answer> + Send + 'static,
+    ) -> Arc<std::sync::atomic::AtomicUsize>
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (opened, mut rx) = self.open(node);
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Some(r) = rx.recv().await {
+                let Some(node_request::Request::ProveBoot(p)) = r.request else {
+                    continue;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                before().await;
+                if let Some(a) = answer(p.nonce) {
+                    opened.answer(NodeAnswer {
+                        id: r.id,
+                        answer: Some(a),
+                    });
+                }
+            }
+        });
+        asked
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Name, Link>> {
         lock(&self.links)
     }

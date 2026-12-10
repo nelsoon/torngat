@@ -20,8 +20,9 @@ use torngat_proto::peer::v1::election_server::Election;
 use torngat_proto::peer::v1::replication_server::Replication;
 use torngat_proto::peer::v1::snapshot_server::Snapshot;
 use torngat_proto::peer::v1::{
-    RaftReply, RaftRequest, ReadIndexReply, ReadIndexRequest, RecoveredReply, RecoveredRequest,
-    RenewPeerReply, RenewPeerRequest, SnapshotChunk,
+    ControllerKeysReply, ControllerKeysRequest, RaftReply, RaftRequest, ReadIndexReply,
+    ReadIndexRequest, RecoveredReply, RecoveredRequest, RenewPeerReply, RenewPeerRequest,
+    SnapshotChunk,
 };
 use torngat_store::{NodeId, Raft, StoreError, TypeConfig};
 
@@ -505,6 +506,7 @@ pub(crate) struct ClusterService {
     log: LogLimit,
     meeting: Option<crate::recovered::Meeting>,
     renewal: Option<crate::renew::Signer>,
+    keys: Option<crate::keys::Giver>,
 }
 
 impl ClusterService {
@@ -513,6 +515,7 @@ impl ClusterService {
         stats: Arc<Stats>,
         meeting: Option<crate::recovered::Meeting>,
         renewal: Option<crate::renew::Signer>,
+        keys: Option<crate::keys::Giver>,
     ) -> Self {
         Self {
             authority,
@@ -520,6 +523,7 @@ impl ClusterService {
             log: LogLimit::default(),
             meeting,
             renewal,
+            keys,
         }
     }
 }
@@ -556,6 +560,18 @@ impl Cluster for ClusterService {
     ) -> Result<Response<RenewPeerReply>, Status> {
         let member = caller(&req)?.id;
         let r = self.answer_renew_peer(req).await;
+        if let Err(s) = &r {
+            refused(&self.log, &self.stats, member, s);
+        }
+        r
+    }
+
+    async fn take_controller_keys(
+        &self,
+        req: Request<ControllerKeysRequest>,
+    ) -> Result<Response<ControllerKeysReply>, Status> {
+        let member = caller(&req)?.id;
+        let r = self.answer_controller_keys(req).await;
         if let Err(s) = &r {
             refused(&self.log, &self.stats, member, s);
         }
@@ -610,6 +626,29 @@ impl ClusterService {
             envelope: Some(self.authority.answer(&caller, protocol)),
             chain_pem,
         }))
+    }
+
+    /// The keys a leader needs, for the caller (a controller member the gate admitted): its
+    /// envelope checked, then the giver's answer ([`crate::keys`]), which hears the caller as the
+    /// gate admitted it. Without a [`crate::keys::Giver`] it is refused as unknown, as a member of
+    /// an earlier release refuses it.
+    async fn answer_controller_keys(
+        &self,
+        req: Request<ControllerKeysRequest>,
+    ) -> Result<Response<ControllerKeysReply>, Status> {
+        let caller = caller(&req)?;
+        let Some(giver) = &self.keys else {
+            return Err(Refusal::UnknownCall.status());
+        };
+        let msg = req.into_inner();
+        let protocol = self
+            .authority
+            .check_envelope(&caller, msg.envelope.as_ref())
+            .map_err(|r| r.status())?;
+        let envelope = self.authority.answer(&caller, protocol);
+        let mut reply = giver(caller).await?;
+        reply.envelope = Some(envelope);
+        Ok(Response::new(reply))
     }
 
     /// A read index of this replica, which must lead: in the answer to this one request, never

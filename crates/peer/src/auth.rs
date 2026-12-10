@@ -13,9 +13,10 @@
 //!    pre-vote, an append, a snapshot or a leader hand-over from a voter whose record says
 //!    controller (a standby is a learner by design: it never votes nor leads, even if Raft's
 //!    voters list it), and the meeting rule's `Recovered` from such a voter too; a read index
-//!    and the renewal of a peer certificate (`RenewPeer`) from any member (voter or learner). A
-//!    replica that knows no
-//!    voter yet (a learner before its first data) takes an append or a snapshot only from the
+//!    and the renewal of a peer certificate (`RenewPeer`) from any member (voter or learner); the
+//!    keys a leader needs (`TakeControllerKeys`) only from a learner whose record is a
+//!    controller's (a voter already holds them; the leader checks its record again). A replica
+//!    that knows no voter yet (a learner before its first data) takes an append or a snapshot only from the
 //!    leader its promotion named ([`Bootstrap`]: its id and pinned key);
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
 //!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
@@ -147,6 +148,8 @@ pub enum Call {
     Recovered,
     /// The renewal of the caller's peer certificate ([`crate::renew`]).
     RenewPeer,
+    /// The keys a leader needs, for a controller member ([`crate::keys`]).
+    ControllerKeys,
 }
 
 impl Call {
@@ -161,6 +164,7 @@ impl Call {
             "/torngat.peer.v1.Cluster/ReadIndex" => Self::ReadIndex,
             "/torngat.peer.v1.Cluster/Recovered" => Self::Recovered,
             "/torngat.peer.v1.Cluster/RenewPeer" => Self::RenewPeer,
+            "/torngat.peer.v1.Cluster/TakeControllerKeys" => Self::ControllerKeys,
             _ => return None,
         })
     }
@@ -170,6 +174,10 @@ impl Call {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     pub id: NodeId,
+    /// The SHA-256 (lowercase hex) of the key of the peer certificate it presented: the one pinned
+    /// for it as this replica knew the pin when it admitted the call. A handler that acts on the
+    /// leader's linearizable state checks it there again.
+    pub spki_sha256: String,
 }
 
 /// The leader that the promotion of this replica named: until this replica knows a membership
@@ -253,6 +261,8 @@ pub(crate) fn may_call(
             | Call::TransferLeader
             | Call::Recovered => standing.voter && member.kind == Kind::Controller,
             Call::ReadIndex | Call::RenewPeer => true,
+            // `learner` is never a voter.
+            Call::ControllerKeys => standing.learner && member.kind == Kind::Controller,
         }
     };
     if allowed {
@@ -424,7 +434,10 @@ impl Authority {
             return Err(Refusal::KeyChanged);
         }
         may_call(member, standing, bootstrap, call)?;
-        Ok(Caller { id: member.id })
+        Ok(Caller {
+            id: member.id,
+            spki_sha256: spki,
+        })
     }
 
     /// Checks a decoded message's envelope against its caller; the protocol number to answer in.

@@ -147,9 +147,31 @@ message RenewPeerReply {
   string chain_pem = 2;
 }
 
+// A controller member that does not vote yet asks the leader for the keys a leader needs (#144,
+// S1-4), on its own peer connection, authenticated by its peer certificate for the key pinned for
+// it: the node's agent is not on the path. Only a learner whose record is a controller's (never a
+// voter) may make the call (the gate); only the confirmed leader that holds them answers, once per member record,
+// to a `learner` that caught up, whose node key is held in its TPM, while the cluster's boot
+// setting names boot and db certificates, and whose node's boot it has just proved over that
+// node's `Requests` stream (control.proto). At most one attempt a minute per member
+// (RESOURCE_EXHAUSTED). Added after protocol 1's first release, in the same number: a member that
+// does not know it refuses it as an unknown call (`UNIMPLEMENTED`).
+message ControllerKeysRequest {
+  Envelope envelope = 1;
+}
+// Never logged: its Debug shows neither key, and both are zeroed when it is dropped.
+message ControllerKeysReply {
+  Envelope envelope = 1;
+  // The cluster CA's private key, PEM, as `pki/ca.key` holds it on the first controller.
+  bytes ca_key_pem = 2;
+  // The platform key, as `keys/platform.key` holds it (64 lowercase hex digits).
+  bytes platform_key = 3;
+}
+
 // What members ask of each other beside Raft.
 service Cluster {
   rpc ReadIndex(ReadIndexRequest) returns (ReadIndexReply);
   rpc Recovered(RecoveredRequest) returns (RecoveredReply);
   rpc RenewPeer(RenewPeerRequest) returns (RenewPeerReply);
+  rpc TakeControllerKeys(ControllerKeysRequest) returns (ControllerKeysReply);
 }

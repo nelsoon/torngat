@@ -65,33 +65,14 @@ service Control {
   // controller's clock. A member renews its peer certificate on its peer connection
   // (`Cluster.RenewPeer`, peer.proto); this call serves its first one, and one asked again once
   // the one it holds expired, for the pinned key only. A controller member also calls it for its
-  // controller certificate (torngatd's promotion, before it is given the controller's keys with
-  // GetControllerSecrets): it sends its member key's peer CSR, and drops the peer certificate it
-  // gets. At most one a minute per node (RESOURCE_EXHAUSTED).
+  // controller certificate (torngatd's promotion, before it takes the controller's keys with
+  // `Cluster.TakeControllerKeys`): it sends its member key's peer CSR, and drops the peer
+  // certificate it gets. At most one a minute per node (RESOURCE_EXHAUSTED).
   rpc IssueMemberCertificates(MemberCertificatesRequest) returns (MemberCertificates);
-  // Added with controller members: the keys a leader needs (the cluster CA's key and the platform
-  // key), for the caller, once, while its member record is a controller's that does not vote yet.
-  // The controller answers only as the confirmed leader, to a caller whose record is a
-  // controller's, `learner`, caught up, never given them before, whose node key is held in its
-  // TPM, while the cluster's boot setting names boot and db certificates, and whose boot it has
-  // just proved (a fresh quote over its `Requests` stream); the caller's identity and that stream
-  // unchanged after the proof. Each refusal has its own message (FAILED_PRECONDITION,
-  // PERMISSION_DENIED, UNAVAILABLE while not the leader). At most one attempt a minute per node
-  // (RESOURCE_EXHAUSTED). A node of an earlier release never calls it; a controller of an earlier
-  // release answers UNIMPLEMENTED.
-  rpc GetControllerSecrets(ControllerSecretsRequest) returns (ControllerSecrets);
-}
-
-message ControllerSecretsRequest {
-  string api_version = 1;
-}
-
-// Never logged: its Debug shows neither key, and both are zeroed when it is dropped.
-message ControllerSecrets {
-  // The cluster CA's private key, PEM, as `pki/ca.key` holds it on the first controller.
-  bytes ca_key_pem = 1;
-  // The platform key, as `keys/platform.key` holds it (64 lowercase hex digits).
-  bytes platform_key = 2;
+  // The keys a leader needs are not asked here any more (#144, S1-4: `GetControllerSecrets` was
+  // removed): a controller member asks for them on its own peer connection to the leader
+  // (`Cluster.TakeControllerKeys`, peer.proto), so they never pass through the node's agent. A node
+  // of an earlier release that still calls it is answered UNIMPLEMENTED.
 }
 
 message MemberCertificatesRequest {

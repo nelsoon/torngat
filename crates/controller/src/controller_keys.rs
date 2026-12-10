@@ -1,38 +1,47 @@
-//! The keys a leader needs, given to a controller member that does not vote yet
-//! (`GetControllerSecrets`): the cluster CA's key and the platform key. And the step that makes its
-//! record `ready` once it reports that it holds them ([`ready_once`]).
+//! The keys a leader needs, given to a controller member that does not vote yet, on that member's
+//! own peer connection (`Cluster.TakeControllerKeys`, `torngat_peer::keys`; #144, S1-4): the cluster
+//! CA's key and the platform key. The node's agent and its control connection are not on the path.
+//! And the step that makes its record `ready` once its node reports that it holds them
+//! ([`ready_once`]).
 //!
 //! The keys leave this controller only here, and only when all of this holds, checked in this
-//! order ([`give`]); each refusal has its own message to the node ([`Refusal`]) and a log line
+//! order ([`give`]); each refusal has its own message to the member ([`Refusal`]) and a log line
 //! here, without anything secret:
-//! 1. the caller authenticated (`identity::authenticate`, in the service's handler: its certificate
-//!    is valid and carries the key recorded in its identity);
-//! 2. it made no attempt in the last minute (counted before anything else, refused or not);
+//! 1. the peer gate authenticated a current controller member presenting its pinned key
+//!    (`torngat_peer::auth`: its peer certificate valid, for the key pinned for its member id, its
+//!    record not removed and a controller's, a learner in this replica's membership): the caller
+//!    is that member id and that key, never a name or a key from the request;
+//! 2. this controller holds the cluster CA (else refused, the attempt not counted), and that member
+//!    made no attempt in the last minute (counted before anything else, refused or not);
 //! 3. this controller is the confirmed leader (`Store::confirm_leader`);
-//! 4. the caller's member record is a controller's, `learner` (so not removed), and caught up: the
-//!    leader's own Raft metrics (`Store::group`) say it matched the leader's log to within
-//!    [`CAUGHT_UP`] entries (never the node's word); its node is `active` and holds the role
-//!    `controller`;
-//! 5. its node key is held in its TPM, and is the key its member record holds;
+//! 4. the caller's member record is the current record of its node, a controller's, `learner` (so
+//!    not removed), and caught up: the leader's own Raft metrics (`Store::group`) say it matched the
+//!    leader's log to within [`CAUGHT_UP`] entries (never the node's word); its node is `active`
+//!    and holds the role `controller`;
+//! 5. its node's key is held in its TPM, and is the key its member record holds; and the key the
+//!    caller presented is the one pinned for its record (read again here, on the leader);
 //! 6. the cluster's boot setting names certificates in its `boot` and `db` lists, whatever
 //!    `required` says;
 //! 7. the keys were never given to this record (its `keys_sent` mark);
-//! 8. its boot is proved now, for this call (`boot::prove_boot_on`): only a passed result from
-//!    that call counts; failed, cannot prove, no answer and a timeout are refusals, and the stored
-//!    record of an earlier check is never read for this;
-//! 9. after the proof: its identity is read again and holds the same key, the same attestation key
-//!    and the same storage; its member record is read again and is the same id, still a
-//!    controller's `learner` never given the keys, for that key; its node is still `active` with
-//!    the role `controller`; the boot setting's lists are still set; the node's `Requests` stream
-//!    is still the one that carried the proof; and this controller is confirmed as the leader
-//!    again.
+//! 8. its node's boot is proved now, for this call (`boot::prove_boot_on`, over the node's
+//!    `Requests` stream): only a passed result from that call counts; failed, cannot prove, no
+//!    answer and a timeout are refusals, and the stored record of an earlier check is never read
+//!    for this;
+//! 9. after the proof: its node's identity is read again and holds the same key, the same
+//!    attestation key and the same storage; its member record is read again and is the same id,
+//!    still its node's current record, a controller's `learner` never given the keys, for that
+//!    key, with the caller's key pinned; its node is still `active` with the role `controller`; the
+//!    boot setting's lists are still set; the node's `Requests` stream is still the one that
+//!    carried the proof; and this controller is confirmed as the leader again.
 //!
 //! Then the record is marked (`keys_sent`, compare-and-swap, through Raft: a replica that no longer
-//! leads cannot write it), and only then the keys are sent, on the call's own connection. The mark
-//! is written after the proof and the checks after it, so that a failed proof or a refused check
-//! does not use the record up; a crash between the mark and the send leaves a record that cannot
-//! take them again (the role is taken away and given again: a new record).
+//! leads cannot write it), and only then the keys are sent, on the call's own connection (the
+//! member's peer connection). The mark is written after the proof and the checks after it, so that
+//! a failed proof or a refused check does not use the record up; a crash between the mark and the
+//! send leaves a record that cannot take them again (the role is taken away and given again: a new
+//! record).
 
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Instant;
 
 use time::OffsetDateTime;
@@ -40,8 +49,9 @@ use tonic::Status;
 use torngat_api::Name;
 use torngat_api::node::{BootResult, ControllerKeys, MemberKind, MemberState, NodePhase, Role};
 use torngat_members::{MemberError, Record};
+use torngat_peer::auth::Caller;
 use torngat_pki::{KeyStorage, NodeIdentity};
-use torngat_proto::v1::ControllerSecrets;
+use torngat_proto::peer::v1::ControllerKeysReply;
 use torngat_store::{NodeId, StoreError};
 
 use crate::service::{RenewalLimit, internal, store_err};
@@ -58,7 +68,10 @@ pub enum Refusal {
     TooSoon,
     #[error("this controller is not the confirmed leader now: ask again")]
     NotLeader,
-    #[error("this node has no member record of the store: only a controller member gets the keys")]
+    #[error(
+        "this member is not its node's current member record of the store: only a controller \
+         member gets the keys"
+    )]
     NotMember,
     #[error(
         "this node's member record is a standby controller's: only a controller member gets the \
@@ -103,6 +116,8 @@ pub enum Refusal {
          role controller away from the node and give it again"
     )]
     OtherKey,
+    #[error("the key this member called with is not the one pinned for its member record")]
+    OtherPeerKey,
     #[error("this node is not active, or does not hold the role controller")]
     NotEligible,
 }
@@ -119,6 +134,7 @@ impl Refusal {
             | Refusal::FileKey
             | Refusal::AlreadyGiven
             | Refusal::OtherKey
+            | Refusal::OtherPeerKey
             | Refusal::NotEligible
             | Refusal::Proof(_) => Status::permission_denied(m),
             Refusal::NotLearner(_)
@@ -186,15 +202,25 @@ async fn identity(ctl: &Controller, node: &Name) -> Result<NodeIdentity, NotGive
     serde_json::from_slice(&v.value).map_err(|e| NotGiven::Failed(internal(e)))
 }
 
-/// `node`'s current member record, with its id.
-async fn current_record(ctl: &Controller, node: &Name) -> Result<(NodeId, Record), NotGiven> {
+/// The caller's member record, which must be its node's current one, and whether the key the
+/// caller presented is the one pinned for it (constant-time comparison of the hashes).
+async fn caller_record(ctl: &Controller, caller: &Caller) -> Result<(Record, bool), NotGiven> {
     let members = torngat_members::read(&ctl.store)
         .await
         .map_err(member_failure)?;
-    match members.current(node).map_err(member_failure)? {
-        Some((id, _, r)) => Ok((id, r.clone())),
-        None => Err(Refusal::NotMember.into()),
+    let record = members
+        .records()
+        .find(|(id, _)| *id == caller.id)
+        .map(|(_, r)| r.clone())
+        .ok_or(Refusal::NotMember)?;
+    match members.current(&record.node).map_err(member_failure)? {
+        Some((id, _, _)) if id == caller.id => {}
+        _ => return Err(Refusal::NotMember.into()),
     }
+    let pinned = members
+        .pin(caller.id)
+        .is_some_and(|p| torngat_pki::digest_eq(p, &caller.spki_sha256));
+    Ok((record, pinned))
 }
 
 /// Its node is active and holds the role `controller`.
@@ -234,12 +260,16 @@ pub struct Cleared {
     pub id: NodeId,
 }
 
-/// Checks 3 to 9 of the module's documentation for `node`, the boot proof included.
-pub async fn clear(ctl: &Controller, node: &Name) -> Result<Cleared, NotGiven> {
+/// Checks 3 to 9 of the module's documentation for `caller` (as the peer gate admitted it), the
+/// boot proof of its node included.
+pub async fn clear(ctl: &Controller, caller: &Caller) -> Result<Cleared, NotGiven> {
+    let id = caller.id;
     // 3. The confirmed leader.
     confirm(ctl).await?;
-    // 4. Its record: a controller's, learner, caught up; and its node active with the role.
-    let (id, record) = current_record(ctl, node).await?;
+    // 4. Its record: its node's current one, a controller's, learner, caught up; and its node
+    // active with the role.
+    let (record, pinned) = caller_record(ctl, caller).await?;
+    let node = &record.node;
     if record.kind != MemberKind::Controller {
         return Err(Refusal::NotController.into());
     }
@@ -255,13 +285,16 @@ pub async fn clear(ctl: &Controller, node: &Name) -> Result<Cleared, NotGiven> {
         return Err(Refusal::Behind.into());
     }
     eligible(ctl, node).await?;
-    // 5. A TPM-held node key, the one its record holds.
+    // 5. A TPM-held node key, the one its record holds; the caller's key, the one pinned for it.
     let before = identity(ctl, node).await?;
     if before.key_storage != KeyStorage::Tpm {
         return Err(Refusal::FileKey.into());
     }
     if !torngat_pki::digest_eq(&record.spki_sha256, &before.spki_sha256) {
         return Err(Refusal::OtherKey.into());
+    }
+    if !pinned {
+        return Err(Refusal::OtherPeerKey.into());
     }
     // 6. Boot and db lists that name certificates.
     boot_lists(ctl).await?;
@@ -295,8 +328,8 @@ pub async fn clear(ctl: &Controller, node: &Name) -> Result<Cleared, NotGiven> {
     if !same {
         return Err(Refusal::IdentityChanged.into());
     }
-    let (again, now) = current_record(ctl, node).await?;
-    let unchanged = again == id
+    let (now, still_pinned) = caller_record(ctl, caller).await?;
+    let unchanged = now.node == *node
         && now.kind == MemberKind::Controller
         && now.state == MemberState::Learner
         && now.keys_sent.is_none();
@@ -305,6 +338,9 @@ pub async fn clear(ctl: &Controller, node: &Name) -> Result<Cleared, NotGiven> {
     }
     if !torngat_pki::digest_eq(&now.spki_sha256, &after.spki_sha256) {
         return Err(Refusal::OtherKey.into());
+    }
+    if !still_pinned {
+        return Err(Refusal::OtherPeerKey.into());
     }
     eligible(ctl, node).await?;
     boot_lists(ctl).await?;
@@ -316,14 +352,10 @@ pub async fn clear(ctl: &Controller, node: &Name) -> Result<Cleared, NotGiven> {
 }
 
 /// Marks `cleared`'s record (`keys_sent`, compare-and-swap) and then builds the answer that carries
-/// the keys. A record that changed since it was cleared, or was given them meanwhile, is refused
-/// here and nothing is sent.
-pub async fn send(ctl: &Controller, cleared: Cleared) -> Result<ControllerSecrets, NotGiven> {
-    let ca = ctl.ca.as_ref().ok_or_else(|| {
-        NotGiven::Failed(Status::unimplemented(
-            "this controller does not hold the cluster CA",
-        ))
-    })?;
+/// the keys (its envelope is the peer listener's). A record that changed since it was cleared, or
+/// was given them meanwhile, is refused here and nothing is sent.
+pub async fn send(ctl: &Controller, cleared: Cleared) -> Result<ControllerKeysReply, NotGiven> {
+    let ca = ctl.ca.as_ref().ok_or_else(no_ca)?;
     match torngat_members::mark_keys_sent(&ctl.store, cleared.id, OffsetDateTime::now_utc()).await {
         Ok(_) => {}
         Err(MemberError::KeysSent(_)) => return Err(Refusal::AlreadyGiven.into()),
@@ -337,41 +369,129 @@ pub async fn send(ctl: &Controller, cleared: Cleared) -> Result<ControllerSecret
     }
     let ca_key = ca.key_pem();
     let platform_key = ctl.platform_key.encode();
-    Ok(ControllerSecrets {
+    Ok(ControllerKeysReply {
+        envelope: None,
         ca_key_pem: ca_key.as_bytes().to_vec(),
         platform_key: platform_key.as_bytes().to_vec(),
     })
 }
 
-/// `GetControllerSecrets` for `node`, which has authenticated (check 1): its attempt counted in
-/// `attempts` (check 2), then [`clear`] and [`send`]. A refusal is logged here with its reason.
+/// A controller without the cluster CA has no keys to give.
+fn no_ca() -> NotGiven {
+    NotGiven::Failed(Status::unimplemented(
+        "this controller does not hold the cluster CA",
+    ))
+}
+
+/// `Cluster.TakeControllerKeys` for `caller`, which the peer gate admitted (check 1): on a
+/// controller that holds the CA (else refused before anything, the attempt not counted), its
+/// attempt counted in `attempts` (check 2), then [`clear`] and [`send`]. A refusal is logged here
+/// with its reason.
 pub(crate) async fn give(
     ctl: &Controller,
-    attempts: &RenewalLimit,
-    node: &Name,
-) -> Result<ControllerSecrets, Status> {
+    attempts: &RenewalLimit<NodeId>,
+    caller: &Caller,
+) -> Result<ControllerKeysReply, Status> {
+    let member = caller.id;
     let given = async {
-        if !attempts.allow(node, Instant::now()) {
+        if ctl.ca.is_none() {
+            return Err(no_ca());
+        }
+        if !attempts.allow(&member, Instant::now()) {
             return Err(Refusal::TooSoon.into());
         }
-        let cleared = clear(ctl, node).await?;
-        let secrets = send(ctl, cleared).await?;
-        Ok::<_, NotGiven>((cleared, secrets))
+        let cleared = clear(ctl, caller).await?;
+        send(ctl, cleared).await
     };
     match given.await {
-        Ok((cleared, secrets)) => {
-            tracing::warn!(%node, member = cleared.id,
-                "the cluster CA's key and the platform key were given to a controller member");
-            Ok(secrets)
+        Ok(keys) => {
+            tracing::warn!(
+                member,
+                "the cluster CA's key and the platform key were given to a controller member"
+            );
+            Ok(keys)
         }
         Err(NotGiven::Refused(r)) => {
-            tracing::warn!(%node, reason = %r, "controller keys refused");
+            tracing::warn!(member, reason = %r, "controller keys refused");
             Err(r.status())
         }
         Err(NotGiven::Failed(s)) => {
-            tracing::warn!(%node, error = %s.message(), "controller keys not given");
+            tracing::warn!(member, error = %s.message(), "controller keys not given");
             Err(s)
         }
+    }
+}
+
+/// The leader's side of `Cluster.TakeControllerKeys` on a controller that holds the keys: the
+/// controller whose services run (from their start until they stop, [`DeskOpen`]), and each
+/// member's attempts. Its
+/// [`Desk::giver`] goes on the peer listener, which runs for the whole life of the process, before
+/// the services start and after they stop too.
+#[derive(Debug, Clone, Default)]
+pub struct Desk {
+    /// The controller it answers with, and the number of its opening (each [`Desk::open`] a new
+    /// one).
+    ctl: Arc<RwLock<(u64, Option<Controller>)>>,
+    attempts: Arc<RenewalLimit<NodeId>>,
+}
+
+/// A [`Desk`] answering with a controller, until this is dropped: held with the services that
+/// controller's are, so that a controller whose services stopped is never reached. Dropped after
+/// a newer opening, it leaves that one open.
+#[derive(Debug)]
+#[must_use = "the desk closes when this is dropped"]
+pub struct DeskOpen {
+    desk: Desk,
+    opening: u64,
+}
+
+impl Drop for DeskOpen {
+    fn drop(&mut self) {
+        let mut ctl = self
+            .desk
+            .ctl
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if ctl.0 == self.opening {
+            ctl.1 = None;
+        }
+    }
+}
+
+impl Desk {
+    /// Answers with `ctl` (its services run: its node index and the nodes' `Requests` streams),
+    /// until the returned value is dropped.
+    pub fn open(&self, ctl: Controller) -> DeskOpen {
+        let mut held = self.ctl.write().unwrap_or_else(PoisonError::into_inner);
+        let opening = held.0.wrapping_add(1);
+        *held = (opening, Some(ctl));
+        DeskOpen {
+            desk: self.clone(),
+            opening,
+        }
+    }
+
+    /// What the peer listener calls: [`give`] with the open controller; refused (`UNAVAILABLE`,
+    /// the member asks again) while none is open, without counting the attempt.
+    pub fn giver(&self) -> torngat_peer::keys::Giver {
+        let desk = self.clone();
+        Arc::new(move |caller| {
+            let desk = desk.clone();
+            Box::pin(async move {
+                let ctl = desk
+                    .ctl
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .1
+                    .clone();
+                let Some(ctl) = ctl else {
+                    return Err(Status::unavailable(
+                        "this controller's services are not running: ask again",
+                    ));
+                };
+                give(&ctl, &desk.attempts, &caller).await
+            })
+        })
     }
 }
 
@@ -449,7 +569,7 @@ pub async fn ready_once(ctl: &Controller, now: OffsetDateTime) -> Result<Vec<Nod
 // `crates/store/tests/store.rs`).
 #[cfg(test)]
 mod tests {
-    //! `GetControllerSecrets` on the controller's side: a leader and a learner on the in-process
+    //! `Cluster.TakeControllerKeys` on the leader's side: a leader and a learner on the in-process
     //! Raft network, the node played on its `Requests` link with a software attestation key and a real
     //! boot's event log (`torngat_attest::testing`). With a real (software) TPM and the node's own
     //! side: `tests/join_tpm.rs`. Each refusal is set up from a state in which the keys are given, with
@@ -468,7 +588,7 @@ mod tests {
     use torngat_api::node::BootReason;
     use torngat_attest::testing::{BOOT_LOG, SoftAk, policy_of};
     use torngat_pki::Ca;
-    use torngat_proto::v1::{BootQuote, Failed, NodeAnswer, node_answer, node_request};
+    use torngat_proto::v1::{BootQuote, Failed, node_answer};
     use torngat_store::testnet::TestNet;
     use torngat_store::{Node, Precondition, Store, default_config};
 
@@ -481,6 +601,19 @@ mod tests {
     /// The controller member's node.
     fn c2() -> Name {
         n("c2")
+    }
+
+    /// The SHA-256 of `c2`'s member key, pinned for member 2 (not its node key, `02`...).
+    fn peer_key() -> String {
+        "22".repeat(32)
+    }
+
+    /// `c2`'s member as the peer gate admits it: member 2, presenting its pinned key.
+    fn me() -> Caller {
+        Caller {
+            id: 2,
+            spki_sha256: peer_key(),
+        }
     }
 
     /// A leader (`c1`, member 1, holding the CA and the platform key) and a learner (`c2`, member 2,
@@ -542,6 +675,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(id, 2);
+        torngat_members::pin(&leader, 2, &peer_key()).await.unwrap();
         torngat_members::set_state(
             &leader,
             2,
@@ -642,8 +776,7 @@ mod tests {
         }
     }
 
-    /// Plays `c2` on its `Requests` link: at each boot proof request, `before` runs first (what changes
-    /// while the proof is in flight), then `answer` answers it. The number of requests it got.
+    /// Plays `c2` on its `Requests` link ([`Links::answer_proofs`](crate::links::Links::answer_proofs)).
     fn serve<F, Fut>(
         ctl: &Controller,
         before: F,
@@ -653,25 +786,7 @@ mod tests {
         F: Fn() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send,
     {
-        let asked = Arc::new(AtomicUsize::new(0));
-        let (opened, mut rx) = ctl.links.open(&c2());
-        let count = asked.clone();
-        tokio::spawn(async move {
-            while let Some(r) = rx.recv().await {
-                let Some(node_request::Request::ProveBoot(p)) = r.request else {
-                    continue;
-                };
-                count.fetch_add(1, Ordering::SeqCst);
-                before().await;
-                if let Some(a) = answer(p.nonce) {
-                    opened.answer(NodeAnswer {
-                        id: r.id,
-                        answer: Some(a),
-                    });
-                }
-            }
-        });
-        asked
+        ctl.links.answer_proofs(&c2(), before, answer)
     }
 
     /// `c2` answering with a passing proof, nothing changed meanwhile.
@@ -679,9 +794,10 @@ mod tests {
         serve(&f.ctl, || async {}, quoting(f.ak.clone()))
     }
 
-    /// A call as the service makes it for `c2`, with a limiter of its own (a fresh minute).
-    async fn pull(ctl: &Controller) -> Result<ControllerSecrets, Status> {
-        give(ctl, &RenewalLimit::default(), &c2()).await
+    /// A call as the peer listener makes it for `c2`'s member, with a limiter of its own (a fresh
+    /// minute).
+    async fn pull(ctl: &Controller) -> Result<ControllerKeysReply, Status> {
+        give(ctl, &RenewalLimit::default(), &me()).await
     }
 
     /// `c2`'s record now.
@@ -694,7 +810,7 @@ mod tests {
     }
 
     /// The call was refused with `refusal`.
-    fn refused(got: Result<ControllerSecrets, Status>, refusal: Refusal) {
+    fn refused(got: Result<ControllerKeysReply, Status>, refusal: Refusal) {
         let s = got.expect_err("refused");
         let want = refusal.status();
         assert_eq!((s.code(), s.message()), (want.code(), want.message()));
@@ -706,7 +822,7 @@ mod tests {
     }
 
     /// The keys given are the leader's own: the CA's key for its certificate, the platform key.
-    fn check_given(f: &Fixture, mut s: ControllerSecrets) {
+    fn check_given(f: &Fixture, mut s: ControllerKeysReply) {
         let ca_key = std::mem::take(&mut s.ca_key_pem);
         let platform = std::mem::take(&mut s.platform_key);
         let ca = Ca::from_pem(f.ca.cert_pem(), std::str::from_utf8(&ca_key).unwrap()).unwrap();
@@ -775,7 +891,7 @@ mod tests {
         );
     }
 
-    /// Check 2: one attempt a minute per node, counted before anything else (refused or not, and
+    /// Check 2: one attempt a minute per member, counted before anything else (refused or not, and
     /// before any proof): the second attempt within the minute asks the node nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_keys_are_asked_for_at_most_once_a_minute() {
@@ -783,16 +899,71 @@ mod tests {
         let asked = serve_well(&f);
         let limit = RenewalLimit::default();
         f.ctl.store.refuse_confirmations(true);
-        refused(give(&f.ctl, &limit, &c2()).await, Refusal::NotLeader);
+        refused(give(&f.ctl, &limit, &me()).await, Refusal::NotLeader);
         f.ctl.store.refuse_confirmations(false);
-        refused(give(&f.ctl, &limit, &c2()).await, Refusal::TooSoon);
+        refused(give(&f.ctl, &limit, &me()).await, Refusal::TooSoon);
         assert_eq!(asked.load(Ordering::SeqCst), 0);
         unmarked(&f).await;
-        // Another node's attempts are its own; a minute later, this one may ask again.
-        assert!(limit.allow(&n("c3"), std::time::Instant::now()));
+        // Another member's attempts are its own; a minute later, this one may ask again.
+        assert!(limit.allow(&3, std::time::Instant::now()));
         let later = std::time::Instant::now() + crate::service::RENEWAL_INTERVAL;
-        assert!(limit.allow(&c2(), later));
+        assert!(limit.allow(&2, later));
         check_given(&f, pull(&f.ctl).await.unwrap());
+    }
+
+    /// A controller without the cluster CA has no keys to give: refused before anything, nothing
+    /// asked of the node, nothing marked (a mark would use the record up for keys never sent), and
+    /// the member's attempt not counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_controller_without_the_ca_refuses_before_the_proof() {
+        let f = fixture().await;
+        let without = Controller::new(f.ctl.store.clone(), f.platform.clone());
+        let asked = serve(&without, || async {}, quoting(f.ak.clone()));
+        let limit = RenewalLimit::default();
+        let s = give(&without, &limit, &me()).await.expect_err("refused");
+        assert_eq!(s.code(), tonic::Code::Unimplemented, "{s:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        unmarked(&f).await;
+        assert!(limit.allow(&2, std::time::Instant::now()), "not counted");
+    }
+
+    /// The desk answers with the controller it was opened with only while the value `open` returns
+    /// is held (as the services hold it while they run): before, and once it is dropped,
+    /// `UNAVAILABLE`, with nothing checked or counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_desk_answers_only_while_the_services_run() {
+        let f = fixture().await;
+        let asked = serve_well(&f);
+        let desk = Desk::default();
+        let give = desk.giver();
+        let closed = |r: Result<ControllerKeysReply, Status>| {
+            let s = r.expect_err("closed");
+            assert_eq!(s.code(), tonic::Code::Unavailable, "{s:?}");
+        };
+        closed(give(me()).await);
+        let open = desk.open(f.ctl.clone());
+        check_given(&f, give(me()).await.unwrap());
+        drop(open);
+        closed(give(me()).await);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// An opening dropped after a newer one leaves the newer one open; the newer one, dropped,
+    /// closes the desk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_older_opening_dropped_leaves_the_newer_one_open() {
+        let f = fixture().await;
+        let asked = serve_well(&f);
+        let desk = Desk::default();
+        let give = desk.giver();
+        let older = desk.open(f.ctl.clone());
+        let newer = desk.open(f.ctl.clone());
+        drop(older);
+        check_given(&f, give(me()).await.unwrap());
+        drop(newer);
+        let s = give(me()).await.expect_err("closed");
+        assert_eq!(s.code(), tonic::Code::Unavailable, "{s:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     /// Check 3: on a replica that does not lead (the learner's), refused; on the leader whose first
@@ -845,7 +1016,7 @@ mod tests {
     async fn a_leader_that_stopped_after_the_mark_leaves_a_record_that_cannot_pull_again() {
         let f = fixture().await;
         let asked = serve_well(&f);
-        let cleared = clear(&f.ctl, &c2()).await.unwrap();
+        let cleared = clear(&f.ctl, &me()).await.unwrap();
         assert_eq!(cleared, Cleared { id: 2 });
         torngat_members::mark_keys_sent(&f.ctl.store, 2, OffsetDateTime::now_utc())
             .await
@@ -861,7 +1032,7 @@ mod tests {
     }
 
     /// Check 4, the record: a standby's (`learner`), a controller's that is `adding` or `ready`,
-    /// another node's name (no record), member 1 itself (a voter), and a removed one: each refused
+    /// another member id (no record), member 1 itself (a voter), and a removed one: each refused
     /// before any proof.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_keys_go_only_to_a_controller_record_that_is_a_learner() {
@@ -892,12 +1063,16 @@ mod tests {
         }
         let f = fixture().await;
         serve_well(&f);
+        let caller = |id| Caller {
+            id,
+            spki_sha256: peer_key(),
+        };
         refused(
-            give(&f.ctl, &RenewalLimit::default(), &n("c9")).await,
+            give(&f.ctl, &RenewalLimit::default(), &caller(9)).await,
             Refusal::NotMember,
         );
         refused(
-            give(&f.ctl, &RenewalLimit::default(), &n("c1")).await,
+            give(&f.ctl, &RenewalLimit::default(), &caller(1)).await,
             Refusal::NotLearner("voter"),
         );
         for (from, to) in [
@@ -1097,7 +1272,7 @@ mod tests {
     async fn the_mark_is_refused_for_a_record_given_meanwhile() {
         let f = fixture().await;
         serve_well(&f);
-        let cleared = clear(&f.ctl, &c2()).await.unwrap();
+        let cleared = clear(&f.ctl, &me()).await.unwrap();
         torngat_members::mark_keys_sent(&f.ctl.store, 2, OffsetDateTime::now_utc())
             .await
             .unwrap();
@@ -1121,6 +1296,73 @@ mod tests {
             || async move { edit_record(&s2, |r| r.spki_sha256 = "02".repeat(32)).await },
         )
         .await;
+    }
+
+    /// Check 5, the caller's key (#144, S1-4): a caller that presents another key than the one
+    /// pinned for its record (the node key, say, or any other), and a record with no pin: refused
+    /// before the proof, nothing marked; with its pinned key, given. The node key held in the TPM
+    /// alone no longer takes the keys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_keys_go_only_to_the_key_pinned_for_the_caller() {
+        let f = fixture().await;
+        let asked = serve_well(&f);
+        for key in ["02".repeat(32), "ee".repeat(32)] {
+            let other = Caller {
+                id: 2,
+                spki_sha256: key,
+            };
+            refused(
+                give(&f.ctl, &RenewalLimit::default(), &other).await,
+                Refusal::OtherPeerKey,
+            );
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        unmarked(&f).await;
+        check_given(&f, pull(&f.ctl).await.unwrap());
+        // A record with no pin (a store of an earlier release): refused, whatever the key.
+        let f = fixture().await;
+        let asked = serve_well(&f);
+        f.ctl
+            .store
+            .delete(torngat_members::pin_key(2).unwrap(), Precondition::None)
+            .await
+            .unwrap();
+        refused(pull(&f.ctl).await, Refusal::OtherPeerKey);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        unmarked(&f).await;
+    }
+
+    /// Check 4, the record is its node's current one: a caller whose record was ended and whose
+    /// node has a newer record (its role taken away and given again) is refused as no member, even
+    /// with the old record's pinned key, before the proof.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_keys_go_only_to_the_node_s_current_record() {
+        let f = fixture().await;
+        let asked = serve_well(&f);
+        let now = OffsetDateTime::now_utc();
+        for (from, to) in [
+            (MemberState::Learner, MemberState::Removing),
+            (MemberState::Removing, MemberState::Removed),
+        ] {
+            torngat_members::set_state(&f.ctl.store, 2, &[from], to, now)
+                .await
+                .unwrap();
+        }
+        let id = torngat_members::create(
+            &f.ctl.store,
+            &torngat_members::NewMember {
+                node: c2(),
+                kind: MemberKind::Controller,
+                address: Some(std::net::SocketAddr::from(([192, 0, 2, 2], 7445))),
+                spki_sha256: "02".repeat(32),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(id, 3);
+        refused(pull(&f.ctl).await, Refusal::NotMember);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
     }
 
     /// Check 4, the node: not active, or without the role `controller` (taken away, or a standby's
@@ -1152,11 +1394,12 @@ mod tests {
     }
 
     /// Check 9, after the proof: what changed while the proof was in flight, each read again
-    /// before the mark: the record's key, the node's role, the boot setting's lists. Refused after
+    /// before the mark: the record's key, the node's role, the boot setting's lists, the key pinned
+    /// for the record (written once: only a store changed under it can do this). Refused after
     /// the proof, nothing marked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn what_changed_during_the_proof_is_seen_before_the_mark() {
-        for which in ["record", "role", "lists"] {
+        for which in ["record", "role", "lists", "pin"] {
             let f = fixture().await;
             let store = f.ctl.store.clone();
             let asked = serve(
@@ -1171,6 +1414,17 @@ mod tests {
                             "role" => {
                                 edit_node(&store, |n| n.spec.roles.clear()).await;
                             }
+                            "pin" => {
+                                store
+                                    .put(
+                                        torngat_members::pin_key(2).unwrap(),
+                                        torngat_members::peerkeys::encode_pin(&"ee".repeat(32))
+                                            .unwrap(),
+                                        Precondition::None,
+                                    )
+                                    .await
+                                    .unwrap();
+                            }
                             _ => boot_setting(&store, "db").await,
                         }
                     }
@@ -1180,6 +1434,7 @@ mod tests {
             let want = match which {
                 "record" => Refusal::OtherKey,
                 "role" => Refusal::NotEligible,
+                "pin" => Refusal::OtherPeerKey,
                 _ => Refusal::NoBootLists,
             };
             refused(pull(&f.ctl).await, want);
@@ -1194,7 +1449,7 @@ mod tests {
     async fn the_role_taken_away_before_the_mark_sends_nothing() {
         let f = fixture().await;
         serve_well(&f);
-        let cleared = clear(&f.ctl, &c2()).await.unwrap();
+        let cleared = clear(&f.ctl, &me()).await.unwrap();
         torngat_members::set_state(
             &f.ctl.store,
             2,
@@ -1279,6 +1534,7 @@ mod tests {
             Refusal::ConnectionChanged,
             Refusal::RecordChanged,
             Refusal::OtherKey,
+            Refusal::OtherPeerKey,
             Refusal::NotEligible,
         ] {
             shown.push(format!("{r} {r:?} {:?}", r.status()));
@@ -1287,7 +1543,7 @@ mod tests {
         shown.push(format!("{:?}", pull(&f.ctl).await.map(|_| ())));
         shown.push(ReadyError::Member(MemberError::KeysSent(2)).to_string());
         shown.push(format!("{:?} {:?}", f.ca, f.platform));
-        assert_eq!(format!("{given:?}"), "ControllerSecrets(<redacted>)");
+        assert_eq!(format!("{given:?}"), "ControllerKeysReply(<redacted>)");
         for s in &shown {
             for needle in &needles {
                 assert!(!s.contains(needle.as_str()), "{needle:?} in {s:?}");
