@@ -337,6 +337,11 @@ The `architect` writes the spec. It holds:
 The owner approves the decisions. The code starts after that, and the reviewers check the code
 against the spec.
 
+A spec can be overtaken. Before an implementation is briefed from it, the orchestrator lists the
+PRs merged in the same area since the spec was written, and has the spec checked against them.
+That check finds a conflict with a later decision before any code is written. A conflict goes
+to the owner with options, like any other decision.
+
 Not needed for test fixes, docs, or small bugs with a known cause outside those areas.
 
 ### Review rounds
