@@ -1,5 +1,5 @@
 //! The node key through `torngatd tpm-helper`, against a real (software) TPM. Skipped unless
-//! `TORNGAT_TEST_TCTI` is set (`eval "$(scripts/swtpm.sh start)"`).
+//! `TORNGAT_TEST_TCTI` is set (`out=$(scripts/swtpm.sh start) && eval "$out"`).
 
 #![cfg(feature = "tpm")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]

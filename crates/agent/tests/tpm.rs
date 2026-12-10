@@ -1,5 +1,5 @@
 //! TPM tests against a real (software) TPM. Skipped unless `TORNGAT_TEST_TCTI` is set; start one
-//! with `eval "$(scripts/swtpm.sh start)"`. `TORNGAT_TEST_EK_CA` names the EK issuer (PEM).
+//! with `out=$(scripts/swtpm.sh start) && eval "$out"`. `TORNGAT_TEST_EK_CA` names the EK issuer (PEM).
 
 #![cfg(feature = "tpm")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
