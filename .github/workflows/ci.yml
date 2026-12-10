@@ -9,8 +9,45 @@ on:
     - cron: "17 4 * * 1"
 permissions:
   contents: read
+# A new push to a pull request cancels the older run of that pull request. Any other run has a
+# group of its own (its run id), so a run on main or the weekly one is never cancelled or left
+# waiting: a cancelled run on main would save no cache.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# scripts, lint and test run in parallel; `check`, the required check on main, passes only when all
+# three succeeded. `save` runs after them, on main only, and is the only job that writes the cache.
+# The prefix of lint, test and save (checkout to `ci-mtimes.sh restore`) is the same in the three:
+# scripts/test-ci-workflow.sh compares them. YAML anchors are not used (not confirmed for Actions).
 jobs:
-  check:
+  # Shell tests and fmt: no cache, no apt, no nextest.
+  scripts:
+    runs-on: ubuntu-26.04
+    env:
+      CARGO_INCREMENTAL: 0
+      AWS_LC_SYS_USE_SYSTEM: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.98"
+          components: rustfmt, clippy
+      - run: scripts/test-push-guard.sh
+      - run: scripts/test-swtpm.sh
+      - run: scripts/test-simplify-gate.sh
+      - run: scripts/test-shell-write-guard.sh
+      - run: scripts/test-gate-workflows.sh
+      - run: scripts/test-image-keys.sh
+      - run: scripts/test-release-name.sh
+      - run: scripts/test-boot-check.sh
+      - run: scripts/test-release-workflow.sh
+      - run: scripts/test-ci-workflow.sh
+      - run: scripts/test-ci-mtimes.sh
+      - run: scripts/test-notes-map-test.sh
+      - run: scripts/test-notes-map.sh --lenient
+      - run: cargo fmt --all --check
+  # Clippy twice and the doc tests (nextest does not run them).
+  lint:
     runs-on: ubuntu-26.04
     env:
       # Incremental data is large and useless on a fresh checkout.
@@ -62,6 +99,51 @@ jobs:
       # Before any cargo step: a tracked file whose content is the one the cache was built from gets
       # its recorded mtime back, so cargo does not compile its crate again; every other one is new.
       - run: scripts/ci-mtimes.sh restore
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy -p torngatd --no-default-features --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked --doc
+  # The tests in three partitions, each restoring the same cache entry. One run shows every failing
+  # partition (fail-fast off), and a re-run of the failed jobs runs one partition.
+  test:
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      CARGO_INCREMENTAL: 0
+      AWS_LC_SYS_USE_SYSTEM: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.98"
+          components: rustfmt, clippy
+      - name: TPM libraries and a software TPM for the TPM tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev swtpm swtpm-tools
+      - id: system
+        env:
+          LOCK: ${{ hashFiles('**/Cargo.lock') }}
+        run: |
+          pkgs=$(dpkg-query -W -f='${Package}=${Version}\n' libtss2-dev gcc g++ 'gcc-[0-9]*' 'g++-[0-9]*' 'libstdc++-*-dev' 'libgcc-*-dev' libc6-dev binutils cmake make pkg-config 2>&1 | grep -v '=$' | sort)
+          echo "$pkgs"
+          echo "hash=$(sha256sum <<<"$pkgs" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "lock=$LOCK" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then echo "entry=cold-$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"; else echo "entry=$GITHUB_SHA" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'schedule'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            !target/swtpm-*
+            !target/**/incremental
+          key: v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.system.outputs.hash }}-${{ steps.rust.outputs.cachekey }}-${{ steps.system.outputs.lock }}-${{ steps.system.outputs.entry }}
+          restore-keys: ${{ github.ref == 'refs/heads/main' && format('v2-{0}-{1}-{2}-{3}-{4}-', runner.os, runner.arch, steps.system.outputs.hash, steps.rust.outputs.cachekey, steps.system.outputs.lock) || format('v2-{0}-{1}-{2}-{3}-', runner.os, runner.arch, steps.system.outputs.hash, steps.rust.outputs.cachekey) }}
+      - run: scripts/ci-mtimes.sh restore
       # cargo-nextest runs the test programs in parallel. It goes to ~/.cargo/bin, which the cache above
       # does not hold, so it is not part of the cache key. The action is pinned to a commit; the tool
       # version is fixed and the action checks the download against the checksum in its own manifest.
@@ -69,31 +151,64 @@ jobs:
         with:
           tool: nextest@0.9.152
           fallback: none
-      - run: scripts/test-push-guard.sh
-      - run: scripts/test-simplify-gate.sh
-      - run: scripts/test-shell-write-guard.sh
-      - run: scripts/test-gate-workflows.sh
-      - run: scripts/test-image-keys.sh
-      - run: scripts/test-release-name.sh
-      - run: scripts/test-boot-check.sh
-      - run: scripts/test-release-workflow.sh
-      - run: scripts/test-ci-workflow.sh
-      - run: scripts/test-ci-mtimes.sh
-      - run: scripts/test-notes-map-test.sh
-      - run: scripts/test-notes-map.sh --lenient
-      - run: cargo fmt --all --check
+      # Every test runs in exactly one partition (a hash of its name; no filter).
+      # Not `eval "$(...)"`: that returns 0 when the start fails, and the TPM tests would skip and pass.
+      - run: out=$(scripts/swtpm.sh start) && eval "$out" && cargo nextest run --workspace --all-features --locked --partition hash:${{ matrix.shard }}/3
+  # The only job that writes the cache and the mtimes manifest. It runs on main (and the weekly run)
+  # after scripts, lint and test succeeded, builds from the entry it restored what the others built
+  # in parts (clippy, the test programs), and saves the whole.
+  save:
+    needs: [scripts, lint, test]
+    if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    env:
+      CARGO_INCREMENTAL: 0
+      AWS_LC_SYS_USE_SYSTEM: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.98"
+          components: rustfmt, clippy
+      - name: TPM libraries and a software TPM for the TPM tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev swtpm swtpm-tools
+      - id: system
+        env:
+          LOCK: ${{ hashFiles('**/Cargo.lock') }}
+        run: |
+          pkgs=$(dpkg-query -W -f='${Package}=${Version}\n' libtss2-dev gcc g++ 'gcc-[0-9]*' 'g++-[0-9]*' 'libstdc++-*-dev' 'libgcc-*-dev' libc6-dev binutils cmake make pkg-config 2>&1 | grep -v '=$' | sort)
+          echo "$pkgs"
+          echo "hash=$(sha256sum <<<"$pkgs" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "lock=$LOCK" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then echo "entry=cold-$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"; else echo "entry=$GITHUB_SHA" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'schedule'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            !target/swtpm-*
+            !target/**/incremental
+          key: v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.system.outputs.hash }}-${{ steps.rust.outputs.cachekey }}-${{ steps.system.outputs.lock }}-${{ steps.system.outputs.entry }}
+          restore-keys: ${{ github.ref == 'refs/heads/main' && format('v2-{0}-{1}-{2}-{3}-{4}-', runner.os, runner.arch, steps.system.outputs.hash, steps.rust.outputs.cachekey, steps.system.outputs.lock) || format('v2-{0}-{1}-{2}-{3}-', runner.os, runner.arch, steps.system.outputs.hash, steps.rust.outputs.cachekey) }}
+      - run: scripts/ci-mtimes.sh restore
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: nextest@0.9.152
+          fallback: none
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p torngatd --no-default-features --locked -- -D warnings
-      - run: eval "$(scripts/swtpm.sh start)" && cargo nextest run --workspace --all-features --locked
-      # nextest does not run doc tests.
-      - run: cargo test --workspace --all-features --locked --doc
+      - run: cargo nextest run --workspace --all-features --locked --no-run
       # Sizes of what the cache holds, for the record.
       - run: du -sh target ~/.cargo/registry
       # The manifest of mtimes that the next restore reads, in target/: written last, so its time is
       # later than everything the cache holds. Only where the cache is saved, with the same condition.
       - if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
         run: scripts/ci-mtimes.sh save
-      # The only step that writes the cache: after every test, never `always()`, only on main.
+      # The only step that writes the cache: the last step of the only job that writes it.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
         with:
@@ -105,6 +220,26 @@ jobs:
             !target/swtpm-*
             !target/**/incremental
           key: v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.system.outputs.hash }}-${{ steps.rust.outputs.cachekey }}-${{ steps.system.outputs.lock }}-${{ steps.system.outputs.entry }}
+  # The required check (the ruleset's name `check`). `always()`, so it runs and fails when a needed
+  # job failed, was cancelled or was skipped: a skipped required job would count as passed. The
+  # results come through env, never into the script text.
+  check:
+    needs: [scripts, lint, test]
+    if: always()
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Every needed job succeeded
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          set -euo pipefail
+          list=$(tr -d ' \n\r\t"[]' <<<"$RESULTS")
+          if [ -z "$list" ]; then echo "check: no job results" >&2; exit 1; fi
+          IFS=, read -ra results <<<"$list"
+          for r in "${results[@]}"; do
+            if [ "$r" != success ]; then echo "check: a needed job ended as '$r', not success" >&2; exit 1; fi
+          done
+          echo "check: ${#results[@]} jobs succeeded"
   deny:
     runs-on: ubuntu-latest
     steps:

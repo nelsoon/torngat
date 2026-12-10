@@ -129,6 +129,66 @@ inputs() {
 }
 inputs
 
+diagnostics() { # the log names the part of the inputs that moved, and never prints a token
+  local f=$T/diag.out secret='AUTHORIZATION: basic c2VjcmV0dG9rZW4' a b i r
+  part_fields() { sed -n 's/^ci-mtimes: inputs [0-9a-f]*: symlinks and attributes records \([0-9a-f]*\), info\/attributes \([0-9a-f]*\), settings \([0-9a-f]*\)$/\1 \2 \3/p' "$1"; }
+  moved() { # moved: which of the three parts of $f differ from the array a
+    local i
+    read -r -a b <<<"$(part_fields "$f")"
+    r=''
+    for i in 0 1 2; do [[ ${a[i]-} == "${b[i]-}" ]] && r+=same, || r+=moved,; done
+  }
+  checkout "$O" "$c1" "$T/cache1.tar"
+  g config 'http.https://example/.extraheader' "$secret"
+  g config filter.x.clean cat
+  "$S" save >"$f" 2>&1
+  report 1 "$(part_fields "$f" | wc -l)" "save prints the three parts"
+  a=$(part_fields "$f")
+  grep -q 'setting file:.*filter.x.clean cat' "$f" && r=printed || r=silent
+  report printed "$r" "save prints the origin of a hashed setting"
+  grep -qi 'extraheader\|secret\|c2VjcmV0' "$f" && r=printed || r=hidden
+  report hidden "$r" "save never prints http.*.extraheader"
+  "$S" restore >"$f" 2>&1
+  report 1 "$(part_fields "$f" | wc -l)" "restore prints the three parts"
+  report "$a" "$(part_fields "$f")" "restore prints the parts the save printed"
+  grep -qi 'extraheader\|secret\|c2VjcmV0' "$f" && r=printed || r=hidden
+  report hidden "$r" "restore never prints http.*.extraheader"
+  read -r -a a <<<"$a"
+  g config core.eol crlf
+  "$S" restore >"$f" 2>&1
+  moved
+  report same,same,moved, "$r" "a setting changed: only the settings part moved"
+  grep -q 'setting file:.*core.eol crlf' "$f" && r=printed || r=silent
+  report printed "$r" "a setting changed: the new setting is printed"
+  g config --unset core.eol
+  echo "*.txt text eol=crlf" >.git/info/attributes
+  "$S" restore >"$f" 2>&1
+  moved
+  report same,moved,same, "$r" "info/attributes changed: only that part moved"
+  rm .git/info/attributes
+  ln -s keep/d.txt link3
+  g add link3
+  "$S" restore >"$f" 2>&1
+  moved
+  report moved,same,same, "$r" "a symlink added: only the records part moved"
+}
+diagnostics
+
+# The inputs hash is the one earlier versions of the script wrote, so a saved manifest still matches.
+known_hash() {
+  local d=$T/kh r
+  rm -rf "$d" && mkdir "$d" && cd "$d" && g init -q -b main
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+  echo a >a.txt && ln -s a.txt l && echo '*.txt text' >.gitattributes && echo '*.x -text' >.git/info/attributes
+  g config core.autocrlf true && g config filter.x.clean cat
+  g add -A 2>/dev/null && g commit -q -m one
+  "$S" save >/dev/null
+  r=$(tr '\0' '\n' <target/ci-mtimes | sed -n 's/^inputs //p')
+  unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM
+  report 439680fe3a5d1ec39ad8f8dd3fcfdf4415135966729b5d12f1587ff0729fe10e "$r" "the inputs hash is the one saved before the parts were printed"
+}
+known_hash
+
 race() { # the checkout is older than the manifest (a main run saved between checkout and restore)
   checkout "$O" "$c2" "$T/cache1.tar"
   local now
@@ -295,6 +355,10 @@ mutant 'symlinks left out of the inputs' inputs 's/\[\[ \$mode != 120000 \&\& /[
 mutant '.gitattributes left out of the inputs' inputs 's/ \&\& \$p != \.gitattributes \&\& \$p != \*\/\.gitattributes//'
 mutant 'info/attributes left out of the inputs' inputs '/|| cat -- "\$attributes"/d'
 mutant 'the settings left out of the inputs' inputs '/git config --get-regexp/d'
+mutant 'every setting printed, a token too' diagnostics 's/--show-origin --get-regexp "\$settings"/--show-origin --list/'
+mutant 'the parts not printed' diagnostics '/^  parts$/d'
+mutant 'the parts all hash the same file' diagnostics 's/<"\$tmp\/\$f"/<"$tmp\/inputs"/'
+mutant 'the inputs hash changed' known_hash 's/printf .\\0config\\0./printf "\\0config\\0\\n"/'
 mutant 'a retargeted symlink in a crate kept' link_cargo 's/if \[\[ \$saved != "\$inputs" \]\]; then/if false; then/'
 mutant 'deleted recorded paths not marked' run2 '/|| mark "\$p"; done$/d'
 mutant 'an unchanged executable not restored' run2 's/=~ ^(100644|100755|120000)\$ /=~ ^(100644|120000)$ /'

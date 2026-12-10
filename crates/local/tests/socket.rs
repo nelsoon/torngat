@@ -17,7 +17,7 @@ use torngat_local::message::{
 };
 use torngat_local::server::{
     Config, FRAME_WITHIN, HANDLER_WITHIN, HELLO_WITHIN, Handler, IDLE_WITHIN, MAX_CONNECTIONS,
-    PEER_CERTIFICATE_EVERY, Server,
+    NODE_CSR_EVERY, PEER_CERTIFICATE_EVERY, Server,
 };
 
 type Res = Result<(), Box<dyn std::error::Error>>;
@@ -76,6 +76,8 @@ struct Fake {
     node_chain: Mutex<Option<Chain>>,
     /// `node_csr` answers only after an hour.
     slow: Mutex<bool>,
+    /// `peer_certificate` is refused (no leader), when set.
+    peer_fails: Mutex<bool>,
 }
 
 impl Fake {
@@ -110,10 +112,14 @@ impl Handler for Fake {
     async fn peer_certificate(&self, id: u64, csr: Csr) -> Result<Chain, Refusal> {
         assert_eq!(csr.as_str(), CSR);
         self.called(format!("peer_certificate {id}"));
+        if *self.peer_fails.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Err(Refusal::new(Code::Unavailable, "no leader"));
+        }
         Ok(chain(LEAF))
     }
-    async fn controller_certificate(&self, csr: Csr) -> Result<Chain, Refusal> {
+    async fn controller_certificate(&self, csr: Csr, peer_csr: Csr) -> Result<Chain, Refusal> {
         assert_eq!(csr.as_str(), CSR);
+        assert_eq!(peer_csr.as_str(), CSR);
         self.called("controller_certificate".into());
         Err(Refusal::new(Code::Unavailable, "no leader"))
     }
@@ -129,6 +135,10 @@ impl Handler for Fake {
             .clone()
             .unwrap_or_else(|| chain(LEAF));
         Ok(NodeCsr { csr: csr(), chain })
+    }
+    async fn node_chain(&self) -> Result<Chain, Refusal> {
+        self.called("node_chain".into());
+        Ok(chain(LEAF))
     }
     async fn node_certificate(&self, chain: Chain) -> Result<Outcome, Refusal> {
         self.called(format!("node_certificate {}", chain.der().len()));
@@ -427,6 +437,48 @@ async fn one_peer_certificate_request_a_minute() -> Res {
     Ok(())
 }
 
+/// A request of the node's key (a TPM signature each) is answered at most once a minute for the
+/// whole socket; its chain alone, at any time.
+#[tokio::test(start_paused = true)]
+async fn one_request_of_the_node_s_key_a_minute() -> Res {
+    let fake = Fake::with(Some(membership(2, CA_A, false)));
+    let r = start(fake.clone(), None)?;
+    let mut c = Client::connect(&r.path, None).await?;
+    c.hello("r").await?;
+    c.node_csr().await?;
+    let e = c.node_csr().await.err().ok_or("answered")?;
+    assert!(refused(&e, Code::TooSoon), "{e}");
+    let mut c2 = Client::connect(&r.path, None).await?;
+    c2.hello("r").await?;
+    let e = c2.node_csr().await.err().ok_or("answered")?;
+    assert!(refused(&e, Code::TooSoon), "{e}");
+    assert_eq!(c2.node_chain().await?, chain(LEAF));
+    assert_eq!(c2.node_chain().await?, chain(LEAF));
+    tokio::time::advance(NODE_CSR_EVERY).await;
+    c2.node_csr().await?;
+    let asked = fake.calls().iter().filter(|c| *c == "node_csr").count();
+    assert_eq!(asked, 2);
+    Ok(())
+}
+
+/// A relay that failed (here: no leader) does not use up the minute: the program may ask again
+/// at once, and the minute counts from the relay that was answered with a certificate.
+#[tokio::test(start_paused = true)]
+async fn a_failed_peer_certificate_relay_does_not_use_up_the_minute() -> Res {
+    let fake = Fake::with(Some(membership(2, CA_A, false)));
+    *fake.peer_fails.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    let r = start(fake.clone(), None)?;
+    let mut c = Client::connect(&r.path, None).await?;
+    c.hello("r").await?;
+    let e = c.peer_certificate(2, csr()).await.err().ok_or("relayed")?;
+    assert!(refused(&e, Code::Unavailable), "{e}");
+    *fake.peer_fails.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    c.peer_certificate(2, csr()).await?;
+    let e = c.peer_certificate(2, csr()).await.err().ok_or("relayed")?;
+    assert!(refused(&e, Code::TooSoon), "{e}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_other_relays_and_the_report_reach_the_agent_as_sent() -> Res {
     let fake = Fake::with(Some(membership(2, CA_A, false)));
@@ -434,7 +486,7 @@ async fn the_other_relays_and_the_report_reach_the_agent_as_sent() -> Res {
     let mut c = Client::connect(&r.path, None).await?;
     c.hello("r").await?;
     let e = c
-        .controller_certificate(csr())
+        .controller_certificate(csr(), csr())
         .await
         .err()
         .ok_or("issued")?;
@@ -448,6 +500,7 @@ async fn the_other_relays_and_the_report_reach_the_agent_as_sent() -> Res {
         services: Some(true),
         peer_protocol: Some(1),
         controller_keys: None,
+        ..Report::default()
     };
     c.report(report.clone()).await?;
     assert_eq!(
@@ -793,5 +846,35 @@ async fn a_changed_ca_closes_the_client() -> Res {
     fake.set(Some(membership(2, CA_A, false)));
     let e = c.hello("r").await.err().ok_or("answered")?;
     assert!(matches!(e, ClientError::Closed), "{e}");
+    Ok(())
+}
+
+/// A controller certificate is relayed only with a request of the member key: the leader issues
+/// the controller certificate in the same call as a peer certificate for that key (S1-6). A
+/// request without one does not decode: refused as malformed, and the agent is not asked.
+#[tokio::test]
+async fn a_controller_certificate_without_the_member_key_s_request_is_refused() -> Res {
+    use torngat_local::frame::{read_body, read_kind, write_frame};
+    use torngat_local::message::{Answer, Hello, Request};
+    let fake = Fake::with(Some(membership(2, CA_A, false)));
+    let r = start(fake.clone(), None)?;
+    let mut s = tokio::net::UnixStream::connect(&r.path).await?;
+    let (kind, body) = Request::Hello(Hello {
+        protocol: torngat_local::PROTOCOL,
+        release: "r".into(),
+    })
+    .encode();
+    write_frame(&mut s, kind, &body).await?;
+    let kind = read_kind(&mut s).await?.ok_or("closed")?;
+    Answer::decode(kind, &read_body(&mut s).await?)?;
+    let without = serde_json::json!({ "csr": CSR }).to_string();
+    write_frame(&mut s, b'C', without.as_bytes()).await?;
+    let kind = read_kind(&mut s).await?.ok_or("closed")?;
+    let answer = Answer::decode(kind, &read_body(&mut s).await?)?;
+    let Answer::Refused(refusal) = answer else {
+        return Err(format!("{answer:?}").into());
+    };
+    assert_eq!(refusal.code, Code::Malformed);
+    assert_eq!(fake.calls(), vec!["hello"]);
     Ok(())
 }

@@ -247,7 +247,7 @@ impl Lost {
         ];
         let o = torngatd(&init, &data, "");
         assert!(o.status.success(), "{}", said(&o).1);
-        let ca = torngat_pki::Ca::load(&data.join("pki")).unwrap();
+        let ca = torngat_pki::Ca::load(&common::ctl(&data).join("pki")).unwrap();
         let (k2, k3) = (Peer::new(&ca, "k2"), Peer::new(&ca, "k3"));
         let rows = rows(&k2, &k3);
         let others = [TempDir::new().unwrap(), TempDir::new().unwrap()];
@@ -256,7 +256,7 @@ impl Lost {
             let net = TestNet::default();
             let mut stores = Vec::new();
             for (id, d) in [
-                (1, data.join("store")),
+                (1, common::ctl(&data).join("store")),
                 (2, others[0].path().into()),
                 (3, others[1].path().into()),
             ] {
@@ -375,7 +375,7 @@ impl Lost {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let s = Store::open(
-                self.data.join("store"),
+                common::ctl(&self.data).join("store"),
                 1,
                 torngat_store::default_config(),
                 torngat_store::nonet::NoNetwork,
@@ -413,7 +413,7 @@ impl Lost {
         let n1 = self.n1;
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = self.others[0].path();
-        let uid = torngat_store::cluster::ClusterUid::read(&self.data.join("store"))
+        let uid = torngat_store::cluster::ClusterUid::read(&common::ctl(&self.data).join("store"))
             .unwrap()
             .unwrap();
         if torngat_store::cluster::ClusterUid::read(dir)
@@ -611,11 +611,11 @@ fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
     let lost = Lost::new();
     let d = &lost.data;
     let node_json = std::fs::read(d.join("node.json")).unwrap();
-    let original = tree(&d.join("store"));
-    let member_dir = tree(&d.join("member"));
-    let member_key = std::fs::read(d.join("member/peer.key")).unwrap();
+    let original = tree(&common::ctl(d).join("store"));
+    let member_dir = tree(&common::ctl(d).join("member"));
+    let member_key = std::fs::read(common::ctl(d).join("member/peer.key")).unwrap();
     // A copy a cut left behind, with no state file: removed and made again.
-    std::fs::create_dir_all(d.join("store.new/junk")).unwrap();
+    std::fs::create_dir_all(common::ctl(d).join("store.new/junk")).unwrap();
 
     let mut args = Lost::without().to_vec();
     args.extend(["--keep-standby", "s4"]);
@@ -636,10 +636,10 @@ fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
     // Same node, same uid; the original set aside whole; nothing left of the recovery.
     assert_eq!(std::fs::read(d.join("node.json")).unwrap(), node_json);
     assert_eq!(
-        Some(std::fs::read(d.join("store/cluster")).unwrap()),
+        Some(std::fs::read(common::ctl(d).join("store/cluster")).unwrap()),
         original[Path::new("cluster")]
     );
-    let aside: Vec<_> = std::fs::read_dir(d.join("replaced"))
+    let aside: Vec<_> = std::fs::read_dir(common::ctl(d).join("replaced"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
@@ -656,7 +656,7 @@ fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
     // The member key copied back, the same bytes (#144 S1-3), and the set-aside `member/` as it
     // was: the key is now on disk twice.
     assert_eq!(
-        std::fs::read(d.join("member/peer.key")).unwrap(),
+        std::fs::read(common::ctl(d).join("member/peer.key")).unwrap(),
         member_key
     );
     assert!(
@@ -675,7 +675,9 @@ fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
     .pop()
     .map(|(_, v)| v.value);
     assert!(history.is_some());
-    assert!(!d.join("store.new").exists() && !d.join("recover.json").exists());
+    assert!(
+        !common::ctl(d).join("store.new").exists() && !common::ctl(d).join("recover.json").exists()
+    );
 
     use torngat_members::recovery::{OldVoterState, RecoveryState, decode_recovery, recovery_key};
     let (records, first, next, recovery, token, identity, keys, new_history, voters) =
@@ -787,10 +789,10 @@ fn a_second_recovery_has_nothing_to_recover() {
     let lost = Lost::new();
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
     assert!(ok, "{out}");
-    let before = tree(&lost.data);
+    let before = trees(&lost.data);
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
     assert!(!ok && out.contains("nothing to recover"), "{out}");
-    assert!(tree(&lost.data) == before, "a refusal changed the node");
+    assert!(trees(&lost.data) == before, "a refusal changed the node");
 }
 
 /// The roles and members are taken from what the store holds once its whole log is applied, not
@@ -907,12 +909,21 @@ fn a_void_controller_runs_no_store_and_no_api() {
         "forced": {"term": 1, "leader": id, "index": 1},
         "leader": {"id": 2, "node": "k2", "control": "127.0.0.1:9"},
     });
-    std::fs::write(d.join("recover.json"), void.to_string()).unwrap();
+    std::fs::write(common::ctl(d).join("recover.json"), void.to_string()).unwrap();
 
     let addr = || free().to_string();
     let (api, control, join, api_tls) = (addr(), addr(), addr(), addr());
     let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(["run", "--api", &api, "--control", &control, "--join", &join])
+        .args([
+            "run",
+            "--controller-child",
+            "--api",
+            &api,
+            "--control",
+            &control,
+            "--join",
+            &join,
+        ])
         .args(["--api-tls", &api_tls])
         .arg("--data")
         .arg(d)
@@ -930,10 +941,10 @@ fn a_void_controller_runs_no_store_and_no_api() {
     for a in [&api, &api_tls, &join] {
         assert!(TcpStream::connect(a).is_err(), "{a} listens");
     }
-    let store = torngat_store::lock(&d.join("store"));
+    let store = torngat_store::lock(&common::ctl(d).join("store"));
     assert!(store.is_ok(), "the store is open: {:?}", store.err());
     drop(store);
-    let _ = child.kill();
+    common::stop(&mut child);
     let mut log = String::new();
     let _ = child.stderr.take().unwrap().read_to_string(&mut log);
     let _ = child.wait();
@@ -951,7 +962,7 @@ fn a_void_controller_runs_no_store_and_no_api() {
 #[test]
 fn a_recovery_is_refused_when_another_voter_answers() {
     let lost = Lost::new();
-    let before = tree(&lost.data);
+    let before = trees(&lost.data);
     let refused = |o: Output, who: &str, why: &str| {
         let (ok, out) = said(&o);
         assert!(!ok && out.contains("refused: other voters answer"), "{out}");
@@ -959,7 +970,7 @@ fn a_recovery_is_refused_when_another_voter_answers() {
             out.contains(who) && out.contains(why),
             "{who}, {why}: {out}"
         );
-        assert!(tree(&lost.data) == before, "a refusal changed the node");
+        assert!(trees(&lost.data) == before, "a refusal changed the node");
     };
 
     let k2 = lost.serve_k2();
@@ -993,7 +1004,7 @@ fn a_recovery_is_refused_when_another_voter_answers() {
         !ok && out.contains("k3 (member 3): no answer") && out.contains("not recovered"),
         "{out}"
     );
-    assert!(tree(&lost.data) == before, "a refusal changed the node");
+    assert!(trees(&lost.data) == before, "a refusal changed the node");
 
     let mut back = None;
     let o = lost.recover_after(&Lost::without(), || back = Some(answer_as(&lost.k2)));
@@ -1009,7 +1020,7 @@ fn a_recovery_is_refused_when_another_voter_answers() {
 #[test]
 fn any_sign_of_life_refuses_the_recovery() {
     let lost = Lost::new();
-    let before = tree(&lost.data);
+    let before = trees(&lost.data);
     let refused = |who: &str, why: &str| {
         let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
         assert!(!ok && out.contains("refused: other voters answer"), "{out}");
@@ -1017,7 +1028,7 @@ fn any_sign_of_life_refuses_the_recovery() {
             out.contains(who) && out.contains(why),
             "{who}, {why}: {out}"
         );
-        assert!(tree(&lost.data) == before, "a refusal changed the node");
+        assert!(trees(&lost.data) == before, "a refusal changed the node");
     };
 
     let silent = silent_at(lost.k2.address);
@@ -1031,7 +1042,7 @@ fn any_sign_of_life_refuses_the_recovery() {
     );
     drop(alert);
 
-    let ca = torngat_pki::Ca::load(&lost.data.join("pki")).unwrap();
+    let ca = torngat_pki::Ca::load(&common::ctl(&lost.data).join("pki")).unwrap();
     let ahead = time::OffsetDateTime::now_utc() + time::Duration::days(2);
     let early = answer_as(&Peer::issued_at(&ca, "k2", ahead).at(lost.k2.address));
     refused("k2 (member 2) answers", "fails on time only");
@@ -1060,14 +1071,14 @@ fn a_source_not_bound_dials_from_any_address_and_a_local_fault_refuses() {
         let r = torngat_members::encode(&r).unwrap();
         s.put(k, r, Precondition::None).await.unwrap();
     });
-    let before = tree(&lost.data);
+    let before = trees(&lost.data);
     let refused = |why: &[&str]| {
         let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
         assert!(!ok && out.contains("refused: other voters answer"), "{out}");
         for w in why {
             assert!(out.contains(w), "{w}: {out}");
         }
-        assert!(tree(&lost.data) == before, "a refusal changed the node");
+        assert!(trees(&lost.data) == before, "a refusal changed the node");
     };
     let unbound = "cannot be probed from this node: cannot dial from this controller's peer \
                    address 192.0.2.1";
@@ -1084,7 +1095,7 @@ fn a_source_not_bound_dials_from_any_address_and_a_local_fault_refuses() {
     ]);
     drop(k2);
 
-    let key = lost.data.join("member/peer.key");
+    let key = common::ctl(&lost.data).join("member/peer.key");
     let kept = std::fs::read(&key).unwrap();
     std::fs::remove_file(&key).unwrap();
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
@@ -1093,7 +1104,7 @@ fn a_source_not_bound_dials_from_any_address_and_a_local_fault_refuses() {
         "{out}"
     );
     std::fs::write(&key, kept).unwrap();
-    assert!(tree(&lost.data) == before, "a refusal changed the node");
+    assert!(trees(&lost.data) == before, "a refusal changed the node");
 }
 
 /// A voter whose record has no peer address is not probed, and the recovery goes on (owner's
@@ -1121,10 +1132,29 @@ fn a_voter_without_an_address_is_not_probed() {
 /// `args` on `d` with `input` is refused, saying `why`, and leaves every file and directory of `d`
 /// as it was.
 fn refused_on(d: &Path, args: &[&str], input: &str, why: &str) {
-    let before = tree(d);
-    let (ok, out) = said(&torngatd(args, d, input));
+    refused_at(d, d, args, input, why);
+}
+
+/// [`refused_on`] for a command given `--data data`, on the node whose state directory is `d`:
+/// nothing changes in that directory nor in its controller's.
+fn refused_at(d: &Path, data: &Path, args: &[&str], input: &str, why: &str) {
+    let before = trees(d);
+    let (ok, out) = said(&torngatd(args, data, input));
     assert!(!ok && out.contains(why), "{args:?}: {out}");
-    assert!(tree(d) == before, "{args:?}: a refusal changed the node");
+    assert!(trees(d) == before, "{args:?}: a refusal changed the node");
+}
+
+/// [`tree`] of the node's directory `d` and of its controller's (none if it has none).
+fn trees(d: &Path) -> [BTreeMap<PathBuf, Option<Vec<u8>>>; 2] {
+    let c = common::ctl(d);
+    [
+        tree(d),
+        if c.exists() {
+            tree(&c)
+        } else {
+            BTreeMap::new()
+        },
+    ]
 }
 
 /// Rows 13 and 17: each other refusal leaves every file of the node as it was: other voters not
@@ -1190,7 +1220,7 @@ fn a_recovery_refused_leaves_the_node_as_it_was() {
 
     // Files of the node changed, each refused, then put back.
     let swapped = |path: &str, change: &dyn Fn(&Path), why: &str| {
-        let p = d.join(path);
+        let p = common::file_of(d, path);
         let saved = TempDir::new().unwrap();
         let kept = saved.path().join("kept");
         if p.is_dir() {
@@ -1339,18 +1369,18 @@ fn a_recovery_refused_leaves_the_node_as_it_was() {
 fn an_interrupted_recovery_is_finished_or_started_again() {
     let lost = Lost::new();
     let d = &lost.data;
-    std::fs::create_dir(d.join("replaced")).unwrap();
-    let before = tree(d);
+    std::fs::create_dir(common::ctl(d).join("replaced")).unwrap();
+    let before = trees(d);
     let named = format!(r#","aside":"{}-20270101T000005Z""#, lost.uid);
     for aside in ["", named.as_str()] {
-        std::fs::create_dir_all(d.join("store.new/log")).unwrap();
+        std::fs::create_dir_all(common::ctl(d).join("store.new/log")).unwrap();
         if !aside.is_empty() {
-            let to = d.join(format!("replaced/{}-20270101T000005Z", lost.uid));
+            let to = common::ctl(d).join(format!("replaced/{}-20270101T000005Z", lost.uid));
             std::fs::create_dir(&to).unwrap();
             std::fs::write(to.join("section.json"), b"{}").unwrap();
         }
         std::fs::write(
-            d.join("recover.json"),
+            common::ctl(d).join("recover.json"),
             format!(
                 r#"{{"phase":"forced","version":1,"cluster":"{}","id":1,"forced":{{"term":9,"leader":1,"index":99}}{aside}}}"#,
                 lost.uid
@@ -1363,7 +1393,7 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
             "{aside}: {out}"
         );
         assert!(
-            tree(d) == before,
+            trees(d) == before,
             "{aside}: the node as it was before the recovery"
         );
     }
@@ -1372,7 +1402,7 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
 
     // Cut inside the swap: the store and `member/` moved aside, the copy not renamed yet (the
     // member key is copied back after the rename).
-    let aside = std::fs::read_dir(d.join("replaced"))
+    let aside = std::fs::read_dir(common::ctl(d).join("replaced"))
         .unwrap()
         .next()
         .unwrap()
@@ -1380,23 +1410,29 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
         .file_name()
         .into_string()
         .unwrap();
-    let kept = d.join("replaced").join(&aside).join("member");
+    let kept = common::ctl(d).join("replaced").join(&aside).join("member");
     let set_aside = tree(&kept);
     let member_key = std::fs::read(kept.join("peer.key")).unwrap();
-    let recovered = tree(&d.join("store"));
+    let recovered = tree(&common::ctl(d).join("store"));
     let swap_state = format!(
         r#"{{"phase":"swap","version":1,"cluster":"{}","id":1,"forced":{{"term":9,"leader":1,"index":99}},"aside":"{aside}"}}"#,
         lost.uid
     );
-    std::fs::rename(d.join("store"), d.join("store.new")).unwrap();
-    std::fs::remove_dir_all(d.join("member")).unwrap();
-    std::fs::write(d.join("recover.json"), &swap_state).unwrap();
+    std::fs::rename(
+        common::ctl(d).join("store"),
+        common::ctl(d).join("store.new"),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(common::ctl(d).join("member")).unwrap();
+    std::fs::write(common::ctl(d).join("recover.json"), &swap_state).unwrap();
     let (ok, out) = said(&lost.recover(&Lost::without(), ""));
     assert!(ok && out.contains("cut short was finished"), "{out}");
-    assert!(tree(&d.join("store")) == recovered);
-    assert!(!d.join("store.new").exists() && !d.join("recover.json").exists());
+    assert!(tree(&common::ctl(d).join("store")) == recovered);
+    assert!(
+        !common::ctl(d).join("store.new").exists() && !common::ctl(d).join("recover.json").exists()
+    );
     assert_eq!(
-        std::fs::read(d.join("member/peer.key")).unwrap(),
+        std::fs::read(common::ctl(d).join("member/peer.key")).unwrap(),
         member_key
     );
     assert!(
@@ -1405,14 +1441,14 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
     );
 
     // Cut after the swap, before the member key was copied back: copied back by the run again.
-    std::fs::remove_dir_all(d.join("member")).unwrap();
-    std::fs::write(d.join("recover.json"), &swap_state).unwrap();
+    std::fs::remove_dir_all(common::ctl(d).join("member")).unwrap();
+    std::fs::write(common::ctl(d).join("recover.json"), &swap_state).unwrap();
     let (ok, out) = said(&lost.recover(&Lost::without(), ""));
     assert!(ok && out.contains("cut short was finished"), "{out}");
-    assert!(tree(&d.join("store")) == recovered);
-    assert!(!d.join("recover.json").exists());
+    assert!(tree(&common::ctl(d).join("store")) == recovered);
+    assert!(!common::ctl(d).join("recover.json").exists());
     assert_eq!(
-        std::fs::read(d.join("member/peer.key")).unwrap(),
+        std::fs::read(common::ctl(d).join("member/peer.key")).unwrap(),
         member_key
     );
     assert!(
@@ -1422,15 +1458,16 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
 }
 
 /// Row 14: while `recover.json` exists, in either phase, every command that opens or changes the
-/// store refuses and names `torngatd recover-store`: `run`, `new-recovery-code`, `set-admin-key`,
-/// `member reset` and `member reset --replaced`, a restore in place.
+/// store refuses and names `torngatd recover-store`: the controller program (`torngatd
+/// controller`, which `run` starts), `new-recovery-code`, `set-admin-key`, `member reset` and
+/// `member reset --replaced`, a restore in place.
 #[test]
 fn run_refuses_an_interrupted_recovery() {
     let lost = Lost::new();
     let d = &lost.data;
     for phase in [r#""phase":"forced""#, r#""phase":"swap","aside":"x""#] {
         std::fs::write(
-            d.join("recover.json"),
+            common::ctl(d).join("recover.json"),
             format!(
                 r#"{{{phase},"version":1,"cluster":"{}","id":1,"forced":{{"term":9,"leader":1,"index":99}}}}"#,
                 lost.uid
@@ -1438,8 +1475,16 @@ fn run_refuses_an_interrupted_recovery() {
         )
         .unwrap();
         let fp = KEY.1.as_str();
+        // The controller program (`run` started it, and refused, before the split: #144 step 1,
+        // S1-6): it refuses before it asks the agent anything.
+        refused_at(
+            d,
+            &common::ctl(d),
+            &["controller", "--socket", "/nonexistent"],
+            "",
+            "torngatd recover-store` again",
+        );
         for args in [
-            vec!["run"],
             vec!["new-recovery-code"],
             vec!["set-admin-key", fp],
             vec!["member", "reset"],
@@ -1456,7 +1501,7 @@ fn run_refuses_an_interrupted_recovery() {
 #[test]
 fn show_prints_and_changes_nothing() {
     let lost = Lost::new();
-    let before = tree(&lost.data);
+    let before = trees(&lost.data);
     let o = torngatd(&["recover-store", "--show"], &lost.data, "");
     let (ok, out) = said(&o);
     assert!(ok, "{out}");
@@ -1467,7 +1512,7 @@ fn show_prints_and_changes_nothing() {
             && out.contains("Nothing was changed."),
         "{out}"
     );
-    assert!(tree(&lost.data) == before, "--show changed the node");
+    assert!(trees(&lost.data) == before, "--show changed the node");
     let o = torngatd(
         &["recover-store", "--show", "--without", "k2"],
         &lost.data,
@@ -1485,8 +1530,7 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::stop(&mut self.child);
     }
 }
 
@@ -1496,7 +1540,16 @@ impl Running {
         let addr = || free().to_string();
         let (api, control, join, api_tls) = (addr(), addr(), addr(), addr());
         let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-            .args(["run", "--api", &api, "--control", &control, "--join", &join])
+            .args([
+                "run",
+                "--controller-child",
+                "--api",
+                &api,
+                "--control",
+                &control,
+                "--join",
+                &join,
+            ])
             .args(["--api-tls", &api_tls])
             .arg("--data")
             .arg(data)

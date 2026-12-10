@@ -24,14 +24,22 @@ struct Running(Child);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        common::stop(&mut self.0);
     }
 }
 
 fn run(data: &Path, api: &str, api_tls: &str) -> Child {
     Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(["run", "--api", api, "--control", &free(), "--join", &free()])
+        .args([
+            "run",
+            "--controller-child",
+            "--api",
+            api,
+            "--control",
+            &free(),
+            "--join",
+            &free(),
+        ])
         .args(["--api-tls", api_tls, "--data"])
         .arg(data)
         .stdout(Stdio::null())
@@ -138,7 +146,7 @@ fn init_takes_a_key_fingerprint_and_writes_no_secret() {
         said.contains(&format!("Admin key:   {} (admin)", KEY.1)),
         "{said}"
     );
-    let ca = std::fs::read(a.join("pki/ca.pem")).unwrap();
+    let ca = std::fs::read(common::ctl(&a).join("pki/ca.pem")).unwrap();
     let ca_der = torngat_pki::pem_certs(&ca).unwrap().remove(0);
     let ca_line = said
         .lines()
@@ -208,7 +216,7 @@ fn wait_up(addrs: &[&String]) {
 fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     let dir = tempfile::tempdir().unwrap();
     let a = init(dir.path());
-    let pki = a.join("pki");
+    let pki = common::ctl(&a).join("pki");
     // As on a controller set up before the API had TLS.
     std::fs::remove_file(pki.join("api.pem")).unwrap();
     std::fs::remove_file(pki.join("api.key")).unwrap();
@@ -255,20 +263,63 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     assert!(pki.join("api.pem").exists() && pki.join("api.key").exists());
     drop(r);
 
-    // Half a pair: refused, naming both files, and nothing served.
+    // Half a pair: refused, naming both files, and nothing served. (#144 step 1, S1-6: the
+    // controller program refuses and ends with a failure, for its unit to start it again; the
+    // agent runs on. The program is run here as its unit runs it, beside an agent that leaves it
+    // to the test.)
     std::fs::remove_file(pki.join("api.key")).unwrap();
-    let mut c = run(&a, &free(), &free());
-    let end = Instant::now() + Duration::from_secs(30);
+    let (api, api_tls, control) = (free(), free(), free());
+    let mut agent = Running(
+        Command::new(env!("CARGO_BIN_EXE_torngatd"))
+            .args([
+                "run",
+                "--controller-external",
+                "--control",
+                &control,
+                "--data",
+            ])
+            .arg(&a)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let program = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["controller", "--control", &control, "--join", &free()])
+        .args(["--api", &api, "--api-tls", &api_tls, "--data"])
+        .arg(common::ctl(&a))
+        .arg("--socket")
+        .arg(a.with_extension("run").join("agent.sock"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut program = Running(program);
+    let end = Instant::now() + Duration::from_secs(60);
     let status = loop {
-        if let Some(s) = c.try_wait().unwrap() {
+        if let Some(s) = program.0.try_wait().unwrap() {
             break s;
         }
         assert!(Instant::now() < end, "still running with half a pair");
+        assert!(
+            TcpStream::connect(&api).is_err() && TcpStream::connect(&api_tls).is_err(),
+            "an API listener with half a pair"
+        );
         std::thread::sleep(Duration::from_millis(50));
     };
     let mut err = String::new();
-    c.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    program
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
     assert!(!status.success());
+    assert!(
+        agent.0.try_wait().unwrap().is_none(),
+        "the agent ended with the program"
+    );
     assert!(
         err.contains("pki/api.pem is there without pki/api.key"),
         "{err}"
@@ -288,7 +339,7 @@ fn the_listeners_are_wired_the_right_way_round() {
     let (api, api_tls) = (free(), free());
     let _r = Running(run(&a, &api, &api_tls));
     wait_up(&[&api, &api_tls]);
-    let ca = std::fs::read(a.join("pki/ca.pem")).unwrap();
+    let ca = std::fs::read(common::ctl(&a).join("pki/ca.pem")).unwrap();
     // A key the cluster does not keep.
     let (bad, _) = common::admin_key();
     let bad = Some(bad.as_str());

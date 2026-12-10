@@ -10,7 +10,10 @@
 //!   any node's (`RenewCertificate`). Here too, for the key the node is enrolled with, when it is
 //!   due or has expired, at start and at each check: an expired certificate cannot ask over the
 //!   connection, which refuses it, so a failed re-sign at start is tried again without a restart.
-//!   The agent takes a certificate renewed here from the file before asking itself.
+//!   The controller program never opens the node's identity (#144 step 1, S1-6): it asks the
+//!   agent for a request of the node key and the chain held (`node_csr`), and hands it the chain
+//!   it signed (`node_certificate`), which the agent takes under its own rule and reads from the
+//!   file before asking itself ([`NodeCerts`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -183,10 +186,65 @@ fn label(role: ServerRole) -> &'static str {
     }
 }
 
+/// Where its node's certificate is held, and its key.
+pub(crate) enum NodeCerts {
+    /// The agent's, asked over its socket.
+    Agent(Arc<crate::program::Agent>),
+    /// The file and the key, held here (tests of the renewal rule).
+    #[cfg(test)]
+    File {
+        path: PathBuf,
+        key: Box<torngat_agent::NodeKey>,
+    },
+}
+
+impl NodeCerts {
+    /// The leaf (DER) of the node's certificate held now, and a request (DER) of its key, made
+    /// only when `due` says the leaf is due.
+    async fn held(&self, due: impl Fn(&[u8]) -> Res<bool>) -> Res<(Vec<u8>, Option<Vec<u8>>)> {
+        match self {
+            Self::Agent(agent) => {
+                // The chain first; the request (a TPM signature) only when due, with the chain it
+                // was made beside (the agent may have taken another meanwhile).
+                let current = leaf(agent.node_chain().await?.as_bytes())?;
+                if !due(&current)? {
+                    return Ok((current, None));
+                }
+                let (csr, chain) = agent.node_csr().await?;
+                let current = leaf(chain.as_bytes())?;
+                let csr = due(&current)?.then_some(csr);
+                Ok((current, csr))
+            }
+            #[cfg(test)]
+            Self::File { path, key } => {
+                let current = leaf(&std::fs::read(path)?)?;
+                // Slow for a TPM key.
+                let csr = match due(&current)? {
+                    true => Some(torngat_agent::blocking(|| key.csr())?),
+                    false => None,
+                };
+                Ok((current, csr))
+            }
+        }
+    }
+
+    /// Gives `pem` to the node: whether it was taken (a later one held stays).
+    async fn take(&self, pem: &str) -> Res<bool> {
+        match self {
+            Self::Agent(agent) => Ok(matches!(
+                agent.node_certificate(pem).await?,
+                torngat_local::message::Outcome::Taken
+            )),
+            #[cfg(test)]
+            Self::File { path, .. } => Ok(torngat_agent::replace_certificate(path, pem.as_bytes())
+                .map_err(|e| format!("{}: {e}", path.display()))?),
+        }
+    }
+}
+
 /// Keeps the controller's certificates and its node's renewed.
 pub(crate) struct Renewer {
     pub pki: PathBuf,
-    pub ident: PathBuf,
     pub ca: Arc<Ca>,
     /// The control and join endpoints', and the slot they present it from.
     pub cert: ServerCert,
@@ -195,20 +253,17 @@ pub(crate) struct Renewer {
     pub api: (ServerCert, Arc<CertSlot>),
     pub store: torngat_store::Store,
     pub node: torngat_api::Name,
-    pub key: torngat_agent::NodeKey,
+    pub node_certs: NodeCerts,
 }
 
 impl Renewer {
     /// Re-signs this node's certificate (`node.pem`) if it is due at `now` (or expired), for the
     /// key it is enrolled with. Whether it did.
     pub async fn node(&self, now: OffsetDateTime) -> Res<bool> {
-        let path = self.ident.join("node.pem");
-        let current = leaf(&std::fs::read(&path)?)?;
-        if !renew_due(&Validity::of(&current)?, now) {
+        let due = |c: &[u8]| Ok(renew_due(&Validity::of(c)?, now));
+        let (current, Some(csr)) = self.node_certs.held(due).await? else {
             return Ok(false);
-        }
-        // Slow for a TPM key.
-        let csr = torngat_agent::blocking(|| self.key.csr())?;
+        };
         let issued = torngat_controller::identity::resign_due(
             &self.store,
             &self.ca,
@@ -220,8 +275,7 @@ impl Renewer {
         .await?
         .ok_or("node certificate not due")?;
         // The agent may have written a later one meanwhile: that one stays.
-        let written = torngat_agent::replace_certificate(&path, issued.chain_pem.as_bytes())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let written = self.node_certs.take(&issued.chain_pem).await?;
         if written {
             tracing::info!(node = %self.node, not_after = %issued.not_after, "node certificate renewed");
         }
@@ -258,6 +312,34 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use torngat_api::Name;
+
+    /// The node's key is asked for a request (a TPM signature each) only once its certificate is
+    /// due: a check that finds it not due reads the chain alone.
+    #[tokio::test]
+    async fn the_node_s_key_signs_a_request_only_when_its_certificate_is_due() {
+        use crate::program::tests as p;
+        let dir = tempfile::tempdir().unwrap();
+        let (args, fake) = p::against_fake(dir.path(), Some(p::held(true, false))).await;
+        let ca = Ca::generate().unwrap();
+        let key = torngat_pki::ca::node_key().unwrap();
+        let csr = torngat_pki::ca::node_csr(&key).unwrap();
+        let chain = ca
+            .sign_node_csr(&csr, &Name::new("n1").unwrap())
+            .unwrap()
+            .chain_pem;
+        *fake.node.lock().unwrap() = Some((
+            torngat_local::message::Chain::try_from(chain).unwrap(),
+            torngat_local::message::Csr::try_from(torngat_pki::csr_pem(&csr)).unwrap(),
+        ));
+        let certs = NodeCerts::Agent(p::connected(&args).await);
+        let asked = || fake.node_csrs.load(std::sync::atomic::Ordering::SeqCst);
+        let (_, request) = certs.held(|_| Ok(false)).await.unwrap();
+        assert!(request.is_none());
+        assert_eq!(asked(), 0, "not due: no request of the key");
+        let (_, request) = certs.held(|_| Ok(true)).await.unwrap();
+        assert_eq!(request, Some(csr));
+        assert_eq!(asked(), 1);
+    }
 
     fn write(pki: &Path, ca: &Ca, v: Validity) -> String {
         write_server(pki, ca, ServerRole::Controller, v)
@@ -365,11 +447,15 @@ mod tests {
             cert,
             api: (api, api_slot),
             pki,
-            ident,
             ca,
             store,
             node: name,
-            key: torngat_agent::NodeKey::File(key.serialize_pem().into_bytes()),
+            node_certs: NodeCerts::File {
+                path: ident.join("node.pem"),
+                key: Box::new(torngat_agent::NodeKey::File(
+                    key.serialize_pem().into_bytes(),
+                )),
+            },
         }
     }
 
@@ -419,7 +505,7 @@ mod tests {
         let start = now();
         let v = Validity::starting(start, LEAF_LIFETIME);
         let r = renewer(dir.path(), ca, v, late(start)).await;
-        let path = r.ident.join("node.pem");
+        let path = dir.path().join("identity").join("node.pem");
         let before = leaf(&std::fs::read(&path).unwrap()).unwrap();
         assert!(r.node(start).await.unwrap());
         let after = leaf(&std::fs::read(&path).unwrap()).unwrap();
@@ -455,8 +541,9 @@ mod tests {
         r.api = (api, api_slot.clone());
         let slot = r.slot.clone();
         // The node's certificate cannot be written this time (as after a failure at start).
-        let node_pem = r.ident.join("node.pem");
-        let blocked = r.ident.join("node.pem.tmp");
+        let ident = dir.path().join("identity");
+        let node_pem = ident.join("node.pem");
+        let blocked = ident.join("node.pem.tmp");
         std::fs::create_dir(&blocked).unwrap();
         r.check(now).await;
         assert!(

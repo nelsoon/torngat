@@ -1207,7 +1207,7 @@ async fn an_old_voter_that_left_before_its_answer_changes_nothing() {
     t.m[2].stop().await;
     t.m[1].stop().await;
     t.recover_c1().await;
-    member::leave_as_controller(t.m[1].data.path()).unwrap();
+    member::leave_as_controller(t.m[1].data.path(), None).unwrap();
     assert!(t.m[1].is_plain());
     let section = t.m[0].section();
     for _ in 0..3 {

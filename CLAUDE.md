@@ -21,7 +21,7 @@ recovery. The harness itself is described in [docs/adlc-harness.md](docs/adlc-ha
 - Format: `cargo fmt --all`
 - Lint: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`
   and `cargo clippy -p torngatd --no-default-features --locked -- -D warnings`
-- Test: `eval "$(scripts/swtpm.sh start)" && cargo test --workspace --all-features --locked`
+- Test: `out=$(scripts/swtpm.sh start) && eval "$out" && cargo test --workspace --all-features --locked`
 - One crate: `cargo test -p <crate> --all-features`
 - Store simulation: see [docs/TESTING.md](docs/TESTING.md).
 - Licences/advisories: `cargo deny check`

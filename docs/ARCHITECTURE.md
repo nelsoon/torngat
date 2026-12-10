@@ -586,7 +586,7 @@ One executable, two programs:
   each connection. The relays take PEM certificates and certificate requests only, so a key is
   refused when it is read. The program pins the CA certificate from its first `hello` with a
   current membership. Any change to a message raises the protocol version. The socket is wired
-  in with the controller program's split.
+  in since S1-6.
 - The controller program does not trust the agent. It pins the cluster CA certificate at its
   first start and refuses an answer that names another cluster. It ends its own membership
   only on the evidence of its store.
@@ -594,8 +594,7 @@ One executable, two programs:
   certificate is issued for that key. The leader pins the key's hash for the member once, at
   the first issuance, and serves later requests for that member only for the pinned key.
   Renewals go over the member's own peer connection, not through the agent. Done in S1-3 on
-  the single process: the key is `member/peer.key` in the node's state directory until S1-6
-  moves it.
+  the single process; since S1-6 the key is `member/peer.key` in the controller's directory.
 - The cluster keys (CA key and platform key) reach a new controller over its own peer
   connection to the leader, with the conditions of today, two of them
   reworded: the caller is a current controller member presenting its pinned key, and its node's
@@ -604,6 +603,20 @@ One executable, two programs:
   that carried them is removed, the call is `Cluster.TakeControllerKeys`, and the code that takes and
   writes them moved out of the agent crate (`crates/controller/src/key_files.rs`); until S1-6 it
   still runs in the node's one process.
+- Where S1-6 stands (its first part, S1-6a): the programs are split, and the controller program
+  runs as its user with its units (`torngat-controller.service`, and
+  `torngat-controller-wipe@.service`, which empties its directory as that user). The agent
+  (`crates/torngatd/src/agent_side.rs`) never opens that directory; it decides from `node.json`,
+  as the single process did, when the program starts, stops and is restarted, and when the wipe
+  unit runs (only with the program stopped and no member section). The program
+  (`crates/torngatd/src/program.rs`) refuses root, refuses a recovery cut short before it asks the
+  agent, takes its membership from `hello` and reports its state; the agent acts on a report only
+  for the section's id. The program keeps the membership of its first `hello` and ends with a
+  failure when a later one names another (its unit starts it again); the agent switches the node
+  to the controller's role on the program's `keys_held`, from a fresh report. A node without the
+  controller's user (an older base image) runs its agent alone. Still to come: the wipe on the
+  program's own evidence and the CA pinned across restarts (S1-6b), the offline commands' halves
+  as the controller user (S1-7).
 - A node learns its roles from the controller. The paths that run guests start only on a node
   with the compute role, or while instances of its own remain (see the node's
   roles under Components).
