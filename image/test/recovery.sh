@@ -2,7 +2,7 @@
 # Recovery test for the host image: an instance and its volumes come back after an agent restart, a
 # host reboot and a power cut, and no write its guest was told is on disk is lost.
 #
-#   SSH_KEY=KEY image/test/recovery.sh IMAGE
+#   SSH_KEY=KEY CERT=FILE image/test/recovery.sh IMAGE
 #
 # Same host and environment as images.sh (internet access: the Debian 13 cloud image is downloaded
 # here, its checksum taken from Debian's SHA512SUMS), plus qemu-img, mtools and sfdisk. With

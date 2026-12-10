@@ -70,12 +70,6 @@ expect_enforced() {
   [ "$sb" = 1 ] || fail "Secure Boot is not on in the guest"
   guest grep -q '\[integrity\]' /sys/kernel/security/lockdown || fail "the kernel is not locked down"
 }
-only_trusts() { # CERT VARS
-  local owner=7a3f2c1e-5d0b-4f6a-9c38-1b2e4d6f8a90
-  virt-fw-vars -i /usr/share/OVMF/OVMF_VARS_4M.fd -o "$2" --secure-boot --set-pk "$owner" "$1" \
-    --add-kek "$owner" "$1" --add-db "$owner" "$1" >"$work/vars.log" 2>&1 ||
-    { cat "$work/vars.log" >&2; fail "virt-fw-vars"; }
-}
 
 shut_down() { # cleanly, unlike stop
   guest systemctl poweroff || true
