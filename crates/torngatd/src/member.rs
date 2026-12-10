@@ -1053,8 +1053,8 @@ fn switch(data: &Path, id: NodeId, cluster: &str, keys_held: bool) -> Res<bool> 
 /// nothing else without a `controller` address. Without one such a leave or join is refused with an
 /// error, and tried again (the list comes in the same stream as the instruction). It is also
 /// refused, and tried again, while the leave guard does not allow it (`guard`,
-/// [`crate::meeting::Guard::allows`]: its own replica does not confirm it and has had a working
-/// leader within the last minute; the agent reads it from the controller program's report).
+/// [`crate::meeting::Guard::allows`]: no evidence yet that its membership ended, from its replica
+/// or the leader; the agent reads it from the controller program's report).
 /// Anything else changes nothing.
 pub(crate) fn act_as_controller(
     data: &Path,

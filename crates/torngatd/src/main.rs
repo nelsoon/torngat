@@ -2304,8 +2304,9 @@ fn member_instructions(
 
 /// The controller program on a controller that stood down (`recover.json` phase `void`, #234
 /// 10c): its store's recovery was refused by `leader`, the leader of the controllers it replaced.
-/// It opens no store and starts no peer listener and no API: only its report to the agent (a leave
-/// is allowed once the leave guard allows it: with no replica, a minute after the start), and a
+/// It opens no store and starts no peer listener and no API: only its report to the agent (with no
+/// replica its leave guard has no evidence and allows no leave since #144 S1-6b, Q6 a: it keeps
+/// its directory until `torngatd member reset`), and a
 /// control endpoint at `control` that refuses every call as a controller that does not lead,
 /// naming `leader`: nodes go back to the old side at their next round. Its store stays as it is
 /// until `torngatd member reset`. Ends as a controller's run does.
