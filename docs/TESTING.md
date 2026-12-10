@@ -58,6 +58,20 @@ previous release stay in the tests and run on every change: a release reads what
 wrote, or refuses it explicitly, and a vector is never edited or deleted to make a change pass. A
 release that changes a form adds the new vector beside the old one and keeps the old one running.
 The cluster level (`crates/members/src/tests.rs`, `the_stored_level_known_answers`) is one of them.
+So are the control messages of the release before control protocol numbers
+(`crates/proto/src/protocol.rs`,
+`messages_of_the_release_before_numbers_read_as_none_known_answer`).
+
+**The control protocol number.** A change of `crates/proto/proto/control.proto`, or of the JSON
+forms carried in `Register` and `Sync` (the node's report, the objects sent to it), that a peer of
+the current control protocol number could misread, or could not do without (a field that must be
+understood, a changed meaning, a call removed, a change of `API_VERSION`), raises
+`torngat_proto::CONTROL_PROTOCOL` (and the oldest number to the one before it). A change of the
+meaning of a field of those JSON forms raises it too. A change that a peer of the current number
+skips safely (a new `Sync` kind, which a node declares; a new call with a stated fallback on
+`UNIMPLEMENTED`) does not. The rule is in the header of `control.proto`; no test
+enforces it yet. The tests of the rule use numbers injected in tests
+(`Controller::with_control_protocol`): a cluster of one build cannot produce a refusal.
 
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
 test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).

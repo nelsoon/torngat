@@ -11,7 +11,10 @@
 pub const API_VERSION: &str = "v1alpha1";
 
 pub mod codec;
+pub mod protocol;
 pub mod sync;
+
+pub use protocol::{CONTROL_PROTOCOL, CONTROL_PROTOCOL_OLDEST, MAX_CONTROL_PROTOCOL};
 
 /// The response metadata of a controller that does not lead: it refuses every control call with
 /// `UNAVAILABLE` and these, so that a node goes to the leader at once.

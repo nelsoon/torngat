@@ -211,7 +211,7 @@ fn page(held: usize, last: bool) -> SyncUp {
 
 async fn read(pages: Vec<SyncUp>) -> Result<(First, Vec<Held>), NotTaken> {
     let mut up = tokio_stream::iter(pages.into_iter().map(Ok));
-    read_inventory(&mut up, Duration::from_secs(60)).await
+    read_inventory(&mut up, Duration::from_secs(60), Speaks::THIS_RELEASE).await
 }
 
 /// Every bound of the inventory is checked as its pages come, before anything is planned: page
@@ -1926,6 +1926,7 @@ async fn a_node_with_many_storage_objects_is_compared_while_storage_cannot_be_re
                 last: false,
                 history: Vec::new(),
                 kinds: Vec::new(),
+                ..Default::default()
             });
         }
         let n = pages.len();
@@ -2645,6 +2646,7 @@ async fn in_a_rebase_an_instance_placed_during_the_comparison_is_removed_then_pu
         Msg::Start(Start {
             history: old.clone(),
             stream: 1,
+            ..Default::default()
         }),
         Msg::Put(Put {
             kind: Kind::Instance as i32,
@@ -2766,6 +2768,7 @@ async fn a_node_cannot_cause_anything_on_another_node() {
                 last: false,
                 history: Vec::new(),
                 kinds: Vec::new(),
+                ..Default::default()
             });
         }
         for (i, page) in pages.iter_mut().enumerate() {

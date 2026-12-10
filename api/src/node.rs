@@ -521,6 +521,12 @@ pub struct NodeStatus {
     /// Absent when not reported (a node of an earlier release), and then taken as 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_protocol: Option<u32>,
+    /// The control protocol number the node's agent announced at its last registration accepted
+    /// by a controller (the protocol between a node's agent and the controllers). Server-set: taken
+    /// from the registration's own field, never from the reported status. Absent for a node that
+    /// announced none (a release before control protocol numbers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_protocol: Option<u32>,
     #[serde(default)]
     pub inventory: Inventory,
     /// The node's certificate. Server-set (from the newest certificate issued to the node): never
@@ -1870,6 +1876,30 @@ mod tests {
         }
         // Not a number: refused when read.
         assert!(serde_json::from_str::<NodeStatus>(r#"{"peer_protocol":"2"}"#).is_err());
+        Ok(())
+    }
+
+    /// The control protocol number of a node's record: absent when none (and then not written),
+    /// read from a record of the previous version (without it), and a record with it read by a
+    /// reader that does not know it (the field is skipped).
+    #[test]
+    fn the_control_protocol_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let without: NodeStatus = serde_json::from_str(r#"{"agent_version":"2026.1.0"}"#)?;
+        assert_eq!(without.control_protocol, None);
+        assert!(!serde_json::to_string(&without)?.contains("control_protocol"));
+        let with: NodeStatus = serde_json::from_str(r#"{"control_protocol":1}"#)?;
+        assert_eq!(with.control_protocol, Some(1));
+        assert!(serde_json::to_string(&with)?.contains(r#""control_protocol":1"#));
+        /// The status as a release before control protocol numbers reads it (unknown fields
+        /// skipped, as `NodeStatus` does).
+        #[derive(Deserialize)]
+        struct Previous {
+            #[serde(default)]
+            agent_version: Option<String>,
+        }
+        let old: Previous =
+            serde_json::from_str(r#"{"agent_version":"2026.1.0","control_protocol":1}"#)?;
+        assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
         Ok(())
     }
 

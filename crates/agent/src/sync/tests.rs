@@ -51,6 +51,7 @@ fn start(history: &[u8]) -> Msg {
     Msg::Start(Start {
         history: history.to_vec(),
         stream: 1,
+        ..Default::default()
     })
 }
 
@@ -618,6 +619,7 @@ fn the_stream_number_the_history_and_the_kinds_are_exposed() {
     let zero = Msg::Start(Start {
         history: b"e".to_vec(),
         stream: 0,
+        ..Default::default()
     });
     let before = s.clone();
     assert!(matches!(
@@ -628,6 +630,7 @@ fn the_stream_number_the_history_and_the_kinds_are_exposed() {
     let ok = Msg::Start(Start {
         history: b"e".to_vec(),
         stream: 41,
+        ..Default::default()
     });
     s.apply(down(1, ok)).unwrap();
     assert_eq!(s.stream(), 41);
@@ -641,6 +644,50 @@ fn the_stream_number_the_history_and_the_kinds_are_exposed() {
     s.begin_stream();
     assert_eq!(s.stream(), 0);
     assert_eq!(s.history(), b"e".as_slice());
+}
+
+/// A `Start` whose control protocol numbers share none with this node's, or are not of their
+/// form, ends the stream before anything is applied: nothing changes (not even the numbering), and
+/// the handlers get nothing from it. "None" and the numbers one apart are taken.
+#[test]
+fn a_start_of_no_common_number_ends_the_stream_before_anything_is_applied() {
+    let numbered = |protocol, protocol_oldest| {
+        Msg::Start(Start {
+            history: b"\x01".to_vec(),
+            stream: 7,
+            protocol,
+            protocol_oldest,
+        })
+    };
+    // A node that holds something from an earlier comparison.
+    let mut s = SyncState::new();
+    feed(&mut s, vec![put(Kind::Instance, "a", 5), compared(5)]).unwrap();
+    for (own, oldest, form) in [
+        (3, 2, false),
+        (1025, 0, true),
+        (1, 2, true),
+        (u32::MAX, 0, true),
+    ] {
+        s.begin_stream();
+        let before = s.clone();
+        let got = s.apply(down(1, numbered(own, oldest)));
+        match got {
+            Err(SyncError::ControlProtocol(m)) => {
+                assert_eq!(matches!(m, Mismatch::Form(_)), form, "{own} {oldest}: {m}");
+            }
+            other => panic!("{own} {oldest}: {other:?}"),
+        }
+        assert_eq!(s, before, "nothing applied");
+        assert!(!s.compared(), "the handlers get nothing");
+        // The rest of that stream is refused too: it must start again.
+        assert!(s.apply(down(2, put(Kind::Instance, "a", 9))).is_err());
+        assert_eq!(s.get(Kind::Instance, "a").unwrap().revision, 5);
+    }
+    for (own, oldest) in [(0, 0), (1, 0), (2, 1)] {
+        s.begin_stream();
+        s.apply(down(1, numbered(own, oldest))).unwrap();
+        assert_eq!(s.stream(), 7, "{own} {oldest}");
+    }
 }
 
 // ---- random operations ----

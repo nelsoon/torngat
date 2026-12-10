@@ -16,6 +16,7 @@ fn register() -> RegisterRequest {
     RegisterRequest {
         api_version: API_VERSION.into(),
         node_status_json: b"{}".to_vec(),
+        ..Default::default()
     }
 }
 

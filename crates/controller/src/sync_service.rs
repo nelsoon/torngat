@@ -89,6 +89,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::Status;
 use torngat_api::Name;
 use torngat_proto::API_VERSION;
+use torngat_proto::protocol::{NOT_OF_FORM, Speaks, agree, refusal};
 use torngat_proto::sync::{KNOWN_KINDS, MAX_HISTORY_BYTES, MAX_ID_BYTES, MAX_OBJECTS_PER_KIND};
 use torngat_proto::v1::{Held, SyncDown, SyncUp};
 
@@ -315,6 +316,8 @@ pub(crate) struct SyncCtx {
     /// How long a stream that ends because this controller no longer leads waits for a leader to
     /// name ([`NodeIndex::lost`]): the store's longest election timeout, or a test's.
     pub naming_wait: Duration,
+    /// The control protocol numbers of the controller that serves the streams.
+    pub speaks: Speaks,
 }
 
 impl SyncCtx {
@@ -336,7 +339,13 @@ impl SyncCtx {
             page_idle: PAGE_IDLE,
             naming_wait: Duration::from_millis(store.raft().config().election_timeout_max),
             store,
+            speaks: Speaks::THIS_RELEASE,
         }
+    }
+
+    /// Serving streams in the control protocol numbers `speaks`.
+    pub fn speaking(self, speaks: Speaks) -> Self {
+        Self { speaks, ..self }
     }
 }
 
@@ -357,10 +366,12 @@ pub(crate) enum NotTaken {
 }
 
 /// Reads an inventory up to its last page, checking each page as it comes. A node that does
-/// not hold to the bounds is refused before anything is planned.
+/// not hold to the bounds, or whose first page shares no control protocol number with `speaks`
+/// (this controller's), is refused before anything is planned.
 pub(crate) async fn read_inventory<S>(
     up: &mut S,
     idle: Duration,
+    speaks: Speaks,
 ) -> Result<(First, Vec<Held>), NotTaken>
 where
     S: Stream<Item = Result<SyncUp, Status>> + Unpin,
@@ -400,6 +411,12 @@ where
             return Err(refused(format!("an id of more than {MAX_ID_BYTES} bytes")));
         }
         if first.is_none() {
+            // The control protocol, judged as `Register` judges it.
+            let node = Speaks::checked(page.protocol, page.protocol_oldest)
+                .map_err(|_| refused(NOT_OF_FORM.into()))?;
+            if agree(node, speaks).is_err() {
+                return Err(NotTaken::Refused(refusal(speaks, node)));
+            }
             if page.api_version != API_VERSION {
                 return Err(NotTaken::Refused(Status::failed_precondition(
                     "api_version mismatch",
@@ -560,7 +577,7 @@ pub(crate) async fn run<S>(
     };
     let (first, inventory) = match tokio::time::timeout(
         cx.inventory_deadline,
-        read_inventory(&mut up, cx.page_idle),
+        read_inventory(&mut up, cx.page_idle, cx.speaks),
     )
     .await
     {
@@ -620,6 +637,12 @@ pub(crate) async fn run<S>(
         }
     };
     let stream = opened.stream;
+    // The `Start` names this controller's control protocol numbers.
+    let mut start = opened.start;
+    if let Some(torngat_proto::v1::sync_down::Msg::Start(s)) = &mut start.msg {
+        s.protocol = cx.speaks.own;
+        s.protocol_oldest = cx.speaks.oldest;
+    }
     let _close = Close {
         index: &cx.index,
         node: &me,
@@ -680,7 +703,7 @@ pub(crate) async fn run<S>(
         compared = opened.compared, "a node compared");
     let until = tokio::time::Instant::now() + cx.answer_deadline;
     let mut stopped = None;
-    'answer: for m in std::iter::once(opened.start).chain(answer) {
+    'answer: for m in std::iter::once(start).chain(answer) {
         if opened.cancelled.load(Ordering::SeqCst) {
             // Replaced by a newer stream, or to compare again.
             stopped = Some(Stopped::Index);

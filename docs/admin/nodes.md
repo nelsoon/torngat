@@ -503,6 +503,11 @@ left within 10 seconds; being served by the next leader can take up to about 25 
 others to choose it and for the node to try the controllers of its list. On a controller, its own entry of the list is
 left out: it tries its own services first.
 
+A node and a controller of two consecutive releases work together: each release speaks its own number of the
+control protocol and the one before it, and a node that shares none with the controller is refused, logs why once a
+minute, and keeps running what it runs. `torngat node get NAME` shows the node's number (`status.control_protocol`).
+See [Controllers and nodes of two releases work together](changes.md#controllers-and-nodes-of-two-releases-work-together).
+
 The `controller` address of a node's `node.json` may be a DNS name (`ctl.example.org:7443`): the node tries it after
 its list, and a name you point at the controllers that remain, or at a restored one, keeps reaching the cluster
 whatever happens to their addresses.
