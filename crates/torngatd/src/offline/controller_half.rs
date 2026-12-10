@@ -251,8 +251,7 @@ async fn init_half(data: &Path, init: &Init) -> Res<(RecoveryCode, SetUp)> {
     }
     torngat_controller::tpm_roots::encode(&roots).map_err(|e| format!("--tpm-ca: {e}"))?;
     let ca = Ca::generate()?;
-    let identity = crate::set_up_controller(data, &ca, &init.name, &init.key)?;
-    let chain_pem = identity.1;
+    let (identity, chain_pem) = crate::set_up_controller(data, &ca, &init.name, &init.key)?;
     let store = crate::open_store(data, crate::Cluster::New, torngat_members::FIRST_ID).await?;
     let setup = async {
         // Its own peer key, written durably before its pin (#144, S1-3).
@@ -284,7 +283,7 @@ async fn init_half(data: &Path, init: &Init) -> Res<(RecoveryCode, SetUp)> {
         // The cluster level starts at this release: the only member runs it.
         let level = torngat_controller::level::own().ok_or("this build has no release version")?;
         torngat_members::level::write_first(&store, level).await?;
-        torngat_controller::identity::enroll(&store, &init.name, &identity.0).await?;
+        torngat_controller::identity::enroll(&store, &init.name, &identity).await?;
         // This node is the store's first member (Raft id 1, as the store was opened), a
         // controller voter; the next member takes id 2. Without a peer address it takes no part
         // in the peer transport, and no other member can be added.
@@ -294,7 +293,7 @@ async fn init_half(data: &Path, init: &Init) -> Res<(RecoveryCode, SetUp)> {
                 node: init.name.clone(),
                 kind: torngat_api::node::MemberKind::Controller,
                 address: init.peer_address,
-                spki_sha256: identity.0.spki_sha256.clone(),
+                spki_sha256: identity.spki_sha256.clone(),
             },
             time::OffsetDateTime::now_utc(),
         )
@@ -506,7 +505,7 @@ mod tests {
         let short = half(&|w| {
             wire::send_code(w, &code).unwrap();
             for part in backup[..2 * MAX_FRAME].chunks(MAX_FRAME) {
-                w.write_all(&[b'b']).unwrap();
+                w.write_all(b"b").unwrap();
                 w.write_all(&(part.len() as u32).to_be_bytes()).unwrap();
                 w.write_all(part).unwrap();
             }
@@ -518,14 +517,21 @@ mod tests {
             )
             .unwrap();
         });
-        let e = short.err().expect("a short backup was taken").to_string();
+        // Never the backup in a failure's message: it is 196 KiB.
+        let Err(e) = short else {
+            panic!("a short backup was taken");
+        };
+        let e = e.to_string();
         assert!(e.contains("did not cross whole"), "{e}");
         let cut = half(&|w| {
             wire::send_code(w, &code).unwrap();
             // A frame of 4 bytes, cut after 2.
             w.write_all(&[b'b', 0, 0, 0, 4, 1, 2]).unwrap();
         });
-        let e = cut.err().expect("a cut backup was taken").to_string();
+        let Err(e) = cut else {
+            panic!("a cut backup was taken");
+        };
+        let e = e.to_string();
         assert!(e.contains("node half is gone"), "{e}");
     }
 

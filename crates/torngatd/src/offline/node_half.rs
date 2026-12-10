@@ -530,18 +530,7 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
     };
     half.finish();
     let ca_der = super::check_set_up(&set_up, &name, Some(&spki), None)?;
-    let chain = set_up.chain_pem.as_deref().unwrap_or_default();
-    crate::write_private(&ident.join("ca.pem"), set_up.ca_pem.as_bytes())?;
-    crate::write_private(&ident.join("node.pem"), chain.as_bytes())?;
-    let cfg = NodeConfig {
-        role: Role::Controller,
-        name: name.clone(),
-        controller: None,
-        key: key_cfg.clone(),
-        member: Some(set_up.member),
-        cleared_member: None,
-    };
-    crate::write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
+    write_new_node(data, &set_up, name.clone(), key_cfg.clone())?;
     // Its roles, as its agent keeps them when told: it starts with them at once.
     torngat_agent::roles::write(data, &torngat_api::node::NodeRoles::new(roles))?;
     let join_token = data.join("join-token");
@@ -638,7 +627,7 @@ pub(crate) fn restore(
     let ident = data.join("identity");
     let mut held = None;
     let mut start_node = None;
-    let mut own = (None, None);
+    let (mut own_ca, mut own_node) = (None, None);
     if data.join("node.json").exists() {
         if name.is_some() {
             return Err(
@@ -652,7 +641,7 @@ pub(crate) fn restore(
             let file = ident.join(f);
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))
         };
-        own = (Some(read("ca.pem")?), Some(read("node.pem")?));
+        (own_ca, own_node) = (Some(read("ca.pem")?), Some(read("node.pem")?));
     } else {
         crate::fresh_node(data)?;
     }
@@ -662,8 +651,8 @@ pub(crate) fn restore(
         name: name.clone(),
         admin_key: a.admin_key.clone(),
     }));
-    let mut start = Start::new(command.clone(), start_node.clone(), own.0.clone());
-    start.node_pem = own.1;
+    let mut start = Start::new(command.clone(), start_node.clone(), own_ca.clone());
+    start.node_pem = own_node;
     let mut half = launch.start(start)?;
     let mut made = None;
     let set_up = loop {
@@ -698,7 +687,7 @@ pub(crate) fn restore(
     let _held = held;
     match (start_node, made) {
         (Some(node), None) => {
-            super::check_set_up(&set_up, &node.name, None, own.0.as_deref())?;
+            super::check_set_up(&set_up, &node.name, None, own_ca.as_deref())?;
             // Its agent dials its own control endpoint: no controller address.
             let cfg = NodeConfig {
                 role: Role::Controller,
@@ -712,18 +701,7 @@ pub(crate) fn restore(
         (None, Some((key_cfg, spki))) => {
             let name = name.unwrap_or_else(|| set_up.name.clone());
             super::check_set_up(&set_up, &name, Some(&spki), None)?;
-            let chain = set_up.chain_pem.as_deref().unwrap_or_default();
-            crate::write_private(&ident.join("ca.pem"), set_up.ca_pem.as_bytes())?;
-            crate::write_private(&ident.join("node.pem"), chain.as_bytes())?;
-            let cfg = NodeConfig {
-                role: Role::Controller,
-                name,
-                controller: None,
-                key: key_cfg,
-                member: Some(set_up.member),
-                cleared_member: None,
-            };
-            crate::write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
+            write_new_node(data, &set_up, name, key_cfg)?;
         }
         _ => return Err("the controller half set up no node key: refused, nothing written".into()),
     }
@@ -731,6 +709,25 @@ pub(crate) fn restore(
         println!("{}", clean(line));
     }
     Ok(())
+}
+
+/// Writes a new controller node once its set-up is checked: the CA and the node's certificate
+/// its controller half handed back (`identity/`), then its `node.json`, named `name`, its key as
+/// `key` says.
+fn write_new_node(data: &Path, set_up: &SetUp, name: torngat_api::Name, key: KeyConfig) -> Res<()> {
+    let ident = data.join("identity");
+    let chain = set_up.chain_pem.as_deref().unwrap_or_default();
+    crate::write_private(&ident.join("ca.pem"), set_up.ca_pem.as_bytes())?;
+    crate::write_private(&ident.join("node.pem"), chain.as_bytes())?;
+    let cfg = NodeConfig {
+        role: Role::Controller,
+        name,
+        controller: None,
+        key,
+        member: Some(set_up.member.clone()),
+        cleared_member: None,
+    };
+    crate::write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)
 }
 #[cfg(test)]
 mod tests;
