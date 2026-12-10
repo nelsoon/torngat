@@ -21,22 +21,58 @@ SP=/tmp/claude-$(id -u)/-r-repo/session/scratchpad
 export CLAUDE_PROJECT_DIR=$R
 fails=0
 CWD=$R # the call's cwd; a row may set it before run and put it back after
+# run only queues a row (files in $rows, numbered in table order); flush_rows runs the queue in
+# parallel, then reports in table order. A row without a result file (its job crashed or was
+# killed) is a failure.
+rows=$(mktemp -d)
+trap 'rm -rf "$rows"' EXIT
+nrows=0
 run() { # run EXPECT AGENT COMMAND   (EXPECT: allow|refuse, AGENT: - for the main session)
-  local want=$1 agent=$2 cmd=$3 json err rc
+  nrows=$((nrows + 1))
+  printf %s "$1" >"$rows/$nrows.want"
+  printf %s "$2" >"$rows/$nrows.agent"
+  printf %s "$CWD" >"$rows/$nrows.cwd"
+  printf %s "$3" >"$rows/$nrows.cmd"
+}
+check_row() { # check_row N: run the hook on queued row N, write its report to N.res
+  local n=$1 want agent cwd cmd json err rc out
+  want=$(<"$rows/$n.want") agent=$(<"$rows/$n.agent") cwd=$(<"$rows/$n.cwd") cmd=$(<"$rows/$n.cmd")
   if [ "$agent" = - ]; then
-    json=$(jq -n --arg c "$cmd" --arg d "$CWD" '{tool_name:"Bash",cwd:$d,tool_input:{command:$c}}')
+    json=$(jq -n --arg c "$cmd" --arg d "$cwd" '{tool_name:"Bash",cwd:$d,tool_input:{command:$c}}') || json=
   else
-    json=$(jq -n --arg c "$cmd" --arg a "$agent" --arg d "$CWD" '{tool_name:"Bash",agent_type:$a,cwd:$d,tool_input:{command:$c}}')
+    json=$(jq -n --arg c "$cmd" --arg a "$agent" --arg d "$cwd" '{tool_name:"Bash",agent_type:$a,cwd:$d,tool_input:{command:$c}}') || json=
   fi
   rc=0; err=$("$hook" <<<"$json" 2>&1 >/dev/null) || rc=$?
-  if [ "$want" = allow ] && [ "$rc" = 0 ] && [ -z "$err" ]; then
-    if ((verbose)); then echo "ok    allow  [$agent] ($CWD) $cmd"; fi
+  if [ -z "$json" ]; then # jq failed: an empty input is refused by the hook, which must not pass a row
+    out="FAIL  jq failed: [$agent] ($cwd) $cmd"
+  elif [ "$want" = allow ] && [ "$rc" = 0 ] && [ -z "$err" ]; then
+    out="ok    allow  [$agent] ($cwd) $cmd"
   elif [ "$want" = refuse ] && [ "$rc" = 2 ] && [ -n "$err" ]; then
-    if ((verbose)); then echo "ok    refuse [$agent] ($CWD) $cmd"; fi
+    out="ok    refuse [$agent] ($cwd) $cmd"
   else
-    echo "FAIL  expected $want, got exit $rc ($err): [$agent] ($CWD) $cmd" >&2
-    fails=$((fails + 1))
+    out="FAIL  expected $want, got exit $rc ($err): [$agent] ($cwd) $cmd"
   fi
+  printf %s "$out" >"$rows/$n.tmp" && mv "$rows/$n.tmp" "$rows/$n.res"
+}
+flush_rows() {
+  local n res
+  export hook rows
+  export -f check_row
+  seq 1 "$nrows" | xargs -P "$(nproc)" -n 25 bash -c 'set -euo pipefail; for n; do check_row "$n"; done' _ || true
+  for ((n = 1; n <= nrows; n++)); do
+    if ! [ -f "$rows/$n.res" ]; then
+      echo "FAIL  no result (job crashed or killed): [$(<"$rows/$n.agent")] ($(<"$rows/$n.cwd")) $(<"$rows/$n.cmd")" >&2
+      fails=$((fails + 1))
+      continue
+    fi
+    res=$(<"$rows/$n.res")
+    if [[ $res == FAIL* ]]; then
+      echo "$res" >&2
+      fails=$((fails + 1))
+    elif ((verbose)); then
+      echo "$res"
+    fi
+  done
 }
 RO="scout reviewer security-reviewer runner"
 
@@ -319,6 +355,8 @@ for who in - implementer senior general-purpose; do
   run allow $who "gh pr create --title x --body-file /tmp/b.md"
 done
 
+flush_rows
+
 # --- The input ----------------------------------------------------------------------------------
 # Another tool is not looked at; a Bash call without a command string is refused.
 rc=0; "$hook" <<<'{"tool_name":"Read","tool_input":{"file_path":"/r/repo/CLAUDE.md"}}' 2>/dev/null || rc=$?
@@ -330,7 +368,7 @@ done
 # A missing or failing tool is a refusal, not an allow; an exported function does not stand in
 # for one.
 stub=$(mktemp -d)
-trap 'rm -rf "$stub"' EXIT
+trap 'rm -rf "$stub" "$rows"' EXIT
 printf '#!/bin/sh\nexit 2\n' >"$stub/grep"
 chmod +x "$stub/grep"
 in=$(jq -n '{tool_name:"Bash",cwd:"/r/repo",tool_input:{command:"echo x > .claude/a"}}')
