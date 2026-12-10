@@ -28,28 +28,43 @@ waiting_for() {
     # (and removes it at its start): a new image is marked good only when the node can reach its
     # controller and synchronise with it. Under /run, so a marker never comes from an earlier boot.
     [ -e /run/torngat/ready ] || { echo "torngatd to complete a comparison with its controller"; return; }
-    # The controller program, which the agent starts on a member of the store: not failed (it may
-    # not run at all on a node that holds no membership).
-    ! systemctl -q is-failed torngat-controller.service || { echo "torngat-controller not to be failed"; return; }
+    # The controller program, which the agent starts on a member of the store (a node whose
+    # node.json has a member section, written by serde_json with two spaces of indent): active
+    # (and, below, without restarting). Restarted 2 s after any failure without a limit, it is
+    # almost never `failed` when sampled. On a node without a section: not failed (it does not run).
+    if grep -q '^  "member": {' /var/lib/torngat/node.json 2>/dev/null; then
+      systemctl -q is-active torngat-controller.service || { echo "torngat-controller to be active"; return; }
+    else
+      ! systemctl -q is-failed torngat-controller.service || { echo "torngat-controller not to be failed"; return; }
+    fi
   fi
 }
 
-# Everything must hold for 30 seconds in a row, torngatd without restarting: it is a simple service,
-# active as soon as it started, even if it fails right after.
-since= run= last=
-while :; do
-  what=$(waiting_for)
-  now=$(cut -d. -f1 /proc/uptime)
-  id=$(systemctl show -P InvocationID torngatd.service)
-  if [ -n "$what" ]; then
-    [ "$what" = "$last" ] || say "waiting for $what"
-    since=
-  elif [ -z "$since" ] || [ "$id" != "$run" ]; then
-    since=$now run=$id
-  elif ((now - since >= 30)); then
-    say "healthy"
-    exit 0
-  fi
-  last=$what
-  sleep 5
-done
+# The runs of the two simple services, which are active as soon as they started, even if they
+# fail right after: a restart of either gives another InvocationID (empty while not running).
+runs() { systemctl show -P InvocationID torngatd.service torngat-controller.service | tr '\n' ' '; }
+uptime_s() { cut -d. -f1 /proc/uptime; }
+pause() { sleep 5; }
+
+# Everything must hold for 30 seconds in a row, neither service restarting.
+healthy_for_30s() {
+  local since= run= last= what now id
+  while :; do
+    what=$(waiting_for)
+    now=$(uptime_s)
+    id=$(runs)
+    if [ -n "$what" ]; then
+      [ "$what" = "$last" ] || say "waiting for $what"
+      since=
+    elif [ -z "$since" ] || [ "$id" != "$run" ]; then
+      since=$now run=$id
+    elif ((now - since >= 30)); then
+      say "healthy"
+      return 0
+    fi
+    last=$what
+    pause
+  done
+}
+
+healthy_for_30s
