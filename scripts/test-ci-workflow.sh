@@ -84,6 +84,33 @@ if "system" in names and "rust" in names and restore:
     bad("the packages are installed before the key is computed",
         any("apt-get install" in s.get("run", "") for s in steps[:names.index("system")]))
     bad("the key is computed before the restore", steps.index(restore[0]) > names.index("system") and names.index("system") > names.index("rust"))
+
+# Content-keyed mtimes (scripts/ci-mtimes.sh): given back after the restore and before any cargo
+# step, in every run; the manifest written right before the save, under the save's condition.
+runs = [x.get("run", "") for x in steps]
+mr = [i for i, x in enumerate(runs) if x.strip() == "scripts/ci-mtimes.sh restore"]
+ms = [i for i, x in enumerate(runs) if x.strip() == "scripts/ci-mtimes.sh save"]
+bad("one ci-mtimes.sh restore step and one ci-mtimes.sh save step, and no other use of it",
+    len(mr) == 1 and len(ms) == 1 and sum(bool(re.search(r"scripts/ci-mtimes\.sh", x)) for x in runs) == 2)
+if len(mr) == 1 and restore:
+    i = mr[0]
+    cargo = [j for j, x in enumerate(runs) if re.search(r"\bcargo\b", x)]
+    bad("mtimes restore: no condition (every run, pull requests included)", "if" not in steps[i])
+    bad("mtimes restore: after the cache restore", i > steps.index(restore[0]))
+    bad("mtimes restore: before every cargo step", bool(cargo) and i < min(cargo))
+if len(ms) == 1 and save:
+    i = ms[0]
+    bad("mtimes save: the step right before the cache save", i + 1 == steps.index(save[0]))
+    bad("mtimes save: exactly the cache save's condition", "if" in steps[i] and steps[i]["if"] == save[0].get("if"))
+if restore and save:
+    import fnmatch
+    for st in (restore[0], save[0]):
+        paths = [p.strip() for p in st["with"]["path"].splitlines() if p.strip()]
+        bad("the manifest is in what the cache keeps (target, not excluded)",
+            "target" in paths and not any(fnmatch.fnmatch("target/ci-mtimes", p[1:]) for p in paths if p.startswith("!")))
+bad("ci-mtimes.sh keeps its manifest at target/ci-mtimes",
+    re.search(r"^manifest=target/ci-mtimes$", open("scripts/ci-mtimes.sh").read(), re.M) is not None)
+bad("scripts/test-ci-mtimes.sh runs in the job", "scripts/test-ci-mtimes.sh" in runs)
 for line in out:
     print(line)
 PY
@@ -135,6 +162,20 @@ mutant 'the fallback across lock files on main' 'restore-keys: main restores onl
 mutant '|| true on a run step' 'no `|| true`' 's|^      - run: du -sh target ~/.cargo/registry$|& \|\| true|'
 mutant '; true on a run step' 'no `|| true`' 's|^      - run: du -sh target ~/.cargo/registry$|&; true|'
 mutant 'actions/cache in the deny job' 'deny: actions/cache only in the check job' 's|^      - uses: EmbarkStudios|      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n        with:\n          path: x\n          key: x\n&|'
+mr_line='^      - run: scripts\/ci-mtimes.sh restore$'
+ms_if="^      - if: (github.event_name == 'push' || "
+mutant 'the mtimes restore removed' 'one ci-mtimes.sh restore step' "/${mr_line}/d"
+mutant 'the mtimes restore on main only' 'mtimes restore: no condition' "s/${mr_line}/      - if: github.ref == 'refs\/heads\/main'\n        run: scripts\/ci-mtimes.sh restore/"
+mutant 'the mtimes restore before the cache restore' 'mtimes restore: after the cache restore' "/${mr_line}/d; s/^      - uses: actions\/cache\/restore@/      - run: scripts\/ci-mtimes.sh restore\n&/"
+mutant 'the mtimes restore after the first clippy' 'mtimes restore: before every cargo step' "/${mr_line}/d; s/^      - run: cargo clippy --workspace .*/&\n      - run: scripts\/ci-mtimes.sh restore/"
+mutant '|| true on the mtimes restore' 'no `|| true`' "s/${mr_line}/      - run: scripts\/ci-mtimes.sh restore || true/"
+mutant 'the mtimes restore continues on error' 'no step before the save continues on error' "s/${mr_line}/&\n        continue-on-error: true/"
+mutant 'the manifest save removed' 'one ci-mtimes.sh restore step and one ci-mtimes.sh save step' "/${ms_if}/,+1d"
+mutant 'the manifest save without a condition' "mtimes save: exactly the cache save's condition" "s/${ms_if}.*/      - name: manifest/"
+mutant 'the manifest save also on pull requests' "mtimes save: exactly the cache save's condition" "s/${ms_if}/      - if: (github.event_name == 'pull_request' || github.event_name == 'push' || /"
+mutant 'the manifest save after the cache save' 'mtimes save: the step right before the cache save' "/${ms_if}/,+1d; s/^  deny:\$/      - run: scripts\/ci-mtimes.sh save\n  deny:/"
+mutant 'the manifest left out of the cache' 'the manifest is in what the cache keeps' 's|^            !target/\*\*/incremental$|&\n            !target/ci-mtimes|'
+mutant 'test-ci-mtimes.sh not run' 'scripts/test-ci-mtimes.sh runs in the job' '/^      - run: scripts\/test-ci-mtimes.sh$/d'
 
 echo "ci-workflow: $passes passed, $fails failed"
 ((fails == 0))
