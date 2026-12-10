@@ -228,7 +228,7 @@ fn the_node_half_checks_what_the_controller_half_hands_it() {
     );
     let d = dirs(&cfg);
     let json = std::fs::read(d.node.join("node.json")).unwrap();
-    for leader in ["/etc/x", "h\u{1b}]0;x\u{7}:7443"] {
+    for leader in ["/etc/x", "h\u{1b}]0;x\u{7}:7443", "h\nx:7443"] {
         let hostile = fake(move |i, o| {
             wire::send(
                 o,

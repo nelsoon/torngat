@@ -245,13 +245,14 @@ pub(crate) fn reset(
     let command = Command::Reset;
     let mut half = launch.start(Start::new(command.clone(), cfg.clone(), None))?;
     let found = found(&mut half, &command)?;
-    // Written in node.json below: an address, or refused.
+    // Written in node.json below: a socket address, as `recover.json` holds it, or refused.
     let void = found
         .void_control
         .as_deref()
-        .map(|v| match controller_address(v) {
-            Ok(a) if clean(&a) == a => Ok(a),
-            _ => Err("the controller half named a leader that is not an address: refused"),
+        .map(|v| {
+            v.parse::<std::net::SocketAddr>()
+                .map(|a| a.to_string())
+                .map_err(|_| "the controller half named a leader that is not an address: refused")
         })
         .transpose()?;
     let dials = match cfg.role {

@@ -277,14 +277,19 @@ pub(crate) fn clean(text: &str) -> String {
         .collect()
 }
 
-/// Copies the controller half's standard error (`from`, a pipe) to `to`, line by line,
+/// The most of the controller half's standard error [`copy_clean`] holds at once: a longer line
+/// is copied in parts.
+const COPY_CHUNK: u64 = 64 * 1024;
+
+/// Copies the controller half's standard error (`from`, a pipe) to `to`, line by line (at most
+/// [`COPY_CHUNK`] at a time: a half that writes without newlines does not grow this process),
 /// [`clean`]ed, until it closes.
 fn copy_clean(from: impl Read, mut to: impl Write) {
     let mut from = std::io::BufReader::new(from);
     let mut line = Vec::new();
     loop {
         line.clear();
-        match std::io::BufRead::read_until(&mut from, b'\n', &mut line) {
+        match std::io::BufRead::read_until(&mut (&mut from).take(COPY_CHUNK), b'\n', &mut line) {
             Ok(0) | Err(_) => return,
             Ok(_) => {
                 let _ = to.write_all(clean(&String::from_utf8_lossy(&line)).as_bytes());
@@ -480,6 +485,31 @@ mod tests {
         let mut copied = Vec::new();
         copy_clean(said.as_bytes(), &mut copied);
         assert_eq!(String::from_utf8(copied).unwrap(), clean(said));
+    }
+
+    /// A half that writes on its standard error without a newline is copied in parts of at most
+    /// [`COPY_CHUNK`]: the node half never holds more of it, and nothing is lost.
+    #[test]
+    fn a_line_without_end_is_copied_in_bounded_parts() {
+        struct Writes(Vec<usize>);
+        impl Write for Writes {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.push(b.len());
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let endless = vec![b'a'; 3 * COPY_CHUNK as usize + 5];
+        let mut writes = Writes(Vec::new());
+        copy_clean(endless.as_slice(), &mut writes);
+        assert!(
+            writes.0.iter().all(|n| *n as u64 <= COPY_CHUNK),
+            "{:?}",
+            writes.0
+        );
+        assert_eq!(writes.0.iter().sum::<usize>(), endless.len());
     }
 
     /// V3: a base image without the controller's user is refused, naming the host image.
