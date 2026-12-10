@@ -18,6 +18,13 @@
 //!   record: [`Members`] does not read it.
 //! - `platform/raft/peerkeys/<id>`: the peer key pinned for member `<id>` ([`peerkeys`]), written
 //!   once. [`Members`] reads it with the records ([`Members::pin`]).
+//! - `platform/raft/cleared/<id>`: the cleared mark of member `<id>` ([`cleared`], role removal
+//!   RR-1), written once: the cluster stopped waiting for that member's node to finish removing
+//!   that membership. [`Members`] reads it with the records ([`Members::cleared`]). Nothing writes
+//!   one yet.
+//!
+//! Outside `platform/raft`, `platform/roleremovals/<node>/<role>` is the removal record of a role
+//! without a member record ([`removal`]); [`Members`] does not read it. Nothing writes one yet.
 //!
 //! The rules every write here keeps, with single-key compare-and-swap writes only (the store has
 //! no transaction):
@@ -52,10 +59,12 @@
 #![forbid(unsafe_code)]
 
 pub mod admit;
+pub mod cleared;
 pub mod leader;
 pub mod level;
 pub mod peerkeys;
 pub mod recovery;
+pub mod removal;
 
 pub use peerkeys::{pin, pin_key, pins_prefix};
 
@@ -413,6 +422,9 @@ pub enum MemberError {
     /// Another key is pinned for this member ([`peerkeys::pin`]).
     #[error("member {0} has another peer key pinned: a certificate is only ever for that one")]
     OtherKey(NodeId),
+    /// A removal record does not change that way ([`removal::change`]).
+    #[error(transparent)]
+    Removal(#[from] removal::NotAStep),
     #[error(transparent)]
     Key(#[from] KeyError),
     #[error(transparent)]
@@ -431,6 +443,8 @@ pub struct Members {
     first: Option<Result<(NodeId, u64), FormatError>>,
     /// Each pinned peer key ([`peerkeys`]) by id (or why it does not decode).
     pins: std::collections::BTreeMap<NodeId, Result<String, FormatError>>,
+    /// Each cleared mark ([`cleared`]) by id (or why it does not decode).
+    marks: std::collections::BTreeMap<NodeId, Result<cleared::Mark, FormatError>>,
 }
 
 impl Members {
@@ -450,6 +464,8 @@ impl Members {
                 m.records.push((id, v.revision, decode(&v.value)));
             } else if let Some(id) = peerkeys::pin_id_of(&k) {
                 m.pins.insert(id, peerkeys::decode_pin(&v.value));
+            } else if let Some(id) = cleared::mark_id_of(&k) {
+                m.marks.insert(id, cleared::decode_mark(&v.value));
             }
         }
         m.records.sort_by_key(|(id, _, _)| *id);
@@ -467,6 +483,16 @@ impl Members {
     /// or the pin does not decode (no key is then taken for that member).
     pub fn pin(&self, id: NodeId) -> Option<&str> {
         self.pins.get(&id)?.as_deref().ok()
+    }
+
+    /// The cleared mark of member `id` ([`cleared`]): `None` when it has none; an error when the
+    /// mark does not decode, which decides nothing (neither a mark nor its absence).
+    pub fn cleared(&self, id: NodeId) -> Result<Option<&cleared::Mark>, MemberError> {
+        match self.marks.get(&id) {
+            None => Ok(None),
+            Some(Ok(m)) => Ok(Some(m)),
+            Some(Err(e)) => Err(format_error(cleared::mark_key(id)?.as_str())(*e)),
+        }
     }
 
     /// The revision of member `id`'s record (the log index of its last write), if it has one.
