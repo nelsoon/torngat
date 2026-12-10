@@ -72,9 +72,20 @@ fn request_known_answers() -> Res {
         &format!(r#"{{"id":3,"csr":{CSR_JSON}}}"#),
     )?;
     request(
-        Request::ControllerCertificate(ControllerCertificate { csr: csr() }),
+        Request::ControllerCertificate(ControllerCertificate {
+            csr: csr(),
+            peer_csr: None,
+        }),
         b'C',
         &format!(r#"{{"csr":{CSR_JSON}}}"#),
+    )?;
+    request(
+        Request::ControllerCertificate(ControllerCertificate {
+            csr: csr(),
+            peer_csr: Some(csr()),
+        }),
+        b'C',
+        &format!(r#"{{"csr":{CSR_JSON},"peer_csr":{CSR_JSON}}}"#),
     )?;
     request(Request::NodeCsr, b'N', "{}")?;
     request(
@@ -91,11 +102,22 @@ fn request_known_answers() -> Res {
                 ca_sha256: SPKI.into(),
                 platform_key_id: UID.into(),
             }),
+            ..Report::default()
         }),
         b'R',
         &format!(
             r#"{{"services":true,"peer_protocol":1,"controller_keys":{{"ca_sha256":"{SPKI}","platform_key_id":"{UID}"}}}}"#
         ),
+    )?;
+    request(
+        Request::Report(Report {
+            voters_known: Some(4),
+            leave_allowed: Some(4),
+            left: Some(4),
+            ..Report::default()
+        }),
+        b'R',
+        r#"{"voters_known":4,"leave_allowed":4,"left":4}"#,
     )?;
     Ok(())
 }
@@ -300,6 +322,12 @@ fn values_of_the_wrong_form_are_refused() {
     assert!(hello(&"a".repeat(MAX_RELEASE + 1)).is_err());
     assert!(hello(&"a".repeat(MAX_RELEASE)).is_ok());
     assert!(Request::decode(b'P', format!(r#"{{"id":0,"csr":{CSR_JSON}}}"#).as_bytes()).is_err());
+    for field in ["voters_known", "leave_allowed", "left"] {
+        let zero = format!(r#"{{"{field}":0}}"#);
+        assert!(Request::decode(b'R', zero.as_bytes()).is_err(), "{field}");
+        let one = format!(r#"{{"{field}":1}}"#);
+        assert!(Request::decode(b'R', one.as_bytes()).is_ok(), "{field}");
+    }
     assert!(
         Request::decode(
             b'R',

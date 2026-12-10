@@ -220,11 +220,17 @@ impl Client {
         }
     }
 
-    /// `controller_certificate`: the chain the leader issued for the request.
-    pub async fn controller_certificate(&mut self, csr: Csr) -> Result<Chain, ClientError> {
+    /// `controller_certificate`: the chain the leader issued for the request `csr`, asked with
+    /// `peer_csr`, a request of the member key (the leader issues both in one call).
+    pub async fn controller_certificate(
+        &mut self,
+        csr: Csr,
+        peer_csr: Csr,
+    ) -> Result<Chain, ClientError> {
         match self
             .ask(Request::ControllerCertificate(ControllerCertificate {
                 csr,
+                peer_csr: Some(peer_csr),
             }))
             .await?
         {

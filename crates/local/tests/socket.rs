@@ -112,8 +112,9 @@ impl Handler for Fake {
         self.called(format!("peer_certificate {id}"));
         Ok(chain(LEAF))
     }
-    async fn controller_certificate(&self, csr: Csr) -> Result<Chain, Refusal> {
+    async fn controller_certificate(&self, csr: Csr, peer_csr: Csr) -> Result<Chain, Refusal> {
         assert_eq!(csr.as_str(), CSR);
+        assert_eq!(peer_csr.as_str(), CSR);
         self.called("controller_certificate".into());
         Err(Refusal::new(Code::Unavailable, "no leader"))
     }
@@ -434,7 +435,7 @@ async fn the_other_relays_and_the_report_reach_the_agent_as_sent() -> Res {
     let mut c = Client::connect(&r.path, None).await?;
     c.hello("r").await?;
     let e = c
-        .controller_certificate(csr())
+        .controller_certificate(csr(), csr())
         .await
         .err()
         .ok_or("issued")?;
@@ -448,6 +449,7 @@ async fn the_other_relays_and_the_report_reach_the_agent_as_sent() -> Res {
         services: Some(true),
         peer_protocol: Some(1),
         controller_keys: None,
+        ..Report::default()
     };
     c.report(report.clone()).await?;
     assert_eq!(
@@ -793,5 +795,40 @@ async fn a_changed_ca_closes_the_client() -> Res {
     fake.set(Some(membership(2, CA_A, false)));
     let e = c.hello("r").await.err().ok_or("answered")?;
     assert!(matches!(e, ClientError::Closed), "{e}");
+    Ok(())
+}
+
+/// A controller certificate is relayed only with a request of the member key: the leader issues
+/// the controller certificate in the same call as a peer certificate for that key (S1-6). A
+/// request without one is refused for good, and the agent is not asked.
+#[tokio::test]
+async fn a_controller_certificate_without_the_member_key_s_request_is_refused() -> Res {
+    use torngat_local::frame::{read_body, read_kind, write_frame};
+    use torngat_local::message::{Answer, ControllerCertificate, Hello, Request};
+    let fake = Fake::with(Some(membership(2, CA_A, false)));
+    let r = start(fake.clone(), None)?;
+    let mut s = tokio::net::UnixStream::connect(&r.path).await?;
+    for req in [
+        Request::Hello(Hello {
+            protocol: torngat_local::PROTOCOL,
+            release: "r".into(),
+        }),
+        Request::ControllerCertificate(ControllerCertificate {
+            csr: csr(),
+            peer_csr: None,
+        }),
+    ] {
+        let (kind, body) = req.encode();
+        write_frame(&mut s, kind, &body).await?;
+        let kind = read_kind(&mut s).await?.ok_or("closed")?;
+        let answer = Answer::decode(kind, &read_body(&mut s).await?)?;
+        if let Request::ControllerCertificate(_) = req {
+            let Answer::Refused(refusal) = answer else {
+                return Err(format!("{answer:?}").into());
+            };
+            assert_eq!(refusal.code, Code::Denied);
+        }
+    }
+    assert_eq!(fake.calls(), vec!["hello"]);
     Ok(())
 }

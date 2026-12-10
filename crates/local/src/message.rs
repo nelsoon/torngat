@@ -237,10 +237,15 @@ pub struct PeerCertificate {
 }
 
 /// `controller_certificate`: the leader-issued controller certificate for the request's key.
+/// The leader issues it only with a peer certificate for the member key (one call,
+/// `IssueMemberCertificates`): `peer_csr` is that key's request. The agent refuses a request
+/// without one; the peer certificate the leader issues with it is not passed back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerCertificate {
     pub csr: Csr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_csr: Option<Csr>,
 }
 
 /// `node_certificate`: a certificate for the node, which the agent takes under its own rule.
@@ -265,6 +270,19 @@ pub struct Report {
     /// The ids of the keys a leader needs that it holds (never the keys).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_keys: Option<ControllerKeys>,
+    /// The member id whose copy of the store knows a voter: the agent removes the first leader
+    /// named (`bootstrap`) from that member's section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voters_known: Option<u64>,
+    /// The member id whose end the program's leave guard allows now (its copy confirms it, or has
+    /// had no working leader long enough): the agent acts on an instruction that ends that
+    /// membership only while the last report says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leave_allowed: Option<u64>,
+    /// The member id of a controller that answered `left` to a controller recovered alone (the
+    /// meeting rule): the agent writes the node's leave before it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<u64>,
 }
 
 /// An empty body, `{}`.
@@ -415,6 +433,15 @@ impl Report {
             None => Ok(()),
         }
     }
+
+    /// Every member id it names is not 0.
+    fn check_ids(&self) -> Result<(), MessageError> {
+        [self.voters_known, self.leave_allowed, self.left]
+            .iter()
+            .all(|id| *id != Some(0))
+            .then_some(())
+            .ok_or(MessageError::Invalid("member id 0"))
+    }
 }
 
 impl PeerCertificate {
@@ -474,6 +501,7 @@ impl Request {
             kind::REPORT => {
                 let r: Report = serde_json::from_slice(b)?;
                 r.check_controller_keys()?;
+                r.check_ids()?;
                 Self::Report(r)
             }
             k => return Err(MessageError::Kind(k)),

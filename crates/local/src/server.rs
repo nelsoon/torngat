@@ -63,10 +63,12 @@ pub trait Handler: Send + Sync + 'static {
         id: u64,
         csr: Csr,
     ) -> impl Future<Output = Result<Chain, Refusal>> + Send;
-    /// Relays a controller certificate request.
+    /// Relays a controller certificate request `csr`, with `peer_csr`, a request of the member
+    /// key (the leader issues both in one call).
     fn controller_certificate(
         &self,
         csr: Csr,
+        peer_csr: Csr,
     ) -> impl Future<Output = Result<Chain, Refusal>> + Send;
     /// The node's certificate request and current chain.
     fn node_csr(&self) -> impl Future<Output = Result<NodeCsr, Refusal>> + Send;
@@ -337,10 +339,16 @@ async fn answer<H: Handler>(r: Request, said_hello: &mut bool, shared: &Shared<H
                     .map(|chain| Answer::PeerCertificate(Issued { chain })),
                 Err(r) => Err(r),
             },
-            Request::ControllerCertificate(c) => h
-                .controller_certificate(c.csr)
-                .await
-                .map(|chain| Answer::ControllerCertificate(Issued { chain })),
+            Request::ControllerCertificate(c) => match c.peer_csr {
+                Some(peer_csr) => h
+                    .controller_certificate(c.csr, peer_csr)
+                    .await
+                    .map(|chain| Answer::ControllerCertificate(Issued { chain })),
+                None => Err(Refusal::new(
+                    Code::Denied,
+                    "a controller certificate is asked with a request of the member key",
+                )),
+            },
             Request::NodeCsr => h.node_csr().await.map(Answer::NodeCsr),
             Request::NodeCertificate(n) => h
                 .node_certificate(n.chain)
