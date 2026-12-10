@@ -137,6 +137,10 @@ summary (it is our change record, SOC 2 CC8.1). The template is in
    Level = highest factor; if unsure, take the higher. A pure refactor is Low only if tests
    cover it. In this repo key derivation, on-disk/at-rest formats and the `api/` contract are
    High sensitive area.
+   A diff that touches any path below is High, whatever the table gives: the risk gate fails it
+   without `risk-high-approved` (`.github/workflows/test-integrity.yml`; a script checks the lists match).
+   Gate paths: `crates/keys/`, `crates/pki/`, `crates/attest/`, `crates/proto/`, `api/`, `proto/`,
+   `.github/`, `.claude/`, `.config/`, `CLAUDE.md`, `docs/SECURITY-NOTES.md`.
 
 2. Badge, alert and dots must agree:
    Low `![Risk: Low](https://img.shields.io/badge/risk-low-2ea44f?style=for-the-badge)` + `[!TIP]` 🟢 ·
