@@ -4977,6 +4977,46 @@ mod tests {
         }
     }
 
+    /// Role removal, RR-1: a cleared mark of this member under `platform/raft`, readable or not,
+    /// changes nothing of a controller's start: its record current, the services start; removed,
+    /// the run ends.
+    #[test]
+    fn a_cleared_mark_changes_nothing_of_a_controller_s_start() {
+        use torngat_api::node::MemberKind;
+        use torngat_api::node::MemberState::*;
+        use torngat_members::cleared::{How, Mark, encode_mark, mark_key};
+        let row = |key, value| (key, torngat_store::Versioned { revision: 3, value });
+        let mark = encode_mark(&Mark::new(How::Forced, time::OffsetDateTime::UNIX_EPOCH)).unwrap();
+        for (state, want) in [
+            (Voter, None),
+            (Ready, None),
+            (Removing, None),
+            (Removed, Some(AfterStart::Ended)),
+        ] {
+            let record = torngat_members::encode(&torngat_members::Record {
+                node: Name::new("c2").unwrap(),
+                kind: MemberKind::Controller,
+                state,
+                address: None,
+                spki_sha256: "ab".repeat(32),
+                since: time::OffsetDateTime::UNIX_EPOCH,
+                keys_sent: None,
+            })
+            .unwrap();
+            for value in [mark.clone(), b"not a mark".to_vec()] {
+                let m = torngat_members::Members::from_rows([
+                    row(torngat_members::record_key(2).unwrap(), record.clone()),
+                    row(
+                        torngat_members::next_id_key().unwrap(),
+                        torngat_members::encode_next_id(3).unwrap(),
+                    ),
+                    row(mark_key(2).unwrap(), value),
+                ]);
+                assert_eq!(at_start(Ok(m)), want, "{state:?}");
+            }
+        }
+    }
+
     /// A leader's refusal ends a controller's run only when it says this member is removed there;
     /// any other refusal (not a member, not in its membership, another cluster, another key, ...)
     /// or a read not made now is tried again, and a refusal followed by a read that shows its
