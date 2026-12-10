@@ -9,7 +9,10 @@ CI runs the tests with [cargo-nextest](https://nexte.st) (`cargo nextest run --w
 --all-features --locked`, then `cargo test --workspace --all-features --locked --doc`, which
 nextest does not run), so the test programs run in parallel; `scripts/ci-local.sh` does the same
 when `cargo-nextest` is installed (`cargo install cargo-nextest --locked`) and otherwise falls back
-to `cargo test` with a notice. The same tests run either way. `.config/nextest.toml` holds what must
+to `cargo test` with a notice. The same tests run either way. CI splits the nextest run into three
+partitions that run as separate jobs (`--partition hash:N/3`, N = 1, 2, 3); together they are every
+test, and one partition is reproduced locally with the same flag, for example
+`cargo nextest run --workspace --all-features --locked --partition hash:2/3`. `.config/nextest.toml` holds what must
 not run in parallel: the TPM tests, which share the one software TPM (one at a time), and the store
 simulation (alone on the machine). A new test that uses a shared resource (the software TPM, a
 fixed port, a fixed path) joins that file; nextest runs every test in its own process, so a
