@@ -3,11 +3,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A cold run on main once a week: no cache is restored, and the run saves a fresh one
+  # (docs/adlc-harness.md, "CI build cache").
+  schedule:
+    - cron: "17 4 * * 1"
 permissions:
   contents: read
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     env:
       # Incremental data is large and useless on a fresh checkout.
       CARGO_INCREMENTAL: 0
@@ -15,14 +19,36 @@ jobs:
       AWS_LC_SYS_USE_SYSTEM: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - id: rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.98"
           components: rustfmt, clippy
-      # The runner image: a new image has other system libraries than the one the cache was built on.
-      - id: image
-        run: echo "version=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: TPM libraries and a software TPM for the TPM tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev swtpm swtpm-tools
+      # What the build compiles or links with outside the toolchain: libtss2-dev (tss-esapi-sys, found
+      # with pkg-config), and the C and C++ compilers, linker and cmake that aws-lc-sys builds with.
+      # gcc and g++ are metapackages: their own version does not follow a compiler patch, so the
+      # concrete packages (gcc-15, g++-15, libstdc++-15-dev, libgcc-15-dev, ...) are listed by
+      # pattern. A package that is missing prints an error line, which is stable too; one that is known but not
+      # installed (an empty version) is left out. The runner
+      # image's own version is not in the key: only these packages and the toolchain are.
+      # The lock hash is taken here, before the cache puts target/ on the disk (hashFiles walks the
+      # workspace), and used by the restore and the save alike. The entry's own name is the commit;
+      # the weekly cold run gets a name of its own, so its entry is never taken for an old one's.
+      - id: system
+        env:
+          LOCK: ${{ hashFiles('**/Cargo.lock') }}
+        run: |
+          pkgs=$(dpkg-query -W -f='${Package}=${Version}\n' libtss2-dev gcc g++ 'gcc-[0-9]*' 'g++-[0-9]*' 'libstdc++-*-dev' 'libgcc-*-dev' libc6-dev binutils cmake make pkg-config 2>&1 | grep -v '=$' | sort)
+          echo "$pkgs"
+          echo "hash=$(sha256sum <<<"$pkgs" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "lock=$LOCK" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then echo "entry=cold-$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"; else echo "entry=$GITHUB_SHA" >> "$GITHUB_OUTPUT"; fi
+      # Every run restores, except the weekly one; only a run on main saves (the last step). A pull
+      # request may fall back to the newest entry of any lock file; main only to one of its own lock.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'schedule'
         with:
           path: |
             ~/.cargo/registry/index
@@ -31,11 +57,11 @@ jobs:
             target
             !target/swtpm-*
             !target/**/incremental
-          # The toolchain version in the key must follow the `toolchain:` input above.
-          key: v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.version }}-check-rust-1.98-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.version }}-check-rust-1.98-
-      - name: TPM libraries and a software TPM for the TPM tests
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev swtpm swtpm-tools
+          key: v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.system.outputs.hash }}-${{ steps.rust.outputs.cachekey }}-${{ steps.system.outputs.lock }}-${{ steps.system.outputs.entry }}
+          restore-keys: ${{ github.ref == 'refs/heads/main' && format('v2-{0}-{1}-{2}-{3}-{4}-', runner.os, runner.arch, steps.system.outputs.hash, steps.rust.outputs.cachekey, steps.system.outputs.lock) || format('v2-{0}-{1}-{2}-{3}-', runner.os, runner.arch, steps.system.outputs.hash, steps.rust.outputs.cachekey) }}
+      # Before any cargo step: a tracked file whose content is the one the cache was built from gets
+      # its recorded mtime back, so cargo does not compile its crate again; every other one is new.
+      - run: scripts/ci-mtimes.sh restore
       # cargo-nextest runs the test programs in parallel. It goes to ~/.cargo/bin, which the cache above
       # does not hold, so it is not part of the cache key. The action is pinned to a commit; the tool
       # version is fixed and the action checks the download against the checksum in its own manifest.
@@ -51,6 +77,8 @@ jobs:
       - run: scripts/test-release-name.sh
       - run: scripts/test-boot-check.sh
       - run: scripts/test-release-workflow.sh
+      - run: scripts/test-ci-workflow.sh
+      - run: scripts/test-ci-mtimes.sh
       - run: scripts/test-notes-map-test.sh
       - run: scripts/test-notes-map.sh --lenient
       - run: cargo fmt --all --check
@@ -59,6 +87,24 @@ jobs:
       - run: eval "$(scripts/swtpm.sh start)" && cargo nextest run --workspace --all-features --locked
       # nextest does not run doc tests.
       - run: cargo test --workspace --all-features --locked --doc
+      # Sizes of what the cache holds, for the record.
+      - run: du -sh target ~/.cargo/registry
+      # The manifest of mtimes that the next restore reads, in target/: written last, so its time is
+      # later than everything the cache holds. Only where the cache is saved, with the same condition.
+      - if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
+        run: scripts/ci-mtimes.sh save
+      # The only step that writes the cache: after every test, never `always()`, only on main.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            !target/swtpm-*
+            !target/**/incremental
+          key: v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.system.outputs.hash }}-${{ steps.rust.outputs.cachekey }}-${{ steps.system.outputs.lock }}-${{ steps.system.outputs.entry }}
   deny:
     runs-on: ubuntu-latest
     steps:

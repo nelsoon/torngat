@@ -237,7 +237,7 @@ findings as advisory and back them with deterministic checks.
 | Simplify gate: an `implementer` or `senior` report without a `Simplify:` section is sent back to the agent once (it checks that the section exists, not that the pass was done well; the orchestrator still reads it) | `.claude/hooks/simplify-gate.sh` (`SubagentStop`), tested by `scripts/test-simplify-gate.sh` (local and CI) |
 | Shell-write guard (a signal, not a wall): refuses the usual shell writes onto harness paths, adding an approval label and merging for everyone, and file writes outside `/tmp` and write-capable git or gh commands for the read-only agents; inline code is not looked into; known limits listed in section 3 | `.claude/hooks/shell-write-guard.sh`, tested by `scripts/test-shell-write-guard.sh` (local and CI) |
 | Test-weakening check (local and CI): fewer tests or asserts, new `#[ignore]` or `cfg_attr(…, ignore)` (on one line or several) outside `crates/agent/tests`, new `cfg(any())`, `cfg(not(all()))` or `cfg(false)`, deleted test files, changed or deleted known-answer vectors and fixtures (`fixtures/`, `testdata/`, `vectors*/` such as `vectors-add-only/`, `vectors.rs`, long hex strings; any modified, deleted, renamed or type-changed fixture file needs the label; a removed vector line added back elsewhere, re-indented or not, is a move), changed default simulation seeds. CI runs the base branch's copy of the script, so a PR cannot weaken the checker that checks it (a change to the script counts from the next PR on). Skipped only while `tests-change-approved` is on the PR and the owner added it last | `scripts/test-integrity.sh`, `.github/workflows/test-integrity.yml`, tested by `scripts/test-gate-workflows.sh` (local and CI) |
-| Risk gate: fails while no `risk:*` label is set (unless the owner approved), and while the change is High (label `risk:high`, or a diff that touches `crates/keys`, `crates/pki`, `crates/attest`, `crates/proto`, `api/`, `proto/`, `.github/`, `.claude/`, `CLAUDE.md` or `docs/SECURITY-NOTES.md`; renames count by both paths, names with non-ASCII bytes as they are) until `risk-high-approved` is on the PR and the owner added it last. Labels and label events are read live, so a re-run after a label change sees it | `.github/workflows/test-integrity.yml`, tested by `scripts/test-gate-workflows.sh` (local and CI) |
+| Risk gate: fails while no `risk:*` label is set (unless the owner approved), and while the change is High (label `risk:high`, or a diff that touches `crates/keys`, `crates/pki`, `crates/attest`, `crates/proto`, `api/`, `proto/`, `.github/`, `.claude/`, `.config/`, `CLAUDE.md` or `docs/SECURITY-NOTES.md`; renames count by both paths, names with non-ASCII bytes as they are) until `risk-high-approved` is on the PR and the owner added it last. Labels and label events are read live, so a re-run after a label change sees it | `.github/workflows/test-integrity.yml`, tested by `scripts/test-gate-workflows.sh` (local and CI) |
 | Approvals reset: a push to a PR removes `risk-high-approved` and `tests-change-approved` (the one job with a write permission, `pull-requests: write`; it runs no code from the PR; on a fork PR its token is read-only and the owner removes them by hand). It runs on the first attempt only, so a re-run keeps an approval given after the push. The gates run after it and count no approval when it failed or was cancelled. Known limit: on a fork PR, where the reset fails, the stale label stays; a later run that is not a push (re-open, a label event) skips the reset, and the old approval counts again until the owner removes it | `.github/workflows/test-integrity.yml` (`approvals-reset`) |
 | AI risk review and security review (same-repo PRs), with `--permission-mode dontAsk` so `--allowedTools` is the limit; the risk job may add or remove only `risk:low`, `risk:medium` and `risk:high` (exact rules), never an approval label | `.github/workflows/claude-review.yml`, prompt in `.github/prompts/security-review.md` (adapted from anthropics/claude-code-security-review, MIT; read from the base branch) |
 | `@claude` for collaborators (read-only tools, and one `gh pr comment` for the number of the issue or PR it was called on), with `--permission-mode dontAsk` and the action's file edits, git add/commit/push/rm wrappers and commit tools disallowed | `.github/workflows/claude.yml` |
@@ -246,23 +246,64 @@ findings as advisory and back them with deterministic checks.
 | OpenSSF Scorecard analysis (weekly, on pushes to main and on branch-protection changes); the Binary-Artifacts alerts for the signed `.efi` files in `crates/hostupdate/tests/vectors-add-only/` and `crates/boottrust/tests/fixtures/` are annotated as test data (an explanation shown beside the result; it does not change the score) | `.github/workflows/scorecard.yml`, `scorecard.yml` |
 | Owner review on harness, crypto, tests, API | `.github/CODEOWNERS` |
 
-CI build cache: the `check` job of `ci.yml` restores and saves the cargo registry index and
-downloaded crates, the cargo git checkouts and `target/` with `actions/cache` (GitHub's own,
-pinned to a commit SHA). The key is `v1-<runner OS>-<architecture>-<runner image and
-version>-check-rust-<toolchain>-<hash of every Cargo.lock>`, so a runner image update (other
-system libraries) starts a new cache; `restore-keys` falls back to the same prefix without the
-lock hash, so a changed lock file starts from the last build. The software TPM's test state
-(`target/swtpm-*`) and incremental build data (switched off with `CARGO_INCREMENTAL=0`, and
-excluded from the cache as well) are not cached. A run saves the cache only when the whole job
-succeeds, and GitHub evicts the oldest entries when the repository's cache limit is exceeded.
-A pull request can read the default branch's cache but saves only its own, which no other
-branch reads. No executable outside `target/` (not
-`~/.cargo/bin`) is cached: `cargo-nextest`, which runs the tests, is installed on every run by
-`taiki-e/install-action` (pinned to a commit SHA, tool version fixed, the download checked against
-the checksum in the action's manifest), and is not part of the key. The `deny`, release,
-mutation-testing and review workflows have no cache. `release.yml` never uses one, and `scripts/test-release-workflow.sh` fails if it contains
-`actions/cache` or a `cache:` input. To invalidate the cache, change the `v1` in the `key` and
-`restore-keys` lines to `v2`.
+CI build cache: the `check` job of `ci.yml` keeps the cargo registry index and downloaded crates,
+the cargo git checkouts and `target/` in a cache (`actions/cache/restore` and `actions/cache/save`,
+GitHub's own, both pinned to one commit SHA). Every run restores, except the weekly one; only a run
+on `main` saves. A pull request reads the cache and writes none, so nothing a pull request built is
+read by another run. The `save` step is the last step of the job: a run whose job failed saves
+nothing, and it has no `always()`. The key is `v2-<runner OS>-<architecture>-<hash of the system
+package versions>-<hash of the toolchain>-<hash of every Cargo.lock>-<commit>`; the lock hash is
+taken in an early step, before `target/` is restored, and used by the restore and the save alike.
+The system packages are the ones the build compiles or links with (`libtss2-dev`, the compiler
+packages `gcc-N`, `g++-N`, `libstdc++-N-dev` and `libgcc-N-dev` that the `gcc` and `g++`
+metapackages point to, `libc6-dev`, `binutils`, `cmake`, `make`, `pkg-config`: the `-sys` crates of
+`Cargo.lock` are `tss-esapi-sys` and `aws-lc-sys`); their versions are read after they are
+installed. The toolchain hash is the `cachekey` output of `dtolnay/rust-toolchain`, so the key
+follows the `toolchain:` input. The runner image's own version is not in the key and the runner is
+named (`ubuntu-26.04`), so the move to another Ubuntu is a pull request that changes the label. This
+is narrower than keying on the image: a system library outside the list can change under cached
+objects, which shows as a link error, and the weekly cold run (below) bounds it. The commit is in
+the key so that every run on `main` saves its own entry; a restore takes the newest entry by prefix.
+A pull request falls back to the newest entry of any lock file; `main` only to an entry of its own
+lock file, so it builds cold once after a lock change and saves a clean entry instead of one grown
+on an older one. On Mondays a scheduled run builds `main` without restoring anything and saves under
+a name of its own (`cold-<run id>` in place of the commit), so its entry is new and the newest by
+prefix, and the next restore starts from it. A failure the cache was hiding, and any growth, show
+within a week. If the weekly run fails it saves nothing, and later runs keep restoring the older
+entry until `main` is fixed: a red scheduled run on `main` must be acted on. The software TPM's test
+state (`target/swtpm-*`) and incremental build data (switched off with `CARGO_INCREMENTAL=0`, and
+excluded from the cache as well) are not cached. The step before the save prints the sizes of what
+is cached. GitHub evicts the oldest entries when the repository's cache limit is exceeded.
+Cargo decides from mtimes whether a workspace crate is compiled again, and a fresh checkout makes
+every file new, so `target/` alone would keep only the third-party crates. `scripts/ci-mtimes.sh`
+keeps a manifest in the cache (`target/ci-mtimes`): a format version, the time it was written, a
+hash of the inputs below, each tracked file's mode, git blob id and mtime, and each directory's
+mtime. Its `restore` step, right after the cache restore and before any cargo step, gives a file its
+recorded mtime back only when its mode and blob id are the recorded ones, and a directory only when
+nothing under it was added, removed or changed; every other tracked path is set to the current time,
+which must be later than the manifest's (if not, it removes `target/`: a cold build, not a failure).
+Cargo takes a symlink's mtime from its target, and attributes and the eol and filter settings change
+the checked-out bytes of an unchanged blob: if any tracked symlink or `.gitattributes`,
+`info/attributes`, or `core.autocrlf`, `core.eol` or `filter.*` differ from the manifest's hash of
+them, every tracked path is new. Attributes or settings outside that list (a global or system
+attributes file, `attr.tree`, `core.symlinks`, `lfs.*`) are not hashed; none is set in CI. It never
+follows a symlink and never reads a commit date: a file
+changed by a commit dated before the cache is new all the same, and cargo compiles its crate and the
+crates above it. A missing, damaged or other-version manifest changes nothing, and the workspace
+crates build cold. Its `save` step runs only where the cache is saved, just before the save, so the
+manifest's time is later than everything the cache holds. `scripts/test-ci-mtimes.sh` (local and CI)
+tests it on scratch repositories: path by path, with cargo on a small workspace in both directions
+(an unchanged crate is not compiled; any change is, a back-dated commit and a retargeted symlink
+included), and against changed copies of the script. `docs/SECURITY-NOTES.md`, "CI build cache",
+holds both rules (only `main` writes the cache; an object is reused only for the content it was
+built from).
+`scripts/test-ci-workflow.sh` (local and CI) checks these rules on `ci.yml` and on mutated copies of
+it. No executable outside `target/` (not `~/.cargo/bin`) is cached: `cargo-nextest`, which runs the
+tests, is installed on every run by `taiki-e/install-action` (pinned to a commit SHA, tool version
+fixed, the download checked against the checksum in the action's manifest), and is not part of the
+key. The `deny`, release, mutation-testing and review workflows have no cache. `release.yml` never
+uses one, and `scripts/test-release-workflow.sh` fails if it contains `actions/cache` or a `cache:`
+input. To invalidate the cache, change the `v2` in the key and the `restore-keys` to `v3`.
 
 ### Owner setup (GitHub settings, not in code)
 1. Install the Claude GitHub App (`/install-github-app` in the Claude CLI) and add
@@ -337,6 +378,11 @@ The `architect` writes the spec. It holds:
 The owner approves the decisions. The code starts after that, and the reviewers check the code
 against the spec.
 
+A spec can be overtaken. Before an implementation is briefed from it, the orchestrator lists the
+PRs merged in the same area since the spec was written, and has the spec checked against them.
+That check finds a conflict with a later decision before any code is written. A conflict goes
+to the owner with options, like any other decision.
+
 Not needed for test fixes, docs, or small bugs with a known cause outside those areas.
 
 ### Review rounds
@@ -349,3 +395,17 @@ Not needed for test fixes, docs, or small bugs with a known cause outside those 
 - Nits and doc polish found late go to a follow-up issue, unless they concern data loss or
   secrets.
 - A third fix round needs the owner's go first.
+
+## 7. Friction and flaky tests
+Friction is anything in how the work is done that costs time or blocks it: a tool, a hook or
+agent rule, CI, or the PR process. Examples: a yanked dependency failing every PR, a guard
+refusing a routine command, a stacked PR left behind its base.
+
+- Each friction gets its own issue with the label `friction`, filed by the agent when it hits
+  it, without asking the owner. The body says what happened, what it cost, and the fix (done,
+  proposed, or none known). A proposed fix that changes the harness still needs the owner.
+- The issue is closed when the fix is in place. When another issue already tracks the fix, the
+  friction issue links to it instead of repeating it.
+- Product bugs are not friction: they get their own issue or go on an existing one.
+- Flaky tests are not filed one by one: each goes as a comment on #139, with the test, the
+  failure and how often it passed alone.

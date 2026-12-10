@@ -158,7 +158,7 @@ check "risk-gate: no risk label, approval by the bot" fail "$(gate risk-gate ris
 check "risk-gate: approval re-added by the bot after the owner" fail \
   "$(gate risk-gate risk:high,risk-high-approved "risk-high-approved owner,risk-high-approved claude[bot]")"
 for p in crates/keys/src/lib.rs CLAUDE.md docs/SECURITY-NOTES.md .github/w.yml .claude/x api/a.rs crates/proto/a.rs \
-  .claude/hooks/é.sh crates/pki/é.rs "crates/pki/a b.rs"; do
+  .claude/hooks/é.sh crates/pki/é.rs "crates/pki/a b.rs" .config/nextest.toml; do
   pr "path $p" "mkdir -p \"\$(dirname '$p')\" && echo b >>'$p'"
   check "risk-gate: $p, risk:low" fail "$(gate risk-gate risk:low "")"
   check "risk-gate: $p, risk:low, the owner approved" pass "$(gate risk-gate risk:low,risk-high-approved "risk-high-approved owner")"
