@@ -83,7 +83,8 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - Options of the API and the endpoints (`--api`, `--api-tls`, `--control`, `--join`) are the controller program's: set
   them in a drop-in of `torngat-controller.service` ([install](install.md)).
 - While a recovery is cut short (`/var/lib/torngat-controller/recover.json`) the controller program refuses to start and
-  is started again every 2 seconds; the agent runs on.
+  is started again every 2 seconds; the agent runs on. The node's status shows it: `status.controller_refusal` is
+  `recovery_cut_short` (the program's own word, read from its exit status, 78) until the program runs again.
 - The base image must have the `torngat-controller` user (made at boot by `systemd-sysusers` from the image): on an
   older base image the agent runs on and logs that the user is missing, nothing starts the controller's unit, and the node acts
   on no membership of the store. Install the node again from this release's host image.

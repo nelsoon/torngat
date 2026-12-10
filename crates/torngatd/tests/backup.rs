@@ -1512,9 +1512,9 @@ fn the_recovery_code_crosses_only_in_its_own_frame_and_is_never_logged() {
         );
     }
 }
-/// `torngatd run` on `data` (the child form), until its standard error holds `want` (30 s at most):
-/// what it wrote, then it is stopped.
-fn run_until_said(data: &Path, want: &str) -> String {
+/// `torngatd run` on `data` (the child form), until its standard error holds `want` (30 s at most),
+/// then `linger` longer: what it wrote, then it is stopped.
+fn run_until_said(data: &Path, want: &str, linger: Duration) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args(["run", "--controller-child", "--data"])
         .arg(data)
@@ -1538,6 +1538,9 @@ fn run_until_said(data: &Path, want: &str) -> String {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+    if text().contains(want) {
+        std::thread::sleep(linger);
     }
     common::stop(&mut child);
     text()
@@ -1563,7 +1566,7 @@ fn an_init_cut_between_its_halves_starts_nothing_and_says_so() {
         std::fs::remove_file(a.join(f)).unwrap();
     }
     assert!(common::ctl(&a).join("store").is_dir() && a.join("identity/node.key").is_file());
-    let said = run_until_said(&a, "run init or join first");
+    let said = run_until_said(&a, "run init or join first", Duration::ZERO);
     assert!(said.contains("run init or join first"), "{said}");
     let o = torngatd(&INIT_N1, &a, "");
     let e = String::from_utf8(o.stderr).unwrap();
@@ -1593,7 +1596,7 @@ fn a_restore_in_place_cut_between_its_halves_refuses_to_start_and_is_redone() {
     let before = std::fs::read(a.join("node.json")).unwrap();
     ok(torngatd_with(&args, &a, &format!("{first}\nyes\n")));
     write_private(&a.join("node.json"), &before);
-    let said = run_until_said(&a, "not of this node's cluster");
+    let said = run_until_said(&a, "not of this node's cluster", Duration::ZERO);
     assert!(said.contains("not of this node's cluster"), "{said}");
     ok(torngatd_with(&args, &a, &format!("{first}\nyes\n")));
     let cfg = node_json(&a);
@@ -1666,4 +1669,40 @@ fn the_recovery_code_of_init_and_restore_is_never_logged() {
             "restore: the code shown"
         );
     }
+}
+
+/// #144 step 1, S1-7b (Q16 a), the child form: a controller program that refuses to start because a
+/// recovery of the store was cut short ends with its own exit status (78), and the agent relays it
+/// as `recovery_cut_short` (the node's status), logged once while the program is started again
+/// every 2 s. (Through systemd the agent reads the unit's `ExecMainStatus`: not covered here.)
+#[test]
+fn a_recovery_cut_short_is_relayed_from_the_program_s_exit_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    ok(torngatd(&INIT_N1, &a, ""));
+    let cluster = node_json(&a)["member"]["cluster"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(
+        common::ctl(&a).join("recover.json"),
+        format!(
+            r#"{{"phase":"forced","version":1,"cluster":"{cluster}","id":1,"forced":{{"term":9,"leader":1,"index":99}}}}"#
+        ),
+    )
+    .unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["controller", "--socket", "/nonexistent", "--data"])
+        .arg(common::ctl(&a))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(78), "{e}");
+    assert!(e.contains("was cut short"), "{e}");
+    let relayed = "the controller program refuses to start";
+    // Two looks of the agent (every 5 s) and several starts of the program after the first word.
+    let said = run_until_said(&a, relayed, Duration::from_secs(12));
+    assert!(said.contains("recovery_cut_short"), "{said}");
+    assert_eq!(said.matches(relayed).count(), 1, "{said}");
 }

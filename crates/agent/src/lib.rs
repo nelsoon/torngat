@@ -1653,11 +1653,17 @@ async fn refresh_inventory(
         let host = kept.host().await;
         let keys = inventory::controller_keys();
         let runs = inventory::runs_controller();
-        if host != last.host || keys != last.controller_keys || runs != last.runs_controller {
+        let refusal = inventory::controller_refusal().map(str::to_owned);
+        if host != last.host
+            || keys != last.controller_keys
+            || runs != last.runs_controller
+            || refusal != last.controller_refusal
+        {
             let now = torngat_api::node::NodeStatus {
                 host: host.clone(),
                 controller_keys: keys,
                 runs_controller: runs,
+                controller_refusal: refusal,
                 ..last.clone()
             };
             report(&mut client, &mut last, now, &kept).await;

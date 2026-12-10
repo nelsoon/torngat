@@ -92,6 +92,9 @@ struct ChildState {
     wanted: bool,
     /// Whether [`restart_on_failure`] watches it (from the first start on).
     watched: bool,
+    /// The exit status of its last process that ended while wanted (as the unit's
+    /// `ExecMainStatus`).
+    exit: Option<i32>,
 }
 
 impl Child {
@@ -200,6 +203,7 @@ async fn restart_on_failure(
             match s.process.as_mut().map(tokio::process::Child::try_wait) {
                 Some(Ok(Some(status))) if wanted => {
                     s.process = None;
+                    s.exit = status.code();
                     (!status.success()).then_some(status)
                 }
                 _ => None,
@@ -236,7 +240,42 @@ async fn systemctl(verb: &str, unit: &str) -> Res<()> {
     Ok(())
 }
 
+/// The controller unit's last exit status (`ExecMainStatus`); `None` when it cannot be read.
+async fn exec_main_status() -> Option<i32> {
+    let out = tokio::process::Command::new("/usr/bin/systemctl")
+        .args([
+            "show",
+            "--property=ExecMainStatus",
+            "--value",
+            CONTROLLER_UNIT,
+        ])
+        .output()
+        .await
+        .ok()?;
+    out.status.success().then_some(())?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// The controller program's refusal to start that its exit status `exit` tells (the program's
+/// word: [`crate::EXIT_RECOVERY_CUT_SHORT`] is a recovery cut short); `None` for any other.
+pub(crate) fn refusal(exit: Option<i32>) -> Option<&'static str> {
+    (exit == Some(i32::from(crate::EXIT_RECOVERY_CUT_SHORT)))
+        .then_some(torngat_api::node::CONTROLLER_REFUSAL_RECOVERY_CUT_SHORT)
+}
+
 impl Supervisor {
+    /// The controller program's last exit status: the unit's, or its child's; `None` when not
+    /// known (the External form, which the test starts, and unit tests).
+    async fn last_exit(&self) -> Option<i32> {
+        match self {
+            Self::Systemd => exec_main_status().await,
+            Self::Child(c) => c.state.lock().await.exit,
+            Self::External(_) => None,
+            #[cfg(test)]
+            Self::Test(_) => None,
+        }
+    }
+
     /// Starts the controller program if it does not run.
     pub(crate) async fn start(&self) -> Res<()> {
         match self {
@@ -357,6 +396,30 @@ impl Local {
             *report = None;
             torngat_agent::inventory::set_runs_controller(false);
             torngat_agent::inventory::set_controller_keys(None);
+        }
+    }
+
+    /// Relays in the node's status why the controller program refuses to start, from its last exit
+    /// status ([`refusal`]): only while `node.json` has a member section (the program is wanted)
+    /// and no fresh report came (one clears it). Logged when it changes, not at each look.
+    async fn relay_refusal(&self, supervisor: &Supervisor) {
+        let wanted = crate::node_config(&self.data).is_ok_and(|c| c.member.is_some());
+        let now = if wanted && self.last_report().is_none() {
+            refusal(supervisor.last_exit().await)
+        } else {
+            None
+        };
+        if torngat_agent::inventory::set_controller_refusal(now) == now {
+            return;
+        }
+        match now {
+            Some(refusal) => tracing::warn!(
+                refusal,
+                "the controller program refuses to start: a recovery of the store \
+                 (`torngatd recover-store`) was cut short on this node; stop both units and run \
+                 it again (shown in the node's status)"
+            ),
+            None => tracing::info!("the controller program no longer refuses to start"),
         }
     }
 
@@ -486,11 +549,13 @@ impl torngat_local::server::Handler for Local {
     }
 }
 
-/// Forgets the program's report once it is stale ([`Local::expire`]), for ever.
-pub(crate) async fn expire_reports(local: Arc<Local>) {
+/// Forgets the program's report once it is stale ([`Local::expire`]), and relays the program's
+/// refusal to start ([`Local::relay_refusal`]), for ever.
+pub(crate) async fn expire_reports(local: Arc<Local>, supervisor: Arc<Supervisor>) {
     loop {
         tokio::time::sleep(REPORT_STALE / 6).await;
         local.expire();
+        local.relay_refusal(&supervisor).await;
     }
 }
 
@@ -675,6 +740,29 @@ mod tests {
     use crate::member::MemberConfig;
     use torngat_api::Name;
     use torngat_api::node::{MemberAction, MemberInstruction, MemberKind, MemberLeader};
+
+    /// H-o4 (#144 step 1, S1-7b): the refusal in the node's status is the controller program's
+    /// word, read from its exit status alone: its own status for a recovery cut short gives
+    /// `recovery_cut_short`; any other status (a success, any failure, a signal, none known)
+    /// gives none.
+    #[test]
+    fn a_refusal_is_the_program_s_word_from_its_exit_status() {
+        assert_eq!(
+            refusal(Some(i32::from(crate::EXIT_RECOVERY_CUT_SHORT))),
+            Some("recovery_cut_short")
+        );
+        for other in [
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(77),
+            Some(79),
+            Some(203),
+        ] {
+            assert_eq!(refusal(other), None, "{other:?}");
+        }
+    }
 
     /// #144 step 1, S1-6: the agent's side never opens the controller's directory, nor uses the
     /// controller's crates: a scan of its code (not its tests) for their names and for the

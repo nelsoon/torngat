@@ -484,6 +484,10 @@ roles can be stored without the membership they ask for. The call is then refuse
 - "node … holds the role, but its member record … is being removed": the role was taken away by another change in the
   meantime. Wait until the membership is removed, then set the roles again.
 
+If `status.controller_refusal` shows on a node, its controller program refuses to start: `recovery_cut_short` is a
+`torngatd recover-store` cut short ([A recovery cut short](backup.md#a-recovery-cut-short)). It is what the node
+reports, nothing acts on it.
+
 If `status.member_error` shows on the nodes, a membership record cannot be read (written by another version, or
 damaged): no node's membership can be told, and no member can be added until it is repaired.
 

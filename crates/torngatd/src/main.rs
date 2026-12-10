@@ -891,6 +891,23 @@ async fn load_platform_key(
 /// node's) that marks it complete; the node's `identity/` is the other.
 const CONTROLLER_STATE: [&str; 3] = ["pki", "store", "keys"];
 
+/// The controller program's exit status when it refuses to start because a recovery of the store
+/// was cut short (`recover.json`): the agent reads it from the unit (or its child) and reports it
+/// in the node's status (`status.controller_refusal`). Pinned: the agent and the program of one
+/// release agree on it, and a change is a change of what a node reports
+/// (`the_exit_status_of_a_recovery_cut_short_is_pinned`). Not one of systemd's own (200 and above)
+/// nor 1 or 2 (any failure, a bad command line).
+pub(crate) const EXIT_RECOVERY_CUT_SHORT: u8 = 78;
+
+/// The exit status of `torngatd` for its error `e`.
+fn exit_status(e: &(dyn std::error::Error + 'static)) -> u8 {
+    if e.is::<program::CutShort>() {
+        EXIT_RECOVERY_CUT_SHORT
+    } else {
+        1
+    }
+}
+
 /// The controller half of `init` and of a `restore` on an empty state directory: writes the CA,
 /// the controller's and the API's certificates in the controller's directory `cdata`, and signs
 /// the node's certificate for the key its node half made (`key`). The operator is the trust root,
@@ -1508,9 +1525,12 @@ async fn run(
             let serving = tokio::spawn(server.serve(local.clone(), async move {
                 let _ = serving_stopped.wait_for(|s| *s).await;
             }));
-            let expiry = tokio::spawn(agent_side::expire_reports(local.clone()));
             let ctx = agent_side::ctx(&data, &cfg, &local);
             let supervisor = Arc::new(supervisor);
+            let expiry = tokio::spawn(agent_side::expire_reports(
+                local.clone(),
+                supervisor.clone(),
+            ));
             let membership = {
                 let supervisor = supervisor.clone();
                 tokio::spawn(async move {
@@ -2878,7 +2898,7 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
-            std::process::ExitCode::FAILURE
+            std::process::ExitCode::from(exit_status(&*e))
         }
     }
 }
@@ -3132,6 +3152,15 @@ async fn main_async() -> Res<()> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// #144 step 1, S1-7b (Q16 a): the exit status of a recovery cut short is pinned. The agent
+    /// of one release reads the program of the same release, but the value is also what a node's
+    /// status is made of: a change is a change of the contract, not a refactoring.
+    #[test]
+    fn the_exit_status_of_a_recovery_cut_short_is_pinned() {
+        assert_eq!(EXIT_RECOVERY_CUT_SHORT, 78);
+        assert!(!matches!(EXIT_RECOVERY_CUT_SHORT, 0..=2 | 200..));
+    }
 
     /// The stop order: the membership task ends before the socket stops serving (a restart or a
     /// wipe of the program under way is finished while the program can still ask the agent).
