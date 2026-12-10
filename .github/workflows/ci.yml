@@ -59,6 +59,9 @@ jobs:
             !target/**/incremental
           key: v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.system.outputs.hash }}-${{ steps.rust.outputs.cachekey }}-${{ steps.system.outputs.lock }}-${{ steps.system.outputs.entry }}
           restore-keys: ${{ github.ref == 'refs/heads/main' && format('v2-{0}-{1}-{2}-{3}-{4}-', runner.os, runner.arch, steps.system.outputs.hash, steps.rust.outputs.cachekey, steps.system.outputs.lock) || format('v2-{0}-{1}-{2}-{3}-', runner.os, runner.arch, steps.system.outputs.hash, steps.rust.outputs.cachekey) }}
+      # Before any cargo step: a tracked file whose content is the one the cache was built from gets
+      # its recorded mtime back, so cargo does not compile its crate again; every other one is new.
+      - run: scripts/ci-mtimes.sh restore
       # cargo-nextest runs the test programs in parallel. It goes to ~/.cargo/bin, which the cache above
       # does not hold, so it is not part of the cache key. The action is pinned to a commit; the tool
       # version is fixed and the action checks the download against the checksum in its own manifest.
@@ -75,6 +78,7 @@ jobs:
       - run: scripts/test-boot-check.sh
       - run: scripts/test-release-workflow.sh
       - run: scripts/test-ci-workflow.sh
+      - run: scripts/test-ci-mtimes.sh
       - run: scripts/test-notes-map-test.sh
       - run: scripts/test-notes-map.sh --lenient
       - run: cargo fmt --all --check
@@ -85,6 +89,10 @@ jobs:
       - run: cargo test --workspace --all-features --locked --doc
       # Sizes of what the cache holds, for the record.
       - run: du -sh target ~/.cargo/registry
+      # The manifest of mtimes that the next restore reads, in target/: written last, so its time is
+      # later than everything the cache holds. Only where the cache is saved, with the same condition.
+      - if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
+        run: scripts/ci-mtimes.sh save
       # The only step that writes the cache: after every test, never `always()`, only on main.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
