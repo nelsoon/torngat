@@ -3,9 +3,10 @@
 //! Inside a running cluster, a standby gets a fresh copy with `torngat member renew` instead.
 //!
 //! It removes the member section of `node.json` and wipes the store directory and the member
-//! directory (`store/`, `member/`), and the keys a leader needs if the node holds them (`pki/`,
-//! `keys/platform.key`), as a node does when it is told to leave ([`member::write_section`], then
-//! [`member::wipe`]). Nothing else is touched: not the node's identity or key files, not its
+//! directory (`store/`, `member/`, the member key included), and the keys a leader needs if the
+//! node holds them (`pki/`, `keys/platform.key`), as a node does when it is told to leave
+//! ([`member::write_section`], then [`member::wipe_all`]; a leave keeps the member key). Nothing
+//! else is touched: not the node's identity or key files, not its
 //! volumes, pools or instances. Nothing remote triggers it: it is a command an operator runs as
 //! root on the node.
 //!
@@ -163,7 +164,7 @@ pub(crate) fn reset(
     let list = data.join(torngat_agent::controllers::LIST_FILE);
     let forgot = controller.is_some() && crate::forget_controllers(data)?;
     member::write_section(data, &marked, None)?;
-    let mut wiped = member::wipe(data)?;
+    let mut wiped = member::wipe_all(data)?;
     if forgot {
         wiped.push(list);
     }

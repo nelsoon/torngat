@@ -744,7 +744,7 @@ async fn a_restore_makes_the_restored_node_a_new_member_and_ends_the_others() {
     write_backup(&s, &backup).await;
     let key = "ef".repeat(32);
     let keep = BTreeSet::from([name("n3")]);
-    let restored = restore(&s, &name("c1"), &key, None, &keep, at(10))
+    let restored = restore(&s, &name("c1"), &key, &"9a".repeat(32), None, &keep, at(10))
         .await
         .unwrap();
     let after = raft_values(&s).await;
@@ -782,8 +782,9 @@ async fn a_restore_makes_the_restored_node_a_new_member_and_ends_the_others() {
             kept: true,
         }]
     );
-    // One record more: the restored controller's.
-    assert_eq!(after.len(), backup.len() + 1);
+    // One record more, the restored controller's, and the pin of its member key (#144 S1-3).
+    assert_eq!(after.len(), backup.len() + 2);
+    assert_eq!(m.pin(id), Some("9a".repeat(32).as_str()));
     // The next member takes the id after the restored one, never one given before.
     assert_eq!(create(&s, &new("n4"), at(11)).await.unwrap(), id + 1);
     s.shutdown().await.unwrap();
@@ -812,6 +813,7 @@ async fn a_tombstone_made_by_a_restore_stays_as_it_is_when_restored_again() {
         &s,
         &name("c1"),
         &"ef".repeat(32),
+        &"9a".repeat(32),
         None,
         &BTreeSet::from([name("n2")]),
         at(5),
@@ -838,6 +840,7 @@ async fn a_tombstone_made_by_a_restore_stays_as_it_is_when_restored_again() {
         &s,
         &name("c1"),
         &"ab".repeat(32),
+        &"9a".repeat(32),
         None,
         &BTreeSet::new(),
         at(9),
@@ -874,7 +877,16 @@ async fn a_restore_keeps_only_the_standbys_named() {
         let s = empty(dir.path()).await;
         write_backup(&s, &backup).await;
         let keep = BTreeSet::from([name("n2"), name(bad)]);
-        let r = restore(&s, &name("c1"), &"ef".repeat(32), None, &keep, at(5)).await;
+        let r = restore(
+            &s,
+            &name("c1"),
+            &"ef".repeat(32),
+            &"9a".repeat(32),
+            None,
+            &keep,
+            at(5),
+        )
+        .await;
         assert!(
             matches!(&r, Err(MemberError::Restore(m)) if m.contains(bad) && m.contains("not a standby")),
             "{bad}: {r:?}"
@@ -900,9 +912,17 @@ async fn a_restore_keeps_only_the_standbys_named() {
     let s = empty(dir.path()).await;
     write_backup(&s, &backup).await;
     let keep = BTreeSet::from([name("n2")]);
-    let r = restore(&s, &name("c1"), &"ef".repeat(32), None, &keep, at(5))
-        .await
-        .unwrap();
+    let r = restore(
+        &s,
+        &name("c1"),
+        &"ef".repeat(32),
+        &"9a".repeat(32),
+        None,
+        &keep,
+        at(5),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         r.standbys,
         vec![
@@ -953,6 +973,7 @@ async fn a_restore_takes_the_peer_address_given() {
         &s,
         &name("c1"),
         &"ef".repeat(32),
+        &"9a".repeat(32),
         Some(given),
         &BTreeSet::new(),
         at(10),
@@ -973,6 +994,7 @@ async fn a_restore_takes_the_peer_address_given() {
         &s,
         &name("c1"),
         &"ef".repeat(32),
+        &"9a".repeat(32),
         Some(given),
         &BTreeSet::new(),
         at(1),
@@ -1057,6 +1079,7 @@ async fn a_restore_of_a_backup_without_records_makes_member_1() {
         &s,
         &name("c1"),
         &"ef".repeat(32),
+        &"9a".repeat(32),
         None,
         &BTreeSet::new(),
         at(1),
@@ -1110,9 +1133,17 @@ async fn a_restore_ends_controller_members_that_never_voted() {
     );
     write_backup(&s, &backup).await;
     let keep = BTreeSet::from([name("k2")]);
-    let e = restore(&s, &name("c1"), &"ef".repeat(32), None, &keep, at(9))
-        .await
-        .unwrap_err();
+    let e = restore(
+        &s,
+        &name("c1"),
+        &"ef".repeat(32),
+        &"9a".repeat(32),
+        None,
+        &keep,
+        at(9),
+    )
+    .await
+    .unwrap_err();
     assert!(
         e.to_string().contains("a controller member is never kept"),
         "{e}"
@@ -1122,6 +1153,7 @@ async fn a_restore_ends_controller_members_that_never_voted() {
         &s,
         &name("c1"),
         &"ef".repeat(32),
+        &"9a".repeat(32),
         None,
         &BTreeSet::new(),
         at(9),
@@ -1209,6 +1241,7 @@ async fn a_restore_refuses_members_it_cannot_take() {
                 &s,
                 &name("c1"),
                 &"ef".repeat(32),
+                &"9a".repeat(32),
                 None,
                 &BTreeSet::new(),
                 at(9),
@@ -1393,6 +1426,7 @@ async fn a_restore_takes_any_voters_of_any_node() {
             &s,
             &restored,
             &"ef".repeat(32),
+            &"9a".repeat(32),
             None,
             &BTreeSet::new(),
             at(9),
@@ -2019,4 +2053,143 @@ mod recovery_tests {
         .await;
         s.shutdown().await.unwrap();
     }
+}
+/// Known answers: only ever added to. The peer key pinned for a member (#144, S1-3), its key and
+/// what is refused.
+#[test]
+fn the_peer_key_pin_known_answer() {
+    assert_eq!(pin_key(12).unwrap().as_str(), "platform/raft/peerkeys/12");
+    let text = format!(r#"{{"version":1,"spki_sha256":"{}"}}"#, "ab".repeat(32));
+    assert_eq!(
+        String::from_utf8(peerkeys::encode_pin(&"ab".repeat(32)).unwrap()).unwrap(),
+        text
+    );
+    assert_eq!(peerkeys::decode_pin(text.as_bytes()), Ok("ab".repeat(32)));
+    for bad in [
+        format!(r#"{{"version":2,"spki_sha256":"{}"}}"#, "ab".repeat(32)),
+        format!(r#"{{"version":1,"spki_sha256":"{}"}}"#, "AB".repeat(32)),
+        format!(r#"{{"version":1,"spki_sha256":"{}"}}"#, "ab".repeat(31)),
+        format!(
+            r#"{{"version":1,"spki_sha256":"{}","more":1}}"#,
+            "ab".repeat(32)
+        ),
+        r#"{"version":1}"#.to_owned(),
+    ] {
+        assert_eq!(
+            peerkeys::decode_pin(bad.as_bytes()),
+            Err(FormatError),
+            "{bad}"
+        );
+    }
+    assert_eq!(peerkeys::encode_pin("ab"), Err(FormatError));
+    for (key, id) in [
+        ("platform/raft/peerkeys/7", Some(7)),
+        ("platform/raft/peerkeys/07", None),
+        ("platform/raft/peerkeys/7/x", None),
+        ("platform/raft/members/7", None),
+    ] {
+        assert_eq!(
+            peerkeys::pin_id_of(&Key::try_from(key.to_owned()).unwrap()),
+            id,
+            "{key}"
+        );
+    }
+}
+
+/// A pin is written once: the same key is taken again, another is refused and leaves the pin as
+/// it was, byte for byte (#144 N2: the leader never signs another key for that id).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pin_is_written_once_and_takes_no_other_key() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let k = pin_key(2).unwrap();
+    assert!(s.get(&k).await.unwrap().is_none());
+    pin(&s, 2, &"cd".repeat(32)).await.unwrap();
+    let first = s.get(&k).await.unwrap().unwrap();
+    // The same key again (an answer that was lost): taken, nothing written.
+    pin(&s, 2, &"cd".repeat(32)).await.unwrap();
+    assert_eq!(s.get(&k).await.unwrap().unwrap().revision, first.revision);
+    assert!(matches!(
+        pin(&s, 2, &"ef".repeat(32)).await,
+        Err(MemberError::OtherKey(2))
+    ));
+    let after = s.get(&k).await.unwrap().unwrap();
+    assert_eq!((after.revision, after.value), (first.revision, first.value));
+    // One view of the members reads it; a member without one has none.
+    let m = read(&s).await.unwrap();
+    assert_eq!(m.pin(2), Some("cd".repeat(32).as_str()));
+    assert_eq!(m.pin(1), None);
+    // A pin that does not decode gives no key; a pin is never written over it.
+    s.put(pin_key(3).unwrap(), b"{}".to_vec(), Precondition::Absent)
+        .await
+        .unwrap();
+    assert_eq!(read(&s).await.unwrap().pin(3), None);
+    assert!(matches!(
+        pin(&s, 3, &"cd".repeat(32)).await,
+        Err(MemberError::Format { .. })
+    ));
+    s.shutdown().await.unwrap();
+}
+
+/// A restore pins the restored controller's member key under its new id, with its record; the
+/// backup's pins stay as they are, for ids whose records are all ended (B3, #144).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_pins_the_restored_controller_and_keeps_the_ended_pins() {
+    let dir = TempDir::new().unwrap();
+    let old = one(dir.path()).await;
+    pin(&old, 1, &"11".repeat(32)).await.unwrap();
+    let n2 = create(&old, &new("n2"), at(1)).await.unwrap();
+    pin(&old, n2, &"22".repeat(32)).await.unwrap();
+    let backup = raft_values(&old).await;
+    old.shutdown().await.unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    write_backup(&s, &backup).await;
+    let restored = restore(
+        &s,
+        &name("c1"),
+        &"ef".repeat(32),
+        &"9a".repeat(32),
+        None,
+        &BTreeSet::new(),
+        at(5),
+    )
+    .await
+    .unwrap();
+    let m = read(&s).await.unwrap();
+    assert_eq!(m.pin(restored.id), Some("9a".repeat(32).as_str()));
+    let values = raft_values(&s).await;
+    for id in [1, n2] {
+        let k = pin_key(id).unwrap();
+        assert_eq!(
+            values[k.as_str()],
+            backup[k.as_str()],
+            "pin {id} as the backup has it"
+        );
+        let (_, r) = m.records().find(|(i, _)| *i == id).unwrap();
+        assert_eq!(r.state, MemberState::Removed, "member {id} ended");
+    }
+    s.shutdown().await.unwrap();
+
+    // A backup made before member records existed: member 1 and its pin.
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    let restored = restore(
+        &s,
+        &name("c1"),
+        &"ef".repeat(32),
+        &"9a".repeat(32),
+        None,
+        &BTreeSet::new(),
+        at(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.id, FIRST_ID);
+    assert_eq!(
+        read(&s).await.unwrap().pin(FIRST_ID),
+        Some("9a".repeat(32).as_str())
+    );
+    s.shutdown().await.unwrap();
 }

@@ -86,15 +86,34 @@ async fn a_member_certificate_is_signed_only_by_the_confirmed_leader() {
     )
     .await
     .unwrap();
+    // Its own peer key's CSR (#144 S1-3): nothing is pinned while the leadership is not confirmed.
+    let peer_csr = torngat_pki::ca::node_csr(&torngat_pki::ca::node_key().unwrap()).unwrap();
     e.store.refuse_confirmations(true);
-    let r =
-        torngat_controller::member_certs::issue(&e.store, &e.ca, &n("c1"), &cert, &[], now).await;
+    let r = torngat_controller::member_certs::issue(
+        &e.store,
+        &e.ca,
+        &n("c1"),
+        &cert,
+        &peer_csr,
+        &[],
+        now,
+    )
+    .await;
     assert_eq!(r.err().map(|s| s.code()), Some(tonic::Code::Unavailable));
+    let pins = torngat_members::read(&e.store).await.unwrap();
+    assert_eq!(pins.pin(1), None, "nothing pinned");
     e.store.refuse_confirmations(false);
-    let issued =
-        torngat_controller::member_certs::issue(&e.store, &e.ca, &n("c1"), &cert, &[], now)
-            .await
-            .unwrap();
+    let issued = torngat_controller::member_certs::issue(
+        &e.store,
+        &e.ca,
+        &n("c1"),
+        &cert,
+        &peer_csr,
+        &[],
+        now,
+    )
+    .await
+    .unwrap();
     assert_eq!(issued.id, 1);
     e.store.shutdown().await.unwrap();
 }

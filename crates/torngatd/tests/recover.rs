@@ -186,6 +186,14 @@ fn record_row(
     )
 }
 
+/// The row of the peer key pinned for member `id` (#144 S1-3).
+fn pin_row(id: u64, spki: &str) -> (Key, Vec<u8>) {
+    (
+        torngat_members::pin_key(id).unwrap(),
+        torngat_members::peerkeys::encode_pin(spki).unwrap(),
+    )
+}
+
 /// A controller `n1` (member 1) of a cluster of three voters whose two others, `k2` and `k3`
 /// (members 2 and 3, each with a peer address and a key of its own), are lost: made by `init`,
 /// then grown in this process with two stores in directories of their own. The store also holds a
@@ -458,6 +466,8 @@ fn rows(k2: &Peer, k3: &Peer) -> Vec<(Key, Vec<u8>)> {
     vec![
         record_row(2, "k2", Controller, Voter, k2.address, &k2.spki),
         record_row(3, "k3", Controller, Voter, k3.address, &k3.spki),
+        pin_row(2, &k2.spki),
+        pin_row(3, &k3.spki),
         record_row(4, "s4", NonVoting, Learner, s4, &"ab".repeat(32)),
         record_row(5, "s5", NonVoting, Learner, s5, &"ef".repeat(32)),
         (
@@ -590,6 +600,8 @@ fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
     let d = &lost.data;
     let node_json = std::fs::read(d.join("node.json")).unwrap();
     let original = tree(&d.join("store"));
+    let member_dir = tree(&d.join("member"));
+    let member_key = std::fs::read(d.join("member/peer.key")).unwrap();
     // A copy a cut left behind, with no state file: removed and made again.
     std::fs::create_dir_all(d.join("store.new/junk")).unwrap();
 
@@ -628,6 +640,16 @@ fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
     assert!(
         tree(&aside[0].join("store")) == original,
         "the original changed"
+    );
+    // The member key copied back, the same bytes (#144 S1-3), and the set-aside `member/` as it
+    // was: the key is now on disk twice.
+    assert_eq!(
+        std::fs::read(d.join("member/peer.key")).unwrap(),
+        member_key
+    );
+    assert!(
+        tree(&aside[0].join("member")) == member_dir,
+        "the set-aside member directory changed"
     );
     assert!(aside[0].join("section.json").is_file());
     // The original's history, read from a copy of it (opening a store writes its files).
@@ -827,12 +849,16 @@ fn the_old_voters_are_recorded_as_the_applied_log_holds_them() {
     let lost = Lost::with(async move |stores, net| {
         net.isolate(1);
         let row = record_row(2, "k2", MemberKind::Controller, MemberState::Voter, m, &k);
-        // Appended to n1's log; no majority commits it.
-        let _ = tokio::time::timeout(
-            Duration::from_millis(300),
-            stores[0].put(row.0, row.1, Precondition::None),
-        )
-        .await;
+        // Appended to n1's log; no majority commits it. The pin is written raw (the leader writes
+        // one once): what the recovery records of a voter's key is what the applied log pins.
+        let pin = pin_row(2, &k);
+        for (key, value) in [row, pin] {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(300),
+                stores[0].put(key, value, Precondition::None),
+            )
+            .await;
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
     });
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
@@ -1009,8 +1035,8 @@ fn any_sign_of_life_refuses_the_recovery() {
 
 /// This controller dials from its own recorded peer address; one it cannot bind is dialed from
 /// any address, and an answer then refuses as any other. A fault of this node's own (that address
-/// not bound and no answer, a node key it cannot load) refuses the recovery too, and leaves the
-/// node as it was.
+/// not bound and no answer, a member key it cannot load: the probe's peer key, #144 S1-3) refuses
+/// the recovery too, and leaves the node as it was.
 #[test]
 fn a_source_not_bound_dials_from_any_address_and_a_local_fault_refuses() {
     // An address of TEST-NET-1, on no interface of this host.
@@ -1046,7 +1072,7 @@ fn a_source_not_bound_dials_from_any_address_and_a_local_fault_refuses() {
     ]);
     drop(k2);
 
-    let key = lost.data.join("identity/node.key");
+    let key = lost.data.join("member/peer.key");
     let kept = std::fs::read(&key).unwrap();
     std::fs::remove_file(&key).unwrap();
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
@@ -1094,9 +1120,9 @@ fn refused_on(d: &Path, args: &[&str], input: &str, why: &str) {
 /// controller or whose node no longer holds the role, the state directory held by a running
 /// torngatd, a store of another cluster uid than `node.json`'s, a cluster CA in `pki/` that is not
 /// the node's own, a platform key that is not the stored one, stored settings this release does
-/// not read, a voter without a member record, a node that is not a controller, a controller that
-/// is the only voter, and one that is not a voter in every membership it holds (the refusal names
-/// the way out: a backup).
+/// not read, a voter without a member record or without a pinned peer key, a node that is not a
+/// controller, a controller that is the only voter, and one that is not a voter in every
+/// membership it holds (the refusal names the way out: a backup).
 #[test]
 fn a_recovery_refused_leaves_the_node_as_it_was() {
     let lost = Lost::new();
@@ -1230,6 +1256,17 @@ fn a_recovery_refused_leaves_the_node_as_it_was() {
         &unrecorded.confirm(),
         "voter 3 has no member record",
     );
+    // A voter with no peer key pinned (a store of an earlier release, #144 S1-3).
+    let unpinned = Lost::with(async |stores, _| {
+        let k = torngat_members::pin_key(3).unwrap();
+        stores[0].delete(k, Precondition::None).await.unwrap();
+    });
+    refused_on(
+        &unpinned.data,
+        &unpinned.args(&Lost::without()),
+        &unpinned.confirm(),
+        "voter 3 has no peer key pinned",
+    );
     // Not a voter in every membership: member 1 was taken out of the voters by the others.
     let out_of = Lost::with(async |stores, _| {
         let s = &stores[0];
@@ -1321,7 +1358,8 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
     assert!(ok && out.contains("Recovered: controller n1"), "{out}");
 
-    // Cut inside the swap: the store moved aside, the copy not renamed yet.
+    // Cut inside the swap: the store and `member/` moved aside, the copy not renamed yet (the
+    // member key is copied back after the rename).
     let aside = std::fs::read_dir(d.join("replaced"))
         .unwrap()
         .next()
@@ -1330,20 +1368,45 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
         .file_name()
         .into_string()
         .unwrap();
+    let kept = d.join("replaced").join(&aside).join("member");
+    let set_aside = tree(&kept);
+    let member_key = std::fs::read(kept.join("peer.key")).unwrap();
     let recovered = tree(&d.join("store"));
+    let swap_state = format!(
+        r#"{{"phase":"swap","version":1,"cluster":"{}","id":1,"forced":{{"term":9,"leader":1,"index":99}},"aside":"{aside}"}}"#,
+        lost.uid
+    );
     std::fs::rename(d.join("store"), d.join("store.new")).unwrap();
-    std::fs::write(
-        d.join("recover.json"),
-        format!(
-            r#"{{"phase":"swap","version":1,"cluster":"{}","id":1,"forced":{{"term":9,"leader":1,"index":99}},"aside":"{aside}"}}"#,
-            lost.uid
-        ),
-    )
-    .unwrap();
+    std::fs::remove_dir_all(d.join("member")).unwrap();
+    std::fs::write(d.join("recover.json"), &swap_state).unwrap();
     let (ok, out) = said(&lost.recover(&Lost::without(), ""));
     assert!(ok && out.contains("cut short was finished"), "{out}");
     assert!(tree(&d.join("store")) == recovered);
     assert!(!d.join("store.new").exists() && !d.join("recover.json").exists());
+    assert_eq!(
+        std::fs::read(d.join("member/peer.key")).unwrap(),
+        member_key
+    );
+    assert!(
+        tree(&kept) == set_aside,
+        "the set-aside member directory changed"
+    );
+
+    // Cut after the swap, before the member key was copied back: copied back by the run again.
+    std::fs::remove_dir_all(d.join("member")).unwrap();
+    std::fs::write(d.join("recover.json"), &swap_state).unwrap();
+    let (ok, out) = said(&lost.recover(&Lost::without(), ""));
+    assert!(ok && out.contains("cut short was finished"), "{out}");
+    assert!(tree(&d.join("store")) == recovered);
+    assert!(!d.join("recover.json").exists());
+    assert_eq!(
+        std::fs::read(d.join("member/peer.key")).unwrap(),
+        member_key
+    );
+    assert!(
+        tree(&kept) == set_aside,
+        "the set-aside member directory changed"
+    );
 }
 
 /// Row 14: while `recover.json` exists, in either phase, every command that opens or changes the

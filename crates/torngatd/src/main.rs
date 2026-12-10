@@ -48,6 +48,7 @@ mod boot;
 mod certs;
 mod meeting;
 mod member;
+mod member_key;
 mod node_key;
 mod promotion;
 mod recover;
@@ -963,6 +964,8 @@ async fn init(
 
     let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
     let setup = async {
+        // Its own peer key, written durably before its pin (#144, S1-3).
+        let member_key = member_key::MemberKey::load_or_make(&data)?;
         let platform_key = load_platform_key(&store, &data).await?;
         let code = backup::new_code(&store, &platform_key).await?;
         store
@@ -1007,6 +1010,8 @@ async fn init(
             time::OffsetDateTime::now_utc(),
         )
         .await?;
+        // Its member key, pinned with its record: its peer certificates are only for it.
+        torngat_members::pin(&store, torngat_members::FIRST_ID, &member_key.spki_sha256()).await?;
         // The store's history: every node's `Sync` stream names it.
         torngat_controller::sync_history::ensure_history(&store).await?;
         // Server-side, so that the agent's registration only finds it and keeps its roles.
@@ -1831,7 +1836,7 @@ async fn run_controller(
         guard.clone(),
         left_rx,
     ));
-    let (opened, issuer, peer_cert, peer_until) = match open_member(&data, &cfg, &agent_cfg).await {
+    let (opened, issuer, member_key, peer_cert, peer_until) = match open_member(&data, &cfg).await {
         Ok(o) => o,
         Err(e) => {
             exit_now(stop_after_open_failure(e, &stops, Formats::process(), STOP_LIMIT).await)
@@ -1855,19 +1860,23 @@ async fn run_controller(
     // its peer certificate: both for the whole run, so that a voter whose services wait to start
     // never drops out of Raft.
     let (stop_peer, peer_stopped) = tokio::sync::watch::channel(false);
+    // It holds the CA: as the leader, it renews the other members' peer certificates on their
+    // peer connections, for their pinned keys.
+    let signer = torngat_controller::member_certs::renewal_signer(store.clone(), opened.ca.clone());
     let peer = {
         let (w, own) = (opened.wired.clone(), opened.wired.clone());
         tokio::spawn(member::listen(
-            move || w.listener(None).with_meeting(meeting.clone()),
+            move || {
+                w.listener(None)
+                    .with_meeting(meeting.clone())
+                    .with_renewal(signer.clone())
+            },
             move || own.own().map(|m| m.address),
             peer_stopped,
         ))
     };
     let mut peer_renewer = tokio::spawn(member::renew(
-        issuer,
-        agent_cfg.key.clone(),
-        peer_cert,
-        peer_until,
+        issuer, member_key, peer_cert, peer_until, None,
     ));
     let mut ending = Ending {
         stops: &stops,
@@ -2087,15 +2096,15 @@ struct Opened {
 }
 
 /// Opens this controller's store on the peer transport, which it takes part in once its record has
-/// a peer address (a store of another cluster never starts Raft), with its peer certificate, and
-/// what renews that certificate.
+/// a peer address (a store of another cluster never starts Raft), with its peer certificate (for
+/// its member key, [`member_key`]), and what renews that certificate.
 async fn open_member(
     data: &Path,
     cfg: &NodeConfig,
-    agent_cfg: &torngat_agent::AgentConfig,
 ) -> Res<(
     Opened,
     member::Issuer,
+    member_key::MemberKey,
     Arc<torngat_pki::PeerCert>,
     time::OffsetDateTime,
 )> {
@@ -2107,7 +2116,8 @@ async fn open_member(
         .clone();
     let uid = member::check_cluster(data, &m)?;
     let issuer = member::Issuer::Ca(ca.clone(), cfg.name.clone());
-    let (peer_cert, peer_until) = member::peer_cert(&issuer, &agent_cfg.key).await?;
+    let key = member_key::MemberKey::load(data)?;
+    let (peer_cert, peer_until) = member::peer_cert(&issuer, &key).await?;
     let wired = Arc::new(
         torngat_peer::Wired::open(
             &member::store_dir(data),
@@ -2119,7 +2129,13 @@ async fn open_member(
         )
         .await?,
     );
-    Ok((Opened { ca, m, uid, wired }, issuer, peer_cert, peer_until))
+    Ok((
+        Opened { ca, m, uid, wired },
+        issuer,
+        key,
+        peer_cert,
+        peer_until,
+    ))
 }
 
 /// What the end of a controller node's membership gives to `exit_now`: a restart as a plain node
@@ -3017,6 +3033,24 @@ async fn main_async() -> Res<()> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// #144 S1-3: `init` writes the first member's record, then its pin, and `node.json` only once
+    /// its setup ended: an `init` cut between the two (or anywhere before `node.json`) leaves a
+    /// store, its member key and no `node.json`, which a new `init`, or a `restore` on that
+    /// directory, refuses until it is removed. A store with a record and no pin is never run.
+    #[test]
+    fn an_init_cut_short_before_its_pin_is_refused() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        for dir in ["pki", "store", "identity", "keys"] {
+            std::fs::create_dir(d.join(dir)).unwrap();
+        }
+        member_key::MemberKey::load_or_make(d).unwrap();
+        let e = fresh_controller(d).unwrap_err().to_string();
+        assert!(e.contains("holds a partial setup"), "{e}");
+        std::fs::remove_dir(d.join("store")).unwrap();
+        assert!(fresh_controller(d).is_err(), "any of what the setup made");
+    }
 
     /// The TPM tests below share one software TPM, which serves one client at a time and has few
     /// object slots. This holds them one at a time within `cargo test`; under nextest, where each
@@ -4507,7 +4541,8 @@ mod tests {
             member: None,
             follow: None,
         };
-        let (opened, ..) = open_member(d, &cfg, &agent_cfg).await.unwrap();
+        member_key::MemberKey::load_or_make(d).unwrap();
+        let (opened, ..) = open_member(d, &cfg).await.unwrap();
         let unused = SocketAddr::from(([127, 0, 0, 1], 0));
         let at = Addresses {
             api: unused,

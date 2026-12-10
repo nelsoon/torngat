@@ -176,7 +176,7 @@ struct Member {
     id: NodeId,
     node: Name,
     addr: SocketAddr,
-    key: torngat_agent::NodeKey,
+    key: crate::member_key::MemberKey,
     spki: String,
     data: tempfile::TempDir,
     run: Option<Run>,
@@ -191,14 +191,10 @@ struct Run {
 }
 
 impl Member {
-    async fn new(ca: &Ca, uid: ClusterUid, id: NodeId) -> Self {
+    async fn new(uid: ClusterUid, id: NodeId) -> Self {
         let node = name(&format!("c{id}"));
-        let key = torngat_pki::ca::node_key().unwrap();
-        let key = torngat_agent::NodeKey::File(key.serialize_pem().into_bytes());
-        let issued = ca
-            .sign_peer(&node, &key.spki().unwrap(), OffsetDateTime::now_utc())
-            .unwrap();
-        let spki = torngat_pki::spki_sha256(&issued.cert_der).unwrap();
+        let key = crate::member_key::MemberKey::generate();
+        let spki = key.spki_sha256();
         let addr = address(ip(20 + id as u8)).await;
         let data = tempfile::tempdir().unwrap();
         let store = member::store_dir(data.path());
@@ -402,7 +398,7 @@ impl Three {
         let uid = ClusterUid::from_bytes(torngat_pki::random::<16>().unwrap());
         let mut m = Vec::new();
         for id in 1..=3 {
-            m.push(Member::new(&ca, uid, id).await);
+            m.push(Member::new(uid, id).await);
         }
         m[0].start(&ca, uid, None).await;
         let s = m[0].store().clone();
@@ -419,7 +415,9 @@ impl Three {
         torngat_members::init_first(&s, first, OffsetDateTime::now_utc())
             .await
             .unwrap();
+        torngat_members::pin(&s, m[0].id, &m[0].spki).await.unwrap();
         for o in &m[1..] {
+            torngat_members::pin(&s, o.id, &o.spki).await.unwrap();
             s.put(
                 torngat_members::record_key(o.id).unwrap(),
                 torngat_members::encode(&o.record()).unwrap(),
@@ -534,7 +532,7 @@ impl Three {
     async fn join(&mut self, id: NodeId, side: &[NodeId]) {
         assert_eq!(self.m.len() + 1, id as usize);
         let (ca, uid) = (self.ca.clone(), self.uid);
-        self.m.push(Member::new(&ca, uid, id).await);
+        self.m.push(Member::new(uid, id).await);
         // A side whose leader was just cut off may still elect one: each step on its leader of
         // the moment, again while none takes it.
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -544,7 +542,10 @@ impl Three {
             let s = self.m[l as usize - 1].store().clone();
             let record = torngat_members::encode(&self.m[id as usize - 1].record()).unwrap();
             let key = torngat_members::record_key(id).unwrap();
-            if s.put(key, record, Precondition::None).await.is_ok() {
+            let spki = &self.m[id as usize - 1].spki;
+            if s.put(key, record, Precondition::None).await.is_ok()
+                && torngat_members::pin(&s, id, spki).await.is_ok()
+            {
                 if !started {
                     let boot = self.m[l as usize - 1].leader();
                     self.m[id as usize - 1].start(&ca, uid, Some(&boot)).await;
@@ -809,7 +810,7 @@ async fn a_majority_whose_leader_is_newer_than_the_recovery_leaves() {
 async fn alone(voters: &[NodeId]) -> (Member, Guard) {
     let ca = Arc::new(Ca::generate().unwrap());
     let uid = ClusterUid::from_bytes([7; 16]);
-    let mut m = Member::new(&ca, uid, 1).await;
+    let mut m = Member::new(uid, 1).await;
     m.start(&ca, uid, None).await;
     let s = m.store().clone();
     s.initialize(voters.iter().map(|v| (*v, Node::default())).collect())
@@ -838,6 +839,7 @@ async fn a_voter_with_a_working_leader_refuses_a_leave_its_replica_does_not_conf
     )
     .await
     .unwrap();
+    torngat_members::pin(&s, m.id, &m.spki).await.unwrap();
     // Long after the margin, still refused: its leader works.
     let end = Instant::now() + Q.no_leader * 3;
     while Instant::now() < end {
@@ -1383,7 +1385,7 @@ fn the_default_timings_keep_their_constraints() {
 async fn a_forced_controller_started_again_holds_back_its_start_for_its_first_round() {
     let ca = Arc::new(Ca::generate().unwrap());
     let uid = ClusterUid::from_bytes([7; 16]);
-    let mut m = Member::new(&ca, uid, 1).await;
+    let mut m = Member::new(uid, 1).await;
     m.start(&ca, uid, None).await;
     let s = m.store().clone();
     s.initialize(BTreeMap::from([(1, Node::default())]))
@@ -1651,7 +1653,7 @@ async fn the_failures_noted_stay_bounded() {
 async fn a_controller_with_no_membership_is_not_held_back() {
     let ca = Arc::new(Ca::generate().unwrap());
     let uid = ClusterUid::from_bytes([7; 16]);
-    let m = Member::new(&ca, uid, 1).await;
+    let m = Member::new(uid, 1).await;
     let wired = m.open(&ca, uid).await;
     let (first, first_done) = tokio::sync::oneshot::channel();
     let run = tokio::spawn(lineage(

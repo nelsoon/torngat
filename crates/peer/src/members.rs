@@ -1,5 +1,5 @@
 //! What the transport knows of each member: its Raft id, its node name, the address of its peer
-//! listener, the key recorded for it, and whether it is gone for good.
+//! listener, the peer key pinned for it, and whether it is gone for good.
 //!
 //! The transport reads it through a [`Roster`], from this replica's own state: a call between
 //! members cannot wait for Raft, and runs on followers. So it can be behind the cluster, in one
@@ -32,7 +32,9 @@ pub struct Member {
     pub node: Name,
     /// Its peer listener; its connections come from this IP address (a dialer binds to its own).
     pub address: SocketAddr,
-    /// SHA-256 of its recorded public key (its node identity's `spki_sha256`).
+    /// SHA-256 (lowercase hex) of the public key pinned for it: its own peer key
+    /// (`platform/raft/peerkeys/<id>`), never its node's identity key. Empty when none is pinned,
+    /// which no key matches.
     pub spki_sha256: String,
     pub kind: Kind,
     /// Gone for good: the record stays (ids are never reused), and every call is refused.

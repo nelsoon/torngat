@@ -128,8 +128,28 @@ message RecoveredReply {
   string leader_spki_sha256 = 6;
 }
 
+// A member asks the leader to renew its peer certificate (#144, S1-3), on its own peer connection,
+// authenticated by its current peer certificate for the key pinned for it. Any member of the
+// leader's membership (a voter or a learner) may make the call; only the confirmed leader that
+// holds the cluster CA answers, and only for the pinned key. Added after protocol 1's first
+// release, in the same number: a member that does not know it refuses it as an unknown call
+// (`UNIMPLEMENTED`).
+message RenewPeerRequest {
+  Envelope envelope = 1;
+  // PKCS#10 CSR (DER) signed by the member's peer key; only its public key is used, which must be
+  // the one pinned for the caller. Bounded by the service's message size (4 KiB).
+  bytes csr_der = 2;
+}
+message RenewPeerReply {
+  Envelope envelope = 1;
+  // The peer certificate for the caller's node name and pinned key, then the cluster CA's
+  // certificate (PEM), valid 30 days from the leader's clock.
+  string chain_pem = 2;
+}
+
 // What members ask of each other beside Raft.
 service Cluster {
   rpc ReadIndex(ReadIndexRequest) returns (ReadIndexReply);
   rpc Recovered(RecoveredRequest) returns (RecoveredReply);
+  rpc RenewPeer(RenewPeerRequest) returns (RenewPeerReply);
 }

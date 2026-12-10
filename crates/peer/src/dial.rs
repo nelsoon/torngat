@@ -198,7 +198,7 @@ impl Dialer {
 
     /// A new connection to `member` as the caller names it, not as this replica's records hold
     /// it (the meeting rule's call to an old voter, whose record is removed here:
-    /// [`crate::recovered::tell`]), verified for its name and recorded key, from this member's own
+    /// [`crate::recovered::tell`]), verified for its name and pinned key, from this member's own
     /// recorded address. Not kept: one per call.
     pub(crate) fn channel_to(&self, member: &Member) -> Result<Channel, CallError> {
         let source = self
