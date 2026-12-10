@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use torngat_api::node::{MemberKind, MemberState};
+use torngat_members::recovery::{OldVoter, OldVoterState, Recovery, RecoveryState, RefusedBy};
 use torngat_members::{NewMember, Record};
 use torngat_store::Precondition;
 use torngat_store::testnet::TestNet;
@@ -13,6 +14,7 @@ use super::sockets::get;
 use super::*;
 use crate::StoredRoster;
 use crate::auth::{Call, Refusal};
+use crate::listen::PeerListener;
 use crate::members::{Records, Roster};
 
 fn at(s: i64) -> OffsetDateTime {
@@ -1001,5 +1003,152 @@ async fn the_peer_gate_refuses_the_node_key() {
             .id,
         id
     );
+    store.shutdown().await.unwrap();
+}
+
+/// A recovery record of member 1 whose old voters 2 and 3 are in `states`, in `state`.
+fn recovery(states: [OldVoterState; 2], state: RecoveryState) -> Vec<u8> {
+    let old = |id: NodeId, state| OldVoter {
+        id,
+        node: name(&format!("c{id}")),
+        address: Some(address(id as u8)),
+        spki_sha256: "ab".repeat(32),
+        state,
+    };
+    torngat_members::recovery::encode_recovery(&Recovery {
+        generation: 1,
+        time: at(0),
+        id: 1,
+        forced: torngat_store::LogPosition {
+            term: 2,
+            leader: 1,
+            index: 9,
+        },
+        vote_before: torngat_store::StoredVote {
+            term: 1,
+            node: 1,
+            committed: true,
+        },
+        old_voters: vec![old(2, states[0]), old(3, states[1])],
+        state,
+        refused_by: (state == RecoveryState::Void).then(|| RefusedBy {
+            id: 2,
+            node: name("c2"),
+            address: None,
+        }),
+    })
+    .unwrap()
+}
+
+/// Q10-2-a4: a voter takes a former member's address only while its replica can tell that no
+/// recovery waits for an old voter: with no recovery record, or one `active` whose old voters have
+/// all `left`; not with one waiting, a `void` record, a record that does not decode, nor before
+/// the roster's first read. In the "no" cases its listener closes that address before TLS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_former_address_is_taken_while_a_recovery_waits_for_an_old_voter() {
+    use {OldVoterState as S, RecoveryState as R};
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n2) = (Cred::new(&c.ca, "c1", now), Cred::new(&c.ca, "n2", now));
+    // No read yet.
+    assert!(StoredRoster::default().with_formers().is_none());
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let roster = StoredRoster::start(store.clone());
+    // A removed member at 127.0.0.2.
+    let removed = Record {
+        node: n2.node.clone(),
+        kind: MemberKind::NonVoting,
+        state: MemberState::Removed,
+        address: Some(address(2)),
+        spki_sha256: n2.spki(),
+        since: at(1),
+        keys_sent: None,
+    };
+    store
+        .put(
+            torngat_members::record_key(2).unwrap(),
+            torngat_members::encode(&removed).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    shows(&roster, "member 2 removed", |m| {
+        m.by_id(2).is_some_and(|m| m.removed)
+    })
+    .await;
+    let gate = Authority::new(store.clone(), c.uid, roster.clone()).with_formers();
+    let listener = PeerListener::new(Arc::new(gate), c.ca.cert_der(), c1.cert(&c.ca));
+    let stats = listener.stats();
+    let tcp = tokio::net::TcpListener::bind(SocketAddr::new(ip(1), 0))
+        .await
+        .unwrap();
+    let at_ = tcp.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        let _ = listener
+            .serve(tcp, async {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    let key = torngat_members::recovery::recovery_key().unwrap();
+    let cases: [(&str, Option<Vec<u8>>, bool); 6] = [
+        ("no recovery record", None, true),
+        (
+            "one old voter waiting",
+            Some(recovery([S::Left, S::Waiting], R::Active)),
+            false,
+        ),
+        (
+            "every old voter left",
+            Some(recovery([S::Left, S::Left], R::Active)),
+            true,
+        ),
+        (
+            "a void record",
+            Some(recovery([S::Left, S::Waiting], R::Void)),
+            false,
+        ),
+        (
+            "all left again",
+            Some(recovery([S::Left, S::Left], R::Active)),
+            true,
+        ),
+        (
+            "a record that does not decode",
+            Some(b"{not a record".to_vec()),
+            false,
+        ),
+    ];
+    for (what, value, takes) in cases {
+        if let Some(v) = value {
+            store.put(key.clone(), v, Precondition::None).await.unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while roster.with_formers().is_some() != takes {
+            assert!(Instant::now() < deadline, "{what}: never {takes}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(roster.members().is_some(), "{what}: the records still read");
+        let refused = get(&stats.refused_source);
+        let mut s = super::sockets::connect_from(2, at_).await;
+        if takes {
+            assert!(
+                !super::sockets::closed(&mut s, Duration::from_millis(300)).await,
+                "{what}: closed"
+            );
+            assert_eq!(get(&stats.refused_source), refused, "{what}");
+        } else {
+            assert!(
+                super::sockets::closed(&mut s, Duration::from_secs(5)).await,
+                "{what}: not closed"
+            );
+            assert_eq!(get(&stats.refused_source), refused + 1, "{what}");
+        }
+    }
+    let _ = stop.send(());
+    let _ = serve.await;
     store.shutdown().await.unwrap();
 }

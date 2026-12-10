@@ -271,3 +271,40 @@ fn a_leader_s_record_that_does_not_parse_is_left_out() {
         assert_eq!(bad(change), Some(follows(4)));
     }
 }
+/// Q10-2 a′: a voter's listener takes the address of a member it holds removed, and its gate
+/// refuses that member as removed: the meeting rule's call tells it apart (before: `Other`), so
+/// that the recovered controller logs what it logged for a connection closed before TLS. Any other
+/// refusal of the gate (here: another key of the node) is still `Other`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_refused_as_removed_is_told_apart() {
+    let mut c = Cluster::new();
+    c.formers = true;
+    c.meeting = Some(recording(Answer::Wait).0);
+    c.add(1, Kind::Controller).await;
+    c.add(2, Kind::Controller).await;
+    c.start(1, None).await;
+    init_voters(c.store(1), &[1, 2]).await;
+    // Member 2's own records hold it as a member: it dials from its recorded address.
+    let own = StaticRoster::new(c.roster.members().unwrap().to_vec());
+    let dialer = |cert| crate::dial::Dialer::new(2, c.uid, c.ca.cert_der(), cert, own.clone());
+    let call = |d: crate::dial::Dialer| {
+        let to = c.record(1);
+        async move {
+            tell(&d, &to, 1, forced(2), Duration::ZERO, WAIT)
+                .await
+                .map_err(|f| f.failure)
+        }
+    };
+    assert_eq!(
+        call(dialer(c.creds[&2].cert(&c.ca))).await,
+        Ok(Answer::Wait)
+    );
+    c.change(2, |m| m.removed = true);
+    assert_eq!(
+        call(dialer(c.creds[&2].cert(&c.ca))).await,
+        Err(Failure::Removed)
+    );
+    let other = Cred::new(&c.ca, "m2", time::OffsetDateTime::now_utc());
+    assert_eq!(call(dialer(other.cert(&c.ca))).await, Err(Failure::Other));
+    c.stop_all().await;
+}

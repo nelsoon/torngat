@@ -601,6 +601,32 @@ fn records_are_found_by_name_id_and_address() {
     assert!(!records.admits(ip(9)));
 }
 
+/// Q10-2 a′: the address of a removed record is found by its own lookup, asked for only on a
+/// voter's listener; `admits` still refuses it. An IPv4 address also in its IPv6-mapped form; an
+/// address of no record, or of a member that is not removed only, is no former one.
+#[test]
+fn records_admit_a_former_address_only_when_asked() {
+    use crate::members::Records;
+    let current = member(1, Kind::Controller);
+    let gone = Member {
+        removed: true,
+        ..member(2, Kind::Standby)
+    };
+    let records = [current, gone];
+    assert!(!records.admits(ip(2)), "still refused by `admits`");
+    assert!(records.admits_former(ip(2)));
+    let mapped = match ip(2) {
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V6(v4.to_ipv6_mapped()),
+        v6 => v6,
+    };
+    assert!(records.admits_former(mapped));
+    assert!(
+        !records.admits_former(ip(1)),
+        "a current member's address only"
+    );
+    assert!(!records.admits_former(ip(9)), "no record's");
+}
+
 /// Two records of one node that are not removed (which this crate's writers never make): the
 /// node is found by neither, so every call of it is refused, as `IssueMemberCertificates` refuses
 /// it; a removed record beside them changes nothing.

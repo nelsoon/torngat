@@ -90,6 +90,21 @@ impl Wired {
         )
     }
 
+    /// The listener of a voter (`torngatd`'s controller run, its one caller): as
+    /// [`Wired::listener`] with no bootstrap leader, and a connection from the address of a
+    /// removed record also reaches the handshake while the roster allows it
+    /// ([`crate::members::Roster::with_formers`]), where the gate refuses a removed member as
+    /// removed: the evidence its leave guard needs when it was removed while it was stopped
+    /// (Q10-2 a′). The listener of a member that does not vote, and every other, takes no former
+    /// address.
+    pub fn controller_listener(&self) -> PeerListener {
+        PeerListener::new(
+            Arc::new(self.authority(None).with_formers()),
+            &self.ca_der,
+            self.cert.clone(),
+        )
+    }
+
     /// The replica's bootstrap latch (tests).
     #[cfg(test)]
     pub(crate) fn latch(&self) -> &crate::auth::BootstrapEnded {
