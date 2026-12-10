@@ -155,12 +155,12 @@ pub const ENROLLMENT_CHECK: Duration = Duration::from_secs(5);
 /// Nodes the rate limit remembers; past it, those whose allowance is full are forgotten.
 pub const MAX_LIMITED: usize = 65_536;
 
-/// `status` with the retry hint the node reads (`torngat-retry-after-ms`).
+/// `status` with the retry hint the node reads ([`torngat_proto::leader::RETRY_AFTER`]).
 pub fn retry_after(mut status: Status, wait: Duration) -> Status {
     let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
     status
         .metadata_mut()
-        .insert("torngat-retry-after-ms", ms.into());
+        .insert(torngat_proto::leader::RETRY_AFTER, ms.into());
     status
 }
 
@@ -313,6 +313,9 @@ pub(crate) struct SyncCtx {
     pub recheck: Duration,
     /// [`PAGE_IDLE`], or a test's.
     pub page_idle: Duration,
+    /// How long a stream that ends because this controller no longer leads waits for a leader to
+    /// name ([`NodeIndex::lost`]): the store's longest election timeout, or a test's.
+    pub naming_wait: Duration,
     /// The control protocol numbers of the controller that serves the streams.
     pub speaks: Speaks,
 }
@@ -322,7 +325,6 @@ impl SyncCtx {
     pub fn new(index: NodeIndex, store: torngat_store::Store) -> Self {
         Self {
             index,
-            store,
             limit: Arc::default(),
             inventories: Arc::new(Semaphore::new(MAX_INVENTORIES)),
             reading: Arc::default(),
@@ -335,6 +337,8 @@ impl SyncCtx {
             answer_deadline: ANSWER_DEADLINE,
             recheck: ENROLLMENT_CHECK,
             page_idle: PAGE_IDLE,
+            naming_wait: Duration::from_millis(store.raft().config().election_timeout_max),
+            store,
             speaks: Speaks::THIS_RELEASE,
         }
     }
@@ -702,7 +706,7 @@ pub(crate) async fn run<S>(
     'answer: for m in std::iter::once(start).chain(answer) {
         if opened.cancelled.load(Ordering::SeqCst) {
             // Replaced by a newer stream, or to compare again.
-            stopped = Some(None);
+            stopped = Some(Stopped::Index);
             break;
         }
         // Only while this controller serves, as for every change: not confirmed lately, it waits
@@ -714,7 +718,7 @@ pub(crate) async fn run<S>(
             match cx.index.view(&me, &cert) {
                 View::Ready(()) => break,
                 View::Refused(e) => {
-                    stopped = Some(Some(e));
+                    stopped = Some(Stopped::With(e));
                     break 'answer;
                 }
                 View::Wait => {
@@ -725,22 +729,22 @@ pub(crate) async fn run<S>(
                     };
                     match woken {
                         None if opened.cancelled.load(Ordering::SeqCst) => {
-                            stopped = Some(None);
+                            stopped = Some(Stopped::Index);
                             break 'answer;
                         }
                         None | Some(Ok(true)) => {}
                         Some(Ok(false)) => {
-                            stopped = Some(Some(cx.index.lost()));
+                            stopped = Some(Stopped::Lost);
                             break 'answer;
                         }
                         Some(Err(_)) => {
-                            stopped = Some(Some(compare_again()));
+                            stopped = Some(Stopped::With(compare_again()));
                             break 'answer;
                         }
                     }
                 }
-                _ => {
-                    stopped = Some(Some(cx.index.lost()));
+                View::Unavailable => {
+                    stopped = Some(Stopped::Lost);
                     break 'answer;
                 }
             }
@@ -753,17 +757,36 @@ pub(crate) async fn run<S>(
             );
         if !sent {
             tracing::warn!(node = %me, stream, "a node did not take its answer in time");
-            stopped = Some(Some(compare_again()));
+            stopped = Some(Stopped::With(compare_again()));
             break;
         }
     }
-    // The share goes back before anything else is sent: a last status may wait for the node.
+    // The share goes back (and the answer is dropped, by the loop) before anything else is sent:
+    // a last status may wait for the node, or for a leader to name.
     drop(sending);
     match stopped {
         None => follow(&cx, &me, &cert, stream, &opened.notify, &mut wake, &out).await,
-        // Why it ends, as the index has it.
-        Some(None) => end_now(&cx.index, &me, stream, &out).await,
-        Some(Some(status)) => out.finish(status).await,
+        Some(Stopped::Index) => end_now(&cx.index, &me, stream, &out).await,
+        Some(Stopped::Lost) => end_lost(&cx, &out).await,
+        Some(Stopped::With(status)) => out.finish(status).await,
+    }
+}
+
+/// Why an answer stopped before its end.
+enum Stopped {
+    /// Replaced, or to compare again: the index says why ([`end_now`]).
+    Index,
+    /// This controller no longer serves ([`end_lost`]).
+    Lost,
+    With(Status),
+}
+
+/// Ends a stream because this controller no longer serves: with [`NodeIndex::lost`], which may
+/// wait for a leader to name; nothing is sent if the node goes first.
+async fn end_lost(cx: &SyncCtx, out: &Tx<'_>) {
+    tokio::select! {
+        status = cx.index.lost(cx.naming_wait) => out.finish(status).await,
+        _ = out.tx.closed() => {}
     }
 }
 
@@ -796,7 +819,7 @@ async fn follow(
         match cx.index.view(me, cert) {
             // Not confirmed lately: nothing is sent until it is, or until it is lost.
             View::Wait => {}
-            View::Unavailable => return out.finish(cx.index.lost()).await,
+            View::Unavailable => return end_lost(cx, out).await,
             View::Refused(e) => return out.finish(e).await,
             View::Ready(()) => loop {
                 match cx.index.take(me, stream) {
@@ -815,7 +838,7 @@ async fn follow(
         tokio::select! {
             () = notify.notified() => {}
             woken = wake.changed() => if !woken {
-                return out.finish(cx.index.lost()).await;
+                return end_lost(cx, out).await;
             },
             _ = recheck.tick() => {
                 if let Err(e) = identity::check_enrolled(&cx.store, me, cert).await {
