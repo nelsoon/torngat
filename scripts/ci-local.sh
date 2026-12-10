@@ -13,6 +13,7 @@ if ! pkg-config --exists tss2-esys; then
   exit 1
 fi
 scripts/test-push-guard.sh | grep -v '^ok'
+scripts/test-swtpm.sh | grep -v '^ok'
 scripts/test-simplify-gate.sh | grep -v '^ok'
 scripts/test-shell-write-guard.sh
 scripts/test-gate-workflows.sh
@@ -27,7 +28,9 @@ scripts/test-notes-map.sh --lenient | grep -v '^ok'
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy -p torngatd --no-default-features --locked -- -D warnings
-eval "$(scripts/swtpm.sh start)"
+# Not eval of a command substitution: it returns 0 when the start fails, and the TPM tests would skip and pass.
+out=$(scripts/swtpm.sh start)
+eval "$out"
 trap 'scripts/swtpm.sh stop' EXIT
 if cargo nextest --version >/dev/null 2>&1; then
   cargo nextest run --workspace --all-features --locked

@@ -33,6 +33,7 @@ jobs:
           toolchain: "1.98"
           components: rustfmt, clippy
       - run: scripts/test-push-guard.sh
+      - run: scripts/test-swtpm.sh
       - run: scripts/test-simplify-gate.sh
       - run: scripts/test-shell-write-guard.sh
       - run: scripts/test-gate-workflows.sh
@@ -151,7 +152,8 @@ jobs:
           tool: nextest@0.9.152
           fallback: none
       # Every test runs in exactly one partition (a hash of its name; no filter).
-      - run: eval "$(scripts/swtpm.sh start)" && cargo nextest run --workspace --all-features --locked --partition hash:${{ matrix.shard }}/3
+      # Not `eval "$(...)"`: that returns 0 when the start fails, and the TPM tests would skip and pass.
+      - run: out=$(scripts/swtpm.sh start) && eval "$out" && cargo nextest run --workspace --all-features --locked --partition hash:${{ matrix.shard }}/3
   # The only job that writes the cache and the mtimes manifest. It runs on main (and the weekly run)
   # after scripts, lint and test succeeded, builds from the entry it restored what the others built
   # in parts (clippy, the test programs), and saves the whole.
