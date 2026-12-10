@@ -514,9 +514,10 @@ impl member::Allows for Reported {
         match self.0.last_report() {
             Some(r) if r.leave_allowed == Some(id) => Ok(()),
             Some(_) => Err(Box::new(Held(format!(
-                "the controller program's copy of the store does not allow the end of member \
-                 {id} yet (it still holds it as a member and has had a working leader within \
-                 the last minute): not acted on, tried again"
+                "the controller program does not allow the end of member {id} yet (it has no \
+                 evidence that the membership ended: its copy of the store still holds it as a \
+                 member and the leader has not refused it as removed): not acted on, tried \
+                 again"
             )))),
             None => Err(Box::new(Held(format!(
                 "the controller program has not reported on member {id} yet: not acted on, \

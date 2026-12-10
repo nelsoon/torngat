@@ -56,8 +56,13 @@ and join endpoints now run in the controller program, `torngat-controller.servic
   `torngatd` is stopped or restarting.
 - A member told to leave whose copy of the store has had no leader for a minute no longer leaves by itself: it leaves
   once the store, or the leading controller, says that it was removed. Otherwise (after `recover-store` on another
-  controller, or a node whose copy of the store cannot start) run `torngatd member reset` on it.
+  controller, or a node whose copy of the store cannot start) run `torngatd member reset` on it: a member whose copy
+  of the store cannot start keeps it until then.
 - Each membership has a member key of its own (`member/peer-<number>.key`), removed when the membership ends.
+  **Breaking:** the member key of the previous version (`member/peer.key`) is not read: install the cluster afresh
+  with this version (no migration).
+- The controller program and the agent of the previous version refuse each other (a new local protocol number):
+  update both together, as the host image and the platform extension do.
 
 ## A node runs instances only with compute (breaking)
 

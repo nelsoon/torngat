@@ -1773,11 +1773,13 @@ pub(crate) mod tests {
     }
 
     /// A member that lost its store does not start its copy, and keeps running and acting on what
-    /// it is told: told to leave, it wipes its store and member directory and restarts as a plain
-    /// node; told then to join under a new id, it becomes that member, whose copy starts (empty,
-    /// from its leader).
+    /// it is told: told to leave, once its leave guard allows it (opened by this test: with no
+    /// replica it has no evidence, and in a real run only `torngatd member reset` clears it since
+    /// S1-6b), it wipes its store and member directory and restarts as a plain node; told then to
+    /// join under a new id, it becomes that member, whose copy starts (empty, from its leader).
+    /// Renamed in S1-6b fix round 1 (was `a_member_that_lost_its_store_still_leaves_and_joins_again`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_member_that_lost_its_store_still_leaves_and_joins_again() {
+    async fn a_member_that_lost_its_store_leaves_once_its_guard_allows_and_joins_again() {
         let data = tempfile::tempdir().unwrap();
         let d = data.path();
         let ca = Arc::new(Ca::generate().unwrap());

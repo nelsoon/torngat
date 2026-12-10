@@ -1337,9 +1337,10 @@ async fn one_failed_call_task_leaves_the_others() {
 /// Big review N4, changed by Q6 a (#144 S1-6b; before: a guard whose process started a margin
 /// ago, made by `Guard::open`, checked that "no working leader" counted from the replica's
 /// start): a guard whose process started long ago, following a replica that has no leader, holds
-/// the leave, at once and after the margin.
+/// the leave, at once and after the margin. Renamed in S1-6b fix round 1 (was
+/// `a_replica_started_again_counts_from_its_own_start`: nothing is counted any more).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replica_started_again_counts_from_its_own_start() {
+async fn a_replica_started_long_after_its_process_holds_the_leave_without_a_leader() {
     let (mut m, _) = alone(&[1, 2]).await;
     let long_ago = Instant::now()
         .checked_sub(Q.no_leader * 10)
@@ -1354,7 +1355,10 @@ async fn a_replica_started_again_counts_from_its_own_start() {
 
 /// The guard's "out of the committed membership" (rows 21 to 23): a controller is out when it is
 /// not a voter, a standby only when it is neither a voter nor a learner; a member the replica
-/// holds as a voter is not out.
+/// holds as a voter is not out. Changed by S1-6b fix round 1 (B1; before: out was enough, here
+/// `allows(3, true)` while 3 was a learner): out counts only for a member this replica once saw
+/// in the committed membership in the same sense (a voter for a controller, a voter or a learner
+/// for a standby), which only its removal undoes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn out_of_the_membership_is_a_voter_for_a_controller_and_a_learner_for_a_standby() {
     let (mut m, guard) = alone(&[1]).await;
@@ -1370,12 +1374,54 @@ async fn out_of_the_membership_is_a_voter_for_a_controller_and_a_learner_for_a_s
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     // The working leader is confirmed throughout: only the membership decides.
-    guard.allows(3, true).unwrap();
+    assert!(guard.allows(3, true).is_err(), "never seen as a voter");
     assert!(guard.allows(3, false).is_err(), "a learner standby");
-    guard.allows(9, false).unwrap();
-    guard.allows(9, true).unwrap();
     assert!(guard.allows(1, true).is_err(), "a voter");
     assert!(guard.allows(1, false).is_err(), "a voter");
+    s.raft()
+        .change_membership(
+            openraft::ChangeMembers::RemoveNodes(BTreeSet::from([3])),
+            false,
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while guard.allows(3, false).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "a learner taken out: no evidence"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(guard.allows(3, true).is_err(), "never seen as a voter");
+    m.stop().await;
+}
+
+/// S1-6b fix round 1 (B1): a member that its replica never saw in a committed membership (a
+/// learner replaying its log from the start sees early memberships without it) has no evidence
+/// from being out of it, however long; nor from a refusal as removed of another member's key
+/// (the replica's refusal is of its own member only).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_never_seen_in_the_membership_has_no_evidence_from_being_out() {
+    let (mut m, guard) = alone(&[1]).await;
+    let s = m.store().clone();
+    leader_of(&[&s], None).await;
+    let end = Instant::now() + Q.sample * 5;
+    while Instant::now() < end {
+        for votes in [false, true] {
+            assert!(guard.allows(9, votes).is_err(), "never seen ({votes})");
+        }
+        tokio::time::sleep(Q.sample / 2).await;
+    }
+    let watch = guard.replica.lock().unwrap().clone().unwrap();
+    watch
+        .refused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(guard.allows(9, false).is_err(), "another member's refusal");
+    assert!(matches!(
+        guard.evidence(1, true),
+        Ok(crate::kept::Evidence::Refused)
+    ));
     m.stop().await;
 }
 

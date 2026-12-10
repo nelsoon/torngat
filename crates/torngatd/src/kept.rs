@@ -12,8 +12,11 @@
 //!   that names another is refused ([`torngat_local::client::ClientError::CaChanged`]).
 //! - **The evidence that the membership ended** ([`Evidence`]), written durably before the program
 //!   tells the agent it may end it (`leave_allowed`, `left`). The wipe (`torngatd controller-wipe`)
-//!   empties the directory only with it, or with no copy at all (a membership the program never
-//!   started); the copy goes last, so that a wipe cut short is finished by the next one.
+//!   empties the directory only with it, or with no copy at all (the program never ran there) and
+//!   no store; the copy goes last, so that a wipe cut short is finished by the next one. Once
+//!   recorded, the evidence is never taken back: each kind is a fact no later state undoes.
+//! - **One update at a time** in the process ([`UPDATE`]): each reads the copy, changes it and
+//!   writes it whole under one lock, so that two never lose each other's change.
 //!
 //! Version 1, with a known answer (`the_membership_copy_known_answer`). Written whole and durably
 //! (a temp file, synced, renamed, the directory synced). It holds no secret: names, ids, the
@@ -57,9 +60,9 @@ pub(crate) struct Kept {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Evidence {
     /// Its replica, at a read behind the leader's read index, holds its record `removing` or
-    /// `removed`, or holds it out of the committed membership.
+    /// `removed`, or holds it out of the committed membership after it held it in it.
     Records,
-    /// The leader refuses it as a removed member.
+    /// The leader refuses its key as the key of a removed member.
     Refused,
     /// It answered `left` to a controller recovered alone (`torngatd recover-store`), on that
     /// controller's authenticated peer call.
@@ -129,8 +132,16 @@ impl Kept {
         Ok(Some(kept))
     }
 
-    /// Writes it in `data`, whole and durably.
+    /// Writes it in `data`, whole and durably, under [`UPDATE`].
     pub(crate) fn write(&self, data: &Path) -> Res<()> {
+        let _one = UPDATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.write_held(data)
+    }
+
+    /// [`Kept::write`] with [`UPDATE`] held by the caller.
+    fn write_held(&self, data: &Path) -> Res<()> {
         crate::private_dir(&data.join(member::MEMBER_DIR))?;
         crate::replace_private(&path(data), &serde_json::to_vec(self)?)
     }
@@ -171,46 +182,88 @@ impl Kept {
     }
 }
 
-/// Records `why` as the evidence that member `id`'s membership ended, in the copy in `data`
-/// (written durably before the caller tells the agent). Nothing to record without a copy (the
-/// wipe needs no evidence then); a copy of another member is refused.
-pub(crate) fn record_end(data: &Path, id: NodeId, why: Evidence) -> Res<()> {
-    let Some(mut kept) = Kept::read(data)? else {
+/// One update of the copy at a time in this process (S1-6b fix round 1): the program's tasks
+/// that change it (the end's record, the first leader's removal) each read it, change it and
+/// write it whole under this lock; the start's write (a `hello` taken), before any of them runs,
+/// takes it too.
+static UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Changes the copy in `data` with `change` under [`UPDATE`]: written when `change` gives one
+/// that differs from what was read. Nothing without a copy.
+fn update(data: &Path, change: impl FnOnce(&Kept) -> Res<Option<Kept>>) -> Res<()> {
+    let _one = UPDATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(kept) = Kept::read(data)? else {
         return Ok(());
     };
-    if kept.member.id != id {
-        return Err(format!(
-            "the end of member {id} is not this program's to record (member {})",
-            kept.member.id
-        )
-        .into());
+    match change(&kept)? {
+        Some(changed) if changed != kept => changed.write_held(data),
+        _ => Ok(()),
     }
-    if kept.ended.is_none() {
-        kept.ended = Some(why);
-        kept.write(data)?;
+}
+
+/// Records `why` as the evidence that member `id`'s membership ended, in the copy in `data`
+/// (written durably before the caller tells the agent). Nothing to record without a copy (the
+/// wipe needs no evidence then); a copy of another member is refused. Evidence already recorded
+/// stays as it is.
+pub(crate) fn record_end(data: &Path, id: NodeId, why: Evidence) -> Res<()> {
+    update(data, |kept| {
+        if kept.member.id != id {
+            return Err(format!(
+                "the end of member {id} is not this program's to record (member {})",
+                kept.member.id
+            )
+            .into());
+        }
+        if kept.ended.is_some() {
+            return Ok(None);
+        }
         tracing::warn!(member = id, evidence = ?why, "this membership ended: recorded");
-    }
-    Ok(())
+        Ok(Some(Kept {
+            ended: Some(why),
+            ..kept.clone()
+        }))
+    })
 }
 
 /// Removes the first leader from the copy in `data`, once member `id`'s store knows a voter (as
 /// the agent does in `node.json`): never taken again, the agent away or not.
 pub(crate) fn clear_bootstrap(data: &Path, id: NodeId) -> Res<()> {
-    match Kept::read(data)? {
-        Some(mut kept) if kept.member.id == id && kept.member.bootstrap.is_some() => {
+    update(data, |kept| {
+        Ok((kept.member.id == id).then(|| {
+            let mut kept = kept.clone();
             kept.member.bootstrap = None;
-            kept.write(data)
-        }
-        _ => Ok(()),
-    }
+            kept
+        }))
+    })
 }
 
-/// Whether the directory `data` may be emptied: with no copy (a membership the program never
-/// started), or a copy that holds the evidence of its end ([`NoEvidence`] otherwise).
+/// Whether the directory `data` may be emptied: a copy that holds the evidence of its end
+/// ([`NoEvidence`] otherwise), or no copy (the program never ran there) and no store with
+/// anything in it (a copy lost while a store stays is no evidence: refused).
 pub(crate) fn wipe_allowed(data: &Path) -> Res<()> {
     match Kept::read(data)? {
         Some(k) if k.ended.is_none() => Err(Box::new(NoEvidence(k.member.id))),
-        _ => Ok(()),
+        Some(_) => Ok(()),
+        None => {
+            let store = member::store_dir(data);
+            let empty = match std::fs::read_dir(&store) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => return Err(format!("{}: {e}", store.display()).into()),
+                Ok(mut entries) => entries.next().is_none(),
+            };
+            if empty {
+                return Ok(());
+            }
+            Err(format!(
+                "{}: a store, and no copy of its membership: this controller program has no \
+                 evidence that its membership ended, nothing is wiped. If the membership is \
+                 over for good, `torngatd member reset` clears it",
+                store.display()
+            )
+            .into())
+        }
     }
 }
 
@@ -432,5 +485,47 @@ pub(crate) mod tests {
             "the first kept"
         );
         wipe_allowed(d.path()).unwrap();
+    }
+
+    /// S1-6b fix round 1: with no copy, the wipe is refused while the store holds anything (a
+    /// copy lost beside a store is no evidence); an empty or missing store lets it go.
+    #[test]
+    fn without_a_copy_the_wipe_is_refused_beside_a_store() {
+        let d = tempfile::tempdir().unwrap();
+        let store = member::store_dir(d.path());
+        std::fs::create_dir_all(&store).unwrap();
+        wipe_allowed(d.path()).unwrap();
+        std::fs::write(store.join("cluster"), b"x").unwrap();
+        let e = wipe_allowed(d.path()).unwrap_err();
+        assert!(e.to_string().contains("no copy"), "{e}");
+        assert!(e.to_string().contains("member reset"), "{e}");
+    }
+
+    /// S1-6b fix round 1: two updates of the copy at once (the end's record and the first
+    /// leader's removal, from two tasks) both stay: neither writes over the other's change.
+    #[test]
+    fn two_updates_of_the_copy_at_once_both_stay() {
+        let d = tempfile::tempdir().unwrap();
+        let pem = ca_pem();
+        for round in 0..40 {
+            sample(&pem).write(d.path()).unwrap();
+            let both = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    both.wait();
+                    clear_bootstrap(d.path(), 5).unwrap();
+                });
+                s.spawn(|| {
+                    both.wait();
+                    record_end(d.path(), 5, Evidence::Records).unwrap();
+                });
+            });
+            let k = Kept::read(d.path()).unwrap().unwrap();
+            assert_eq!(
+                (k.member.bootstrap.is_none(), k.ended),
+                (true, Some(Evidence::Records)),
+                "round {round}: a change lost"
+            );
+        }
     }
 }

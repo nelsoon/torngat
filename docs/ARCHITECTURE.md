@@ -619,7 +619,7 @@ One executable, two programs:
   (`leave_allowed`) or answers `left`, it records its evidence in the copy: its replica's records,
   the leader's refusal of it as removed, or its answer `left`; time without a leader is no
   evidence (owner's decision Q6 a). The wipe unit empties the directory only with that record, or
-  with no copy (a membership the program never started), and removes the copy last. The member
+  with no copy and no store (the program never ran there), and removes the copy last. The member
   key is one per member id, removed with the member directory by every wipe. Still to come: the
   offline commands' halves as the controller user (S1-7).
 - A node learns its roles from the controller. The paths that run guests start only on a node

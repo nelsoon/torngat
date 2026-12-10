@@ -246,7 +246,12 @@ async fn a_connection_of_another_user_is_refused_by_its_credentials() -> Res {
 async fn a_hello_of_another_protocol_is_refused_and_the_connection_closed() -> Res {
     let fake = Fake::with(Some(membership(2, CA_A, false)));
     let r = start(fake.clone(), None)?;
-    for other in [0, 2, u32::MAX] {
+    for other in [
+        0,
+        torngat_local::PROTOCOL - 1,
+        torngat_local::PROTOCOL + 1,
+        u32::MAX,
+    ] {
         let mut c = Client::connect(&r.path, None).await?;
         let e = c
             .hello_as(other, "2027.1.0")
@@ -299,7 +304,11 @@ async fn a_key_sent_as_a_request_is_refused_before_the_agent_sees_it() -> Res {
     let fake = Fake::with(Some(membership(2, CA_A, false)));
     let r = start(fake.clone(), None)?;
     let mut s = UnixStream::connect(&r.path).await?;
-    let hello = br#"{"protocol":1,"release":"r"}"#;
+    let hello = format!(
+        r#"{{"protocol":{},"release":"r"}}"#,
+        torngat_local::PROTOCOL
+    );
+    let hello = hello.as_bytes();
     let key = r#"{"id":2,"csr":"-----BEGIN PRIVATE KEY-----\nBwgJ\n-----END PRIVATE KEY-----\n"}"#;
     let mut out = vec![b'H'];
     out.extend_from_slice(&(hello.len() as u32).to_be_bytes());

@@ -183,6 +183,28 @@ async fn an_old_membership_s_key_is_refused_as_removed_after_a_renewal() {
     c.stop_all().await;
 }
 
+/// #144 step 1, S1-6b fix round 1 (B1): a leader whose records lag (it holds the node's earlier,
+/// removed record and not yet the record the caller is a member under) refuses a key pinned for
+/// none of the node's removed records as another key, never as removed: a refusal as removed
+/// is a removal of the caller's own key, which no later record undoes, the only one its replica
+/// may keep for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lagging_leader_refuses_a_key_of_no_removed_record_as_another_key() {
+    let mut c = Cluster::new();
+    let (giver, seen) = recording();
+    let (_, other) = leader_and_controller_learner(&mut c, Some(giver)).await;
+    c.change(other, |m| {
+        m.removed = true;
+        m.spki_sha256 = "44".repeat(32);
+    });
+    refused(
+        take(&c.dialer(other), c.store(other), WAIT).await,
+        &Refusal::KeyChanged.status(),
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    c.stop_all().await;
+}
+
 /// The giver's refusal reaches the caller as it was given (the leader's checks).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_of_the_giver_reaches_the_caller() {

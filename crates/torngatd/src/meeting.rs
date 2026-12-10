@@ -11,8 +11,10 @@
 //! - [`Guard`] (the leave guard, on every member): an instruction that ends this member's
 //!   membership (a leave of its id, a join of a later id) is acted on only when its own replica
 //!   agrees (its record `removing` or `removed` at its last read behind the leader, or it is
-//!   not in its replica's committed membership: not a voter for a controller, not a voter nor a
-//!   learner for a member that does not vote), or the leader refuses it as a removed member.
+//!   no longer in its replica's committed membership after it was seen there: not a voter for a
+//!   controller, not a voter nor a learner for a member that does not vote), or the leader
+//!   refuses its key as a removed member's. Each is a fact no later state undoes, kept for good
+//!   once recorded (S1-6b, B1).
 //!   Otherwise it is refused and tried again. Since #144 step 1, S1-6b (owner's decision Q6 a,
 //!   2026-12-10), a replica without a working leader for [`Timing::no_leader`] no longer allows
 //!   it: an old standby of a forced recovery, or a voter the recovered controller never called,
@@ -128,9 +130,23 @@ pub(crate) struct Watch {
     /// The member records as the last confirmed read gave them, each with the key pinned for it
     /// ([`records_of`]).
     records: Mutex<BTreeMap<NodeId, Record>>,
-    /// Set for good once the leader refused this replica's read as a removed member's (a removed
-    /// record never comes back).
+    /// Set for good once the leader refused this replica's read as a removed member's: a key
+    /// pinned for a removed record of its node, the member's own (the gate's rule), and a removed
+    /// record never comes back.
     refused: std::sync::atomic::AtomicBool,
+    /// The members this replica has seen in its committed membership ([`Watch::see_membership`]).
+    seen: Mutex<Seen>,
+}
+
+/// The members a replica has seen in its committed membership since its watch started: as voters,
+/// and in it at all (voters and learners). Out of the membership is evidence only for a member
+/// seen in it first (#144 step 1, S1-6b, B1): a learner that replays its log from the start goes
+/// through earlier memberships that do not hold it yet, while a member id taken out never comes
+/// back (ids only grow), nor a voter taken out (only a record `removing` is demoted).
+#[derive(Debug, Default)]
+struct Seen {
+    voters: std::collections::BTreeSet<NodeId>,
+    members: std::collections::BTreeSet<NodeId>,
 }
 
 /// What a replica is now, confirmed ([`Watch::now`]).
@@ -157,12 +173,14 @@ impl Watch {
             led: Mutex::default(),
             records: Mutex::default(),
             refused: std::sync::atomic::AtomicBool::new(false),
+            seen: Mutex::default(),
         });
         let w = watch.clone();
         tokio::spawn(async move {
             let mut metrics = w.wired.store.raft().metrics();
             loop {
                 w.see_leadership();
+                w.see_membership();
                 if metrics.changed().await.is_err() {
                     return;
                 }
@@ -202,6 +220,16 @@ impl Watch {
             (_, true) => *led = Some((term, Instant::now())),
             (_, false) => *led = None,
         }
+    }
+
+    /// Notes the members of this replica's committed membership as seen ([`Seen`]).
+    fn see_membership(&self) {
+        let m = self.wired.store.raft().metrics();
+        let m = m.borrow_watched();
+        let committed = m.committed_membership_config.membership();
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.voters.extend(committed.voter_ids());
+        seen.members.extend(committed.nodes().map(|(id, _)| *id));
     }
 
     /// A read behind the leader's read index, now: a working leader if it is made, and the member
@@ -356,8 +384,8 @@ impl Guard {
 
     /// The evidence that member `id`'s membership ended, if its replica has it: its own record
     /// `removing` or `removed` at the last read behind the leader, or it is out of the committed
-    /// membership (not a voter when `votes`, in it neither as a voter nor as a learner otherwise);
-    /// or the leader refused it as a removed member. A member without a replica has none (S1-6b:
+    /// membership after it was seen in it (not a voter when `votes`, in it neither as a voter nor
+    /// as a learner otherwise; [`confirms`]); or the leader refused its key as a removed member's. A member without a replica has none (S1-6b:
     /// time without a working leader is no evidence). `Err`: why not, to be tried again.
     pub(crate) fn evidence(&self, id: NodeId, votes: bool) -> Result<Evidence, Held> {
         #[cfg(test)]
@@ -413,28 +441,28 @@ impl std::fmt::Display for Held {
 
 impl std::error::Error for Held {}
 
-/// What `w`'s replica says that member `id`'s membership is over, if it does: the leader refused
-/// it as removed ([`Evidence::Refused`]); its own record was `removing` or `removed` at the last
-/// read behind the leader's read index, or it is out of the replica's committed membership, when
-/// that has voters (`votes`: not a voter; otherwise: neither a voter nor a learner)
+/// What `w`'s replica says that member `id`'s membership is over, if it does, each a fact no later
+/// state undoes (B1: the evidence is kept for good): the leader refused this replica's own member
+/// as removed ([`Evidence::Refused`]); its own record was `removing` or `removed` at the last read
+/// behind the leader's read index, or it is out of the replica's committed membership after the
+/// replica saw it in it (`votes`: as a voter; otherwise: as a voter or a learner; [`Seen`])
 /// ([`Evidence::Records`]).
 fn confirms(w: &Watch, id: NodeId, votes: bool) -> Option<Evidence> {
-    if w.refused.load(std::sync::atomic::Ordering::SeqCst) {
+    if id == w.wired.store.id() && w.refused.load(std::sync::atomic::Ordering::SeqCst) {
         return Some(Evidence::Refused);
     }
     if w.ended(id) {
         return Some(Evidence::Records);
     }
+    w.see_membership();
+    let seen = w.seen.lock().unwrap_or_else(PoisonError::into_inner);
     let m = w.wired.store.raft().metrics();
     let m = m.borrow_watched();
     let committed = m.committed_membership_config.membership();
-    // A replica that has committed no membership yet (it knows no voter) confirms nothing.
-    committed.voter_ids().next()?;
-    let voter = committed.voter_ids().any(|v| v == id);
     let out = if votes {
-        !voter
+        seen.voters.contains(&id) && !committed.voter_ids().any(|v| v == id)
     } else {
-        !voter && committed.get_node(&id).is_none()
+        seen.members.contains(&id) && committed.get_node(&id).is_none()
     };
     out.then_some(Evidence::Records)
 }

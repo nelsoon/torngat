@@ -612,6 +612,8 @@ fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
     let d = &lost.data;
     let node_json = std::fs::read(d.join("node.json")).unwrap();
     let original = tree(&common::ctl(d).join("store"));
+    // The copy of the membership before the recovery (S1-6b): set aside with `member/`.
+    std::fs::write(common::ctl(d).join("member/membership.json"), b"{}").unwrap();
     let member_dir = tree(&common::ctl(d).join("member"));
     let member_key = std::fs::read(common::ctl(d).join("member/peer-1.key")).unwrap();
     // A copy a cut left behind, with no state file: removed and made again.
@@ -776,10 +778,21 @@ fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
         "a new history"
     );
 
+    // No copy of its membership comes back from the swap (S1-6b fix round 1): the recovered
+    // controller writes a new one at its first start, from the agent's `hello`.
+    let copy = common::ctl(d).join("member/membership.json");
+    assert!(!copy.exists(), "a copy carried over the recovery");
+
     // It runs alone and serves its API with the key given.
     let running = Running::start(d);
     let (status, body) = running.get("/v1/platform/members");
     assert_eq!(status, 200, "{body}");
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&copy).unwrap()).unwrap();
+    assert_eq!(
+        (&kept["member"]["id"], &kept["ended"]),
+        (&serde_json::json!(1), &serde_json::Value::Null),
+        "{kept}"
+    );
 }
 
 /// Row 16: run again after a recovery, the store has one voter: nothing to recover, nothing

@@ -1520,9 +1520,17 @@ fn a_reset_with_a_controller_address_forgets_the_list() {
 /// records are all removed. Its services do not start (its record is removed), so it never reads
 /// anything of the store; it holds the list of controllers its agent took while it was a
 /// controller (the other controller, `c1`). It ends its membership (`node.json` written back with
-/// an agent's role and no section), whatever its services' start made of the cluster. (Before PR
-/// 7b the leave waited for the first controller's id, which only a start of its services read:
-/// it never ended.)
+/// an agent's role and no section), whatever its services' start made of the cluster, once its
+/// leave guard allows it. (Before PR 7b the leave waited for the first controller's id, which only
+/// a start of its services read: it never ended.)
+///
+/// Changed by S1-6b fix round 1 (B1; before: its real leave guard allowed the end within 10 s).
+/// Its leave guard holds the end: removed while it was stopped, its replica knows no leader (the
+/// leader took it out of Raft meanwhile), its record is never read `removed` and the leader never
+/// refuses it, so it has no evidence (the open question Q10-2 of #144). It passed before only on
+/// "out of the committed membership as a voter", which a controller member that is still a
+/// learner always is: the false evidence B1 removes (a live one recorded it too). The end itself
+/// is then shown with an open guard, as the test of what a leave does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
     let mut r = Renewal::new().await;
@@ -1579,8 +1587,7 @@ async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
         left,
     ));
     let (opened, ..) = crate::open_member(d, &section, &cfg.name).await.unwrap();
-    // Its replica's leaders watched for the leave guard, as `run_controller` does: the leader
-    // refuses it as removed, so it has no working leader and leaves once the guard's wait is over.
+    // Its replica's leaders watched for the leave guard, as `run_controller` does.
     guard.follow(opened.wired.clone());
     let unused = SocketAddr::from(([127, 0, 0, 1], 0));
     let at = crate::Addresses {
@@ -1608,6 +1615,26 @@ async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
     let i = told(&s, &name("s2"), r.cluster).await.unwrap();
     let parsed: MemberInstruction = serde_json::from_slice(&i).unwrap();
     assert_eq!((parsed.action, parsed.id), (MemberAction::Leave, r.first));
+    tell.send_replace(Some(i.clone()));
+    let mut leave = leave;
+    let held = tokio::time::timeout(crate::meeting::Timing::QUICK.no_leader * 3, &mut leave).await;
+    assert!(held.is_err(), "ended without evidence: {held:?}");
+    let kept = crate::node_config(d).unwrap();
+    assert_eq!(
+        (kept.role, kept.member.map(|m| m.id)),
+        (Role::Controller, Some(r.first))
+    );
+    leave.abort();
+    let _ = leave.await;
+    // With an open guard (the evidence given), the leave goes on.
+    let (tell, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
+    let (_left, left) = tokio::sync::watch::channel(false);
+    let leave = tokio::spawn(member::tests::follow_as_controller(
+        d.to_path_buf(),
+        instructions,
+        crate::meeting::Guard::open(),
+        left,
+    ));
     tell.send_replace(Some(i));
     let ended = tokio::time::timeout(Duration::from_secs(10), leave).await;
     let cfg = crate::node_config(d).unwrap();

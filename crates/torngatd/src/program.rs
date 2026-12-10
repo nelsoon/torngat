@@ -23,7 +23,7 @@
 //!   records its evidence in its copy first (S1-6b), as it does its answer `left`.
 //! - `controller-wipe` ([`wipe`]), run by `torngat-controller-wipe.service` for the agent, empties
 //!   what an ended membership left in the directory, only with the program's own evidence that it
-//!   ended (or no copy: a membership it never started).
+//!   ended (or no copy, the program never ran there, and no store).
 //!
 //! What it does not do yet (S1-7): the offline commands still open its directory as root.
 
@@ -657,9 +657,9 @@ pub(crate) async fn standby_loop(
 /// `torngatd controller-wipe`: empties what a membership left in the controller's directory
 /// `data` (its store, its member directory with its member key, and the keys a leader needs): only
 /// once the agent says the node holds no membership and not the controller's role, and only with
-/// the program's own evidence that its membership ended, recorded in its copy (or no copy: a
-/// membership it never started; [`kept::wipe_allowed`]). The copy goes last, so a wipe cut short
-/// is finished by the next. A void recovery state of an ended membership is removed; a recovery
+/// the program's own evidence that its membership ended, recorded in its copy (or no copy, the
+/// program never ran there, and no store; [`kept::wipe_allowed`]). The copy goes last, so a wipe
+/// cut short is finished by the next. A void recovery state of an ended membership is removed; a recovery
 /// cut short refuses.
 pub(crate) async fn wipe(data: PathBuf, socket: PathBuf) -> Res<()> {
     refuse_root()?;
@@ -892,8 +892,10 @@ pub(crate) mod tests {
     /// The wipe empties the controller's directory (its member key with it) only when the agent
     /// says the node holds no member section and is not to run the controller's services (the
     /// check on the node's role, `node.json`, which the program cannot read), and (S1-6b, spec L3
-    /// and H3) only with the program's own evidence that the membership ended, or with no copy (a
-    /// membership the program never started). The agent's word alone wipes nothing.
+    /// and H3) only with the program's own evidence that the membership ended, or with no copy (the
+    /// program never ran there) and no store. The agent's word alone wipes nothing. Changed by
+    /// S1-6b fix round 1 (before: with no copy it wiped a directory whose store held a log): no
+    /// copy beside a store is refused, and the case that wipes with no copy has an empty store.
     #[tokio::test]
     async fn the_wipe_empties_the_directory_only_when_the_agent_says_no_membership() {
         let key = |d: &Path| crate::member_key::path(d, 5);
@@ -915,10 +917,23 @@ pub(crate) mod tests {
             assert!(args.data.join("store/log").exists() && key(&args.data).exists());
             assert!(crate::kept::path(&args.data).exists());
         }
+        // No copy beside a store: refused.
+        let dir = tempfile::tempdir().unwrap();
+        let (args, _) = against_fake(dir.path(), Some(none.clone())).await;
+        fill(&args.data, &none, None);
+        let e = wipe(args.data.clone(), args.socket)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("nothing is wiped"), "no copy: {e}");
+        assert!(args.data.join("store/log").exists() && key(&args.data).exists());
         for ended in [None, evidence] {
             let dir = tempfile::tempdir().unwrap();
             let (args, _) = against_fake(dir.path(), Some(none.clone())).await;
             fill(&args.data, &none, ended);
+            if ended.is_none() {
+                std::fs::remove_dir(args.data.join("store/log")).unwrap();
+            }
             wipe(args.data.clone(), args.socket).await.unwrap();
             for gone in ["store", "member"] {
                 assert!(!args.data.join(gone).exists(), "{gone}");
