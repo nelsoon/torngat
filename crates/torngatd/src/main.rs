@@ -47,6 +47,7 @@ mod agent_side;
 mod backup;
 mod boot;
 mod certs;
+mod kept;
 mod meeting;
 mod member;
 mod member_key;
@@ -422,18 +423,15 @@ enum Cmd {
         with_parent: bool,
     },
     /// Empties what an ended membership left in the controller program's directory (its store,
-    /// member certificates, the keys a leader needs; its member key stays), once the agent says
-    /// the node holds no membership. Run by `torngat-controller-wipe.service` for the agent.
+    /// member directory and key, the keys a leader needs), once the agent says the node holds no
+    /// membership, and only with the program's own evidence that it ended. Run by
+    /// `torngat-controller-wipe.service` for the agent.
     #[command(name = "controller-wipe", hide = true)]
     ControllerWipe {
         #[arg(long, default_value = "/var/lib/torngat-controller")]
         data: PathBuf,
         #[arg(long, default_value = torngat_local::SOCKET)]
         socket: PathBuf,
-        /// `keep` (a start, a join, the end of a controller's membership) or `remove` (the end of
-        /// a standby's).
-        #[arg(long, value_parser = ["keep", "remove"])]
-        member_key: String,
     },
     /// Write a new host image to this node's other slot, show how an update went, or cancel a
     /// staged one (root only).
@@ -1049,7 +1047,7 @@ async fn init(
     let store = open_store(&cdata, Cluster::New, torngat_members::FIRST_ID).await?;
     let setup = async {
         // Its own peer key, written durably before its pin (#144, S1-3).
-        let member_key = member_key::MemberKey::load_or_make(&cdata)?;
+        let member_key = member_key::MemberKey::load_or_make(&cdata, torngat_members::FIRST_ID)?;
         let platform_key = load_platform_key(&store, &cdata).await?;
         let code = backup::new_code(&store, &platform_key).await?;
         store
@@ -2130,6 +2128,7 @@ async fn run_controller(
             guard: guard.clone(),
             id: m.id,
             votes: true,
+            data: data.clone(),
         },
     ));
     let mut leave = tokio::spawn(answered_left(left_rx));
@@ -2144,7 +2143,12 @@ async fn run_controller(
     // The meeting rule (#234): its replica's leaders watched for the leave guard and for its
     // answer to a controller recovered alone, and the recovery record followed.
     let watch = guard.follow(opened.wired.clone());
-    let leaves = meeting::Leave::Agent(agent.clone(), reports.clone(), m.id);
+    let leaves = meeting::Leave::Agent {
+        agent: agent.clone(),
+        reports: reports.clone(),
+        id: m.id,
+        data: data.clone(),
+    };
     let meeting = meeting::OldVoter::with(watch, leaves, timing, left_tx).meeting();
     let (first_round, first_done) = tokio::sync::oneshot::channel();
     let mut lineage = tokio::spawn(meeting::lineage(
@@ -2300,8 +2304,9 @@ fn member_instructions(
 
 /// The controller program on a controller that stood down (`recover.json` phase `void`, #234
 /// 10c): its store's recovery was refused by `leader`, the leader of the controllers it replaced.
-/// It opens no store and starts no peer listener and no API: only its report to the agent (a leave
-/// is allowed once the leave guard allows it: with no replica, a minute after the start), and a
+/// It opens no store and starts no peer listener and no API: only its report to the agent (with no
+/// replica its leave guard has no evidence and allows no leave since #144 S1-6b, Q6 a: it keeps
+/// its directory until `torngatd member reset`), and a
 /// control endpoint at `control` that refuses every call as a controller that does not lead,
 /// naming `leader`: nodes go back to the old side at their next round. Its store stays as it is
 /// until `torngatd member reset`. Ends as a controller's run does.
@@ -2322,6 +2327,7 @@ async fn run_void(
             guard,
             id,
             votes: true,
+            data: data.clone(),
         },
     ));
     tracing::error!(leader = leader.id, node = %leader.node, control = ?leader.control,
@@ -2428,7 +2434,7 @@ async fn open_member(
     let m = m.clone();
     let uid = member::check_cluster(data, &m)?;
     let issuer = member::Issuer::Ca(ca.clone(), node.clone());
-    let key = member_key::MemberKey::load(data)?;
+    let key = member_key::MemberKey::load(data, m.id)?;
     let (peer_cert, peer_until) = member::peer_cert(&issuer, &key).await?;
     let wired = Arc::new(
         torngat_peer::Wired::open(
@@ -3311,11 +3317,7 @@ async fn main_async() -> Res<()> {
             })
             .await
         }
-        Cmd::ControllerWipe {
-            data,
-            socket,
-            member_key,
-        } => program::wipe(data, socket, member_key == "remove").await,
+        Cmd::ControllerWipe { data, socket } => program::wipe(data, socket).await,
     }
 }
 
@@ -3382,7 +3384,7 @@ mod tests {
         for dir in ["pki", "store", "identity", "keys"] {
             std::fs::create_dir(d.join(dir)).unwrap();
         }
-        member_key::MemberKey::load_or_make(d).unwrap();
+        member_key::MemberKey::load_or_make(d, torngat_members::FIRST_ID).unwrap();
         let e = fresh_controller(d, d).unwrap_err().to_string();
         assert!(e.contains("holds a partial setup"), "{e}");
         std::fs::remove_dir(d.join("store")).unwrap();
@@ -4986,7 +4988,7 @@ mod tests {
             program::Agent::unreachable(&d.join("agent.sock"), ca.cert_pem(), section.id).unwrap(),
         );
         let reports = program::Reports::default();
-        member_key::MemberKey::load_or_make(d).unwrap();
+        member_key::MemberKey::load_or_make(d, section.id).unwrap();
         let (opened, ..) = open_member(d, &section, &cfg.name).await.unwrap();
         let unused = SocketAddr::from(([127, 0, 0, 1], 0));
         let at = Addresses {

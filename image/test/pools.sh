@@ -4,7 +4,7 @@
 # service's sandbox. An instance boots from a volume of it (its boot disk, encrypted, handed to
 # QEMU by torngatd), with UEFI. The host also needs mtools and systemd-boot-efi.
 #
-#   SSH_KEY=KEY image/test/pools.sh IMAGE
+#   SSH_KEY=KEY CERT=FILE image/test/pools.sh IMAGE
 #
 # Same host and environment as instances.sh.
 set -euo pipefail

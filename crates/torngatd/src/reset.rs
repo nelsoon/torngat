@@ -5,7 +5,8 @@
 //! It removes the member section of `node.json` and wipes the store directory and the member
 //! directory (`store/`, `member/`, the member key included), and the keys a leader needs if the
 //! node holds them (`pki/`, `keys/platform.key`), as a node does when it is told to leave
-//! ([`member::write_section`], then [`member::wipe_all`]; a leave keeps the member key). Nothing
+//! ([`member::write_section`], then [`member::wipe`]), without the controller program's evidence that
+//! the membership ended: the operator's word is the evidence. Nothing
 //! else is touched: not the node's identity or key files, not its
 //! volumes, pools or instances. Nothing remote triggers it: it is a command an operator runs as
 //! root on the node.
@@ -180,7 +181,7 @@ pub(crate) fn reset_in(
     let list = data.join(torngat_agent::controllers::LIST_FILE);
     let forgot = controller.is_some() && crate::forget_controllers(data)?;
     member::write_section(data, &marked, None)?;
-    let mut wiped = member::wipe_all(cdata)?;
+    let mut wiped = member::wipe(cdata)?;
     if forgot {
         wiped.push(list);
     }

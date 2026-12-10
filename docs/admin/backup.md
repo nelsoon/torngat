@@ -290,8 +290,8 @@ them any more` every minute): reset each one that comes back by hand (below). A 
 is called within that time and stands down by itself:
 
 - if its own copy has no working leader, or it leads and began to lead less than a minute before the recovery or
-  after it, it leaves: it writes itself away as a plain node and deletes its copy of the store and the keys it holds
-  at its next start. One that has had no
+  after it, it answers that it left: it keeps that answer as the proof that its membership ended, writes itself away
+  as a plain node and deletes its copy of the store and the keys it holds at its next start. One that has had no
   working leader for less than a minute (an election) is asked again;
 - if it follows a working leader, it keeps going: the answer of that leader decides. The recovered controller calls
   that leader too, also one it does not know (made a controller on that side after the split), where the former
@@ -300,8 +300,10 @@ is called within that time and stands down by itself:
 - if it leads, and has led since more than a minute before the recovery, it refuses. The cluster that never lost its
   majority wins: see [A recovery refused](#a-recovery-refused).
 
-A former controller also leaves only when its own copy confirms that its membership ended, or after a minute without a
-working leader: an instruction to leave that only another controller gives is not acted on before.
+A former controller leaves on an instruction to leave only with its own proof that its membership ended: its copy of
+the store holds it as removed, the leading controller refuses it as a removed member, or it answered the recovered
+controller that it left. Time without a working leader is no proof: a former controller that the recovered controller
+does not call (or one whose copy of the store cannot start) keeps its copy until you reset it by hand (below).
 
 You may still reset one by hand before it starts: on that node, stop `torngatd` and run `torngatd member reset` (type
 `yes` when asked; on the controller you ran `torngatd init` on, add `--controller <host>:7443` with the recovered

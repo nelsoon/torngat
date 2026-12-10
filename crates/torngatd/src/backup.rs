@@ -661,7 +661,7 @@ async fn restore_with(
     let id = checked.restorable.id;
     // Its own peer key (a new one in place: the old member directory was set aside), written
     // durably before it is pinned.
-    let member_key = crate::member_key::MemberKey::load_or_make(&cdata)?;
+    let member_key = crate::member_key::MemberKey::load_or_make(&cdata, id)?;
     let store = open_store(&cdata, Cluster::New, id).await?;
     let filled = async {
         let filled = fill(

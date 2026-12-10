@@ -809,11 +809,45 @@ fn identity(spki: &str) -> NodeIdentity {
     }
 }
 
-/// The standby `s2` in `data`: its `node.json` as `node.json` is on disk now, `key`, and its peer
-/// certificates from `ca` (in place of the controller).
+/// The member keys the nodes of these tests hold, by the key their records name and the member
+/// id: what [`stand_in_pins`] pins in place of the controller's first issuance (a key per id, #144
+/// S1-6b).
+static MADE: std::sync::Mutex<BTreeMap<(String, NodeId), MemberKey>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The standby `s2` in `data`: its `node.json` as `node.json` is on disk now, and its peer
+/// certificates from `ca` (in place of the controller). Its member key, when its issuer is asked
+/// for an id (before its first start): `key`, the key its records name, for the first id it
+/// holds; a new one for each later id, as the program makes one per id. Each is noted in [`MADE`]
+/// for the leader to pin, and written again for its id when the file is not there.
 fn ctx(data: &Path, ca: &Arc<Ca>, key: &MemberKey) -> member::tests::Node {
-    key.write_to(data);
     let mut c = member::tests::ctx(data, ca);
+    let (dir, key, ca, name) = (
+        data.to_path_buf(),
+        key.clone(),
+        ca.clone(),
+        c.cfg.name.clone(),
+    );
+    Arc::get_mut(&mut c.standby).unwrap().issuer = Box::new(move |id| {
+        let mut made = MADE.lock().unwrap();
+        let named = key.spki_sha256();
+        let first = !made.keys().any(|(k, _)| *k == named);
+        let held = made
+            .entry((named, id))
+            .or_insert_with(|| {
+                if first {
+                    key.clone()
+                } else {
+                    MemberKey::generate()
+                }
+            })
+            .clone();
+        drop(made);
+        if !crate::member_key::path(&dir, id).exists() {
+            held.write_to(&dir, id);
+        }
+        member::Issuer::Ca(ca.clone(), name.clone())
+    });
     let guard =
         crate::meeting::Guard::new(tokio::time::Instant::now(), crate::meeting::Timing::QUICK);
     c.agent.guard = Arc::new(guard.clone());
@@ -1149,14 +1183,26 @@ impl NodeLoop {
 }
 
 /// What the controller's first issuance does for a standby whose certificate the CA signs here:
-/// pins its key (its record's in these tests) for each current member that has none, until it is
-/// stopped with its leader.
+/// pins its key for each current member that has none, until it is stopped with its leader: the
+/// key its node made for that id ([`MADE`]), once it made it; the key its record names for a node
+/// these tests do not run.
 async fn stand_in_pins(store: Store) {
     loop {
         if let Ok(m) = torngat_members::read(&store).await {
             for (id, r) in m.records() {
-                if r.is_current() && m.pin(id).is_none() {
-                    let _ = torngat_members::pin(&store, id, &r.spki_sha256).await;
+                if !r.is_current() || m.pin(id).is_some() {
+                    continue;
+                }
+                let pin = {
+                    let made = MADE.lock().unwrap();
+                    match made.get(&(r.spki_sha256.clone(), id)) {
+                        Some(held) => Some(held.spki_sha256()),
+                        None if made.keys().any(|(k, _)| *k == r.spki_sha256) => None,
+                        None => Some(r.spki_sha256.clone()),
+                    }
+                };
+                if let Some(pin) = pin {
+                    let _ = torngat_members::pin(&store, id, &pin).await;
                 }
             }
         }
@@ -1474,11 +1520,20 @@ fn a_reset_with_a_controller_address_forgets_the_list() {
 /// records are all removed. Its services do not start (its record is removed), so it never reads
 /// anything of the store; it holds the list of controllers its agent took while it was a
 /// controller (the other controller, `c1`). It ends its membership (`node.json` written back with
-/// an agent's role and no section), whatever its services' start made of the cluster. (Before PR
-/// 7b the leave waited for the first controller's id, which only a start of its services read:
-/// it never ended.)
+/// an agent's role and no section), whatever its services' start made of the cluster, once its
+/// leave guard allows it. (Before PR 7b the leave waited for the first controller's id, which only
+/// a start of its services read: it never ended.)
+///
+/// Changed by S1-6b fix round 1 (B1; before: its real leave guard allowed the end within 10 s).
+/// Its leave guard holds the end: removed while it was stopped, its replica knows no leader (the
+/// leader took it out of Raft meanwhile), its record is never read `removed` and the leader never
+/// refuses it, so it has no evidence (the open question Q10-2 of #144). It passed before only on
+/// "out of the committed membership as a voter", which a controller member that is still a
+/// learner always is: the false evidence B1 removes (a live one recorded it too). The end itself
+/// is then shown with an open guard, as the test of what a leave does. Renamed in fix round 3
+/// (was `a_controller_member_removed_while_stopped_leaves_once_started_again`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
+async fn a_controller_member_removed_while_stopped_is_held_without_evidence_and_leaves_with_it() {
     let mut r = Renewal::new().await;
     let s = r.leader.store().clone();
     // A controller member: the standby made one (its record), its replica following.
@@ -1533,8 +1588,7 @@ async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
         left,
     ));
     let (opened, ..) = crate::open_member(d, &section, &cfg.name).await.unwrap();
-    // Its replica's leaders watched for the leave guard, as `run_controller` does: the leader
-    // refuses it as removed, so it has no working leader and leaves once the guard's wait is over.
+    // Its replica's leaders watched for the leave guard, as `run_controller` does.
     guard.follow(opened.wired.clone());
     let unused = SocketAddr::from(([127, 0, 0, 1], 0));
     let at = crate::Addresses {
@@ -1562,6 +1616,26 @@ async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
     let i = told(&s, &name("s2"), r.cluster).await.unwrap();
     let parsed: MemberInstruction = serde_json::from_slice(&i).unwrap();
     assert_eq!((parsed.action, parsed.id), (MemberAction::Leave, r.first));
+    tell.send_replace(Some(i.clone()));
+    let mut leave = leave;
+    let held = tokio::time::timeout(crate::meeting::Timing::QUICK.no_leader * 3, &mut leave).await;
+    assert!(held.is_err(), "ended without evidence: {held:?}");
+    let kept = crate::node_config(d).unwrap();
+    assert_eq!(
+        (kept.role, kept.member.map(|m| m.id)),
+        (Role::Controller, Some(r.first))
+    );
+    leave.abort();
+    let _ = leave.await;
+    // With an open guard (the evidence given), the leave goes on.
+    let (tell, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
+    let (_left, left) = tokio::sync::watch::channel(false);
+    let leave = tokio::spawn(member::tests::follow_as_controller(
+        d.to_path_buf(),
+        instructions,
+        crate::meeting::Guard::open(),
+        left,
+    ));
     tell.send_replace(Some(i));
     let ended = tokio::time::timeout(Duration::from_secs(10), leave).await;
     let cfg = crate::node_config(d).unwrap();

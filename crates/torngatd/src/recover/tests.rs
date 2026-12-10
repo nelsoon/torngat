@@ -201,7 +201,7 @@ fn a_swap_cut_at_any_step_is_finished() {
     for steps in 0..=3 {
         let dir = made(steps);
         let d = dir.path();
-        let to = finish_swap(d, aside).unwrap();
+        let to = finish_swap(d, aside, 1).unwrap();
         assert_eq!(to, d.join("replaced").join(aside));
         assert_eq!(std::fs::read(d.join("store/log/a")).unwrap(), b"recovered");
         assert_eq!(std::fs::read(to.join("store/log/a")).unwrap(), b"original");
@@ -210,7 +210,7 @@ fn a_swap_cut_at_any_step_is_finished() {
         refuse_if_cut(d).unwrap();
         // Run again (a cut after the moves, before `recover.json` went): nothing moves.
         let done = tree(d);
-        finish_swap(d, aside).unwrap();
+        finish_swap(d, aside, 1).unwrap();
         assert_eq!(tree(d), done);
     }
     // Neither the copy nor the original set aside: refused, nothing moved.
@@ -218,14 +218,14 @@ fn a_swap_cut_at_any_step_is_finished() {
     let d = dir.path();
     std::fs::remove_dir_all(d.join("store.new")).unwrap();
     let before = tree(d);
-    assert!(finish_swap(d, aside).is_err());
+    assert!(finish_swap(d, aside, 1).is_err());
     assert_eq!(tree(d), before);
     // The directory for the original missing: refused, nothing moved.
     let dir = made(0);
     let d = dir.path();
     std::fs::remove_dir_all(d.join("replaced")).unwrap();
     let before = tree(d);
-    assert!(finish_swap(d, aside).is_err());
+    assert!(finish_swap(d, aside, 1).is_err());
     assert_eq!(tree(d), before);
 }
 /// A failure or a cut before the swap's record removes what the recovery made: the copy, the
