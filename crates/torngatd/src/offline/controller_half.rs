@@ -217,6 +217,90 @@ async fn set_admin_key(data: &Path, node: &NodeConfig, fingerprint: &str, name: 
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    /// Whether `code` prints to standard output: `print!`, `println!`, `dbg!` (`eprint!` and
+    /// `eprintln!` write to standard error) or `stdout()`.
+    fn prints(code: &str) -> Option<&str> {
+        for name in ["print!(", "println!(", "dbg!(", "stdout()"] {
+            let mut from = 0;
+            while let Some(at) = code[from..].find(name) {
+                let at = from + at;
+                let before = code[..at].chars().next_back();
+                if !before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    return Some(&code[at..(at + 60).min(code.len())]);
+                }
+                from = at + name.len();
+            }
+        }
+        None
+    }
+
+    /// `text` without its unit tests.
+    fn without_tests(text: &str) -> &str {
+        text.split("#[cfg(test)]\nmod tests").next().unwrap()
+    }
+
+    /// The body of `fn name` in `code`, up to the end of its block.
+    fn body<'a>(code: &'a str, name: &str) -> &'a str {
+        let at = code
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"));
+        let rest = &code[at..];
+        &rest[..rest.find("\n}\n").unwrap()]
+    }
+
+    /// The controller half's standard output is the protocol ([`super::wire`]): nothing on its
+    /// path writes there but its `main`, which hands it to `serve`. A scan of the modules it runs
+    /// and of the functions it calls in `main.rs` and `backup.rs` (not a proof: what those call in
+    /// other crates is not scanned, and none of them prints).
+    #[test]
+    fn the_half_s_standard_output_is_the_protocol_only() {
+        let own = without_tests(include_str!("controller_half.rs"));
+        let main_body = body(own, "main");
+        let rest = &own[own.find(main_body).unwrap() + main_body.len()..];
+        assert!(
+            main_body.contains("serve(&data, inbox, &mut std::io::stdout(), false)"),
+            "main hands its standard output to serve"
+        );
+        assert_eq!(prints(rest), None);
+        for (file, text) in [
+            ("recover.rs", include_str!("../recover.rs")),
+            ("reset.rs", include_str!("../reset.rs")),
+            ("member.rs", include_str!("../member.rs")),
+            ("kept.rs", include_str!("../kept.rs")),
+            ("member_key.rs", include_str!("../member_key.rs")),
+            ("meeting.rs", include_str!("../meeting.rs")),
+            ("replaced.rs", include_str!("../replaced.rs")),
+        ] {
+            assert_eq!(prints(without_tests(text)), None, "{file}");
+        }
+        let main = without_tests(include_str!("../main.rs"));
+        for f in [
+            "open_offline",
+            "load_platform_key",
+            "replace_admin_keys",
+            "admin_keys_from",
+            "private_dir",
+            "hold_state",
+            "check_stored_settings",
+            "leading",
+            "node_name",
+            "platform_key_path",
+            "remove_if_any",
+            "replace_private",
+        ] {
+            assert_eq!(prints(body(main, f)), None, "main.rs: {f}");
+        }
+        let backup = without_tests(include_str!("../backup.rs"));
+        for f in [
+            "new_code",
+            "role_holders_in",
+            "set_roles",
+            "without_renewal_token",
+        ] {
+            assert_eq!(prints(body(backup, f)), None, "backup.rs: {f}");
+        }
+    }
+
     /// N1: the controller half refuses to run as root before it reads anything (the first thing
     /// its command does).
     #[test]

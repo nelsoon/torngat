@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 use super::wire::{Command, Done, Found, FromHalf, Incoming, Start, ToHalf};
-use super::{Launch, Running};
+use super::{Launch, Running, clean};
 use crate::reset::Reset;
 use crate::{NodeConfig, Res, Role, member};
 
@@ -57,16 +57,16 @@ fn hear(half: &mut Running, command: &Command, answer: Answer<'_>) -> Res<Heard>
             );
         }
         match frame {
-            Incoming::Message(FromHalf::Out { line }) => println!("{line}"),
-            Incoming::Message(FromHalf::Say { text }) => eprint!("{text}"),
+            Incoming::Message(FromHalf::Out { line }) => println!("{}", clean(&line)),
+            Incoming::Message(FromHalf::Say { text }) => eprint!("{}", clean(&text)),
             Incoming::Message(FromHalf::Ask { prompt }) => {
-                eprint!("{prompt}");
+                eprint!("{}", clean(&prompt));
                 let line = answer()?;
                 half.send(&ToHalf::Answer {
                     line: line.as_str().to_owned(),
                 })?;
             }
-            Incoming::Message(FromHalf::Refused { text }) => return Err(text.into()),
+            Incoming::Message(FromHalf::Refused { text }) => return Err(clean(&text).into()),
             Incoming::Message(FromHalf::Found(f)) => return Ok(Heard::Found(f)),
             Incoming::Message(FromHalf::Done(d)) => return Ok(Heard::Done(d)),
             Incoming::MadeCode(c) => return Ok(Heard::Code(c)),
@@ -90,6 +90,11 @@ fn found(half: &mut Running, command: &Command) -> Res<Found> {
     }
 }
 
+/// A path the controller half named, as shown to the operator ([`clean`]).
+fn shown(p: &Path) -> String {
+    clean(&p.display().to_string())
+}
+
 /// A command that asks nothing.
 fn unasked() -> Res<Zeroizing<String>> {
     Err("the controller half asked a question this command does not ask".into())
@@ -105,8 +110,23 @@ fn controller_node(data: &Path) -> Res<NodeConfig> {
 }
 
 /// `torngatd new-recovery-code`: a new recovery code, made by the controller half in the store of
-/// this stopped controller, printed here.
+/// this stopped controller, printed here. The half sends the code once the store holds it and is
+/// stopped: it is printed as soon as it comes, and the half's `done` that follows only confirms
+/// (a half that ends before it still leaves the code printed, the one now in force).
 pub(crate) fn new_recovery_code(data: &Path, launch: &Launch) -> Res<()> {
+    new_code_shown(data, launch, |code| {
+        crate::backup::print_code(code)?;
+        println!("Backups made before still need the old code.");
+        Ok(())
+    })
+}
+
+/// [`new_recovery_code`], the code shown by `show`.
+fn new_code_shown(
+    data: &Path,
+    launch: &Launch,
+    show: impl FnOnce(&torngat_keys::RecoveryCode) -> Res<()>,
+) -> Res<()> {
     let _held = crate::hold_state(data)?;
     let command = Command::NewRecoveryCode;
     let mut half = launch.start(Start::new(command.clone(), controller_node(data)?, None))?;
@@ -114,11 +134,19 @@ pub(crate) fn new_recovery_code(data: &Path, launch: &Launch) -> Res<()> {
         Heard::Code(c) => c,
         _ => return Err("the controller half made no recovery code".into()),
     };
-    done(&mut half, &command, &mut unasked)?;
-    half.finish();
-    crate::backup::print_code(&code.0)?;
-    println!("Backups made before still need the old code.");
-    Ok(())
+    show(&code.0)?;
+    drop(code);
+    match done(&mut half, &command, &mut unasked) {
+        Ok(_) => {
+            half.finish();
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "the recovery code above is the new one, registered in the store; the controller \
+             half then ended without its last word ({e})"
+        )
+        .into()),
+    }
 }
 
 /// `torngatd set-admin-key`: this stopped controller's administrator keys replaced by
@@ -157,11 +185,16 @@ pub(crate) fn recover_store(data: &Path, command: Command, launch: &Launch) -> R
                 .into(),
         );
     }
-    // A recovery checks the cluster CA it holds against the node's own.
+    // A recovery checks the cluster CA it holds against the node's own; the half requires it
+    // only there (a swap cut short is finished without it).
     let ca = match &command {
         Command::RecoverStore { show: false, .. } => {
             let file = data.join("identity").join("ca.pem");
-            Some(std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?)
+            match std::fs::read_to_string(&file) {
+                Ok(ca) => Some(ca),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{}: {e}", file.display()).into()),
+            }
         }
         _ => None,
     };
@@ -216,9 +249,11 @@ pub(crate) fn reset(
     let void = found
         .void_control
         .as_deref()
-        .map(controller_address)
-        .transpose()
-        .map_err(|_| "the controller half named a leader that is not an address: refused")?;
+        .map(|v| match controller_address(v) {
+            Ok(a) if clean(&a) == a => Ok(a),
+            _ => Err("the controller half named a leader that is not an address: refused"),
+        })
+        .transpose()?;
     let dials = match cfg.role {
         Role::Agent => None,
         // Given, or the one it had, or, for one that stood down, the leader that refused its
@@ -318,7 +353,7 @@ pub(crate) fn reset_replaced(
     let found = found(&mut half, &command)?;
     eprintln!("Copies of old stores set aside by a restore (they hold wrapped keys):");
     for p in &found.replaced {
-        eprintln!("    {}", p.display());
+        eprintln!("    {}", shown(p));
     }
     eprint!("Delete them for good? Type yes: ");
     if answer()?.trim() != "yes" {
@@ -339,7 +374,7 @@ pub(crate) fn reset_cmd(
 ) -> Res<()> {
     if replaced {
         for p in reset_replaced(data, &mut crate::read_line, launch)? {
-            println!("Deleted {}.", p.display());
+            println!("Deleted {}.", shown(&p));
         }
         return Ok(());
     }
@@ -350,7 +385,7 @@ pub(crate) fn reset_cmd(
         );
     }
     for d in &r.wiped {
-        println!("Removed {}.", d.display());
+        println!("Removed {}.", shown(d));
     }
     if let Some(c) = &r.dials {
         println!("This node is a plain node now; its agent dials the controller at {c}.");
@@ -359,7 +394,7 @@ pub(crate) fn reset_cmd(
         println!(
             "Left as it is: {}, a copy of an old store set aside by a restore (`torngatd member \
              reset --replaced` deletes it).",
-            p.display()
+            shown(p)
         );
     }
     println!(

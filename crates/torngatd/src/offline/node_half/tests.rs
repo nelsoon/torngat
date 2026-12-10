@@ -228,28 +228,30 @@ fn the_node_half_checks_what_the_controller_half_hands_it() {
     );
     let d = dirs(&cfg);
     let json = std::fs::read(d.node.join("node.json")).unwrap();
-    let hostile = fake(|i, o| {
-        wire::send(
-            o,
-            &FromHalf::Found(Found {
-                dirs: true,
-                void_control: Some("/etc/x".into()),
-                replaced: vec![],
-            }),
+    for leader in ["/etc/x", "h\u{1b}]0;x\u{7}:7443"] {
+        let hostile = fake(move |i, o| {
+            wire::send(
+                o,
+                &FromHalf::Found(Found {
+                    dirs: true,
+                    void_control: Some(leader.into()),
+                    replaced: vec![],
+                }),
+            )
+            .unwrap();
+            let _ = wire::read::<ToHalf>(i);
+        });
+        let e = reset(
+            &d.node,
+            None,
+            &mut || Ok(Zeroizing::new("yes".into())),
+            &hostile,
         )
-        .unwrap();
-        let _ = wire::read::<ToHalf>(i);
-    });
-    let e = reset(
-        &d.node,
-        None,
-        &mut || Ok(Zeroizing::new("yes".into())),
-        &hostile,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(e.contains("not an address"), "{e}");
-    assert_eq!(std::fs::read(d.node.join("node.json")).unwrap(), json);
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("not an address"), "{leader:?}: {e}");
+        assert_eq!(std::fs::read(d.node.join("node.json")).unwrap(), json);
+    }
 
     let garbage = fake(|_, o| {
         o.write_all(b"c\x00\x00\x00\x03abc").unwrap();
@@ -265,6 +267,30 @@ fn the_node_half_checks_what_the_controller_half_hands_it() {
         .unwrap_err()
         .to_string();
     assert_eq!(e, "x");
+}
+
+/// O4 (S1-7a's part): the controller half sends the code once the store holds it; a half that
+/// then ends without its `done` still leaves the code shown, the one now in force, and the
+/// command says that the half ended after it.
+#[test]
+fn a_code_sent_is_shown_even_if_the_half_then_ends() {
+    let d = dirs(&node(
+        Role::Controller,
+        Some(section(1, MemberKind::Controller)),
+        None,
+    ));
+    let made = torngat_keys::RecoveryCode::generate().unwrap();
+    let sent = made.encode().unwrap();
+    let dies = fake(move |_, o| wire::send_code(o, &made).unwrap());
+    let mut shown = None;
+    let e = new_code_shown(&d.node, &dies, |c| {
+        shown = Some(c.encode()?);
+        Ok(())
+    })
+    .unwrap_err()
+    .to_string();
+    assert_eq!(shown.as_deref(), Some(&*sent), "the code was not shown");
+    assert!(e.contains("the recovery code above is the new one"), "{e}");
 }
 
 /// O3: a reset cut between its halves (`node.json` written, the controller half ended before

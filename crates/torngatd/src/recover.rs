@@ -882,7 +882,7 @@ async fn show(data: &Path, m: &member::MemberConfig, talk: &mut dyn Talk) -> Res
 /// `torngatd recover-store`'s controller half: the recovery of the stopped controller whose
 /// directory is `data` (held by the caller) and whose `node.json` is `cfg` (see the module), its
 /// prompt and confirmation through `talk`; `asked` `None` is `--show`. `own_ca`: the node's
-/// `identity/ca.pem`, which a recovery checks the CA of `pki/` against.
+/// `identity/ca.pem`, which a recovery checks the CA of `pki/` against (required there only).
 pub(crate) async fn recover_with(
     data: &Path,
     cfg: &NodeConfig,
@@ -896,7 +896,6 @@ pub(crate) async fn recover_with(
     let Some(asked) = asked else {
         return show(data, &m, talk).await;
     };
-    let own_ca = own_ca.ok_or("the node's CA (identity/ca.pem) was not given")?;
     match read_state(data, &m)? {
         Some(State::Swap { aside, forced, .. }) => {
             let to = finish_swap(data, &aside, m.id)?;
@@ -931,6 +930,11 @@ pub(crate) async fn recover_with(
         }
         None => {}
     }
+    // Only a recovery checks the node's CA (a swap cut short is finished without it).
+    let own_ca = own_ca.ok_or(
+        "the node's CA (identity/ca.pem) is missing: a recovery checks this controller's CA \
+         against it",
+    )?;
     member::check_cluster(data, &m)?;
     let copy = copy_store(data)?;
     match recover_copy(own_ca, data, cfg, &m, &asked, talk, &copy).await {

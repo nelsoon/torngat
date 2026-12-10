@@ -2,17 +2,19 @@
 //! `recover-store` (and its `--show`), `member reset` (and its `--replaced`). `init` and `restore`
 //! still run in one process as root (S1-7b).
 //!
-//! - The process the operator starts, as root, is the **node half** ([`node_half`]): it holds the
-//!   terminal, the node's directory (`/var/lib/torngat`, its lock and `node.json`), and opens
-//!   nothing under the controller's directory (a scan of its source:
+//! - The process the operator starts, as root, is the **node half** ([`node_half`]): it alone has
+//!   the terminal; it holds the node's directory (`/var/lib/torngat`, its lock and `node.json`),
+//!   and opens nothing under the controller's directory (a scan of its source:
 //!   `the_node_half_names_nothing_of_the_controller`).
 //! - What the command does in the controller's directory is done by the **controller half**
 //!   ([`controller_half`], `torngatd controller-half`), as the controller's user. On a node it is
 //!   a transient unit (`systemd-run --pipe`) with the controller unit's user, sandbox and
 //!   `StateDirectory=` ([`HALF_UNIT`], held equal to `torngat-controller.service` by a test): no
 //!   root process opens that directory, and nothing written there is root's. It has no terminal
-//!   and no environment but systemd's; its standard error is the command's (the operator's
-//!   terminal).
+//!   and no environment but systemd's: its three standard streams are pipes of the node half
+//!   (`--pipe` hands the unit the caller's), and its standard error (its log) is copied by the
+//!   node half to its own, without control characters ([`clean`]), as is all the text it shows
+//!   for the half.
 //! - They talk over the controller half's standard input and output ([`wire`]); every question to
 //!   the operator is asked by the node half. The half ends at once when its input closes (the node
 //!   half gone): as if killed, a state the commands' cut tests already cover.
@@ -266,9 +268,36 @@ fn refuse_while_running(proc: &Path, uid: u32) -> Res<()> {
     .into())
 }
 
+/// `text` from the controller half, as the node half shows it: without control characters but
+/// the newline and the tab, so that nothing the half writes moves the cursor, sets the terminal's
+/// title or sends it a sequence that answers back.
+pub(crate) fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+/// Copies the controller half's standard error (`from`, a pipe) to `to`, line by line,
+/// [`clean`]ed, until it closes.
+fn copy_clean(from: impl Read, mut to: impl Write) {
+    let mut from = std::io::BufReader::new(from);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match std::io::BufRead::read_until(&mut from, b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                let _ = to.write_all(clean(&String::from_utf8_lossy(&line)).as_bytes());
+                let _ = to.flush();
+            }
+        }
+    }
+}
+
 /// How a started controller half ends.
 enum End {
-    Process(std::process::Child),
+    /// A process, and the thread that copies its standard error.
+    Process(std::process::Child, Option<std::thread::JoinHandle<()>>),
     #[cfg(test)]
     Thread(Option<std::thread::JoinHandle<()>>),
 }
@@ -282,20 +311,24 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    /// Starts `c` with three pipes: its standard error is never the operator's terminal, only
+    /// copied to it, [`clean`]ed (`copy_clean`).
     fn spawn(mut c: std::process::Command) -> Res<Self> {
         let mut p = c
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot start the controller half ({e})"))?;
-        let (Some(to), Some(from)) = (p.stdin.take(), p.stdout.take()) else {
+        let (Some(to), Some(from), Some(said)) = (p.stdin.take(), p.stdout.take(), p.stderr.take())
+        else {
             return Err("the controller half has no pipes".into());
         };
+        let copier = std::thread::spawn(move || copy_clean(said, std::io::stderr()));
         Ok(Self {
             to: Some(Box::new(to)),
             from: Box::new(from),
-            end: End::Process(p),
+            end: End::Process(p, Some(copier)),
         })
     }
 
@@ -321,10 +354,17 @@ impl Running {
     fn wait(&mut self) -> String {
         self.to = None;
         match &mut self.end {
-            End::Process(p) => match p.wait() {
-                Ok(s) => s.to_string(),
-                Err(e) => e.to_string(),
-            },
+            End::Process(p, copier) => {
+                let status = match p.wait() {
+                    Ok(s) => s.to_string(),
+                    Err(e) => e.to_string(),
+                };
+                // Everything it wrote is shown before what this half says next.
+                if let Some(c) = copier.take() {
+                    let _ = c.join();
+                }
+                status
+            }
             #[cfg(test)]
             End::Thread(t) => {
                 if let Some(t) = t.take() {
@@ -429,6 +469,17 @@ mod tests {
             panic!("not the child form");
         };
         assert_eq!(data, Path::new("/tmp/n-controller"));
+    }
+
+    /// What the half writes on its standard error, and the text the node half shows for it, lose
+    /// their control characters (escape sequences, carriage returns, bells) but newlines and tabs.
+    #[test]
+    fn what_the_half_shows_has_no_control_characters() {
+        let said = "a\u{1b}]0;title\u{7}b\r\tc\u{9b}2J\n\u{1b}[31mred\n";
+        assert_eq!(clean(said), "a]0;titleb\tc2J\n[31mred\n");
+        let mut copied = Vec::new();
+        copy_clean(said.as_bytes(), &mut copied);
+        assert_eq!(String::from_utf8(copied).unwrap(), clean(said));
     }
 
     /// V3: a base image without the controller's user is refused, naming the host image.
