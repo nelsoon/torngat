@@ -171,7 +171,7 @@ findings as advisory and back them with deterministic checks.
   and `cargo test` on touched crates (agent can't finish while red).
 
 ### Review (PR gates — required checks)
-1. Existing `ci.yml`: build, test, clippy, `cargo deny` (deterministic, blocking).
+1. Existing `ci.yml`: shell tests, fmt, clippy, tests, `cargo deny` (deterministic, blocking; see "CI jobs" below).
 2. Add deterministic security: `cargo audit`, `gitleaks` (secrets),
    CodeQL or `semgrep` for Rust, `zizmor` for workflow files.
 3. **Risk review workflow** (claude-code-action): scores the diff with the
@@ -246,12 +246,38 @@ findings as advisory and back them with deterministic checks.
 | OpenSSF Scorecard analysis (weekly, on pushes to main and on branch-protection changes); the Binary-Artifacts alerts for the signed `.efi` files in `crates/hostupdate/tests/vectors-add-only/` and `crates/boottrust/tests/fixtures/` are annotated as test data (an explanation shown beside the result; it does not change the score) | `.github/workflows/scorecard.yml`, `scorecard.yml` |
 | Owner review on harness, crypto, tests, API | `.github/CODEOWNERS` |
 
-CI build cache: the `check` job of `ci.yml` keeps the cargo registry index and downloaded crates,
+CI jobs: `ci.yml` runs five jobs in parallel or in sequence, and `deny` beside them.
+`scripts` (the shell test scripts and `cargo fmt --check`; no cache, no apt, no nextest), `lint`
+(clippy twice and the doc tests) and `test` (cargo-nextest in three partitions) run at once. `test`
+is a matrix over `shard` 1, 2 and 3 with `fail-fast: false`, and each shard runs
+`cargo nextest run --workspace --all-features --locked --partition hash:<shard>/3`: a test's
+partition depends on its name only, so every test runs in exactly one shard, with no filter, and one
+shard is run locally with the same flag. Each shard restores the same cache entry and builds what
+changed. `lint`, `test` and `save` share one prefix, from the checkout to `scripts/ci-mtimes.sh
+restore`, written out in each job (YAML anchors are not used: not confirmed for Actions);
+`scripts/test-ci-workflow.sh` compares the three copies. `save` is described under "CI build cache".
+`check` is the required check, with the name the ruleset has always had: it runs with `if:
+always()`, takes the results of `scripts`, `lint` and `test` through `env`, and fails unless there
+is at least one and every one is `success`; a failed, cancelled or skipped job fails it (a skipped
+required job would otherwise count as passed). `deny` is not part of `check`. A new push to a pull
+request cancels that pull request's older run (`concurrency`: the group is the pull request number,
+else the run id, and only a pull request run is cancelled), so a run on `main` or the weekly run is
+never cancelled. `scripts/ci-local.sh` runs the same commands one after the other, with no
+partition, and `scripts/test-ci-workflow.sh` checks that each command of `ci-local.sh` is run once
+by `scripts`, `lint` or `test`. The tests that this script and the partitions' arithmetic cannot
+show are read once from a real run: the three `Summary` lines add up to the number of tests in
+`cargo nextest list`. `docs/SECURITY-NOTES.md`, "Required check", holds the rules.
+
+CI build cache: the jobs `lint`, `test` and `save` of `ci.yml` keep the cargo registry index and downloaded crates,
 the cargo git checkouts and `target/` in a cache (`actions/cache/restore` and `actions/cache/save`,
 GitHub's own, both pinned to one commit SHA). Every run restores, except the weekly one; only a run
 on `main` saves. A pull request reads the cache and writes none, so nothing a pull request built is
-read by another run. The `save` step is the last step of the job: a run whose job failed saves
-nothing, and it has no `always()`. The key is `v2-<runner OS>-<architecture>-<hash of the system
+read by another run. Only the job `save` writes the cache and the manifest: it `needs` `scripts`,
+`lint` and `test`, so it runs only when all of them succeeded, and then restores the same entry,
+builds everything again (clippy twice, the test programs with `--no-run`), prints the sizes, runs
+`ci-mtimes.sh save` and saves, in that order. The save step is its last step and has no `always()`:
+a run in which any job failed saves nothing. The entry appears a few minutes after `check` is green,
+and a pull request run in between restores the one before it, which the mtimes handle. The key is `v2-<runner OS>-<architecture>-<hash of the system
 package versions>-<hash of the toolchain>-<hash of every Cargo.lock>-<commit>`; the lock hash is
 taken in an early step, before `target/` is restored, and used by the restore and the save alike.
 The system packages are the ones the build compiles or links with (`libtss2-dev`, the compiler
@@ -266,8 +292,8 @@ objects, which shows as a link error, and the weekly cold run (below) bounds it.
 the key so that every run on `main` saves its own entry; a restore takes the newest entry by prefix.
 A pull request falls back to the newest entry of any lock file; `main` only to an entry of its own
 lock file, so it builds cold once after a lock change and saves a clean entry instead of one grown
-on an older one. On Mondays a scheduled run builds `main` without restoring anything and saves under
-a name of its own (`cold-<run id>` in place of the commit), so its entry is new and the newest by
+on an older one. On Mondays a scheduled run builds `main` without restoring anything (every job builds cold, then
+`save` builds cold again) and saves under a name of its own (`cold-<run id>` in place of the commit), so its entry is new and the newest by
 prefix, and the next restore starts from it. A failure the cache was hiding, and any growth, show
 within a week. If the weekly run fails it saves nothing, and later runs keep restoring the older
 entry until `main` is fixed: a red scheduled run on `main` must be acted on. The software TPM's test
