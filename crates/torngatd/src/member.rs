@@ -46,8 +46,9 @@ use crate::{NodeConfig, Res, Role};
 /// The format version of `node.json`'s member section.
 pub(crate) const VERSION: u32 = 1;
 
-/// Where a non-voting member keeps its peer certificate (chain, PEM): its member certificates,
-/// wiped with its store; and its member key ([`crate::member_key`]), which stays.
+/// Where a member keeps its peer certificate (chain, PEM), its member key
+/// ([`crate::member_key`]) and the controller program's own copy of its membership
+/// ([`crate::kept`]): wiped with its store.
 pub(crate) const MEMBER_DIR: &str = "member";
 const PEER_FILE: &str = "peer.pem";
 
@@ -608,7 +609,7 @@ impl Standby {
             .ok_or("node.json: a member section without a peer address")?;
         // Made at its first start, before its first request: a member without one was not
         // joined by this release.
-        let key = MemberKey::load(data)?;
+        let key = MemberKey::load(data, m.id)?;
         let (cert, until) = peer_cert(&issuer, &key).await?;
         let wired = Arc::new(
             torngat_peer::Wired::open(
@@ -639,7 +640,7 @@ impl Standby {
         let knows = torngat_peer::knows_voters(&wired.store).await;
         let bootstrap = match (knows, &m.bootstrap) {
             (Ok(true), Some(_)) => {
-                ctx.reports.voters_known(m.id);
+                ctx.reports.voters_known(data, m.id);
                 None
             }
             (Ok(true), None) => None,
@@ -661,7 +662,8 @@ impl Standby {
         };
         if bootstrap.is_some() {
             // The latch: once the store knows a voter, the leader named is never taken again.
-            let (store, reports, id) = (wired.store.clone(), ctx.reports.clone(), m.id);
+            let (store, reports, id, data) =
+                (wired.store.clone(), ctx.reports.clone(), m.id, data.clone());
             tokio::spawn(async move {
                 let first = store
                     .raft()
@@ -669,7 +671,7 @@ impl Standby {
                     .metrics(torngat_peer::wired::has_voters, "first data")
                     .await;
                 if first.is_ok() {
-                    reports.voters_known(id);
+                    reports.voters_known(&data, id);
                 }
             });
         }
@@ -725,7 +727,7 @@ impl Standby {
 /// begins again, with the same key (the leader may have pinned it already).
 pub(crate) async fn first_start(data: &Path, issuer: &Issuer, m: &MemberConfig) -> Res<()> {
     let uid = m.uid()?;
-    let key = MemberKey::load_or_make(data)?;
+    let key = MemberKey::load_or_make(data, m.id)?;
     issuer.issue(&key).await?;
     let dir = store_dir(data);
     crate::private_dir(&dir)?;
@@ -759,29 +761,22 @@ pub(crate) fn member_dirs(data: &Path) -> [PathBuf; 2] {
     [store_dir(data), data.join(MEMBER_DIR)]
 }
 
-/// Removes this node's store and member certificates (its membership is gone, or was never
-/// complete), and the keys a leader needs if it was given them as a controller member; its member
-/// key stays ([`crate::member_key`]: a join cut short, before or after `run` starts again, asks
-/// again with the key the leader may have pinned for its id). Its section must be gone from
-/// `node.json` first, and its store stopped. Refused on a node whose `node.json` on disk gives it
-/// the controller's role (the first controller, a voter, a controller member that runs the
-/// controller's services): its store and keys are the cluster's,
-/// and it leaves by writing its role away first (a voter's leave, [`act_as_controller`]; the reset
-/// of a former controller, [`crate::reset`]). The directories and files it removed.
+/// Removes everything of this node's membership (it is gone, or was never complete): the keys a
+/// leader needs if it was given them as a controller member, its store, then its member
+/// directory, its member key with it (a key serves one member id, [`crate::member_key`]), and the
+/// controller program's own copy of its membership last ([`crate::kept`]: it holds the evidence
+/// that let the wipe begin, so a wipe cut short is finished by the next one). Its section must be
+/// gone from `node.json` first, and its store stopped. Refused on a node whose `node.json` on
+/// disk gives it the controller's role (the first controller, a voter, a controller member that
+/// runs the controller's services): its store and keys are the cluster's, and it leaves by
+/// writing its role away first (a voter's leave, [`act_as_controller`]; the reset of a former
+/// controller, [`crate::reset`]). The directories and files it removed.
 ///
 /// In the controller's own directory (#144 step 1, S1-6) there is no `node.json`: the wipe
 /// program (`torngatd controller-wipe`) asks the agent first, and refuses while the node holds a
-/// membership or the controller's role ([`crate::program::wipe`]).
+/// membership or the controller's role, or without the program's own evidence that the
+/// membership ended ([`crate::program::wipe`]).
 pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
-    wipe_keeping(data, true)
-}
-
-/// [`wipe`], the member key too: `torngatd member reset` clears everything of the membership.
-pub(crate) fn wipe_all(data: &Path) -> Res<Vec<PathBuf>> {
-    wipe_keeping(data, false)
-}
-
-fn wipe_keeping(data: &Path, keep_key: bool) -> Res<Vec<PathBuf>> {
     if role_on_disk(data)? == Some(Role::Controller) {
         return Err(
             "node.json gives this node the controller's role: its store and keys are not \
@@ -794,39 +789,42 @@ fn wipe_keeping(data: &Path, keep_key: bool) -> Res<Vec<PathBuf>> {
     for p in &removed {
         tracing::warn!(path = %p.display(), "removed (no longer a member)");
     }
-    let kept = crate::member_key::path(data);
-    let member = data.join(MEMBER_DIR);
-    if keep_key && kept.exists() {
-        // Everything of the member directory but the key.
-        for entry in std::fs::read_dir(&member).map_err(|e| format!("{}: {e}", member.display()))? {
-            let p = entry?.path();
-            if p == kept {
-                continue;
-            }
-            let gone = if p.is_dir() {
-                std::fs::remove_dir_all(&p)
-            } else {
-                std::fs::remove_file(&p)
-            };
-            gone.map_err(|e| format!("{}: {e}", p.display()))?;
-            tracing::warn!(path = %p.display(), "removed (no longer a member)");
-            removed.extend([p]);
-        }
+    let [store, member] = member_dirs(data);
+    remove_dir(&store, &mut removed)?;
+    // Inside the member directory, all but the program's copy: the copy goes with the directory,
+    // last.
+    let copy = crate::kept::path(data);
+    let inside = match std::fs::read_dir(&member) {
+        Ok(entries) => entries
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|e| format!("{}: {e}", member.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("{}: {e}", member.display()).into()),
+    };
+    for p in inside.into_iter().filter(|p| *p != copy) {
+        let gone = if p.is_dir() {
+            std::fs::remove_dir_all(&p)
+        } else {
+            std::fs::remove_file(&p)
+        };
+        gone.map_err(|e| format!("{}: {e}", p.display()))?;
     }
-    for dir in member_dirs(data)
-        .into_iter()
-        .filter(|d| !(keep_key && *d == member && kept.exists()))
-    {
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => {
-                tracing::warn!(dir = %dir.display(), "removed (no longer a member)");
-                removed.extend([dir]);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", dir.display()).into()),
-        }
-    }
+    remove_dir(&member, &mut removed)?;
     Ok(removed)
+}
+
+/// Removes the directory `dir` whole, if it is there (noted in `removed`).
+fn remove_dir(dir: &Path, removed: &mut Vec<PathBuf>) -> Res<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => {
+            tracing::warn!(dir = %dir.display(), "removed (no longer a member)");
+            removed.extend([dir.to_path_buf()]);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", dir.display()).into()),
+    }
 }
 
 /// The role `node.json` gives this node on disk now (`None`: there is no `node.json`).
@@ -1378,8 +1376,8 @@ pub(crate) mod tests {
         Ok(o)
     }
 
-    /// What a node does to become member `m`: the directory emptied (its member key kept), the
-    /// section written, then the program's first start's files.
+    /// What a node does to become member `m`: the directory emptied, the section written, then
+    /// the program's first start's files.
     async fn joins(c: &Node, m: &MemberConfig) -> Res<()> {
         wipe(&c.data)?;
         join(&c.agent, m.clone())?;
@@ -1405,7 +1403,7 @@ pub(crate) mod tests {
         if let Some(s) = standby {
             s.stop().await?;
         }
-        wipe_all(data).map(drop)
+        wipe(data).map(drop)
     }
 
     /// The controller program's standby, in this process ([`crate::agent_side::Program`]): started
@@ -1470,14 +1468,8 @@ pub(crate) mod tests {
             })
         }
 
-        fn wipe(&self, key: crate::agent_side::MemberKey) -> crate::agent_side::Pending<'_> {
-            Box::pin(async move {
-                match key {
-                    crate::agent_side::MemberKey::Keep => wipe(&self.node.data),
-                    crate::agent_side::MemberKey::Remove => wipe_all(&self.node.data),
-                }
-                .map(drop)
-            })
+        fn wipe(&self) -> crate::agent_side::Pending<'_> {
+            Box::pin(async move { wipe(&self.node.data).map(drop) })
         }
     }
 
@@ -1510,7 +1502,7 @@ pub(crate) mod tests {
         fn stop(&self) -> crate::agent_side::Pending<'_> {
             Box::pin(async { Ok(()) })
         }
-        fn wipe(&self, _: crate::agent_side::MemberKey) -> crate::agent_side::Pending<'_> {
+        fn wipe(&self) -> crate::agent_side::Pending<'_> {
             Box::pin(async { Ok(()) })
         }
     }
@@ -1579,7 +1571,7 @@ pub(crate) mod tests {
         crate::private_dir(&dir).unwrap();
         uid(1).create(&dir).unwrap();
         crate::private_dir(&data.join(MEMBER_DIR)).unwrap();
-        MemberKey::load_or_make(data).unwrap();
+        MemberKey::load_or_make(data, id).unwrap();
     }
 
     fn plain(data: &Path) {
@@ -2017,7 +2009,7 @@ pub(crate) mod tests {
         let ca = Ca::generate().unwrap();
         let node_key = torngat_pki::ca::node_key().unwrap();
         let node_key = torngat_agent::NodeKey::File(node_key.serialize_pem().into_bytes());
-        let key = MemberKey::load_or_make(d).unwrap();
+        let key = MemberKey::load_or_make(d, 2).unwrap();
         let s2 = Name::new("s2").unwrap();
         let unreachable =
             crate::program::Agent::unreachable(&d.join("agent.sock"), ca.cert_pem(), 2).unwrap();
@@ -2056,36 +2048,44 @@ pub(crate) mod tests {
         assert!(e.contains("for node s3, not s2"), "{e}");
     }
 
-    /// #144 S1-3, J2: a join cut short after its CSR left (the leader may have pinned its key)
-    /// asks again with the same member key: the wipe of a store left without a section at the next
-    /// start, and the wipe at the start of the next join, keep it. A standby's leave removes it,
-    /// and so does `member reset` ([`wipe_all`]).
+    /// #144 S1-3, J2: a first start cut short after its CSR left (the leader may have pinned its
+    /// key) asks again with the same member key: nothing removes it while its section is the
+    /// node's. S1-6b: the key is member 5's alone; a later membership of the node (member 6) makes
+    /// another, and every wipe removes the member directory, the key with it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_first_certificate_cut_short_is_asked_again_for_the_same_key() {
         let data = tempfile::tempdir().unwrap();
         let d = data.path();
         let ca = Arc::new(Ca::generate().unwrap());
         plain(d);
-        // What the cut join left: its member key, made before its request, and a store directory
-        // without a section, wiped at the next start.
-        let first = MemberKey::load_or_make(d).unwrap().spki_sha256();
-        crate::private_dir(&store_dir(d)).unwrap();
-        wipe(d).unwrap();
-        assert!(!store_dir(d).exists());
         let c = ctx(d, &ca);
-        assert!(matches!(
-            act(&c, &told(5, MemberAction::Join)).await.unwrap(),
-            Outcome::Joins(_)
-        ));
-        assert_eq!(MemberKey::load(d).unwrap().spki_sha256(), first);
+        // The join: its section written, then its first start, cut after its request left (its
+        // key made, no store directory yet).
+        let Outcome::Joins(m) = super::act(&c.agent, &told(5, MemberAction::Join)).unwrap() else {
+            panic!("not a join");
+        };
+        join(&c.agent, (*m).clone()).unwrap();
+        let first = MemberKey::load_or_make(d, 5).unwrap().spki_sha256();
+        assert!(!store_dir(d).exists());
+        // Started again: the same key asks, and the first start completes.
+        first_start(d, &(c.standby.issuer)(5), &m).await.unwrap();
+        assert_eq!(MemberKey::load(d, 5).unwrap().spki_sha256(), first);
+        assert!(store_dir(d).exists());
         // Its membership ends: the key goes with it.
         write_section(d, &crate::node_config(d).unwrap(), None).unwrap();
         leave(None, d).await.unwrap();
         assert!(!d.join(MEMBER_DIR).exists());
-        // `member reset` removes it too.
-        MemberKey::load_or_make(d).unwrap();
-        wipe_all(d).unwrap();
-        assert!(!crate::member_key::path(d).exists());
+        // A later membership has a key of its own; `member reset`'s wipe removes it too.
+        let c = ctx(d, &ca);
+        assert!(matches!(
+            act(&c, &told(6, MemberAction::Join)).await.unwrap(),
+            Outcome::Joins(_)
+        ));
+        assert!(MemberKey::load(d, 5).is_err(), "member 5's key is gone");
+        assert_ne!(MemberKey::load(d, 6).unwrap().spki_sha256(), first);
+        write_section(d, &crate::node_config(d).unwrap(), None).unwrap();
+        wipe(d).unwrap();
+        assert!(!crate::member_key::path(d, 6).exists());
     }
 
     /// The bootstrap leader is removed from the section once, and only from the membership it
@@ -2464,23 +2464,12 @@ pub(crate) mod tests {
         for kept in ["pki/ca.key", "keys/platform.key", "store"] {
             assert!(d.join(kept).exists(), "{kept}");
         }
-        // At its next start, as a plain node: all but its member key, which a later join uses
-        // again (#144 S1-3).
+        // At its next start, as a plain node: all of it, its member key included (a key serves
+        // one member id, #144 S1-6b).
         wipe(d).unwrap();
-        for gone in ["pki", "keys/platform.key", "store"] {
+        for gone in ["pki", "keys/platform.key", "store", MEMBER_DIR] {
             assert!(!d.join(gone).exists(), "{gone}");
         }
-        assert_eq!(only_the_member_key(d), Some(true));
-    }
-
-    /// Whether the member directory of `data` holds the member key and nothing else (`None`: no
-    /// member directory).
-    fn only_the_member_key(data: &Path) -> Option<bool> {
-        let held: Vec<_> = std::fs::read_dir(data.join(MEMBER_DIR))
-            .ok()?
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        Some(held == [crate::member_key::KEY_FILE])
     }
 
     /// A node whose role is the controller's, told of a later membership of its own cluster (a
@@ -2630,7 +2619,7 @@ pub(crate) mod tests {
         for gone in ["pki/ca.key", "keys/platform.key", "store"] {
             assert!(!d.join(gone).exists(), "{gone}");
         }
-        assert_eq!(only_the_member_key(d), Some(true), "the member key stays");
+        assert!(!d.join(MEMBER_DIR).exists(), "the member key goes too");
         for (f, bytes) in kept {
             assert_eq!(std::fs::read(d.join(f)).unwrap(), bytes, "{f}");
             assert!(!removed.contains(&d.join(f)), "{f}");

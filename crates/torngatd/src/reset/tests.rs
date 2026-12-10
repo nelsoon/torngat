@@ -809,11 +809,45 @@ fn identity(spki: &str) -> NodeIdentity {
     }
 }
 
-/// The standby `s2` in `data`: its `node.json` as `node.json` is on disk now, `key`, and its peer
-/// certificates from `ca` (in place of the controller).
+/// The member keys the nodes of these tests hold, by the key their records name and the member
+/// id: what [`stand_in_pins`] pins in place of the controller's first issuance (a key per id, #144
+/// S1-6b).
+static MADE: std::sync::Mutex<BTreeMap<(String, NodeId), MemberKey>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The standby `s2` in `data`: its `node.json` as `node.json` is on disk now, and its peer
+/// certificates from `ca` (in place of the controller). Its member key, when its issuer is asked
+/// for an id (before its first start): `key`, the key its records name, for the first id it
+/// holds; a new one for each later id, as the program makes one per id. Each is noted in [`MADE`]
+/// for the leader to pin, and written again for its id when the file is not there.
 fn ctx(data: &Path, ca: &Arc<Ca>, key: &MemberKey) -> member::tests::Node {
-    key.write_to(data);
     let mut c = member::tests::ctx(data, ca);
+    let (dir, key, ca, name) = (
+        data.to_path_buf(),
+        key.clone(),
+        ca.clone(),
+        c.cfg.name.clone(),
+    );
+    Arc::get_mut(&mut c.standby).unwrap().issuer = Box::new(move |id| {
+        let mut made = MADE.lock().unwrap();
+        let named = key.spki_sha256();
+        let first = !made.keys().any(|(k, _)| *k == named);
+        let held = made
+            .entry((named, id))
+            .or_insert_with(|| {
+                if first {
+                    key.clone()
+                } else {
+                    MemberKey::generate()
+                }
+            })
+            .clone();
+        drop(made);
+        if !crate::member_key::path(&dir, id).exists() {
+            held.write_to(&dir, id);
+        }
+        member::Issuer::Ca(ca.clone(), name.clone())
+    });
     let guard =
         crate::meeting::Guard::new(tokio::time::Instant::now(), crate::meeting::Timing::QUICK);
     c.agent.guard = Arc::new(guard.clone());
@@ -1149,14 +1183,26 @@ impl NodeLoop {
 }
 
 /// What the controller's first issuance does for a standby whose certificate the CA signs here:
-/// pins its key (its record's in these tests) for each current member that has none, until it is
-/// stopped with its leader.
+/// pins its key for each current member that has none, until it is stopped with its leader: the
+/// key its node made for that id ([`MADE`]), once it made it; the key its record names for a node
+/// these tests do not run.
 async fn stand_in_pins(store: Store) {
     loop {
         if let Ok(m) = torngat_members::read(&store).await {
             for (id, r) in m.records() {
-                if r.is_current() && m.pin(id).is_none() {
-                    let _ = torngat_members::pin(&store, id, &r.spki_sha256).await;
+                if !r.is_current() || m.pin(id).is_some() {
+                    continue;
+                }
+                let pin = {
+                    let made = MADE.lock().unwrap();
+                    match made.get(&(r.spki_sha256.clone(), id)) {
+                        Some(held) => Some(held.spki_sha256()),
+                        None if made.keys().any(|(k, _)| *k == r.spki_sha256) => None,
+                        None => Some(r.spki_sha256.clone()),
+                    }
+                };
+                if let Some(pin) = pin {
+                    let _ = torngat_members::pin(&store, id, &pin).await;
                 }
             }
         }

@@ -8,7 +8,8 @@
 //! 3. the member it names has a record here, which is not removed (a distinct refusal);
 //! 4. its key is the one pinned for that member (`platform/raft/peerkeys/<id>`, its own peer key,
 //!    never its node key; constant-time comparison of the hashes): a member without a pin is
-//!    refused as one that presents another key;
+//!    refused as one that presents another key; a key pinned for one of the node's removed
+//!    records (an earlier membership a renewal ended) is refused as removed;
 //! 5. that member is in this replica's Raft membership with the role the call needs: a vote, a
 //!    pre-vote, an append, a snapshot or a leader hand-over from a voter whose record says
 //!    controller (a standby is a learner by design: it never votes nor leads, even if Raft's
@@ -431,6 +432,12 @@ impl Authority {
                 .ok_or(Refusal::NotMember)?,
         };
         if !torngat_pki::digest_eq(&spki, &member.spki_sha256) {
+            // The key of an earlier membership of this node, which ended (a renewal made it a
+            // new member under a key of its own): refused as removed, the refusal that tells its
+            // replica its end for good (#144 step 1, S1-6b: its leave guard's evidence).
+            if records.removed_with_key(&node, &spki) {
+                return Err(Refusal::Removed);
+            }
             return Err(Refusal::KeyChanged);
         }
         may_call(member, standing, bootstrap, call)?;

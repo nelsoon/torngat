@@ -1,9 +1,11 @@
 [Unit]
-# Started by torngatd (the node's agent) once the node's membership of the store ended, or at its
-# start on a node that holds none: empties what the membership left in the controller program's
-# directory, as the controller's user. The instance says what becomes of the member key: "keep" (a
-# start, a join, the end of a controller's membership) or "remove" (the end of a standby's).
-Description=Torngat controller directory wipe (member key: %i)
+# Started by torngatd (the node's agent) once the node's membership of the store ended, at a join,
+# or at its start on a node that holds none: empties what the membership left in the controller
+# program's directory (its store, its member directory with its member key, the keys a leader
+# needs), as the controller's user. `torngatd controller-wipe` refuses while the agent names a
+# membership or the controller's role, and unless the program's own copy of its membership records
+# that it ended (or there is no copy: a membership the program never started).
+Description=Torngat controller directory wipe
 Documentation=https://github.com/nelsoon/torngat
 After=systemd-sysext.service
 # Never while the controller program runs.
@@ -16,7 +18,7 @@ User=torngat-controller
 Group=torngat-controller
 StateDirectory=torngat-controller
 StateDirectoryMode=0700
-ExecStart=/usr/bin/torngatd controller-wipe --member-key %i
+ExecStart=/usr/bin/torngatd controller-wipe
 TimeoutStartSec=120s
 LimitCORE=0
 MemorySwapMax=0

@@ -52,6 +52,12 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - The controller program is started again 2 seconds after any failure, without a limit.
 - A host update's trial boot is marked good on a member of the store only when the controller program has also run
   without restarting for 30 seconds.
+- The controller program keeps its own copy of the node's membership (`member/membership.json`) and runs on it while
+  `torngatd` is stopped or restarting.
+- A member told to leave whose copy of the store has had no leader for a minute no longer leaves by itself: it leaves
+  once the store, or the leading controller, says that it was removed. Otherwise (after `recover-store` on another
+  controller, or a node whose copy of the store cannot start) run `torngatd member reset` on it.
+- Each membership has a member key of its own (`member/peer-<number>.key`), removed when the membership ends.
 
 ## A node runs instances only with compute (breaking)
 

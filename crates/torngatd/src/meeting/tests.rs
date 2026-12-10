@@ -913,31 +913,35 @@ async fn a_voter_whose_replica_confirms_its_removal_leaves_at_once() {
     m.stop().await;
 }
 
-/// Row 23: a voter removed while it was stopped has a replica that never learns it (the leader
-/// refuses it as removed): no working leader, so it leaves once the margin has passed since its
-/// start, and not before.
+/// Row 23, changed by the owner's decision Q6 a (#144 S1-6b; before: it left once the margin had
+/// passed since its start): a voter whose replica has no working leader (here never: the other
+/// voter never starts) never leaves on that alone, however long; it waits for evidence, or for
+/// `torngatd member reset`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_voter_without_a_leader_for_a_minute_leaves() {
+async fn a_voter_without_a_leader_never_leaves_on_that_alone() {
     // Two voters, the other never started: no leader, ever.
     let (mut m, guard) = alone(&[1, 2]).await;
-    let started = Instant::now();
-    guard.allows(1, true).unwrap_err();
-    let deadline = started + Duration::from_secs(10);
-    while guard.allows(1, true).is_err() {
-        assert!(Instant::now() < deadline, "never allowed");
+    let end = Instant::now() + Q.no_leader * 3;
+    while Instant::now() < end {
+        let e = guard.allows(1, true).unwrap_err();
+        assert!(e.to_string().contains("member reset"), "{e}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(started.elapsed() >= Q.no_leader - Duration::from_millis(100));
     m.stop().await;
 }
 
-/// A guard with no replica (a member whose store cannot start) counts from the process start.
+/// Changed by Q6 a (#144 S1-6b; before: it counted from the process start and allowed the leave
+/// after the margin): a guard with no replica (a member whose store cannot start) has no evidence
+/// and allows nothing, a voter's end or a standby's, however long.
 #[tokio::test]
-async fn a_member_without_a_replica_counts_from_its_start() {
+async fn a_member_without_a_replica_never_leaves_on_time_alone() {
     let g = Guard::new(Instant::now(), Q);
     assert!(g.allows(1, false).is_err());
-    tokio::time::sleep(Q.no_leader).await;
-    g.allows(1, false).unwrap();
+    tokio::time::sleep(Q.no_leader * 2).await;
+    for votes in [false, true] {
+        let e = g.allows(1, votes).unwrap_err();
+        assert!(e.to_string().contains("not running"), "{e}");
+    }
 }
 
 // ---------- the controller that stood down ----------
@@ -1330,14 +1334,20 @@ async fn one_failed_call_task_leaves_the_others() {
     assert_eq!(in_order(set).await, vec!["a", "c"]);
 }
 
-/// Big review N4: a guard whose process started long ago (a standby whose replica started again
-/// since) counts "no working leader" from its replica's start, not from the process's: right after
-/// the start of a replica that has no leader, a leave is still held.
+/// Big review N4, changed by Q6 a (#144 S1-6b; before: a guard whose process started a margin
+/// ago, made by `Guard::open`, checked that "no working leader" counted from the replica's
+/// start): a guard whose process started long ago, following a replica that has no leader, holds
+/// the leave, at once and after the margin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_started_again_counts_from_its_own_start() {
     let (mut m, _) = alone(&[1, 2]).await;
-    let guard = Guard::open();
+    let long_ago = Instant::now()
+        .checked_sub(Q.no_leader * 10)
+        .unwrap_or_else(Instant::now);
+    let guard = Guard::new(long_ago, Q);
     guard.follow(m.wired().clone());
+    assert!(guard.allows(1, true).is_err());
+    tokio::time::sleep(Q.no_leader * 2).await;
     assert!(guard.allows(1, true).is_err());
     m.stop().await;
 }

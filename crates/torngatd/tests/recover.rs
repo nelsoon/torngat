@@ -601,7 +601,7 @@ fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
     let node_json = std::fs::read(d.join("node.json")).unwrap();
     let original = tree(&common::ctl(d).join("store"));
     let member_dir = tree(&common::ctl(d).join("member"));
-    let member_key = std::fs::read(common::ctl(d).join("member/peer.key")).unwrap();
+    let member_key = std::fs::read(common::ctl(d).join("member/peer-1.key")).unwrap();
     // A copy a cut left behind, with no state file: removed and made again.
     std::fs::create_dir_all(common::ctl(d).join("store.new/junk")).unwrap();
 
@@ -644,7 +644,7 @@ fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
     // The member key copied back, the same bytes (#144 S1-3), and the set-aside `member/` as it
     // was: the key is now on disk twice.
     assert_eq!(
-        std::fs::read(common::ctl(d).join("member/peer.key")).unwrap(),
+        std::fs::read(common::ctl(d).join("member/peer-1.key")).unwrap(),
         member_key
     );
     assert!(
@@ -1083,7 +1083,7 @@ fn a_source_not_bound_dials_from_any_address_and_a_local_fault_refuses() {
     ]);
     drop(k2);
 
-    let key = common::ctl(&lost.data).join("member/peer.key");
+    let key = common::ctl(&lost.data).join("member/peer-1.key");
     let kept = std::fs::read(&key).unwrap();
     std::fs::remove_file(&key).unwrap();
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
@@ -1400,7 +1400,7 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
         .unwrap();
     let kept = common::ctl(d).join("replaced").join(&aside).join("member");
     let set_aside = tree(&kept);
-    let member_key = std::fs::read(kept.join("peer.key")).unwrap();
+    let member_key = std::fs::read(kept.join("peer-1.key")).unwrap();
     let recovered = tree(&common::ctl(d).join("store"));
     let swap_state = format!(
         r#"{{"phase":"swap","version":1,"cluster":"{}","id":1,"forced":{{"term":9,"leader":1,"index":99}},"aside":"{aside}"}}"#,
@@ -1420,7 +1420,7 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
         !common::ctl(d).join("store.new").exists() && !common::ctl(d).join("recover.json").exists()
     );
     assert_eq!(
-        std::fs::read(common::ctl(d).join("member/peer.key")).unwrap(),
+        std::fs::read(common::ctl(d).join("member/peer-1.key")).unwrap(),
         member_key
     );
     assert!(
@@ -1436,7 +1436,7 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
     assert!(tree(&common::ctl(d).join("store")) == recovered);
     assert!(!common::ctl(d).join("recover.json").exists());
     assert_eq!(
-        std::fs::read(common::ctl(d).join("member/peer.key")).unwrap(),
+        std::fs::read(common::ctl(d).join("member/peer-1.key")).unwrap(),
         member_key
     );
     assert!(

@@ -8,22 +8,24 @@
 //! says of the node's membership (`hello`) and the relays of its certificates; it reports to the
 //! agent what it runs and holds (`report`): its word, relayed in the node's status.
 //!
-//! - It waits for the agent's socket at its start, and runs nothing without a `hello`: a node
-//!   without a membership has nothing to run, and the program ends (the agent does not start it
-//!   then).
+//! - Its own copy of its membership ([`crate::kept`], S1-6b): made from its first `hello` that
+//!   names a current membership, before anything else of it; with it, the program started again
+//!   runs while the agent's socket is down, and checks the copy against the agent's `hello` when
+//!   it comes. Without it, it waits for the agent's socket and runs nothing without a `hello`. A
+//!   `hello` that names no membership (or its end) ends it: the agent does not start it then.
 //! - A node whose role is the controller's: its store, peer listener and services (`run`'s
 //!   controller run, moved as it was), or, after a refused recovery, the endpoint that points
 //!   nodes to the leader that refused it. A member that does not vote: its store and listener,
 //!   tried again while they cannot start, and, as a controller member, its controller
 //!   certificate and the keys a leader needs.
 //! - The leave guard is its replica's: it reports, about once a second, whether it allows the end
-//!   of its membership (`leave_allowed`), which the agent reads before it writes that end.
+//!   of its membership (`leave_allowed`), which the agent reads before it writes that end. It
+//!   records its evidence in its copy first (S1-6b), as it does its answer `left`.
 //! - `controller-wipe` ([`wipe`]), run by `torngat-controller-wipe.service` for the agent, empties
-//!   what an ended membership left in the directory, as `run` did at its start on a plain node.
+//!   what an ended membership left in the directory, only with the program's own evidence that it
+//!   ended (or no copy: a membership it never started).
 //!
-//! What it does not do yet (S1-6b): keep its own copy of the membership, pin the CA on disk, and
-//! wipe only on its own evidence; and (S1-7) the offline commands still open its directory as
-//! root.
+//! What it does not do yet (S1-7): the offline commands still open its directory as root.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,6 +37,7 @@ use torngat_local::client::{Client, ClientError};
 use torngat_local::message::{Certificate, Chain, Csr, Membership, Outcome, Report};
 use torngat_store::NodeId;
 
+use crate::kept::{self, Evidence, Kept};
 use crate::member::{self, MemberConfig};
 use crate::{Res, meeting};
 
@@ -109,27 +112,36 @@ fn current(m: Option<Membership>) -> Option<(Membership, MemberConfig)> {
     Some((m, section))
 }
 
-/// Connects to the agent's socket at `path` and says `hello`, waiting for the socket while it is
-/// not there or refuses (logged once). A refusal of this protocol ends the program, to be started
-/// again from the executable on disk.
+/// One `hello` on a new connection to the agent's socket at `path`, `ca` pinned if given. `Ok`
+/// with the error when the agent cannot be asked now (no socket, a refusal, a connection that
+/// broke): the caller waits or goes on without it. A refusal of this protocol, or an answer that
+/// names another CA than the one pinned, ends the program.
+async fn hello_once(
+    path: &Path,
+    ca: Option<Certificate>,
+) -> Res<Result<(Client, Option<Membership>), ClientError>> {
+    let tried = async {
+        let mut c = Client::connect(path, ca).await?;
+        let m = c.hello(release()).await?;
+        Ok::<_, ClientError>((c, m))
+    };
+    match tried.await {
+        Err(ClientError::Protocol(why)) => Err(format!(
+            "the agent speaks another protocol ({why}): this program ends, to be started again \
+             from the executable on disk"
+        )
+        .into()),
+        Err(ClientError::CaChanged) => Err(ClientError::CaChanged.into()),
+        r => Ok(r),
+    }
+}
+
+/// [`hello_once`], waiting for the socket while it is not there or refuses (logged once).
 async fn hello(path: &Path, ca: Option<Certificate>) -> Res<(Client, Option<Membership>)> {
     let mut logged = false;
     loop {
-        let tried = async {
-            let mut c = Client::connect(path, ca.clone()).await?;
-            let m = c.hello(release()).await?;
-            Ok::<_, ClientError>((c, m))
-        };
-        match tried.await {
+        match hello_once(path, ca.clone()).await? {
             Ok(r) => return Ok(r),
-            Err(ClientError::Protocol(why)) => {
-                return Err(format!(
-                    "the agent speaks another protocol ({why}): this program ends, to be \
-                     started again from the executable on disk"
-                )
-                .into());
-            }
-            Err(ClientError::CaChanged) => return Err(ClientError::CaChanged.into()),
             Err(e) => {
                 if !std::mem::replace(&mut logged, true) {
                     tracing::warn!(socket = %path.display(), error = %e,
@@ -141,13 +153,55 @@ async fn hello(path: &Path, ca: Option<Certificate>) -> Res<(Client, Option<Memb
     }
 }
 
+/// What the program starts on, in its directory `data` (owner's decision Q7 a): its own copy of
+/// its membership ([`Kept`]), checked against the agent's `hello`, and the connection that
+/// `hello` came on (`None`: the agent cannot be asked now). `None` when there is nothing to run
+/// (the agent names no membership, or its end).
+///
+/// - No copy: it waits for the agent; the first `hello` that names a current membership is
+///   written as the copy (the CA pinned with it), before anything of the membership is opened.
+/// - A copy: one `hello` is tried, with the copy's CA pinned. The agent away: it runs on the copy
+///   (spec R-d: a voter stays in Raft through an agent outage). Its answer must name the copy's
+///   node, member id and cluster (refused otherwise: nothing opened, nothing wiped), and the copy
+///   takes its kind, address and services.
+async fn start(data: &Path, path: &Path) -> Res<Option<(Option<Client>, Kept)>> {
+    let (client, m) = match Kept::read(data)? {
+        None => hello(path, None).await?,
+        Some(k) => match hello_once(path, Some(k.ca()?)).await? {
+            Ok(r) => {
+                let (client, m) = r;
+                let Some((m, section)) = current(m) else {
+                    return Ok(None);
+                };
+                let taken = k.taking(&m, section)?;
+                if taken != k {
+                    taken.write(data)?;
+                }
+                return Ok(Some((Some(client), taken)));
+            }
+            Err(e) => {
+                tracing::warn!(socket = %path.display(), error = %e, member = k.member.id,
+                    "the agent cannot be asked: this program runs on its own copy of its \
+                     membership, and asks again");
+                return Ok(Some((None, k)));
+            }
+        },
+    };
+    let Some((m, section)) = current(m) else {
+        return Ok(None);
+    };
+    let k = Kept::of(&m, section);
+    k.write(data)?;
+    Ok(Some((Some(client), k)))
+}
+
 /// The program's connections to the agent, for the membership it started with: connected again
 /// (with a `hello` first) after any failure; a `hello` that names another membership than its
-/// first ends the program with a failure, which its unit (or the agent) starts again for the new
+/// own ends the program with a failure, which its unit (or the agent) starts again for the new
 /// one.
 pub(crate) struct Agent {
     path: PathBuf,
-    /// The CA of its first `hello`, pinned for this run.
+    /// The CA of its copy of its membership, pinned across restarts.
     ca: Certificate,
     ca_pem: String,
     started: Started,
@@ -158,9 +212,9 @@ pub(crate) struct Agent {
     reports: tokio::sync::Mutex<Option<Client>>,
 }
 
-/// What the first `hello` said of the membership, which every later one must say again: its
-/// section (the first leader it names, `bootstrap`, aside: the agent removes it once the store
-/// knows a voter) and whether it runs the controller's services.
+/// What its copy says of the membership, which every later `hello` must say again: its section
+/// (the first leader it names, `bootstrap`, aside: the agent removes it once the store knows a
+/// voter) and whether it runs the controller's services.
 #[derive(Debug, Clone, PartialEq)]
 struct Started {
     id: NodeId,
@@ -171,13 +225,13 @@ struct Started {
 }
 
 impl Started {
-    fn of(m: &Membership, section: &MemberConfig) -> Self {
+    fn of(section: &MemberConfig, services: bool) -> Self {
         Self {
             id: section.id,
             cluster: section.cluster.clone(),
             kind: section.kind,
             address: section.address,
-            services: m.services,
+            services,
         }
     }
 
@@ -185,7 +239,7 @@ impl Started {
     /// another section, ended it, or switched the node's role, and its restart of the program was
     /// cut short).
     fn changed(&self, m: Option<Membership>) -> Option<String> {
-        let now = current(m).map(|(m, s)| Self::of(&m, &s));
+        let now = current(m).map(|(m, s)| Self::of(&s, m.services));
         (now.as_ref() != Some(self)).then(|| match now {
             None => format!("the agent names no membership now, not member {}", self.id),
             Some(now) => format!(
@@ -222,18 +276,19 @@ impl Agent {
         })
     }
 
-    fn new(path: &Path, client: Client, m: &Membership, section: &MemberConfig) -> Self {
-        Self {
+    /// The agent at `path` for the membership `kept`, asked already on `client` if given.
+    fn new(path: &Path, client: Option<Client>, kept: &Kept) -> Res<Self> {
+        Ok(Self {
             path: path.to_path_buf(),
-            ca: m.ca.clone(),
-            ca_pem: m.ca.as_str().to_owned(),
-            started: Started::of(m, section),
-            conn: tokio::sync::Mutex::new(Some(client)),
+            ca: kept.ca()?,
+            ca_pem: kept.ca.clone(),
+            started: Started::of(&kept.member, kept.services),
+            conn: tokio::sync::Mutex::new(client),
             reports: tokio::sync::Mutex::new(None),
-        }
+        })
     }
 
-    /// The cluster CA's certificate (PEM) the agent named at the start.
+    /// The cluster CA's certificate (PEM) of its copy of its membership.
     pub(crate) fn ca_pem(&self) -> &str {
         &self.ca_pem
     }
@@ -376,16 +431,24 @@ impl Reports {
         });
     }
 
-    /// Member `id`'s store knows a voter.
-    pub(crate) fn voters_known(&self, id: NodeId) {
+    /// Member `id`'s store knows a voter: its first leader removed from the copy in `data` (never
+    /// taken again, the agent away or not), and reported for the agent to do the same in
+    /// `node.json`.
+    pub(crate) fn voters_known(&self, data: &Path, id: NodeId) {
+        if let Err(e) = kept::clear_bootstrap(data, id) {
+            tracing::warn!(error = %e, member = id,
+                "cannot remove the first leader from this program's copy of its membership");
+        }
         self.update(|r| r.voters_known = Some(id));
     }
 
-    /// Member `id` (a controller) answers `left` to a controller recovered alone: reported at once,
+    /// Member `id` (a controller) answers `left` to a controller recovered alone: recorded as the
+    /// evidence that its membership ended, in its copy in `data` (S1-6b), then reported at once,
     /// and taken only once the agent wrote the node's leave (it answers the report then). Only
     /// then is it in the reports sent again ([`report`]): a refusal leaves it out, and the answer
     /// is asked again.
-    pub(crate) async fn left(&self, agent: &Agent, id: NodeId) -> Res<()> {
+    pub(crate) async fn left(&self, agent: &Agent, data: &Path, id: NodeId) -> Res<()> {
+        kept::record_end(data, id, Evidence::Left)?;
         let mut r = self.now();
         r.left = Some(id);
         agent.report(r).await?;
@@ -394,11 +457,42 @@ impl Reports {
     }
 }
 
-/// What the reports say of the leave guard: of member `id`, a voter when `votes`.
+/// What the reports say of the leave guard: of member `id`, a voter when `votes`, whose copy of
+/// its membership is in `data`.
 pub(crate) struct LeaveGuard {
     pub guard: meeting::Guard,
     pub id: NodeId,
     pub votes: bool,
+    pub data: PathBuf,
+}
+
+/// Whether the guard's evidence is recorded in the copy yet ([`LeaveGuard::allowed`]).
+#[derive(Default)]
+struct Recorded {
+    done: bool,
+    /// A failure to record it was logged (once until it passes).
+    failing: bool,
+}
+
+impl LeaveGuard {
+    /// `leave_allowed`: its member's id once the guard has the evidence that its membership ended
+    /// and it is recorded in the program's copy (written durably first, once; S1-6b). Nothing
+    /// while the evidence cannot be recorded.
+    fn allowed(&self, recorded: &mut Recorded) -> Option<NodeId> {
+        let why = self.guard.evidence(self.id, self.votes).ok()?;
+        if !recorded.done {
+            if let Err(e) = kept::record_end(&self.data, self.id, why) {
+                if !std::mem::replace(&mut recorded.failing, true) {
+                    tracing::error!(error = %e, member = self.id,
+                        "cannot record the end of this membership: the agent is not told it may \
+                         end it (tried again)");
+                }
+                return None;
+            }
+            recorded.done = true;
+        }
+        Some(self.id)
+    }
 }
 
 /// Sends `reports` to the agent whenever they change, and every [`REPORT_AGAIN`], with whether
@@ -407,11 +501,10 @@ pub(crate) struct LeaveGuard {
 pub(crate) async fn report(agent: Arc<Agent>, reports: Reports, leave: LeaveGuard) {
     let mut last: Option<(Report, tokio::time::Instant)> = None;
     let mut failing = false;
+    let mut recorded = Recorded::default();
     loop {
         let mut r = reports.now();
-        r.leave_allowed = member::Allows::allows(&leave.guard, leave.id, leave.votes)
-            .ok()
-            .map(|()| leave.id);
+        r.leave_allowed = leave.allowed(&mut recorded);
         let due = last
             .as_ref()
             .is_none_or(|(l, at)| *l != r || at.elapsed() >= REPORT_AGAIN);
@@ -446,16 +539,15 @@ pub(crate) async fn controller(a: Args) -> Res<()> {
     crate::private_dir(&a.data)?;
     let _running = crate::hold_state(&a.data)?;
     // A recovery cut short refuses before anything else, the agent not asked (a controller that
-    // stood down is told apart below, once the agent named its membership).
+    // stood down is told apart below, once its membership is known).
     crate::recover::refuse_if_cut_short(&a.data)?;
-    let (client, m) = hello(&a.socket, None).await?;
-    let Some((m, section)) = current(m) else {
+    let Some((client, m)) = start(&a.data, &a.socket).await? else {
         tracing::info!("this node holds no membership: the controller program has nothing to run");
         return Ok(());
     };
-    let agent = Arc::new(Agent::new(&a.socket, client, &m, &section));
+    let agent = Arc::new(Agent::new(&a.socket, client, &m)?);
     let reports = Reports::default();
-    let node = m.node.clone();
+    let (node, section) = (m.node.clone(), m.member.clone());
     if m.services {
         if section.kind != MemberKind::Controller {
             return Err(
@@ -470,7 +562,7 @@ pub(crate) async fn controller(a: Args) -> Res<()> {
         return crate::run_controller(a.data, node, section, agent, reports, a.at).await;
     }
     crate::recover::at_start(&a.data, None)?;
-    standby(a.data, node, section, agent, reports, &m.ca).await
+    standby(a.data, node, section, agent, reports, &m.ca()?).await
 }
 
 /// A member that does not vote, in the controller program: its report to the agent, and its store
@@ -491,6 +583,7 @@ async fn standby(
             guard: guard.clone(),
             id: m.id,
             votes: false,
+            data: data.clone(),
         },
     ));
     let ctx = member::StandbyCtx {
@@ -562,16 +655,19 @@ pub(crate) async fn standby_loop(
 }
 
 /// `torngatd controller-wipe`: empties what a membership left in the controller's directory
-/// `data` (its store, member certificates, and the keys a leader needs; its member key too with
-/// `remove_key`, as a standby's leave did), as `run` did at its start on a plain node: only once the agent says the node holds no membership
-/// and not the controller's role. A void recovery state of an ended membership is removed; a
-/// recovery cut short refuses.
-pub(crate) async fn wipe(data: PathBuf, socket: PathBuf, remove_key: bool) -> Res<()> {
+/// `data` (its store, its member directory with its member key, and the keys a leader needs): only
+/// once the agent says the node holds no membership and not the controller's role, and only with
+/// the program's own evidence that its membership ended, recorded in its copy (or no copy: a
+/// membership it never started; [`kept::wipe_allowed`]). The copy goes last, so a wipe cut short
+/// is finished by the next. A void recovery state of an ended membership is removed; a recovery
+/// cut short refuses.
+pub(crate) async fn wipe(data: PathBuf, socket: PathBuf) -> Res<()> {
     refuse_root()?;
     crate::private_dir(&data)?;
     let _running = crate::hold_state(&data)?;
     crate::recover::refuse_if_cut_short(&data)?;
-    let (_client, m) = hello(&socket, None).await?;
+    let ca = Kept::read(&data)?.map(|k| k.ca()).transpose()?;
+    let (_client, m) = hello(&socket, ca).await?;
     if let Some(m) = &m
         && (m.member.is_some() || m.services)
     {
@@ -579,12 +675,9 @@ pub(crate) async fn wipe(data: PathBuf, socket: PathBuf, remove_key: bool) -> Re
             "the node holds a membership or the controller's role: nothing is wiped".into(),
         );
     }
+    kept::wipe_allowed(&data)?;
     crate::recover::at_start(&data, None)?;
-    if remove_key {
-        member::wipe_all(&data)?;
-    } else {
-        member::wipe(&data)?;
-    }
+    member::wipe(&data)?;
     Ok(())
 }
 
@@ -610,7 +703,7 @@ pub(crate) mod tests {
         // (Signatures without their opening brace: the source scans of other tests count braces.)
         for start in [
             "pub(crate) async fn controller(a: Args) -> Res<()>",
-            "pub(crate) async fn wipe(data: PathBuf, socket: PathBuf, remove_key: bool) -> Res<()>",
+            "pub(crate) async fn wipe(data: PathBuf, socket: PathBuf) -> Res<()>",
         ] {
             let at = code.find(start).expect(start) + start.len();
             let body = code[at..].trim_start().strip_prefix('\u{7b}').expect(start);
@@ -780,38 +873,56 @@ pub(crate) mod tests {
         assert_eq!(fake.hellos.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    /// The wipe empties the controller's directory (the member key kept or not, as asked) only
-    /// when the agent says the node holds no member section and is not to run the controller's
-    /// services: the check on the node's role, `node.json`, which the program cannot read.
+    /// The directory `d` of member 5 whose copy names the CA of `m`, with its evidence `ended`
+    /// (no copy with `None`): a store and a member key.
+    fn fill(d: &Path, m: &Membership, ended: Option<Option<Evidence>>) {
+        crate::private_dir(d).unwrap();
+        std::fs::create_dir_all(d.join("store/log")).unwrap();
+        crate::member_key::MemberKey::load_or_make(d, 5).unwrap();
+        if let Some(ended) = ended {
+            Kept {
+                ended,
+                ..crate::kept::tests::sample(m.ca.as_str())
+            }
+            .write(d)
+            .unwrap();
+        }
+    }
+
+    /// The wipe empties the controller's directory (its member key with it) only when the agent
+    /// says the node holds no member section and is not to run the controller's services (the
+    /// check on the node's role, `node.json`, which the program cannot read), and (S1-6b, spec L3
+    /// and H3) only with the program's own evidence that the membership ended, or with no copy (a
+    /// membership the program never started). The agent's word alone wipes nothing.
     #[tokio::test]
     async fn the_wipe_empties_the_directory_only_when_the_agent_says_no_membership() {
-        let key = |d: &Path| crate::member_key::path(d);
-        let fill = |d: &Path| {
-            crate::private_dir(d).unwrap();
-            std::fs::create_dir_all(d.join("store/log")).unwrap();
-            std::fs::create_dir_all(key(d).parent().unwrap()).unwrap();
-            std::fs::write(key(d), b"key").unwrap();
-        };
-        for (member, services) in [(true, false), (false, true)] {
+        let key = |d: &Path| crate::member_key::path(d, 5);
+        let none = held(false, false);
+        let evidence = Some(Some(Evidence::Records));
+        for (said, ended, why) in [
+            (held(true, false), evidence, "a membership"),
+            (held(false, true), evidence, "a membership"),
+            (none.clone(), Some(None), "no evidence"),
+        ] {
             let dir = tempfile::tempdir().unwrap();
-            let (args, _) = against_fake(dir.path(), Some(held(member, services))).await;
-            fill(&args.data);
-            let e = wipe(args.data.clone(), args.socket, true)
+            let (args, _) = against_fake(dir.path(), Some(said.clone())).await;
+            fill(&args.data, &said, ended);
+            let e = wipe(args.data.clone(), args.socket)
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(e.contains("nothing is wiped"), "{e}");
+            assert!(e.contains("nothing is wiped"), "{why}: {e}");
             assert!(args.data.join("store/log").exists() && key(&args.data).exists());
+            assert!(crate::kept::path(&args.data).exists());
         }
-        for (said, remove_key) in [(None, false), (Some(held(false, false)), true)] {
+        for ended in [None, evidence] {
             let dir = tempfile::tempdir().unwrap();
-            let (args, _) = against_fake(dir.path(), said).await;
-            fill(&args.data);
-            wipe(args.data.clone(), args.socket, remove_key)
-                .await
-                .unwrap();
-            assert!(!args.data.join("store").exists());
-            assert_eq!(key(&args.data).exists(), !remove_key);
+            let (args, _) = against_fake(dir.path(), Some(none.clone())).await;
+            fill(&args.data, &none, ended);
+            wipe(args.data.clone(), args.socket).await.unwrap();
+            for gone in ["store", "member"] {
+                assert!(!args.data.join(gone).exists(), "{gone}");
+            }
         }
     }
 
@@ -822,7 +933,7 @@ pub(crate) mod tests {
     fn a_later_hello_must_name_the_first_membership() {
         let first = held(true, false);
         let (m, s) = current(Some(first.clone())).unwrap();
-        let started = Started::of(&m, &s);
+        let started = Started::of(&s, m.services);
         assert_eq!(started.changed(Some(first.clone())), None);
         let mut boot = first.clone();
         boot.member.as_mut().unwrap().bootstrap = Some(torngat_api::node::MemberLeader {
@@ -866,7 +977,124 @@ pub(crate) mod tests {
     pub(crate) async fn connected(args: &Args) -> Arc<Agent> {
         let (client, m) = hello(&args.socket, None).await.unwrap();
         let (m, section) = current(m).unwrap();
-        Arc::new(Agent::new(&args.socket, client, &m, &section))
+        Arc::new(Agent::new(&args.socket, Some(client), &Kept::of(&m, section)).unwrap())
+    }
+
+    /// Q7 a, spec R-d: with its own copy of its membership, the program started again runs on it
+    /// at once while the agent cannot be asked (no socket); without one it waits for the agent.
+    #[tokio::test]
+    async fn the_program_starts_on_its_own_copy_while_the_agent_is_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, socket) = (dir.path().join("c"), dir.path().join("none.sock"));
+        crate::private_dir(&data).unwrap();
+        let waiting = tokio::time::timeout(Duration::from_secs(3), start(&data, &socket)).await;
+        assert!(waiting.is_err(), "started without a copy or an agent");
+        let copy = held(true, false);
+        fill(&data, &copy, Some(None));
+        let (client, kept) = tokio::time::timeout(Duration::from_secs(10), start(&data, &socket))
+            .await
+            .expect("waited for the agent")
+            .unwrap()
+            .unwrap();
+        assert!(client.is_none());
+        assert_eq!(Some(kept), Kept::read(&data).unwrap());
+    }
+
+    /// Q7 a, H2, H4: the copy is made from the first `hello` (its CA pinned with it); a later
+    /// start checks the agent's `hello` against it: another CA, member id or cluster is refused,
+    /// the copy kept as it was; a switch is taken; an end is nothing to run, and wipes nothing.
+    #[tokio::test]
+    async fn the_copy_is_made_from_the_first_hello_and_checked_at_each_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = held(true, false);
+        let (args, _) = against_fake(dir.path(), Some(first.clone())).await;
+        let data = args.data.clone();
+        crate::private_dir(&data).unwrap();
+        let (_, kept) = start(&data, &args.socket).await.unwrap().unwrap();
+        assert_eq!(Kept::read(&data).unwrap(), Some(kept.clone()));
+        assert_eq!((kept.member.id, kept.ca.as_str()), (5, first.ca.as_str()));
+        let asked = async |said: Membership| {
+            let other = tempfile::tempdir().unwrap();
+            let (a, _) = against_fake(other.path(), Some(said)).await;
+            start(&data, &a.socket).await
+        };
+        let change = |f: &dyn Fn(&mut Membership)| {
+            let mut m = first.clone();
+            f(&mut m);
+            m
+        };
+        for (what, said) in [
+            ("ca", held(true, false)),
+            ("id", change(&|m| m.member.as_mut().unwrap().id = 6)),
+            (
+                "cluster",
+                change(&|m| m.member.as_mut().unwrap().cluster = "22".repeat(16)),
+            ),
+        ] {
+            assert!(asked(said).await.is_err(), "{what}");
+            assert_eq!(Kept::read(&data).unwrap(), Some(kept.clone()), "{what}");
+        }
+        let (_, switched) = asked(change(&|m| m.services = true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(switched.services);
+        assert_eq!(Kept::read(&data).unwrap(), Some(switched.clone()));
+        assert!(asked(change(&|m| m.end = true)).await.unwrap().is_none());
+        assert_eq!(Kept::read(&data).unwrap(), Some(switched));
+    }
+
+    /// S1-6b: the end of its membership is allowed to the agent (`leave_allowed`) only once the
+    /// guard's evidence is recorded in the copy; no evidence, or one it cannot record, allows
+    /// nothing.
+    #[tokio::test]
+    async fn leave_allowed_is_reported_only_once_its_evidence_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fill(d, &held(true, false), Some(None));
+        let leave = |guard, id| LeaveGuard {
+            guard,
+            id,
+            votes: false,
+            data: d.to_path_buf(),
+        };
+        let held_back = leave(
+            meeting::Guard::new(tokio::time::Instant::now(), meeting::Timing::QUICK),
+            5,
+        );
+        assert_eq!(held_back.allowed(&mut Recorded::default()), None);
+        assert_eq!(Kept::read(d).unwrap().unwrap().ended, None);
+        let other = leave(meeting::Guard::open(), 6);
+        assert_eq!(
+            other.allowed(&mut Recorded::default()),
+            None,
+            "not recorded"
+        );
+        let open = leave(meeting::Guard::open(), 5);
+        assert_eq!(open.allowed(&mut Recorded::default()), Some(5));
+        assert_eq!(
+            Kept::read(d).unwrap().unwrap().ended,
+            Some(Evidence::Records)
+        );
+    }
+
+    /// Q6 a: its answer `left` to a controller recovered alone is recorded as its evidence before
+    /// the agent is told.
+    #[tokio::test]
+    async fn left_is_recorded_as_the_evidence_before_it_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = held(true, false);
+        let (args, fake) = against_fake(dir.path(), Some(said.clone())).await;
+        fill(&args.data, &said, Some(None));
+        let agent = connected(&args).await;
+        let reports = Reports::default();
+        reports.left(&agent, &args.data, 5).await.unwrap();
+        assert_eq!(fake.reports.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            Kept::read(&args.data).unwrap().unwrap().ended,
+            Some(Evidence::Left)
+        );
+        assert_eq!(reports.now().left, Some(5));
     }
 
     /// A relay that waits on the agent (here an hour) holds no report back: reports have a
@@ -877,9 +1105,7 @@ pub(crate) mod tests {
         let mut slow = held(true, false);
         slow.node = Name::new("slow").unwrap();
         let (args, fake) = against_fake(dir.path(), Some(slow)).await;
-        let (client, m) = hello(&args.socket, None).await.unwrap();
-        let (m, section) = current(m).unwrap();
-        let agent = Arc::new(Agent::new(&args.socket, client, &m, &section));
+        let agent = connected(&args).await;
         let relaying = tokio::spawn({
             let agent = agent.clone();
             async move { agent.node_chain().await }
@@ -905,9 +1131,10 @@ pub(crate) mod tests {
         let (args, _fake) = against_fake(dir.path(), Some(slow)).await;
         let agent = connected(&args).await;
         let reports = Reports::default();
+        let data = args.data.clone();
         let sending = tokio::spawn({
             let reports = reports.clone();
-            async move { reports.left(&agent, 5).await }
+            async move { reports.left(&agent, &data, 5).await }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!sending.is_finished());
@@ -924,7 +1151,7 @@ pub(crate) mod tests {
                 "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller.service"
             ),
             include_str!(
-                "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-wipe@.service"
+                "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-wipe.service"
             ),
         ] {
             let lines: Vec<&str> = unit.lines().map(str::trim).collect();

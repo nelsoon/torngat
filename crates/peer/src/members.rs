@@ -68,6 +68,9 @@ pub(crate) trait Records {
     fn by_name(&self, node: &Name) -> Option<&Member>;
     /// The record of `id` (removed or not).
     fn by_id(&self, id: NodeId) -> Option<&Member>;
+    /// Whether `spki` is the key pinned for one of `node`'s removed records (an earlier
+    /// membership of that node, which a renewal or a removal ended).
+    fn removed_with_key(&self, node: &Name, spki: &str) -> bool;
     /// Whether `ip` is the address of a member that is not removed.
     fn admits(&self, ip: IpAddr) -> bool;
 }
@@ -86,6 +89,15 @@ impl Records for [Member] {
 
     fn by_id(&self, id: NodeId) -> Option<&Member> {
         self.iter().find(|m| m.id == id)
+    }
+
+    fn removed_with_key(&self, node: &Name, spki: &str) -> bool {
+        self.iter().any(|m| {
+            m.removed
+                && &m.node == node
+                && !m.spki_sha256.is_empty()
+                && torngat_pki::digest_eq(spki, &m.spki_sha256)
+        })
     }
 
     fn admits(&self, ip: IpAddr) -> bool {

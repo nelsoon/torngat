@@ -273,3 +273,92 @@ fn a_switch_cut_before_the_restart_is_finished_at_the_next_start() {
     let mut again = n.program();
     n.wait_api(&mut again);
 }
+
+/// The program's copy of its membership (#144 step 1, S1-6b).
+fn copy_of(n: &Node) -> PathBuf {
+    common::ctl(&n.a).join("member/membership.json")
+}
+
+/// Q7 a, spec R-d: a program started again while the agent is down runs on its own copy of its
+/// membership (its store and its API, as a voter must); the agent started again later is asked,
+/// names the same membership, and the program goes on.
+#[test]
+fn the_program_runs_on_its_own_copy_while_the_agent_is_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let mut program = n.program();
+    n.wait_api(&mut program);
+    assert!(copy_of(&n).exists(), "no copy made from the first hello");
+    program.kill();
+    agent.kill();
+    let mut alone = n.program();
+    n.wait_api(&mut alone);
+    assert!(
+        alone.stderr().contains("runs on its own copy"),
+        "{}",
+        alone.stderr()
+    );
+    let mut _agent = n.agent();
+    n.wait_socket(&mut _agent);
+    std::thread::sleep(A_REPORT);
+    assert!(alone.running(), "{}", alone.stderr());
+    assert!(n.api_up());
+}
+
+/// L1, L3 and H3 (S1-6b): the agent killed after it wrote a leave in `node.json` (no section, the
+/// agent's role), before the program was stopped and its directory emptied. At its next start the
+/// agent has the directory emptied, as the controller's user, only with the program's own evidence
+/// that its membership ended, recorded in its copy: without it nothing is wiped; with it the
+/// store, the member directory (key and copy) and the keys go.
+#[test]
+fn a_leave_cut_before_the_program_is_told_is_finished_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let mut program = n.program();
+    n.wait_api(&mut program);
+    program.kill();
+    agent.kill();
+    // The leave, as `node.json` is written for it: the agent's role, no section.
+    let path = n.a.join("node.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cfg.as_object_mut().unwrap().remove("member");
+    std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    n.set_role("agent");
+    let ctl = common::ctl(&n.a);
+
+    // No evidence in the copy: the agent's word alone wipes nothing.
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let end = Instant::now() + Duration::from_secs(60);
+    while !agent.stderr().contains("no evidence") {
+        assert!(agent.running(), "{}", agent.stderr());
+        assert!(Instant::now() < end, "{}", agent.stderr());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    for kept in ["store", "member", "keys"] {
+        assert!(ctl.join(kept).exists(), "{kept} wiped without evidence");
+    }
+    agent.kill();
+
+    // The evidence recorded (here the answer `left`, as the program writes it before it reports).
+    let mut copy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copy_of(&n)).unwrap()).unwrap();
+    copy["ended"] = "left".into();
+    std::fs::write(copy_of(&n), serde_json::to_vec(&copy).unwrap()).unwrap();
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let end = Instant::now() + Duration::from_secs(60);
+    while ["store", "member", "keys/platform.key"]
+        .iter()
+        .any(|p| ctl.join(p).exists())
+    {
+        assert!(agent.running(), "{}", agent.stderr());
+        assert!(Instant::now() < end, "never wiped: {}", agent.stderr());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
