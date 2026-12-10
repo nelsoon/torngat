@@ -72,11 +72,15 @@ fn request_known_answers() -> Res {
         &format!(r#"{{"id":3,"csr":{CSR_JSON}}}"#),
     )?;
     request(
-        Request::ControllerCertificate(ControllerCertificate { csr: csr() }),
+        Request::ControllerCertificate(ControllerCertificate {
+            csr: csr(),
+            peer_csr: csr(),
+        }),
         b'C',
-        &format!(r#"{{"csr":{CSR_JSON}}}"#),
+        &format!(r#"{{"csr":{CSR_JSON},"peer_csr":{CSR_JSON}}}"#),
     )?;
     request(Request::NodeCsr, b'N', "{}")?;
+    request(Request::NodeChain, b'K', "{}")?;
     request(
         Request::NodeCertificate(NodeCertificate { chain: chain() }),
         b'T',
@@ -91,11 +95,30 @@ fn request_known_answers() -> Res {
                 ca_sha256: SPKI.into(),
                 platform_key_id: UID.into(),
             }),
+            ..Report::default()
         }),
         b'R',
         &format!(
             r#"{{"services":true,"peer_protocol":1,"controller_keys":{{"ca_sha256":"{SPKI}","platform_key_id":"{UID}"}}}}"#
         ),
+    )?;
+    request(
+        Request::Report(Report {
+            keys_held: true,
+            ..Report::default()
+        }),
+        b'R',
+        r#"{"keys_held":true}"#,
+    )?;
+    request(
+        Request::Report(Report {
+            voters_known: Some(4),
+            leave_allowed: Some(4),
+            left: Some(4),
+            ..Report::default()
+        }),
+        b'R',
+        r#"{"voters_known":4,"leave_allowed":4,"left":4}"#,
     )?;
     Ok(())
 }
@@ -174,6 +197,11 @@ fn answer_known_answers() -> Res {
         }),
         b'n',
         &format!(r#"{{"csr":{CSR_JSON},"chain":{CERT_JSON}}}"#),
+    )?;
+    answer(
+        Answer::NodeChain(Issued { chain: chain() }),
+        b'k',
+        &format!(r#"{{"chain":{CERT_JSON}}}"#),
     )?;
     answer(Answer::NodeCertificate(Outcome::Taken), b't', r#""taken""#)?;
     answer(Answer::NodeCertificate(Outcome::Kept), b't', r#""kept""#)?;
@@ -281,6 +309,14 @@ fn unknown_fields_and_kinds_are_refused() {
     assert!(Answer::decode(b'H', br#"{"protocol":1,"release":"r"}"#).is_err());
 }
 
+/// The form of a controller certificate request before `peer_csr` was required (local protocol
+/// v1 before #144 step 1, S1-6a, round 1), its exact bytes kept as a vector: refused.
+#[test]
+fn a_controller_certificate_without_peer_csr_is_refused_known_answer() {
+    let old = format!(r#"{{"csr":{CSR_JSON}}}"#);
+    assert!(Request::decode(b'C', old.as_bytes()).is_err());
+}
+
 #[test]
 fn values_of_the_wrong_form_are_refused() {
     let hello = |release: &str| {
@@ -300,6 +336,14 @@ fn values_of_the_wrong_form_are_refused() {
     assert!(hello(&"a".repeat(MAX_RELEASE + 1)).is_err());
     assert!(hello(&"a".repeat(MAX_RELEASE)).is_ok());
     assert!(Request::decode(b'P', format!(r#"{{"id":0,"csr":{CSR_JSON}}}"#).as_bytes()).is_err());
+    // A controller certificate is asked with a request of the member key, always.
+    assert!(Request::decode(b'C', format!(r#"{{"csr":{CSR_JSON}}}"#).as_bytes()).is_err());
+    for field in ["voters_known", "leave_allowed", "left"] {
+        let zero = format!(r#"{{"{field}":0}}"#);
+        assert!(Request::decode(b'R', zero.as_bytes()).is_err(), "{field}");
+        let one = format!(r#"{{"{field}":1}}"#);
+        assert!(Request::decode(b'R', one.as_bytes()).is_ok(), "{field}");
+    }
     assert!(
         Request::decode(
             b'R',

@@ -916,6 +916,31 @@ fn usable(
     Ok(())
 }
 
+/// Takes `pem`, a certificate chain the node's controller program had the controller sign for
+/// this node (#144 step 1, S1-6: its renewer, through the local socket), into `path` (the node
+/// certificate's file): `Ok(false)` when it expires no later than the one held there (a renewal
+/// done twice, or one cut short), else only when [`usable`] holds (this node's key, its name,
+/// signed by its CA, valid now), then written as [`replace_certificate`] does. `Err`: why it is
+/// refused. The agent's own connections read it from the file before each one.
+pub fn take_node_certificate(
+    cfg: &AgentConfig,
+    path: &std::path::Path,
+    pem: &[u8],
+) -> Result<bool, String> {
+    let current = match std::fs::read(path) {
+        Ok(held) => held,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => cfg.cert_pem.clone(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let expiry = |p: &[u8]| validity_of(p).map(|v| v.not_after);
+    let new = expiry(pem).ok_or("no certificate")?;
+    if expiry(&current).is_some_and(|held| new <= held) {
+        return Ok(false);
+    }
+    usable(cfg, &current, pem, time::OffsetDateTime::now_utc())?;
+    replace_certificate(path, pem).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Writes a 0600 file, replacing any previous one atomically (`<name>.tmp`, then a rename) and
 /// durably (the directory is synced after the rename).
 pub fn replace_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
@@ -2782,6 +2807,63 @@ mod tests {
                     .not_after
             )
         );
+    }
+
+    /// #144 step 1, S1-6: a node certificate the controller program relays is written only when
+    /// it expires later than the one held (else left, `Ok(false)`) and is [`usable`]; a refusal
+    /// leaves the file as it was.
+    #[test]
+    fn a_relayed_node_certificate_is_taken_only_if_newer_and_usable() {
+        use torngat_pki::{LEAF_LIFETIME, Validity};
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let n1 = torngat_api::Name::new("n1").unwrap();
+        let key = torngat_pki::ca::node_key().unwrap();
+        let csr = torngat_pki::ca::node_csr(&key).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let at = |secs| Validity::starting(now + time::Duration::seconds(secs), LEAF_LIFETIME);
+        let issue = |ca: &torngat_pki::Ca, csr: &[u8], v: Validity| {
+            ca.sign_node_csr_with(csr, &n1, v)
+                .unwrap()
+                .chain_pem
+                .into_bytes()
+        };
+        let first = issue(&ca, &csr, at(0));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.pem");
+        let cfg = AgentConfig {
+            controller_url: "https://127.0.0.1:1".into(),
+            controller_name: "controller.torngat".into(),
+            ca_pem: ca.cert_pem().as_bytes().to_vec(),
+            cert_pem: first.clone(),
+            key: NodeKey::File(key.serialize_pem().into_bytes()),
+            cert_path: Some(path.clone()),
+            reconnect: backoff::Policy::AGENT,
+            member: None,
+            follow: None,
+        };
+        std::fs::write(&path, &first).unwrap();
+        let other = torngat_pki::ca::node_csr(&torngat_pki::ca::node_key().unwrap()).unwrap();
+        for (what, bad) in [
+            ("no certificate", key.serialize_pem().into_bytes()),
+            ("another key", issue(&ca, &other, at(2))),
+            (
+                "another CA",
+                issue(&torngat_pki::Ca::generate().unwrap(), &csr, at(2)),
+            ),
+        ] {
+            assert!(take_node_certificate(&cfg, &path, &bad).is_err(), "{what}");
+            assert_eq!(std::fs::read(&path).unwrap(), first, "{what}");
+        }
+        assert_eq!(
+            take_node_certificate(&cfg, &path, &issue(&ca, &csr, at(-3600))),
+            Ok(false)
+        );
+        assert_eq!(take_node_certificate(&cfg, &path, &first), Ok(false));
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        let second = issue(&ca, &csr, at(2));
+        assert_eq!(take_node_certificate(&cfg, &path, &second), Ok(true));
+        assert_eq!(std::fs::read(&path).unwrap(), second);
+        assert_eq!(take_node_certificate(&cfg, &path, &second), Ok(false));
     }
 
     /// Nothing the agent drops runs a tool: a daemon stop never stops an instance or closes a

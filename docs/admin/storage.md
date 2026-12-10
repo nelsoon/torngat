@@ -197,7 +197,7 @@ POST /v1/platform/images?image_id=debian-13
   and copies it into the volume `<image>-image`, the size of its disk. Both are volumes of the image's scope (platform
   images have platform volumes) with `status.owner.image`, and take space like any volume. The staging volume is deleted
   once the image is ready, or failed.
-- Uploads are kept on the controller, in `/var/lib/torngat/uploads/<image uid>/`, until the image is imported or failed
+- Uploads are kept on the controller, in `/var/lib/torngat-controller/uploads/<image uid>/`, until the image is imported or failed
   (unfinished ones for a day): leave room there for the largest image (`max_image_gib`). The image's node reads the upload
   from the controller over its mTLS connection, and checks the checksum again. With more than one controller, uploads
   need shared storage (not done yet): send all the parts of an upload to the same controller. An upload is kept by the
@@ -312,7 +312,7 @@ attached as loop devices, and nothing keeps the file system from filling up.
 ## Volume keys
 
 Each volume is encrypted with its own key. Keys are made and kept by the controller, encrypted under a key
-for each project, itself encrypted under the **platform key**: `/var/lib/torngat/keys/platform.key`.
+for each project, itself encrypted under the **platform key**: `/var/lib/torngat-controller/keys/platform.key`.
 
 - A node gets a volume's key only while it is enrolled, the volume is on it, and an instance uses it, or the volume is an
   image's that this node imports now, or that it copies into a boot disk. The controller logs `volume key given`. A node must ask again after a reboot.

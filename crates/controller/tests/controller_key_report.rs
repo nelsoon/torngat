@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// The items (files under the workspace root, and the `fn` or `struct` that holds the name) where
 /// the report's field may be named.
-const ALLOWED: [(&str, &str); 5] = [
+const ALLOWED: [(&str, &str); 7] = [
     ("crates/controller/src/controller_keys.rs", "ready_once"),
     ("crates/controller/src/service.rs", "Report"),
     ("crates/controller/src/service.rs", "split"),
@@ -19,6 +19,13 @@ const ALLOWED: [(&str, &str); 5] = [
     // checks its form; it never decides from it.
     ("crates/local/src/message.rs", "Report"),
     ("crates/local/src/message.rs", "check_controller_keys"),
+    // #144 step 1, S1-6 (owner's decision D1): the controller program writes the ids it holds into
+    // its report (it produces them; it decides nothing from them).
+    ("crates/torngatd/src/program.rs", "held_keys"),
+    // The node's agent carries the program's ids into the node's status, as its own inventory did
+    // before the split (`crates/agent` is skipped as the maker of the report); it decides nothing
+    // from them: the switch to the controller's role reads the report's `keys_held`, not the ids.
+    ("crates/torngatd/src/agent_side.rs", "report"),
 ];
 
 /// The crates that write or show the report, not decide from it: the node's agent (it makes its
