@@ -139,6 +139,8 @@ impl Child {
         };
         if !running {
             s.process = Some(Self::spawn(&self.exe, &self.args())?);
+            // The new process has not ended: no exit status of its own yet.
+            s.exit = None;
         }
         if !std::mem::replace(&mut s.watched, true) {
             tokio::spawn(restart_on_failure(
@@ -217,7 +219,10 @@ async fn restart_on_failure(
         let mut s = state.lock().await;
         if s.wanted && s.process.is_none() {
             match Child::spawn(&exe, &args) {
-                Ok(p) => s.process = Some(p),
+                Ok(p) => {
+                    s.process = Some(p);
+                    s.exit = None;
+                }
                 Err(e) => tracing::error!(error = %e, "cannot start the controller program"),
             }
         }
@@ -240,20 +245,36 @@ async fn systemctl(verb: &str, unit: &str) -> Res<()> {
     Ok(())
 }
 
-/// The controller unit's last exit status (`ExecMainStatus`); `None` when it cannot be read.
+/// The controller unit's last exit status (`ExecMainStatus`), while it waits to be started again
+/// or failed; `None` when it cannot be read or the unit is in another state (its process running:
+/// a status read then would be its own, not yet ended).
 async fn exec_main_status() -> Option<i32> {
     let out = tokio::process::Command::new("/usr/bin/systemctl")
         .args([
             "show",
-            "--property=ExecMainStatus",
-            "--value",
+            "--property=SubState,ExecMainCode,ExecMainStatus",
             CONTROLLER_UNIT,
         ])
         .output()
         .await
         .ok()?;
     out.status.success().then_some(())?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    ended_status(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// [`exec_main_status`] from `systemctl show`'s `text`: the status only when the unit is in
+/// `auto-restart` or `failed` and its main process exited (`ExecMainCode` 1, `CLD_EXITED`: not
+/// killed by a signal).
+fn ended_status(text: &str) -> Option<i32> {
+    let value = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
+            .map(str::trim)
+    };
+    let waiting = matches!(value("SubState"), Some("auto-restart" | "failed"));
+    (waiting && value("ExecMainCode") == Some("1"))
+        .then(|| value("ExecMainStatus")?.parse().ok())
+        .flatten()
 }
 
 /// The controller program's refusal to start that its exit status `exit` tells (the program's
@@ -261,6 +282,22 @@ async fn exec_main_status() -> Option<i32> {
 pub(crate) fn refusal(exit: Option<i32>) -> Option<&'static str> {
     (exit == Some(i32::from(crate::EXIT_RECOVERY_CUT_SHORT)))
         .then_some(torngat_api::node::CONTROLLER_REFUSAL_RECOVERY_CUT_SHORT)
+}
+
+/// The refusal to report next, `was` the one reported: none once a fresh report of the program
+/// came (`fresh`) or `node.json` has no member section (`member`: the program is not wanted);
+/// otherwise the one the last exit status tells ([`refusal`]), or else the one reported, kept: a
+/// status of no refusal (none known, the program started again and running) does not clear it.
+fn next_refusal(
+    was: Option<&'static str>,
+    fresh: bool,
+    member: bool,
+    exit: Option<i32>,
+) -> Option<&'static str> {
+    if fresh || !member {
+        return None;
+    }
+    refusal(exit).or(was)
 }
 
 impl Supervisor {
@@ -400,18 +437,23 @@ impl Local {
     }
 
     /// Relays in the node's status why the controller program refuses to start, from its last exit
-    /// status ([`refusal`]): only while `node.json` has a member section (the program is wanted)
-    /// and no fresh report came (one clears it). Logged when it changes, not at each look.
+    /// status ([`next_refusal`]): kept until a fresh report of the program, or until `node.json`
+    /// has no member section. Logged when it changes, not at each look.
     async fn relay_refusal(&self, supervisor: &Supervisor) {
-        let wanted = crate::node_config(&self.data).is_ok_and(|c| c.member.is_some());
-        let now = if wanted && self.last_report().is_none() {
-            refusal(supervisor.last_exit().await)
+        let member = crate::node_config(&self.data).is_ok_and(|c| c.member.is_some());
+        let fresh = self.last_report().is_some();
+        // Read only when it can count (a systemctl call otherwise saved).
+        let exit = if member && !fresh {
+            supervisor.last_exit().await
         } else {
             None
         };
-        if torngat_agent::inventory::set_controller_refusal(now) == now {
+        let was = torngat_agent::inventory::controller_refusal();
+        let now = next_refusal(was, fresh, member, exit);
+        if now == was {
             return;
         }
+        torngat_agent::inventory::set_controller_refusal(now);
         match now {
             Some(refusal) => tracing::warn!(
                 refusal,
@@ -745,6 +787,89 @@ mod tests {
     /// word, read from its exit status alone: its own status for a recovery cut short gives
     /// `recovery_cut_short`; any other status (a success, any failure, a signal, none known)
     /// gives none.
+    /// Fix round 1 (S1-7b, spec section 7): once reported, the refusal stays until a fresh report
+    /// of the program or until `node.json` has no member section; a status that tells no refusal
+    /// (none known, a process started again and running, another failure) does not clear it, so it
+    /// does not come and go with each restart every 2 s.
+    #[test]
+    fn a_refusal_is_cleared_only_by_a_fresh_report_or_the_end_of_the_membership() {
+        let cut = Some(i32::from(crate::EXIT_RECOVERY_CUT_SHORT));
+        let r = Some("recovery_cut_short");
+        assert_eq!(next_refusal(None, false, true, cut), r);
+        for other in [None, Some(0), Some(1)] {
+            assert_eq!(next_refusal(r, false, true, other), r, "{other:?}");
+            assert_eq!(next_refusal(None, false, true, other), None, "{other:?}");
+        }
+        assert_eq!(next_refusal(r, true, true, cut), None, "a fresh report");
+        assert_eq!(
+            next_refusal(r, false, false, cut),
+            None,
+            "no member section"
+        );
+    }
+
+    /// Fix round 1 (S1-7b): the unit's exit status counts only while the unit waits to be started
+    /// again or failed and its process exited: while a process runs, `ExecMainStatus` is that
+    /// process's (0), not a refusal's end.
+    #[test]
+    fn the_unit_s_exit_status_counts_only_once_its_process_ended() {
+        let show = |sub: &str, code: u8, status: i32| {
+            format!("SubState={sub}\nExecMainCode={code}\nExecMainStatus={status}\n")
+        };
+        assert_eq!(ended_status(&show("auto-restart", 1, 78)), Some(78));
+        assert_eq!(ended_status(&show("failed", 1, 78)), Some(78));
+        assert_eq!(ended_status(&show("running", 1, 78)), None);
+        assert_eq!(ended_status(&show("running", 0, 0)), None);
+        assert_eq!(ended_status(&show("start", 1, 78)), None);
+        // Killed by a signal (ExecMainCode 2): its number is not an exit status.
+        assert_eq!(ended_status(&show("auto-restart", 2, 78)), None);
+        assert_eq!(
+            ended_status("SubState=auto-restart\nExecMainCode=1\n"),
+            None
+        );
+        assert_eq!(ended_status(""), None);
+    }
+
+    /// Fix round 1 (S1-7b): the child form forgets the status of the process it started again, so
+    /// a 78 of a process that ended is never read as the running one's. A child that exits 78 the
+    /// first time and runs the next (as a program does once the recovery is finished).
+    #[tokio::test]
+    async fn a_child_started_again_has_no_exit_status_of_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("ran");
+        let script = format!(
+            "if [ -e {0} ]; then sleep 60; else : > {0}; exit 78; fi",
+            mark.display()
+        );
+        let child = Child {
+            exe: PathBuf::from("/bin/sh"),
+            at: ["--data".into(), "x".into(), "--socket".into(), "y".into()],
+            program: vec!["-c".into(), script.into()],
+            state: Arc::default(),
+        };
+        let supervisor = Supervisor::Child(child);
+        supervisor.start().await.unwrap();
+        let mut seen = None;
+        // At most 20 s: the child exits at once, is seen within 200 ms, started again after 2 s.
+        for _ in 0..200 {
+            let exit = supervisor.last_exit().await;
+            if exit == Some(78) {
+                seen = exit;
+            }
+            if seen.is_some() && exit.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(seen, Some(78), "the first exit was not seen");
+        assert_eq!(
+            supervisor.last_exit().await,
+            None,
+            "the status kept after the start"
+        );
+        supervisor.stop().await.unwrap();
+    }
+
     #[test]
     fn a_refusal_is_the_program_s_word_from_its_exit_status() {
         assert_eq!(

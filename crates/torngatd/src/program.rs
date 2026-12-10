@@ -566,7 +566,11 @@ pub(crate) async fn controller(a: Args) -> Res<()> {
     let _running = crate::hold_state(&a.data)?;
     // A recovery cut short refuses before anything else, the agent not asked (a controller that
     // stood down is told apart below, once its membership is known).
-    crate::recover::refuse_if_cut_short(&a.data).map_err(|e| CutShort(e.to_string()))?;
+    // Its own exit status only for a state file read that says so; a file that cannot be read
+    // refuses too, with the status of any failure.
+    if let Some(why) = crate::recover::cut_short(&a.data)? {
+        return Err(CutShort(why).into());
+    }
     let Some((client, m)) = start(&a.data, &a.socket).await? else {
         tracing::info!("this node holds no membership: the controller program has nothing to run");
         return Ok(());
@@ -878,6 +882,15 @@ pub(crate) mod tests {
     /// (a phase that refuses, or text that does not parse); any other failure ends with 1.
     #[tokio::test]
     async fn a_recovery_cut_short_ends_the_program_with_its_own_status() {
+        // A state file that cannot be read (here, a directory) refuses, with the status of any
+        // failure: it is not known to be a recovery cut short.
+        let dir = tempfile::tempdir().unwrap();
+        let (args, _fake) = against_fake(dir.path(), None).await;
+        crate::private_dir(&args.data).unwrap();
+        std::fs::create_dir(args.data.join("recover.json")).unwrap();
+        let e = controller(args).await.unwrap_err();
+        assert!(!e.is::<CutShort>(), "{e}");
+        assert_eq!(crate::exit_status(&*e), 1);
         for state in [&br#"{"phase":"swap","version":1}"#[..], b"not json"] {
             let dir = tempfile::tempdir().unwrap();
             let (args, _fake) = against_fake(dir.path(), None).await;

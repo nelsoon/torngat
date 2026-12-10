@@ -345,8 +345,10 @@ voters, the cluster tolerates the loss of one again.
 
 If `recover-store` stops part-way (a crash, a power cut, an error after you typed the confirmation), `torngatd` does
 not start on that node, nor do the commands that change the store: they name `/var/lib/torngat-controller/recover.json`.
-The node's status shows it, `controller_refusal: recovery_cut_short` (`torngat node show <node>`), while the controller
-program is not running; the agent and the node's own work go on. Run
+The node's status hints at it, `controller_refusal: recovery_cut_short` (`torngat node show <node>`), while the
+controller program is not running; the agent and the node's own work go on. The status is the program's word, not
+evidence: before you run anything, check on the node that `/var/lib/torngat-controller/recover.json` exists, or that
+`journalctl -u torngat-controller` has the line `... was cut short on this node`. Then run
 `torngatd recover-store` again with the same arguments. If it was cut before it swapped the stores, that run throws
 its copy away (and the directory it may have made for the store under `replaced/`), removes `recover.json` and
 stops, the store as it was: run it once more to recover (it asks again). If
