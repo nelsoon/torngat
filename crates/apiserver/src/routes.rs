@@ -174,6 +174,17 @@ pub fn place(route: Option<&Route>, leading: &Leading) -> Place {
     }
 }
 
+/// [`place`] on a member that `runs`: a member without the controller's services
+/// ([`crate::Runs::NoServices`]) never serves anything but the version, also when its replica takes
+/// itself for the leader (Raft's voters could list it): it answers [`Place::NoLeader`] where
+/// [`place`] answers [`Place::Here`] for [`Leading::Me`].
+pub fn place_on(runs: crate::Runs, route: Option<&Route>, leading: &Leading) -> Place {
+    match (runs, leading) {
+        (crate::Runs::NoServices, Leading::Me) => place(route, &Leading::Nobody),
+        _ => place(route, leading),
+    }
+}
+
 /// Where an authenticated request is served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
@@ -573,6 +584,45 @@ mod tests {
             assert_eq!(place(route, &Leading::Nobody), Place::NoLeader);
             assert_eq!(place(route, &other(None)), Place::NoLeader);
             assert_eq!(place(route, &other(Some(api))), Place::Redirect(api));
+        }
+    }
+
+    /// #144 8c, case 10: a member without the controller's services serves only its version, for
+    /// every route of every group and an unknown one, whatever it takes itself for: the leader
+    /// (`NoLeader`, never `Here`), another member (sent there when its address is known) or none.
+    /// A controller with them places every request as [`place`] does.
+    #[test]
+    fn a_member_without_the_services_serves_only_its_version() {
+        use crate::Runs;
+        let table = table();
+        let api: SocketAddr = "192.0.2.7:8443".parse().unwrap();
+        let other = |api| {
+            Leading::Other(Known {
+                id: 2,
+                node: None,
+                control: None,
+                api,
+                join: None,
+            })
+        };
+        let leadings = [Leading::Me, Leading::Nobody, other(None), other(Some(api))];
+        let routes: Vec<Option<&Route>> = table.routes().iter().map(Some).chain([None]).collect();
+        for route in routes {
+            let version = route.is_some_and(|r| r.group == Group::Version);
+            for leading in &leadings {
+                let got = place_on(Runs::NoServices, route, leading);
+                let want = match (version, leading) {
+                    (true, _) => Place::Here,
+                    (false, Leading::Other(Known { api: Some(a), .. })) => Place::Redirect(*a),
+                    (false, _) => Place::NoLeader,
+                };
+                assert_eq!(got, want, "{route:?} {leading:?}");
+                assert_eq!(
+                    place_on(Runs::Services, route, leading),
+                    place(route, leading),
+                    "{route:?} {leading:?}"
+                );
+            }
         }
     }
 }

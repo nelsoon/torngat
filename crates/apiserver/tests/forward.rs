@@ -579,6 +579,107 @@ async fn a_cut_off_follower_answers_503_or_its_last_leader() {
 }
 
 /// A path for `route`, its segments filled in.
+/// `standby` added to the store's group as a learner, as the leader makes a standby one, and its
+/// copy caught up with what the leader had applied (the administrator's key with it).
+async fn joined(three: &Three, standby: &torngat_store::Store) {
+    let leader = three.leader().await;
+    leader
+        .raft()
+        .add_learner(standby.id(), torngat_store::Node::default(), true)
+        .await
+        .unwrap();
+    let (_, applied, _) = leader.progress();
+    standby
+        .raft()
+        .wait(Some(Duration::from_secs(20)))
+        .applied_index_at_least(Some(applied), "caught up")
+        .await
+        .unwrap();
+}
+
+/// #144 8c, cases 8, 9, 10 and 21: a member without the controller's services (a standby: a
+/// learner of the store, serving the same router with `Runs::NoServices`). Before its copy holds
+/// the administrator's key, the version and anything else are `503` with `Retry-After` (nothing
+/// was done). Once it caught up: a write is answered `307` to the leader, before anything is done
+/// there, and made by the leader; the standby's store is asked nothing; its version is answered
+/// there; no key or another key is `401` with no `Location`. A member whose replica takes itself
+/// for the leader serves nothing but its version either: `503` with `Retry-After`, nothing
+/// written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_sends_the_administrator_to_the_leader() {
+    let three = Three::form(Listener::Network).await;
+    let leader = three.leader_id().await;
+    let dir = three._dir.path().join("m4");
+    let (standby, at) = three
+        .standby(4, &dir, testing::ip(4), Listener::Network)
+        .await;
+    // Not caught up: its copy holds no administrator key yet.
+    for (method, path) in [("GET", "/v1/version"), ("POST", TOKENS)] {
+        let a = three.call(at, admin(), method, path, None).await;
+        assert_eq!(a.status, 503, "{method} {path}: {}", a.text());
+        assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
+        assert!(a.header("location").is_none(), "{}", a.text());
+    }
+
+    joined(&three, &standby).await;
+    // Its copy read without keys is kept up to `CACHE_MAX_AGE` (a 503 counts as a refusal on the
+    // network listener: no polling).
+    tokio::time::sleep(admin_keys::CACHE_MAX_AGE).await;
+    let before = standby.op_counts();
+    let first = three
+        .call(at, admin(), "POST", TOKENS, Some(&token_request()))
+        .await;
+    assert_eq!(first.status, 307, "{}", first.text());
+    assert_eq!(location(&first, TOKENS), three.api(leader));
+    assert!(first.body.is_empty(), "{}", first.text());
+    assert_eq!(standby.op_counts(), before, "the standby read or wrote");
+    assert_eq!(three.tokens().await, 0, "nothing made by the redirect");
+    let (made, hops) = three
+        .follow(at, "POST", TOKENS, Some(&token_request()))
+        .await;
+    assert_eq!(made.status, 200, "{}", made.text());
+    assert_eq!(hops, [three.api(leader)]);
+    assert_eq!(three.tokens().await, 1, "made once, by the leader");
+    let v = three.call(at, admin(), "GET", "/v1/version", None).await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    assert!(v.header("location").is_none());
+    for key in [None, other()] {
+        let a = three
+            .call(at, key, "POST", TOKENS, Some(&token_request()))
+            .await;
+        assert_eq!(a.status, 401, "{}", a.text());
+        assert!(a.header("location").is_none(), "{}", a.text());
+    }
+    assert_eq!(standby.op_counts(), before, "the standby read or wrote");
+
+    // A member whose replica takes itself for the leader (a store that leads alone, with the
+    // administrator's key) and runs no services: only its version.
+    let alone_dir = three._dir.path().join("alone");
+    std::fs::create_dir_all(&alone_dir).unwrap();
+    let alone = testing::open_store(&alone_dir).await;
+    assert!(alone.believes_leader());
+    let alone_at = three
+        .serve_without_services(&alone, &alone_dir, testing::ip(5), Listener::Network)
+        .await;
+    let before = alone.op_counts();
+    for (method, path) in [("POST", TOKENS), ("GET", TOKENS), ("GET", "/v1/nope")] {
+        let a = three
+            .call(alone_at, admin(), method, path, Some(&token_request()))
+            .await;
+        assert_eq!(a.status, 503, "{method} {path}: {}", a.text());
+        assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
+        assert!(a.header("location").is_none(), "{}", a.text());
+    }
+    assert_eq!(alone.op_counts().1, before.1, "written");
+    let v = three
+        .call(alone_at, admin(), "GET", "/v1/version", None)
+        .await;
+    assert_eq!(v.status, 200, "{}", v.text());
+    alone.shutdown().await.unwrap();
+    standby.shutdown().await.unwrap();
+    three.shutdown().await;
+}
+
 fn sample(path: &str) -> String {
     path.split('/')
         .map(|s| if s.starts_with('{') { "x1" } else { s })
@@ -647,6 +748,32 @@ async fn no_answer_to_another_caller_names_a_controller() {
             }
         }
     }
+    // #144 8c: a member without the controller's services (a standby, a learner of the store)
+    // refuses the same way, on every route and an unknown one.
+    let (standby, at) = three
+        .standby(
+            4,
+            &three._dir.path().join("m4"),
+            testing::ip(4),
+            Listener::Loopback,
+        )
+        .await;
+    joined(&three, &standby).await;
+    for (method, path) in &requests {
+        for key in [None, other()] {
+            let a = three.call(at, key, method, path, None).await;
+            assert_eq!(a.status, 401, "standby {method} {path}: {}", a.text());
+            assert!(a.header("location").is_none(), "{}", a.text());
+            for name in &names {
+                assert!(
+                    !a.text().contains(name.as_str()),
+                    "standby {method} {path} names {name}: {}",
+                    a.text()
+                );
+            }
+        }
+    }
+    standby.shutdown().await.unwrap();
     // The table is the router: each route there is served (the administrator, at the leader,
     // never gets "method not allowed" for one).
     let leader = three.api(three.leader_id().await);

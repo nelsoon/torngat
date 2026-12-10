@@ -144,6 +144,7 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
         controller_node: None,
         leader: torngat_members::leader::Leader::unnamed(store.clone()),
         current: torngat_members::leader::Current::new(store.clone()),
+        runs: crate::Runs::Services,
     }
 }
 
@@ -225,6 +226,10 @@ pub struct Three {
     pub port: u16,
     stores: BTreeMap<torngat_store::NodeId, Store>,
     currents: BTreeMap<torngat_store::NodeId, torngat_members::leader::Current>,
+    /// The API's server TLS every member presents.
+    config: Arc<rustls::ServerConfig>,
+    /// Where member `id` is found, as the peer roster gives it.
+    records: torngat_members::leader::Records,
 }
 
 impl std::fmt::Debug for Three {
@@ -311,6 +316,8 @@ impl Three {
             port,
             stores,
             currents,
+            config,
+            records,
         };
         // At the leader, again while leadership moves.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -392,6 +399,56 @@ impl Three {
     /// The other members than `id`.
     pub fn others(&self, id: torngat_store::NodeId) -> Vec<torngat_store::NodeId> {
         self.stores.keys().copied().filter(|m| *m != id).collect()
+    }
+
+    /// A member `id` of this cluster without the controller's services (#144 8c: a standby), its
+    /// store opened in `dir` on the cluster's network but not added to Raft's membership yet (its
+    /// copy holds nothing), serving the API on `ip:0` ([`Three::serve_without_services`]): its store
+    /// and its API's address.
+    pub async fn standby(
+        &self,
+        id: torngat_store::NodeId,
+        dir: &Path,
+        ip: std::net::IpAddr,
+        listener: crate::Listener,
+    ) -> (Store, std::net::SocketAddr) {
+        std::fs::create_dir_all(dir).unwrap();
+        let store = Store::open(dir, id, default_config(), self.net.factory(id))
+            .await
+            .unwrap();
+        self.net.register(id, store.raft().clone());
+        let api = self.serve_without_services(&store, dir, ip, listener).await;
+        (store, api)
+    }
+
+    /// Serves the API of `store` as a member without the controller's services
+    /// ([`crate::Runs::NoServices`]) does, on `ip:0`, with this cluster's API certificate and its
+    /// members' records (a leader is sent to at `127.0.0.<id>` and this cluster's port): its
+    /// address.
+    pub async fn serve_without_services(
+        &self,
+        store: &Store,
+        dir: &Path,
+        ip: std::net::IpAddr,
+        listener: crate::Listener,
+    ) -> std::net::SocketAddr {
+        use torngat_members::leader::Leader;
+        let front = tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, 0))
+            .await
+            .unwrap();
+        let at = front.local_addr().unwrap();
+        let mut state = state(store, dir);
+        state.uploads = None;
+        state.runs = crate::Runs::NoServices;
+        state.leader = Leader::new(store.clone(), self.records.clone()).with_ports(7443, self.port);
+        let acceptor = tokio_rustls::TlsAcceptor::from(self.config.clone());
+        let incoming = futures_util::stream::unfold((front, acceptor), |(l, a)| async move {
+            let (tcp, _) = l.accept().await.ok()?;
+            let tls = a.accept(tcp).await;
+            Some((tls, (l, a)))
+        });
+        tokio::spawn(crate::serve_tls(incoming, state, listener));
+        at
     }
 
     /// Heals the network and stops every member.
