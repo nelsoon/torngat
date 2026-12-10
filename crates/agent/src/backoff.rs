@@ -31,9 +31,11 @@ impl Policy {
     /// randomness spreads the nodes instead of sending them back in waves; at 5,000 nodes against a
     /// controller that is down it still keeps the attempts to about 500 a second, which the
     /// control endpoint's queue absorbs. A longer cap belongs with admission on the controller and
-    /// a retry hint (the controller sends one, `torngat-retry-after-ms`; the agent does not read
-    /// it yet). The reset rule keeps a controller that fails again
-    /// soon after it starts from bringing every node back at the shortest wait.
+    /// a retry hint (the controller sends one, `torngat-retry-after-ms`; the agent reads it only
+    /// to dial again a hinted leader that cannot serve yet,
+    /// [`crate::controllers::Round::retry_hinted`], not for these waits). The reset rule keeps a
+    /// controller that fails again soon after it starts from bringing every node back at the
+    /// shortest wait.
     pub const AGENT: Policy = Policy {
         first: Duration::from_secs(1),
         max: Duration::from_secs(20),

@@ -22,6 +22,9 @@ pub mod leader {
     pub const LEADER: &str = "torngat-leader";
     /// That leader's control endpoint (`ip:port`), when it knows it.
     pub const LEADER_ADDRESS: &str = "torngat-leader-address";
+    /// How long to wait before trying again, in milliseconds, on a refusal of a controller that
+    /// cannot serve now (a `Sync` stream refused or ended to be tried again).
+    pub const RETRY_AFTER: &str = "torngat-retry-after-ms";
 }
 
 pub mod v1 {

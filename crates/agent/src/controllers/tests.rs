@@ -562,7 +562,7 @@ fn a_heartbeat_that_succeeds_clears_the_hint() {
 fn not_ready(ms: u64) -> tonic::Status {
     let mut s = tonic::Status::unavailable("sync is unavailable, retry");
     s.metadata_mut()
-        .insert("torngat-retry-after-ms", ms.to_string().parse().unwrap());
+        .insert(RETRY_AFTER, ms.to_string().parse().unwrap());
     s
 }
 
@@ -606,7 +606,7 @@ fn a_hinted_leader_not_ready_yet_is_dialed_again_within_its_retry_hint() {
     let mut not_leader = refused(Some("ctl-9"), Some("198.51.100.8:7443"));
     not_leader
         .metadata_mut()
-        .insert("torngat-retry-after-ms", "10000".parse().unwrap());
+        .insert(RETRY_AFTER, "10000".parse().unwrap());
     let other = fresh().retry_hinted(&hint.to_string(), &not_leader, now);
     assert_eq!(
         other, None,
@@ -616,7 +616,7 @@ fn a_hinted_leader_not_ready_yet_is_dialed_again_within_its_retry_hint() {
     assert_eq!(fresh().retry_hinted(&hint.to_string(), &plain, now), None);
     let mut gone = tonic::Status::permission_denied("no");
     gone.metadata_mut()
-        .insert("torngat-retry-after-ms", "10000".parse().unwrap());
+        .insert(RETRY_AFTER, "10000".parse().unwrap());
     assert_eq!(fresh().retry_hinted(&hint.to_string(), &gone, now), None);
     // A short hint (1 s): once.
     let mut r = fresh();

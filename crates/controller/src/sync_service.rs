@@ -154,12 +154,12 @@ pub const ENROLLMENT_CHECK: Duration = Duration::from_secs(5);
 /// Nodes the rate limit remembers; past it, those whose allowance is full are forgotten.
 pub const MAX_LIMITED: usize = 65_536;
 
-/// `status` with the retry hint the node reads (`torngat-retry-after-ms`).
+/// `status` with the retry hint the node reads ([`torngat_proto::leader::RETRY_AFTER`]).
 pub fn retry_after(mut status: Status, wait: Duration) -> Status {
     let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
     status
         .metadata_mut()
-        .insert("torngat-retry-after-ms", ms.into());
+        .insert(torngat_proto::leader::RETRY_AFTER, ms.into());
     status
 }
 

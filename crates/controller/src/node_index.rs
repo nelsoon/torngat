@@ -1343,7 +1343,11 @@ struct Shared {
     /// stream that ends because this replica no longer leads names the leader.
     leader: std::sync::OnceLock<crate::leader::Leader>,
     /// The wait for a leader to name since this replica last served ([`NodeIndex::lost`]): `true`
-    /// once it is over. One per loss, shared by every stream; dropped when the index serves again.
+    /// once it is over. One per loss, shared by every stream; dropped when the index serves again
+    /// ([`Lead::Serving`]), and only then. A replica elected again and deposed again before its
+    /// first confirmation so finds the last wait over, and its streams end at once with whom it
+    /// knows then: as before this wait existed, and no stream of that term was ever served (a
+    /// stream opens only while the index serves).
     naming: Mutex<Option<watch::Receiver<bool>>>,
 }
 

@@ -31,7 +31,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use torngat_proto::leader::{LEADER, LEADER_ADDRESS, NOT_LEADER};
+use torngat_proto::leader::{LEADER, LEADER_ADDRESS, NOT_LEADER, RETRY_AFTER};
 
 /// The list's file, in the node's data directory.
 pub const LIST_FILE: &str = "controllers.json";
@@ -162,9 +162,6 @@ pub const HINTED_FIRST_WAIT: Duration = Duration::from_millis(500);
 /// The longest a round keeps dialing a hinted leader that is not ready yet, whatever its retry
 /// hint says.
 pub const HINTED_RETRY_MAX: Duration = Duration::from_secs(10);
-
-/// The retry hint of a controller's refusal, in milliseconds.
-const RETRY_AFTER: &str = "torngat-retry-after-ms";
 
 /// The candidates of one round, in order, and the hints it may still follow.
 #[derive(Debug, Clone)]
