@@ -213,11 +213,13 @@ bad("concurrency: cancel-in-progress only for a pull request",
     isinstance(cc, dict) and cc.get("cancel-in-progress") == "${{ github.event_name == 'pull_request' }}")
 
 # --- The commands are ci-local.sh's, each once ---------------------------------------------------
-def norm(c):
+def norm(c, local=False):
     c = c.strip()
     c = re.sub(r'^eval "\$\(scripts/swtpm\.sh start\)" && ', "", c)
     c = re.sub(r" --partition hash:.*$", "", c)
-    return re.sub(r" \| grep -v .*$", "", c)
+    # Only ci-local.sh may filter a command's output: in ci.yml a pipe would give the step the
+    # status of the last command (the default shell has no pipefail), and a failure would pass.
+    return re.sub(r" \| grep -v .*$", "", c) if local else c
 def is_cmd(c):
     return re.match(r"(scripts/test-\S+|cargo (fmt|clippy|nextest run|test))\b", c) is not None
 def kind(c):
@@ -225,11 +227,14 @@ def kind(c):
         return "scripts"
     return "lint" if c.startswith("cargo clippy") or c.endswith("--doc") else "test"
 # The plain `cargo test` of ci-local.sh is its fallback when nextest is not installed.
-local = [c for c in (norm(l) for l in open(localp)) if is_cmd(c) and c != "cargo test --workspace --all-features --locked"]
+local = [c for c in (norm(l, True) for l in open(localp)) if is_cmd(c) and c != "cargo test --workspace --all-features --locked"]
 for n in ("scripts", "lint", "test"):
     got = sorted(c for c in map(norm, runs(n)) if is_cmd(c))
     bad("scripts, lint and test run the commands of ci-local.sh, each once, in the job of its kind",
         got == sorted(c for c in local if kind(c) == n))
+for n in ("scripts", "lint", "test", "save"):
+    bad("no command line in ci.yml has a pipe (the step would take the status of the last command)",
+        not any("|" in r for r in runs(n) if is_cmd(norm(r))))
 bad("ci-local.sh has the script tests, fmt, clippy twice, nextest and the doc tests", len(local) >= 17)
 for line in out:
     print(line)
@@ -358,6 +363,7 @@ mutant 'the second clippy dropped from lint' 'scripts, lint and test run the com
 mutant 'fmt dropped' 'scripts, lint and test run the commands' '/cargo fmt --all --check/d'
 mutant 'a script line only in ci.yml' 'scripts, lint and test run the commands' '/test-boot-check.sh/d' "$loc"
 mutant 'the doc tests dropped from ci-local.sh' 'scripts, lint and test run the commands' '/--locked --doc$/d' "$loc"
+mutant 'a grep filter on a script line in ci.yml' 'no command line in ci.yml has a pipe' "s,^      - run: scripts/test-boot-check.sh\$,      - run: scripts/test-boot-check.sh | grep -v '^ok',"
 mutant 'a command run twice' 'scripts, lint and test run the commands' 's|^      - run: scripts/test-boot-check.sh$|&\n      - run: scripts/test-boot-check.sh|'
 mutant 'a command in the wrong job' 'scripts, lint and test run the commands' '/^      - run: cargo fmt --all --check$/d; s|^      - run: cargo test --workspace --all-features --locked --doc$|&\n      - run: cargo fmt --all --check|'
 mutant 'apt in the scripts job' 'scripts: no cache, no apt, no nextest' 's|^      - run: scripts/test-push-guard.sh$|      - run: sudo apt-get update\n&|'
