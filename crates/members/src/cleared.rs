@@ -2,33 +2,43 @@
 //! says that the cluster stopped waiting for member `<id>`'s node to finish removing that
 //! membership, how and when.
 //!
-//! A small JSON value with a format version, `{"version":1,"how":"reported","time":"<rfc3339>"}`;
-//! a value of another version or shape (an unknown field, an unknown `how`) is refused, never read
-//! as something else.
+//! A small JSON value with a format version, `{"version":1,"how":"reported","time":"<rfc3339>"}`,
+//! and for an administrator's act (`forced`, `forgotten`) optionally `"by"`: the fingerprint of the
+//! administrator's key, as the API writes it (`torngatk1-sha256:<64 lowercase hex>`,
+//! [`AdminFingerprint`], #141). A value of another version or shape (an unknown field, an unknown
+//! `how`, a `by` that is empty, of another form, or on a mark no administrator made) is refused,
+//! never read as something else.
 //!
 //! The rules:
 //!
-//! 1. **Written once** ([`mark`]): with "absent" as the precondition. A second write for an id
-//!    reads the first mark and changes nothing; nothing here changes or deletes a mark.
-//! 2. **A mark that cannot be read decides nothing** ([`crate::Members::cleared`] gives an error
+//! 1. **Only for a member record that ended** ([`mark`]): the record is read first, and a mark is
+//!    written only for one `removed`, or one `removing` when a restore writes it (`restore`). A
+//!    removed record never changes again, and one `removing` only becomes `removed`, so what was
+//!    read still holds when the mark is written.
+//! 2. **Written once**: with "absent" as the precondition. A second write for an id reads the
+//!    first mark and changes nothing; nothing here changes or deletes a mark.
+//! 3. **A mark that cannot be read decides nothing** ([`crate::Members::cleared`] gives an error
 //!    for it): a reader takes it neither as a mark nor as its absence.
-//! 3. **It says nothing about keys.** It records that the cluster stopped waiting, not what the
+//! 4. **It says nothing about keys.** It records that the cluster stopped waiting, not what the
 //!    node holds: a mark `forced` or `forgotten` is written while the node may still hold its
 //!    copy of the store and, for a controller, the cluster CA's key and the platform key.
 //!
 //! Nothing writes or reads a mark yet but this crate (the readers and the writers come with the
-//! next steps of role removal). Which record a mark may be written for (removed, or `removing` at
-//! a restore) is its writer's check: the record is read before, and a removed record never
-//! changes again.
+//! next steps of role removal).
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use torngat_api::node::MemberState;
+use torngat_pki::admin::AdminFingerprint;
 use torngat_store::{Key, KeyError, NodeId, Precondition, Store, StoreError};
 
-use crate::{ATTEMPTS, FormatError, MemberError, format_error};
+use crate::{ATTEMPTS, FormatError, MemberError, bad_form, decode, format_error, record_key};
 
 /// The format version of a mark.
 pub const MARK_VERSION: u32 = 1;
+
+/// What a mark is called in an error.
+pub(crate) const WHAT: &str = "cleared mark";
 
 /// The mark of member `id`: `platform/raft/cleared/<id>`.
 pub fn mark_key(id: NodeId) -> Result<Key, KeyError> {
@@ -56,11 +66,36 @@ pub enum How {
     Restore,
 }
 
-/// A cleared mark: how the wait ended, and when (the writer's clock).
+impl How {
+    /// An administrator's act: the only marks that may name one ([`Mark::by`]).
+    fn by_an_administrator(self) -> bool {
+        matches!(self, How::Forgotten | How::Forced)
+    }
+}
+
+/// A cleared mark: how the wait ended, when (the writer's clock), and for an administrator's act
+/// whose key, if known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mark {
     pub how: How,
     pub time: OffsetDateTime,
+    /// The administrator's key that forced or forgot it; `None` for any other mark.
+    pub by: Option<AdminFingerprint>,
+}
+
+impl Mark {
+    /// A mark without an administrator's key.
+    pub fn new(how: How, time: OffsetDateTime) -> Self {
+        Mark {
+            how,
+            time,
+            by: None,
+        }
+    }
+
+    fn well_formed(&self) -> bool {
+        self.by.is_none() || self.how.by_an_administrator()
+    }
 }
 
 /// The stored form of a [`Mark`].
@@ -71,14 +106,21 @@ struct MarkValue {
     how: How,
     #[serde(with = "time::serde::rfc3339")]
     time: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
 }
 
-/// The stored form of `m`.
+/// The stored form of `m`; an error for a mark that names an administrator for an act that is not
+/// one.
 pub fn encode_mark(m: &Mark) -> Result<Vec<u8>, FormatError> {
+    if !m.well_formed() {
+        return Err(FormatError);
+    }
     serde_json::to_vec(&MarkValue {
         version: MARK_VERSION,
         how: m.how,
         time: m.time,
+        by: m.by.map(|f| f.to_string()),
     })
     .map_err(|_| FormatError)
 }
@@ -86,31 +128,51 @@ pub fn encode_mark(m: &Mark) -> Result<Vec<u8>, FormatError> {
 /// The mark a stored value holds.
 pub fn decode_mark(value: &[u8]) -> Result<Mark, FormatError> {
     let v: MarkValue = serde_json::from_slice(value).map_err(|_| FormatError)?;
-    (v.version == MARK_VERSION)
-        .then_some(Mark {
-            how: v.how,
-            time: v.time,
-        })
+    let by =
+        v.by.map(|b| AdminFingerprint::parse(&b))
+            .transpose()
+            .map_err(|_| FormatError)?;
+    let m = Mark {
+        how: v.how,
+        time: v.time,
+        by,
+    };
+    (v.version == MARK_VERSION && m.well_formed())
+        .then_some(m)
         .ok_or(FormatError)
 }
 
-/// Writes `m` as member `id`'s mark, unless a mark is there: then that one is kept, unchanged, and
-/// returned (whoever wrote it, however it says the wait ended). By compare-and-swap with "absent"
-/// as the precondition, so two writers at once leave one mark: the one that loses reads the
-/// winner's. A mark there that cannot be read is an error, and nothing is written over it. The
-/// mark stored.
-pub async fn mark(store: &Store, id: NodeId, m: &Mark) -> Result<Mark, MemberError> {
+/// Writes `m` as member `id`'s mark, once member `id`'s record has ended: refused, writing
+/// nothing, without a record ([`MemberError::NoRecord`]), for one that cannot be read, and for one
+/// not `removed` ([`MemberError::NotEnded`]; one `removing` is taken only for a mark `restore`).
+/// Unless a mark is there: then that one is kept, unchanged, and returned (whoever wrote it,
+/// however it says the wait ended). By compare-and-swap with "absent" as the precondition, so two
+/// writers at once leave one mark: the one that loses reads the winner's. A mark there that cannot
+/// be read is an error, and nothing is written over it. Returns the mark stored, and whether this
+/// call wrote it.
+pub async fn mark(store: &Store, id: NodeId, m: &Mark) -> Result<(Mark, bool), MemberError> {
     let key = mark_key(id)?;
-    let value = encode_mark(m).map_err(format_error(key.as_str()))?;
+    let value = encode_mark(m).map_err(bad_form(WHAT, key.as_str()))?;
+    let rkey = record_key(id)?;
+    let record = store.get(&rkey).await?.ok_or(MemberError::NoRecord(id))?;
+    let state = decode(&record.value)
+        .map_err(format_error(rkey.as_str()))?
+        .state;
+    let ended =
+        state == MemberState::Removed || (state == MemberState::Removing && m.how == How::Restore);
+    if !ended {
+        return Err(MemberError::NotEnded { id, state });
+    }
     for _ in 0..ATTEMPTS {
         if let Some(v) = store.get(&key).await? {
-            return decode_mark(&v.value).map_err(format_error(key.as_str()));
+            let stored = decode_mark(&v.value).map_err(bad_form(WHAT, key.as_str()))?;
+            return Ok((stored, false));
         }
         match store
             .put(key.clone(), value.clone(), Precondition::Absent)
             .await
         {
-            Ok(_) => return Ok(m.clone()),
+            Ok(_) => return Ok((m.clone(), true)),
             // Another writer was first: its mark is read at the next attempt.
             Err(StoreError::PreconditionFailed { .. }) => continue,
             Err(e) => return Err(e.into()),

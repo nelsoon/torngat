@@ -4,18 +4,25 @@
 //!
 //! The removal record, `platform/roleremovals/<node>/<role>`, is a small JSON value with a format
 //! version: `{"version":1,"number":3,"requested":"<rfc3339>"}`, and once forced or ended also
-//! `"forced":"<rfc3339>"`, `"ended":"<rfc3339>"` and `"how"` (`done`, `forced` or `cancelled`;
-//! `ended` and `how` together or neither). A value of another version or shape is refused, never
-//! read as something else.
+//! `"forced":"<rfc3339>"`, optionally with `"by"` (the fingerprint of the administrator's key that
+//! forced it, `torngatk1-sha256:<64 lowercase hex>` as the API writes it, [`AdminFingerprint`],
+//! #141), `"ended":"<rfc3339>"` and `"how"` (`done`, `forced` or `cancelled`; `ended` and `how`
+//! together or neither). A value of another version or shape is refused, never read as something
+//! else: number 0; `by` empty, of another form, or without `forced`; an end `forced` of a removal
+//! not forced; an end `cancelled` of one forced.
 //!
 //! The rules ([`change`], [`follows`]):
 //!
 //! 1. **Each change is a compare-and-swap** on the revision read ("absent" for the first).
-//! 2. **The number only grows** for a node and role: the first removal is 1, a new one is opened
-//!    only once the last one ended, and takes its number plus 1. A removal keeps its number and
-//!    its `requested` until it ends; `forced` is set once; an ended removal never changes (only a
-//!    new one replaces it).
-//! 3. Deleted only with the node's record, by node deletion (not here).
+//! 2. **The number only grows** for a node and role while its node record exists: the first
+//!    removal is 1, a new one is opened only once the last one ended, and takes its number plus 1.
+//!    A removal keeps its number and its `requested` until it ends; `forced` (with its `by`) is set
+//!    once; an ended removal never changes (only a new one replaces it). One step may set `forced`
+//!    and end the removal `forced` together: the rule allows it, and the leader's pass must not do
+//!    it (it ends a forced compute removal only after the node's sweep).
+//! 3. Deleted only with the node's record, by node deletion (not here); a node made again under
+//!    that name starts at 1.
+//! 4. **Only `compute`** has a removal record in this series ([`removal_key`]).
 //!
 //! A member role (`controller`, `standby-controller`) has no removal record: its removal is its
 //! member record and the record's cleared mark ([`crate::cleared`], [`member_state`]).
@@ -26,10 +33,14 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::node::{MemberState, Role};
-use torngat_store::{Key, KeyError, Precondition, Store, StoreError};
+use torngat_pki::admin::AdminFingerprint;
+use torngat_store::{Key, Precondition, Store, StoreError};
 
 use crate::cleared::{How, Mark};
-use crate::{ATTEMPTS, FormatError, MemberError, Record, format_error};
+use crate::{ATTEMPTS, FormatError, MemberError, Record, bad_form};
+
+/// What a removal record is called in an error.
+const WHAT: &str = "removal record";
 
 /// The format version of a removal record.
 pub const REMOVAL_VERSION: u32 = 1;
@@ -42,16 +53,21 @@ pub const MEMBER_LIMIT: Duration = Duration::minutes(10);
 /// moves instances yet, an operator or a tenant deletes them.
 pub const COMPUTE_LIMIT: Duration = Duration::minutes(60);
 
-/// The removal record of `role` on `node`: `platform/roleremovals/<node>/<role>`.
-pub fn removal_key(node: &Name, role: Role) -> Result<Key, KeyError> {
-    let role = match role {
-        Role::Controller => "controller",
-        Role::Compute => "compute",
-        Role::Storage => "storage",
-        Role::Gateway => "gateway",
-        Role::StandbyController => "standby-controller",
+/// The removal record of `role` on `node`: `platform/roleremovals/<node>/<role>`, the role by its
+/// name in the API. Only `compute` has one ([`MemberError::NoRemovalRecord`] for another role: a
+/// member role's removal is its member record and its cleared mark).
+pub fn removal_key(node: &Name, role: Role) -> Result<Key, MemberError> {
+    let name = match serde_json::to_value(role) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => format!("{role:?}"),
     };
-    Key::new("platform", ["roleremovals", node.as_str(), role])
+    if role != Role::Compute {
+        return Err(MemberError::NoRemovalRecord(name));
+    }
+    Ok(Key::new(
+        "platform",
+        ["roleremovals", node.as_str(), &name],
+    )?)
 }
 
 /// How a removal ended.
@@ -75,6 +91,8 @@ pub struct Removal {
     pub requested: OffsetDateTime,
     /// When an administrator forced it; `None`: not forced.
     pub forced: Option<OffsetDateTime>,
+    /// The administrator's key that forced it, if known; only with `forced`.
+    pub by: Option<AdminFingerprint>,
     /// When and how it ended; `None`: not over.
     pub ended: Option<(OffsetDateTime, End)>,
 }
@@ -86,6 +104,7 @@ impl Removal {
             number,
             requested,
             forced: None,
+            by: None,
             ended: None,
         }
     }
@@ -95,10 +114,11 @@ impl Removal {
         self.ended.is_some()
     }
 
-    /// Whether its fields agree: a number from 1, an end `forced` only for a forced removal, an
-    /// end `cancelled` only for one that was not.
+    /// Whether its fields agree: a number from 1, `by` only with `forced`, an end `forced` only for
+    /// a forced removal, an end `cancelled` only for one that was not.
     fn well_formed(&self) -> bool {
         self.number >= 1
+            && (self.by.is_none() || self.forced.is_some())
             && match self.ended {
                 Some((_, End::Forced)) => self.forced.is_some(),
                 Some((_, End::Cancelled)) => self.forced.is_none(),
@@ -121,6 +141,8 @@ struct RemovalValue {
         with = "time::serde::rfc3339::option"
     )]
     forced: Option<OffsetDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -141,6 +163,7 @@ pub fn encode_removal(r: &Removal) -> Result<Vec<u8>, FormatError> {
         number: r.number,
         requested: r.requested,
         forced: r.forced,
+        by: r.by.map(|f| f.to_string()),
         ended: r.ended.map(|(t, _)| t),
         how: r.ended.map(|(_, h)| h),
     })
@@ -155,10 +178,15 @@ pub fn decode_removal(value: &[u8]) -> Result<Removal, FormatError> {
         (None, None) => None,
         _ => return Err(FormatError),
     };
+    let by =
+        v.by.map(|b| AdminFingerprint::parse(&b))
+            .transpose()
+            .map_err(|_| FormatError)?;
     let r = Removal {
         number: v.number,
         requested: v.requested,
         forced: v.forced,
+        by,
         ended,
     };
     (v.version == REMOVAL_VERSION && r.well_formed())
@@ -169,7 +197,8 @@ pub fn decode_removal(value: &[u8]) -> Result<Removal, FormatError> {
 /// Whether `next` may be written where `last` is (`None`: no record), under the module's rule 2:
 /// the first removal is number 1, a new one follows only an ended one with its number plus 1, and
 /// both start open; a change of a removal that is not over keeps its number and `requested`, and
-/// a `forced` already set; nothing follows an ended removal but a new one.
+/// a `forced` already set with its `by`; nothing follows an ended removal but a new one. Whether
+/// `next`'s own fields agree is not looked at here ([`change`] checks it first).
 pub fn follows(last: Option<&Removal>, next: &Removal) -> bool {
     let opens = |number| *next == Removal::open(number, next.requested);
     match last {
@@ -178,7 +207,7 @@ pub fn follows(last: Option<&Removal>, next: &Removal) -> bool {
         Some(l) => {
             next.number == l.number
                 && next.requested == l.requested
-                && (l.forced.is_none() || next.forced == l.forced)
+                && (l.forced.is_none() || (next.forced, next.by) == (l.forced, l.by))
         }
     }
 }
@@ -196,9 +225,10 @@ pub struct NotAStep {
 /// Changes the removal record of `role` on `node`: `step` is given the record there (`None`:
 /// none) and gives the record to write, or `None` to write nothing. By compare-and-swap on the
 /// revision read ("absent" without a record), read again after a conflict; a record there that
-/// cannot be read is an error and nothing is written over it, and a record `step` gives that does
-/// not follow the one there ([`follows`]) is refused ([`MemberError::Removal`]). The record there
-/// once done.
+/// cannot be read is an error and nothing is written over it, and a record `step` gives whose
+/// fields do not agree, or that does not follow the one there ([`follows`]), is refused
+/// ([`MemberError::Removal`]). Only for `compute` ([`removal_key`]). Returns the record there once
+/// done.
 pub async fn change(
     store: &Store,
     node: &Name,
@@ -209,7 +239,7 @@ pub async fn change(
     for _ in 0..ATTEMPTS {
         let (last, precondition) = match store.get(&key).await? {
             Some(v) => (
-                Some(decode_removal(&v.value).map_err(format_error(key.as_str()))?),
+                Some(decode_removal(&v.value).map_err(bad_form(WHAT, key.as_str()))?),
                 Precondition::Revision(v.revision),
             ),
             None => (None, Precondition::Absent),
@@ -220,12 +250,12 @@ pub async fn change(
         if last.as_ref() == Some(&next) {
             return Ok(last);
         }
-        if !follows(last.as_ref(), &next) {
+        if !next.well_formed() || !follows(last.as_ref(), &next) {
             return Err(MemberError::Removal(NotAStep {
                 key: key.as_str().to_owned(),
             }));
         }
-        let value = encode_removal(&next).map_err(format_error(key.as_str()))?;
+        let value = encode_removal(&next).map_err(bad_form(WHAT, key.as_str()))?;
         match store.put(key.clone(), value, precondition).await {
             Ok(_) => return Ok(Some(next)),
             // Another writer changed it: read again.
@@ -259,7 +289,8 @@ fn past(since: OffsetDateTime, limit: Duration, now: OffsetDateTime) -> bool {
 }
 
 /// The state of the removal of a member role from member `record` and its cleared mark (`None`:
-/// none, or one that cannot be read, which decides nothing), at `now`; `None` for a record that
+/// none, or one that cannot be read, which decides nothing: such a removal is shown undecided, in
+/// progress or failed, and the list must say why, RR-2), at `now`; `None` for a record that
 /// is not being removed. A mark ends it (`reported`, `never_joined` and `restore` as done,
 /// `forced` and `forgotten` as forced, the administrator's); without one a record `removing` is
 /// requested (with no time limit: a voter whose removal the reconciler refuses waits there), and a

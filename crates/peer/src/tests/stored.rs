@@ -1184,7 +1184,7 @@ async fn cleared_marks_change_nothing_of_the_roster() {
         )
         .await
         .unwrap();
-    let mark = |how| Mark { how, time: at(2) };
+    let mark = |how| Mark::new(how, at(2));
     cleared::mark(&store, 2, &mark(How::Reported))
         .await
         .unwrap();
@@ -1212,7 +1212,16 @@ async fn cleared_marks_change_nothing_of_the_roster() {
 
     // While it runs: a mark of the current member and a removal record, then a pin the roster is
     // seen to read (it is applied after them).
-    cleared::mark(&store, 1, &mark(How::Forced)).await.unwrap();
+    // Written as it is (a mark is never written for a current record through `cleared::mark`):
+    // what a reader must still take apart from the records.
+    store
+        .put(
+            cleared::mark_key(1).unwrap(),
+            cleared::encode_mark(&mark(How::Forced)).unwrap(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
     removal::change(&store, &c1.node, torngat_api::node::Role::Compute, |_| {
         Some(Removal::open(1, at(3)))
     })

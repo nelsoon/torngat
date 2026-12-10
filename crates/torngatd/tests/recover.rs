@@ -499,6 +499,29 @@ fn rows(k2: &Peer, k3: &Peer) -> Vec<(Key, Vec<u8>)> {
             Key::new("platform", ["nodeidentities", "k2"]).unwrap(),
             serde_json::to_vec(&identity).unwrap(),
         ),
+        // Role removal (RR-1): cleared marks, one that reads and one that does not, and a removal
+        // record, as a store of a later step holds them.
+        (
+            torngat_members::cleared::mark_key(5).unwrap(),
+            torngat_members::cleared::encode_mark(&torngat_members::cleared::Mark::new(
+                torngat_members::cleared::How::Forced,
+                time::OffsetDateTime::UNIX_EPOCH,
+            ))
+            .unwrap(),
+        ),
+        (
+            torngat_members::cleared::mark_key(9).unwrap(),
+            b"not a mark".to_vec(),
+        ),
+        (
+            torngat_members::removal::removal_key(&name("s5"), torngat_api::node::Role::Compute)
+                .unwrap(),
+            torngat_members::removal::encode_removal(&torngat_members::removal::Removal::open(
+                1,
+                time::OffsetDateTime::UNIX_EPOCH,
+            ))
+            .unwrap(),
+        ),
     ]
 }
 

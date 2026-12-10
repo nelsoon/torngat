@@ -5150,11 +5150,7 @@ mod tests {
         use torngat_api::node::MemberState::*;
         use torngat_members::cleared::{How, Mark, encode_mark, mark_key};
         let row = |key, value| (key, torngat_store::Versioned { revision: 3, value });
-        let mark = encode_mark(&Mark {
-            how: How::Forced,
-            time: time::OffsetDateTime::UNIX_EPOCH,
-        })
-        .unwrap();
+        let mark = encode_mark(&Mark::new(How::Forced, time::OffsetDateTime::UNIX_EPOCH)).unwrap();
         for (state, want) in [
             (Voter, None),
             (Ready, None),

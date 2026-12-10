@@ -83,10 +83,7 @@ fn cleared_marks_change_nothing_of_the_records_the_meeting_reads() {
             format!(r#"{{"version":1,"spki_sha256":"{}"}}"#, "cd".repeat(32)).into_bytes(),
         ),
     ];
-    let mark = Mark {
-        how: How::Forced,
-        time: OffsetDateTime::UNIX_EPOCH,
-    };
+    let mark = Mark::new(How::Forced, OffsetDateTime::UNIX_EPOCH);
     let with: Vec<_> = without
         .iter()
         .cloned()

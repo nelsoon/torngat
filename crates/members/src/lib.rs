@@ -425,6 +425,20 @@ pub enum MemberError {
     /// A removal record does not change that way ([`removal::change`]).
     #[error(transparent)]
     Removal(#[from] removal::NotAStep),
+    /// A cleared mark or a removal record in a form this version does not read (nothing is decided
+    /// from it, and nothing is written over it) or does not write.
+    #[error("{what} {key} is not in a form this version reads or writes")]
+    BadForm { what: &'static str, key: String },
+    /// A cleared mark is not written for that record ([`cleared::mark`]): only for one removed,
+    /// or one being removed when a restore writes it.
+    #[error(
+        "member {id} is {state:?}: a cleared mark is written only for a removed member record (or \
+         one being removed, by a restore)"
+    )]
+    NotEnded { id: NodeId, state: MemberState },
+    /// A role whose removal has no removal record ([`removal::removal_key`]).
+    #[error("the role {0} has no removal record: only compute's removal is recorded")]
+    NoRemovalRecord(String),
     #[error(transparent)]
     Key(#[from] KeyError),
     #[error(transparent)]
@@ -491,7 +505,7 @@ impl Members {
         match self.marks.get(&id) {
             None => Ok(None),
             Some(Ok(m)) => Ok(Some(m)),
-            Some(Err(e)) => Err(format_error(cleared::mark_key(id)?.as_str())(*e)),
+            Some(Err(e)) => Err(bad_form(cleared::WHAT, cleared::mark_key(id)?.as_str())(*e)),
         }
     }
 
@@ -653,6 +667,14 @@ impl Members {
     /// The highest id that has a record.
     fn highest(&self) -> Option<NodeId> {
         self.records.last().map(|(id, _, _)| *id)
+    }
+}
+
+/// A [`MemberError::BadForm`] about `what` at `key`.
+fn bad_form<'a>(what: &'static str, key: &'a str) -> impl FnOnce(FormatError) -> MemberError + 'a {
+    move |_| MemberError::BadForm {
+        what,
+        key: key.to_owned(),
     }
 }
 

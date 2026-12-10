@@ -8,7 +8,27 @@ use crate::cleared::{self, How, Mark};
 use crate::removal::{self, End, Removal, State};
 
 fn mark_of(how: How, t: i64) -> Mark {
-    Mark { how, time: at(t) }
+    Mark::new(how, at(t))
+}
+
+/// The fingerprint of an administrator's key, as the API writes it (#141).
+fn admin(byte: &str) -> torngat_pki::admin::AdminFingerprint {
+    torngat_pki::admin::AdminFingerprint::parse(&format!("torngatk1-sha256:{}", byte.repeat(32)))
+        .unwrap()
+}
+
+/// A new member record of `node`, moved on to `to` (`removing`, or `removing` then `removed`).
+async fn ended(s: &Store, node: &str, to: MemberState) -> NodeId {
+    let id = create(s, &new(node), at(1)).await.unwrap();
+    set_state(s, id, &[MemberState::Adding], MemberState::Removing, at(2))
+        .await
+        .unwrap();
+    if to == MemberState::Removed {
+        set_state(s, id, &[MemberState::Removing], MemberState::Removed, at(3))
+            .await
+            .unwrap();
+    }
+    id
 }
 
 /// Known answers: only ever added to. The cleared mark, one per `how`, its key, and what is
@@ -76,12 +96,6 @@ fn role_removal_known_answers() {
     assert_eq!(
         removal::removal_key(&n2, Role::Compute).unwrap().as_str(),
         "platform/roleremovals/n2/compute"
-    );
-    assert_eq!(
-        removal::removal_key(&n2, Role::StandbyController)
-            .unwrap()
-            .as_str(),
-        "platform/roleremovals/n2/standby-controller"
     );
     let open = Removal::open(3, at(1_798_761_600));
     let forced = Removal {
@@ -158,14 +172,18 @@ fn role_removal_known_answers() {
 async fn a_cleared_mark_is_written_once() {
     let dir = TempDir::new().unwrap();
     let s = one(dir.path()).await;
-    let k = cleared::mark_key(2).unwrap();
+    let id = ended(&s, "n2", MemberState::Removed).await;
+    let k = cleared::mark_key(id).unwrap();
     let first = mark_of(How::Reported, 5);
-    assert_eq!(cleared::mark(&s, 2, &first).await.unwrap(), first);
+    assert_eq!(
+        cleared::mark(&s, id, &first).await.unwrap(),
+        (first.clone(), true)
+    );
     let stored = s.get(&k).await.unwrap().unwrap();
     for how in [How::Forced, How::Forgotten, How::Reported, How::Restore] {
         assert_eq!(
-            cleared::mark(&s, 2, &mark_of(how, 9)).await.unwrap(),
-            first,
+            cleared::mark(&s, id, &mark_of(how, 9)).await.unwrap(),
+            (first.clone(), false),
             "{how:?}"
         );
         let after = s.get(&k).await.unwrap().unwrap();
@@ -175,20 +193,21 @@ async fn a_cleared_mark_is_written_once() {
         );
     }
     let m = read(&s).await.unwrap();
-    assert_eq!(m.cleared(2).unwrap(), Some(&first));
+    assert_eq!(m.cleared(id).unwrap(), Some(&first));
     assert_eq!(m.cleared(1).unwrap(), None);
-    // A mark that does not decode.
-    let k3 = cleared::mark_key(3).unwrap();
+    // A mark that does not decode, of another removed record.
+    let other = ended(&s, "n3", MemberState::Removed).await;
+    let k3 = cleared::mark_key(other).unwrap();
     s.put(k3.clone(), b"{}".to_vec(), Precondition::Absent)
         .await
         .unwrap();
     assert!(matches!(
-        read(&s).await.unwrap().cleared(3),
-        Err(MemberError::Format { .. })
+        read(&s).await.unwrap().cleared(other),
+        Err(MemberError::BadForm { .. })
     ));
     assert!(matches!(
-        cleared::mark(&s, 3, &first).await,
-        Err(MemberError::Format { .. })
+        cleared::mark(&s, other, &first).await,
+        Err(MemberError::BadForm { .. })
     ));
     assert_eq!(s.get(&k3).await.unwrap().unwrap().value, b"{}".to_vec());
     s.shutdown().await.unwrap();
@@ -199,13 +218,14 @@ async fn a_cleared_mark_is_written_once() {
 async fn marks_written_at_once_leave_one() {
     let dir = TempDir::new().unwrap();
     let s = one(dir.path()).await;
+    let id = ended(&s, "n2", MemberState::Removed).await;
     let hows = [How::Reported, How::Forced, How::Forgotten, How::Restore];
     let tasks: Vec<_> = hows
         .iter()
         .zip(0..)
         .map(|(how, t)| {
             let (s, m) = (s.clone(), mark_of(*how, t));
-            tokio::spawn(async move { cleared::mark(&s, 4, &m).await.unwrap() })
+            tokio::spawn(async move { cleared::mark(&s, id, &m).await.unwrap() })
         })
         .collect();
     let mut answers = Vec::new();
@@ -215,14 +235,16 @@ async fn marks_written_at_once_leave_one() {
     let stored = read(&s)
         .await
         .unwrap()
-        .cleared(4)
+        .cleared(id)
         .unwrap()
         .cloned()
         .unwrap();
     assert!(
-        answers.iter().all(|a| *a == stored),
+        answers.iter().all(|(a, _)| *a == stored),
         "{answers:?} {stored:?}"
     );
+    let written = answers.iter().filter(|(_, w)| *w).count();
+    assert_eq!(written, 1, "one writer wrote it: {answers:?}");
     s.shutdown().await.unwrap();
 }
 
@@ -310,7 +332,7 @@ async fn a_removal_record_changes_only_by_its_steps() {
         .await
         .unwrap();
     let r = removal::change(&s, &n3, Role::Compute, |_| Some(Removal::open(1, at(1)))).await;
-    assert!(matches!(r, Err(MemberError::Format { .. })), "{r:?}");
+    assert!(matches!(r, Err(MemberError::BadForm { .. })), "{r:?}");
     assert_eq!(s.get(&k3).await.unwrap().unwrap().value, b"{}".to_vec());
     s.shutdown().await.unwrap();
 }
@@ -342,13 +364,16 @@ async fn removal_steps_made_at_once_are_never_lost() {
             tokio::spawn(async move {
                 for _ in 0..STEPS {
                     let mut tries = 0..TRIES;
-                    let _written = loop {
+                    loop {
                         assert!(tries.next().is_some(), "a step never made");
                         match removal::change(&s, &name("n2"), Role::Compute, step).await {
                             Err(MemberError::Contended) => continue,
-                            r => break r.unwrap(),
+                            r => {
+                                r.unwrap();
+                                break;
+                            }
                         }
-                    };
+                    }
                 }
             })
         })
@@ -658,5 +683,292 @@ async fn a_store_with_marks_recovers_and_restores() {
         s.get(&removal_key).await.unwrap().unwrap().value,
         removal_value
     );
+    s.shutdown().await.unwrap();
+}
+
+/// Known answers: only ever added to. A mark of an administrator's act with the fingerprint of the
+/// administrator's key, as the API writes it (#141, `torngatk1-sha256:<64 lowercase hex>`); a
+/// `by` that is empty, of another form, or on a mark no administrator made, is refused.
+#[test]
+fn cleared_marks_with_their_administrator_known_answers() {
+    let by = format!("torngatk1-sha256:{}", "ab".repeat(32));
+    for (how, name) in [(How::Forced, "forced"), (How::Forgotten, "forgotten")] {
+        let text =
+            format!(r#"{{"version":1,"how":"{name}","time":"2027-01-01T00:00:00Z","by":"{by}"}}"#);
+        let m = Mark {
+            by: Some(admin("ab")),
+            ..mark_of(how, 1_798_761_600)
+        };
+        assert_eq!(
+            String::from_utf8(cleared::encode_mark(&m).unwrap()).unwrap(),
+            text
+        );
+        assert_eq!(cleared::decode_mark(text.as_bytes()), Ok(m), "{text}");
+    }
+    let t = r#""time":"2027-01-01T00:00:00Z""#;
+    for bad in [
+        format!(r#"{{"version":1,"how":"forced",{t},"by":""}}"#),
+        format!(
+            r#"{{"version":1,"how":"forced",{t},"by":"{}"}}"#,
+            "ab".repeat(32)
+        ),
+        format!(
+            r#"{{"version":1,"how":"forced",{t},"by":"torngatk1-sha256:{}"}}"#,
+            "AB".repeat(32)
+        ),
+        format!(
+            r#"{{"version":1,"how":"forced",{t},"by":"torngatk1-sha256:{}"}}"#,
+            "ab".repeat(31)
+        ),
+        format!(
+            r#"{{"version":1,"how":"forced",{t},"by":"sha256:{}"}}"#,
+            "ab".repeat(32)
+        ),
+        format!(r#"{{"version":1,"how":"forced",{t},"by":7}}"#),
+        format!(r#"{{"version":1,"how":"reported",{t},"by":"{by}"}}"#),
+        format!(r#"{{"version":1,"how":"never_joined",{t},"by":"{by}"}}"#),
+        format!(r#"{{"version":1,"how":"restore",{t},"by":"{by}"}}"#),
+    ] {
+        assert_eq!(
+            cleared::decode_mark(bad.as_bytes()),
+            Err(FormatError),
+            "{bad}"
+        );
+    }
+    // A `null` is no `by`, as for every optional field of these formats.
+    assert_eq!(
+        cleared::decode_mark(format!(r#"{{"version":1,"how":"forced",{t},"by":null}}"#).as_bytes()),
+        Ok(mark_of(How::Forced, 1_798_761_600))
+    );
+    for how in [How::Reported, How::NeverJoined, How::Restore] {
+        let m = Mark {
+            by: Some(admin("ab")),
+            ..mark_of(how, 0)
+        };
+        assert_eq!(cleared::encode_mark(&m), Err(FormatError), "{how:?}");
+    }
+}
+
+/// Known answers: only ever added to. A removal forced with the fingerprint of the
+/// administrator's key (#141), pending and ended; a `by` that is empty, of another form, or
+/// without `forced`, is refused.
+#[test]
+fn role_removal_with_its_administrator_known_answers() {
+    let by = format!("torngatk1-sha256:{}", "cd".repeat(32));
+    let forced = Removal {
+        forced: Some(at(1_798_765_200)),
+        by: Some(admin("cd")),
+        ..Removal::open(3, at(1_798_761_600))
+    };
+    let req = r#""version":1,"number":3,"requested":"2027-01-01T00:00:00Z""#;
+    let frc = r#""forced":"2027-01-01T01:00:00Z""#;
+    let end = r#""ended":"2027-01-01T02:00:00Z""#;
+    for (r, text) in [
+        (forced.clone(), format!(r#"{{{req},{frc},"by":"{by}"}}"#)),
+        (
+            Removal {
+                ended: Some((at(1_798_768_800), End::Forced)),
+                ..forced.clone()
+            },
+            format!(r#"{{{req},{frc},"by":"{by}",{end},"how":"forced"}}"#),
+        ),
+    ] {
+        assert_eq!(
+            String::from_utf8(removal::encode_removal(&r).unwrap()).unwrap(),
+            text
+        );
+        assert_eq!(removal::decode_removal(text.as_bytes()), Ok(r), "{text}");
+    }
+    for bad in [
+        format!(r#"{{{req},{frc},"by":""}}"#),
+        format!(r#"{{{req},{frc},"by":"{}"}}"#, "cd".repeat(32)),
+        format!(
+            r#"{{{req},{frc},"by":"torngatk1-sha256:{}"}}"#,
+            "CD".repeat(32)
+        ),
+        format!(r#"{{{req},"by":"{by}"}}"#),
+        format!(r#"{{{req},"by":"{by}",{end},"how":"done"}}"#),
+    ] {
+        assert_eq!(
+            removal::decode_removal(bad.as_bytes()),
+            Err(FormatError),
+            "{bad}"
+        );
+    }
+    let unforced = Removal {
+        by: Some(admin("cd")),
+        ..Removal::open(3, at(0))
+    };
+    assert_eq!(removal::encode_removal(&unforced), Err(FormatError));
+}
+
+/// A mark is written only for a member record that ended: refused, writing nothing, for an id
+/// without a record, a current record (whatever its state), and one `removing` but by a restore;
+/// taken for one removed (any `how`), and for one `removing` by a restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cleared_mark_is_written_only_for_a_record_that_ended() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let current = create(&s, &new("n2"), at(1)).await.unwrap();
+    let removing = ended(&s, "n3", MemberState::Removing).await;
+    let removed = ended(&s, "n4", MemberState::Removed).await;
+    let unused = removed + 10;
+    let all = [
+        How::Reported,
+        How::NeverJoined,
+        How::Forgotten,
+        How::Forced,
+        How::Restore,
+    ];
+    let absent = |id| {
+        let s = s.clone();
+        async move {
+            s.get(&cleared::mark_key(id).unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        }
+    };
+    for how in all {
+        let r = cleared::mark(&s, unused, &mark_of(how, 5)).await;
+        assert!(
+            matches!(r, Err(MemberError::NoRecord(id)) if id == unused),
+            "{how:?} {r:?}"
+        );
+        for id in [FIRST_ID, current] {
+            let r = cleared::mark(&s, id, &mark_of(how, 5)).await;
+            assert!(
+                matches!(r, Err(MemberError::NotEnded { .. })),
+                "{how:?} {r:?}"
+            );
+        }
+    }
+    for how in [How::Reported, How::NeverJoined, How::Forgotten, How::Forced] {
+        let r = cleared::mark(&s, removing, &mark_of(how, 5)).await;
+        assert!(
+            matches!(r, Err(MemberError::NotEnded { .. })),
+            "{how:?} {r:?}"
+        );
+    }
+    for id in [unused, FIRST_ID, current, removing] {
+        assert!(absent(id).await, "member {id}: nothing written");
+    }
+    let restore = mark_of(How::Restore, 6);
+    assert_eq!(
+        cleared::mark(&s, removing, &restore).await.unwrap(),
+        (restore, true)
+    );
+    let forced = Mark {
+        by: Some(admin("ab")),
+        ..mark_of(How::Forced, 7)
+    };
+    assert_eq!(
+        cleared::mark(&s, removed, &forced).await.unwrap(),
+        (forced.clone(), true)
+    );
+    assert_eq!(
+        read(&s).await.unwrap().cleared(removed).unwrap(),
+        Some(&forced)
+    );
+    // A mark that names an administrator for an act that is not one is not written.
+    let wrong = Mark {
+        by: Some(admin("ab")),
+        ..mark_of(How::Reported, 8)
+    };
+    let other = ended(&s, "n5", MemberState::Removed).await;
+    let r = cleared::mark(&s, other, &wrong).await;
+    assert!(matches!(r, Err(MemberError::BadForm { .. })), "{r:?}");
+    assert!(absent(other).await);
+    s.shutdown().await.unwrap();
+}
+
+/// Only `compute` has a removal record: any other role is refused, by its key and by a change, and
+/// nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_compute_has_a_removal_record() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let n2 = name("n2");
+    for (role, text) in [
+        (Role::Controller, "controller"),
+        (Role::StandbyController, "standby-controller"),
+        (Role::Storage, "storage"),
+        (Role::Gateway, "gateway"),
+    ] {
+        let r = removal::removal_key(&n2, role);
+        assert!(
+            matches!(&r, Err(MemberError::NoRemovalRecord(n)) if n == text),
+            "{role:?} {r:?}"
+        );
+        let r = removal::change(&s, &n2, role, |_| Some(Removal::open(1, at(1)))).await;
+        assert!(
+            matches!(r, Err(MemberError::NoRemovalRecord(_))),
+            "{role:?} {r:?}"
+        );
+        let key = Key::new("platform", ["roleremovals", "n2", text]).unwrap();
+        assert!(s.get(&key).await.unwrap().is_none(), "{text}");
+    }
+    s.shutdown().await.unwrap();
+}
+
+/// A step whose own fields do not agree is not a step, whatever it follows, and writes nothing:
+/// `by` without `forced`, an end `cancelled` of a removal it forces, an end `forced` of one not
+/// forced; and once forced, its `by` is kept as its `forced` is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_whose_fields_do_not_agree_is_not_a_step() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let n2 = name("n2");
+    let k = removal::removal_key(&n2, Role::Compute).unwrap();
+    let write = |r: Removal| removal::change(&s, &n2, Role::Compute, move |_| Some(r.clone()));
+    let refused = |r: Result<Option<Removal>, MemberError>| {
+        assert!(matches!(r, Err(MemberError::Removal(_))), "{r:?}");
+    };
+    let open = Removal::open(1, at(1));
+    write(open.clone()).await.unwrap();
+    let before = s.get(&k).await.unwrap().unwrap();
+    refused(
+        write(Removal {
+            by: Some(admin("ab")),
+            ..open.clone()
+        })
+        .await,
+    );
+    refused(
+        write(Removal {
+            forced: Some(at(2)),
+            ended: Some((at(3), End::Cancelled)),
+            ..open.clone()
+        })
+        .await,
+    );
+    refused(
+        write(Removal {
+            ended: Some((at(3), End::Forced)),
+            ..open.clone()
+        })
+        .await,
+    );
+    assert_eq!(s.get(&k).await.unwrap().unwrap().revision, before.revision);
+    let forced = Removal {
+        forced: Some(at(2)),
+        by: Some(admin("ab")),
+        ..open.clone()
+    };
+    write(forced.clone()).await.unwrap();
+    for by in [None, Some(admin("cd"))] {
+        refused(
+            write(Removal {
+                by,
+                ..forced.clone()
+            })
+            .await,
+        );
+    }
+    let ended = Removal {
+        ended: Some((at(4), End::Forced)),
+        ..forced.clone()
+    };
+    assert_eq!(write(ended.clone()).await.unwrap(), Some(ended));
     s.shutdown().await.unwrap();
 }

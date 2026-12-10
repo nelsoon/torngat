@@ -1124,6 +1124,13 @@ mod tests {
             (keys::image_settings().unwrap(), true),
             (keys::boot_policy().unwrap(), true),
             (keys::boot_record(&n1).unwrap(), true),
+            // Role removal (RR-1): the cleared marks and the removal records are the backup's.
+            (torngat_members::cleared::mark_key(7).unwrap(), true),
+            (
+                torngat_members::removal::removal_key(&n1, torngat_api::node::Role::Compute)
+                    .unwrap(),
+                true,
+            ),
             // The restore writes the key given instead: no key removed since the backup comes
             // back, and a binary made before administrator keys refuses the restored store.
             (admin_keys_key().unwrap(), false),
@@ -1272,7 +1279,8 @@ mod tests {
 
     /// A stopped store in `dir` holding the member records `records` (written through Raft, as
     /// member 1 alone), and `garbage` as the record of each id given: what a restore in place
-    /// finds on a node before it sets its store aside.
+    /// finds on a node before it sets its store aside. Beside them, cleared marks (role removal,
+    /// RR-1): one that reads for each record, and one that does not.
     async fn old_store(
         dir: &Path,
         records: &[(
@@ -1315,6 +1323,20 @@ mod tests {
                 .await
                 .unwrap();
         }
+        use torngat_members::cleared::{How, Mark, encode_mark, mark_key};
+        let mark = encode_mark(&Mark::new(How::Reported, OffsetDateTime::UNIX_EPOCH)).unwrap();
+        for (id, ..) in records {
+            s.put(mark_key(*id).unwrap(), mark.clone(), Precondition::Absent)
+                .await
+                .unwrap();
+        }
+        s.put(
+            mark_key(999).unwrap(),
+            b"not a mark".to_vec(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
         s.shutdown().await.unwrap();
     }
 
