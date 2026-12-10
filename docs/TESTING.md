@@ -76,8 +76,11 @@ understood, a changed meaning, a call removed, a change of `API_VERSION`), raise
 `torngat_proto::CONTROL_PROTOCOL` (and the oldest number to the one before it). A change of the
 meaning of a field of those JSON forms raises it too. A change that a peer of the current number
 skips safely (a new `Sync` kind, which a node declares; a new call with a stated fallback on
-`UNIMPLEMENTED`) does not. The rule is in the header of `control.proto`; no test
-enforces it yet. The tests of the rule use numbers injected in tests
+`UNIMPLEMENTED`) does not. The rule is in the header of `control.proto`. A test enforces that a
+decision was made (`crates/proto/tests/protocol_number.rs`): every PR that changes `control.proto`
+appends one line to `crates/proto/proto/control.proto.hashes` (the number, the file's SHA-256, and
+"number raised: …" or "same number: …" with the reason); the test prints the line to add. It does
+not judge the reason, and does not see the JSON forms. The tests of the rule use numbers injected in tests
 (`Controller::with_control_protocol`): a cluster of one build cannot produce a refusal.
 
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
