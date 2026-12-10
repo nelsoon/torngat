@@ -16,8 +16,10 @@
 //! - A node whose role is the controller's: its store, peer listener and services (`run`'s
 //!   controller run, moved as it was), or, after a refused recovery, the endpoint that points
 //!   nodes to the leader that refused it. A member that does not vote: its store and listener,
-//!   tried again while they cannot start, and, as a controller member, its controller
-//!   certificate and the keys a leader needs.
+//!   tried again while they cannot start, its API with a certificate the leader issues it
+//!   ([`crate::standby_api`]: only its version served, the administrator sent to the leader; never
+//!   the control or join endpoint, never reported as running the services), and, as a controller
+//!   member, its controller certificate and the keys a leader needs.
 //! - The leave guard is its replica's: it reports, about once a second, whether it allows the end
 //!   of its membership (`leave_allowed`), which the agent reads before it writes that end. It
 //!   records its evidence in its copy first (S1-6b), as it does its answer `left`.
@@ -592,11 +594,12 @@ pub(crate) async fn controller(a: Args) -> Res<()> {
         return crate::run_controller(a.data, node, section, agent, reports, a.at).await;
     }
     crate::recover::at_start(&a.data, None)?;
-    standby(a.data, node, section, agent, reports, &m.ca()?).await
+    standby(a.data, node, section, agent, reports, &m.ca()?, a.at).await
 }
 
-/// A member that does not vote, in the controller program: its report to the agent, and its store
-/// and listener ([`standby_loop`]) until a stop signal or a fault of its store.
+/// A member that does not vote, in the controller program: its report to the agent, and its store,
+/// listener and API on the API's addresses of `at` ([`standby_loop`]) until a stop signal or a
+/// fault of its store. It never reports that it runs the controller's services.
 async fn standby(
     data: PathBuf,
     node: Name,
@@ -604,6 +607,7 @@ async fn standby(
     agent: Arc<Agent>,
     reports: Reports,
     ca: &Certificate,
+    at: crate::Addresses,
 ) -> Res<()> {
     let guard = meeting::Guard::new(tokio::time::Instant::now(), meeting::Timing::DEFAULT);
     tokio::spawn(report(
@@ -620,12 +624,20 @@ async fn standby(
         data: data.clone(),
         ca_der: ca.der(),
         issuer: {
-            let (agent, data) = (agent.clone(), data.clone());
+            let (agent, data, node) = (agent.clone(), data.clone(), node.clone());
             Box::new(move |id| member::Issuer::Agent(agent.clone(), data.clone(), node.clone(), id))
         },
         promotion: Some(agent),
         reports,
         failed_starts: Arc::default(),
+        api: Some((
+            node,
+            crate::standby_api::At {
+                loopback: at.api,
+                network: at.api_tls,
+                retry: crate::standby_api::LISTEN_RETRY,
+            },
+        )),
     };
     standby_loop(&ctx, &m, &guard, crate::stop_signal()).await
 }

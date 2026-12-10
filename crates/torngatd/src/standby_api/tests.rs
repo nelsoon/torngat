@@ -1,0 +1,410 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Mutex;
+
+use torngat_pki::{Ca, MemberServer};
+
+use super::*;
+
+/// What a test's leader was asked: the CSRs, and the member's key file as it was at each request.
+type Asked = Arc<Mutex<Vec<(Vec<u8>, Option<String>)>>>;
+
+/// A leader that records each request and answers with `answer` (given the CSR).
+fn leader(
+    dir: &Path,
+    answer: impl Fn(&[u8]) -> Result<String, Failure> + Send + Sync + 'static,
+) -> (Ask, Asked) {
+    let asked: Asked = Arc::default();
+    let (seen, key) = (asked.clone(), dir.join(KEY));
+    let answer = Arc::new(answer);
+    let ask: Ask = Arc::new(move |csr| {
+        let held = std::fs::read_to_string(&key).ok();
+        seen.lock().unwrap().push((csr.clone(), held));
+        let answer = answer.clone();
+        Box::pin(async move { answer(&csr) })
+    });
+    (ask, asked)
+}
+
+fn knows(yes: bool) -> Knows {
+    Arc::new(move || Box::pin(async move { Ok(yes) }))
+}
+
+/// Its certificate side in `data`, of the cluster CA `ca`, asking `ask`.
+fn certs(
+    data: &Path,
+    ca: &Ca,
+    ask: Ask,
+    knows_voter: bool,
+) -> (Certs, watch::Receiver<Option<Arc<CertSlot>>>) {
+    let (slot, rx) = watch::channel(None);
+    (
+        Certs {
+            files: Files::of(data, ca.cert_der()),
+            ask,
+            knows: knows(knows_voter),
+            slot,
+        },
+        rx,
+    )
+}
+
+/// What the leader signs for a CSR: the API certificate, from `at`.
+fn signed(ca: &Ca, csr: &[u8], at: OffsetDateTime) -> String {
+    ca.sign_member_csr(MemberServer::Api, &Name::new("s2").unwrap(), csr, at)
+        .unwrap()
+        .chain_pem
+}
+
+/// What [`ask_leader`] makes of a leader that refuses the call as unknown.
+fn unknown() -> Failure {
+    Failure::OlderLeader
+}
+
+/// A leader that answers nothing.
+fn none() -> Failure {
+    Failure::Other("no leader known".into())
+}
+
+fn spki_of_csr(csr: &[u8]) -> String {
+    torngat_pki::ca::csr_spki_sha256(csr).unwrap()
+}
+
+fn spki_of_key(pem: &str) -> String {
+    torngat_pki::hex_sha256(&torngat_pki::ca::node_key_spki(pem).unwrap())
+}
+
+/// Case 1: the key is made once, written (0600) before its first request leaves the node, and the
+/// same key is asked for again after a request that got nothing (as after a stop between the two).
+#[tokio::test]
+async fn the_api_key_is_made_once_and_before_its_request() {
+    use std::os::unix::fs::PermissionsExt;
+    let data = tempfile::tempdir().unwrap();
+    let ca = Ca::generate().unwrap();
+    let dir = data.path().join(crate::member::MEMBER_DIR);
+    let (ask, asked) = leader(&dir, |_| Err(none()));
+    let (c, _) = certs(data.path(), &ca, ask, true);
+    for _ in 0..2 {
+        assert!(matches!(c.attempt().await, Err(Failure::Other(_))));
+    }
+    let key = std::fs::read_to_string(dir.join(KEY)).unwrap();
+    let mode = std::fs::metadata(dir.join(KEY))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    for (csr, held) in asked.iter() {
+        assert_eq!(
+            held.as_deref(),
+            Some(key.as_str()),
+            "the key was not written first"
+        );
+        assert_eq!(spki_of_csr(csr), spki_of_key(&key));
+    }
+}
+
+/// Case 4: a chain is kept and presented only for this member's key, under `api.torngat` alone,
+/// from the cluster CA, valid now. A chain for another key, for another name (the controller
+/// certificate of the same key), of another CA or expired is not kept; an answer of the leader that
+/// is one of them is neither written nor presented. A chain left without its key is not presented:
+/// a new key is made, and asked for.
+#[tokio::test]
+async fn a_certificate_for_another_key_or_name_is_not_kept() {
+    let data = tempfile::tempdir().unwrap();
+    let ca = Ca::generate().unwrap();
+    let files = Files::of(data.path(), ca.cert_der());
+    let key = files.key().unwrap();
+    let csr = crate::promotion::csr(&key).unwrap();
+    let now = OffsetDateTime::now_utc();
+    let s2 = Name::new("s2").unwrap();
+    let other_key =
+        crate::promotion::csr(&torngat_pki::ca::node_key().unwrap().serialize_pem()).unwrap();
+    let other_ca = Ca::generate().unwrap();
+    let good = signed(&ca, &csr, now);
+    assert!(files.check(good.as_bytes(), &key, now).is_ok());
+    let bad = [
+        ("another key", signed(&ca, &other_key, now)),
+        (
+            "another name",
+            ca.sign_member_csr(MemberServer::Controller, &s2, &csr, now)
+                .unwrap()
+                .chain_pem,
+        ),
+        ("another CA", signed(&other_ca, &csr, now)),
+        (
+            "expired",
+            signed(
+                &ca,
+                &csr,
+                now - torngat_pki::MEMBER_LIFETIME - time::Duration::days(1),
+            ),
+        ),
+        ("empty", String::new()),
+    ];
+    for (what, chain) in &bad {
+        assert!(files.check(chain.as_bytes(), &key, now).is_err(), "{what}");
+        std::fs::write(files.dir.join(CHAIN), chain).unwrap();
+        assert_eq!(files.kept(&key, now), None, "{what}");
+        // The leader answers it: refused, nothing written or presented.
+        std::fs::remove_file(files.dir.join(CHAIN)).unwrap();
+        let answer = chain.clone();
+        let (ask, _) = leader(&files.dir, move |_| Ok(answer.clone()));
+        let (c, rx) = certs(data.path(), &ca, ask, true);
+        assert!(
+            matches!(c.attempt().await, Err(Failure::Other(_))),
+            "{what}"
+        );
+        assert!(rx.borrow().is_none(), "{what}: presented");
+        assert!(!files.dir.join(CHAIN).exists(), "{what}: written");
+    }
+    // A good chain whose key is gone: a new key is made, the chain is not presented, and the new
+    // key is asked for.
+    std::fs::write(files.dir.join(CHAIN), &good).unwrap();
+    std::fs::remove_file(files.dir.join(KEY)).unwrap();
+    let (ask, asked) = leader(&files.dir, |_| Err(none()));
+    let (c, rx) = certs(data.path(), &ca, ask, true);
+    assert!(matches!(c.attempt().await, Err(Failure::Other(_))));
+    assert!(rx.borrow().is_none(), "a chain without its key presented");
+    let new_key = std::fs::read_to_string(files.dir.join(KEY)).unwrap();
+    assert_ne!(spki_of_key(&new_key), spki_of_key(&key));
+    assert_eq!(
+        spki_of_csr(&asked.lock().unwrap()[0].0),
+        spki_of_key(&new_key)
+    );
+}
+
+/// Case 3: a valid chain kept on disk is presented at start without asking anyone, also while the
+/// store knows no voter; one due for renewal is presented too, and renewed once the store knows a
+/// voter: written, then presented in the same slot.
+#[tokio::test]
+async fn a_kept_certificate_is_served_without_asking() {
+    let data = tempfile::tempdir().unwrap();
+    let ca = Ca::generate().unwrap();
+    let files = Files::of(data.path(), ca.cert_der());
+    let key = files.key().unwrap();
+    let csr = crate::promotion::csr(&key).unwrap();
+    let now = OffsetDateTime::now_utc();
+    std::fs::write(files.dir.join(CHAIN), signed(&ca, &csr, now)).unwrap();
+    let (ask, asked) = leader(&files.dir, |_| panic!("asked"));
+    let (c, rx) = certs(data.path(), &ca, ask, false);
+    assert_eq!(c.attempt().await.unwrap(), Step::Held);
+    assert!(rx.borrow().is_some(), "not presented");
+    assert!(asked.lock().unwrap().is_empty());
+
+    // Due (25 of its 30 days gone): presented, then renewed once the store knows a voter.
+    let old = now - time::Duration::days(25);
+    std::fs::write(files.dir.join(CHAIN), signed(&ca, &csr, old)).unwrap();
+    let ca2 = Ca::from_pem(ca.cert_pem(), &ca.key_pem()).unwrap();
+    let (ask, asked) = leader(&files.dir, move |csr| {
+        Ok(signed(&ca2, csr, OffsetDateTime::now_utc()))
+    });
+    let (c, rx) = certs(data.path(), &ca, ask.clone(), false);
+    assert_eq!(c.attempt().await.unwrap(), Step::NoVoter);
+    let slot = rx.borrow().clone().unwrap();
+    assert!(
+        slot.validity().not_after < now + time::Duration::days(6),
+        "not the kept one"
+    );
+    assert!(asked.lock().unwrap().is_empty());
+    let c = Certs {
+        knows: knows(true),
+        ..c
+    };
+    assert_eq!(c.attempt().await.unwrap(), Step::Held);
+    assert!(
+        Arc::ptr_eq(&slot, &rx.borrow().clone().unwrap()),
+        "another slot"
+    );
+    assert!(slot.validity().not_after > now + time::Duration::days(29));
+    let kept = std::fs::read(files.dir.join(CHAIN)).unwrap();
+    assert_eq!(
+        files.check(&kept, &key, now).unwrap(),
+        slot.validity(),
+        "not written"
+    );
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+/// Case 6 (Q39 a): a leader of an earlier release refuses the call as unknown: no certificate is
+/// presented (no listener), it is asked again every minute, never doubled, and said at most once
+/// a minute (paused clock). Another failure doubles from a minute up to 16, said once. One held
+/// already stays presented while the leader is older; only its renewal waits.
+#[tokio::test(start_paused = true)]
+async fn an_older_leader_means_no_api_said_once_a_minute() {
+    let data = tempfile::tempdir().unwrap();
+    let ca = Ca::generate().unwrap();
+    let dir = data.path().join(crate::member::MEMBER_DIR);
+    let (ask, asked) = leader(&dir, |_| Err(unknown()));
+    let (c, rx) = certs(data.path(), &ca, ask, true);
+    let mut waits = Waits::default();
+    for _ in 0..5 {
+        let r = c.attempt().await;
+        assert!(matches!(r, Err(Failure::OlderLeader)), "{r:?}");
+        let (pause, say) = waits.after(&r, Instant::now());
+        assert_eq!((pause, say), (OLDER_LEADER_EVERY, Say::OlderLeader));
+        // Anything sooner within the minute is not said again.
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(waits.after(&r, Instant::now()).1, Say::Nothing);
+        tokio::time::advance(pause - Duration::from_secs(20)).await;
+    }
+    assert!(rx.borrow().is_none(), "a certificate presented");
+    assert_eq!(asked.lock().unwrap().len(), 5);
+
+    let mut waits = Waits::default();
+    let other = || Err(Failure::Other("refused".into()));
+    let pauses: Vec<_> = (0..7)
+        .map(|_| waits.after(&other(), Instant::now()))
+        .collect();
+    let mins = |m: u64| Duration::from_secs(60 * m);
+    assert_eq!(
+        pauses.iter().map(|p| p.0).collect::<Vec<_>>(),
+        [
+            mins(1),
+            mins(2),
+            mins(4),
+            mins(8),
+            mins(16),
+            mins(16),
+            mins(16)
+        ]
+    );
+    assert_eq!(pauses[0].1, Say::Failure("refused".into()));
+    assert!(pauses[1..].iter().all(|p| p.1 == Say::Nothing));
+    assert_eq!(
+        waits.after(&Ok(Step::Held), Instant::now()),
+        (LOOK_EVERY, Say::Nothing)
+    );
+    assert_eq!(
+        waits.after(&other(), Instant::now()).0,
+        mins(1),
+        "not reset"
+    );
+
+    // Held, due, the leader older: still presented.
+    let files = Files::of(data.path(), ca.cert_der());
+    let key = files.key().unwrap();
+    let csr = crate::promotion::csr(&key).unwrap();
+    let old = OffsetDateTime::now_utc() - time::Duration::days(25);
+    std::fs::write(files.dir.join(CHAIN), signed(&ca, &csr, old)).unwrap();
+    let (ask, _) = leader(&files.dir, |_| Err(unknown()));
+    let (c, rx) = certs(data.path(), &ca, ask, true);
+    assert!(matches!(c.attempt().await, Err(Failure::OlderLeader)));
+    assert!(rx.borrow().is_some(), "the one held was dropped");
+}
+
+/// Case 20: the program's stop takes the API's listeners down first, then the peer listener, then
+/// the store (`Standby::stop`, in that order).
+#[test]
+fn the_api_stops_before_the_store() {
+    let text = include_str!("../member.rs");
+    let at = text
+        .find("pub(crate) async fn stop(self) -> Res<()>")
+        .unwrap();
+    let body = &text[at..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let api = body.find("api.stop().await").expect("the API is stopped");
+    let peer = body.find("self.stop.send(true)").unwrap();
+    let store = body.find("shutdown()").unwrap();
+    assert!(api < peer && peer < store, "{body}");
+}
+
+/// A member that leaves removes its API key and certificate with its member directory.
+#[test]
+fn a_member_that_leaves_removes_its_api_key() {
+    let data = tempfile::tempdir().unwrap();
+    let ca = Ca::generate().unwrap();
+    let files = Files::of(data.path(), ca.cert_der());
+    let key = files.key().unwrap();
+    let csr = crate::promotion::csr(&key).unwrap();
+    std::fs::write(
+        files.dir.join(CHAIN),
+        signed(&ca, &csr, OffsetDateTime::now_utc()),
+    )
+    .unwrap();
+    crate::member::wipe(data.path()).unwrap();
+    for f in [KEY, CHAIN] {
+        assert!(!files.dir.join(f).exists(), "{f} left");
+    }
+}
+
+/// Nothing of the API certificate crosses the local protocol (#144 8c): its protocol number is
+/// unchanged, and the agent's side names neither the API certificate's files nor its call.
+#[test]
+fn nothing_of_the_api_certificate_crosses_the_local_protocol() {
+    assert_eq!(torngat_local::PROTOCOL, 2);
+    let agent_side = include_str!("../agent_side.rs");
+    for word in [
+        "api.key",
+        "api.pem",
+        "standby_api",
+        "api_cert",
+        "IssueApiCertificate",
+        "api_certificate",
+    ] {
+        assert!(!agent_side.contains(word), "agent_side.rs names {word}");
+    }
+}
+
+/// The listeners open only once a certificate is held, and a listener that cannot open is tried
+/// again (here every 50 ms) without ending: once its address is free, the API is up.
+#[tokio::test]
+async fn a_listener_that_cannot_open_is_tried_again() {
+    let data = tempfile::tempdir().unwrap();
+    let store = torngat_store::Store::open(
+        data.path(),
+        1,
+        torngat_store::default_config(),
+        torngat_store::testnet::TestNet::default().factory(1),
+    )
+    .await
+    .unwrap();
+    let state = torngat_apiserver::AppState {
+        store: store.clone(),
+        admin_keys: torngat_apiserver::admin_keys::KeyCache::new().unwrap(),
+        ca_hash: torngat_pki::CaHash([0; 32]),
+        backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
+        uploads: None,
+        consoles: torngat_apiserver::Consoles::new(
+            |_, _, _| async { Err(torngat_apiserver::ConsoleError::Unreachable) },
+            |_, _, _| async { Err(torngat_apiserver::ConsoleError::Unreachable) },
+        ),
+        controller_node: None,
+        leader: torngat_members::leader::Leader::unnamed(store.clone()),
+        current: torngat_members::leader::Current::new(store.clone()),
+        runs: torngat_apiserver::Runs::NoServices,
+    };
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = At {
+        loopback: taken.local_addr().unwrap(),
+        network: free.local_addr().unwrap(),
+        retry: Duration::from_millis(50),
+    };
+    drop(free);
+    let (tx, rx) = watch::channel(None);
+    let serving = tokio::spawn(serve(at, state, rx));
+    let up = || std::net::TcpStream::connect(at.network).is_ok();
+    // No certificate: nothing listens.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!up(), "a listener without a certificate");
+    let ca = Ca::generate().unwrap();
+    let api = ca.issue_server(torngat_pki::ServerRole::Api).unwrap();
+    let slot =
+        CertSlot::from_pem(api.chain_pem.as_bytes(), api.key_pem.unwrap().as_bytes()).unwrap();
+    tx.send_replace(Some(Arc::new(slot)));
+    // The loopback address is taken: neither opens, tried again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!up());
+    assert!(!serving.is_finished(), "it gave up");
+    drop(taken);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !up() {
+        assert!(Instant::now() < deadline, "never opened");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    serving.abort();
+    store.shutdown().await.unwrap();
+}
