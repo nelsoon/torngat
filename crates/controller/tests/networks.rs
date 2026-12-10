@@ -434,4 +434,17 @@ async fn nodes_get_their_networks() {
         out.status.allocations.is_empty()
     })
     .await;
+    // Released after the stream opened, whatever the runner's speed: the open stream is sent a
+    // set without it (the push path, which the address above may not have taken).
+    loop {
+        set = tokio::time::timeout(Duration::from_secs(20), stream.message())
+            .await
+            .expect("a set without the node's egress address within 20 s")
+            .unwrap()
+            .unwrap();
+        let got: NodeNetworks = serde_json::from_slice(&set.networks_json).unwrap();
+        if got.egress.is_none() {
+            break;
+        }
+    }
 }
