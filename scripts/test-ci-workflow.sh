@@ -120,6 +120,8 @@ m = re.fullmatch(r'out=\$\(scripts/swtpm\.sh start\) && eval "\$out" && cargo ne
                  nxl[0]) if len(nxl) == 1 else None
 # `eval "$(scripts/swtpm.sh start)"` returns 0 when the start fails (eval of ""), and the TPM tests skip and pass.
 bad("test: the swtpm start is not eval \"$(...)\" (a failed start would pass)", len(nxl) == 1 and 'eval "$(' not in nxl[0])
+bad("test: the job sets TORNGAT_REQUIRE_TPM to 1 for its steps (a TPM test must fail, not skip, without a TPM)",
+    str(tj.get("env", {}).get("TORNGAT_REQUIRE_TPM")) == "1" and not any("TORNGAT_REQUIRE_TPM" in s.get("env", {}) for s in steps("test")))
 bad("test: the nextest line is the workspace, all features, locked and --partition hash:${{ matrix.shard }}/N, with no filter and no --no-run", m is not None)
 bad("test: the shards are 1 to N with no gap, N being the denominator",
     m is not None and isinstance(shards, list) and shards == list(range(1, int(m.group(1)) + 1)) and len(shards) >= 2)
@@ -241,6 +243,9 @@ lt = open(localp).read().splitlines()
 bad("ci-local.sh: the swtpm start is `out=$(scripts/swtpm.sh start)` then `eval \"$out\"`, never eval \"$(...)\"",
     "out=$(scripts/swtpm.sh start)" in lt and lt.index("out=$(scripts/swtpm.sh start)") + 1 < len(lt)
     and lt[lt.index("out=$(scripts/swtpm.sh start)") + 1] == 'eval "$out"' and not any('eval "$(' in l for l in lt))
+bad("ci-local.sh: `export TORNGAT_REQUIRE_TPM=1` before the swtpm start (a TPM test must fail, not skip)",
+    "export TORNGAT_REQUIRE_TPM=1" in lt and "out=$(scripts/swtpm.sh start)" in lt
+    and lt.index("export TORNGAT_REQUIRE_TPM=1") < lt.index("out=$(scripts/swtpm.sh start)"))
 bad("ci-local.sh has the script tests, fmt, clippy twice, nextest and the doc tests", len(local) >= 17)
 for line in out:
     print(line)
@@ -339,6 +344,10 @@ mutant 'a skipped --no-run build in save' 'no step of a job that check needs' 's
 # The swtpm start whose failure must fail the step:
 mutant 'the old eval "$(...)" start on the test line' 'test: the swtpm start is not eval' 's|out=\$(scripts/swtpm.sh start) \&\& eval "\$out"|eval "$(scripts/swtpm.sh start)"|'
 mutant 'the old eval "$(...)" start in ci-local.sh' 'ci-local.sh: the swtpm start' '/^out=\$(scripts\/swtpm.sh start)$/d; s|^eval "\$out"$|eval "$(scripts/swtpm.sh start)"|' "$loc"
+# A TPM test must fail, not skip, without a TPM:
+mutant 'TORNGAT_REQUIRE_TPM removed from the test job' 'test: the job sets TORNGAT_REQUIRE_TPM' '/^      TORNGAT_REQUIRE_TPM: "1"$/d'
+mutant 'TORNGAT_REQUIRE_TPM set to 0 on the test job' 'test: the job sets TORNGAT_REQUIRE_TPM' 's|^      TORNGAT_REQUIRE_TPM: "1"$|      TORNGAT_REQUIRE_TPM: "0"|'
+mutant 'TORNGAT_REQUIRE_TPM removed from ci-local.sh' 'ci-local.sh: `export TORNGAT_REQUIRE_TPM=1`' '/^export TORNGAT_REQUIRE_TPM=1$/d' "$loc"
 # The partitions:
 mutant 'a shard dropped from the list' 'test: the shards are 1 to N' 's/shard: \[1, 2, 3\]/shard: [1, 3]/'
 mutant 'a gap in the shards' 'test: the shards are 1 to N' 's/shard: \[1, 2, 3\]/shard: [1, 3, 4]/'

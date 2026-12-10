@@ -113,6 +113,8 @@ jobs:
     env:
       CARGO_INCREMENTAL: 0
       AWS_LC_SYS_USE_SYSTEM: "0"
+      # A TPM test fails, not skips, when TORNGAT_TEST_TCTI is missing (GitHub also sets CI).
+      TORNGAT_REQUIRE_TPM: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: rust
