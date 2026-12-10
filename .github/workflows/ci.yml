@@ -30,7 +30,8 @@ jobs:
       # with pkg-config), and the C and C++ compilers, linker and cmake that aws-lc-sys builds with.
       # gcc and g++ are metapackages: their own version does not follow a compiler patch, so the
       # concrete packages (gcc-15, g++-15, libstdc++-15-dev, libgcc-15-dev, ...) are listed by
-      # pattern. A package that is missing prints an error line, which is stable too. The runner
+      # pattern. A package that is missing prints an error line, which is stable too; one that is known but not
+      # installed (an empty version) is left out. The runner
       # image's own version is not in the key: only these packages and the toolchain are.
       # The lock hash is taken here, before the cache puts target/ on the disk (hashFiles walks the
       # workspace), and used by the restore and the save alike. The entry's own name is the commit;
@@ -39,7 +40,7 @@ jobs:
         env:
           LOCK: ${{ hashFiles('**/Cargo.lock') }}
         run: |
-          pkgs=$(dpkg-query -W -f='${Package}=${Version}\n' libtss2-dev gcc g++ 'gcc-[0-9]*' 'g++-[0-9]*' 'libstdc++-*-dev' 'libgcc-*-dev' libc6-dev binutils cmake make pkg-config 2>&1 | sort)
+          pkgs=$(dpkg-query -W -f='${Package}=${Version}\n' libtss2-dev gcc g++ 'gcc-[0-9]*' 'g++-[0-9]*' 'libstdc++-*-dev' 'libgcc-*-dev' libc6-dev binutils cmake make pkg-config 2>&1 | grep -v '=$' | sort)
           echo "$pkgs"
           echo "hash=$(sha256sum <<<"$pkgs" | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "lock=$LOCK" >> "$GITHUB_OUTPUT"

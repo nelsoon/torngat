@@ -355,6 +355,8 @@ mutant 'an action pinned to a tag' 's|dtolnay/rust-toolchain@df2a88e9fe4098bad09
 mutant 'an action at a SHA not pinned elsewhere' 's|rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc|rust-toolchain@0123456789abcdef0123456789abcdef01234567|'
 mutant 'a cache setting' 's|^          targets: x86_64-unknown-linux-musl$|&\n          cache: true|'
 mutant 'the cache action ci.yml uses' 's|^      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc.*|      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
+mutant 'an actions/cache/restore step' 's|^      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc.*|      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
+mutant 'an actions/cache/save step' 's|^      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc.*|      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
 mutant 'actions/cache named in a comment' 's|^      - run: scripts/release/build-image.sh .* --dev$|& # actions/cache|'
 mutant 'a wider permission on publish' '/^  publish:$/,/^    steps:$/s|^      actions: read$|      actions: write|'
 mutant 'image job on every event' '0,/^    if: github.event_name == .push. && github.ref_type == .tag.$/s//    if: always()/'

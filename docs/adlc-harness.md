@@ -246,42 +246,41 @@ findings as advisory and back them with deterministic checks.
 | OpenSSF Scorecard analysis (weekly, on pushes to main and on branch-protection changes); the Binary-Artifacts alerts for the signed `.efi` files in `crates/hostupdate/tests/vectors-add-only/` and `crates/boottrust/tests/fixtures/` are annotated as test data (an explanation shown beside the result; it does not change the score) | `.github/workflows/scorecard.yml`, `scorecard.yml` |
 | Owner review on harness, crypto, tests, API | `.github/CODEOWNERS` |
 
-CI build cache: the `check` job of `ci.yml` keeps the cargo registry index and downloaded
-crates, the cargo git checkouts and `target/` in a cache (`actions/cache/restore` and
-`actions/cache/save`, GitHub's own, both pinned to one commit SHA). Every run restores, except
-the weekly one; only a run on `main` saves. A pull request reads the cache and writes none, so
-nothing a pull request built is read by another run. The `save` step is the last step of the job:
-a run whose job failed saves nothing, and it has no `always()`. The key is
-`v2-<runner OS>-<architecture>-<hash of the system package versions>-<hash of the toolchain>-<hash
-of every Cargo.lock>-<commit>`; the lock hash is taken in an early step, before `target/` is
-restored, and used by the restore and the save alike. The system packages are the ones the build compiles or links with
-(`libtss2-dev`, the compiler packages `gcc-N`, `g++-N`, `libstdc++-N-dev` and `libgcc-N-dev` that
-the `gcc` and `g++` metapackages point to, `libc6-dev`, `binutils`, `cmake`, `make`,
-`pkg-config`: the
-`-sys` crates of `Cargo.lock` are `tss-esapi-sys` and `aws-lc-sys`); their versions are read after
-they are installed. The toolchain hash is the `cachekey` output of `dtolnay/rust-toolchain`, so
-the key follows the `toolchain:` input. The runner image's own version is not in the key and the
-runner is named (`ubuntu-26.04`), so the move to another Ubuntu is a pull request that changes
-the label. This is narrower than keying on the image: a system library outside the list can change
-under cached objects, which shows as a link error, and the weekly cold run (below) bounds it. The
-commit is in the key so that every run on `main` saves its own entry; a restore takes the newest
-entry by prefix. A pull request falls back to the newest entry of any lock file; `main` only to
-an entry of its own lock file, so it builds cold once after a lock change and saves a clean entry
-instead of one grown on an older one. On Mondays a scheduled run builds `main` without restoring
-anything and saves under a name of its own (`cold-<run id>` in place of the commit), so its entry
-is new and the newest by prefix, and the next restore starts from it. A failure the cache was hiding, and any growth, show within
-a week. The
-software TPM's test state (`target/swtpm-*`) and incremental build data (switched off with
-`CARGO_INCREMENTAL=0`, and excluded from the cache as well) are not cached. The step before the
-save prints the sizes of what is cached. GitHub evicts the oldest entries when the repository's
-cache limit is exceeded. `scripts/test-ci-workflow.sh` (local and CI) checks these rules on
-`ci.yml` and on mutated copies of it. No executable outside `target/` (not
-`~/.cargo/bin`) is cached: `cargo-nextest`, which runs the tests, is installed on every run by
-`taiki-e/install-action` (pinned to a commit SHA, tool version fixed, the download checked against
-the checksum in the action's manifest), and is not part of the key. The `deny`, release,
-mutation-testing and review workflows have no cache. `release.yml` never uses one, and `scripts/test-release-workflow.sh` fails if it contains
-`actions/cache` or a `cache:` input. To invalidate the cache, change the `v2` in the key and
-the `restore-keys` to `v3`.
+CI build cache: the `check` job of `ci.yml` keeps the cargo registry index and downloaded crates,
+the cargo git checkouts and `target/` in a cache (`actions/cache/restore` and `actions/cache/save`,
+GitHub's own, both pinned to one commit SHA). Every run restores, except the weekly one; only a run
+on `main` saves. A pull request reads the cache and writes none, so nothing a pull request built is
+read by another run. The `save` step is the last step of the job: a run whose job failed saves
+nothing, and it has no `always()`. The key is `v2-<runner OS>-<architecture>-<hash of the system
+package versions>-<hash of the toolchain>-<hash of every Cargo.lock>-<commit>`; the lock hash is
+taken in an early step, before `target/` is restored, and used by the restore and the save alike.
+The system packages are the ones the build compiles or links with (`libtss2-dev`, the compiler
+packages `gcc-N`, `g++-N`, `libstdc++-N-dev` and `libgcc-N-dev` that the `gcc` and `g++`
+metapackages point to, `libc6-dev`, `binutils`, `cmake`, `make`, `pkg-config`: the `-sys` crates of
+`Cargo.lock` are `tss-esapi-sys` and `aws-lc-sys`); their versions are read after they are
+installed. The toolchain hash is the `cachekey` output of `dtolnay/rust-toolchain`, so the key
+follows the `toolchain:` input. The runner image's own version is not in the key and the runner is
+named (`ubuntu-26.04`), so the move to another Ubuntu is a pull request that changes the label. This
+is narrower than keying on the image: a system library outside the list can change under cached
+objects, which shows as a link error, and the weekly cold run (below) bounds it. The commit is in
+the key so that every run on `main` saves its own entry; a restore takes the newest entry by prefix.
+A pull request falls back to the newest entry of any lock file; `main` only to an entry of its own
+lock file, so it builds cold once after a lock change and saves a clean entry instead of one grown
+on an older one. On Mondays a scheduled run builds `main` without restoring anything and saves under
+a name of its own (`cold-<run id>` in place of the commit), so its entry is new and the newest by
+prefix, and the next restore starts from it. A failure the cache was hiding, and any growth, show
+within a week. If the weekly run fails it saves nothing, and later runs keep restoring the older
+entry until `main` is fixed: a red scheduled run on `main` must be acted on. The software TPM's test
+state (`target/swtpm-*`) and incremental build data (switched off with `CARGO_INCREMENTAL=0`, and
+excluded from the cache as well) are not cached. The step before the save prints the sizes of what
+is cached. GitHub evicts the oldest entries when the repository's cache limit is exceeded.
+`scripts/test-ci-workflow.sh` (local and CI) checks these rules on `ci.yml` and on mutated copies of
+it. No executable outside `target/` (not `~/.cargo/bin`) is cached: `cargo-nextest`, which runs the
+tests, is installed on every run by `taiki-e/install-action` (pinned to a commit SHA, tool version
+fixed, the download checked against the checksum in the action's manifest), and is not part of the
+key. The `deny`, release, mutation-testing and review workflows have no cache. `release.yml` never
+uses one, and `scripts/test-release-workflow.sh` fails if it contains `actions/cache` or a `cache:`
+input. To invalidate the cache, change the `v2` in the key and the `restore-keys` to `v3`.
 
 ### Owner setup (GitHub settings, not in code)
 1. Install the Claude GitHub App (`/install-github-app` in the Claude CLI) and add

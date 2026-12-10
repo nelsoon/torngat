@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Static checks of the build cache in .github/workflows/ci.yml (docs/adlc-harness.md, "CI build
 # cache"): only a run on main writes the cache, after every test and never when the job failed;
-# a pull request restores and saves nothing; the key holds the commit, the toolchain and the system
+# a pull request restores, saves nothing; the key holds the commit, the toolchain and the system
 # packages, not the runner image version; every action is pinned to a full commit SHA. Each check
 # is also run against a mutated copy of the workflow, which must fail it.
 # Needs python3 with PyYAML (python3-yaml). Usage: scripts/test-ci-workflow.sh
@@ -89,9 +89,9 @@ for line in out:
 PY
 }
 
-fails=0
+fails=0 passes=0
 report() { # report WANT GOT LABEL
-  if [ "$1" = "$2" ]; then echo "ok    $3"; else echo "FAIL  $3: expected $1, got $2" >&2; fails=$((fails + 1)); fi
+  if [ "$1" = "$2" ]; then passes=$((passes + 1)); echo "ok    $3"; else echo "FAIL  $3: expected $1, got $2" >&2; fails=$((fails + 1)); fi
 }
 
 got=$(static "$wf") || got="Python stopped"
@@ -136,5 +136,5 @@ mutant '|| true on a run step' 'no `|| true`' 's|^      - run: du -sh target ~/.
 mutant '; true on a run step' 'no `|| true`' 's|^      - run: du -sh target ~/.cargo/registry$|&; true|'
 mutant 'actions/cache in the deny job' 'deny: actions/cache only in the check job' 's|^      - uses: EmbarkStudios|      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n        with:\n          path: x\n          key: x\n&|'
 
-if ((fails)); then echo "$fails ci-workflow test(s) failed" >&2; exit 1; fi
-echo "ok    ci-workflow"
+echo "ci-workflow: $passes passed, $fails failed"
+((fails == 0))
