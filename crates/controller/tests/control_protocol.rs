@@ -7,8 +7,6 @@
 
 mod common;
 
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -597,23 +595,23 @@ async fn a_controller_that_announces_no_number_is_followed_by_a_node_at_one() {
 }
 
 /// Case 8, second half: a node refused for its number is served at its first try once the
-/// controller at its address speaks its number (the controller updated), within its slow wait and
-/// the usual one. On a paused clock, with the agent's own waits.
-#[tokio::test]
+/// controller at its address speaks its number (the controller updated): the try after the
+/// refused one comes after the slow wait and within it and the usual one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_node_is_served_once_the_controller_accepts_it() {
     log();
     let e = env(Vec::new(), false).await;
-    // The node's controller address, in front of a controller at 3, then of one at 1; the
-    // connections made through it.
+    // The node's controller address, in front of a controller at 3, then of one at 1; when each
+    // connection through it was made.
     let at3 = serve_at(&e, speaks(3, 2)).await;
     let target = Arc::new(Mutex::new(at3));
-    let dialed = Arc::new(AtomicUsize::new(0));
+    let dialed: Arc<Mutex<Vec<std::time::Instant>>> = Arc::default();
     let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = front.local_addr().unwrap();
     let (t, d) = (target.clone(), dialed.clone());
     tokio::spawn(async move {
         while let Ok((mut c, _)) = front.accept().await {
-            d.fetch_add(1, SeqCst);
+            d.lock().unwrap().push(std::time::Instant::now());
             let to = t.lock().unwrap().clone();
             tokio::spawn(async move {
                 if let Ok(mut s) = tokio::net::TcpStream::connect(to).await {
@@ -624,31 +622,35 @@ async fn a_refused_node_is_served_once_the_controller_accepts_it() {
     });
     let mut cfg = node_cfg(&e, "c8", "active").await;
     cfg.controller_url = format!("https://{addr}");
-    let policy = torngat_agent::backoff::Policy::AGENT;
+    let policy = torngat_agent::backoff::Policy {
+        first: Duration::from_millis(100),
+        max: Duration::from_millis(200),
+        healthy: Duration::from_secs(2),
+        refused: Duration::from_millis(1500),
+    };
     cfg.reconnect = policy;
     let dir = tempfile::TempDir::new().unwrap();
     let ready = dir.path().join("ready");
-    // The clock is paused once the store and the controller are up (their start waits on real work).
-    tokio::time::pause();
     let a = agent(cfg, &torngat_agent::FakeRuntime::default(), ready.clone());
-    until("refused", Duration::from_secs(60), || async {
+    until("refused", Duration::from_secs(20), || async {
         !events("control protocol refused", "c8").is_empty()
     })
     .await;
     // The controller is updated: the same address now speaks 1.
     *target.lock().unwrap() = e.control.clone();
-    let tries = dialed.load(SeqCst);
-    let updated = tokio::time::Instant::now();
-    until("served", policy.refused + policy.max * 2, || async {
+    let tries = dialed.lock().unwrap().len();
+    until("served", Duration::from_secs(10), || async {
         ready.exists()
     })
     .await;
-    // At the next try: one connection more, within the slow wait and the usual one.
-    assert_eq!(dialed.load(SeqCst), tries + 1);
+    // At the next try: one connection more, made after the slow wait and within it, the usual
+    // wait and 2 s (the refused try's own time).
+    let dialed = dialed.lock().unwrap().clone();
+    assert_eq!(dialed.len(), tries + 1, "{dialed:?}");
+    let gap = dialed[tries] - dialed[tries - 1];
     assert!(
-        updated.elapsed() <= policy.refused + policy.max,
-        "{:?}",
-        updated.elapsed()
+        policy.refused <= gap && gap < policy.refused + policy.max + Duration::from_secs(2),
+        "{gap:?}"
     );
     assert_eq!(control_protocol(&e, "c8").await, Some(1));
     a.abort();
@@ -657,11 +659,13 @@ async fn a_refused_node_is_served_once_the_controller_accepts_it() {
 
 // ---------- a controller whose answer shares no number ----------
 
-/// A control endpoint that answers `Register` with `answer` and anything else `UNIMPLEMENTED`,
-/// and records the path of every call: a controller of another release, as a node sees it.
+/// A control endpoint that answers `Register` with `answer`, `Sync` with `start` (when set: a
+/// `Start` of those numbers, then nothing) and anything else `UNIMPLEMENTED`, and records the path
+/// of every call: a controller of another release, as a node sees it.
 #[derive(Clone)]
 struct Fake {
     answer: RegisterResponse,
+    start: Option<Start>,
     calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -676,6 +680,27 @@ impl tonic::server::UnaryService<RegisterRequest> for Answer {
     type Future = std::future::Ready<Result<tonic::Response<RegisterResponse>, tonic::Status>>;
     fn call(&mut self, _: tonic::Request<RegisterRequest>) -> Self::Future {
         std::future::ready(Ok(tonic::Response::new(self.0)))
+    }
+}
+
+/// A `Sync` answered with one `Start`, then held open.
+struct Starts(Start);
+
+type Down =
+    std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<SyncDown, tonic::Status>> + Send>>;
+
+impl tonic::server::StreamingService<SyncUp> for Starts {
+    type Response = SyncDown;
+    type ResponseStream = Down;
+    type Future = std::future::Ready<Result<tonic::Response<Down>, tonic::Status>>;
+    fn call(&mut self, _: tonic::Request<tonic::Streaming<SyncUp>>) -> Self::Future {
+        use tokio_stream::StreamExt;
+        let first = SyncDown {
+            seq: 1,
+            msg: Some(Msg::Start(self.0.clone())),
+        };
+        let down = tokio_stream::once(Ok(first)).chain(tokio_stream::pending());
+        std::future::ready(Ok(tonic::Response::new(Box::pin(down) as Down)))
     }
 }
 
@@ -699,12 +724,18 @@ impl tower::Service<Http<tonic::body::Body>> for Fake {
         let path = req.uri().path().to_owned();
         self.calls.lock().unwrap().push(path.clone());
         let answer = self.answer;
+        let start = self.start.clone();
         Box::pin(async move {
             if path.ends_with("/Register") {
                 let codec =
                     torngat_proto::codec::BoundedCodec::<RegisterResponse, RegisterRequest>::default();
                 Ok(tonic::server::Grpc::new(codec)
                     .unary(Answer(answer), req)
+                    .await)
+            } else if let Some(st) = start.filter(|_| path.ends_with("/Sync")) {
+                let codec = torngat_proto::codec::BoundedCodec::<SyncDown, SyncUp>::default();
+                Ok(tonic::server::Grpc::new(codec)
+                    .streaming(Starts(st), req)
                     .await)
             } else {
                 Ok(tonic::Status::unimplemented("fake").into_http())
@@ -730,6 +761,35 @@ async fn serve_fake(e: &Env, fake: Fake) -> String {
     addr
 }
 
+/// One session of the node of `cfg` with the controller at `at`, as the agent runs it; how it
+/// ended (within 20 s).
+async fn session_with(cfg: &AgentConfig, at: &str) -> torngat_agent::Ended {
+    let mut c = cfg.clone();
+    c.controller_url = format!("https://{at}");
+    let connector = torngat_agent::Connector::new(&c).unwrap();
+    let mut storage = torngat_agent::Storage::new(
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+        torngat_agent::cluster_uid(&c.ca_pem).unwrap(),
+    );
+    let mut importer =
+        torngat_agent::import::Importer::new(torngat_agent::import::QemuImg::default());
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        torngat_agent::session(
+            &connector,
+            &c,
+            &torngat_agent::FakeRuntime::default(),
+            &mut storage,
+            &mut importer,
+            &mut torngat_agent::net::Off,
+            &torngat_agent::Kept::default(),
+        ),
+    )
+    .await
+    .expect("the session ends")
+}
+
 /// Case 10: a controller whose `Register` answer shares no number with the node (or is not of its
 /// form): the session ends right after `Register`, before its first heartbeat, its renewal, `Sync`
 /// and `Requests`, with the node's own refusal.
@@ -744,34 +804,10 @@ async fn a_session_with_a_controller_of_no_common_number_ends_before_its_first_h
                 protocol: own,
                 protocol_oldest: oldest,
             },
+            start: None,
             calls: Arc::default(),
         };
-        let at = serve_fake(&e, fake.clone()).await;
-        let mut c = cfg.clone();
-        c.controller_url = format!("https://{at}");
-        let connector = torngat_agent::Connector::new(&c).unwrap();
-        let mut storage = torngat_agent::Storage::new(
-            torngat_agent::storage::NoDriver,
-            torngat_agent::storage::FakeCrypt::default(),
-            torngat_agent::cluster_uid(&c.ca_pem).unwrap(),
-        );
-        let mut importer =
-            torngat_agent::import::Importer::new(torngat_agent::import::QemuImg::default());
-        let kept = torngat_agent::Kept::default();
-        let ended = tokio::time::timeout(
-            Duration::from_secs(20),
-            torngat_agent::session(
-                &connector,
-                &c,
-                &torngat_agent::FakeRuntime::default(),
-                &mut storage,
-                &mut importer,
-                &mut torngat_agent::net::Off,
-                &kept,
-            ),
-        )
-        .await
-        .expect("the session ends");
+        let ended = session_with(&cfg, &serve_fake(&e, fake.clone()).await).await;
         assert!(ended.first_set.is_none());
         let err = ended.result.unwrap_err();
         let m = err
@@ -790,5 +826,52 @@ async fn a_session_with_a_controller_of_no_common_number_ends_before_its_first_h
             "{own} {oldest}"
         );
     }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A session whose `Register` answer shares a number with the node but whose `Start` does not (a
+/// controller that changed between the two, as a node sees it): the stream ends before anything
+/// is applied, as a refusal of the control protocol, said by the round only: no line "a message
+/// from the controller is refused" of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_of_no_common_number_ends_the_session_and_is_said_once() {
+    log();
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let fake = Fake {
+        answer: RegisterResponse {
+            protocol: 1,
+            protocol_oldest: 0,
+        },
+        start: Some(Start {
+            history: vec![7],
+            stream: 9,
+            protocol: 3,
+            protocol_oldest: 2,
+        }),
+        calls: Arc::default(),
+    };
+    let ended = session_with(&cfg, &serve_fake(&e, fake).await).await;
+    assert!(ended.first_set.is_none());
+    let err = ended.result.unwrap_err();
+    let m = err
+        .control_protocol()
+        .expect("a refusal for the control protocol");
+    assert!(m.node_is_older(), "{m}");
+    let generic: Vec<_> = log()
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|ev| {
+            ev.message
+                .starts_with("a message from the controller is refused")
+                && ev
+                    .field("error")
+                    .is_some_and(|e| e.contains("control protocol"))
+        })
+        .cloned()
+        .collect();
+    assert!(generic.is_empty(), "{generic:?}");
     e.store.shutdown().await.unwrap();
 }
