@@ -19,8 +19,10 @@
 //!   next round with the hint, at once. A hinted leader that cannot serve yet (`UNAVAILABLE` with
 //!   a retry hint: its index is not ready just after it took over) is dialed again before the
 //!   round goes on, at 0.5 s doubling, each wait spread at random over the upper half of its
-//!   step, within its retry hint and at most [`HINTED_RETRY_MAX`] in a round, the same hint
-//!   followed again included ([`Round::retry_hinted`]).
+//!   step, within its retry hint and at most [`HINTED_RETRY_MAX`] for each time it is followed;
+//!   a hint named again right after keeps its wait ([`Round::retry_hinted`]). Not covered: a
+//!   round told A, then B, then A again starts A's wait over (at most one wait per hint followed,
+//!   so bounded by the round's candidates).
 //! - **The fence** (`<data>/sync-fence.json`, [`Fence`]): the store history and the highest
 //!   revision the node acted on in it. A comparison of that history made at a lower revision (a
 //!   leader deposed but not yet told, which the node meets after a restart) is refused: the node
@@ -221,9 +223,9 @@ impl Round {
         }
     }
 
-    /// Dials `hint` next, at once, if the round may still follow a hint. Whether it will. The same
-    /// hint followed again keeps its waits ([`Round::retry_hinted`]): one bound per hinted
-    /// leader in a round, not one per time it is named.
+    /// Dials `hint` next, at once, if the round may still follow a hint. Whether it will. The hint
+    /// held last, followed again, keeps its waits ([`Round::retry_hinted`]); another hint replaces
+    /// them, so A, then B, then A again starts A's over.
     pub fn follow(&mut self, hint: SocketAddr) -> bool {
         if self.hints == 0 {
             return false;

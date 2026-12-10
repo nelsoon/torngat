@@ -696,7 +696,7 @@ fn a_hinted_leader_not_ready_yet_is_dialed_again_within_its_retry_hint() {
     }
 }
 
-/// S1 (pre-PR review): the 10 s are per round, not per hint followed. A hinted leader whose
+/// S1 (pre-PR review): a hint named again right after keeps its wait. A hinted leader whose
 /// retries ran out, hinted again by another candidate in the same round, is dialed once more at
 /// once (a hint is followed as before) but not dialed again on its not-ready answer: its wait is
 /// over, it does not start another one.
