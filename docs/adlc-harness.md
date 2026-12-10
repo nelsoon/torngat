@@ -286,7 +286,11 @@ Cargo takes a symlink's mtime from its target, and attributes and the eol and fi
 the checked-out bytes of an unchanged blob: if any tracked symlink or `.gitattributes`,
 `info/attributes`, or `core.autocrlf`, `core.eol` or `filter.*` differ from the manifest's hash of
 them, every tracked path is new. Attributes or settings outside that list (a global or system
-attributes file, `attr.tree`, `core.symlinks`, `lfs.*`) are not hashed; none is set in CI. It never
+attributes file, `attr.tree`, `core.symlinks`, `lfs.*`) are not hashed; none is set in CI. Both
+`save` and `restore` print the hash of each of the three parts (the symlink and attribute records,
+`info/attributes`, the settings) and `git config --show-origin` of the settings in the list, so a
+log shows which part moved; no other key is printed (the checkout's token is in
+`http.*.extraheader`), and the hash and the manifest format are unchanged. It never
 follows a symlink and never reads a commit date: a file
 changed by a commit dated before the cache is new all the same, and cargo compiles its crate and the
 crates above it. A missing, damaged or other-version manifest changes nothing, and the workspace
