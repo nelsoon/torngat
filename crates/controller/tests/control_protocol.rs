@@ -7,6 +7,8 @@
 
 mod common;
 
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -325,6 +327,46 @@ async fn a_refused_node_is_not_stored_and_not_live() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The control protocol is judged only once the caller is authenticated: a caller that is not
+/// enrolled, or that holds a certificate of an enrolled node's name with another key, gets the
+/// authentication's refusal with bad numbers too, never the control protocol's, its marker or a
+/// log line of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_caller_is_authenticated_before_its_numbers_are_judged() {
+    log();
+    let e = env(Vec::new(), false).await;
+    let at3 = serve_at(&e, speaks(3, 2)).await;
+    let enrolled = node_cfg(&e, "c3a", "active").await;
+    let stranger = |name: &str| {
+        let issued = e.ca.issue_node(&n(name)).unwrap();
+        AgentConfig {
+            cert_pem: issued.chain_pem.into_bytes(),
+            key: torngat_agent::NodeKey::File(issued.key_pem.unwrap().into_bytes()),
+            ..enrolled.clone()
+        }
+    };
+    for (who, cfg) in [
+        ("never enrolled", stranger("c3b")),
+        ("another key of an enrolled name", stranger("c3a")),
+    ] {
+        let mut c = client(&cfg, &at3).await;
+        for (own, oldest) in [(1, 0), (1025, 0), (2, 3)] {
+            let s = c.register(register(own, oldest)).await.unwrap_err();
+            assert_eq!(s.code(), tonic::Code::PermissionDenied, "{who}: {s:?}");
+            assert!(s.metadata().get(PROTOCOL).is_none(), "{who}");
+            assert!(s.metadata().get(PROTOCOL_OLDEST).is_none(), "{who}");
+            assert!(!s.message().contains("control protocol"), "{who}: {s:?}");
+        }
+    }
+    for node in ["c3a", "c3b"] {
+        assert!(
+            events("control protocol refused", node).is_empty(),
+            "{node}"
+        );
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// Case 5: the first page of a stream is judged as `Register` is, and its refusal holds the node
 /// back as a refused inventory does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -395,12 +437,20 @@ async fn refused_tries_are_logged_once_and_write_nothing() {
     );
     assert_eq!(said[0].field("node_protocol"), Some("1"));
     assert_eq!(said[0].field("controller_protocol"), Some("3"));
-    // Another pair is said again; an accepted registration forgets the refusal.
-    r.register(register(1, 1)).await.unwrap_err();
-    assert_eq!(events("control protocol refused", "c9a").len(), 2);
+    // Numbers that change at every call are not said at every call (at most once a minute per
+    // node: `protocol_faults_of_one_node_are_spaced`); an accepted registration forgets the
+    // refusal.
+    for own in [1, 0] {
+        for oldest in 0..=own {
+            r.register(register(own, oldest)).await.unwrap_err();
+        }
+    }
+    let got = r.register(register(1025, 0)).await.unwrap_err();
+    assert_eq!(got.code(), tonic::Code::InvalidArgument);
+    assert_eq!(events("control protocol refused", "c9a").len(), 1);
     r.register(register(3, 3)).await.unwrap();
     r.register(register(1, 1)).await.unwrap_err();
-    assert_eq!(events("control protocol refused", "c9a").len(), 3);
+    assert_eq!(events("control protocol refused", "c9a").len(), 2);
     assert!(events("control protocol refused", "c9b").is_empty());
     e.store.shutdown().await.unwrap();
 }
@@ -524,8 +574,9 @@ async fn until<F: Future<Output = bool>>(what: &str, within: Duration, f: impl F
     }
 }
 
-/// Case 2: an agent at 1 completes a comparison with a controller that announces no number (as a
-/// controller of the release before numbers answers).
+/// Case 2: an agent at 1 completes a comparison with a controller that announces no number. That
+/// controller is this release with its numbers set to none: it announces none, as a node at 1
+/// sees it; it is not the previous release (which, for one, does not record the node's number).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_controller_that_announces_no_number_is_followed_by_a_node_at_one() {
     log();
@@ -546,20 +597,23 @@ async fn a_controller_that_announces_no_number_is_followed_by_a_node_at_one() {
 }
 
 /// Case 8, second half: a node refused for its number is served at its first try once the
-/// controller at its address speaks its number (the controller updated), without waiting more
-/// than its slow wait.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// controller at its address speaks its number (the controller updated), within its slow wait and
+/// the usual one. On a paused clock, with the agent's own waits.
+#[tokio::test]
 async fn a_refused_node_is_served_once_the_controller_accepts_it() {
     log();
     let e = env(Vec::new(), false).await;
-    // The node's controller address, in front of a controller at 3, then of one at 1.
+    // The node's controller address, in front of a controller at 3, then of one at 1; the
+    // connections made through it.
     let at3 = serve_at(&e, speaks(3, 2)).await;
     let target = Arc::new(Mutex::new(at3));
+    let dialed = Arc::new(AtomicUsize::new(0));
     let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = front.local_addr().unwrap();
-    let t = target.clone();
+    let (t, d) = (target.clone(), dialed.clone());
     tokio::spawn(async move {
         while let Ok((mut c, _)) = front.accept().await {
+            d.fetch_add(1, SeqCst);
             let to = t.lock().unwrap().clone();
             tokio::spawn(async move {
                 if let Ok(mut s) = tokio::net::TcpStream::connect(to).await {
@@ -570,29 +624,29 @@ async fn a_refused_node_is_served_once_the_controller_accepts_it() {
     });
     let mut cfg = node_cfg(&e, "c8", "active").await;
     cfg.controller_url = format!("https://{addr}");
-    cfg.reconnect = torngat_agent::backoff::Policy {
-        first: Duration::from_millis(100),
-        max: Duration::from_millis(200),
-        healthy: Duration::from_secs(2),
-        refused: Duration::from_secs(3),
-    };
+    let policy = torngat_agent::backoff::Policy::AGENT;
+    cfg.reconnect = policy;
     let dir = tempfile::TempDir::new().unwrap();
     let ready = dir.path().join("ready");
+    // The clock is paused once the store and the controller are up (their start waits on real work).
+    tokio::time::pause();
     let a = agent(cfg, &torngat_agent::FakeRuntime::default(), ready.clone());
-    until("refused", Duration::from_secs(20), || async {
+    until("refused", Duration::from_secs(60), || async {
         !events("control protocol refused", "c8").is_empty()
     })
     .await;
     // The controller is updated: the same address now speaks 1.
     *target.lock().unwrap() = e.control.clone();
-    let updated = std::time::Instant::now();
-    until("served", Duration::from_secs(10), || async {
+    let tries = dialed.load(SeqCst);
+    let updated = tokio::time::Instant::now();
+    until("served", policy.refused + policy.max * 2, || async {
         ready.exists()
     })
     .await;
-    // At the next try: within the slow wait and the usual one.
+    // At the next try: one connection more, within the slow wait and the usual one.
+    assert_eq!(dialed.load(SeqCst), tries + 1);
     assert!(
-        updated.elapsed() < Duration::from_secs(5),
+        updated.elapsed() <= policy.refused + policy.max,
         "{:?}",
         updated.elapsed()
     );

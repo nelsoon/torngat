@@ -46,7 +46,8 @@ pub struct ControlService {
     member_certs: Arc<RenewalLimit>,
     /// Why each node's host status was last not accepted, to warn once per cause.
     host_faults: Arc<HostFaults>,
-    /// The control protocol numbers each node was last refused for, to warn once per pair.
+    /// The control protocol numbers each node was last refused for, to warn once per pair and at
+    /// most once a minute per node.
     protocol_faults: Arc<Faults<Speaks>>,
     /// What reaches each node, from which its streams' sets are built.
     index: NodeIndex,
@@ -56,17 +57,23 @@ pub struct ControlService {
 const MAX_HOST_FAULTS: usize = 4096;
 
 /// The last fault of each node (why its host status was not accepted, or the control protocol
-/// numbers it was refused for): a warning is logged when it changes, not at every `Register`.
-/// Bounded: past [`MAX_HOST_FAULTS`] nodes an arbitrary one is forgotten (it may be warned about
-/// again), so deleted nodes cannot pile up.
+/// numbers it was refused for): a warning is logged when it changes, not at every `Register`,
+/// and at most once per `every` for one node (one that changes its fault at every call is not
+/// said at every call). Bounded: past [`MAX_HOST_FAULTS`] nodes an arbitrary one is forgotten
+/// (it may be warned about again), so deleted nodes cannot pile up.
 #[derive(Debug)]
 pub(crate) struct Faults<V> {
     max: usize,
-    last: Mutex<HashMap<Name, V>>,
+    every: Duration,
+    /// Each node's fault last warned about, and when.
+    last: Mutex<HashMap<Name, (V, Instant)>>,
 }
 
 /// Why each node's host status was last not accepted.
 pub(crate) type HostFaults = Faults<&'static str>;
+
+/// How often a node refused for its control protocol numbers is warned about at most.
+const PROTOCOL_FAULT_EVERY: Duration = Duration::from_secs(60);
 
 impl<V: Copy + PartialEq> Default for Faults<V> {
     fn default() -> Self {
@@ -78,26 +85,45 @@ impl<V: Copy + PartialEq> Faults<V> {
     pub(crate) fn with_max(max: usize) -> Self {
         Self {
             max: max.max(1),
+            every: Duration::ZERO,
             last: Mutex::default(),
         }
     }
 
+    /// Warns about one node at most once per `every`.
+    pub(crate) fn spaced(self, every: Duration) -> Self {
+        Self { every, ..self }
+    }
+
     /// Records `fault` (`None`: accepted) for `node`; true when it is a new one to warn about.
     pub(crate) fn note(&self, node: &Name, fault: Option<V>) -> bool {
+        self.note_at(node, fault, Instant::now())
+    }
+
+    /// [`Faults::note`] at `now`. A new fault within `every` of the last warning is not
+    /// recorded: it is warned about once that time has passed, if it is still the node's.
+    pub(crate) fn note_at(&self, node: &Name, fault: Option<V>, now: Instant) -> bool {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        match fault {
-            None => {
-                last.remove(node);
-                false
+        let Some(f) = fault else {
+            last.remove(node);
+            return false;
+        };
+        match last.get(node) {
+            Some((held, _)) if *held == f => false,
+            Some((_, said)) if now.saturating_duration_since(*said) < self.every => false,
+            Some(_) => {
+                last.insert(node.clone(), (f, now));
+                true
             }
-            Some(f) => {
-                if last.len() >= self.max && !last.contains_key(node) {
+            None => {
+                if last.len() >= self.max {
                     let evict = last.keys().next().cloned();
                     if let Some(k) = evict {
                         last.remove(&k);
                     }
                 }
-                last.insert(node.clone(), f) != Some(f)
+                last.insert(node.clone(), (f, now));
+                true
             }
         }
     }
@@ -210,7 +236,7 @@ impl ControlService {
             renewals: Arc::default(),
             member_certs: Arc::default(),
             host_faults: Arc::default(),
-            protocol_faults: Arc::default(),
+            protocol_faults: Arc::new(Faults::default().spaced(PROTOCOL_FAULT_EVERY)),
             index,
         }
     }
@@ -1442,6 +1468,39 @@ mod tests {
         let held: Vec<_> = f.last.lock().unwrap().keys().cloned().collect();
         assert!(!f.note(&held[0], Some("form")));
         assert_eq!(f.last.lock().unwrap().len(), 2);
+    }
+
+    /// A node that changes its control protocol numbers at every call is warned about at most
+    /// once per spacing; a pair still its own once that time passed is then said, and an
+    /// accepted registration forgets it.
+    #[test]
+    fn protocol_faults_of_one_node_are_spaced() {
+        let f = Faults::with_max(2).spaced(PROTOCOL_FAULT_EVERY);
+        let n1 = Name::new("n1").unwrap();
+        let n2 = Name::new("n2").unwrap();
+        let t0 = Instant::now();
+        let pair = |own| Speaks { own, oldest: own };
+        assert!(f.note_at(&n1, Some(pair(3)), t0));
+        for own in 4..100 {
+            assert!(!f.note_at(&n1, Some(pair(own)), t0 + Duration::from_secs(1)));
+        }
+        assert!(f.note_at(&n2, Some(pair(5)), t0), "per node");
+        let later = t0 + PROTOCOL_FAULT_EVERY;
+        assert!(!f.note_at(&n1, Some(pair(3)), later), "the pair said");
+        assert!(
+            f.note_at(&n1, Some(pair(7)), later),
+            "another, a minute later"
+        );
+        assert!(
+            !f.note_at(&n1, Some(pair(8)), later),
+            "and not again at once"
+        );
+        assert!(!f.note_at(&n1, None, later));
+        assert!(
+            f.note_at(&n1, Some(pair(8)), later),
+            "after an accepted one"
+        );
+        assert_eq!(f.last.lock().unwrap().len(), 2, "the bound holds");
     }
 
     /// `src` before its first inline test module (`#[cfg(test)]` on a `mod` with its body, not a `mod x;`); an item of its

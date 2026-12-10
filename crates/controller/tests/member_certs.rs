@@ -234,7 +234,8 @@ async fn member_certificates_go_to_current_members_for_their_own_key() {
 }
 
 /// `Register` keeps, in the node's status, the address its control connection came from as the
-/// controller saw it, and drops what the node reports of it, or of its member record.
+/// controller saw it, and drops what the node reports of it, of its member record, or of its
+/// control protocol number (taken from the request's own field only: none when it is absent).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn register_records_the_connection_s_address_not_the_reported_one() {
     let e = env(Vec::new(), false).await;
@@ -245,7 +246,17 @@ async fn register_records_the_connection_s_address_not_the_reported_one() {
         "agent_version": "x",
         "control_address": "10.9.9.9",
         "member": {"id": 7, "kind": "controller", "state": "voter", "since": "2027-01-01T00:00:00Z"},
+        "control_protocol": 7,
     });
+    let stored = || async {
+        let v = e
+            .store
+            .get(&torngat_controller::keys::node(&n("n1")).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice::<Node>(&v.value).unwrap()
+    };
     c.register(RegisterRequest {
         api_version: API_VERSION.into(),
         node_status_json: serde_json::to_vec(&status).unwrap(),
@@ -253,19 +264,27 @@ async fn register_records_the_connection_s_address_not_the_reported_one() {
     })
     .await
     .unwrap();
-    let v = e
-        .store
-        .get(&torngat_controller::keys::node(&n("n1")).unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    let node: Node = serde_json::from_slice(&v.value).unwrap();
+    let node = stored().await;
     assert_eq!(
         node.status.control_address,
         Some("127.0.0.1".parse().unwrap())
     );
     assert_eq!(node.status.member, None);
     assert_eq!(node.status.agent_version.as_deref(), Some("x"));
+    assert_eq!(node.status.control_protocol, None, "absent in the request");
+    c.register(RegisterRequest {
+        api_version: API_VERSION.into(),
+        node_status_json: serde_json::to_vec(&status).unwrap(),
+        protocol: 1,
+        protocol_oldest: 0,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        stored().await.status.control_protocol,
+        Some(1),
+        "the request's"
+    );
     e.store.shutdown().await.unwrap();
 }
 

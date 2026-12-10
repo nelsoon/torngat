@@ -1764,10 +1764,11 @@ async fn a_comparison_cut_by_a_leader_change_stops_nothing() {
     assert_eq!(synced.lists().unwrap().instances.len(), MANY);
 }
 
-/// The status of instance `name` as the leader has it now (`None` while it cannot tell).
 /// Spec 7c, cases 6 and 7: a rolling update across leader changes. Three controllers, one of the
-/// next release (2, which also speaks 1) and one of the release before numbers ("none"), the
-/// third of this one; a node of this release with a running instance. Leadership moves to the
+/// next release (2, which also speaks 1) and one that announces none (this release with its
+/// numbers set to none: as a node at 1 sees a controller before numbers, not that release
+/// itself), the third of this one; a node of this release with a running instance. Leadership
+/// moves to the
 /// controller at 2 (the node one number older), to the one at "none" (the node one number newer)
 /// and back: the node gets a session each time, its instance is never stopped or started again,
 /// and its record's number stays 1.
@@ -1810,6 +1811,7 @@ async fn a_node_keeps_its_instances_across_leaders_of_two_numbers() {
     }
 }
 
+/// The status of instance `name` as the leader has it now (`None` while it cannot tell).
 async fn status_of(three: &Three, name: &str) -> Option<serde_json::Value> {
     let key = keys::instance(&scope(), &n(name)).unwrap();
     let v = three.leader().await.get(&key).await.ok()??;

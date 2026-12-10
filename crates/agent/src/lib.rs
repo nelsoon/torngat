@@ -636,7 +636,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     // The certificate file as it was before the last attempt.
     let mut before = cert_stamp(&cfg);
     // The last round ended for the control protocol, and when that was last said.
-    let mut refused = false;
+    let mut protocol_refused = false;
     let mut said_refused: Option<std::time::Instant> = None;
     loop {
         // The controller asked for a new comparison: at once, at most once per
@@ -651,7 +651,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
         } else {
             waits.next(held, backoff::spread_seed())
         };
-        let wait = if std::mem::take(&mut refused) {
+        let wait = if std::mem::take(&mut protocol_refused) {
             cfg.reconnect.refused.saturating_add(wait)
         } else {
             wait
@@ -722,7 +722,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                 .err()
                 .and_then(AgentError::control_protocol)
             {
-                refused = true;
+                protocol_refused = true;
                 if controllers::spaced(
                     &mut said_refused,
                     std::time::Instant::now(),
@@ -1849,7 +1849,11 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             // A refused message changes nothing; a new stream compares again.
                             // A message out of order is the node asking for that at once.
                             compare_again = matches!(e, sync::SyncError::CompareAgain { .. });
-                            tracing::error!(error = %e, "a message from the controller is refused: the stream ends");
+                            // A `Start` refused for the control protocol is said by the round,
+                            // at most once a minute.
+                            if !matches!(e, sync::SyncError::ControlProtocol(_)) {
+                                tracing::error!(error = %e, "a message from the controller is refused: the stream ends");
+                            }
                             return Err(AgentError::Sync(e));
                         }
                         // During a comparison only the state changes; the handlers run once it is
