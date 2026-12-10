@@ -325,11 +325,13 @@ async fn a_removal_record_changes_only_by_its_steps() {
 
 /// Writers at once, each opening a removal when the last one ended and ending it when it is open,
 /// each change by compare-and-swap: no step is lost, so after every writer's steps the number
-/// counts every one of them.
+/// counts every one of them. A change that other writers kept from happening (`Contended`) wrote
+/// nothing: its writer makes that step again, at most `TRIES` times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn removal_steps_made_at_once_are_never_lost() {
     const WRITERS: u64 = 6;
     const STEPS: u64 = 4;
+    const TRIES: usize = 20;
     let dir = TempDir::new().unwrap();
     let s = one(dir.path()).await;
     let step = |last: Option<&Removal>| {
@@ -347,9 +349,14 @@ async fn removal_steps_made_at_once_are_never_lost() {
             let s = s.clone();
             tokio::spawn(async move {
                 for _ in 0..STEPS {
-                    removal::change(&s, &name("n2"), Role::Compute, step)
-                        .await
-                        .unwrap();
+                    let mut tries = 0..TRIES;
+                    let _written = loop {
+                        assert!(tries.next().is_some(), "a step never made");
+                        match removal::change(&s, &name("n2"), Role::Compute, step).await {
+                            Err(MemberError::Contended) => continue,
+                            r => break r.unwrap(),
+                        }
+                    };
                 }
             })
         })
