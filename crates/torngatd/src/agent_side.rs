@@ -838,7 +838,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mark = dir.path().join("ran");
         let script = format!(
-            "if [ -e {0} ]; then sleep 60; else : > {0}; exit 78; fi",
+            "if [ -e {0} ]; then exec sleep 60; else : > {0}; exit 78; fi",
             mark.display()
         );
         let child = Child {
