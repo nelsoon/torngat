@@ -58,7 +58,10 @@ and join endpoints now run in the controller program, `torngat-controller.servic
   once the store, or the leading controller, says that it was removed. Otherwise (after `recover-store` on another
   controller, a member removed while it was stopped, or a node whose copy of the store cannot start) run
   `torngatd member reset` on it: until then it keeps its copy of the store, and a former controller also the keys a
-  leading controller holds.
+  leading controller holds. With those keys anyone can sign certificates for the cluster and read the secrets made
+  from the platform key, and removing the node does not revoke them: when you remove a controller that is
+  decommissioned, stolen or no longer trusted, run `torngatd member reset` on it at once; if its disk cannot be
+  trusted, treat the cluster's CA as exposed.
 - Each membership has a member key of its own (`member/peer-<number>.key`), removed when the membership ends.
   **Breaking:** the member key of the previous version (`member/peer.key`) is not read: install the cluster afresh
   with this version (no migration).
