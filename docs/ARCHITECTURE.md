@@ -156,13 +156,15 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   `void`, naming that leader and its address: every controller of the recovered store writes
   `recover.json` phase `void` and its run ends (its services never start after it); at each start
   a void controller runs its agent and a control endpoint that sends every call to that leader, no
-  store and no API, until `torngatd member reset`. A call closed before TLS (the old side removed
-  the recovered controller) changes nothing and is logged as an error. The leave guard (`Guard`,
+  store and no API, until `torngatd member reset`. A call closed before TLS, or refused as removed
+  (the old side removed the recovered controller) changes nothing and is logged as an error. The leave guard (`Guard`,
   in every controller and standby) holds an instruction that ends this node's membership (a leave,
   a join of a later id) until the node's own replica confirms it (its record `removing` or
-  `removed` at its last read behind the leader, every 10 s, or out of a committed membership) or
-  has had no working leader for 60 s, counted from the later of the process start and the
-  replica's start.
+  `removed` at its last read behind the leader, every 10 s, or out of a committed membership) or a
+  voter of its committed membership refuses its key as removed: the leader at that read or, when
+  no read is made, the one voter it asks at that sample (Q10-2 a′; a voter's peer listener takes
+  a former member's address for this, unless a forced recovery still waits for an old voter).
+  Time without a working leader is no evidence (S1-6b).
 - Controllers use the same resource API as external clients, never the store directly.
 - Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
   object, each kind on its own (instances, pools, volumes, volume types, images, the image
