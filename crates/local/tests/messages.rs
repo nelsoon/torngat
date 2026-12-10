@@ -29,13 +29,13 @@ fn csr() -> Csr {
 
 /// `r` encodes to `kind` and exactly `json`, and decodes back from them.
 fn request(r: Request, kind: u8, json: &str) -> Res {
-    assert_eq!(r.encode(), (kind, json.as_bytes().to_vec()), "{r:?}");
+    assert_eq!(r.encode(), (kind, json.as_bytes().to_vec()));
     assert_eq!(Request::decode(kind, json.as_bytes())?, r);
     Ok(())
 }
 
 fn answer(a: Answer, kind: u8, json: &str) -> Res {
-    assert_eq!(a.encode(), (kind, json.as_bytes().to_vec()), "{a:?}");
+    assert_eq!(a.encode(), (kind, json.as_bytes().to_vec()));
     assert_eq!(Answer::decode(kind, json.as_bytes())?, a);
     Ok(())
 }
