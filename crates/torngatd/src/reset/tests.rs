@@ -1577,8 +1577,11 @@ async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
 
 /// What `torngatd recover-store` writes of the members and roles, on the leader of `r` (the only
 /// voter): every other membership ended ([`torngat_members::recovery::recover`]) and the role
-/// `standby-controller` taken from the nodes not in `keep` (`backup::set_roles`).
-async fn recovered(r: &Renewal, keep: &BTreeSet<Name>) {
+/// `standby-controller` taken from the nodes not in `keep` (`backup::set_roles`). Both with the
+/// reconciler stopped, as `recover-store` writes them while the daemon is stopped: a pass between
+/// them would make a node not kept, which still holds the role, a member again.
+async fn recovered(r: &mut Renewal, keep: &BTreeSet<Name>) {
+    r.leader.pause();
     let s = r.leader.store();
     torngat_members::recovery::recover(s, 1, keep, OffsetDateTime::now_utc())
         .await
@@ -1586,6 +1589,7 @@ async fn recovered(r: &Renewal, keep: &BTreeSet<Name>) {
     crate::backup::set_roles(s, &name("c1"), keep, (vec![name("s2")], vec![]), None)
         .await
         .unwrap();
+    r.leader.reconcile();
 }
 
 /// Waits (up to 30 s) until the node's `node.json` names member `want` (`None`: no membership).
@@ -1606,8 +1610,8 @@ async fn member_of(data: &Path, want: Option<NodeId>) {
 /// id and follows, with no `torngatd member reset` (owner's decision, 2026-12-08).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_a_recovery_a_kept_standby_rejoins_by_itself() {
-    let r = Renewal::new().await;
-    recovered(&r, &BTreeSet::from([name("s2")])).await;
+    let mut r = Renewal::new().await;
+    recovered(&mut r, &BTreeSet::from([name("s2")])).await;
     let s = r.leader.store();
     record_state(s, r.first, MemberState::Removed).await;
     let new = renewed(s, "s2", r.first).await;
@@ -1624,8 +1628,8 @@ async fn after_a_recovery_a_kept_standby_rejoins_by_itself() {
 /// taken; the node, told to leave, ends its membership, and no new one is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_a_recovery_a_standby_not_kept_is_told_to_leave() {
-    let r = Renewal::new().await;
-    recovered(&r, &BTreeSet::new()).await;
+    let mut r = Renewal::new().await;
+    recovered(&mut r, &BTreeSet::new()).await;
     let s = r.leader.store();
     record_state(s, r.first, MemberState::Removed).await;
     member_of(r.data.path(), None).await;
