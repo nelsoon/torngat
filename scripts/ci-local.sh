@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Runs the same checks as .github/workflows/ci.yml. Run before pushing.
+# Runs the same checks as .github/workflows/ci.yml, one after the other (CI runs them as parallel
+# jobs, and the tests in three partitions that together are the whole run). Run before pushing.
+# scripts/test-ci-workflow.sh checks that every command here is run once by a job of ci.yml.
 # Needs the tpm2-tss development files (pkg-config tss2-esys) and swtpm for the TPM tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
