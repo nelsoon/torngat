@@ -144,9 +144,26 @@ impl State {
     }
 }
 
-/// Refuses while a recovery is under way on the state directory `data` (`recover.json`): what
-/// opens or changes the store (`run`, the offline commands, `member reset`, a restore in place)
-/// must not start on a store a recovery has not finished swapping.
+/// [`refuse_if_cut`], but not for a controller that stood down (`recover.json` phase `void`, read
+/// as such whatever its membership): [`at_start`] tells what that one does, once the membership is
+/// known.
+pub(crate) fn refuse_if_cut_short(data: &Path) -> Res<()> {
+    let raw = match std::fs::read(data.join(STATE_FILE)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return refuse_if_cut(data),
+    };
+    match serde_json::from_slice::<State>(&raw) {
+        Ok(State::Void { .. }) => Ok(()),
+        _ => refuse_if_cut(data),
+    }
+}
+
+/// Refuses while a recovery is under way on the controller's directory `data` (`recover.json`):
+/// what opens or changes the store (the controller program, `torngatd controller`, before it asks
+/// the agent anything; the offline commands, `member reset`, a restore in place) must not start on
+/// a store a recovery has not finished swapping. (#144 step 1, S1-6: the agent, `torngatd run`,
+/// never opens that directory; the program it starts refuses.)
 pub(crate) fn refuse_if_cut(data: &Path) -> Res<()> {
     let path = data.join(STATE_FILE);
     match std::fs::symlink_metadata(&path) {
@@ -227,16 +244,32 @@ pub(crate) fn write_void(
     )
 }
 
-/// What `torngatd run` finds on `data`: no recovery state (`None`), or the leader a controller
-/// that stood down sends nodes to (phase `void`). Any other phase refuses, as [`refuse_if_cut`].
-/// A state of another membership than `cfg`'s is refused too; on a node that is no longer a
-/// controller member (it left since it stood down) a void state is removed: its membership ended.
+/// [`at_start`] for the node `cfg` (`node.json`): its member section when its role is the
+/// controller's.
+#[cfg(test)]
 pub(crate) fn at_run(data: &Path, cfg: &NodeConfig) -> Res<Option<crate::meeting::Pointed>> {
+    at_start(
+        data,
+        member::of(cfg)?.filter(|_| cfg.role == Role::Controller),
+    )
+}
+
+/// What the controller program finds on its directory `data` when it starts (#144 step 1, S1-6:
+/// `recover.json` is the controller program's, and the agent no longer reads it): no recovery
+/// state (`None`), or the leader a controller that stood down sends nodes to (phase `void`). Any
+/// other phase refuses, as [`refuse_if_cut`]. `controller` is the member section of a node whose
+/// role is the controller's (`None` for any other); a state of another membership is refused too;
+/// on a node that is no longer a controller member (it left since it stood down) a void state is
+/// removed: its membership ended.
+pub(crate) fn at_start(
+    data: &Path,
+    controller: Option<&member::MemberConfig>,
+) -> Res<Option<crate::meeting::Pointed>> {
     let path = data.join(STATE_FILE);
     if !path.exists() {
         return Ok(None);
     }
-    let Some(m) = member::of(cfg)?.filter(|_| cfg.role == Role::Controller) else {
+    let Some(m) = controller else {
         let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if matches!(
             serde_json::from_slice::<State>(&raw),
@@ -312,8 +345,12 @@ fn copy_store(data: &Path) -> Res<PathBuf> {
     let store = member::store_dir(data);
     let copy = data.join(COPY);
     remove_copy(data)?;
-    let held = torngat_store::lock(&store)
-        .map_err(|e| format!("{e}: is torngatd running? Stop it first"))?;
+    let held = torngat_store::lock(&store).map_err(|e| {
+        format!(
+            "{e}: is torngatd running? Stop both units first: `systemctl stop torngatd \
+                 torngat-controller`"
+        )
+    })?;
     if let Err(e) = copy_tree(&store, &copy) {
         let e = format!("copying {} to {}: {e}", store.display(), copy.display());
         return Err(match remove_copy(data) {
@@ -824,12 +861,17 @@ pub(crate) async fn recover_store(data: PathBuf, asked: Option<Asked>) -> Res<()
 /// The recovery of the stopped controller in `data` (see the module), with the operator's typed
 /// confirmation from `answer`; `asked` `None` is `--show`.
 async fn recover_with(
-    data: &Path,
+    node: &Path,
     asked: Option<Asked>,
     mut answer: impl FnMut() -> Res<Zeroizing<String>>,
 ) -> Res<()> {
-    let _held = crate::hold_state(data)?;
-    let cfg = crate::node_config(data)?;
+    // Everything but `node.json` and the node's identity is in the controller's directory; this
+    // process opens both until the command runs its controller half as the controller user
+    // (S1-7).
+    let data = &crate::controller_dir(node)?;
+    // The node's directory first: a node that is not a controller has no controller's directory.
+    let _node = crate::hold_state(node)?;
+    let cfg = crate::node_config(node)?;
     if cfg.role != Role::Controller {
         return Err(
             "this node is not a controller: a recovery runs on a controller that was a \
@@ -837,6 +879,7 @@ async fn recover_with(
                 .into(),
         );
     }
+    let _held = crate::hold_state(data)?;
     let m = member::of(&cfg)?
         .ok_or("this controller has no member section")?
         .clone();
@@ -880,7 +923,7 @@ async fn recover_with(
     }
     member::check_cluster(data, &m)?;
     let copy = copy_store(data)?;
-    match recover_copy(data, &cfg, &m, &asked, &mut answer, &copy).await {
+    match recover_copy(node, data, &cfg, &m, &asked, &mut answer, &copy).await {
         Ok(done) => {
             let to = finish_swap(data, &done.aside)?;
             print_done(&cfg.name, &m, &asked, &done, &to);
@@ -970,6 +1013,7 @@ struct Done {
 /// Steps 2 to 6 of the module, up to the swap: the copy read, checked, probed, confirmed,
 /// forced, fixed up and stopped, a directory made for the original and phase `swap` recorded.
 async fn recover_copy(
+    node: &Path,
     data: &Path,
     cfg: &NodeConfig,
     m: &member::MemberConfig,
@@ -1034,7 +1078,7 @@ async fn recover_copy(
         .into());
     }
     // Early refusals, on what the copy applied: checked again once its tail is applied.
-    check_keys(data, &held.stored()?)?;
+    check_keys(node, data, &held.stored()?)?;
     roles_to_take(&held.rows, &me.node, &asked.keep)?;
 
     // The probe: any other voter that answers, or a fault of this node's, refuses the recovery.
@@ -1100,7 +1144,7 @@ async fn recover_copy(
             state: RecoveryState::Active,
             refused_by: None,
         };
-        fix_up(&store, data, &me.node, asked, recovery).await
+        fix_up(&store, node, data, &me.node, asked, recovery).await
     }
     .await;
     let stopped = store.shutdown().await;
@@ -1156,7 +1200,8 @@ impl Stored {
 /// The node holds both keys of this cluster: the CA key of `pki/` is the CA of its
 /// `identity/ca.pem`, and its platform key is the one the store records. Its stored settings are
 /// ones this release reads.
-fn check_keys(data: &Path, stored: &Stored) -> Res<()> {
+/// `node`: the node's state directory (its identity); `data`: the controller's.
+fn check_keys(node: &Path, data: &Path, stored: &Stored) -> Res<()> {
     crate::check_stored_settings(
         crate::StoredSettings {
             roots: stored.roots.as_deref(),
@@ -1165,7 +1210,7 @@ fn check_keys(data: &Path, stored: &Stored) -> Res<()> {
         "this controller's store",
     )?;
     let ca = Ca::load(&data.join("pki"))?;
-    let file = data.join("identity").join("ca.pem");
+    let file = node.join("identity").join("ca.pem");
     let own = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     if torngat_pki::pem_certs(&own)?.first().map(Vec::as_slice) != Some(ca.cert_der()) {
         return Err(format!(
@@ -1224,6 +1269,7 @@ fn roles_to_take(
 /// [`torngat_members::recovery::recover`] made and the roles taken.
 async fn fix_up(
     store: &Store,
+    node: &Path,
     data: &Path,
     name: &Name,
     asked: &Asked,
@@ -1268,7 +1314,7 @@ async fn fix_up(
         )
         .into());
     }
-    check_keys(data, &Stored::read(store).await?)?;
+    check_keys(node, data, &Stored::read(store).await?)?;
     let (nodes, _) = store.read_prefixes(&[keys::nodes()?]).await?;
     let nodes: Vec<(Key, Vec<u8>)> = nodes.into_iter().map(|(k, v)| (k, v.value)).collect();
     let roles = roles_to_take(&nodes, name, &asked.keep)?;

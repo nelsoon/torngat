@@ -40,15 +40,14 @@ struct Running(Child);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        common::stop(&mut self.0);
     }
 }
 
 fn run(data: &Path, ports: &[&str]) -> Running {
     Running(
         Command::new(env!("CARGO_BIN_EXE_torngatd"))
-            .arg("run")
+            .args(["run", "--controller-child"])
             .args(ports)
             .arg("--data")
             .arg(data)
@@ -189,7 +188,7 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
     drop(n2);
 
     // Its certificate has expired (it was off for months): signed so by the cluster CA.
-    let ca = torngat_pki::Ca::load(&a.join("pki")).unwrap();
+    let ca = torngat_pki::Ca::load(&common::ctl(&a).join("pki")).unwrap();
     let key = std::fs::read_to_string(b.join("identity/node.key")).unwrap();
     let csr = torngat_pki::ca::node_csr(&torngat_pki::ca::parse_node_key(&key).unwrap()).unwrap();
     let now = OffsetDateTime::now_utc();

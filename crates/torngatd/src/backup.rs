@@ -250,27 +250,32 @@ fn identity_of(key: &Key, value: &[u8], what: (&str, &str)) -> Res<NodeIdentity>
     })
 }
 
-/// The node a restore in place writes to, from what `data` holds: no `node.json` is a restore on
-/// an empty directory (`None`; refused over what an interrupted setup left); one is a restore in
-/// place on that stopped node of the cluster, which keeps its name, key, node certificate, volumes
-/// and pools and becomes the controller: its `node.json`, and the state directory held (as `run`
-/// holds it) until the restore ends. Refused while `torngatd` runs there, and while a store holds
-/// its store directory open.
-fn in_place_node(data: &Path) -> Res<Option<(Box<NodeConfig>, std::fs::File)>> {
+/// The node a restore in place writes to, from what `data` (the node's state directory) and
+/// `cdata` (the controller's) hold: no `node.json` is a restore on an empty directory (`None`;
+/// refused over what an interrupted setup left); one is a restore in place on that stopped node
+/// of the cluster, which keeps its name, key, node certificate, volumes and pools and becomes the
+/// controller: its `node.json`, and both state directories held (as the agent and the controller
+/// program hold them) until the restore ends. Refused while either runs there, and while a store
+/// holds its store directory open.
+fn in_place_node(data: &Path, cdata: &Path) -> Res<Option<(Box<NodeConfig>, Vec<std::fs::File>)>> {
     if !data.join("node.json").exists() {
-        fresh_controller(data)?;
+        fresh_controller(data, cdata)?;
         return Ok(None);
     }
-    let held = crate::hold_state(data)?;
-    crate::recover::refuse_if_cut(data)?;
+    // A node that never held a membership may have no controller's directory yet: made here, as
+    // root (#144 step 1: S1-7 gives the offline commands the controller's user).
+    crate::private_dir(cdata)?;
+    let held = crate::hold_both(data, cdata)?;
+    crate::recover::refuse_if_cut(cdata)?;
     let cfg = crate::node_config(data)?;
-    let store = crate::member::store_dir(data);
+    let store = crate::member::store_dir(cdata);
     if store.exists() {
-        drop(
-            torngat_store::lock(&store).map_err(|e| {
-                format!("{e}: is torngatd running? Stop it before `torngatd restore`")
-            })?,
-        );
+        drop(torngat_store::lock(&store).map_err(|e| {
+            format!(
+                "{e}: is torngatd running? Stop both units before `torngatd restore`: \
+                     `systemctl stop torngatd torngat-controller`"
+            )
+        })?);
     }
     Ok(Some((Box::new(cfg), held)))
 }
@@ -318,8 +323,8 @@ fn old_controllers_note(found: Res<Vec<String>>) -> Option<String> {
 struct InPlace {
     /// The node's `node.json`.
     cfg: Box<NodeConfig>,
-    /// The state directory, held until the restore ends.
-    _held: std::fs::File,
+    /// The state directories, held until the restore ends.
+    _held: Vec<std::fs::File>,
     /// Its identity, from its node certificate ([`identity_in_place`]).
     identity: NodeIdentity,
 }
@@ -331,8 +336,8 @@ struct InPlace {
 /// kept, never made again); a CA (`pki/`) or a platform key already on the node must be the
 /// backup's (never replaced); and its node certificate must be there.
 fn check_in_place(
-    data: &Path,
-    (cfg, _held): (Box<NodeConfig>, std::fs::File),
+    (data, cdata): (&Path, &Path),
+    (cfg, _held): (Box<NodeConfig>, Vec<std::fs::File>),
     ca: &Ca,
     platform_key: &PlatformKey,
     policy: &TpmPolicy,
@@ -356,7 +361,7 @@ fn check_in_place(
         )
         .into());
     }
-    let pki = data.join("pki");
+    let pki = cdata.join("pki");
     if (pki.join("ca.key").exists() || pki.join("ca.pem").exists())
         && ca_held(&pki, ca)
             .map_err(|e| format!("{}: {e}", pki.display()))?
@@ -365,7 +370,7 @@ fn check_in_place(
     {
         return Err(format!("{} holds another CA than the backup's", pki.display()).into());
     }
-    let path = platform_key_path(data);
+    let path = platform_key_path(cdata);
     if PlatformKey::load(&path)?.is_some_and(|k| k.id() != platform_key.id()) {
         return Err(format!("{} is not the backup's platform key", path.display()).into());
     }
@@ -439,6 +444,7 @@ fn ca_held(pki: &Path, ca: &Ca) -> Res<Ca> {
 /// key already there is the backup's ([`check_in_place`]) and is never replaced. Each CA file
 /// missing (both, or the one a cut between them left out) is written whole and durably (a temp
 /// file, a rename, the directory synced), so a rerun finds either file whole or not at all.
+/// `data` is the controller's state directory.
 fn keys_in_place(data: &Path, ca: &Ca, platform_key: &PlatformKey) -> Res<()> {
     let pki = data.join("pki");
     private_dir(&pki)?;
@@ -491,7 +497,10 @@ async fn restore_with(
     (peer_address, keep, name, admin_keys): Asked,
     mut answer: impl FnMut() -> Res<Zeroizing<String>>,
 ) -> Res<()> {
-    let node = in_place_node(&data)?;
+    // The controller's files go to its own directory; this process writes both until the command
+    // runs its controller half as the controller user (S1-7).
+    let cdata = crate::controller_dir(&data)?;
+    let node = in_place_node(&data, &cdata)?;
     if node.is_some() && name.is_some() {
         return Err(
             "--name is for a restore on an empty directory: in place, the node keeps its name"
@@ -523,7 +532,7 @@ async fn restore_with(
         None => TpmPolicy::default(),
     };
     let mut in_place = node
-        .map(|node| check_in_place(&data, node, &ca, &platform_key, &policy))
+        .map(|node| check_in_place((&data, &cdata), node, &ca, &platform_key, &policy))
         .transpose()?;
     let name = match (&in_place, name) {
         (Some(p), _) => p.cfg.name.clone(),
@@ -621,7 +630,7 @@ async fn restore_with(
         return Err("not restored".into());
     }
     // Only now: the old store is read by opening it, which may write its own files.
-    let old_store = crate::member::store_dir(&data);
+    let old_store = crate::member::store_dir(&cdata);
     if in_place.is_some()
         && old_store.exists()
         && let Some(note) = old_controllers_note(old_controllers(&old_store, &name))
@@ -630,26 +639,30 @@ async fn restore_with(
     }
 
     data_root(&data)?;
+    private_dir(&cdata)?;
     let (identity, set_aside) = match &mut in_place {
         Some(p) => {
-            let set_aside = crate::replaced::set_aside(&data, &p.cfg, OffsetDateTime::now_utc())?;
-            keys_in_place(&data, &ca, &platform_key)?;
+            let set_aside = crate::replaced::set_aside(&cdata, &p.cfg, OffsetDateTime::now_utc())?;
+            keys_in_place(&cdata, &ca, &platform_key)?;
             (p.identity.clone(), set_aside)
         }
         None => {
-            private_dir(&data.join("keys"))?;
-            let path = platform_key_path(&data);
+            private_dir(&cdata.join("keys"))?;
+            let path = platform_key_path(&cdata);
             platform_key.save(&path)?;
             PlatformKey::sync(&path)?;
-            (set_up_controller(&data, &ca, &name, &key_cfg)?, None)
+            (
+                set_up_controller(&data, &cdata, &ca, &name, &key_cfg)?,
+                None,
+            )
         }
     };
 
     let id = checked.restorable.id;
     // Its own peer key (a new one in place: the old member directory was set aside), written
     // durably before it is pinned.
-    let member_key = crate::member_key::MemberKey::load_or_make(&data)?;
-    let store = open_store(&data, Cluster::New, id).await?;
+    let member_key = crate::member_key::MemberKey::load_or_make(&cdata)?;
+    let store = open_store(&cdata, Cluster::New, id).await?;
     let filled = async {
         let filled = fill(
             &store,
@@ -690,7 +703,7 @@ async fn restore_with(
 
     let member = Some(crate::member::MemberConfig::controller(
         id,
-        crate::store_uid(&data)?,
+        crate::store_uid(&cdata)?,
     ));
     match in_place {
         Some(p) => {

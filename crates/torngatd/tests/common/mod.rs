@@ -3,6 +3,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustls::pki_types::pem::PemObject;
@@ -18,6 +19,7 @@ pub fn admin_key() -> (String, String) {
 /// verifying the server as the CLI does: as `api.torngat`, against the one CA certificate in
 /// `ca_pem`; as the administrator whose key file is `key`, if given. The answer, read until the
 /// server closes the connection.
+#[allow(dead_code)]
 pub fn exchange(addr: &str, ca_pem: &[u8], key: Option<&str>, request: &[u8]) -> Vec<u8> {
     let tcp = TcpStream::connect(addr).unwrap_or_else(|e| panic!("{addr}: {e}"));
     over(tcp, ca_pem, key, request).unwrap_or_else(|e| panic!("{addr}: {e}"))
@@ -25,6 +27,7 @@ pub fn exchange(addr: &str, ca_pem: &[u8], key: Option<&str>, request: &[u8]) ->
 
 /// [`exchange`] on a connection already made: an error instead of a panic when the connection or
 /// the TLS handshake fails (a server that is not ours, or not up yet).
+#[allow(dead_code)]
 pub fn over(
     tcp: TcpStream,
     ca_pem: &[u8],
@@ -73,6 +76,7 @@ pub fn over(
 /// Whether `got` is a whole HTTP/1.1 answer: a status line and headers, and a body of the length
 /// announced (`Content-Length`) or ended as chunked bodies end. With neither, only a clean close
 /// says it is whole, so it is not.
+#[allow(dead_code)]
 fn is_complete(got: &[u8]) -> bool {
     let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") else {
         return false;
@@ -92,4 +96,44 @@ fn is_complete(got: &[u8]) -> bool {
     }
     header("transfer-encoding").is_some_and(|t| t.contains("chunked"))
         && body.ends_with(b"0\r\n\r\n")
+}
+
+/// The controller program's directory of the node whose state directory is `data`: beside it,
+/// `<name>-controller` (#144 step 1, S1-6), as `torngatd` finds it.
+#[allow(dead_code)]
+pub fn ctl(data: &Path) -> PathBuf {
+    let name = data.file_name().unwrap().to_string_lossy();
+    data.with_file_name(format!("{name}-controller"))
+}
+
+/// Where `rel`, a path a node's state named before #144 step 1 (S1-6), is now: its identity and
+/// `node.json` in the node's directory `data`, the rest in the controller's ([`ctl`]).
+#[allow(dead_code)]
+pub fn file_of(data: &Path, rel: &str) -> PathBuf {
+    if rel.starts_with("identity") || rel == "node.json" {
+        data.join(rel)
+    } else {
+        ctl(data).join(rel)
+    }
+}
+
+/// Stops `torngatd run` as systemd does: SIGTERM (its controller program, a child in the child
+/// form, stops with it), then SIGKILL if it has not ended within 30 s.
+#[allow(dead_code)]
+pub fn stop(child: &mut std::process::Child) {
+    let pid = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    if let Some(pid) = pid {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < end {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }

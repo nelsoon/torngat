@@ -43,6 +43,7 @@ use torngat_api::Name;
 use torngat_apiserver::{Listener, serve_tls};
 use torngat_pki::{Ca, JoinToken, ServerRole, TpmPolicy};
 
+mod agent_side;
 mod backup;
 mod boot;
 mod certs;
@@ -50,6 +51,7 @@ mod meeting;
 mod member;
 mod member_key;
 mod node_key;
+mod program;
 mod promotion;
 mod recover;
 mod replaced;
@@ -349,26 +351,39 @@ enum Cmd {
         #[arg(long, default_value = DEFAULT_TCTI)]
         tpm_device: String,
     },
-    /// Run this node.
+    /// Run this node's agent (root): it starts the controller program
+    /// (`torngat-controller.service`) on a member of the store.
     Run {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
-        /// The API's listener on this machine, with TLS: a loopback address only, with no limit
-        /// on refused requests (controller node only).
-        #[arg(long, default_value = "127.0.0.1:8080", value_parser = parse_loopback)]
-        api: SocketAddr,
-        /// The API's listener for clients on other machines, with TLS (controller node only); it
-        /// cannot be turned off. Default: the control endpoint's address, port 8443. Both
-        /// listeners present `pki/api.pem`, from the cluster CA, for `api.torngat` (made at start
-        /// if missing).
-        #[arg(long, value_name = "ADDR")]
-        api_tls: Option<SocketAddr>,
-        /// Control endpoint for agents (controller node only).
+        /// The local socket the controller program asks on. Default: /run/torngat/agent.sock
+        /// (with --controller-child: `agent.sock` in a directory beside --data, its name with
+        /// `.run`).
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        /// This node's own control endpoint, which its list of controllers names on a
+        /// controller; the controller program's --control must be the same.
         #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], CONTROL_PORT)))]
         control: SocketAddr,
-        /// Join endpoint for new nodes (controller node only).
-        #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], JOIN_PORT)))]
-        join: SocketAddr,
+        /// Tests only, refused as root: the controller program runs as a child process of this
+        /// one, as its user, in the directory beside --data, with --api, --api-tls, --control and
+        /// --join below.
+        #[arg(long, hide = true)]
+        controller_child: bool,
+        /// Tests only, refused as root: the controller program is started and stopped by the
+        /// test, as systemd would (not this process's child); this one empties its directory, as
+        /// a child, and serves the socket beside --data.
+        #[arg(long, hide = true, conflicts_with = "controller_child")]
+        controller_external: bool,
+        /// With --controller-child only: the program's --api.
+        #[arg(long, value_parser = parse_loopback, requires = "controller_child", hide = true)]
+        api: Option<SocketAddr>,
+        /// With --controller-child only: the program's --api-tls.
+        #[arg(long, value_name = "ADDR", requires = "controller_child", hide = true)]
+        api_tls: Option<SocketAddr>,
+        /// With --controller-child only: the program's --join.
+        #[arg(long, requires = "controller_child", hide = true)]
+        join: Option<SocketAddr>,
         /// Tests only: every pool is a directory under DIR, volumes are files in it attached as
         /// loop devices, whatever the pool's driver. Nothing keeps the file system from filling up.
         #[arg(long, value_name = "DIR")]
@@ -376,6 +391,49 @@ enum Cmd {
         /// Room for volumes in each pool of --fake-storage.
         #[arg(long, default_value_t = 64, requires = "fake_storage")]
         fake_storage_gib: u64,
+    },
+    /// The controller program (#144 step 1, S1-6): the store, the API, the control and join
+    /// endpoints of a member of the store. Run by `torngat-controller.service` as the user
+    /// torngat-controller, never as root; it asks the node's agent over its socket.
+    Controller {
+        /// Its state directory.
+        #[arg(long, default_value = "/var/lib/torngat-controller")]
+        data: PathBuf,
+        /// The agent's socket.
+        #[arg(long, default_value = torngat_local::SOCKET)]
+        socket: PathBuf,
+        /// The API's listener on this machine, with TLS: a loopback address only, with no limit
+        /// on refused requests.
+        #[arg(long, default_value = "127.0.0.1:8080", value_parser = parse_loopback)]
+        api: SocketAddr,
+        /// The API's listener for clients on other machines, with TLS; it cannot be turned off.
+        /// Default: the control endpoint's address, port 8443. Both listeners present
+        /// `pki/api.pem`, from the cluster CA, for `api.torngat` (made at start if missing).
+        #[arg(long, value_name = "ADDR")]
+        api_tls: Option<SocketAddr>,
+        /// Control endpoint for agents.
+        #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], CONTROL_PORT)))]
+        control: SocketAddr,
+        /// Join endpoint for new nodes.
+        #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], JOIN_PORT)))]
+        join: SocketAddr,
+        /// Ends when its standard input closes (the agent that started it as a child is gone).
+        #[arg(long, hide = true)]
+        with_parent: bool,
+    },
+    /// Empties what an ended membership left in the controller program's directory (its store,
+    /// member certificates, the keys a leader needs; its member key stays), once the agent says
+    /// the node holds no membership. Run by `torngat-controller-wipe.service` for the agent.
+    #[command(name = "controller-wipe", hide = true)]
+    ControllerWipe {
+        #[arg(long, default_value = "/var/lib/torngat-controller")]
+        data: PathBuf,
+        #[arg(long, default_value = torngat_local::SOCKET)]
+        socket: PathBuf,
+        /// `keep` (a start, a join, the end of a controller's membership) or `remove` (the end of
+        /// a standby's).
+        #[arg(long, value_parser = ["keep", "remove"])]
+        member_key: String,
     },
     /// Write a new host image to this node's other slot, show how an update went, or cancel a
     /// staged one (root only).
@@ -560,12 +618,26 @@ fn hold_state(data: &Path) -> Res<std::fs::File> {
     match dir.try_lock() {
         Ok(()) => Ok(dir),
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
-            "{}: torngatd is running on this state directory (stop it first)",
+            "{}: torngatd is running on this state directory (stop it first: `systemctl stop \
+             torngatd torngat-controller`)",
             data.display()
         )
         .into()),
         Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", data.display()).into()),
     }
+}
+
+/// The controller program's state directory for the node whose state directory is `data`: beside
+/// it, its name with `-controller` (`/var/lib/torngat-controller` for `/var/lib/torngat`, as
+/// `torngat-controller.service`'s `StateDirectory=` makes it). The offline commands take it from
+/// there (#144 step 1, S1-6).
+pub(crate) fn controller_dir(data: &Path) -> Res<PathBuf> {
+    let mut name = data
+        .file_name()
+        .ok_or_else(|| format!("{}: the state directory has no name", data.display()))?
+        .to_os_string();
+    name.push("-controller");
+    Ok(data.with_file_name(name))
 }
 
 /// Refuses to set up over an existing state directory.
@@ -580,13 +652,17 @@ fn fresh(data: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Also refuses what an interrupted setup left.
-fn fresh_controller(data: &Path) -> Res<()> {
+/// Also refuses what an interrupted setup left, in the node's directory `data` (its identity) or
+/// in the controller's `cdata`.
+fn fresh_controller(data: &Path, cdata: &Path) -> Res<()> {
     fresh(data)?;
-    if CONTROLLER_STATE.iter().any(|d| data.join(d).exists()) {
+    let partial =
+        data.join("identity").exists() || CONTROLLER_STATE.iter().any(|d| cdata.join(d).exists());
+    if partial {
         return Err(format!(
-            "{} holds a partial setup; remove it to start over",
-            data.display()
+            "{} or {} holds a partial setup; remove it to start over",
+            data.display(),
+            cdata.display()
         )
         .into());
     }
@@ -719,7 +795,8 @@ pub(crate) const ADMIN_KEY_NAME: &str = "admin";
 /// store). Nothing else is written; no secret is made.
 async fn set_admin_key_cmd(data: PathBuf, fingerprint: &str, name: &str) -> Res<()> {
     let keys = admin_keys_from(fingerprint, name)?;
-    let (_running, store) = open_offline(&data).await?;
+    let (_running, store) = open_offline(&data, &controller_dir(&data)?).await?;
+
     let written = replace_admin_keys(&store, &keys).await;
     let stopped = store.shutdown().await;
     match (written, stopped) {
@@ -795,18 +872,21 @@ async fn load_platform_key(
     Ok(torngat_controller::volume_keys::load_platform_key(store, &platform_key_path(data)).await?)
 }
 
-/// Directories of a controller, besides the `node.json` that marks it complete.
-const CONTROLLER_STATE: [&str; 4] = ["pki", "store", "identity", "keys"];
+/// Directories of a controller in the controller's directory, besides the `node.json` (in the
+/// node's) that marks it complete; the node's `identity/` is the other.
+const CONTROLLER_STATE: [&str; 3] = ["pki", "store", "keys"];
 
-/// Writes the CA, the controller's and the API's certificates and this node's identity. The
-/// operator is the trust root, so this node is enrolled without attestation.
+/// Writes the CA, the controller's and the API's certificates (in the controller's directory
+/// `cdata`) and this node's identity (in the node's `data`). The operator is the trust root, so
+/// this node is enrolled without attestation.
 fn set_up_controller(
     data: &Path,
+    cdata: &Path,
     ca: &Ca,
     name: &Name,
     key_cfg: &KeyConfig,
 ) -> Res<torngat_pki::NodeIdentity> {
-    let pki = data.join("pki");
+    let pki = cdata.join("pki");
     let ident = data.join("identity");
     private_dir(&pki)?;
     private_dir(&ident)?;
@@ -938,7 +1018,8 @@ async fn init(
 ) -> Res<()> {
     let name = node_name(&name)?;
     let admin_keys = admin_keys_from(&admin_key, ADMIN_KEY_NAME)?;
-    fresh_controller(&data)?;
+    let cdata = controller_dir(&data)?;
+    fresh_controller(&data, &cdata)?;
     let required = tpm == TpmRequirement::Required;
     let key_cfg = node_key::for_controller(required, &tpm_device)?;
     let (boot_policy, boot_line) = boot::for_init(
@@ -959,14 +1040,17 @@ async fn init(
     torngat_controller::tpm_roots::encode(&roots).map_err(|e| format!("--tpm-ca: {e}"))?;
 
     data_root(&data)?;
+    // Until the offline commands run their controller half as the controller user (S1-7), this
+    // process makes the controller's directory and its files.
+    private_dir(&cdata)?;
     let ca = Ca::generate()?;
-    let my_identity = set_up_controller(&data, &ca, &name, &key_cfg)?;
+    let my_identity = set_up_controller(&data, &cdata, &ca, &name, &key_cfg)?;
 
-    let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
+    let store = open_store(&cdata, Cluster::New, torngat_members::FIRST_ID).await?;
     let setup = async {
         // Its own peer key, written durably before its pin (#144, S1-3).
-        let member_key = member_key::MemberKey::load_or_make(&data)?;
-        let platform_key = load_platform_key(&store, &data).await?;
+        let member_key = member_key::MemberKey::load_or_make(&cdata)?;
+        let platform_key = load_platform_key(&store, &cdata).await?;
         let code = backup::new_code(&store, &platform_key).await?;
         store
             .put(
@@ -1048,7 +1132,7 @@ async fn init(
         key: key_cfg.clone(),
         member: Some(member::MemberConfig::controller(
             torngat_members::FIRST_ID,
-            store_uid(&data)?,
+            store_uid(&cdata)?,
         )),
         cleared_member: None,
     };
@@ -1129,24 +1213,48 @@ fn read_line() -> Res<zeroize::Zeroizing<String>> {
     Ok(s)
 }
 
-/// Opens a stopped controller's store for an offline command, as its one voter, with the state
-/// directory held as `run` and `member reset` hold it ([`hold_state`], released when the file
-/// returned is dropped): refused when a daemon holds that directory, this node is not a
-/// controller or not a member, its store is of another cluster, cannot be opened (`torngatd`
-/// holds it), or whose store's membership is not this one voter alone (an offline write on one of
-/// several voters would not be the cluster's).
-async fn open_offline(data: &Path) -> Res<(std::fs::File, torngat_store::Store)> {
-    let running = hold_state(data)?;
-    recover::refuse_if_cut(data)?;
+/// Holds the node's state directory `data` and the controller's `cdata` ([`hold_state`]): the
+/// agent holds the first while it runs, the controller program the second. `cdata` is not held
+/// again when it is `data` (tests of one directory).
+pub(crate) fn hold_both(data: &Path, cdata: &Path) -> Res<Vec<std::fs::File>> {
+    let mut held = vec![hold_state(data)?];
+    if cdata != data {
+        held.extend([hold_state(cdata)?]);
+    }
+    Ok(held)
+}
+
+/// Opens a stopped controller's store (in the controller's directory `cdata`) for an offline
+/// command, as its one voter, with both state directories held as `run`, `controller` and
+/// `member reset` hold them ([`hold_both`], released when the files returned are dropped):
+/// refused when a program holds either, this node is not a controller or not a member, its store
+/// is of another cluster, cannot be opened (the controller program holds it), or whose store's
+/// membership is not this one voter alone (an offline write on one of several voters would not be
+/// the cluster's).
+async fn open_offline(
+    data: &Path,
+    cdata: &Path,
+) -> Res<(Vec<std::fs::File>, torngat_store::Store)> {
+    // The node's directory first: a node that is not a controller has no controller's directory.
+    let mut running = vec![hold_state(data)?];
     let cfg: NodeConfig = serde_json::from_slice(&std::fs::read(data.join("node.json"))?)?;
     if cfg.role != Role::Controller {
         return Err("this node is not a controller".into());
     }
+    if cdata != data {
+        running.extend([hold_state(cdata)?]);
+    }
+    recover::refuse_if_cut(cdata)?;
     let m = member::of(&cfg)?.ok_or("this node is not a member of the store")?;
-    member::check_cluster(data, m)?;
-    let store = open_store_unled(data, Cluster::Existing, m.id)
+    member::check_cluster(cdata, m)?;
+    let store = open_store_unled(cdata, Cluster::Existing, m.id)
         .await
-        .map_err(|e| format!("cannot open the store, is torngatd running? ({e})"))?;
+        .map_err(|e| {
+            format!(
+                "cannot open the store, is torngatd running? Stop both units first: `systemctl \
+                 stop torngatd torngat-controller` ({e})"
+            )
+        })?;
     let ready = async {
         {
             let voters: Vec<torngat_store::NodeId> = store
@@ -1195,9 +1303,10 @@ async fn open_offline(data: &Path) -> Res<(std::fs::File, torngat_store::Store)>
 }
 
 async fn new_recovery_code(data: PathBuf) -> Res<()> {
-    let (_running, store) = open_offline(&data).await?;
+    let cdata = controller_dir(&data)?;
+    let (_running, store) = open_offline(&data, &cdata).await?;
     let made = async {
-        let platform_key = load_platform_key(&store, &data).await?;
+        let platform_key = load_platform_key(&store, &cdata).await?;
         backup::new_code(&store, &platform_key).await
     }
     .await;
@@ -1567,28 +1676,29 @@ where
     )
 }
 
-/// The API listens with TLS on `api` (loopback) and on `api_tls` (the network).
+/// `torngatd run`: the node's agent (#144 step 1, S1-6). It serves the local socket the
+/// controller program asks on, and starts that program (its unit, or a child process in the
+/// child form, `child`: tests) while `node.json` has a member section; it acts on what the
+/// controller tells the node of its membership, writing `node.json` only. It opens nothing of the
+/// controller's directory. `control` is the node's own control endpoint (its list of controllers
+/// names it on a controller). A change of membership restarts it, as before.
 async fn run(
     data: PathBuf,
-    api: SocketAddr,
-    api_tls: SocketAddr,
+    socket: Option<PathBuf>,
+    child: Option<Option<Vec<std::ffi::OsString>>>,
     control: SocketAddr,
-    join_addr: SocketAddr,
     driver: torngat_agent::storage::Builtin,
 ) -> Res<()> {
     // First of all, the state directory, held until the process ends: `member reset` refuses
     // while it is, and a second daemon on the same directory does not start.
     let _running = hold_state(&data)?;
-    // A recovery cut short refuses; a controller that stood down after its recovery was refused
-    // runs as one (`run_void`).
-    let void = recover::at_run(&data, &node_config(&data)?)?;
-    // Then: a marker of an earlier run of the daemon in this boot says nothing about this one,
-    // and the store, the keys and the listeners below can take a while. The agent clears it again
-    // when it starts.
+    // Then: a marker of an earlier run of the daemon in this boot says nothing about this one.
+    // The agent clears it again when it starts.
     if let Err(e) = torngat_agent::ready::clear(Path::new(torngat_agent::ready::READY_FILE)) {
         tracing::error!(error = %e, "cannot remove the ready marker");
     }
-    // What the node's status says of the peer transport it speaks.
+    // What the node's status says of the peer transport it speaks: the agent's own (the same
+    // executable as the controller program's), whether a program runs or not.
     torngat_agent::inventory::set_peer_protocol(torngat_peer::PEER_PROTOCOL);
     let cfg = node_config(&data)?;
     let ident = data.join("identity");
@@ -1602,26 +1712,209 @@ async fn run(
     {
         f.own = Some(own_endpoint(control));
     }
-
-    if cfg.role == Role::Agent {
-        return run_node(data, cfg, agent_cfg, driver).await;
-    }
-    if let Some(leader) = void {
-        return run_void(data, agent_cfg, driver, control, leader).await;
-    }
-    run_controller(
-        data,
-        cfg,
-        agent_cfg,
-        driver,
-        Addresses {
-            api,
-            api_tls,
-            control,
-            join: join_addr,
+    let instructions = member_instructions(&mut agent_cfg);
+    let member = member::of(&cfg)?.map(|m| m.id);
+    tracing::info!(node = %cfg.name, role = ?cfg.role, ?member, "torngatd running (agent)");
+    // The membership stops first (the program stopped or restarted, its directory emptied), then
+    // the socket the program asks on.
+    let (stop_membership, membership_stopped) = tokio::sync::watch::channel(false);
+    let (stop_serving, mut serving_stopped) = tokio::sync::watch::channel(false);
+    // Whether the controller's directory is there (`/var/lib/torngat-controller` beside
+    // `/var/lib/torngat`): a node that never was a member has none, and the agent has none made
+    // for it (the wipe's unit would make it). Its metadata alone: the agent opens nothing in it.
+    let leftovers = controller_dir(&data)?.exists();
+    let (supervisor, mut membership, serving, expiry) = match supervisor(&data, socket, child)? {
+        Some((supervisor, socket)) => {
+            let (local, left) = agent_side::Local::new(&data, agent_cfg.clone());
+            let server = torngat_local::server::Server::bind(&socket)
+                .map_err(|e| format!("{}: {e}", socket.path.display()))?;
+            let serving = tokio::spawn(server.serve(local.clone(), async move {
+                let _ = serving_stopped.wait_for(|s| *s).await;
+            }));
+            let expiry = tokio::spawn(agent_side::expire_reports(local.clone()));
+            let ctx = agent_side::ctx(&data, &cfg, &local);
+            let supervisor = Arc::new(supervisor);
+            let membership = {
+                let supervisor = supervisor.clone();
+                tokio::spawn(async move {
+                    agent_side::membership(
+                        ctx,
+                        &supervisor,
+                        leftovers,
+                        instructions,
+                        left,
+                        membership_stopped,
+                    )
+                    .await
+                })
+            };
+            (Some(supervisor), membership, Some(serving), Some(expiry))
+        }
+        None => {
+            // An older base image: the node's own work goes on; nothing starts the controller's
+            // unit, and no membership is acted on.
+            tracing::error!(
+                "the user torngat-controller is missing (the base image's sysusers.d makes \
+                 it): this node runs no controller program, and acts on no membership of the \
+                 store; update the base image"
+            );
+            let idle = tokio::spawn(async {
+                let _keep = (instructions, membership_stopped);
+                std::future::pending::<Res<Option<&'static str>>>().await
+            });
+            (None, idle, None, None)
+        }
+    };
+    // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
+    // process ends around it (`exit_now`).
+    let agent = tokio::spawn(agent(agent_cfg, driver));
+    let result: Res<()> = tokio::select! {
+        r = agent => Err(format!("agent stopped: {r:?}").into()),
+        r = &mut membership => match r {
+            Ok(Ok(Some(why))) => Err(why.into()),
+            Ok(Ok(None)) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(format!("membership stopped: {e}").into()),
         },
+        () = stop_signal() => {
+            tracing::info!("shutting down");
+            Ok(())
+        }
+    };
+    if let Err(e) = &result {
+        tracing::error!(error = %e, "torngatd stopping");
+    }
+    // The membership ends first (a change of the program it was making is finished), then the
+    // socket closes, the program of the child form stops, and the agent's running formats end.
+    // The controller program's unit runs on: a restart of the agent does not stop it.
+    let _ = stop_membership.send(true);
+    if let Some(e) = expiry {
+        e.abort();
+    }
+    let finished = membership.is_finished();
+    if supervisor.is_none() {
+        membership.abort();
+    }
+    let stopped = race_stop(
+        async {
+            let membership = (!finished && supervisor.is_some()).then_some(membership);
+            membership_then_socket(membership, &stop_serving, serving).await;
+            let program = async {
+                match &supervisor {
+                    Some(s) => s.at_agent_stop().await,
+                    None => Ok(()),
+                }
+            };
+            let (program, ()) = tokio::join!(program, Formats::process().stop());
+            program.map_err(|e| e.to_string())
+        },
+        stop_signal(),
+        STOP_LIMIT,
     )
-    .await
+    .await;
+    exit_now(stop_result(result, stopped))
+}
+
+/// The agent's stop, in order: the membership task (`membership`, when it still runs) ends first,
+/// so that a change of the program it was making (a restart, a wipe) is finished while the
+/// program can still ask the agent, then the socket stops serving (`stop_serving`) and its task
+/// (`serving`) ends.
+async fn membership_then_socket<M, S>(
+    membership: Option<tokio::task::JoinHandle<M>>,
+    stop_serving: &tokio::sync::watch::Sender<bool>,
+    serving: Option<tokio::task::JoinHandle<S>>,
+) {
+    if let Some(m) = membership {
+        let _ = m.await;
+    }
+    let _ = stop_serving.send(true);
+    if let Some(s) = serving {
+        let _ = s.await;
+    }
+}
+
+/// How the agent starts the controller program, and its socket: through systemd, the socket
+/// ([`torngat_local::SOCKET`] by default) for the user `torngat-controller` alone (`None`
+/// without that user: an older base image); in the child form (`child`: the program's listener
+/// flags; tests, refused as root), as a child process of this user, with the socket beside the
+/// node's directory by default; `Some(None)`: the test starts it ([`agent_side::Supervisor::External`]).
+fn supervisor(
+    data: &Path,
+    socket: Option<PathBuf>,
+    child: Option<Option<Vec<std::ffi::OsString>>>,
+) -> Res<Option<(agent_side::Supervisor, torngat_local::server::Config)>> {
+    let Some(listeners) = child else {
+        let passwd = std::fs::read_to_string("/etc/passwd")?;
+        return Ok(systemd_supervisor(&passwd, socket));
+    };
+    let (uid, gid) = (rustix::process::geteuid(), rustix::process::getegid());
+    if uid.is_root() {
+        return Err(
+            "--controller-child and --controller-external are for tests: refused as root".into(),
+        );
+    }
+    // In a directory of its own beside the node's (which holds the node's state only).
+    let path = match socket {
+        Some(p) => p,
+        None => {
+            let dir = data.with_extension("run");
+            private_dir(&dir)?;
+            dir.join("agent.sock")
+        }
+    };
+    let external = listeners.is_none();
+    let child = agent_side::Child::new(
+        std::env::current_exe()?,
+        controller_dir(data)?,
+        path.clone(),
+        listeners.unwrap_or_default(),
+    );
+    let supervisor = if external {
+        agent_side::Supervisor::External(child)
+    } else {
+        agent_side::Supervisor::Child(child)
+    };
+    Ok(Some((
+        supervisor,
+        torngat_local::server::Config {
+            path,
+            group: gid.as_raw(),
+            peer_uid: uid.as_raw(),
+        },
+    )))
+}
+
+/// [`supervisor`] through systemd, for the users of `passwd`: `None` without the controller's.
+fn systemd_supervisor(
+    passwd: &str,
+    socket: Option<PathBuf>,
+) -> Option<(agent_side::Supervisor, torngat_local::server::Config)> {
+    let (uid, gid) = agent_side::user_ids(passwd, agent_side::CONTROLLER_USER)?;
+    Some((
+        agent_side::Supervisor::Systemd,
+        torngat_local::server::Config {
+            path: socket.unwrap_or_else(|| PathBuf::from(torngat_local::SOCKET)),
+            group: gid,
+            peer_uid: uid,
+        },
+    ))
+}
+
+/// The listener flags `torngatd run --controller-child` gives its controller program: those
+/// given, the program's defaults for the rest.
+fn child_flags(
+    control: SocketAddr,
+    api: Option<SocketAddr>,
+    api_tls: Option<SocketAddr>,
+    join: Option<SocketAddr>,
+) -> Vec<std::ffi::OsString> {
+    let mut flags = vec!["--control".into(), control.to_string().into()];
+    for (flag, addr) in [("--api", api), ("--api-tls", api_tls), ("--join", join)] {
+        if let Some(a) = addr {
+            flags.extend([flag.into(), a.to_string().into()]);
+        }
+    }
+    flags
 }
 
 /// Where a controller's services listen.
@@ -1768,11 +2061,12 @@ impl Stop {
     }
 }
 
-/// What ends a controller's run at any stage: a stop signal, the end of its membership, the agent,
-/// the renewal of its peer certificate or its store stopping.
+/// What ends a controller's run at any stage: a stop signal, its answer `left` to a controller
+/// recovered alone, its report to the agent, the renewal of its peer certificate or its store
+/// stopping.
 struct Ending<'a> {
     stops: &'a Stops,
-    agent: &'a mut Task<()>,
+    reporter: &'a mut Task<()>,
     leave: &'a mut Task<Res<&'static str>>,
     lineage: &'a mut Task<Res<&'static str>>,
     peer_renewer: &'a mut Task<()>,
@@ -1792,7 +2086,7 @@ impl Ending<'_> {
             // The recovery of its store was refused: `recover.json` phase `void` is written, and
             // the next run starts only what a controller that stood down runs.
             r = &mut *self.lineage => left(r),
-            r = &mut *self.agent => Err(format!("agent stopped: {r:?}").into()),
+            r = &mut *self.reporter => Err(format!("report to the agent stopped: {r:?}").into()),
             r = &mut *self.peer_renewer =>
                 Err(format!("peer certificate renewal stopped: {r:?}").into()),
             // Raft stopped on this replica by a fault (a storage error, a snapshot it refused): the
@@ -1815,9 +2109,10 @@ impl Ending<'_> {
 /// Once they run, a component that stops ends the daemon, as before (systemd starts it again).
 async fn run_controller(
     data: PathBuf,
-    cfg: NodeConfig,
-    mut agent_cfg: torngat_agent::AgentConfig,
-    driver: torngat_agent::storage::Builtin,
+    node: Name,
+    m: member::MemberConfig,
+    agent: Arc<program::Agent>,
+    reports: program::Reports,
     at: Addresses,
 ) -> Res<()> {
     // First: every stop signal from here on is counted.
@@ -1826,27 +2121,31 @@ async fn run_controller(
     let timing = meeting::Timing::DEFAULT;
     let guard = meeting::Guard::new(started, timing);
     let (left_tx, left_rx) = tokio::sync::watch::channel(false);
-    let instructions = member_instructions(&mut agent_cfg);
-    // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
-    // process ends around it (`exit_now`).
-    let mut agent_task = tokio::spawn(agent(agent_cfg.clone(), driver));
-    let mut leave = tokio::spawn(member::follow_as_controller(
-        data.clone(),
-        instructions,
-        guard.clone(),
-        left_rx,
+    // Its report to the agent, with the leave guard's word: the agent acts on the instructions
+    // that end this membership only when it allows them.
+    let mut reporter = tokio::spawn(program::report(
+        agent.clone(),
+        reports.clone(),
+        program::LeaveGuard {
+            guard: guard.clone(),
+            id: m.id,
+            votes: true,
+        },
     ));
-    let (opened, issuer, member_key, peer_cert, peer_until) = match open_member(&data, &cfg).await {
-        Ok(o) => o,
-        Err(e) => {
-            exit_now(stop_after_open_failure(e, &stops, Formats::process(), STOP_LIMIT).await)
-        }
-    };
+    let mut leave = tokio::spawn(answered_left(left_rx));
+    let (opened, issuer, member_key, peer_cert, peer_until) =
+        match open_member(&data, &m, &node).await {
+            Ok(o) => o,
+            Err(e) => {
+                exit_now(stop_after_open_failure(e, &stops, Formats::process(), STOP_LIMIT).await)
+            }
+        };
     let store = opened.wired.store.clone();
     // The meeting rule (#234): its replica's leaders watched for the leave guard and for its
     // answer to a controller recovered alone, and the recovery record followed.
     let watch = guard.follow(opened.wired.clone());
-    let meeting = meeting::OldVoter::new(watch, data.clone(), timing, left_tx).meeting();
+    let leaves = meeting::Leave::Agent(agent.clone(), reports.clone(), m.id);
+    let meeting = meeting::OldVoter::with(watch, leaves, timing, left_tx).meeting();
     let (first_round, first_done) = tokio::sync::oneshot::channel();
     let mut lineage = tokio::spawn(meeting::lineage(
         opened.wired.clone(),
@@ -1885,7 +2184,7 @@ async fn run_controller(
     ));
     let mut ending = Ending {
         stops: &stops,
-        agent: &mut agent_task,
+        reporter: &mut reporter,
         leave: &mut leave,
         lineage: &mut lineage,
         peer_renewer: &mut peer_renewer,
@@ -1899,7 +2198,7 @@ async fn run_controller(
             break (s, None);
         }
         let started = tokio::select! {
-            r = start_services(&data, &cfg, &agent_cfg, at, &opened, &desk) => r,
+            r = start_services(&data, &node, (&agent, &reports), at, &opened, &desk) => r,
             s = ending.any() => break (s, None),
         };
         let e = match started {
@@ -1938,19 +2237,28 @@ async fn run_controller(
     // The listeners first: the API's, the control and join endpoints (the calls in progress get
     // `STOP_GRACE`), then the peer listener. Nodes that try again meanwhile are refused by the
     // kernel at once, instead of being served by a controller whose store is stopping. The store
-    // last. The agent's task goes on meanwhile, untouched, and its running formats end first.
+    // last.
     let stopping = async {
         if let Some(services) = services {
             services.stop().await;
         }
         let _ = stop_peer.send(true);
         let _ = peer.await;
-        let (stopped, ()) = tokio::join!(store.shutdown(), Formats::process().stop());
-        stopped
+        store.shutdown().await
     };
     let second = stops.reached(if stop.by_signal { 2 } else { 1 });
     let stopped = race_stop(stopping, second, STOP_LIMIT).await;
     exit_now(stop_result(stop.result, stopped))
+}
+
+/// Once this controller answered `left` to a controller recovered alone (`left`, its node's leave
+/// written by the agent first): why its run ends. The agent then stops the program and empties its
+/// directory.
+async fn answered_left(mut left: tokio::sync::watch::Receiver<bool>) -> Res<&'static str> {
+    if left.wait_for(|l| *l).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+    Ok("this controller's membership of the store ended: a controller recovered alone replaced it")
 }
 
 /// Waits, before a controller's services start, for the meeting rule's first round (`first`, at
@@ -1990,30 +2298,31 @@ fn member_instructions(
     instructions
 }
 
-/// `run` on a controller that stood down (`recover.json` phase `void`, #234 10c): its store's
-/// recovery was refused by `leader`, the leader of the controllers it replaced. It opens no store
-/// and starts no peer listener and no API: only its agent, what the controller tells it of its
-/// membership (a leave is taken once the leave guard allows it: with no replica, a minute after
-/// the start), and a control endpoint at `control` that refuses every call as a controller that
-/// does not lead, naming `leader`: nodes go back to the old side at their next round. Its store
-/// stays as it is until `torngatd member reset`. Ends as a controller's run does.
+/// The controller program on a controller that stood down (`recover.json` phase `void`, #234
+/// 10c): its store's recovery was refused by `leader`, the leader of the controllers it replaced.
+/// It opens no store and starts no peer listener and no API: only its report to the agent (a leave
+/// is allowed once the leave guard allows it: with no replica, a minute after the start), and a
+/// control endpoint at `control` that refuses every call as a controller that does not lead,
+/// naming `leader`: nodes go back to the old side at their next round. Its store stays as it is
+/// until `torngatd member reset`. Ends as a controller's run does.
 async fn run_void(
     data: PathBuf,
-    mut agent_cfg: torngat_agent::AgentConfig,
-    driver: torngat_agent::storage::Builtin,
+    id: torngat_store::NodeId,
+    agent: Arc<program::Agent>,
+    reports: program::Reports,
     control: SocketAddr,
     leader: meeting::Pointed,
 ) -> Res<()> {
     let stops = Stops::listen();
     let guard = meeting::Guard::new(tokio::time::Instant::now(), meeting::Timing::DEFAULT);
-    let (_never, left_rx) = tokio::sync::watch::channel(false);
-    let instructions = member_instructions(&mut agent_cfg);
-    let mut agent_task = tokio::spawn(agent(agent_cfg, driver));
-    let mut leave = tokio::spawn(member::follow_as_controller(
-        data.clone(),
-        instructions,
-        guard,
-        left_rx,
+    let mut reporter = tokio::spawn(program::report(
+        agent,
+        reports,
+        program::LeaveGuard {
+            guard,
+            id,
+            votes: true,
+        },
     ));
     tracing::error!(leader = leader.id, node = %leader.node, control = ?leader.control,
         "this controller stood down: its store's recovery was refused by the leader of the \
@@ -2053,8 +2362,7 @@ async fn run_void(
             tracing::info!("shutting down");
             Ok(())
         }
-        r = &mut leave => left(r),
-        r = &mut agent_task => Err(format!("agent stopped: {r:?}").into()),
+        r = &mut reporter => Err(format!("report to the agent stopped: {r:?}").into()),
         r = &mut server => Err(format!("control endpoint stopped: {r:?}").into()),
     };
     let stop = Stop::new(result, &stops);
@@ -2063,7 +2371,6 @@ async fn run_void(
         if !server.is_finished() {
             let _ = server.await;
         }
-        Formats::process().stop().await;
         Ok::<(), String>(())
     };
     let second = stops.reached(if stop.by_signal { 2 } else { 1 });
@@ -2073,10 +2380,11 @@ async fn run_void(
     ))
 }
 
-/// The stop of a controller's run whose store cannot be opened (`e`, why): the agent runs already,
-/// so its running `formats` end first, as in the run's usual stop, and none starts any more. The
-/// wait is cut short as that stop's is: by a second stop signal after one, else by the first, or
-/// after `limit`.
+/// The stop of a controller's run whose store cannot be opened (`e`, why): running `formats` end
+/// first, as in the run's usual stop, and none starts any more (#144 step 1, S1-6: the agent runs
+/// them, in its own process; the controller program has none, and this wait ends at once there).
+/// The wait is cut short as that stop's is: by a second stop signal after one, else by the first,
+/// or after `limit`.
 async fn stop_after_open_failure(
     e: Box<dyn std::error::Error + Send + Sync>,
     stops: &Stops,
@@ -2105,7 +2413,8 @@ struct Opened {
 /// its member key, [`member_key`]), and what renews that certificate.
 async fn open_member(
     data: &Path,
-    cfg: &NodeConfig,
+    m: &member::MemberConfig,
+    node: &Name,
 ) -> Res<(
     Opened,
     member::Issuer,
@@ -2116,11 +2425,9 @@ async fn open_member(
     let pki = data.join("pki");
     private_dir(&pki)?;
     let ca = Arc::new(Ca::load(&pki)?);
-    let m = member::of(cfg)?
-        .ok_or("this controller has no member section")?
-        .clone();
+    let m = m.clone();
     let uid = member::check_cluster(data, &m)?;
-    let issuer = member::Issuer::Ca(ca.clone(), cfg.name.clone());
+    let issuer = member::Issuer::Ca(ca.clone(), node.clone());
     let key = member_key::MemberKey::load(data)?;
     let (peer_cert, peer_until) = member::peer_cert(&issuer, &key).await?;
     let wired = Arc::new(
@@ -2335,15 +2642,14 @@ impl Services {
 /// start, and nothing they started is left running.
 async fn start_services(
     data: &Path,
-    cfg: &NodeConfig,
-    agent_cfg: &torngat_agent::AgentConfig,
+    node: &Name,
+    (agent, reports): (&Arc<program::Agent>, &program::Reports),
     at: Addresses,
     o: &Opened,
     desk: &torngat_controller::controller_keys::Desk,
 ) -> Res<Services> {
     let Opened { ca, m, uid, wired } = o;
     let pki = data.join("pki");
-    let ident = data.join("identity");
     let store = wired.store.clone();
     if !store.raft().is_initialized().await? {
         return Err(
@@ -2424,7 +2730,7 @@ async fn start_services(
         store: store.clone(),
         platform_key,
         data: data.to_path_buf(),
-        name: cfg.name.clone(),
+        name: node.clone(),
         cluster: *uid,
     });
     // Renewed first if due (or expired): the CA is here. A missing pair is made with the CA (a
@@ -2459,14 +2765,14 @@ async fn start_services(
         slot: slot.clone(),
         api: (api_cert, api_slot),
         pki: pki.clone(),
-        ident: ident.clone(),
         ca: ca.clone(),
         store: store.clone(),
-        node: cfg.name.clone(),
-        key: agent_cfg.key.clone(),
+        node: node.clone(),
+        node_certs: certs::NodeCerts::Agent(agent.clone()),
     };
     // The API and the other nodes need not wait for this one: tried again at the next check. A
-    // renewed `node.pem` is read by the agent before it connects (`cert_path`).
+    // renewed `node.pem` is taken by the agent under its own rule, and read before it connects
+    // (`cert_path`).
     if let Err(e) = renewer.node(now).await {
         tracing::error!(error = %e, "cannot renew this node's certificate");
     }
@@ -2514,7 +2820,7 @@ async fn start_services(
     let scheduler = tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(500)));
     let state = torngat_apiserver::AppState {
         consoles: consoles(links),
-        controller_node: Some(cfg.name.clone()),
+        controller_node: Some(node.clone()),
         leader,
         current: ctl_current,
         uploads: Some(uploads),
@@ -2545,10 +2851,10 @@ async fn start_services(
     // The keys a leader needs are given on the peer listener from now on, with this controller (its
     // nodes' `Requests` streams, for the boot proof), until its services stop.
     let keys = desk.open(ctl);
-    // Its node's report says it runs the controller's services, from this process: what lets the
-    // leader make it a voter (a node that does not run them never votes).
-    torngat_agent::inventory::set_runs_controller(true);
-    tracing::info!(node = %cfg.name, member = m.id, %api, %api_tls, control = %at.control,
+    // Its node's report says it runs the controller's services, from this program's report to the
+    // agent: what lets the leader make it a voter (a node that does not run them never votes).
+    reports.services(true);
+    tracing::info!(node = %node, member = m.id, %api, %api_tls, control = %at.control,
         join = %at.join, "torngatd running (controller)");
     Ok(Services {
         api: api_task,
@@ -2560,71 +2866,6 @@ async fn start_services(
         stop_servers,
         keys,
     })
-}
-
-/// `run` on a node that is not a controller: the agent, and its membership of the store
-/// ([`member::run`]: a non-voting member's store and peer listener, and what the controller tells
-/// it). The agent runs whatever the membership does: a standby that cannot start leaves the node a
-/// plain node that still acts on what it is told. A change of membership restarts `torngatd`.
-async fn run_node(
-    data: PathBuf,
-    cfg: NodeConfig,
-    mut agent_cfg: torngat_agent::AgentConfig,
-    driver: torngat_agent::storage::Builtin,
-) -> Res<()> {
-    let member = member::of(&cfg)?.map(|m| m.id);
-    if member.is_none() {
-        // What a membership that ended, or never completed, may have left.
-        member::wipe(&data)?;
-    }
-    let instructions = member_instructions(&mut agent_cfg);
-    let guard = meeting::Guard::new(tokio::time::Instant::now(), meeting::Timing::DEFAULT);
-    let ctx = member::Ctx::of_node(&data, &cfg, &agent_cfg, guard)?;
-    tracing::info!(node = %cfg.name, ?member, "torngatd running (agent)");
-    // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
-    // process ends around it (`exit_now`).
-    let agent = tokio::spawn(agent(agent_cfg, driver));
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let mut membership = tokio::spawn(member::run(ctx, instructions, stopped));
-    let result: Res<()> = tokio::select! {
-        r = agent => Err(format!("agent stopped: {r:?}").into()),
-        r = &mut membership => match r {
-            Ok(Ok(Some(why))) => Err(why.into()),
-            Ok(Ok(None)) => Ok(()),
-            Ok(Err(e)) => Err(e),
-            Err(e) => Err(format!("membership stopped: {e}").into()),
-        },
-        () = stop_signal() => {
-            tracing::info!("shutting down");
-            Ok(())
-        }
-    };
-    if let Err(e) = &result {
-        tracing::error!(error = %e, "torngatd stopping");
-    }
-    // The standby's store, if one runs, stops before the process ends, and the agent's running
-    // formats end.
-    let _ = stop.send(true);
-    // One that ended may have been awaited above.
-    let finished = membership.is_finished();
-    let stopped = race_stop(
-        async {
-            let membership = async {
-                if finished {
-                    return Ok(());
-                }
-                match membership.await {
-                    Ok(r) => r.map(|_| ()).map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
-                }
-            };
-            tokio::join!(membership, Formats::process().stop()).0
-        },
-        stop_signal(),
-        STOP_LIMIT,
-    )
-    .await;
-    exit_now(stop_result(result, stopped))
 }
 
 /// The result of `run` once its stop sequence ended as `stopped`; `earlier` is what made it stop.
@@ -3029,17 +3270,52 @@ async fn main_async() -> Res<()> {
         } => renew(data, token_file, controller, join_port).await,
         Cmd::Run {
             data,
+            socket,
+            control,
+            controller_child,
+            controller_external,
             api,
             api_tls,
-            control,
             join,
             fake_storage,
             fake_storage_gib,
         } => {
             let driver = storage_drivers(fake_storage, fake_storage_gib);
-            let api_tls = api_tls_addr(api_tls, control);
-            run(data, api, api_tls, control, join, driver).await
+            let child = match (controller_child, controller_external) {
+                (true, _) => Some(Some(child_flags(control, api, api_tls, join))),
+                (false, true) => Some(None),
+                (false, false) => None,
+            };
+            run(data, socket, child, control, driver).await
         }
+        Cmd::Controller {
+            data,
+            socket,
+            api,
+            api_tls,
+            control,
+            join,
+            with_parent,
+        } => {
+            let at = Addresses {
+                api,
+                api_tls: api_tls_addr(api_tls, control),
+                control,
+                join,
+            };
+            program::controller(program::Args {
+                data,
+                socket,
+                at,
+                with_parent,
+            })
+            .await
+        }
+        Cmd::ControllerWipe {
+            data,
+            socket,
+            member_key,
+        } => program::wipe(data, socket, member_key == "remove").await,
     }
 }
 
@@ -3047,6 +3323,53 @@ async fn main_async() -> Res<()> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// The stop order: the membership task ends before the socket stops serving (a restart or a
+    /// wipe of the program under way is finished while the program can still ask the agent).
+    #[tokio::test(start_paused = true)]
+    async fn the_membership_ends_before_the_socket_stops() {
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let membership = {
+            let ended = ended.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let (stop_serving, mut serving_stopped) = tokio::sync::watch::channel(false);
+        let serving = {
+            let ended = ended.clone();
+            tokio::spawn(async move {
+                let _ = serving_stopped.wait_for(|s| *s).await;
+                ended.load(std::sync::atomic::Ordering::SeqCst)
+            })
+        };
+        // The serving task's answer is read here, so it is not handed over.
+        membership_then_socket(
+            Some(membership),
+            &stop_serving,
+            None::<tokio::task::JoinHandle<()>>,
+        )
+        .await;
+        assert!(
+            serving.await.unwrap(),
+            "the socket stopped before the membership ended"
+        );
+    }
+
+    /// An older base image, without the controller's user: the agent runs on without a
+    /// supervisor (nothing starts the controller's unit), instead of the whole agent failing.
+    #[test]
+    fn without_the_controller_user_the_agent_runs_without_a_supervisor() {
+        let without = "root:x:0:0:root:/root:/bin/bash\n";
+        assert!(systemd_supervisor(without, None).is_none());
+        let with = format!("{without}torngat-controller:x:997:996::/:/usr/sbin/nologin\n");
+        let (_, socket) = systemd_supervisor(&with, None).unwrap();
+        assert_eq!(
+            (socket.path, socket.peer_uid, socket.group),
+            (PathBuf::from(torngat_local::SOCKET), 997, 996)
+        );
+    }
 
     /// #144 S1-3: `init` writes the first member's record, then its pin, and `node.json` only once
     /// its setup ended: an `init` cut between the two (or anywhere before `node.json`) leaves a
@@ -3060,10 +3383,13 @@ mod tests {
             std::fs::create_dir(d.join(dir)).unwrap();
         }
         member_key::MemberKey::load_or_make(d).unwrap();
-        let e = fresh_controller(d).unwrap_err().to_string();
+        let e = fresh_controller(d, d).unwrap_err().to_string();
         assert!(e.contains("holds a partial setup"), "{e}");
         std::fs::remove_dir(d.join("store")).unwrap();
-        assert!(fresh_controller(d).is_err(), "any of what the setup made");
+        assert!(
+            fresh_controller(d, d).is_err(),
+            "any of what the setup made"
+        );
     }
 
     /// The TPM tests below share one software TPM, which serves one client at a time and has few
@@ -3521,25 +3847,32 @@ mod tests {
         assert_eq!(tries.load(SeqCst), 3);
     }
 
+    /// The agent's and the controller program's (#144 step 1, S1-6: each stops with
+    /// [`STOP_LIMIT`]).
     #[test]
     fn the_stop_fits_in_the_units_stop_timeout() {
-        let unit =
-            include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service");
-        let timeout = unit
-            .lines()
-            .find_map(|l| l.strip_prefix("TimeoutStopSec="))
-            .and_then(|v| v.strip_suffix('s'))
-            .and_then(|v| v.parse::<u64>().ok());
-        assert!(timeout.is_some(), "an explicit TimeoutStopSec in seconds");
-        let timeout = timeout.unwrap();
-        assert!(STOP_LIMIT + torngat_controller::STOP_GRACE < Duration::from_secs(timeout));
+        for unit in [
+            include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service"),
+            include_str!(
+                "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller.service"
+            ),
+        ] {
+            let timeout = unit
+                .lines()
+                .find_map(|l| l.strip_prefix("TimeoutStopSec="))
+                .and_then(|v| v.strip_suffix('s'))
+                .and_then(|v| v.parse::<u64>().ok());
+            assert!(timeout.is_some(), "an explicit TimeoutStopSec in seconds");
+            let timeout = timeout.unwrap();
+            assert!(STOP_LIMIT + torngat_controller::STOP_GRACE < Duration::from_secs(timeout));
+        }
     }
 
-    /// `torngatd run ARGS`'s API listeners, or the parse error.
+    /// `torngatd controller ARGS`'s API listeners, or the parse error.
     fn api_listeners(args: &[&str]) -> Result<(SocketAddr, SocketAddr), String> {
-        let cli = Cli::try_parse_from(["torngatd", "run"].iter().chain(args))
+        let cli = Cli::try_parse_from(["torngatd", "controller"].iter().chain(args))
             .map_err(|e| e.to_string())?;
-        let Cmd::Run {
+        let Cmd::Controller {
             api,
             api_tls,
             control,
@@ -3632,9 +3965,9 @@ mod tests {
         assert_eq!(join_warning(addr("[fd00::10]:7444"), v6), None);
         assert!(join_warning(addr("0.0.0.0:7444"), v6).is_some());
         assert_eq!(join_warning(addr("127.0.0.1:9444"), None), None);
-        // The default of `run --join`.
-        let cli = Cli::try_parse_from(["torngatd", "run"]).unwrap();
-        let Cmd::Run { join, .. } = cli.cmd else {
+        // The default of `controller --join`.
+        let cli = Cli::try_parse_from(["torngatd", "controller"]).unwrap();
+        let Cmd::Controller { join, .. } = cli.cmd else {
             unreachable!()
         };
         assert_eq!(join_warning(join, peer), None);
@@ -3849,6 +4182,48 @@ mod tests {
         );
     }
 
+    /// A node's state directory (`torngat` in a temporary directory) and its controller's beside
+    /// it (`torngat-controller`), as the offline commands find them (#144 step 1, S1-6).
+    struct Split {
+        _dir: tempfile::TempDir,
+        node: PathBuf,
+        controller: PathBuf,
+    }
+
+    impl Split {
+        fn path(&self) -> &Path {
+            &self.node
+        }
+
+        fn controller(&self) -> &Path {
+            &self.controller
+        }
+    }
+
+    fn split() -> Split {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("torngat");
+        private_dir(&node).unwrap();
+        let controller = controller_dir(&node).unwrap();
+        private_dir(&controller).unwrap();
+        Split {
+            _dir: dir,
+            node,
+            controller,
+        }
+    }
+
+    /// [`controller_data`] in `s`: `node.json` in the node's directory, the rest in the
+    /// controller's.
+    async fn controller_data_split(
+        s: &Split,
+        by: torngat_store::NodeId,
+        voters: &[torngat_store::NodeId],
+    ) {
+        controller_data_as(s.controller(), by, voters).await;
+        std::fs::rename(s.controller().join("node.json"), s.path().join("node.json")).unwrap();
+    }
+
     /// A controller's data in `data`: its store initialized with the voters `voters` (it is
     /// member 1), its cluster uid, and `node.json`. No admin token digest.
     async fn controller_data(data: &Path, voters: &[torngat_store::NodeId]) {
@@ -3926,16 +4301,18 @@ mod tests {
 
     /// The order a controller member goes through before it may vote: its role is written as the
     /// controller's in `node.json` (`member::switch`,
-    /// `a_controller_member_switches_to_the_controllers_role_once_it_holds_the_keys`), then, at the
-    /// next start, `run` reads that role and only a node whose role is not the agent's runs
-    /// `run_controller`, whose `start_services` alone reports that the node runs the controller's
-    /// services (`status.runs_controller`), which the leader requires before it makes the member a
-    /// voter (`may_promote`, `a_ready_controller_is_made_a_voter_under_the_checks_and_can_lead`).
-    /// This pins the middle link: nothing else in this program sets that report.
+    /// `a_controller_member_switches_to_the_controllers_role_once_it_holds_the_keys`), then the
+    /// agent's `hello` says so to the controller program (`services`, from that role alone), and
+    /// only a program told so runs `run_controller`, whose `start_services` alone reports that the
+    /// node runs the controller's services (#144 step 1, S1-6: the program's report, which the
+    /// agent puts in `status.runs_controller`, and nothing else does), which the leader requires
+    /// before it makes the member a voter (`may_promote`,
+    /// `a_ready_controller_is_made_a_voter_under_the_checks_and_can_lead`). This pins the middle
+    /// links: nothing else in this program sets that report.
     #[test]
     fn only_a_node_whose_role_is_the_controller_s_reports_that_it_runs_its_services() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut sets = Vec::new();
+        let (mut sets, mut says) = (Vec::new(), Vec::new());
         let mut dirs = vec![src.clone()];
         while let Some(d) = dirs.pop() {
             for e in std::fs::read_dir(&d).unwrap() {
@@ -3944,16 +4321,30 @@ mod tests {
                     dirs.extend([p]);
                 } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("tests.rs") {
                     let text = std::fs::read_to_string(&p).unwrap();
-                    let n = code_of(&text).matches("set_runs_controller(").count();
+                    let code = code_of(&text);
+                    let n = code.matches("set_runs_controller(").count();
                     sets.extend(std::iter::repeat_n(p.clone(), n));
+                    let n = code.matches(".services(true)").count();
+                    says.extend(std::iter::repeat_n(p.clone(), n));
                 }
             }
         }
-        assert_eq!(sets, [src.join("main.rs")], "set only in main.rs, once");
+        // Set by the agent alone: from the program's report, and off once the report is stale.
+        let agent_side = src.join("agent_side.rs");
+        assert_eq!(
+            sets,
+            [agent_side.clone(), agent_side.clone()],
+            "the agent's"
+        );
+        let text = std::fs::read_to_string(&agent_side).unwrap();
+        assert!(text.contains("set_runs_controller(r.services == Some(true))"));
+        assert!(text.contains("services: cfg.role == Role::Controller,"));
+        // The report says so from `start_services` alone.
+        assert_eq!(says, [src.join("main.rs")], "said only in main.rs, once");
         let text = std::fs::read_to_string(src.join("main.rs")).unwrap();
         let code = code_of(&text);
         let start = item(code, "\nasync fn start_services(");
-        assert!(start.contains("set_runs_controller(true)"));
+        assert!(start.contains("reports.services(true)"));
         // `start_services` is called by `run_controller` alone.
         let calls = code.matches("start_services(").count();
         let defined = code.matches("fn start_services(").count();
@@ -3962,18 +4353,18 @@ mod tests {
             .count();
         assert_eq!((defined, calls - defined), (1, by_controller));
         assert!(by_controller >= 1);
-        // `run_controller` is called by `run` alone, after a node whose role is the agent's has
-        // gone to `run_node`.
+        // `run_controller` is called by the program alone, once its `hello` says `services`.
         assert_eq!(
             code.matches("run_controller(").count(),
-            2,
-            "its definition and one call"
+            1,
+            "its definition, in main.rs"
         );
-        let run = item(code, "\nasync fn run(");
-        let agent = run.find("if cfg.role == Role::Agent").unwrap();
-        let to_node = run.find("return run_node(").unwrap();
-        let to_controller = run.find("run_controller(").unwrap();
-        assert!(agent < to_node && to_node < to_controller);
+        let text = std::fs::read_to_string(src.join("program.rs")).unwrap();
+        let program = code_of(&text);
+        assert_eq!(program.matches("run_controller(").count(), 1, "one call");
+        let services = program.find("if m.services \u{7b}").unwrap();
+        let to_controller = program.find("run_controller(").unwrap();
+        assert!(services < to_controller);
     }
 
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk its
@@ -3990,7 +4381,7 @@ mod tests {
         let desk = at("let desk = torngat_controller::controller_keys::Desk::default();");
         let giver = at("let giver = desk.giver();");
         let listener = at(".with_keys(giver.clone())");
-        let start = at("start_services(&data, &cfg, &agent_cfg, at, &opened, &desk)");
+        let start = at("start_services(&data, &node, (&agent, &reports), at, &opened, &desk)");
         assert!(desk < giver && giver < listener && listener < start);
         let services = item(code, "\nasync fn start_services(");
         assert!(services.contains("let keys = desk.open(ctl);"));
@@ -4078,9 +4469,11 @@ mod tests {
     /// (an offline write there is not the cluster's), and a node that is not a controller.
     #[tokio::test]
     async fn set_admin_key_replaces_the_keys_only_on_the_only_voter() {
-        let data = tempfile::tempdir().unwrap();
-        controller_data(data.path(), &[1]).await;
-        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
+        let data = split();
+        controller_data_split(&data, 1, &[1]).await;
+        let s = open_store(data.controller(), Cluster::Existing, 1)
+            .await
+            .unwrap();
         s.put(
             torngat_apiserver::admin_keys::former_token_key().unwrap(),
             format!(r#"{{"version":1,"sha256":"{}"}}"#, "ab".repeat(32)).into_bytes(),
@@ -4096,16 +4489,22 @@ mod tests {
                     .is_err()
             );
         }
-        assert_eq!(keys_of(data.path()).await, None, "nothing written");
-        assert!(holds_former_token(data.path()).await, "nothing deleted");
+        assert_eq!(keys_of(data.controller()).await, None, "nothing written");
+        assert!(
+            holds_former_token(data.controller()).await,
+            "nothing deleted"
+        );
         set_admin_key_cmd(data.path().into(), FP, "admin")
             .await
             .unwrap();
         assert_eq!(
-            keys_of(data.path()).await,
+            keys_of(data.controller()).await,
             Some(admin_keys_from(FP, "admin").unwrap())
         );
-        assert!(!holds_former_token(data.path()).await, "the digest is gone");
+        assert!(
+            !holds_former_token(data.controller()).await,
+            "the digest is gone"
+        );
         // Again, over a list of two: the whole list is replaced.
         let two = admin_keys_from(FP, "admin")
             .unwrap()
@@ -4114,7 +4513,9 @@ mod tests {
                 fingerprint: torngat_pki::admin::AdminFingerprint([1; 32]),
             })
             .unwrap();
-        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
+        let s = open_store(data.controller(), Cluster::Existing, 1)
+            .await
+            .unwrap();
         s.put(
             torngat_apiserver::admin_keys::admin_keys_key().unwrap(),
             two.encode().unwrap(),
@@ -4128,12 +4529,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            keys_of(data.path()).await,
+            keys_of(data.controller()).await,
             Some(admin_keys_from(&other, "new").unwrap())
         );
 
-        let data = tempfile::tempdir().unwrap();
-        controller_data(data.path(), &[1, 2]).await;
+        let data = split();
+        controller_data_split(&data, 1, &[1, 2]).await;
         let e = set_admin_key_cmd(data.path().into(), FP, "admin")
             .await
             .unwrap_err()
@@ -4141,8 +4542,8 @@ mod tests {
         assert!(e.starts_with("the store has 2 voters"), "{e}");
 
         // Member 1 opens a store whose one voter is member 2.
-        let data = tempfile::tempdir().unwrap();
-        controller_data_as(data.path(), 2, &[2]).await;
+        let data = split();
+        controller_data_split(&data, 2, &[2]).await;
         let e = set_admin_key_cmd(data.path().into(), FP, "admin")
             .await
             .unwrap_err()
@@ -4173,9 +4574,11 @@ mod tests {
     async fn set_admin_key_deletes_the_old_digest_first() {
         use torngat_apiserver::admin_keys::{admin_keys_key, former_token_key};
         use torngat_store::{Precondition, Prefix};
-        let data = tempfile::tempdir().unwrap();
-        controller_data(data.path(), &[1]).await;
-        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
+        let data = split();
+        controller_data_split(&data, 1, &[1]).await;
+        let s = open_store(data.controller(), Cluster::Existing, 1)
+            .await
+            .unwrap();
         let digest = format!(r#"{{"version":1,"sha256":"{}"}}"#, "ab".repeat(32)).into_bytes();
         s.put(former_token_key().unwrap(), digest, Precondition::Absent)
             .await
@@ -4204,30 +4607,33 @@ mod tests {
         .await
         .unwrap();
         s.shutdown().await.unwrap();
-        assert!(!holds_former_token(data.path()).await, "no digest left");
+        assert!(
+            !holds_former_token(data.controller()).await,
+            "no digest left"
+        );
         set_admin_key_cmd(data.path().into(), FP, "admin")
             .await
             .unwrap();
         assert_eq!(
-            keys_of(data.path()).await,
+            keys_of(data.controller()).await,
             Some(admin_keys_from(FP, "admin").unwrap())
         );
-        assert!(!holds_former_token(data.path()).await);
+        assert!(!holds_former_token(data.controller()).await);
     }
 
     /// `new-recovery-code` opens its store as `set-admin-key` does: refused on a store with two
     /// voters, and on one whose one voter is another member, with no backup code made.
     #[tokio::test]
     async fn a_new_recovery_code_is_refused_unless_this_controller_is_the_only_voter() {
-        let data = tempfile::tempdir().unwrap();
-        controller_data(data.path(), &[1, 2]).await;
+        let data = split();
+        controller_data_split(&data, 1, &[1, 2]).await;
         let e = new_recovery_code(data.path().into())
             .await
             .unwrap_err()
             .to_string();
         assert!(e.starts_with("the store has 2 voters"), "{e}");
-        let data = tempfile::tempdir().unwrap();
-        controller_data_as(data.path(), 2, &[2]).await;
+        let data = split();
+        controller_data_split(&data, 2, &[2]).await;
         let e = new_recovery_code(data.path().into())
             .await
             .unwrap_err()
@@ -4264,6 +4670,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("torngatd is running"), "{e}");
+        // It names both units to stop (#144 step 1, S1-6).
+        assert!(
+            e.contains("systemctl stop torngatd torngat-controller"),
+            "{e}"
+        );
         assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
         drop(running);
     }
@@ -4279,9 +4690,11 @@ mod tests {
     #[tokio::test]
     async fn a_store_without_administrator_keys_is_refused() {
         use torngat_store::Precondition;
-        let data = tempfile::tempdir().unwrap();
-        controller_data(data.path(), &[1]).await;
-        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
+        let data = split();
+        controller_data_split(&data, 1, &[1]).await;
+        let s = open_store(data.controller(), Cluster::Existing, 1)
+            .await
+            .unwrap();
         // As a store made before PR A holds it: the token's digest, the roots, the level.
         s.put(
             torngat_apiserver::admin_keys::former_token_key().unwrap(),
@@ -4315,7 +4728,9 @@ mod tests {
         set_admin_key_cmd(data.path().into(), FP, "admin")
             .await
             .unwrap();
-        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
+        let s = open_store(data.controller(), Cluster::Existing, 1)
+            .await
+            .unwrap();
         settings_of(&s).await.unwrap();
         s.shutdown().await.unwrap();
     }
@@ -4565,20 +4980,14 @@ mod tests {
         private_dir(&d.join("pki")).unwrap();
         ca.save(&d.join("pki")).unwrap();
         let cfg = node_config(d).unwrap();
-        let key = torngat_pki::ca::node_key().unwrap();
-        let agent_cfg = torngat_agent::AgentConfig {
-            controller_url: "https://127.0.0.1:1".into(),
-            controller_name: torngat_pki::CONTROLLER_NAME.into(),
-            ca_pem: ca.cert_pem().as_bytes().to_vec(),
-            cert_pem: Vec::new(),
-            key: torngat_agent::NodeKey::File(key.serialize_pem().into_bytes()),
-            cert_path: None,
-            reconnect: torngat_agent::backoff::Policy::AGENT,
-            member: None,
-            follow: None,
-        };
+        let section = cfg.member.clone().unwrap();
+        // Its agent, not reached here.
+        let agent = Arc::new(
+            program::Agent::unreachable(&d.join("agent.sock"), ca.cert_pem(), section.id).unwrap(),
+        );
+        let reports = program::Reports::default();
         member_key::MemberKey::load_or_make(d).unwrap();
-        let (opened, ..) = open_member(d, &cfg).await.unwrap();
+        let (opened, ..) = open_member(d, &section, &cfg.name).await.unwrap();
         let unused = SocketAddr::from(([127, 0, 0, 1], 0));
         let at = Addresses {
             api: unused,
@@ -4587,7 +4996,9 @@ mod tests {
             join: unused,
         };
         let attempt = || async {
-            match start_services(d, &cfg, &agent_cfg, at, &opened, &Default::default()).await {
+            let desk = Default::default();
+            let services = start_services(d, &cfg.name, (&agent, &reports), at, &opened, &desk);
+            match services.await {
                 // Started without a leader: neither a retry nor a failure.
                 Ok(_) => (None, "started".to_string()),
                 Err(e) => (Some(after_start(&*e)), e.to_string()),
@@ -4813,7 +5224,7 @@ mod tests {
     }
 
     /// A stop signal counted before the run's stop is built makes it a signal's stop, whichever
-    /// ending the select took (here the agent's, ended at the same time): its stop sequence is cut
+    /// ending the select took (here the report's to the agent, ended at the same time): its stop sequence is cut
     /// short only by a second signal. Without a signal, another ending's stop is cut short by the
     /// first.
     #[tokio::test]
@@ -4834,17 +5245,17 @@ mod tests {
             let (_count, counted) = tokio::sync::watch::channel(signals);
             let stops = Stops(counted);
             // The select picks among the ready endings at random: tried often enough to take the
-            // agent's while a signal is counted.
+            // report's while a signal is counted.
             for _ in 0..32 {
-                let mut agent = tokio::spawn(async {});
-                while !agent.is_finished() {
+                let mut reporter = tokio::spawn(async {});
+                while !reporter.is_finished() {
                     tokio::task::yield_now().await;
                 }
                 let (mut leave, mut peer_renewer) = (never_leaves(), pending());
                 let mut lineage = never_leaves();
                 let mut ending = Ending {
                     stops: &stops,
-                    agent: &mut agent,
+                    reporter: &mut reporter,
                     leave: &mut leave,
                     lineage: &mut lineage,
                     peer_renewer: &mut peer_renewer,

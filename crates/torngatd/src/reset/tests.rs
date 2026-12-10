@@ -18,7 +18,7 @@ use torngat_store::{ClusterUid, Key, Node, NodeId, Precondition, Store, StoreErr
 
 use super::*;
 use crate::NodeConfig;
-use crate::member::{Ctx, Issuer, MemberConfig};
+use crate::member::{Issuer, MemberConfig};
 use crate::member_key::MemberKey;
 
 fn name(s: &str) -> Name {
@@ -811,25 +811,15 @@ fn identity(spki: &str) -> NodeIdentity {
 
 /// The standby `s2` in `data`: its `node.json` as `node.json` is on disk now, `key`, and its peer
 /// certificates from `ca` (in place of the controller).
-fn ctx(data: &Path, ca: &Arc<Ca>, key: &MemberKey) -> Ctx {
+fn ctx(data: &Path, ca: &Arc<Ca>, key: &MemberKey) -> member::tests::Node {
     key.write_to(data);
-    let cfg = crate::node_config(data).unwrap();
-    let (ca2, node) = (ca.clone(), cfg.name.clone());
-    Ctx {
-        data: data.to_path_buf(),
-        cfg,
-        ca_der: ca.cert_der().to_vec(),
-        issuer: Box::new(move |_| Issuer::Ca(ca2.clone(), node.clone())),
-        failed_starts: Arc::default(),
-        ignored_addresses: std::sync::Mutex::default(),
-        ignored_joins: std::sync::Mutex::default(),
-        promotion: None,
-        guard: crate::meeting::Guard::new(
-            tokio::time::Instant::now(),
-            crate::meeting::Timing::QUICK,
-        ),
-        on_loopback: true,
-    }
+    let mut c = member::tests::ctx(data, ca);
+    let guard =
+        crate::meeting::Guard::new(tokio::time::Instant::now(), crate::meeting::Timing::QUICK);
+    c.agent.guard = Arc::new(guard.clone());
+    c.agent.on_loopback = true;
+    c.replica = guard;
+    c
 }
 
 /// The standby joins as `i` (what `torngatd` does on that instruction: its certificate, an empty
@@ -840,11 +830,13 @@ async fn join_and_start(
     key: &MemberKey,
     i: &MemberInstruction,
 ) -> member::Standby {
-    member::join(&ctx(data, ca, key), i).await.unwrap();
+    member::tests::join_as(&ctx(data, ca, key), i)
+        .await
+        .unwrap();
     let c = ctx(data, ca, key);
     let m = c.cfg.member.clone().unwrap();
     assert_eq!(m.id, i.id);
-    member::Standby::start(&c, &m).await.unwrap()
+    member::Standby::start(&c.standby, &m).await.unwrap()
 }
 
 /// After a restore, a standby of the backup is a member of the restored cluster under a new id
@@ -1088,7 +1080,8 @@ async fn told(leader: &Store, node: &Name, uid: ClusterUid) -> Option<Vec<u8>> {
     serde_json::to_vec(&i).ok()
 }
 
-/// The standby `s2` as `torngatd run` runs it: its membership loop (`member::run`), started again
+/// The standby `s2` as `torngatd run` runs it: its membership loop and its program's standby
+/// (`member::tests::membership`, `member::tests::Here`), started again
 /// from `node.json` whenever it ends for a change of membership (the daemon restarts), fed with
 /// what the controller tells it (`told`, from the leader in `leader`, read every 100 ms).
 struct NodeLoop {
@@ -1110,11 +1103,8 @@ impl NodeLoop {
                 if *stopped.borrow() {
                     return;
                 }
+                // On a plain node, the loop empties the controller's directory at its start.
                 let c = ctx(&data, &ca, &key);
-                if c.cfg.member.is_none() {
-                    // What `run` does at its start on a plain node.
-                    member::wipe(&data).unwrap();
-                }
                 let (tell, told_rx) = tokio::sync::watch::channel(None);
                 let leader = leader.clone();
                 let node = c.cfg.name.clone();
@@ -1130,7 +1120,11 @@ impl NodeLoop {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 });
-                let ended = member::run(c, told_rx, stopped.clone()).await;
+                let (_left, left) = tokio::sync::watch::channel(false);
+                let program = member::tests::Here::new(&c);
+                let ended = member::tests::membership(c, program, told_rx, left, stopped.clone())
+                    .await
+                    .unwrap();
                 feed.abort();
                 match ended {
                     Ok(Some(_)) => continue,
@@ -1520,34 +1514,25 @@ async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
     r.ca.save(&d.join("pki")).unwrap();
     crate::member::tests::list(d, &[("c1", torngat_members::FIRST_ID, 1)]);
     let cfg = crate::node_config(d).unwrap();
-    let agent_cfg = torngat_agent::AgentConfig {
-        controller_url: "https://127.0.0.1:1".into(),
-        controller_name: torngat_pki::CONTROLLER_NAME.into(),
-        ca_pem: r.ca.cert_pem().as_bytes().to_vec(),
-        cert_pem: Vec::new(),
-        key: torngat_agent::NodeKey::File(
-            torngat_pki::ca::node_key()
-                .unwrap()
-                .serialize_pem()
-                .into_bytes(),
-        ),
-        cert_path: None,
-        reconnect: torngat_agent::backoff::Policy::AGENT,
-        member: None,
-        follow: None,
-    };
-    // Started again, as `run_controller` starts.
+    let section = cfg.member.clone().unwrap();
+    // Its agent, not reached here (the node's certificate is not renewed).
+    let agent = Arc::new(
+        crate::program::Agent::unreachable(&d.join("agent.sock"), r.ca.cert_pem(), section.id)
+            .unwrap(),
+    );
+    // Started again: the agent's membership loop (its leave), and the program as `run_controller`
+    // starts.
     let (tell, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
     let guard =
         crate::meeting::Guard::new(tokio::time::Instant::now(), crate::meeting::Timing::QUICK);
     let (_left, left) = tokio::sync::watch::channel(false);
-    let leave = tokio::spawn(member::follow_as_controller(
+    let leave = tokio::spawn(member::tests::follow_as_controller(
         d.to_path_buf(),
         instructions,
         guard.clone(),
         left,
     ));
-    let (opened, ..) = crate::open_member(d, &cfg).await.unwrap();
+    let (opened, ..) = crate::open_member(d, &section, &cfg.name).await.unwrap();
     // Its replica's leaders watched for the leave guard, as `run_controller` does: the leader
     // refuses it as removed, so it has no working leader and leaves once the guard's wait is over.
     guard.follow(opened.wired.clone());
@@ -1558,8 +1543,16 @@ async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
         control: unused,
         join: unused,
     };
-    let started =
-        crate::start_services(d, &cfg, &agent_cfg, at, &opened, &Default::default()).await;
+    let reports = crate::program::Reports::default();
+    let started = crate::start_services(
+        d,
+        &cfg.name,
+        (&agent, &reports),
+        at,
+        &opened,
+        &Default::default(),
+    )
+    .await;
     let after = match &started {
         Ok(_) => panic!("the services of a removed member started"),
         Err(e) => (crate::after_start(&**e), e.to_string()),
@@ -1670,9 +1663,10 @@ async fn a_member_renews_on_its_peer_connection_while_its_certificate_is_valid()
     let d = data.path();
     member::write_section(d, &node(None, Role::Agent), None).unwrap();
     let standby = join_and_start(d, &ca, &key, &leader.join(id, cluster, standby_at)).await;
-    // The control connection: a listener that only counts the connections made to it.
-    let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let control_url = format!("https://{}", control.local_addr().unwrap());
+    // The agent's socket (#144 step 1, S1-6: the agent asks on its control connection for the
+    // program): a listener that only counts the connections made to it.
+    let socket = d.join("agent.sock");
+    let control = tokio::net::UnixListener::bind(&socket).unwrap();
     let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((conn, _)) = control.accept().await {
@@ -1680,19 +1674,8 @@ async fn a_member_renews_on_its_peer_connection_while_its_certificate_is_valid()
             drop(conn);
         }
     });
-    let node_key = torngat_pki::ca::node_key().unwrap();
-    let agent = torngat_agent::AgentConfig {
-        controller_url: control_url,
-        controller_name: torngat_pki::CONTROLLER_NAME.into(),
-        ca_pem: ca.cert_pem().as_bytes().to_vec(),
-        cert_pem: Vec::new(),
-        key: torngat_agent::NodeKey::File(node_key.serialize_pem().into_bytes()),
-        cert_path: None,
-        reconnect: torngat_agent::backoff::Policy::AGENT,
-        member: None,
-        follow: None,
-    };
-    let issuer = Issuer::Controller(Box::new(agent), d.to_path_buf(), id);
+    let agent = crate::program::Agent::unreachable(&socket, ca.cert_pem(), id).unwrap();
+    let issuer = Issuer::Agent(Arc::new(agent), d.to_path_buf(), name("s2"), id);
     let now = OffsetDateTime::now_utc();
     let valid = now + time::Duration::days(1);
 
