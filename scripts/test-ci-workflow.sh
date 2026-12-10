@@ -96,6 +96,18 @@ for n in GATE:
     bad("a job that check needs has no condition of its own", "if" not in j)
     bad("a job that check needs has no matrix include or exclude",
         not any(k in j.get("strategy", {}).get("matrix", {}) for k in ("include", "exclude")))
+# A step with an `if` can be skipped and the job still succeed. The only conditions allowed, by
+# step, in the jobs `check` needs and in `save`: the cache restore (skipped on the weekly cold run)
+# and, in `save`, the manifest save and the cache save (the save condition); each text exactly.
+SAVE_IF = "(github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'"
+for n in GATE + ["save"]:
+    for s in steps(n):
+        if "if" not in s:
+            continue
+        u, r = s.get("uses", ""), s.get("run", "").strip()
+        ok = (u.startswith("actions/cache/restore@") and s["if"] == "github.event_name != 'schedule'") or (
+            n == "save" and (u.startswith("actions/cache/save@") or r == "scripts/ci-mtimes.sh save") and s["if"] == SAVE_IF)
+        bad("no step of a job that check needs, or of save, has an if beyond the cache restore (and, in save, the two saves), each with its exact text", ok)
 
 # --- The test partitions -------------------------------------------------------------------------
 tj = J.get("test", {})
@@ -309,6 +321,10 @@ mutant 'continue-on-error on test' 'no job or step continues on error' "${in_tes
 mutant 'a condition on lint' 'a job that check needs has no condition' "${in_lint}"'s|^    runs-on: ubuntu-26.04$|&\n    if: github.event_name != '"'"'schedule'"'"'|'
 mutant 'a matrix exclude' 'a job that check needs has no matrix include or exclude' 's|^        shard: \[1, 2, 3\]$|&\n        exclude:\n          - shard: 2|'
 mutant 'fail-fast left on' 'test: fail-fast is false' '/^      fail-fast: false$/d'
+mutant 'a skipped nextest step in test' 'no step of a job that check needs' 's|^      - run: eval |      - if: false\n        run: eval |'
+mutant 'skipped doc tests in lint' 'no step of a job that check needs' 's|^      - run: cargo test --workspace --all-features --locked --doc$|      - if: false\n        run: cargo test --workspace --all-features --locked --doc|'
+mutant 'a schedule-only script step' 'no step of a job that check needs' "s|^      - run: scripts/test-push-guard.sh\$|      - if: github.event_name == 'schedule'\n        run: scripts/test-push-guard.sh|"
+mutant 'a skipped --no-run build in save' 'no step of a job that check needs' 's|^      - run: cargo nextest run --workspace --all-features --locked --no-run$|      - if: false\n        run: cargo nextest run --workspace --all-features --locked --no-run|'
 # The partitions:
 mutant 'a shard dropped from the list' 'test: the shards are 1 to N' 's/shard: \[1, 2, 3\]/shard: [1, 3]/'
 mutant 'a gap in the shards' 'test: the shards are 1 to N' 's/shard: \[1, 2, 3\]/shard: [1, 3, 4]/'

@@ -276,7 +276,7 @@ read by another run. Only the job `save` writes the cache and the manifest: it `
 `lint` and `test`, so it runs only when all of them succeeded, and then restores the same entry,
 builds everything again (clippy twice, the test programs with `--no-run`), prints the sizes, runs
 `ci-mtimes.sh save` and saves, in that order. The save step is its last step and has no `always()`:
-a run in which any job failed saves nothing. The entry appears a few minutes after `check` is green,
+a run in which any job failed saves nothing. A failed `save` on main turns the run red but not `check`, which does not need it. The entry appears a few minutes after `check` is green,
 and a pull request run in between restores the one before it, which the mtimes handle. The key is `v2-<runner OS>-<architecture>-<hash of the system
 package versions>-<hash of the toolchain>-<hash of every Cargo.lock>-<commit>`; the lock hash is
 taken in an early step, before `target/` is restored, and used by the restore and the save alike.
