@@ -23,17 +23,12 @@
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use torngat_store::{Key, KeyError, NodeId, Precondition, Prefix, Store, StoreError};
+use torngat_store::{Key, KeyError, NodeId, Precondition, Store, StoreError};
 
 use crate::{ATTEMPTS, FormatError, MemberError, format_error};
 
 /// The format version of a mark.
 pub const MARK_VERSION: u32 = 1;
-
-/// Every mark: `platform/raft/cleared`.
-pub fn marks_prefix() -> Result<Prefix, KeyError> {
-    Prefix::new("platform", ["raft", "cleared"])
-}
 
 /// The mark of member `id`: `platform/raft/cleared/<id>`.
 pub fn mark_key(id: NodeId) -> Result<Key, KeyError> {
@@ -46,7 +41,7 @@ pub fn mark_id_of(key: &Key) -> Option<NodeId> {
 }
 
 /// What ended the wait.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum How {
     /// The node reported that it cleared that membership.

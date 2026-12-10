@@ -19,10 +19,6 @@ fn cleared_marks_known_answers() {
         cleared::mark_key(12).unwrap().as_str(),
         "platform/raft/cleared/12"
     );
-    assert_eq!(
-        cleared::marks_prefix().unwrap().as_str(),
-        "platform/raft/cleared"
-    );
     for (how, name) in [
         (How::Reported, "reported"),
         (How::NeverJoined, "never_joined"),
@@ -86,10 +82,6 @@ fn role_removal_known_answers() {
             .unwrap()
             .as_str(),
         "platform/roleremovals/n2/standby-controller"
-    );
-    assert_eq!(
-        removal::removals_prefix().unwrap().as_str(),
-        "platform/roleremovals"
     );
     let open = Removal::open(3, at(1_798_761_600));
     let forced = Removal {
@@ -375,21 +367,11 @@ async fn removal_steps_made_at_once_are_never_lost() {
     s.shutdown().await.unwrap();
 }
 
-/// The time limits (owner's decision Q26 a): 10 minutes for a member role, 60 for compute, none
-/// for a role with nothing on the node yet.
+/// The time limits (owner's decision Q26 a): 10 minutes for a member role, 60 for compute.
 #[test]
 fn the_removal_limits_are_pinned() {
     assert_eq!(removal::MEMBER_LIMIT, time::Duration::minutes(10));
     assert_eq!(removal::COMPUTE_LIMIT, time::Duration::minutes(60));
-    for (role, limit) in [
-        (Role::Controller, Some(removal::MEMBER_LIMIT)),
-        (Role::StandbyController, Some(removal::MEMBER_LIMIT)),
-        (Role::Compute, Some(removal::COMPUTE_LIMIT)),
-        (Role::Storage, None),
-        (Role::Gateway, None),
-    ] {
-        assert_eq!(removal::limit(role), limit, "{role:?}");
-    }
 }
 
 /// The state of a member role's removal: none for a record not being removed; requested while
@@ -498,7 +480,7 @@ fn the_state_of_a_compute_removal() {
 
 /// The rows of a store with members and a pin; and, apart, cleared marks (one readable, one not,
 /// one for a current record) and a removal record.
-fn rows_with_marks() -> (Vec<(Key, Versioned)>, Vec<(Key, Versioned)>) {
+fn rows_with_marks() -> (torngat_store::Rows, torngat_store::Rows) {
     let row = |k: Key, value: Vec<u8>| (k, Versioned { revision: 4, value });
     let record = |node: &str, kind, state| Record {
         node: name(node),

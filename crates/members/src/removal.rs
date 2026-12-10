@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::node::{MemberState, Role};
-use torngat_store::{Key, KeyError, Precondition, Prefix, Store, StoreError};
+use torngat_store::{Key, KeyError, Precondition, Store, StoreError};
 
 use crate::cleared::{How, Mark};
 use crate::{ATTEMPTS, FormatError, MemberError, Record, format_error};
@@ -42,21 +42,6 @@ pub const MEMBER_LIMIT: Duration = Duration::minutes(10);
 /// moves instances yet, an operator or a tenant deletes them.
 pub const COMPUTE_LIMIT: Duration = Duration::minutes(60);
 
-/// The time limit of a removal of `role`; `None` for a role whose removal has nothing to wait for
-/// yet (`storage`, `gateway`: nothing of them runs on a node).
-pub fn limit(role: Role) -> Option<Duration> {
-    match role {
-        Role::Controller | Role::StandbyController => Some(MEMBER_LIMIT),
-        Role::Compute => Some(COMPUTE_LIMIT),
-        Role::Storage | Role::Gateway => None,
-    }
-}
-
-/// Every removal record: `platform/roleremovals`.
-pub fn removals_prefix() -> Result<Prefix, KeyError> {
-    Prefix::new("platform", ["roleremovals"])
-}
-
 /// The removal record of `role` on `node`: `platform/roleremovals/<node>/<role>`.
 pub fn removal_key(node: &Name, role: Role) -> Result<Key, KeyError> {
     let role = match role {
@@ -70,7 +55,7 @@ pub fn removal_key(node: &Name, role: Role) -> Result<Key, KeyError> {
 }
 
 /// How a removal ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum End {
     /// Its objects are gone, by the controller's own facts and the node's report.
@@ -253,7 +238,7 @@ pub async fn change(
 
 /// Where a removal is (spec section 3.1). `Failed` is not an end: it is computed from the clock,
 /// never written, and a failed removal still becomes `Done` by itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     /// The role was taken away; the controller's part, or the node's taking of it, is not over.
     Requested,
