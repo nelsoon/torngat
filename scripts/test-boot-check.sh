@@ -27,11 +27,17 @@ moved=$(sed -e "s|/run/torngat|$T/run/torngat|g" -e "s|/var/lib/torngat|$T/var/l
 stray=$(grep -vE '^[[:space:]]*#' <<<"$moved" | grep -oE '(^|[ "(])/(run|var|usr|etc)/[^ ")]*' | grep -v "$T" || true)
 report "" "$stray" "every path waiting_for looks at is moved under the test tree"
 eval "$moved"
-systemctl() { [ "${ACTIVE:-yes}" = yes ]; } # every unit active, or none
+# Every unit active, or none; is-failed: only torngat-controller, when FAILED=yes.
+systemctl() {
+  case "$2" in
+    is-failed) [ "${FAILED:-no}" = yes ] && [ "$3" = torngat-controller.service ] ;;
+    *) [ "${ACTIVE:-yes}" = yes ] ;;
+  esac
+}
 
 mkdir -p "$T/run/torngat" "$T/var/lib/torngat" "$T/usr/lib/extension-release.d"
 touch "$T/usr/lib/extension-release.d/extension-release.torngat-platform"
-reset() { rm -f "$T/run/torngat/ready" "$T/var/lib/torngat/node.json"; ACTIVE=yes; }
+reset() { rm -f "$T/run/torngat/ready" "$T/var/lib/torngat/node.json"; ACTIVE=yes; FAILED=no; }
 
 reset
 report "" "$(waiting_for)" "not joined, no marker: healthy"
@@ -42,6 +48,9 @@ reset; touch "$T/var/lib/torngat/node.json"
 report "torngatd to complete a comparison with its controller" "$(waiting_for)" "joined, no marker: not healthy"
 touch "$T/run/torngat/ready"
 report "" "$(waiting_for)" "joined, marker: healthy"
+FAILED=yes
+report "torngat-controller not to be failed" "$(waiting_for)" "joined, marker, controller program failed: not healthy"
+FAILED=no
 ACTIVE=no
 report "systemd-networkd to be active" "$(waiting_for)" "joined, marker, services down: not healthy"
 
