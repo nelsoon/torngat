@@ -184,6 +184,38 @@ fn peer_profile(cert_der: &[u8]) -> Result<Name, NotPeer> {
     Ok(name)
 }
 
+/// Whether `cert_der` has the API certificate's profile: exactly one subject alternative name, the
+/// DNS name `api.torngat` ([`API_NAME`]), server authentication and nothing else, not a CA. It does
+/// not check the chain, the key or the validity (#144 8c: what a member keeps and presents as its
+/// API's certificate).
+pub fn is_api_certificate(cert_der: &[u8]) -> bool {
+    let Ok((rest, cert)) = x509_parser::parse_x509_certificate(cert_der) else {
+        return false;
+    };
+    if !rest.is_empty() || cert.is_ca() {
+        return false;
+    }
+    let Ok(Some(san)) = cert.subject_alternative_name() else {
+        return false;
+    };
+    if !matches!(san.value.general_names.as_slice(), [GeneralName::DNSName(dns)] if *dns == API_NAME)
+    {
+        return false;
+    }
+    let Ok(Some(eku)) = cert.extended_key_usage() else {
+        return false;
+    };
+    let eku = eku.value;
+    eku.server_auth
+        && !(eku.client_auth
+            || eku.any
+            || eku.code_signing
+            || eku.email_protection
+            || eku.time_stamping
+            || eku.ocsp_signing
+            || !eku.other.is_empty())
+}
+
 /// The node named by exactly one subject alternative name, a DNS name `<node>.peer.torngat`, in a
 /// certificate that is not a CA's.
 fn one_peer_name(cert: &X509Certificate<'_>) -> Option<Name> {

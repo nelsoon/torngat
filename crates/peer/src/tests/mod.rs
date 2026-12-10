@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod api_cert;
 mod append;
 mod cluster;
 mod keys;
@@ -213,6 +214,9 @@ pub(crate) struct Cluster {
     /// The giver of the keys a leader needs of the listeners started from now on (none: they
     /// refuse the call).
     pub keys: Option<crate::keys::Giver>,
+    /// The API certificate signer of the listeners started from now on (none: they refuse the
+    /// call).
+    pub api: Option<crate::api_cert::Signer>,
     /// The listeners started from now on are voters' (`Wired::controller_listener`'s authority):
     /// they also take a former member's address (Q10-2 a′).
     pub formers: bool,
@@ -234,6 +238,7 @@ impl Cluster {
             meeting: None,
             renewal: None,
             keys: None,
+            api: None,
             formers: false,
         }
     }
@@ -330,6 +335,9 @@ impl Cluster {
         }
         if let Some(k) = self.keys.clone() {
             listener = listener.with_keys(k);
+        }
+        if let Some(a) = self.api.clone() {
+            listener = listener.with_api_certificates(a);
         }
         let stats = listener.stats();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
