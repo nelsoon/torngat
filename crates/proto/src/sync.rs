@@ -24,7 +24,7 @@ pub const MAX_TOTAL_BYTES: usize = 256 << 20;
 pub const MAX_OBJECT_BYTES: usize = 1 << 20;
 
 /// Every kind this code knows, in order. A node declares them in `SyncUp.kinds`.
-pub const KNOWN_KINDS: [Kind; 9] = [
+pub const KNOWN_KINDS: [Kind; 10] = [
     Kind::Instance,
     Kind::Pool,
     Kind::Volume,
@@ -34,6 +34,7 @@ pub const KNOWN_KINDS: [Kind; 9] = [
     Kind::Networks,
     Kind::Member,
     Kind::Controllers,
+    Kind::Roles,
 ];
 
 /// Longest history identifier, in bytes.
@@ -53,7 +54,7 @@ pub fn known_kind(kind: i32) -> Option<Kind> {
 pub fn is_single_object(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::ImageSettings | Kind::Networks | Kind::Member | Kind::Controllers
+        Kind::ImageSettings | Kind::Networks | Kind::Member | Kind::Controllers | Kind::Roles
     )
 }
 
@@ -111,6 +112,10 @@ mod tests {
             hex(&leaf(Kind::Controllers, "", 7)),
             "16db88243ccd8fd75cddddf273fb5d3f"
         );
+        assert_eq!(
+            hex(&leaf(Kind::Roles, "", 7)),
+            "0ddd37ebadb33307cea49542ac9a0be7"
+        );
     }
 
     #[test]
@@ -133,6 +138,8 @@ mod tests {
         assert_eq!(known_kind(8), Some(Kind::Member));
         assert!(is_single_object(Kind::Controllers));
         assert_eq!(known_kind(9), Some(Kind::Controllers));
+        assert!(is_single_object(Kind::Roles));
+        assert_eq!(known_kind(10), Some(Kind::Roles));
         assert!(!is_single_object(Kind::Instance));
     }
 }

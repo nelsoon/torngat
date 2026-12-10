@@ -1048,6 +1048,11 @@ async fn init(
         cleared_member: None,
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
+    // Its roles, as its agent keeps them when told: it starts with them at once.
+    torngat_agent::roles::write(
+        &data,
+        &torngat_api::node::NodeRoles::new(roles.iter().copied().map(Into::into).collect()),
+    )?;
     let join_token = data.join("join-token");
     write_private(&join_token, token.encode(&ca.hash()).as_bytes())?;
 
@@ -1586,8 +1591,6 @@ async fn run(
     data_root(&data)?;
     private_dir(&ident)?;
 
-    let runtime = torngat_agent::qemu::QemuRuntime::new(Default::default());
-    tokio::spawn(torngat_agent::qemu::trim_console_logs());
     let mut agent_cfg = agent_config(&ident, &cfg, controller_url(&cfg, &data, control)?)?;
     if cfg.role == Role::Controller
         && let Some(f) = agent_cfg.follow.as_mut()
@@ -1596,16 +1599,15 @@ async fn run(
     }
 
     if cfg.role == Role::Agent {
-        return run_node(data, cfg, agent_cfg, runtime, driver).await;
+        return run_node(data, cfg, agent_cfg, driver).await;
     }
     if let Some(leader) = void {
-        return run_void(data, agent_cfg, runtime, driver, control, leader).await;
+        return run_void(data, agent_cfg, driver, control, leader).await;
     }
     run_controller(
         data,
         cfg,
         agent_cfg,
-        runtime,
         driver,
         Addresses {
             api,
@@ -1810,7 +1812,6 @@ async fn run_controller(
     data: PathBuf,
     cfg: NodeConfig,
     mut agent_cfg: torngat_agent::AgentConfig,
-    runtime: torngat_agent::qemu::QemuRuntime,
     driver: torngat_agent::storage::Builtin,
     at: Addresses,
 ) -> Res<()> {
@@ -1823,7 +1824,7 @@ async fn run_controller(
     let instructions = member_instructions(&mut agent_cfg);
     // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
     // process ends around it (`exit_now`).
-    let mut agent_task = tokio::spawn(agent(agent_cfg.clone(), runtime, driver));
+    let mut agent_task = tokio::spawn(agent(agent_cfg.clone(), driver));
     let mut leave = tokio::spawn(member::follow_as_controller(
         data.clone(),
         instructions,
@@ -1985,7 +1986,6 @@ fn member_instructions(
 async fn run_void(
     data: PathBuf,
     mut agent_cfg: torngat_agent::AgentConfig,
-    runtime: torngat_agent::qemu::QemuRuntime,
     driver: torngat_agent::storage::Builtin,
     control: SocketAddr,
     leader: meeting::Pointed,
@@ -1994,7 +1994,7 @@ async fn run_void(
     let guard = meeting::Guard::new(tokio::time::Instant::now(), meeting::Timing::DEFAULT);
     let (_never, left_rx) = tokio::sync::watch::channel(false);
     let instructions = member_instructions(&mut agent_cfg);
-    let mut agent_task = tokio::spawn(agent(agent_cfg, runtime, driver));
+    let mut agent_task = tokio::spawn(agent(agent_cfg, driver));
     let mut leave = tokio::spawn(member::follow_as_controller(
         data.clone(),
         instructions,
@@ -2540,7 +2540,6 @@ async fn run_node(
     data: PathBuf,
     cfg: NodeConfig,
     mut agent_cfg: torngat_agent::AgentConfig,
-    runtime: torngat_agent::qemu::QemuRuntime,
     driver: torngat_agent::storage::Builtin,
 ) -> Res<()> {
     let member = member::of(&cfg)?.map(|m| m.id);
@@ -2554,7 +2553,7 @@ async fn run_node(
     tracing::info!(node = %cfg.name, ?member, "torngatd running (agent)");
     // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
     // process ends around it (`exit_now`).
-    let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
+    let agent = tokio::spawn(agent(agent_cfg, driver));
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let mut membership = tokio::spawn(member::run(ctx, instructions, stopped));
     let result: Res<()> = tokio::select! {
@@ -2683,24 +2682,127 @@ async fn stop_signal() {
     }
 }
 
-/// The agent, with the node's real datapath.
-async fn agent<R: torngat_agent::Runtime, D: torngat_agent::storage::Drivers>(
+/// The node's guest paths ([`torngat_agent::roles`]): the QEMU runtime and the instance network
+/// (Open vSwitch, its DHCP and metadata) on a node that runs them; none at all on one that does
+/// not.
+type GuestPaths = (
+    Option<torngat_agent::qemu::QemuRuntime>,
+    Option<torngat_agent::net::Ovs<torngat_agent::net::System>>,
+);
+
+/// [`GuestPaths`] for a node that runs them (`guests`) or not; `exe` is run as the DHCP process.
+fn guest_paths(guests: bool, exe: &Path) -> GuestPaths {
+    if !guests {
+        return (None, None);
+    }
+    (
+        Some(torngat_agent::qemu::QemuRuntime::new(Default::default())),
+        Some(torngat_agent::net::Ovs::new(
+            torngat_agent::net::System::default(),
+            Some(exe.to_path_buf()),
+        )),
+    )
+}
+
+/// The agent, with the node's real datapath, and its guest paths when its roles and instances say
+/// so ([`by_roles`]).
+async fn agent<D: torngat_agent::storage::Drivers + Clone>(
     cfg: torngat_agent::AgentConfig,
-    runtime: R,
     drivers: D,
 ) {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/bin/torngatd"));
-    let network = torngat_agent::net::Ovs::new(torngat_agent::net::System::default(), Some(exe));
-    torngat_agent::run_with(
-        cfg,
-        runtime,
-        drivers,
-        Cryptsetup,
-        torngat_agent::import::QemuImg::default(),
-        network,
-        Some(torngat_agent::ready::READY_FILE.into()),
+    by_roles(
+        cfg.follow.as_ref().map(|f| f.dir.as_path()),
+        torngat_agent::qemu::instances_kept,
+        torngat_agent::qemu::trim_console_logs,
+        || {
+            let tables = torngat_agent::net::Ovs::new(torngat_agent::net::System::default(), None);
+            until_emptied(tables, torngat_agent::STORAGE_RETRY)
+        },
+        |guests| {
+            let (runtime, network) = guest_paths(guests, &exe);
+            let (cfg, drivers) = (cfg.clone(), drivers.clone());
+            async move {
+                torngat_agent::run_with(
+                    cfg,
+                    runtime,
+                    drivers,
+                    Cryptsetup,
+                    torngat_agent::import::QemuImg::default(),
+                    network,
+                    Some(torngat_agent::ready::READY_FILE.into()),
+                )
+                .await
+            }
+        },
     )
     .await;
+}
+
+/// Empties the instance network's tables (`tables`: [`torngat_agent::net::Network::clear`]),
+/// tried again every `pace` until it succeeds: an earlier run may have left an instance's data
+/// there (a crash before it emptied them). The first failure and the success after it are logged.
+async fn until_emptied<N: torngat_agent::net::Network>(mut tables: N, pace: Duration) {
+    let mut failed = false;
+    loop {
+        match tables.clear().await {
+            Ok(()) => {
+                if failed {
+                    tracing::info!("the instance network's tables are emptied");
+                }
+                return;
+            }
+            Err(e) => {
+                if !failed {
+                    tracing::error!(error = %e,
+                        "the instance network's tables cannot be emptied: tried again");
+                }
+                failed = true;
+            }
+        }
+        tokio::time::sleep(pace).await;
+    }
+}
+
+/// Runs the agent (`run`, told whether it runs the node's guest paths) until it must stop,
+/// starting it again each time whether it runs them changes. Decided before each start from the
+/// roles kept in `dir` and the instances the node keeps state of (`instances`):
+/// [`torngat_agent::roles::guests`]. Beside the agent, until it stops: `trim` (keeping the console
+/// logs small) while the guest paths run, `empty` (the instance network's tables emptied:
+/// [`until_emptied`]) while they do not.
+async fn by_roles<I, T, TF, E, EF, F, RF>(
+    dir: Option<&Path>,
+    instances: I,
+    trim: T,
+    empty: E,
+    mut run: F,
+) where
+    I: Fn() -> std::io::Result<usize>,
+    T: Fn() -> TF,
+    TF: std::future::Future<Output = ()> + Send + 'static,
+    E: Fn() -> EF,
+    EF: std::future::Future<Output = ()> + Send + 'static,
+    F: FnMut(bool) -> RF,
+    RF: std::future::Future<Output = torngat_agent::Stopped>,
+{
+    loop {
+        let roles = dir.and_then(torngat_agent::roles::read);
+        let guests = torngat_agent::roles::guests(roles.as_ref(), &instances()).run();
+        let beside = if guests {
+            tokio::spawn(trim())
+        } else {
+            tokio::spawn(empty())
+        };
+        let stopped = run(guests).await;
+        beside.abort();
+        let _ = beside.await;
+        match stopped {
+            torngat_agent::Stopped::Roles => {
+                tracing::info!("the agent starts again: whether it runs its guest paths changed");
+            }
+            torngat_agent::Stopped::Setup => return,
+        }
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -3229,6 +3331,146 @@ mod tests {
             .filter_map(|l| l.strip_prefix("KillMode="))
             .collect();
         assert_eq!(modes, ["mixed"]);
+    }
+
+    /// A node that does not run its guest paths (a controller without `compute` and without an
+    /// instance included) constructs none: no QEMU runtime and no instance network (so no DHCP,
+    /// metadata or console either); one that runs them, both. What the agent then does without
+    /// them is tested with the agent (`crates/controller/tests/roles.rs`).
+    #[test]
+    fn a_node_without_compute_constructs_no_guest_path() {
+        use torngat_agent::Runtime;
+        let exe = Path::new("/usr/bin/torngatd");
+        let (runtime, network) = guest_paths(false, exe);
+        assert!(runtime.is_none() && network.is_none());
+        assert!(!runtime.guests());
+        let (runtime, network) = guest_paths(true, exe);
+        assert!(runtime.is_some() && network.is_some());
+        assert!(runtime.guests());
+    }
+
+    /// The agent's loop decides its guest paths before each start from the roles kept on disk and
+    /// the instances the node keeps state of, read again each time: a node rebooted with an
+    /// instance and never told its roles runs them, and drops them once its last instance is gone;
+    /// told `compute`, it runs them again, and keeps them while an instance remains after
+    /// `compute` is lost. The console logs are trimmed only while it runs them, and the instance
+    /// network's tables emptied only while it does not, each stopped when the agent ends; the loop
+    /// returns when the agent cannot be set up.
+    #[tokio::test]
+    async fn the_agent_starts_again_with_the_guest_paths_its_roles_and_instances_say() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use torngat_agent::Stopped;
+        struct Trimming(Arc<AtomicUsize>);
+        impl Drop for Trimming {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().to_path_buf();
+        let instances = Arc::new(AtomicUsize::new(1));
+        let trimming = Arc::new(AtomicUsize::new(0));
+        let emptying = Arc::new(AtomicUsize::new(0));
+        let empties = emptying.clone();
+        let mut started = Vec::new();
+        let roles = |r: &[torngat_api::node::Role]| {
+            let r = torngat_api::node::NodeRoles::new(r.iter().copied().collect());
+            torngat_agent::roles::write(&dir, &r).unwrap();
+        };
+        let trims = trimming.clone();
+        let count = instances.clone();
+        by_roles(
+            Some(data.path()),
+            || Ok(count.load(SeqCst)),
+            move || {
+                let trims = trims.clone();
+                async move {
+                    trims.fetch_add(1, SeqCst);
+                    let _t = Trimming(trims);
+                    std::future::pending::<()>().await;
+                }
+            },
+            move || {
+                let empties = empties.clone();
+                async move {
+                    empties.fetch_add(1, SeqCst);
+                    let _e = Trimming(empties);
+                    std::future::pending::<()>().await;
+                }
+            },
+            |guests| {
+                started.push(guests);
+                let step = started.len();
+                let trimming = trimming.clone();
+                let emptying = emptying.clone();
+                let instances = instances.clone();
+                let roles = &roles;
+                async move {
+                    // The trimming runs with the guest paths, alone; not without them. The
+                    // emptying the other way round.
+                    let want = usize::from(guests);
+                    for _ in 0..200 {
+                        if trimming.load(SeqCst) == want && emptying.load(SeqCst) == 1 - want {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert_eq!(trimming.load(SeqCst), want, "start {step}");
+                    assert_eq!(emptying.load(SeqCst), 1 - want, "start {step}");
+                    match step {
+                        // Its last instance gone.
+                        1 => instances.store(0, SeqCst),
+                        // Told `compute`.
+                        2 => roles(&[torngat_api::node::Role::Compute]),
+                        // `compute` lost, two instances on the node.
+                        3 => {
+                            roles(&[]);
+                            instances.store(2, SeqCst);
+                        }
+                        _ => return Stopped::Setup,
+                    }
+                    Stopped::Roles
+                }
+            },
+        )
+        .await;
+        assert_eq!(started, [true, false, true, true]);
+        assert_eq!(trimming.load(SeqCst), 0, "trimming stopped with the agent");
+        assert_eq!(emptying.load(SeqCst), 0, "emptying stopped with the agent");
+    }
+
+    /// Tables that cannot be emptied as the agent starts without its guest paths are tried again
+    /// until they are; then no more.
+    #[tokio::test]
+    async fn the_tables_are_emptied_again_until_they_are() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct Failing(Arc<AtomicUsize>);
+        impl torngat_agent::net::Network for Failing {
+            async fn apply(
+                &mut self,
+                _: &[torngat_api::compute::Instance],
+                _: &torngat_api::network::NodeNetworks,
+                _: &torngat_agent::metadata::Guests,
+            ) {
+            }
+
+            async fn clear(&mut self) -> Result<(), String> {
+                match self.0.fetch_add(1, SeqCst) {
+                    0 | 1 => Err("read-only".into()),
+                    _ => Ok(()),
+                }
+            }
+        }
+        let tries = Arc::new(AtomicUsize::new(0));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            until_emptied(Failing(tries.clone()), Duration::from_millis(10)),
+        )
+        .await
+        .expect("emptied in the end");
+        assert_eq!(tries.load(SeqCst), 3);
     }
 
     #[test]

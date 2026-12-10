@@ -154,14 +154,15 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 
 | Role | Effect |
 |---|---|
-| `compute` | instances are placed on the node |
+| `compute` | instances are placed on the node, and only a node with it runs them: the virtual machines, their network and their consoles ([What a node runs from its roles](#what-a-node-runs-from-its-roles)) |
 | `standby-controller` | the node becomes a member of the controllers' store that never votes nor leads ([Standby controllers](#standby-controllers)) |
 | `controller` | on the first controller, set by `torngatd init`: it changes nothing there. On another node, the node becomes a controller: it receives a copy of the store and the keys a leader needs, then votes ([More controllers](#more-controllers)) |
 | `storage`, `gateway` | names with no effect today |
 
 **A node that joins has no role.** It shows in `torngat node list` once it has connected, and no instance is placed on it
 until you give it `compute`. A node without `compute` still receives image imports, and volumes and their keys on a
-storage pool that an administrator created on it:
+storage pool that an administrator created on it, but runs no instance ([What a node runs from its
+roles](#what-a-node-runs-from-its-roles)):
 
 ```sh
 torngat node set-roles n2 compute
@@ -185,6 +186,55 @@ removing the other roles are not refused. The scheduler reads the roles once per
 a pass is not bounded in time. So after you remove `compute`, the pass that was running can still place **any number**
 of instances (with their volumes) on the node; the check does not see them. Nothing is lost: look at the node's
 instances again after the command.
+
+### What a node runs from its roles
+
+The controller tells each node its roles, and the node keeps them in `/var/lib/torngat/roles.json` (readable by root
+only). It runs the instance side of the node, the virtual machines, their network (the bridge, DHCP, the metadata
+service) and their consoles, when the roles it keeps hold `compute`, or while it still has instances of its own (an
+instance is the node's from its first start until it is no longer assigned to it and stopped, and its state on the
+node, `/var/lib/private/torngat-vm/<uid>`, is removed; a stopped instance still assigned is still the node's). If the
+node cannot read that state, it counts as having instances and keeps the instance side; with roles that lack
+`compute` it then starts none, as below. **No instance is ever left without the instance side.** A node with neither
+manages no instance, and a console of an instance there fails (the node's log says `this node does not have the
+compute role`). When a node stops running the instance side (its last instance gone), it first empties the DHCP leases
+and the metadata table, so that no instance's data (user data included) stays there. If a table cannot be emptied,
+the log says `the instance network's tables cannot be emptied`: the node keeps the instance side, starts no instance,
+and tries again at each pass. While the node runs without the instance side, `torngatd` also empties any table it
+finds, tried again every 10 seconds until it succeeds (the log says `the instance network's tables cannot be emptied:
+tried again`, then `the instance network's tables are emptied`). Until a write succeeds, or the node restarts (`/run`
+is emptied at boot), that table keeps the last instance's data, readable by root and the metadata service only. The
+bridge and the DHCP and metadata processes (`torngat-dhcp`, `torngat-meta`) keep running, serving nothing, until the
+node restarts. The rest of the node works whatever its roles: storage pools, volumes and their keys, image imports,
+its certificate, its connection to the controllers and, on a controller or standby, its copy of the store.
+
+- **A node that joins** keeps no roles yet, so it runs no instance side until it is told it has `compute`.
+- **When `compute` is given**, the node keeps its new roles, then its `torngatd` starts its agent again in the same
+  process (the log says `whether the node runs its guest paths changed: the agent starts again`). It takes a few
+  seconds; on a controller the controller's own services keep running. A change of the other roles is kept and starts
+  nothing again.
+- **When `compute` is taken away**, nothing stops. The refusal above makes this rare (a scheduler pass that raced it,
+  or a change made in the store itself), but if instances remain on the node it keeps the instance side: running
+  instances keep running, reported, and can be stopped and deleted. Its log says `compute removed but N instances
+  remain: kept until they are removed`. Meanwhile it **starts no instance**: not one placed on it since, not a stopped
+  one you turn on again, not one whose process ended; each shows `failed` with the message `not started: this node's
+  compute role is being removed`. Delete or move them; once the last one is gone the agent starts again without the
+  instance side. Give `compute` back instead, and the node starts them again. An instance that is still assigned to
+  the node but never started there keeps that `failed` status once the node runs without the instance side: delete
+  it or move it.
+- **After a restart** the node decides again from the roles it keeps and the instances it has: a node with instances
+  of its own starts them again when it keeps `compute`, or has no `roles.json` at all (one updated before its
+  controllers: the "starts none" rule above does not apply to it). It does not when its kept roles lack `compute`
+  (above), or when `roles.json` exists but cannot be read or is damaged: then it keeps managing the instances that run
+  but starts none until a controller tells it its roles again, which replaces the file. Its log says `the node's roles
+  kept here cannot be used` (or `cannot be read`).
+- **The ready marker** (what confirms a new host version) is written at the agent's first complete comparison. An
+  agent that starts again for its roles does so before writing it; one that starts again because its last instance
+  is gone has written it already. Either way the agent started again writes it again at its own first comparison.
+- **The first controller** keeps the roles chosen at `torngatd init` from the start.
+- A node whose controllers are of an earlier version is told no roles and keeps the ones it has; with none kept its
+  log says `this controller sends no roles: update the controllers`. Update the controllers before the nodes
+  ([changes](changes.md#a-node-runs-instances-only-with-compute-breaking)).
 
 ## Standby controllers
 

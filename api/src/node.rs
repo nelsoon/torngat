@@ -357,6 +357,71 @@ impl ControllerList {
     }
 }
 
+/// What a node is told of its own roles, which the controller that leads sends it in its `Sync`
+/// stream (kind `ROLES`, one object per node): the roles of its node record, which an
+/// administrator alone sets, never from what a node reports. Control protocol only. The node
+/// keeps it on disk (`roles.json`) and runs its guest paths (the QEMU runtime, the instance
+/// network, the console) only with [`Role::Compute`].
+///
+/// A small JSON value with a format version. As in [`ControllerList`], fields this release does
+/// not know are ignored, and so is a role name it does not know (a later release may add some):
+/// a node does not run what it does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRoles {
+    /// [`NodeRoles::VERSION`].
+    pub version: u32,
+    #[serde(deserialize_with = "known_roles")]
+    pub roles: BTreeSet<Role>,
+}
+
+impl NodeRoles {
+    /// The only format version.
+    pub const VERSION: u32 = 1;
+
+    /// Most role names read; more refuse the value.
+    pub const MAX: usize = 64;
+
+    /// `roles`, in this format.
+    pub fn new(roles: BTreeSet<Role>) -> Self {
+        Self {
+            version: Self::VERSION,
+            roles,
+        }
+    }
+
+    /// Checks what a node acts on: this version only.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        if self.version == Self::VERSION {
+            Ok(())
+        } else {
+            Err(InventoryError::BadNodeRoles)
+        }
+    }
+
+    /// The node runs its guest paths.
+    pub fn compute(&self) -> bool {
+        self.roles.contains(&Role::Compute)
+    }
+}
+
+/// The roles of a list of names, those this release does not know left out; at most
+/// [`NodeRoles::MAX`] names.
+fn known_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<Role>, D::Error> {
+    let names: Vec<String> = Vec::deserialize(d)?;
+    if names.len() > NodeRoles::MAX {
+        return Err(serde::de::Error::custom("too many roles"));
+    }
+    use serde::de::IntoDeserializer;
+    Ok(names
+        .iter()
+        .filter_map(|n| {
+            let name: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+                n.as_str().into_deserializer();
+            Role::deserialize(name).ok()
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeSpec {
     pub roles: BTreeSet<Role>,
@@ -889,6 +954,8 @@ pub enum InventoryError {
     BadMemberInstruction,
     #[error("a controller list that is not of its form")]
     BadControllerList,
+    #[error("a node's roles not of their form")]
+    BadNodeRoles,
     #[error("controller key ids are not a SHA-256 and a platform key id in lowercase hex")]
     BadControllerKeys,
 }
@@ -2049,6 +2116,41 @@ mod tests {
         }
         // A name that is not a name refuses the value.
         assert!(serde_json::from_str::<ControllerList>(&wire.replace("ctl-1", "Ctl 1")).is_err());
+        Ok(())
+    }
+
+    /// A node's roles on the wire (the control protocol's `ROLES` object, and the node's
+    /// `roles.json`): pinned (known answer, only ever added to); fields and role names this
+    /// release does not know are ignored; another version is refused; too many names, or no list,
+    /// refuse the value.
+    #[test]
+    fn node_roles_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let wire = r#"{"version":1,"roles":["controller","compute","standby-controller"]}"#;
+        let roles: NodeRoles = serde_json::from_str(wire)?;
+        assert_eq!(
+            roles,
+            NodeRoles::new([Role::Controller, Role::Compute, Role::StandbyController].into())
+        );
+        assert_eq!(roles.validate(), Ok(()));
+        assert!(roles.compute());
+        assert_eq!(serde_json::to_string(&roles)?, wire);
+        let none = NodeRoles::new(BTreeSet::new());
+        assert_eq!(serde_json::to_string(&none)?, r#"{"version":1,"roles":[]}"#);
+        assert!(!none.compute());
+        // A later release's field and role: left out.
+        let later: NodeRoles =
+            serde_json::from_str(r#"{"version":1,"roles":["storage","dpu"],"zone":"a"}"#)?;
+        assert_eq!(later, NodeRoles::new([Role::Storage].into()));
+        let v2: NodeRoles = serde_json::from_str(r#"{"version":2,"roles":["compute"]}"#)?;
+        assert_eq!(v2.validate(), Err(InventoryError::BadNodeRoles));
+        let many = serde_json::json!({
+            "version": 1,
+            "roles": vec!["compute"; NodeRoles::MAX + 1],
+        })
+        .to_string();
+        assert!(serde_json::from_str::<NodeRoles>(&many).is_err());
+        assert!(serde_json::from_str::<NodeRoles>(r#"{"version":1}"#).is_err());
+        assert!(serde_json::from_str::<NodeRoles>(r#"{"version":1,"roles":"compute"}"#).is_err());
         Ok(())
     }
 }

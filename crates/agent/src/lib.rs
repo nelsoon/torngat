@@ -26,6 +26,7 @@ pub mod net;
 pub mod qemu;
 pub mod qmp;
 pub mod ready;
+pub mod roles;
 pub mod router;
 pub mod runtime;
 pub mod stage;
@@ -512,14 +513,25 @@ pub async fn member_certificates_with(
     .await
 }
 
-/// Runs the agent forever, reconnecting on errors after a wait of [`AgentConfig::reconnect`]; the
-/// first connection waits too.
+/// Why [`run`] or [`run_with`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// Its connection to the controller cannot be set up (bad local credentials): trying again
+    /// cannot help.
+    Setup,
+    /// Whether the node runs its guest paths changed (new roles kept, or its last instance gone:
+    /// [`roles`]): it is to be started again, with the parts that now says.
+    Roles,
+}
+
+/// Runs the agent until it must stop ([`Stopped`]), reconnecting on errors after a wait of
+/// [`AgentConfig::reconnect`]; the first connection waits too.
 pub async fn run<R: Runtime, D: Drivers, C: Crypt>(
     cfg: AgentConfig,
     runtime: R,
     drivers: D,
     crypt: C,
-) {
+) -> Stopped {
     run_with(
         cfg,
         runtime,
@@ -529,11 +541,15 @@ pub async fn run<R: Runtime, D: Drivers, C: Crypt>(
         net::Off,
         None,
     )
-    .await;
+    .await
 }
 
 /// [`run`], with `tool` for images, `network` for the node's networks and the ready marker at
-/// `ready_file` (`None`: no marker; see [`ready`]).
+/// `ready_file` (`None`: no marker; see [`ready`]). `runtime` and `network` are the node's guest
+/// paths: `None` for both on a node that does not run them ([`roles`]). With
+/// [`AgentConfig::follow`] it keeps the roles the controller sends, and returns
+/// [`Stopped::Roles`] once whether the node is to run its guest paths ([`roles::guests`]) is not
+/// whether `runtime` runs them.
 pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: net::Network>(
     mut cfg: AgentConfig,
     runtime: R,
@@ -542,7 +558,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     tool: T,
     mut network: N,
     ready_file: Option<std::path::PathBuf>,
-) {
+) -> Stopped {
     // Before anything else, so no early return leaves a marker of an earlier run: it says nothing
     // about this one.
     let kept = Kept::new("/".into(), ready_file);
@@ -553,13 +569,13 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
         Err(e) => {
             // Bad local credentials: retrying cannot help.
             tracing::error!(error = %e, "cannot set up the controller connection");
-            return;
+            return Stopped::Setup;
         }
     };
     let mut storage = Storage::new(drivers, crypt, cluster);
     let mut importer = import::Importer::new(tool);
     let mut waits = backoff::Backoff::new(cfg.reconnect);
-    // What the node kept of its controllers in an earlier run.
+    // What the node kept of its controllers and of its roles in an earlier run.
     if let Some(f) = &cfg.follow {
         kept.set_list(controllers::read_list_but(&f.dir, f.loopback, f.but()));
         kept.0
@@ -567,6 +583,13 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             .lock()
             .await
             .set_fence(controllers::read_fence(&f.dir));
+        kept.load_roles(&f.dir);
+    }
+    if !runtime.guests() {
+        tracing::info!(
+            "this node has neither the compute role nor an instance: no QEMU runtime, no \
+             instance network, no console"
+        );
     }
     let mut out_of_reach = controllers::OutOfReach::default();
     // The leader that refused the last served session: dialed first in the next round, at once,
@@ -637,6 +660,9 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             .await;
             // What a step found can no longer be reported: the next session starts it again.
             importer.stop_all().await;
+            if ended.roles_changed {
+                return Stopped::Roles;
+            }
             if ended.first_set.is_some() {
                 served = true;
                 held = ended.first_set.map(|t| t.elapsed());
@@ -894,9 +920,9 @@ pub fn replace_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<(
 /// one file in this process (on the controller's machine, the agent and the controller's renewer
 /// both write `node.pem`) would otherwise share its temp file, and one could rename the other's
 /// half-written file into place. Writes are small: certificates, keys and markers now and then,
-/// the list of controllers when it changes, the sync fence at most once a second; those of the
-/// session run through [`blocking`], so that a held lock or a slow disk does not hold the other
-/// tasks of the runtime's worker.
+/// the list of controllers and the roles when they change, the sync fence at most once a second;
+/// those of the session run through [`blocking`], so that a held lock or a slow disk does not
+/// hold the other tasks of the runtime's worker.
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn writing() -> std::sync::MutexGuard<'static, ()> {
@@ -1158,6 +1184,41 @@ struct KeptState {
     synced: tokio::sync::Mutex<Synced>,
     /// What the node keeps of its controllers ([`controllers`]).
     controllers: std::sync::Mutex<Followed>,
+    /// What the node keeps of its roles ([`roles`]).
+    roles: std::sync::Mutex<KeptRoles>,
+}
+
+/// What the node keeps of its roles across sessions.
+#[derive(Debug, Default)]
+struct KeptRoles {
+    /// The roles' JSON last looked at (taken or not), so that each one is looked at once.
+    seen: Option<Vec<u8>>,
+    /// The roles on disk, as read when the agent started or written since.
+    on_disk: roles::OnDisk,
+    /// Why the node runs its guest paths or not, as last found: each change is logged once.
+    guests: Option<roles::Guests>,
+    /// A controller that sends no roles was warned about.
+    none_sent: bool,
+    /// The last roles taken that could not be written (a full or read-only disk), until roles
+    /// are written or match those on disk.
+    unkept: Option<torngat_api::node::NodeRoles>,
+}
+
+impl KeptRoles {
+    /// The node starts no instance ([`Kept::holds_starts`]), from why it runs its guest paths as
+    /// last found: only its instances keep them and it was told roles (kept on disk, a file there
+    /// it cannot use, or roles without `compute` it could not write); `compute` on disk keeps
+    /// them but it was told roles without it that it could not write. Roles that could not be
+    /// written never decide the guest paths: the agent started again would no longer have them,
+    /// and would be started again, and again.
+    fn holds(&self) -> bool {
+        let unkept_without = self.unkept.as_ref().is_some_and(|r| !r.compute());
+        match self.guests {
+            Some(roles::Guests::Held(_)) => self.on_disk != roles::OnDisk::Absent || unkept_without,
+            Some(roles::Guests::Compute) => unkept_without,
+            Some(roles::Guests::Off) | None => false,
+        }
+    }
 }
 
 /// What the node keeps of its controllers across sessions.
@@ -1201,7 +1262,103 @@ impl Kept {
             ready_written: Default::default(),
             synced: Default::default(),
             controllers: Default::default(),
+            roles: Default::default(),
         }))
+    }
+
+    fn roles(&self) -> std::sync::MutexGuard<'_, KeptRoles> {
+        self.0
+            .roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Takes the roles `json` the controller sent after a complete comparison (each value sent
+    /// looked at once), if they pass their checks: written to the node's data directory
+    /// ([`blocking`]) when they differ from those kept there. Roles that fail their checks are
+    /// logged once and change nothing; roles that cannot be written are logged, tried again with
+    /// the next message, and meanwhile kept aside: without `compute` they hold the node's starts
+    /// ([`KeptRoles::holds`]), and they never decide its guest paths. `None` (none sent) keeps the
+    /// roles it has; with
+    /// none kept either, the controller is of an earlier release (warned once).
+    fn take_roles(&self, follow: &controllers::Follow, json: Option<&[u8]>) {
+        let mut kept = self.roles();
+        let Some(json) = json else {
+            if kept.on_disk.roles().is_none() && !kept.none_sent {
+                kept.none_sent = true;
+                tracing::warn!(
+                    "this controller sends no roles: update the controllers (the node keeps no \
+                     role, so it runs no guest path unless it still has instances)"
+                );
+            }
+            return;
+        };
+        if kept.seen.as_deref() == Some(json) {
+            return;
+        }
+        match roles::take(json) {
+            Ok(taken) if kept.on_disk.roles() != Some(&taken) => {
+                if let Err(e) = blocking(|| roles::write(&follow.dir, &taken)) {
+                    tracing::error!(error = %e, "the node's roles sent cannot be kept: tried again");
+                    kept.unkept = Some(taken);
+                    return;
+                }
+                tracing::info!(roles = ?taken.roles, "the node's roles are kept");
+                kept.on_disk = roles::OnDisk::Roles(taken);
+                kept.unkept = None;
+            }
+            Ok(_) => kept.unkept = None,
+            Err(e) => tracing::error!(error = %e, "the node's roles sent are not taken"),
+        }
+        kept.seen = Some(json.to_vec());
+    }
+
+    /// Whether the agent must start again: whether the node is to run its guest paths, by the
+    /// roles it keeps and the instances `runtime` keeps state of ([`roles::guests`]), is not
+    /// whether it does (`runtime`). Decided from that state each time, so a restart is asked
+    /// for until it happens. A change of why it runs them is logged once.
+    fn must_restart<R: Runtime>(&self, runtime: &R) -> bool {
+        let instances = blocking(|| runtime.instances_kept());
+        let mut kept = self.roles();
+        let now = roles::guests(kept.on_disk.roles(), &instances);
+        let changed = kept.guests.replace(now) != Some(now);
+        if changed {
+            match (now, &instances) {
+                (roles::Guests::Held(Some(n)), _) => tracing::warn!(
+                    instances = n,
+                    "compute removed but {n} instances remain: kept until they are removed"
+                ),
+                (roles::Guests::Held(None), Err(e)) => tracing::error!(error = %e,
+                    "cannot tell whether the node has instances: its guest paths are kept"),
+                _ => {}
+            }
+        }
+        let restart = now.run() != runtime.guests();
+        // Once per change: asked again at each pass while the restart waits (`left`).
+        if restart && changed {
+            tracing::warn!(
+                guests = now.run(),
+                "whether the node runs its guest paths changed: the agent starts again \
+                 (instances are not stopped)"
+            );
+        }
+        restart
+    }
+
+    /// Reads the roles kept in `dir`, as the agent starts.
+    fn load_roles(&self, dir: &std::path::Path) {
+        self.roles().on_disk = roles::load(dir);
+    }
+
+    /// The node starts no instance ([`KeptRoles::holds`]): chiefly while its guest paths run only
+    /// because instances remain (or it cannot tell whether any does: `Held(None)`) and it keeps
+    /// roles without `compute` (it is being removed) or a roles file it cannot use, as last found
+    /// by [`Self::must_restart`]. The session calls that before its first reconcile, at its first
+    /// complete comparison, so this is never read before it. A node with no roles file at all
+    /// (never told them, under controllers that send none) is not held for its instances: it
+    /// starts them again after a restart.
+    fn holds_starts(&self) -> bool {
+        self.roles().holds()
     }
 
     fn followed(&self) -> std::sync::MutexGuard<'_, Followed> {
@@ -1429,6 +1586,9 @@ pub struct Ended {
     /// The leader a refusal of this controller named (it no longer leads): the session's end, or
     /// its last heartbeat refused.
     pub refused: Option<std::net::SocketAddr>,
+    /// Whether the node runs its guest paths changed ([`Kept::must_restart`]): the agent is to
+    /// start again.
+    pub roles_changed: bool,
 }
 
 /// Least time between two streams opened at once because the controller asked for a new
@@ -1447,6 +1607,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
 ) -> Ended {
     let mut first_set = None;
     let mut compare_again = false;
+    let mut roles_changed = false;
     let loopback = cfg.follow.as_ref().is_some_and(|f| f.loopback);
     // The leader the last refused heartbeat named.
     let refused_beat = controllers::BeatHint::default();
@@ -1545,6 +1706,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let mut networks: Option<torngat_api::network::NodeNetworks> = None;
         // Some instance waits for its disks or failed to start: tried again.
         let mut waiting = false;
+        // A restart for its roles waits for its datapath's tables to be emptied ([`left`]): the
+        // node starts nothing meanwhile.
+        let mut leaving = false;
         // What their guests get from the metadata service.
         let mut guests = metadata::Guests::default();
         let result = async {
@@ -1581,7 +1745,6 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         let first = first_set.is_none();
                         if first {
                             first_set = Some(std::time::Instant::now());
-                            kept.mark_ready();
                         }
                         // What it keeps of its controllers: the one that served it, the list,
                         // and what it acted on (at once for a comparison, else once a second).
@@ -1591,6 +1754,20 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             }
                             kept.take_list(f, lists.controllers.as_deref());
                             kept.keep_fence(f, synced.state().fence(), first);
+                            // Its roles, kept; a change of whether it runs its guest paths ends
+                            // the session before the handlers below act on this message, and
+                            // before the ready marker: the agent started again writes it.
+                            kept.take_roles(f, lists.roles.as_deref());
+                            // `leaving` follows the latest decision: one that no longer drops
+                            // the guest paths (`compute` given back) releases its hold.
+                            leaving = kept.must_restart(runtime);
+                            if leaving && left(network).await {
+                                roles_changed = true;
+                                return Ok(());
+                            }
+                        }
+                        if first {
+                            kept.mark_ready();
                         }
                         // An undecodable entry (e.g. a newer controller) must not look "unassigned",
                         // or its workload would be stopped: give up on this session instead.
@@ -1646,14 +1823,38 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         .reconcile(&mut client, &a.images, &a.image_settings, opened)
                         .await;
                 }
+                // The guest paths, only on a node that runs them ([`roles`]): without them
+                // nothing is started, stopped or reported.
+                if !runtime.guests() {
+                    retry.reset();
+                    continue;
+                }
+                let mut restart = false;
                 if changed || waiting || disks_changed {
                     let disks = |i: &Instance| storage.disks(assigned.as_ref(), i);
-                    waiting = reconcile(&mut client, runtime, &instances, disks, &mut reported).await?;
+                    let held = leaving || kept.holds_starts();
+                    waiting = reconcile(&mut client, runtime, &instances, disks, &mut reported, held).await?;
+                    // Its last instance gone (forgotten) on a node without `compute`: the agent
+                    // starts again without its guest paths, after the network pass below.
+                    restart = cfg.follow.is_some() && kept.must_restart(runtime);
+                    if !restart {
+                        leaving = false;
+                    }
                 }
-                // After the instances: their interfaces exist once they run.
+                // After the instances: their interfaces exist once they run. Before a restart
+                // too, so that what is left of the instances gone (their metadata, user data
+                // included) leaves the datapath.
                 if let Some(n) = &networks {
                     guests.refresh(&mut client, &instances).await;
                     network.apply(&instances, n, &guests).await;
+                }
+                if restart {
+                    if left(network).await {
+                        roles_changed = true;
+                        return Ok(());
+                    }
+                    // Tried again at the next pass.
+                    (leaving, waiting) = (true, true);
                 }
                 // The next retry comes a full interval after this pass, however long it took.
                 retry.reset();
@@ -1678,6 +1879,23 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         result,
         compare_again,
         refused,
+        roles_changed,
+    }
+}
+
+/// Whether the session may end for a restart that changes the node's guest paths: the tables of
+/// its datapath are emptied first ([`net::Network::clear`]; nothing to empty when it gains them),
+/// so that no instance's data stays once it stops running them. A failure is logged and the
+/// restart waits for a later pass; the node starts nothing meanwhile.
+async fn left<N: net::Network>(network: &mut N) -> bool {
+    match network.clear().await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(error = %e,
+                "the instance network's tables cannot be emptied: the agent keeps its guest paths \
+                 and tries again");
+            false
+        }
     }
 }
 
@@ -1921,15 +2139,18 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
 
 /// Brings the runtime in line with the assigned set and reports changes. An instance starts once
 /// `disks` has them all, and a running one gets those added or grown since; one being deleted
-/// (`metadata.delete_time`) is stopped as a stopped one is, never started; returns whether one
-/// should be looked at again soon (it waits for its disks, failed to start, or the runtime could
-/// not tell whether it runs).
+/// (`metadata.delete_time`) is stopped as a stopped one is, never started. With `held` (the node's
+/// `compute` is being removed: [`Kept::holds_starts`]) none is started, each reported failed with
+/// [`crate::runtime::COMPUTE_BEING_REMOVED`], while running ones are still managed, stopped and
+/// reported. Returns whether one should be looked at again soon (it waits for its disks, failed
+/// to start, or the runtime could not tell whether it runs).
 pub async fn reconcile<R: Runtime>(
     client: &mut ControlClient<Channel>,
     runtime: &R,
     assigned: &[Instance],
     disks: impl Fn(&Instance) -> Disks,
     reported: &mut Reported,
+    held: bool,
 ) -> Result<bool, AgentError> {
     let mut waiting = false;
     let running: BTreeSet<Uuid> = runtime.running().await.into_iter().collect();
@@ -1977,6 +2198,11 @@ pub async fn reconcile<R: Runtime>(
                         ("running", d.waiting.unwrap_or_default())
                     }
                 }
+            }
+            // Not started while the node's `compute` is being removed; given back, the roles'
+            // change makes a new pass.
+            PowerState::Running if held => {
+                ("failed", crate::runtime::COMPUTE_BEING_REMOVED.to_owned())
             }
             PowerState::Running => match disks(inst) {
                 Disks {
@@ -2091,6 +2317,287 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp = dial(&l.local_addr().unwrap().to_string()).await.unwrap();
         assert!(tcp.nodelay().unwrap());
+    }
+
+    fn follow(dir: &std::path::Path) -> controllers::Follow {
+        controllers::Follow {
+            node: "n1".into(),
+            dir: dir.to_path_buf(),
+            own: None,
+            loopback: false,
+        }
+    }
+
+    const COMPUTE: &[u8] = br#"{"version":1,"roles":["compute"]}"#;
+    const NONE: &[u8] = br#"{"version":1,"roles":[]}"#;
+
+    /// A controller that sends no roles (an earlier release, or one that cannot read the node's
+    /// record) changes nothing: the node keeps the roles it has on disk, and with none it keeps
+    /// none (no guest path, without an instance).
+    #[test]
+    fn roles_not_sent_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let kept = Kept::default();
+        kept.take_roles(&f, None);
+        assert!(kept.roles().none_sent, "warned");
+        assert!(!kept.must_restart(&None::<FakeRuntime>));
+        assert!(!dir.path().join(roles::ROLES_FILE).exists());
+        assert!(!roles::compute(dir.path()));
+        roles::write(dir.path(), &roles::take(COMPUTE).unwrap()).unwrap();
+        let kept = Kept::default();
+        kept.load_roles(dir.path());
+        kept.take_roles(&f, None);
+        assert!(!kept.roles().none_sent, "it keeps roles: not warned");
+        assert!(!kept.must_restart(&Some(FakeRuntime::default())));
+        assert!(roles::compute(dir.path()));
+    }
+
+    /// An instance for the tests of the guest paths, started on `runtime`.
+    async fn started(runtime: &FakeRuntime) -> Instance {
+        let inst: Instance = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "vm-1", "uid": Uuid::now_v7(), "generation": 1,
+                "scope": {"kind": "project", "org": "acme", "project": "web"}},
+            "spec": {"vcpus": 1, "memory_mib": 256},
+        }))
+        .unwrap();
+        runtime.start(&inst, &[]).await.unwrap();
+        inst
+    }
+
+    /// Roles are kept when they differ from those on disk; the agent starts again when whether it
+    /// is to run its guest paths (`compute`, or an instance of its own) is not whether it does.
+    /// The same roles sent again are looked at once.
+    #[tokio::test]
+    async fn a_change_of_compute_is_kept_then_restarts_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let kept = Kept::default();
+        let (none, runtime) = (None::<FakeRuntime>, Some(FakeRuntime::default()));
+        // A new node: none kept, no guest path; told none: kept, nothing to start again for.
+        kept.take_roles(&f, Some(NONE));
+        assert_eq!(roles::read(dir.path()), roles::take(NONE).ok());
+        assert!(!kept.must_restart(&none));
+        // Told `compute`: kept, then started again.
+        kept.take_roles(&f, Some(COMPUTE));
+        assert!(roles::compute(dir.path()));
+        assert!(kept.must_restart(&none));
+        // Another role beside `compute`, for an agent that runs guests: kept, no restart.
+        let more = br#"{"version":1,"roles":["compute","storage"]}"#;
+        kept.take_roles(&f, Some(more));
+        assert!(!kept.must_restart(&runtime));
+        assert_eq!(
+            std::fs::read(dir.path().join(roles::ROLES_FILE)).unwrap(),
+            more
+        );
+        // `compute` lost with an instance on the node: kept, and its guest paths with it.
+        let inst = started(runtime.as_ref().unwrap()).await;
+        kept.take_roles(&f, Some(NONE));
+        assert!(!roles::compute(dir.path()));
+        assert!(!kept.must_restart(&runtime), "an instance remains");
+        assert_eq!(kept.roles().guests, Some(roles::Guests::Held(Some(1))));
+        assert!(
+            kept.holds_starts(),
+            "`compute` being removed: it starts none"
+        );
+        // Stopped, it is still the node's (its state stays): still no restart.
+        runtime.stop(inst.metadata.uid).await.unwrap();
+        assert!(!kept.must_restart(&runtime));
+        // Gone (forgotten): started again without them.
+        runtime.forget(&BTreeSet::new()).await;
+        assert!(kept.must_restart(&runtime));
+        assert!(!kept.holds_starts());
+        // The same value again is not looked at again, nor written again.
+        let file = || {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(dir.path().join(roles::ROLES_FILE))
+                .unwrap()
+                .ino()
+        };
+        let before = file();
+        kept.take_roles(&f, Some(NONE));
+        assert_eq!(kept.roles().seen.as_deref(), Some(NONE));
+        assert_eq!(file(), before, "not written again");
+        // The same roles in another form are looked at, and not written again either.
+        let spaced = br#"{"version":1,"roles":[ ]}"#;
+        kept.take_roles(&f, Some(spaced));
+        assert_eq!(kept.roles().seen.as_deref(), Some(&spaced[..]));
+        assert_eq!(file(), before, "the same roles: not written again");
+    }
+
+    /// A roles file that exists but cannot be used (damaged, or failing its checks) holds the
+    /// node's starts: with an instance of its own it keeps its guest paths (no `compute` from such
+    /// a file) and starts none until a controller's roles replace the file. Only a node with no
+    /// file at all is never told.
+    #[tokio::test]
+    async fn a_roles_file_that_cannot_be_used_holds_the_starts() {
+        let runtime = Some(FakeRuntime::default());
+        started(runtime.as_ref().unwrap()).await;
+        for bad in [&b"{"[..], br#"{"version":2,"roles":["compute"]}"#] {
+            let dir = tempfile::tempdir().unwrap();
+            let f = follow(dir.path());
+            std::fs::write(dir.path().join(roles::ROLES_FILE), bad).unwrap();
+            // As `run_with` reads it at its start; then a controller that sends none.
+            let kept = Kept::default();
+            kept.load_roles(dir.path());
+            kept.take_roles(&f, None);
+            assert!(
+                !kept.must_restart(&runtime),
+                "an instance: guest paths kept"
+            );
+            assert!(kept.holds_starts(), "{}", String::from_utf8_lossy(bad));
+            // Rewritten by a controller's roles, it decides as they say.
+            kept.take_roles(&f, Some(COMPUTE));
+            assert!(!kept.must_restart(&runtime));
+            assert!(!kept.holds_starts());
+        }
+    }
+
+    /// Roles without `compute` that cannot be written (a full or read-only disk) hold the node's
+    /// starts, and only that: its guest paths are decided by the roles on disk, so a node whose
+    /// unwritten roles are lost at each start does not start its agent again and again. Roles
+    /// with `compute` that cannot be written release no hold. Written later, they are no longer
+    /// kept aside.
+    #[tokio::test]
+    async fn roles_without_compute_that_cannot_be_kept_still_hold_the_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        roles::write(dir.path(), &roles::take(COMPUTE).unwrap()).unwrap();
+        let unwritable = follow(&dir.path().join("missing"));
+        let runtime = Some(FakeRuntime::default());
+        let inst = started(runtime.as_ref().unwrap()).await;
+        let kept = Kept::default();
+        kept.load_roles(dir.path());
+        kept.take_roles(&unwritable, Some(NONE));
+        assert!(roles::compute(dir.path()), "not written");
+        assert!(!kept.must_restart(&runtime), "guest paths kept");
+        assert!(kept.holds_starts(), "told no `compute`: held");
+        // No instance left: still no restart (the agent started again would lose what it was
+        // told and start again, and again), and nothing starts.
+        runtime.stop(inst.metadata.uid).await.unwrap();
+        runtime.forget(&BTreeSet::new()).await;
+        assert!(!kept.must_restart(&runtime), "no restart loop");
+        assert!(kept.holds_starts());
+
+        // Never told, then told no `compute` that cannot be written: held while an instance
+        // remains.
+        let none = tempfile::tempdir().unwrap();
+        let runtime = Some(FakeRuntime::default());
+        started(runtime.as_ref().unwrap()).await;
+        let kept = Kept::default();
+        kept.load_roles(none.path());
+        kept.take_roles(&unwritable, Some(NONE));
+        assert!(!kept.must_restart(&runtime));
+        assert!(kept.holds_starts());
+
+        // Held for `compute` being removed, then told `compute` that cannot be written: still
+        // held.
+        let without = tempfile::tempdir().unwrap();
+        roles::write(without.path(), &roles::take(NONE).unwrap()).unwrap();
+        let kept = Kept::default();
+        kept.load_roles(without.path());
+        assert!(!kept.must_restart(&runtime));
+        assert!(kept.holds_starts());
+        kept.take_roles(&unwritable, Some(COMPUTE));
+        assert!(!kept.must_restart(&runtime));
+        assert!(kept.holds_starts(), "unwritten `compute` releases nothing");
+
+        // `compute` that cannot be written, on a node that keeps no roles: it starts nothing
+        // more (no guest paths, no restart) and holds nothing either.
+        let kept = Kept::default();
+        kept.load_roles(none.path());
+        kept.take_roles(&unwritable, Some(COMPUTE));
+        assert!(!kept.must_restart(&None::<FakeRuntime>));
+        assert!(!kept.holds_starts());
+
+        // Written once the disk takes it: no longer kept aside.
+        let kept = Kept::default();
+        kept.load_roles(none.path());
+        kept.take_roles(&unwritable, Some(NONE));
+        assert!(kept.roles().unkept.is_some());
+        std::fs::create_dir(dir.path().join("missing")).unwrap();
+        kept.take_roles(&unwritable, Some(NONE));
+        assert!(kept.roles().unkept.is_none(), "written: cleared");
+        assert_eq!(
+            roles::read(&dir.path().join("missing")),
+            roles::take(NONE).ok()
+        );
+    }
+
+    /// A node that keeps no roles at all (never told them, under controllers that send none) and
+    /// still has instances runs its guest paths and is not held: it starts its instances again
+    /// after a restart. Given `compute` back, a held node starts them again too.
+    #[tokio::test]
+    async fn only_a_node_whose_compute_is_being_removed_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let kept = Kept::default();
+        let runtime = Some(FakeRuntime::default());
+        started(runtime.as_ref().unwrap()).await;
+        kept.take_roles(&f, None);
+        assert!(!kept.must_restart(&runtime));
+        assert_eq!(kept.roles().guests, Some(roles::Guests::Held(Some(1))));
+        assert!(!kept.holds_starts(), "never told: not held");
+        kept.take_roles(&f, Some(NONE));
+        assert!(!kept.must_restart(&runtime));
+        assert!(kept.holds_starts());
+        kept.take_roles(&f, Some(COMPUTE));
+        assert!(!kept.must_restart(&runtime));
+        assert!(!kept.holds_starts(), "`compute` given back");
+    }
+
+    /// A restart is asked for again until the agent runs what its roles say: it is decided from
+    /// what is kept, not from whether the value was looked at before.
+    #[test]
+    fn a_restart_is_asked_until_it_happens() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let kept = Kept::default();
+        kept.take_roles(&f, Some(COMPUTE));
+        assert!(kept.must_restart(&None::<FakeRuntime>));
+        kept.take_roles(&f, Some(COMPUTE));
+        assert!(
+            kept.must_restart(&None::<FakeRuntime>),
+            "no restart in between: still asked"
+        );
+    }
+
+    /// Roles that fail their checks change nothing (the file stays, no restart); roles that
+    /// cannot be kept change nothing and are tried again with the next message.
+    #[test]
+    fn roles_that_fail_or_cannot_be_kept_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let kept = Kept::default();
+        let none = None::<FakeRuntime>;
+        kept.take_roles(&f, Some(br#"{"version":2,"roles":[]}"#));
+        kept.take_roles(&f, Some(b"{"));
+        assert!(!kept.must_restart(&none));
+        assert!(!dir.path().join(roles::ROLES_FILE).exists());
+        let gone = follow(&dir.path().join("missing"));
+        kept.take_roles(&gone, Some(COMPUTE));
+        assert!(!kept.must_restart(&none));
+        std::fs::create_dir(dir.path().join("missing")).unwrap();
+        kept.take_roles(&gone, Some(COMPUTE));
+        assert!(kept.must_restart(&none), "tried again");
+        assert!(roles::compute(&dir.path().join("missing")));
+    }
+
+    /// Without `compute` the node has no runtime (`None`): it runs guests for nothing, lists no
+    /// instance and refuses every console.
+    #[tokio::test]
+    async fn a_node_without_compute_has_no_runtime_and_no_console() {
+        let none: Option<FakeRuntime> = None;
+        assert!(!none.guests());
+        assert_eq!(none.kind(), None);
+        assert!(none.running().await.is_empty());
+        let uid = Uuid::now_v7();
+        assert!(none.console_output(uid, 10).await.is_err());
+        assert!(matches!(
+            none.console(uid).await,
+            Err(hub::AttachError::Failed(_))
+        ));
+        assert!(none.stop(uid).await.is_err());
+        assert!(Some(FakeRuntime::default()).guests());
     }
 
     /// The ready marker is written by `mark_ready` (a stream's first completed comparison), once

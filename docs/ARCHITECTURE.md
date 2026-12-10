@@ -58,6 +58,22 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   controller restart. Control, join and API connections set `TCP_NODELAY` on both sides; the
   control endpoint's pending-connection queue is sized for every node coming back at once
   (`CONTROL_BACKLOG`, capped by the kernel at `net.core.somaxconn`, which the image raises).
+- A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
+  `World::roles_of`), takes them only from a complete comparison and keeps them whole
+  (`<data>/roles.json`, `crates/agent/src/roles.rs`). Its guest paths (the QEMU runtime, the
+  instance network with its DHCP and metadata, the console) are constructed only when the roles
+  kept hold `compute` or while the node still has instances of its own (their state on disk,
+  `qemu::instances_kept`; `roles::guests`), so no instance is left without them (`by_roles` and
+  `guest_paths` in `crates/torngatd/src/main.rs`); without them the agent runs on a runtime of
+  `None`, which starts, stops and reports nothing. A change of whether the node runs them (new
+  roles kept, or its last instance gone) ends the agent (`Stopped::Roles`, decided from that state
+  each time: `Kept::must_restart`) and `torngatd` starts it again in the same process; no instance
+  is stopped for it. While its kept roles lack `compute` (or its roles file cannot be used:
+  `roles::OnDisk::Unusable`) and only instances keep the guest paths, the agent starts none
+  (`Kept::holds_starts`, `reconcile`'s `held`); a node with no roles file is not held. Roles that
+  cannot be written only hold starts and never decide the guest paths. Before the agent ends to drop
+  them, the DHCP leases and the metadata table are emptied (`Network::clear`); if that fails, the
+  restart waits for a later pass.
 - `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
   join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
   then the store, within `STOP_LIMIT` or until a second signal; then it exits without dropping
@@ -563,7 +579,8 @@ One executable, two programs:
   key is in its TPM. The boot proof is still asked of the node through the agent during the
   call, but the agent never sees the keys.
 - A node learns its roles from the controller. The paths that run guests start only on a node
-  with the compute role.
+  with the compute role, or while instances of its own remain (see the node's
+  roles under Components).
 - The commands that open the store offline (set-up, restore, recovery) run in two halves of one
   command: the half that opens the controller's directory runs as the controller user.
 - Last in step 1: the gate of issue 240. A role is given back to a node only once the node has

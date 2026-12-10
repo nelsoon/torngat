@@ -290,6 +290,12 @@ fn group_id(name: &str) -> std::io::Result<u32> {
         .ok_or_else(|| std::io::Error::other(format!("no group {name}")))
 }
 
+/// The temporary file [`write_atomic`] writes `path` through, left behind by a crash before its
+/// rename.
+fn tmp_of(path: &std::path::Path) -> PathBuf {
+    path.with_extension("tmp")
+}
+
 /// Writes `bytes` to `path` atomically, in its own directory (one level, made with `dir_mode`),
 /// as a file with `file_mode`; both owned by root and group `gid` when given. The file is made
 /// private before anything is in it.
@@ -314,7 +320,7 @@ fn write_atomic(
     }
     // Whatever the agent's umask.
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode))?;
-    let tmp = path.with_extension("tmp");
+    let tmp = tmp_of(path);
     let _ = std::fs::remove_file(&tmp);
     {
         let mut f = std::fs::OpenOptions::new()
@@ -403,6 +409,13 @@ pub trait Network: Send {
         nets: &NodeNetworks,
         guests: &Guests,
     ) -> impl Future<Output = ()> + Send;
+
+    /// Empties what the datapath keeps of instances for the processes that serve them (the DHCP
+    /// leases, the metadata table with its user data), whatever was written before and by whom:
+    /// the node stops running its instance side. An error when it could not.
+    fn clear(&mut self) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
 }
 
 /// No datapath: for tests, and nodes without networks.
@@ -411,6 +424,23 @@ pub struct Off;
 
 impl Network for Off {
     async fn apply(&mut self, _: &[Instance], _: &NodeNetworks, _: &Guests) {}
+}
+
+/// The datapath of a node by its roles ([`crate::roles`]): `None` on a node without `compute`,
+/// which constructs none and touches nothing.
+impl<N: Network> Network for Option<N> {
+    async fn apply(&mut self, instances: &[Instance], nets: &NodeNetworks, guests: &Guests) {
+        if let Some(n) = self {
+            n.apply(instances, nets, guests).await;
+        }
+    }
+
+    async fn clear(&mut self) -> Result<(), String> {
+        match self {
+            Some(n) => n.clear().await,
+            None => Ok(()),
+        }
+    }
 }
 
 /// The Open vSwitch datapath.
@@ -1198,6 +1228,41 @@ impl<H: Host> Network for Ovs<H> {
             self.meta = None;
         }
     }
+
+    /// Writes empty leases and an empty table over those that exist, whatever this agent wrote
+    /// (a datapath never set up in this run included: an earlier run may have left them). None
+    /// is made where there is none, and a temporary file left by a write cut short is removed.
+    async fn clear(&mut self) -> Result<(), String> {
+        // Written again in full at the next pass, if there is one.
+        (self.leases, self.meta) = (None, None);
+        let mut errors = Vec::new();
+        for path in [self.host.leases_path(), self.host.metadata_path()] {
+            match std::fs::remove_file(tmp_of(path)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    errors.push(format!("{}: {e}", tmp_of(path).display()));
+                }
+                _ => {}
+            }
+        }
+        if self.host.leases_path().exists() {
+            let empty = serde_json::to_vec(&Vec::<crate::dhcp::PortLease>::new())
+                .map_err(|e| e.to_string())?;
+            if let Err(e) = self.host.write_leases(&empty) {
+                errors.push(format!("DHCP leases: {e}"));
+            }
+        }
+        if self.host.metadata_path().exists() {
+            let empty = serde_json::to_vec(&metadata::Table::new()).map_err(|e| e.to_string())?;
+            if let Err(e) = self.host.write_metadata(&empty) {
+                errors.push(format!("metadata table: {e}"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1311,5 +1376,88 @@ mod tests {
             (p[3].network.is_none(), p[3].uplink.is_none()),
             (true, true)
         );
+    }
+
+    /// A host of files only, under a directory; it runs nothing. Its writes fail with `fail`.
+    struct Files {
+        leases: PathBuf,
+        metadata: PathBuf,
+        fail: bool,
+    }
+
+    impl Files {
+        fn write(&self, path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+            if self.fail {
+                return Err(std::io::Error::other("read-only"));
+            }
+            std::fs::write(path, data)
+        }
+    }
+
+    impl Host for Files {
+        async fn run(&self, _: &str, _: &[&str], _: Option<&[u8]>) -> Result<String, String> {
+            Err("runs nothing".into())
+        }
+
+        fn has_link(&self, _: &str) -> bool {
+            false
+        }
+
+        fn write_leases(&self, leases: &[u8]) -> std::io::Result<()> {
+            self.write(&self.leases, leases)
+        }
+
+        fn leases_path(&self) -> &std::path::Path {
+            &self.leases
+        }
+
+        fn write_metadata(&self, table: &[u8]) -> std::io::Result<()> {
+            self.write(&self.metadata, table)
+        }
+
+        fn metadata_path(&self) -> &std::path::Path {
+            &self.metadata
+        }
+    }
+
+    /// Emptying the tables, as the node stops running its instance side: those left by an earlier
+    /// run are emptied by a datapath never set up in this one; none is made where there is none,
+    /// and the temporary file of a write cut short is removed; a write that fails is an error,
+    /// the table left as it was.
+    #[tokio::test]
+    async fn the_tables_are_emptied_whatever_was_set_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = |fail| Files {
+            leases: dir.path().join("leases.json"),
+            metadata: dir.path().join("table.json"),
+            fail,
+        };
+        // A first write cut short leaves only its temporary file, user data in it.
+        std::fs::write(dir.path().join("table.tmp"), b"{\"10.0.0.2\":{}}").unwrap();
+        let mut none = Ovs::new(files(false), None);
+        none.clear().await.unwrap();
+        assert!(!dir.path().join("leases.json").exists());
+        assert!(!dir.path().join("table.json").exists());
+        assert!(!dir.path().join("table.tmp").exists(), "left data removed");
+
+        let left = br#"{"10.0.0.2":{"user_data":"secret"}}"#;
+        std::fs::write(dir.path().join("leases.json"), br#"[{"tag":1}]"#).unwrap();
+        std::fs::write(dir.path().join("table.json"), left).unwrap();
+        let mut failing = Ovs::new(files(true), None);
+        let e = failing.clear().await.unwrap_err();
+        assert!(
+            e.contains("DHCP leases") && e.contains("metadata table"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read(dir.path().join("table.json")).unwrap(), left);
+
+        let mut fresh = Ovs::new(files(false), None);
+        assert!(!fresh.based);
+        fresh.clear().await.unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("leases.json")).unwrap(),
+            b"[]"
+        );
+        assert_eq!(std::fs::read(dir.path().join("table.json")).unwrap(), b"{}");
     }
 }
