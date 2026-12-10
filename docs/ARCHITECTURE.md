@@ -388,11 +388,13 @@ of the model from day one.
   that is not removed, and a removed record is kept for good, unchanged; the store has single-key
   compare-and-swap writes only, and the crate's documentation says how these hold under concurrent
   writers. For removing a role, two more versioned values are defined, which nothing writes yet:
-  a cleared mark per removed member, written once (`platform/raft/cleared/<id>`, how and when the
-  cluster stopped waiting for its node; `crates/members/src/cleared.rs`), and a removal record per
-  node and role without a member record (`platform/roleremovals/<node>/<role>`, its number,
-  changed by compare-and-swap; `crates/members/src/removal.rs`, with the time limits and the
-  state of a removal computed from them). `torngatd init` records its node as member 1, a controller voter, at the peer address
+  a cleared mark per member record that ended, written once (`platform/raft/cleared/<id>`, how
+  and when the cluster stopped waiting for its node, and for an administrator's act the
+  fingerprint of the administrator's key; `crates/members/src/cleared.rs`), and a removal record
+  per node for `compute`, the one role without a member record
+  (`platform/roleremovals/<node>/compute`, its number, changed by compare-and-swap;
+  `crates/members/src/removal.rs`, with the time limits and the state of a removal computed from
+  them). `torngatd init` records its node as member 1, a controller voter, at the peer address
   given with `--peer-address` (without one, no other member can be added until it is set, once,
   through the API), and records it as the first controller (`platform/raft/first`, versioned: the
   first controller is read there, never inferred from id 1; since nodes follow the leader nothing
