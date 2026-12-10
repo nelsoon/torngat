@@ -250,7 +250,8 @@ Its files are in `/var/lib/torngat-controller`; the agent never opens them.
 - Restart the controller program alone with `systemctl restart torngat-controller`. Restarting `torngatd` does not
   restart it.
 - Before a command that works on the store with the controller stopped (`member reset`, `recover-store`, `restore` in
-  place, `new-recovery-code`, `set-admin-key`), stop both: `systemctl stop torngatd torngat-controller`.
+  place, `new-recovery-code`, `set-admin-key`), stop both: `systemctl stop torngatd torngat-controller`. Run them, and
+  `init`, as root: each does its work in `/var/lib/torngat-controller` as the user `torngat-controller` by itself.
 - Logs: `journalctl -u torngatd -u torngat-controller`.
 - When the node's membership ends, the agent stops the controller program and has its directory emptied by
   `torngat-controller-wipe.service`, as the controller's user. The controller program keeps its own copy of the

@@ -53,7 +53,8 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
    systemctl start torngatd
    ```
 
-   Every restore takes `--admin-key`, on a new machine and in place: the restored cluster's one administrator key
+   Run it as root: it does the controller's part of its work in `/var/lib/torngat-controller` as the user
+   `torngat-controller` by itself. Every restore takes `--admin-key`, on a new machine and in place: the restored cluster's one administrator key
    (named `admin`). The backup's keys are not restored, so a key removed since the backup does not come back. Without
    it the restore is refused before anything is written.
 
@@ -89,8 +90,8 @@ place makes another such directory. Delete them when you no longer need them, wi
 torngatd member reset --replaced
 ```
 
-If a restore on an empty `/var/lib/torngat` fails halfway, remove what it made there before trying again: it will not
-run over a partial setup. If a restore in place stops part-way (a crash, a power cut, an error after you confirmed),
+If a restore on an empty `/var/lib/torngat` fails halfway, remove what it made in `/var/lib/torngat` and
+`/var/lib/torngat-controller` before trying again (its message names both): it will not run over a partial setup. If a restore in place stops part-way (a crash, a power cut, an error after you confirmed),
 run the same restore again: it sets aside what the interrupted one left (one more directory in `replaced/`) and
 finishes. The node's copy of the old store is in the first of those directories; move it back from `replaced/` if you
 want the old store again. A copy may then be split across two directories (`store/` in one, `member/` in the other),

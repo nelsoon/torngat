@@ -518,14 +518,14 @@ mod tests {
             )
             .unwrap();
         });
-        let e = short.unwrap_err().to_string();
+        let e = short.err().expect("a short backup was taken").to_string();
         assert!(e.contains("did not cross whole"), "{e}");
         let cut = half(&|w| {
             wire::send_code(w, &code).unwrap();
             // A frame of 4 bytes, cut after 2.
             w.write_all(&[b'b', 0, 0, 0, 4, 1, 2]).unwrap();
         });
-        let e = cut.unwrap_err().to_string();
+        let e = cut.err().expect("a cut backup was taken").to_string();
         assert!(e.contains("node half is gone"), "{e}");
     }
 
