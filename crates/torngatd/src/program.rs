@@ -161,31 +161,38 @@ async fn hello(path: &Path, ca: Option<Certificate>) -> Res<(Client, Option<Memb
 /// - No copy: it waits for the agent; the first `hello` that names a current membership is
 ///   written as the copy (the CA pinned with it), before anything of the membership is opened.
 /// - A copy: one `hello` is tried, with the copy's CA pinned. The agent away: it runs on the copy
-///   (spec R-d: a voter stays in Raft through an agent outage). Its answer must name the copy's
-///   node, member id and cluster (refused otherwise: nothing opened, nothing wiped), and the copy
-///   takes its kind, address and services.
+///   (spec R-d: a voter stays in Raft through an agent outage), unless the copy records the end of
+///   its membership: then it waits for the agent (fail closed; fix round 3). Its answer must name
+///   the copy's node, member id and cluster (refused otherwise: nothing opened, nothing wiped),
+///   and the copy takes its kind, address and services.
 async fn start(data: &Path, path: &Path) -> Res<Option<(Option<Client>, Kept)>> {
     let (client, m) = match Kept::read(data)? {
         None => hello(path, None).await?,
-        Some(k) => match hello_once(path, Some(k.ca()?)).await? {
-            Ok(r) => {
-                let (client, m) = r;
-                let Some((m, section)) = current(m) else {
-                    return Ok(None);
-                };
-                let taken = k.taking(&m, section)?;
-                if taken != k {
-                    taken.write(data)?;
+        Some(k) => {
+            let (client, m) = match hello_once(path, Some(k.ca()?)).await? {
+                Ok(r) => r,
+                Err(e) if k.ended.is_none() => {
+                    tracing::warn!(socket = %path.display(), error = %e, member = k.member.id,
+                        "the agent cannot be asked: this program runs on its own copy of its \
+                         membership, and asks again");
+                    return Ok(Some((None, k)));
                 }
-                return Ok(Some((Some(client), taken)));
+                Err(e) => {
+                    tracing::warn!(socket = %path.display(), error = %e, member = k.member.id,
+                        "the agent cannot be asked, and this program's copy records the end of \
+                         its membership: it runs nothing and waits for the agent");
+                    hello(path, Some(k.ca()?)).await?
+                }
+            };
+            let Some((m, section)) = current(m) else {
+                return Ok(None);
+            };
+            let taken = k.taking(&m, section)?;
+            if taken != k {
+                taken.write(data)?;
             }
-            Err(e) => {
-                tracing::warn!(socket = %path.display(), error = %e, member = k.member.id,
-                    "the agent cannot be asked: this program runs on its own copy of its \
-                     membership, and asks again");
-                return Ok(Some((None, k)));
-            }
-        },
+            return Ok(Some((Some(client), taken)));
+        }
     };
     let Some((m, section)) = current(m) else {
         return Ok(None);
@@ -476,11 +483,16 @@ struct Recorded {
 
 impl LeaveGuard {
     /// `leave_allowed`: its member's id once the guard has the evidence that its membership ended
-    /// and it is recorded in the program's copy (written durably first, once; S1-6b). Nothing
-    /// while the evidence cannot be recorded.
+    /// and it is recorded in the program's copy (written durably first, once; S1-6b), or once the
+    /// copy already records it (a program started again: evidence is kept for good, and a replica
+    /// removed since may never give it again; fix round 3). Nothing while the evidence cannot be
+    /// recorded.
     fn allowed(&self, recorded: &mut Recorded) -> Option<NodeId> {
-        let why = self.guard.evidence(self.id, self.votes).ok()?;
         if !recorded.done {
+            recorded.done = kept::ended(&self.data, self.id);
+        }
+        if !recorded.done {
+            let why = self.guard.evidence(self.id, self.votes).ok()?;
             if let Err(e) = kept::record_end(&self.data, self.id, why) {
                 if !std::mem::replace(&mut recorded.failing, true) {
                     tracing::error!(error = %e, member = self.id,
@@ -1091,6 +1103,50 @@ pub(crate) mod tests {
             Kept::read(d).unwrap().unwrap().ended,
             Some(Evidence::Records)
         );
+    }
+
+    /// S1-6b fix round 3 (N1): evidence already recorded in the copy (a program started again
+    /// after it recorded it) allows the end of that member at once, without the guard's evidence
+    /// again (a replica removed since may never give it); not of another member.
+    #[tokio::test]
+    async fn a_recorded_end_is_reported_again_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fill(d, &held(true, false), Some(Some(Evidence::Left)));
+        let leave = |id| LeaveGuard {
+            guard: meeting::Guard::new(tokio::time::Instant::now(), meeting::Timing::QUICK),
+            id,
+            votes: false,
+            data: d.to_path_buf(),
+        };
+        assert_eq!(leave(5).allowed(&mut Recorded::default()), Some(5));
+        assert_eq!(leave(6).allowed(&mut Recorded::default()), None);
+        assert_eq!(
+            Kept::read(d).unwrap().unwrap().ended,
+            Some(Evidence::Left),
+            "kept as it was"
+        );
+    }
+
+    /// S1-6b fix round 3 (N2): a copy that records the end of its membership is not run on while
+    /// the agent cannot be asked (fail closed): the program waits for the agent's `hello`, and
+    /// takes what it says once it answers (here: no membership, nothing to run).
+    #[tokio::test]
+    async fn a_copy_that_records_its_end_waits_for_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = dir.path().join("none.sock");
+        // The agent now names no membership, under the copy's CA.
+        let said = held(false, false);
+        let (args, _) = against_fake(dir.path(), Some(said.clone())).await;
+        fill(&args.data, &said, Some(Some(Evidence::Records)));
+        let waiting = tokio::time::timeout(Duration::from_secs(3), start(&args.data, &none)).await;
+        assert!(waiting.is_err(), "ran on a copy that records its end");
+        let started =
+            tokio::time::timeout(Duration::from_secs(10), start(&args.data, &args.socket))
+                .await
+                .expect("did not ask the agent")
+                .unwrap();
+        assert!(started.is_none(), "nothing to run");
     }
 
     /// Q6 a: its answer `left` to a controller recovered alone is recorded as its evidence before

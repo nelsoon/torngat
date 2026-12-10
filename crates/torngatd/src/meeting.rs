@@ -191,7 +191,7 @@ impl Watch {
             let mut metrics = w.wired.store.raft().metrics();
             loop {
                 w.see_leadership();
-                w.see_membership();
+                w.see_membership(&w.committed());
                 if metrics.changed().await.is_err() {
                     return;
                 }
@@ -233,14 +233,25 @@ impl Watch {
         }
     }
 
-    /// Notes the members of this replica's committed membership as seen ([`Seen`]).
-    fn see_membership(&self) {
+    /// This replica's committed membership, from one borrow of Raft's metrics: its voters, and all
+    /// its members (voters and learners). The borrow ends here: no lock is ever taken while Raft's
+    /// metrics are borrowed (a writer-preferring lock that Raft's core waits on to publish: held
+    /// across another lock, it could block that core; S1-6b fix round 3, B3).
+    fn committed(&self) -> (Vec<NodeId>, Vec<NodeId>) {
         let m = self.wired.store.raft().metrics();
         let m = m.borrow_watched();
         let committed = m.committed_membership_config.membership();
+        (
+            committed.voter_ids().collect(),
+            committed.nodes().map(|(id, _)| *id).collect(),
+        )
+    }
+
+    /// Notes the members of `committed` ([`Watch::committed`]) as seen ([`Seen`]).
+    fn see_membership(&self, (voters, members): &(Vec<NodeId>, Vec<NodeId>)) {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.voters.extend(committed.voter_ids());
-        seen.members.extend(committed.nodes().map(|(id, _)| *id));
+        seen.voters.extend(voters);
+        seen.members.extend(members);
     }
 
     /// A read behind the leader's read index, now: a working leader if it is made, and the member
@@ -466,15 +477,14 @@ fn confirms(w: &Watch, id: NodeId, votes: bool) -> Option<Evidence> {
     if w.ended(id) {
         return Some(Evidence::Records);
     }
-    w.see_membership();
+    let committed = w.committed();
+    w.see_membership(&committed);
+    let (voters, members) = committed;
     let seen = w.seen.lock().unwrap_or_else(PoisonError::into_inner);
-    let m = w.wired.store.raft().metrics();
-    let m = m.borrow_watched();
-    let committed = m.committed_membership_config.membership();
     let out = if votes {
-        seen.voters.contains(&id) && !committed.voter_ids().any(|v| v == id)
+        seen.voters.contains(&id) && !voters.contains(&id)
     } else {
-        seen.members.contains(&id) && committed.get_node(&id).is_none()
+        seen.members.contains(&id) && !members.contains(&id)
     };
     out.then_some(Evidence::Records)
 }

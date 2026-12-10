@@ -240,6 +240,12 @@ pub(crate) fn clear_bootstrap(data: &Path, id: NodeId) -> Res<()> {
     })
 }
 
+/// Whether the copy in `data` is member `id`'s and records the evidence that its membership ended.
+/// A copy that cannot be read records nothing here.
+pub(crate) fn ended(data: &Path, id: NodeId) -> bool {
+    matches!(Kept::read(data), Ok(Some(k)) if k.member.id == id && k.ended.is_some())
+}
+
 /// Whether the directory `data` may be emptied: a copy that holds the evidence of its end
 /// ([`NoEvidence`] otherwise), or no copy (the program never ran there) and no store with
 /// anything in it (a copy lost while a store stays is no evidence: refused).

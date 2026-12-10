@@ -1425,6 +1425,47 @@ async fn a_member_never_seen_in_the_membership_has_no_evidence_from_being_out() 
     m.stop().await;
 }
 
+/// S1-6b fix round 3 (B3): the guard never holds Raft's metrics borrowed while it waits for its
+/// own lock of the members seen. With that lock held elsewhere (here by another thread, for 3 s),
+/// and the guard's watch noting a membership meanwhile (its loop on each metrics change, and one
+/// more call), Raft goes on publishing its metrics: writes are made and seen applied. Before,
+/// the watch borrowed the metrics, then waited for the lock, and Raft's core blocked on its next
+/// publication (a writer-preferring lock) until the lock was let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lock_of_the_members_seen_never_holds_raft_back() {
+    let (mut m, guard) = alone(&[1]).await;
+    let s = m.store().clone();
+    leader_of(&[&s], None).await;
+    let watch = guard.replica.lock().unwrap().clone().unwrap();
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    let w = watch.clone();
+    let holder = std::thread::spawn(move || {
+        let _held = w.seen.lock().unwrap();
+        locked.send(()).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    is_locked.recv().unwrap();
+    let w = watch.clone();
+    let noting = std::thread::spawn(move || w.see_membership(&w.committed()));
+    std::thread::sleep(Duration::from_millis(100));
+    let since = Instant::now();
+    let written = tokio::time::timeout(Duration::from_secs(2), async {
+        for k in ["seen-1", "seen-2", "seen-3"] {
+            let at = put(&[&s], k).await;
+            applied(&s, at).await;
+        }
+    })
+    .await;
+    holder.join().unwrap();
+    noting.join().unwrap();
+    assert!(
+        written.is_ok(),
+        "Raft held back behind the lock ({:?})",
+        since.elapsed()
+    );
+    m.stop().await;
+}
+
 /// The timings keep their constraints (next to [`Timing::DEFAULT`]).
 #[test]
 fn the_default_timings_keep_their_constraints() {

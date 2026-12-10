@@ -1530,9 +1530,10 @@ fn a_reset_with_a_controller_address_forgets_the_list() {
 /// refuses it, so it has no evidence (the open question Q10-2 of #144). It passed before only on
 /// "out of the committed membership as a voter", which a controller member that is still a
 /// learner always is: the false evidence B1 removes (a live one recorded it too). The end itself
-/// is then shown with an open guard, as the test of what a leave does.
+/// is then shown with an open guard, as the test of what a leave does. Renamed in fix round 3
+/// (was `a_controller_member_removed_while_stopped_leaves_once_started_again`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
+async fn a_controller_member_removed_while_stopped_is_held_without_evidence_and_leaves_with_it() {
     let mut r = Renewal::new().await;
     let s = r.leader.store().clone();
     // A controller member: the standby made one (its record), its replica following.
