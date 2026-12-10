@@ -44,9 +44,9 @@ live, nothing new is placed on it), and what it runs keeps running: its instance
 removed from it. Its log says, once a minute, `control protocol refused: this node is not served until it is updated`
 (or `until this controller is updated`, when the controller is the older side), with the numbers of both sides; it
 tries again every minute or so, and is served at its first try once the older side is updated. The controller's log
-says `control protocol refused: no number in common with this node` once per node and numbers, at most once a minute per node. A node of a release
-before numbers that is refused by a later controller prints the controller's message (`control protocol: this node
-announces no number ...: update this node`) in its log at each try. See
+says `control protocol refused: no number in common with this node` once per node and numbers, at most once a minute
+per node. A node of a release before numbers that is refused by a later controller prints the controller's message
+(`control protocol: this node announces no number ...: update this node`) in its log at each try. See
 [troubleshooting](troubleshooting.md#the-control-protocol).
 
 A node whose operating system was updated two releases ahead of its controller is refused in the same way, so it

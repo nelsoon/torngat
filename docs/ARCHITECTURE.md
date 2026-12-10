@@ -64,11 +64,14 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   the `Register` answer and in `Start`; a session is spoken in the highest number both speak
   (`agree`). With none in common the controller refuses `Register` and `Sync`
   (`FAILED_PRECONDITION`, its numbers in `torngat-control-protocol` and
-  `torngat-control-protocol-oldest`) after authentication and before reading the report. A node
-  that shares none with a controller's `Register` answer ends the session before its first
-  heartbeat; one that shares none with a `Start` (heartbeats have started by then) takes nothing
-  from that stream and ends the session. Either way the round ends, the agent says so once a minute and tries again after a
-  minute more than its usual wait, and stops nothing. The controller keeps the node's number as
+  `torngat-control-protocol-oldest`) after authentication and before reading the report. A
+  refused `Register` is logged once per node and numbers, at most once a minute per node
+  (`Faults::spaced`, 60 s); a refused `Sync` stream is logged and holds the node back like any
+  refused inventory. A node that shares none with a controller's `Register` answer ends the
+  session before its first heartbeat; one that shares none with a `Start` (heartbeats have
+  started by then) takes nothing from that stream and ends the session. Either way the round
+  ends, the agent says so once a minute and tries again after a minute more than its usual wait,
+  and stops nothing. The controller keeps the node's number as
   `status.control_protocol` (server-set). The three protocol numbers share no constant and no
   rule: the control number is agreed per session; the peer protocol number
   (`torngat_peer::PEER_PROTOCOL`) follows the cluster level; the local protocol
