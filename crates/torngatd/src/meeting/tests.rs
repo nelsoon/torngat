@@ -48,6 +48,64 @@ fn the_old_voter_decides_alone() {
     assert_eq!(decide(Now::NoLeader(s(600)), s(5), m), Answer::Left);
 }
 
+/// Role removal, RR-1: cleared marks under `platform/raft` (one that does not decode, one of a
+/// current member) and a removal record beside them change nothing of the records the meeting
+/// reads (`records_of`, behind a read of the whole prefix).
+#[test]
+fn cleared_marks_change_nothing_of_the_records_the_meeting_reads() {
+    use torngat_members::cleared::{How, Mark, encode_mark, mark_key};
+    use torngat_members::removal::{Removal, encode_removal, removal_key};
+    let row = |key, value| (key, torngat_store::Versioned { revision: 3, value });
+    let record = |node: &str, state| torngat_members::Record {
+        node: Name::new(node).unwrap(),
+        kind: MemberKind::Controller,
+        state,
+        address: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7445)),
+        spki_sha256: "ab".repeat(32),
+        since: OffsetDateTime::UNIX_EPOCH,
+        keys_sent: None,
+    };
+    let without = vec![
+        row(
+            torngat_members::next_id_key().unwrap(),
+            torngat_members::encode_next_id(4).unwrap(),
+        ),
+        row(
+            torngat_members::record_key(1).unwrap(),
+            torngat_members::encode(&record("c1", MemberState::Voter)).unwrap(),
+        ),
+        row(
+            torngat_members::record_key(2).unwrap(),
+            torngat_members::encode(&record("c2", MemberState::Removed)).unwrap(),
+        ),
+        row(
+            torngat_members::pin_key(1).unwrap(),
+            format!(r#"{{"version":1,"spki_sha256":"{}"}}"#, "cd".repeat(32)).into_bytes(),
+        ),
+    ];
+    let mark = Mark {
+        how: How::Forced,
+        time: OffsetDateTime::UNIX_EPOCH,
+    };
+    let with: Vec<_> = without
+        .iter()
+        .cloned()
+        .chain([
+            row(mark_key(2).unwrap(), encode_mark(&mark).unwrap()),
+            row(mark_key(1).unwrap(), encode_mark(&mark).unwrap()),
+            row(mark_key(3).unwrap(), b"not a mark".to_vec()),
+            row(
+                removal_key(&Name::new("c2").unwrap(), torngat_api::node::Role::Compute).unwrap(),
+                encode_removal(&Removal::open(1, OffsetDateTime::UNIX_EPOCH)).unwrap(),
+            ),
+        ])
+        .collect();
+    let read = records_of(with);
+    assert_eq!(read, records_of(without));
+    assert_eq!(read.keys().copied().collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(read[&1].spki_sha256, "cd".repeat(32));
+}
+
 /// Row 29: an old voter in an election (no working leader for less than the margin) answers
 /// `wait`, and changes nothing: it is asked again.
 #[test]

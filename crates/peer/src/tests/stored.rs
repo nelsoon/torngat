@@ -1152,3 +1152,83 @@ async fn no_former_address_is_taken_while_a_recovery_waits_for_an_old_voter() {
     let _ = serve.await;
     store.shutdown().await.unwrap();
 }
+
+/// Role removal, RR-1: a store that holds cleared marks (one of a removed member, one that does
+/// not decode) when its roster starts, and gets more while it runs (one of a current member, and
+/// a removal record outside `platform/raft`), keeps its members: the roster reads them as before,
+/// the gate admits the first member, and former addresses are still taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleared_marks_change_nothing_of_the_roster() {
+    use torngat_members::cleared::{self, How, Mark};
+    use torngat_members::removal::{self, Removal};
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n2) = (Cred::new(&c.ca, "c1", now), Cred::new(&c.ca, "n2", now));
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let removed = Record {
+        node: n2.node.clone(),
+        kind: MemberKind::NonVoting,
+        state: MemberState::Removed,
+        address: Some(address(2)),
+        spki_sha256: n2.spki(),
+        since: at(1),
+        keys_sent: None,
+    };
+    store
+        .put(
+            torngat_members::record_key(2).unwrap(),
+            torngat_members::encode(&removed).unwrap(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let mark = |how| Mark { how, time: at(2) };
+    cleared::mark(&store, 2, &mark(How::Reported))
+        .await
+        .unwrap();
+    store
+        .put(
+            cleared::mark_key(3).unwrap(),
+            b"not a mark".to_vec(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+
+    let roster = StoredRoster::start(store.clone());
+    let gate = Authority::new(store.clone(), c.uid, roster.clone()).with_clock(c.skew.clock());
+    shows(&roster, "member 1, and member 2 removed", |m| {
+        m.by_id(1).is_some() && m.by_id(2).is_some_and(|m| m.removed)
+    })
+    .await;
+    let first = roster.members().unwrap().by_id(1).unwrap().clone();
+    assert_eq!(first.spki_sha256, c1.spki());
+    assert!(roster.with_formers().is_some(), "former addresses taken");
+    for call in [Call::Append, Call::Vote, Call::ReadIndex] {
+        assert_eq!(gate.admit(Some(&certs(&c, &c1)), call).unwrap().id, 1);
+    }
+
+    // While it runs: a mark of the current member and a removal record, then a pin the roster is
+    // seen to read (it is applied after them).
+    cleared::mark(&store, 1, &mark(How::Forced)).await.unwrap();
+    removal::change(&store, &c1.node, torngat_api::node::Role::Compute, |_| {
+        Some(Removal::open(1, at(3)))
+    })
+    .await
+    .unwrap();
+    torngat_members::pin(&store, 2, &n2.spki()).await.unwrap();
+    shows(&roster, "member 2's pin", |m| {
+        m.by_id(2).is_some_and(|m| m.spki_sha256 == n2.spki())
+    })
+    .await;
+    let members = roster.members().unwrap();
+    assert_eq!(members.by_id(1), Some(&first));
+    assert!(members.by_id(2).is_some_and(|m| m.removed));
+    assert!(roster.with_formers().is_some(), "former addresses taken");
+    for call in [Call::Append, Call::Vote, Call::ReadIndex] {
+        assert_eq!(gate.admit(Some(&certs(&c, &c1)), call).unwrap().id, 1);
+    }
+    store.shutdown().await.unwrap();
+}
