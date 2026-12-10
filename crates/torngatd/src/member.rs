@@ -997,9 +997,9 @@ pub(crate) fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
 /// Makes this controller member's `node.json` give it the controller's role (member `id` of
 /// `cluster`), read and written back from disk under the section's lock, only when its role is an
 /// agent's, its section is that membership's, a controller's, and it holds the keys a leader needs
-/// (`keys_held`: the controller program's last report gives both key ids, which it reports only
-/// once both files are there, the CA certificate beside them its own CA's, the platform key
-/// readable: [`torngat_controller::key_files::held`]). Whether it wrote it. Its `controller`
+/// (`keys_held`: `keys_held` of the controller program's last report, at most 30 s old, which the
+/// program sets only once both files are there, the CA certificate beside them its own CA's, the
+/// platform key readable: [`torngat_controller::key_files::held`]; the program's word, D1). Whether it wrote it. Its `controller`
 /// address stays: its agent tries it after its own endpoint and its list.
 fn switch(data: &Path, id: NodeId, cluster: &str, keys_held: bool) -> Res<bool> {
     let _held = SECTION

@@ -1797,13 +1797,8 @@ async fn run(
     }
     let stopped = race_stop(
         async {
-            if !finished && supervisor.is_some() {
-                let _ = membership.await;
-            }
-            let _ = stop_serving.send(true);
-            if let Some(s) = serving {
-                let _ = s.await;
-            }
+            let membership = (!finished && supervisor.is_some()).then_some(membership);
+            membership_then_socket(membership, &stop_serving, serving).await;
             let program = async {
                 match &supervisor {
                     Some(s) => s.at_agent_stop().await,
@@ -1818,6 +1813,24 @@ async fn run(
     )
     .await;
     exit_now(stop_result(result, stopped))
+}
+
+/// The agent's stop, in order: the membership task (`membership`, when it still runs) ends first,
+/// so that a change of the program it was making (a restart, a wipe) is finished while the
+/// program can still ask the agent, then the socket stops serving (`stop_serving`) and its task
+/// (`serving`) ends.
+async fn membership_then_socket<M, S>(
+    membership: Option<tokio::task::JoinHandle<M>>,
+    stop_serving: &tokio::sync::watch::Sender<bool>,
+    serving: Option<tokio::task::JoinHandle<S>>,
+) {
+    if let Some(m) = membership {
+        let _ = m.await;
+    }
+    let _ = stop_serving.send(true);
+    if let Some(s) = serving {
+        let _ = s.await;
+    }
 }
 
 /// How the agent starts the controller program, and its socket: through systemd, the socket
@@ -3313,6 +3326,39 @@ mod tests {
 
     /// An older base image, without the controller's user: the agent runs on without a
     /// supervisor (the controller's unit fails alone), instead of the whole agent failing.
+    /// The stop order: the membership task ends before the socket stops serving (a restart or a
+    /// wipe of the program under way is finished while the program can still ask the agent).
+    #[tokio::test(start_paused = true)]
+    async fn the_membership_ends_before_the_socket_stops() {
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let membership = {
+            let ended = ended.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let (stop_serving, mut serving_stopped) = tokio::sync::watch::channel(false);
+        let serving = {
+            let ended = ended.clone();
+            tokio::spawn(async move {
+                let _ = serving_stopped.wait_for(|s| *s).await;
+                ended.load(std::sync::atomic::Ordering::SeqCst)
+            })
+        };
+        // The serving task's answer is read here, so it is not handed over.
+        membership_then_socket(
+            Some(membership),
+            &stop_serving,
+            None::<tokio::task::JoinHandle<()>>,
+        )
+        .await;
+        assert!(
+            serving.await.unwrap(),
+            "the socket stopped before the membership ended"
+        );
+    }
+
     #[test]
     fn without_the_controller_user_the_agent_runs_without_a_supervisor() {
         let without = "root:x:0:0:root:/root:/bin/bash\n";

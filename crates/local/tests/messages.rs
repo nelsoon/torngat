@@ -309,6 +309,14 @@ fn unknown_fields_and_kinds_are_refused() {
     assert!(Answer::decode(b'H', br#"{"protocol":1,"release":"r"}"#).is_err());
 }
 
+/// The form of a controller certificate request before `peer_csr` was required (local protocol
+/// v1 before #144 step 1, S1-6a, round 1), its exact bytes kept as a vector: refused.
+#[test]
+fn a_controller_certificate_without_peer_csr_is_refused_known_answer() {
+    let old = format!(r#"{{"csr":{CSR_JSON}}}"#);
+    assert!(Request::decode(b'C', old.as_bytes()).is_err());
+}
+
 #[test]
 fn values_of_the_wrong_form_are_refused() {
     let hello = |release: &str| {

@@ -269,7 +269,7 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     // to the test.)
     std::fs::remove_file(pki.join("api.key")).unwrap();
     let (api, api_tls, control) = (free(), free(), free());
-    let _agent = Running(
+    let mut agent = Running(
         Command::new(env!("CARGO_BIN_EXE_torngatd"))
             .args([
                 "run",
@@ -316,6 +316,10 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
         .read_to_string(&mut err)
         .unwrap();
     assert!(!status.success());
+    assert!(
+        agent.0.try_wait().unwrap().is_none(),
+        "the agent ended with the program"
+    );
     assert!(
         err.contains("pki/api.pem is there without pki/api.key"),
         "{err}"
