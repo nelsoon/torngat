@@ -215,6 +215,24 @@ settings_order() {
 }
 settings_order
 
+# One key set twice: the last value wins, so the order of its lines is a change of setting.
+same_key_order() {
+  local d=$T/sk r1 r2 f=$T/sk.gitconfig
+  rm -rf "$d" && mkdir "$d" && cd "$d" && g init -q -b main
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=$f
+  echo a >a.txt && g add -A && g commit -q -m one
+  printf '[core]\n\teol = crlf\n\teol = lf\n' >"$f"
+  "$S" save >/dev/null
+  r1=$(tr '\0' '\n' <target/ci-mtimes | sed -n 's/^inputs //p')
+  printf '[core]\n\teol = lf\n\teol = crlf\n' >"$f"
+  "$S" save >/dev/null
+  r2=$(tr '\0' '\n' <target/ci-mtimes | sed -n 's/^inputs //p')
+  unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM
+  [[ $r1 != "$r2" ]] && r=differ || r=same
+  report differ "$r" "one key set twice in two orders: another inputs hash"
+}
+same_key_order
+
 race() { # the checkout is older than the manifest (a main run saved between checkout and restore)
   checkout "$O" "$c2" "$T/cache1.tar"
   local now
@@ -384,7 +402,8 @@ mutant 'the settings left out of the inputs' inputs '/git config --get-regexp/d'
 mutant 'every setting printed, a token too' diagnostics 's/--show-origin --get-regexp "\$settings"/--show-origin --list/'
 mutant 'the parts not printed' diagnostics '/^  parts$/d'
 mutant 'the parts all hash the same file' diagnostics 's/<"\$tmp\/\$f"/<"$tmp\/inputs"/'
-mutant 'the settings not sorted' settings_order 's/ | sort >"\$tmp\/config"/ >"$tmp\/config"/'
+mutant 'the settings not sorted' settings_order 's/ | sort -s -k1,1 >"\$tmp\/config"/ >"$tmp\/config"/'
+mutant 'the lines of one key sorted too' same_key_order 's/sort -s -k1,1/sort/'
 mutant 'the inputs hash changed' known_hash 's/printf .\\0config\\0./printf "\\0config\\0\\n"/'
 mutant 'a retargeted symlink in a crate kept' link_cargo 's/if \[\[ \$saved != "\$inputs" \]\]; then/if false; then/'
 mutant 'deleted recorded paths not marked' run2 '/|| mark "\$p"; done$/d'

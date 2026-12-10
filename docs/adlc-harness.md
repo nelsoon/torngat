@@ -316,7 +316,7 @@ attributes file, `attr.tree`, `core.symlinks`, `lfs.*`) are not hashed; none is 
 `save` and `restore` print the hash of each of the three parts (the symlink and attribute records,
 `info/attributes`, the settings) and `git config --show-origin` of the settings in the list, so a
 log shows which part moved; no other key is printed (the checkout's token is in
-`http.*.extraheader`). The settings are hashed sorted (C locale), so the order a runner image writes
+`http.*.extraheader`). The settings are hashed sorted by key (C locale), the order within a key kept (the last wins), so the order a runner image writes
 `/etc/gitconfig` in is no change; the manifest format is unchanged. It never
 follows a symlink and never reads a commit date: a file
 changed by a commit dated before the cache is new all the same, and cargo compiles its crate and the
