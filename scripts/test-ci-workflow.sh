@@ -94,10 +94,8 @@ bad("one ci-mtimes.sh restore step and one ci-mtimes.sh save step, and no other 
     len(mr) == 1 and len(ms) == 1 and sum(bool(re.search(r"scripts/ci-mtimes\.sh", x)) for x in runs) == 2)
 if len(mr) == 1 and restore:
     i = mr[0]
-    cargo = [j for j, x in enumerate(runs) if re.search(r"\bcargo\b", x)]
     bad("mtimes restore: no condition (every run, pull requests included)", "if" not in steps[i])
-    bad("mtimes restore: after the cache restore", i > steps.index(restore[0]))
-    bad("mtimes restore: before every cargo step", bool(cargo) and i < min(cargo))
+    bad("mtimes restore: the step right after the cache restore (before any cargo step)", i == steps.index(restore[0]) + 1)
 if len(ms) == 1 and save:
     i = ms[0]
     bad("mtimes save: the step right before the cache save", i + 1 == steps.index(save[0]))
@@ -166,8 +164,9 @@ mr_line='^      - run: scripts\/ci-mtimes.sh restore$'
 ms_if="^      - if: (github.event_name == 'push' || "
 mutant 'the mtimes restore removed' 'one ci-mtimes.sh restore step' "/${mr_line}/d"
 mutant 'the mtimes restore on main only' 'mtimes restore: no condition' "s/${mr_line}/      - if: github.ref == 'refs\/heads\/main'\n        run: scripts\/ci-mtimes.sh restore/"
-mutant 'the mtimes restore before the cache restore' 'mtimes restore: after the cache restore' "/${mr_line}/d; s/^      - uses: actions\/cache\/restore@/      - run: scripts\/ci-mtimes.sh restore\n&/"
-mutant 'the mtimes restore after the first clippy' 'mtimes restore: before every cargo step' "/${mr_line}/d; s/^      - run: cargo clippy --workspace .*/&\n      - run: scripts\/ci-mtimes.sh restore/"
+mutant 'the mtimes restore before the cache restore' 'mtimes restore: the step right after the cache restore' "/${mr_line}/d; s/^      - uses: actions\/cache\/restore@/      - run: scripts\/ci-mtimes.sh restore\n&/"
+mutant 'the mtimes restore after the first clippy' 'mtimes restore: the step right after the cache restore' "/${mr_line}/d; s/^      - run: cargo clippy --workspace .*/&\n      - run: scripts\/ci-mtimes.sh restore/"
+mutant 'the mtimes restore after a script step' 'mtimes restore: the step right after the cache restore' "/${mr_line}/d; s/^      - run: scripts\/test-push-guard.sh\$/&\n      - run: scripts\/ci-mtimes.sh restore/"
 mutant '|| true on the mtimes restore' 'no `|| true`' "s/${mr_line}/      - run: scripts\/ci-mtimes.sh restore || true/"
 mutant 'the mtimes restore continues on error' 'no step before the save continues on error' "s/${mr_line}/&\n        continue-on-error: true/"
 mutant 'the manifest save removed' 'one ci-mtimes.sh restore step and one ci-mtimes.sh save step' "/${ms_if}/,+1d"

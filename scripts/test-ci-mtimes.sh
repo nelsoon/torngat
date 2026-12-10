@@ -24,7 +24,7 @@ mt() { command find "./$1" -maxdepth 0 -printf '%T@'; } # mtime as find prints i
 ns() { local t s f; t=$(mt "$1"); s=${t%.*} f=${t#*.}000000000; echo $((10#$s * 1000000000 + 10#${f:0:9})); }
 checkout() { # checkout REPO REF [TAR]: a fresh clone at $W, and TAR's target/ put back
   cd "$T" && rm -rf "$W"
-  g clone -q "$1" "$W"
+  g clone -q --no-checkout "$1" "$W"
   g -C "$W" checkout -q "$2"
   [ -z "${3:-}" ] || tar -C "$W" -xf "$3"
   cd "$W"
@@ -40,15 +40,22 @@ O=$T/o
 mkdir -p "$O" && cd "$O" && g init -q -b main
 mkdir -p dir/sub keep/deep gone add
 for f in a.txt 'sp ace.txt' nön.txt $'new\nline.txt' ./-dash.txt dir/b.txt dir/sub/c.txt keep/d.txt \
-  keep/deep/e.txt gone/e.txt gone/f.txt add/x.txt moved.txt dirty.txt deleted.txt exec.sh; do
+  keep/deep/e.txt gone/e.txt gone/f.txt add/x.txt moved.txt dirty.txt deleted.txt exec.sh run.sh \
+  $'tab\there.txt'; do
   printf '%s\n' "$f" >"$f"
 done
-chmod 755 exec.sh
+chmod 755 exec.sh run.sh
 ln -s a.txt link && ln -s a.txt link2
-g add -A && g commit -q -m one
+g add -A && g update-index --add --cacheinfo "160000,$(printf '%040d' 1),sub" && g commit -q -m one
 c1=$(g rev-parse HEAD)
+# Commits that change how unchanged blobs reach cargo: every path must be new.
+commit() { g checkout -q -B "$1" "$c1" && eval "$2" && g add -A 2>/dev/null && g commit -q -m "$1" && g rev-parse HEAD; }
+c_link=$(commit link 'ln -sfn dir/b.txt link2')
+c_newlink=$(commit newlink 'ln -s keep/d.txt link3')
+c_attr=$(commit attr 'echo "*.txt text eol=crlf" >.gitattributes')
+g checkout -q main
 # The second commit is dated 2001: before any cache. A change it makes must still count as new.
-echo changed >dir/b.txt && chmod 644 exec.sh && ln -sfn dir/b.txt link2 && g rm -q gone/e.txt
+echo changed >dir/b.txt && chmod 644 exec.sh && g rm -q gone/e.txt
 echo y >add/y.txt && g mv moved.txt renamed.txt && mkdir new && echo n >new/n.txt
 g add -A && GIT_AUTHOR_DATE=@1000000000 GIT_COMMITTER_DATE=@1000000000 g commit -q -m two
 c2=$(g rev-parse HEAD)
@@ -66,10 +73,12 @@ report "$before" "$(snap)" "save: nothing outside target/ changed"
 report "$index" "$(cksum <.git/index)" "save: the git index is not written"
 [ -s target/ci-mtimes ] && r=written || r=missing
 report written "$r" "save: the manifest is in target/"
+tr '\0' '\n' <target/ci-mtimes | grep -q $'\tsub$' && r=recorded || r=absent
+report absent "$r" "save: a submodule entry is not recorded"
 keep "$T/cache1.tar"
 declare -A R=()
-unchanged=(a.txt 'sp ace.txt' nön.txt $'new\nline.txt' -dash.txt link dir/sub dir/sub/c.txt keep keep/d.txt
-  keep/deep keep/deep/e.txt gone/f.txt add/x.txt)
+unchanged=(a.txt 'sp ace.txt' nön.txt $'new\nline.txt' $'tab\there.txt' -dash.txt link link2 run.sh dir/sub
+  dir/sub/c.txt keep keep/d.txt keep/deep keep/deep/e.txt gone/f.txt add/x.txt)
 for p in "${unchanged[@]}" dir/b.txt; do R[$p]=$(mt "$p"); done
 S1=$(stamp)
 
@@ -80,7 +89,7 @@ run2() { # a pull request on c2, with the worktree changed after the checkout
   u=$(mt untracked.txt) index=$(cksum <.git/index)
   report 0 "$(restore)" "run 2: restore ends well"
   for p in "${unchanged[@]}"; do report "${R[$p]}" "$(mt "$p")" "unchanged, recorded mtime back: $(printf %q "$p")"; done
-  for p in dir/b.txt exec.sh link2 renamed.txt new new/n.txt add add/y.txt gone dir dirty.txt; do
+  for p in dir/b.txt exec.sh renamed.txt new new/n.txt add add/y.txt gone dir dirty.txt sub; do
     (($(ns "$p") > S1)) && r=new || r="$(mt "$p")"
     report new "$r" "not restored, set after the manifest's time: $p"
   done
@@ -94,6 +103,31 @@ run2
 report older "$r" "the setup: commit two is dated before the manifest"
 [ "${R[dir/b.txt]}" != "$(mt dir/b.txt)" ] && r=new || r=old
 report new "$r" "changed by a commit dated before the cache: not the recorded mtime"
+
+all_new() { # all_new LABEL REF [SETUP]: after the restore no tracked path keeps its recorded mtime
+  checkout "$O" "$2" "$T/cache1.tar"
+  eval "${3:-}"
+  report 0 "$(restore)" "$1: restore ends well"
+  local p r=new
+  for p in a.txt keep/d.txt keep link; do (($(ns "$p") > S1)) || r="$p kept $(mt "$p")"; done
+  report new "$r" "$1: every path is new"
+}
+inputs() {
+  all_new "a symlink retargeted" "$c_link"
+  all_new "a symlink added" "$c_newlink"
+  all_new ".gitattributes added" "$c_attr"
+  [[ $(od -c a.txt) == *'\r'* ]] && r=crlf || r=lf
+  report crlf "$r" "the setup: with .gitattributes the unchanged blob is checked out with CRLF"
+  all_new "info/attributes written" "$c1" 'echo "*.txt text eol=crlf" >.git/info/attributes'
+  all_new "core.autocrlf set" "$c1" 'g config core.autocrlf true'
+  all_new "core.eol set" "$c1" 'g config core.eol crlf'
+  all_new "a filter set" "$c1" 'g config filter.x.clean cat'
+  checkout "$O" "$c1" "$T/cache1.tar"
+  g config user.name other
+  report 0 "$(restore)" "another setting: restore ends well"
+  report "${R[a.txt]}" "$(mt a.txt)" "another setting: unchanged files keep their mtime"
+}
+inputs
 
 race() { # the checkout is older than the manifest (a main run saved between checkout and restore)
   checkout "$O" "$c2" "$T/cache1.tar"
@@ -115,8 +149,8 @@ roundtrip() { # main saves after a restore; the next run of the same commit keep
   b=$(mt dir/b.txt)
   checkout "$O" "$c2" "$T/cache2.tar"
   report 0 "$(restore)" "round trip: restore ends well"
-  grep -q ' 0 are new or changed' "$T/out" && r=none || r=$(cat "$T/out")
-  report none "$r" "round trip: nothing new on the same commit"
+  grep -q ' 1 are new or changed' "$T/out" && r=none || r=$(cat "$T/out")
+  report none "$r" "round trip: nothing new on the same commit but the submodule entry, never recorded"
   report "$b" "$(mt dir/b.txt)" "round trip: a changed file keeps the mtime of the run that saw it first"
   report "${R[keep/d.txt]}" "$(mt keep/d.txt)" "round trip: an older file keeps its first mtime"
 }
@@ -136,16 +170,28 @@ manifests() { # a manifest it cannot trust: nothing changed
 no manifest|rm target/ci-mtimes
 a directory in its place|rm target/ci-mtimes && mkdir target/ci-mtimes
 an empty manifest|: >target/ci-mtimes
-another format version|sed -z -i 's/^torngat-ci-mtimes 1$/torngat-ci-mtimes 2/' target/ci-mtimes
+another format version|sed -z -i 's/^torngat-ci-mtimes 2$/torngat-ci-mtimes 3/' target/ci-mtimes
+the first format version|sed -z -i 's/^torngat-ci-mtimes 2$/torngat-ci-mtimes 1/' target/ci-mtimes
 a damaged mtime|sed -z -i 's/^\(100644 [0-9a-f]*\) [0-9.]*\t/\1 x\t/' target/ci-mtimes
 an unknown mode|sed -z -i 's/^100644 /100600 /' target/ci-mtimes
 a record without a path|printf '100644 %040d 1.5\0' 0 >>target/ci-mtimes
 a path twice|tr '\0' '\n' <target/ci-mtimes | grep -m1 $'\ta.txt$' | tr '\n' '\0' >>target/ci-mtimes
 a cut manifest|truncate -s -3 target/ci-mtimes
 no written line|sed -z -i '/^written /d' target/ci-mtimes
+no inputs line|sed -z -i '/^inputs /d' target/ci-mtimes
 CASES
 }
 manifests
+
+missing_dir() { # save, with a tracked directory missing on disk: left out, no failure
+  checkout "$O" "$c2" "$T/cache1.tar"
+  rm -r keep
+  "$S" save >"$T/out" 2>&1 && r=0 || r=$?
+  report 0 "$r" "save with a tracked directory deleted: ends well"
+  tr '\0' '\n' <target/ci-mtimes | grep -q $'\tkeep$' && r=recorded || r=absent
+  report absent "$r" "save with a tracked directory deleted: it is not recorded"
+}
+missing_dir
 
 clock() { # the clock is not later than the manifest's time: target/ removed, nothing else changed
   checkout "$O" "$c2" "$T/cache1.tar"
@@ -163,14 +209,16 @@ clock
 C=$T/c
 mkdir -p "$C" && cd "$C" && g init -q -b main
 cp "$root/rust-toolchain.toml" .
-printf '[workspace]\nresolver = "3"\nmembers = ["base", "mid", "app", "other", "gen"]\n' >Cargo.toml
+printf '[workspace]\nresolver = "3"\nmembers = ["base", "mid", "app", "other", "gen", "inc"]\n' >Cargo.toml
 crate() { # crate NAME KIND [DEP]
   mkdir -p "$1/src"
   printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2024"\n[dependencies]\n' "$1" >"$1/Cargo.toml"
   [ -z "${3:-}" ] || printf '%s = { path = "../%s" }\n' "$3" "$3" >>"$1/Cargo.toml"
   if [ "$2" = bin ]; then echo 'fn main() { mid::m(); }' >"$1/src/main.rs"; else echo "pub fn ${1:0:1}() {}" >"$1/src/lib.rs"; fi
 }
-crate base lib && crate mid lib base && crate app bin mid && crate other lib && crate gen lib
+crate base lib && crate mid lib base && crate app bin mid && crate other lib && crate gen lib && crate inc lib
+echo 'pub const D: &str = include_str!("../data.txt");' >inc/src/lib.rs
+echo a >inc/a.txt && echo b >inc/b.txt && ln -s a.txt inc/data.txt
 echo 'pub fn m() { base::b() }' >mid/src/lib.rs
 mkdir -p gen/data && echo one >gen/data/one.txt && echo two >gen/data/two.txt
 echo 'fn main() { println!("cargo::rerun-if-changed=data"); }' >gen/build.rs
@@ -187,10 +235,11 @@ k_base=$(branch base "$now" 'echo "pub fn b2() {}" >>base/src/lib.rs')
 k_old=$(branch old "$month_ago" 'echo "pub fn b3() {}" >>base/src/lib.rs')
 k_add=$(branch add "$now" 'echo three >gen/data/three.txt')
 k_rm=$(branch rm "$now" 'g rm -q gen/data/two.txt')
+k_link=$(branch link "$now" 'ln -sfn b.txt inc/data.txt')
 built() { cargo build --offline --workspace 2>&1 | sed -n 's/^ *Compiling \([a-z]*\) .*/\1/p' | sort | tr '\n' ' '; }
 
 checkout "$C" "$k1"
-report "app base gen mid other " "$(built)" "cargo: the first run compiles every crate"
+report "app base gen inc mid other " "$(built)" "cargo: the first run compiles every crate"
 "$S" save >/dev/null
 keep "$T/cargo.tar"
 K1=$(stamp)
@@ -206,13 +255,17 @@ compiled "app base mid " "$k_base" "a crate below others changed: it and the cra
 compiled "app base mid " "$k_old" "changed by a commit dated a month before the cache: compiled"
 compiled "gen " "$k_add" "a file added to a directory a build script watches: that crate"
 compiled "gen " "$k_rm" "a file removed from a directory a build script watches: that crate"
-compiled "app base gen mid other " "$k1" "manifest removed: every crate compiled, the build passes" 'rm target/ci-mtimes'
-compiled "app base gen mid other " "$k1" "manifest damaged: every crate compiled, the build passes" 'truncate -s -3 target/ci-mtimes'
+link_cargo() {
+  compiled "app base gen inc mid other " "$k_link" "an included symlink retargeted to an unchanged file: every crate"
+}
+link_cargo
+compiled "app base gen inc mid other " "$k1" "manifest removed: every crate compiled, the build passes" 'rm target/ci-mtimes'
+compiled "app base gen inc mid other " "$k1" "manifest damaged: every crate compiled, the build passes" 'truncate -s -3 target/ci-mtimes'
 (($(g -C "$C" log -1 --format=%ct "$k_old") * 1000000000 < K1)) && r=older || r=newer
 report older "$r" "cargo: the setup: the back-dated commit is older than the manifest"
 # Controls: what the script prevents is real here.
 checkout "$C" "$k1" "$T/cargo.tar"
-report "app base gen mid other " "$(built)" "control: without the script, a fresh checkout compiles every crate"
+report "app base gen inc mid other " "$(built)" "control: without the script, a fresh checkout compiles every crate"
 checkout "$C" "$k_old" "$T/cargo.tar"
 "$S" restore >/dev/null && touch -d "$month_ago" base/src/lib.rs
 report "" "$(built)" "control: mtimes from commit dates keep main's stale object (the unsafe option)"
@@ -237,6 +290,15 @@ mutant 'every directory restored' run2 's/ && -z \${moved\[\$p\]+x}//'
 mutant 'symlinks followed' run2 's/touch -c -h -d/touch -c -d/'
 mutant 'deleted files made again' run2 's/|| touch -c -h -- "\${fresh/|| touch -h -- "${fresh/'
 mutant 'changed paths left at their checkout time' race '/|| touch -c -h -- "\${fresh/d'
+mutant 'the inputs not compared' inputs 's/if \[\[ \$saved != "\$inputs" \]\]; then/if false; then/'
+mutant 'symlinks left out of the inputs' inputs 's/\[\[ \$mode != 120000 \&\& /[[ /'
+mutant '.gitattributes left out of the inputs' inputs 's/ \&\& \$p != \.gitattributes \&\& \$p != \*\/\.gitattributes//'
+mutant 'info/attributes left out of the inputs' inputs '/|| cat -- "\$attributes"/d'
+mutant 'the settings left out of the inputs' inputs '/git config --get-regexp/d'
+mutant 'a retargeted symlink in a crate kept' link_cargo 's/if \[\[ \$saved != "\$inputs" \]\]; then/if false; then/'
+mutant 'deleted recorded paths not marked' run2 '/|| mark "\$p"; done$/d'
+mutant 'an unchanged executable not restored' run2 's/=~ ^(100644|100755|120000)\$ /=~ ^(100644|120000)$ /'
+mutant 'a directory missing on disk recorded anyway' missing_dir 's/do \[\[ -z \${mt\[\$p\]-} \]\] || printf .dir/do printf \x27dir/'
 mutant 'no clock guard' clock 's/if ((now <= 10#\$stamp)); then/if false; then/'
 mutant 'the format version not checked' manifests 's/\[\[ \$r == "\$version" \]\] ||/true ||/'
 mutant 'a damaged record skipped' manifests 's/^      unusable "damaged manifest"; return 0$/      continue/'
