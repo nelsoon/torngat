@@ -253,8 +253,11 @@ the weekly one; only a run on `main` saves. A pull request reads the cache and w
 nothing a pull request built is read by another run. The `save` step is the last step of the job:
 a run whose job failed saves nothing, and it has no `always()`. The key is
 `v2-<runner OS>-<architecture>-<hash of the system package versions>-<hash of the toolchain>-<hash
-of every Cargo.lock>-<commit>`. The system packages are the ones the build compiles or links with
-(`libtss2-dev`, `gcc`, `g++`, `libc6-dev`, `binutils`, `cmake`, `make`, `pkg-config`: the
+of every Cargo.lock>-<commit>`; the lock hash is taken in an early step, before `target/` is
+restored, and used by the restore and the save alike. The system packages are the ones the build compiles or links with
+(`libtss2-dev`, the compiler packages `gcc-N`, `g++-N`, `libstdc++-N-dev` and `libgcc-N-dev` that
+the `gcc` and `g++` metapackages point to, `libc6-dev`, `binutils`, `cmake`, `make`,
+`pkg-config`: the
 `-sys` crates of `Cargo.lock` are `tss-esapi-sys` and `aws-lc-sys`); their versions are read after
 they are installed. The toolchain hash is the `cachekey` output of `dtolnay/rust-toolchain`, so
 the key follows the `toolchain:` input. The runner image's own version is not in the key and the
@@ -265,7 +268,9 @@ commit is in the key so that every run on `main` saves its own entry; a restore 
 entry by prefix. A pull request falls back to the newest entry of any lock file; `main` only to
 an entry of its own lock file, so it builds cold once after a lock change and saves a clean entry
 instead of one grown on an older one. On Mondays a scheduled run builds `main` without restoring
-anything and saves, so a failure the cache was hiding, and any growth, show within a week. The
+anything and saves under a name of its own (`cold-<run id>` in place of the commit), so its entry
+is new and the newest by prefix, and the next restore starts from it. A failure the cache was hiding, and any growth, show within
+a week. The
 software TPM's test state (`target/swtpm-*`) and incremental build data (switched off with
 `CARGO_INCREMENTAL=0`, and excluded from the cache as well) are not cached. The step before the
 save prints the sizes of what is cached. GitHub evicts the oldest entries when the repository's
