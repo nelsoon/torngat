@@ -219,6 +219,12 @@ impl Current {
             && (held.at.is_some_and(|at| at >= since) || since.elapsed() >= self.0.grace)
     }
 
+    /// Whether the last confirmation said definitely that this replica does not lead (another
+    /// leader, Raft stopped): until one succeeds again, whatever its Raft state still says.
+    pub fn told_not_leader(&self) -> bool {
+        self.held().lost
+    }
+
     /// Records the outcome of a confirmation started at `at`: what it was a moment before (the
     /// last confirmation grown old included) and what it is now. A confirmation keeps the latest
     /// start recorded: today one task records them, one after the other, but a second recorder (a

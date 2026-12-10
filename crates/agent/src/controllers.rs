@@ -16,7 +16,13 @@
 //!   file); a round follows at most as many hints as it had candidates. A hinted controller that
 //!   served a complete comparison becomes the last controller, in memory only, as any other
 //!   would. A session that was served and then refused with a hint (the leader moved) starts the
-//!   next round with the hint, at once.
+//!   next round with the hint, at once. A hinted leader that cannot serve yet (`UNAVAILABLE` with
+//!   a retry hint: its index is not ready just after it took over) is dialed again before the
+//!   round goes on, at 0.5 s doubling, each wait spread at random over the upper half of its
+//!   step, within its retry hint and at most [`HINTED_RETRY_MAX`] for each time it is followed;
+//!   a hint named again right after keeps its wait ([`Round::retry_hinted`]). Not covered: a
+//!   round told A, then B, then A again starts A's wait over (at most one wait per hint followed,
+//!   so bounded by the round's candidates).
 //! - **The fence** (`<data>/sync-fence.json`, [`Fence`]): the store history and the highest
 //!   revision the node acted on in it. A comparison of that history made at a lower revision (a
 //!   leader deposed but not yet told, which the node meets after a restart) is refused: the node
@@ -28,7 +34,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use torngat_proto::leader::{LEADER, LEADER_ADDRESS, NOT_LEADER};
+use torngat_proto::leader::{LEADER, LEADER_ADDRESS, NOT_LEADER, RETRY_AFTER};
 
 /// The list's file, in the node's data directory.
 pub const LIST_FILE: &str = "controllers.json";
@@ -152,12 +158,31 @@ pub fn start_of(name: &str, n: usize) -> usize {
     (h % n as u64) as usize
 }
 
+/// The first wait before a hinted leader that is not ready yet is dialed again, before its spread;
+/// each next one is twice the last ([`Round::retry_hinted`]).
+pub const HINTED_FIRST_WAIT: Duration = Duration::from_millis(500);
+
+/// The longest a round keeps dialing a hinted leader that is not ready yet, whatever its retry
+/// hint says.
+pub const HINTED_RETRY_MAX: Duration = Duration::from_secs(10);
+
 /// The candidates of one round, in order, and the hints it may still follow.
 #[derive(Debug, Clone)]
 pub struct Round {
     queue: VecDeque<String>,
     /// Hints it may still follow.
     hints: usize,
+    /// The hint followed last, and its retries while it is not ready yet.
+    hinted: Option<Hinted>,
+}
+
+#[derive(Debug, Clone)]
+struct Hinted {
+    addr: String,
+    /// Dialed again until then: set at its first answer that it is not ready.
+    until: Option<Instant>,
+    /// The wait before it is dialed again next, before its spread.
+    wait: Duration,
 }
 
 impl Round {
@@ -194,17 +219,63 @@ impl Round {
         Self {
             hints: queue.len(),
             queue,
+            hinted: None,
         }
     }
 
-    /// Dials `hint` next, at once, if the round may still follow a hint. Whether it will.
+    /// Dials `hint` next, at once, if the round may still follow a hint. Whether it will. The hint
+    /// held last, followed again, keeps its waits ([`Round::retry_hinted`]); another hint replaces
+    /// them, so A, then B, then A again starts A's over.
     pub fn follow(&mut self, hint: SocketAddr) -> bool {
         if self.hints == 0 {
             return false;
         }
         self.hints -= 1;
-        self.queue.push_front(hint.to_string());
+        let addr = hint.to_string();
+        self.queue.push_front(addr.clone());
+        if self.hinted.as_ref().is_none_or(|h| h.addr != addr) {
+            self.hinted = Some(Hinted {
+                addr,
+                until: None,
+                wait: HINTED_FIRST_WAIT,
+            });
+        }
         true
+    }
+
+    /// After `addr` gave no session, with `status`, at `now`: if `addr` is the hint followed last
+    /// and says that it cannot serve yet (`UNAVAILABLE` with a retry hint, not the refusal of a
+    /// controller that does not lead: a leader whose index is not ready just after it took over),
+    /// it is dialed again next, after the wait returned. The waits start at [`HINTED_FIRST_WAIT`]
+    /// and double, each spread by `random` over its upper half (`[w/2, w)`, as
+    /// [`crate::backoff::phase`]: nodes a leader change sent to one controller do not all dial it
+    /// again at once), within its retry hint from its first such answer, at most
+    /// [`HINTED_RETRY_MAX`]; then (`None`) the round goes on, as for any other answer.
+    pub fn retry_hinted(
+        &mut self,
+        addr: &str,
+        status: &tonic::Status,
+        now: Instant,
+        random: u64,
+    ) -> Option<Duration> {
+        let h = self.hinted.as_mut().filter(|h| h.addr == addr)?;
+        let md = status.metadata();
+        if status.code() != tonic::Code::Unavailable || md.get(NOT_LEADER).is_some() {
+            return None;
+        }
+        let hint = md
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .map(Duration::from_millis)?;
+        let until = *h.until.get_or_insert(now + hint.min(HINTED_RETRY_MAX));
+        let half = h.wait / 2;
+        let wait = half + crate::backoff::phase(h.wait - half, random);
+        if now + wait > until {
+            return None;
+        }
+        h.wait = h.wait.saturating_mul(2);
+        self.queue.push_front(h.addr.clone());
+        Some(wait)
     }
 }
 
