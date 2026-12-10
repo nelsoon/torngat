@@ -5,7 +5,7 @@
 # checksum fails, and one on a private address is never fetched. An instance boots Debian from a boot
 # disk made from the image, and its kernel sees a disk added and grown while it runs.
 #
-#   SSH_KEY=KEY image/test/images.sh IMAGE
+#   SSH_KEY=KEY CERT=FILE image/test/images.sh IMAGE
 #
 # Same host and environment as instances.sh, with internet access. With DRIVER=zfs (an image built
 # with --zfs), the pool is a ZFS pool instead of an LVM volume group.

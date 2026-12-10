@@ -1,6 +1,11 @@
-# Helpers for the tests that boot the image without Secure Boot and use the API: a single node,
-# set up with `torngatd init`. Sourced, not run; needs img, SSH_KEY and NAME (for the work directory)
-# set, and `qemu_args` for more QEMU arguments.
+# Helpers for the tests that boot the image with Secure Boot and use the API: a single node, set up
+# with `torngatd init`. Sourced, not run; needs img, SSH_KEY and NAME (for the work directory) set,
+# and `qemu_args` for more QEMU arguments.
+#
+# Secure Boot is on because `torngatd init` checks the boot event log (boot proof), which it cannot
+# do for a VM without it. The firmware trusts only CERT, the certificate the image is signed with
+# (dev-signing.crt for a --dev image; required, image/keys is readable by root only). A caller that
+# sets SECURE_BOOT_VARS to a variable store of its own does not need CERT.
 #
 # The administrator's key is made on this machine (admin_key, console.sh), in the work directory;
 # the guest gets its fingerprint only. The API is TLS only: curl checks it as api.torngat (which
@@ -61,10 +66,16 @@ until_true() { # WHAT SECONDS COMMAND...
 }
 
 ssh_up() { guest true 2>/dev/null; }
-# Starts the VM (REUSE=1: again, on its disk as it is) and waits for SSH.
+# Starts the VM with Secure Boot (REUSE=1: again, on its disk as it is) and waits for SSH.
 start_node() { # [REUSE]
   [ -z "$boot_pid" ] || no_ordering_cycle "$work/serial.log" # of the boot before, which QEMU writes over
   rm -f "$work/qemu.pid"
+  if [ -z "${SECURE_BOOT_VARS:-}" ]; then
+    [ -n "${CERT:-}" ] || fail "set CERT to the certificate the image is signed with (dev-signing.crt for a --dev image)"
+    [ -r "$CERT" ] || fail "CERT: cannot read $CERT"
+    only_trusts "$CERT" "$work/sb-vars.fd"
+    export SECURE_BOOT_VARS=$work/sb-vars.fd # kept for the REUSE boots
+  fi
   REUSE=${1:-} SERIAL="$work/serial.log" SSH_PORT=$ssh_port "$here/../boot.sh" "$img" "$work" -- \
     -pidfile "$work/qemu.pid" "${qemu_args[@]}" >>"$work/boot.log" 2>&1 &
   boot_pid=$!
