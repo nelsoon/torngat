@@ -411,28 +411,49 @@ fn confirms(w: &Watch, id: NodeId, votes: bool) -> bool {
     }
 }
 
+/// How a controller that answers `left` writes its node's leave first.
+pub(crate) enum Leave {
+    /// In `node.json` of the node's state directory, by this process (tests of one process).
+    #[cfg(test)]
+    Node(PathBuf),
+    /// Through the agent (#144 step 1, S1-6): the controller program reports `left` for member
+    /// `id`, and the agent writes `node.json` before it answers the report.
+    Agent(Arc<crate::program::Agent>, crate::program::Reports, NodeId),
+}
+
 /// A controller's answer to the meeting rule's call ([`OldVoter::meeting`]).
 pub(crate) struct OldVoter {
     watch: Arc<Watch>,
-    data: PathBuf,
+    leave: Leave,
     timing: Timing,
-    /// Set once it answered `left`: told to its run, which ends (`torngatd` restarts as a plain
-    /// node, wiped at its start).
+    /// Set once it answered `left`: told to its run, which ends (the agent then stops the
+    /// controller program and empties its directory).
     left: tokio::sync::watch::Sender<bool>,
     /// One answer at a time.
     answering: tokio::sync::Mutex<()>,
 }
 
 impl OldVoter {
+    /// [`OldVoter::with`] whose leave is written in `node.json` in `data` (tests of one process).
+    #[cfg(test)]
     pub(crate) fn new(
         watch: Arc<Watch>,
         data: PathBuf,
         timing: Timing,
         left: tokio::sync::watch::Sender<bool>,
     ) -> Arc<Self> {
+        Self::with(watch, Leave::Node(data), timing, left)
+    }
+
+    pub(crate) fn with(
+        watch: Arc<Watch>,
+        leave: Leave,
+        timing: Timing,
+        left: tokio::sync::watch::Sender<bool>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             watch,
-            data,
+            leave,
             timing,
             left,
             answering: tokio::sync::Mutex::new(()),
@@ -460,7 +481,12 @@ impl OldVoter {
             f.at = self.watch.recorded(f.id);
         }
         if answer == Answer::Left {
-            match member::leave_as_controller(&self.data) {
+            let written = match &self.leave {
+                #[cfg(test)]
+                Leave::Node(data) => member::leave_as_controller(data, None),
+                Leave::Agent(agent, reports, id) => reports.left(agent, *id).await,
+            };
+            match written {
                 Ok(()) => {
                     let _ = self.left.send(true);
                 }

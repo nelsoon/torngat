@@ -44,17 +44,20 @@ enum Step {
     Done,
 }
 
-/// The loop of the module's documentation, for ever (the standby that runs it stops it).
+/// The loop of the module's documentation, for ever (the standby that runs it stops it). The
+/// controller program asks its controller certificate through the node's agent (`agent`) and
+/// reports the ids of the keys it holds to it (`reports`).
 pub(crate) async fn run(
     data: PathBuf,
-    agent: torngat_agent::AgentConfig,
+    agent: Arc<crate::program::Agent>,
     wired: Arc<torngat_peer::Wired>,
+    reports: crate::program::Reports,
 ) {
     let mut wait = FIRST_WAIT;
     let mut last: Option<String> = None;
     let mut known = None;
     loop {
-        let pause = match attempt(&data, &agent, &wired, &mut known).await {
+        let pause = match attempt(&data, &agent, &wired, &reports, &mut known).await {
             Ok(Step::Done) => {
                 wait = FIRST_WAIT;
                 last = None;
@@ -86,15 +89,16 @@ pub(crate) async fn run(
 /// empty, the store's platform key id read.
 async fn attempt(
     data: &Path,
-    agent: &torngat_agent::AgentConfig,
+    agent: &crate::program::Agent,
     wired: &torngat_peer::Wired,
+    reports: &crate::program::Reports,
     known: &mut Option<torngat_api::node::ControllerKeys>,
 ) -> Res<Step> {
     use torngat_controller::key_files as keys;
-    let ca_pem = std::str::from_utf8(&agent.ca_pem)?;
+    let ca_pem = agent.ca_pem();
     if known.is_none() {
         *known = held_at_start(data, ca_pem)?;
-        torngat_agent::inventory::set_controller_keys(known.clone());
+        reports.controller_keys(known.clone());
     }
     if !torngat_peer::knows_voters(&wired.store).await? {
         return Ok(Step::NoData);
@@ -108,7 +112,7 @@ async fn attempt(
         let ids = keys::install(data, ca_pem, &secrets, &id)?;
         tracing::warn!(ca_sha256 = %ids.ca_sha256, platform_key_id = %ids.platform_key_id,
             "controller member: holds the cluster CA's key and the platform key");
-        torngat_agent::inventory::set_controller_keys(Some(ids.clone()));
+        reports.controller_keys(Some(ids.clone()));
         *known = Some(ids);
     }
     Ok(Step::Done)
@@ -138,8 +142,9 @@ async fn platform_key_id(wired: &torngat_peer::Wired) -> Res<String> {
 }
 
 /// Its controller certificate, kept in the member directory: asked for (with a CSR for its key,
-/// made once and kept) when there is none, or once two thirds of its life have passed.
-async fn certificate(data: &Path, agent: &torngat_agent::AgentConfig) -> Res<()> {
+/// made once and kept) through the agent when there is none, or once two thirds of its life have
+/// passed.
+async fn certificate(data: &Path, agent: &crate::program::Agent) -> Res<()> {
     let dir = data.join("member");
     let chain = dir.join(CERT_CHAIN);
     if let Ok(pem) = std::fs::read(&chain)
@@ -153,19 +158,17 @@ async fn certificate(data: &Path, agent: &torngat_agent::AgentConfig) -> Res<()>
     let ours = torngat_pki::ca::csr_spki_sha256(&csr)?;
     // The call issues a peer certificate too, for the member key (the one pinned): not kept here.
     let peer_csr = crate::member_key::MemberKey::load(data)?.csr()?;
-    let answer = torngat_agent::member_certificates_with(agent, peer_csr, csr).await?;
-    if answer.controller_chain_pem.is_empty() {
-        return Err("the controller gave no controller certificate (an earlier release)".into());
-    }
+    let chain_pem = agent.controller_certificate(&csr, &peer_csr).await?;
     // Ours: for this key.
-    let leaf = torngat_pki::pem_certs(answer.controller_chain_pem.as_bytes())?
+    let leaf = torngat_pki::pem_certs(chain_pem.as_bytes())?
         .into_iter()
         .next()
         .ok_or("an empty controller certificate chain")?;
     if !torngat_pki::digest_eq(&torngat_pki::spki_sha256(&leaf)?, &ours) {
         return Err("the controller certificate is not for this node's controller key".into());
     }
-    crate::replace_private(&chain, answer.controller_chain_pem.as_bytes())?;
+    crate::replace_private(&chain, chain_pem.as_bytes())?;
+
     tracing::info!("controller member: controller certificate written");
     Ok(())
 }

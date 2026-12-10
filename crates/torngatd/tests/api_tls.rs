@@ -24,14 +24,22 @@ struct Running(Child);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        common::stop(&mut self.0);
     }
 }
 
 fn run(data: &Path, api: &str, api_tls: &str) -> Child {
     Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(["run", "--api", api, "--control", &free(), "--join", &free()])
+        .args([
+            "run",
+            "--controller-child",
+            "--api",
+            api,
+            "--control",
+            &free(),
+            "--join",
+            &free(),
+        ])
         .args(["--api-tls", api_tls, "--data"])
         .arg(data)
         .stdout(Stdio::null())
@@ -138,7 +146,7 @@ fn init_takes_a_key_fingerprint_and_writes_no_secret() {
         said.contains(&format!("Admin key:   {} (admin)", KEY.1)),
         "{said}"
     );
-    let ca = std::fs::read(a.join("pki/ca.pem")).unwrap();
+    let ca = std::fs::read(common::ctl(&a).join("pki/ca.pem")).unwrap();
     let ca_der = torngat_pki::pem_certs(&ca).unwrap().remove(0);
     let ca_line = said
         .lines()
@@ -208,7 +216,7 @@ fn wait_up(addrs: &[&String]) {
 fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     let dir = tempfile::tempdir().unwrap();
     let a = init(dir.path());
-    let pki = a.join("pki");
+    let pki = common::ctl(&a).join("pki");
     // As on a controller set up before the API had TLS.
     std::fs::remove_file(pki.join("api.pem")).unwrap();
     std::fs::remove_file(pki.join("api.key")).unwrap();
@@ -255,24 +263,38 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     assert!(pki.join("api.pem").exists() && pki.join("api.key").exists());
     drop(r);
 
-    // Half a pair: refused, naming both files, and nothing served.
+    // Half a pair: refused, naming both files, and nothing served. (#144 step 1, S1-6: the
+    // controller program refuses and ends with a failure, as its unit would; the agent runs on.)
     std::fs::remove_file(pki.join("api.key")).unwrap();
-    let mut c = run(&a, &free(), &free());
-    let end = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(s) = c.try_wait().unwrap() {
-            break s;
+    let (api, api_tls) = (free(), free());
+    let mut c = Running(run(&a, &api, &api_tls));
+    let err = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let mut stderr = c.0.stderr.take().unwrap();
+    let said = err.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            said.lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&buf[..n]));
         }
-        assert!(Instant::now() < end, "still running with half a pair");
+    });
+    let refusal = "pki/api.pem is there without pki/api.key";
+    let end = Instant::now() + Duration::from_secs(30);
+    while !err.lock().unwrap().contains(refusal) {
+        assert!(Instant::now() < end, "no refusal with half a pair");
         std::thread::sleep(Duration::from_millis(50));
-    };
-    let mut err = String::new();
-    c.stderr.take().unwrap().read_to_string(&mut err).unwrap();
-    assert!(!status.success());
+    }
     assert!(
-        err.contains("pki/api.pem is there without pki/api.key"),
-        "{err}"
+        TcpStream::connect(&api).is_err() && TcpStream::connect(&api_tls).is_err(),
+        "an API listener with half a pair"
     );
+    drop(c);
+    let err = err.lock().unwrap().clone();
+    assert!(err.contains(refusal), "{err}");
     assert!(!pki.join("api.key").exists());
 }
 
@@ -288,7 +310,7 @@ fn the_listeners_are_wired_the_right_way_round() {
     let (api, api_tls) = (free(), free());
     let _r = Running(run(&a, &api, &api_tls));
     wait_up(&[&api, &api_tls]);
-    let ca = std::fs::read(a.join("pki/ca.pem")).unwrap();
+    let ca = std::fs::read(common::ctl(&a).join("pki/ca.pem")).unwrap();
     // A key the cluster does not keep.
     let (bad, _) = common::admin_key();
     let bad = Some(bad.as_str());

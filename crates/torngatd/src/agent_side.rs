@@ -1,0 +1,1014 @@
+//! The agent's side of a node's two programs (#144 step 1, S1-6): it serves the local socket the
+//! controller program asks on ([`Local`]), starts and stops that program ([`Supervisor`]), and
+//! acts on what the controller tells the node of its membership ([`membership`]), writing
+//! `node.json` only. It never opens the controller's directory: what is done there (a member's
+//! first start, its store, a wipe) is done by the controller program as its own user, which the
+//! agent starts for it. A source test keeps this module free of the controller's crates and of
+//! its directory's paths (`the_agent_side_names_nothing_of_the_controller`).
+//!
+//! In the child form (tests only, refused as root), the "controller user" is the agent's own and
+//! the program runs as a child process of the agent, ended with it.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use torngat_local::message::{
+    Certificate, Chain, Code, Csr, Member, Membership, NodeCsr, Outcome, Refusal, Report,
+};
+
+use crate::{NodeConfig, Res, Role, member};
+
+/// The controller program's unit.
+pub(crate) const CONTROLLER_UNIT: &str = "torngat-controller.service";
+/// The unit that empties the controller's directory once a membership ended (a template: its
+/// instance says what becomes of the member key, [`MemberKey`]).
+pub(crate) const WIPE_UNIT: &str = "torngat-controller-wipe";
+/// The controller program's user (and group).
+pub(crate) const CONTROLLER_USER: &str = "torngat-controller";
+
+/// How long a stop of the controller program in the child form waits before it kills it (as
+/// `TimeoutStopSec=`).
+const CHILD_STOP_LIMIT: Duration = Duration::from_secs(120);
+/// The wait before a child that failed is started again (as `RestartSec=`).
+const CHILD_RESTART: Duration = Duration::from_secs(2);
+/// How long a report of the controller program counts: it reports at least every ten seconds.
+const REPORT_STALE: Duration = Duration::from_secs(30);
+/// The wait before an instruction that failed is tried again.
+const RETRY: Duration = Duration::from_secs(60);
+/// The wait before a leave the controller program's guard held back is asked again: its report
+/// comes about once a second.
+const HELD_RETRY: Duration = Duration::from_secs(1);
+
+/// The uid and gid of `user` in `/etc/passwd` (the controller user, made by `sysusers.d`).
+pub(crate) fn user_ids(passwd: &str, user: &str) -> Option<(u32, u32)> {
+    passwd.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next()? == user).then_some(())?;
+        let _password = f.next()?;
+        Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+    })
+}
+
+/// What a wipe of the controller's directory does with the member key, as `run` did before the
+/// split: kept at a start and at a join (a join cut short asks again with the key the leader may
+/// have pinned), and when a controller's membership ends; removed when a standby's ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberKey {
+    Keep,
+    Remove,
+}
+
+impl MemberKey {
+    /// Its `--member-key` value, and the wipe unit's instance.
+    pub(crate) fn arg(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Remove => "remove",
+        }
+    }
+}
+
+/// How the agent starts and stops the controller program.
+pub(crate) enum Supervisor {
+    /// Its units, through systemd: a node.
+    Systemd,
+    /// A child process of the agent: tests.
+    Child(Child),
+    /// The program's parts in this process (unit tests of the membership loop).
+    #[cfg(test)]
+    Test(Arc<dyn Program>),
+}
+
+/// What a unit test runs in place of the controller program ([`Supervisor::Test`]).
+#[cfg(test)]
+pub(crate) trait Program: Send + Sync {
+    fn start(&self) -> Pending<'_>;
+    fn stop(&self) -> Pending<'_>;
+    fn wipe(&self, key: MemberKey) -> Pending<'_>;
+}
+
+#[cfg(test)]
+pub(crate) type Pending<'a> = std::pin::Pin<Box<dyn Future<Output = Res<()>> + Send + 'a>>;
+
+/// The controller program as a child process (tests): started with its arguments, started again
+/// after a failure while it is wanted, stopped with SIGTERM. It ends when the agent ends (its
+/// standard input, a pipe from the agent, closes: `--with-parent`).
+pub(crate) struct Child {
+    exe: PathBuf,
+    /// `--data` and `--socket`.
+    at: [std::ffi::OsString; 4],
+    /// The program's own: `--with-parent` and its listener flags.
+    program: Vec<std::ffi::OsString>,
+    state: Arc<tokio::sync::Mutex<ChildState>>,
+}
+
+#[derive(Default)]
+struct ChildState {
+    process: Option<tokio::process::Child>,
+    wanted: bool,
+    /// Whether [`restart_on_failure`] watches it (from the first start on).
+    watched: bool,
+}
+
+impl Child {
+    pub(crate) fn new(
+        exe: PathBuf,
+        data: PathBuf,
+        socket: PathBuf,
+        listeners: Vec<std::ffi::OsString>,
+    ) -> Self {
+        let mut program = vec!["controller".into(), "--with-parent".into()];
+        program.extend(listeners);
+        Self {
+            exe,
+            at: [
+                "--data".into(),
+                data.into(),
+                "--socket".into(),
+                socket.into(),
+            ],
+            program,
+            state: Arc::default(),
+        }
+    }
+
+    fn spawn(exe: &Path, args: &[std::ffi::OsString]) -> std::io::Result<tokio::process::Child> {
+        tokio::process::Command::new(exe)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+    }
+
+    fn args(&self) -> Vec<std::ffi::OsString> {
+        self.program.iter().chain(&self.at).cloned().collect()
+    }
+
+    async fn start(&self) -> Res<()> {
+        let mut s = self.state.lock().await;
+        s.wanted = true;
+        let running = match s.process.as_mut() {
+            Some(p) => p.try_wait()?.is_none(),
+            None => false,
+        };
+        if !running {
+            s.process = Some(Self::spawn(&self.exe, &self.args())?);
+        }
+        if !std::mem::replace(&mut s.watched, true) {
+            tokio::spawn(restart_on_failure(
+                self.state.clone(),
+                self.exe.clone(),
+                self.args(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn stop(&self) -> Res<()> {
+        let mut s = self.state.lock().await;
+        s.wanted = false;
+        let Some(mut p) = s.process.take() else {
+            return Ok(());
+        };
+        let pid = p
+            .id()
+            .and_then(|id| rustix::process::Pid::from_raw(i32::try_from(id).ok()?));
+        if let Some(pid) = pid {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        if tokio::time::timeout(CHILD_STOP_LIMIT, p.wait())
+            .await
+            .is_err()
+        {
+            p.start_kill()?;
+            p.wait().await?;
+        }
+        Ok(())
+    }
+
+    /// `torngatd controller-wipe`, waited for (it does not follow the agent's end: short, and its
+    /// standard input is closed at once).
+    async fn wipe(&self, key: MemberKey) -> Res<()> {
+        let status = tokio::process::Command::new(&self.exe)
+            .args(["controller-wipe", "--member-key", key.arg()])
+            .args(&self.at)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .await?;
+        if !status.success() {
+            return Err(format!("the controller's wipe ended with {status}").into());
+        }
+        Ok(())
+    }
+}
+
+/// Starts the child again, after [`CHILD_RESTART`], when it ended with a failure while it is
+/// wanted (as `Restart=on-failure`).
+async fn restart_on_failure(
+    state: Arc<tokio::sync::Mutex<ChildState>>,
+    exe: PathBuf,
+    args: Vec<std::ffi::OsString>,
+) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let failed = {
+            let mut s = state.lock().await;
+            let wanted = s.wanted;
+            match s.process.as_mut().map(tokio::process::Child::try_wait) {
+                Some(Ok(Some(status))) if wanted => {
+                    s.process = None;
+                    (!status.success()).then_some(status)
+                }
+                _ => None,
+            }
+        };
+        let Some(status) = failed else {
+            continue;
+        };
+        tracing::warn!(%status, "the controller program ended with a failure: started again");
+        tokio::time::sleep(CHILD_RESTART).await;
+        let mut s = state.lock().await;
+        if s.wanted && s.process.is_none() {
+            match Child::spawn(&exe, &args) {
+                Ok(p) => s.process = Some(p),
+                Err(e) => tracing::error!(error = %e, "cannot start the controller program"),
+            }
+        }
+    }
+}
+
+/// `systemctl <verb> <unit>`; an error when it fails.
+async fn systemctl(verb: &str, unit: &str) -> Res<()> {
+    let out = tokio::process::Command::new("/usr/bin/systemctl")
+        .args([verb, unit])
+        .output()
+        .await?;
+    if !out.status.success() {
+        return Err(format!(
+            "systemctl {verb} {unit}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+impl Supervisor {
+    /// Starts the controller program if it does not run.
+    pub(crate) async fn start(&self) -> Res<()> {
+        match self {
+            Self::Systemd => systemctl("start", CONTROLLER_UNIT).await,
+            Self::Child(c) => c.start().await,
+            #[cfg(test)]
+            Self::Test(p) => p.start().await,
+        }
+    }
+
+    /// Starts it again: it reads the node's membership anew.
+    pub(crate) async fn restart(&self) -> Res<()> {
+        match self {
+            Self::Systemd => systemctl("restart", CONTROLLER_UNIT).await,
+            Self::Child(c) => {
+                c.stop().await?;
+                c.start().await
+            }
+            #[cfg(test)]
+            Self::Test(p) => {
+                p.stop().await?;
+                p.start().await
+            }
+        }
+    }
+
+    /// Stops it, and waits until it ended.
+    pub(crate) async fn stop(&self) -> Res<()> {
+        match self {
+            Self::Systemd => systemctl("stop", CONTROLLER_UNIT).await,
+            Self::Child(c) => c.stop().await,
+            #[cfg(test)]
+            Self::Test(p) => p.stop().await,
+        }
+    }
+
+    /// Empties what an ended membership left in the controller's directory, as the controller user
+    /// (`torngatd controller-wipe`), and waits until it ended.
+    pub(crate) async fn wipe(&self, key: MemberKey) -> Res<()> {
+        match self {
+            Self::Systemd => {
+                systemctl("start", &format!("{WIPE_UNIT}@{}.service", key.arg())).await
+            }
+            Self::Child(c) => c.wipe(key).await,
+            #[cfg(test)]
+            Self::Test(p) => p.wipe(key).await,
+        }
+    }
+
+    /// When the agent stops: the child form's program ends with it; the unit is left running (a
+    /// restart of the agent does not restart the controller program).
+    pub(crate) async fn at_agent_stop(&self) -> Res<()> {
+        match self {
+            Self::Systemd => Ok(()),
+            Self::Child(c) => c.stop().await,
+            #[cfg(test)]
+            Self::Test(p) => p.stop().await,
+        }
+    }
+}
+
+/// The agent's socket handler: answers from `node.json` and the node's identity, relays the
+/// certificate requests on the agent's control connection, and keeps the program's last report.
+pub(crate) struct Local {
+    data: PathBuf,
+    cfg: torngat_agent::AgentConfig,
+    /// The program's last report, and when it came.
+    report: Mutex<Option<(Report, tokio::time::Instant)>>,
+    /// Told when the program reported `left` and the agent wrote the node's leave: the membership
+    /// loop then stops the program and empties its directory.
+    left: tokio::sync::watch::Sender<bool>,
+}
+
+fn refused(code: Code, e: impl std::fmt::Display) -> Refusal {
+    Refusal::new(code, e.to_string())
+}
+
+impl Local {
+    pub(crate) fn new(
+        data: &Path,
+        cfg: torngat_agent::AgentConfig,
+    ) -> (Arc<Self>, tokio::sync::watch::Receiver<bool>) {
+        let (left, told) = tokio::sync::watch::channel(false);
+        (
+            Arc::new(Self {
+                data: data.to_path_buf(),
+                cfg,
+                report: Mutex::new(None),
+                left,
+            }),
+            told,
+        )
+    }
+
+    /// The program's last report, if one came within [`REPORT_STALE`].
+    pub(crate) fn last_report(&self) -> Option<Report> {
+        self.report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < REPORT_STALE)
+            .map(|(r, _)| r.clone())
+    }
+
+    /// Forgets a report older than [`REPORT_STALE`] (the program stopped or hangs): its services,
+    /// keys and guard no longer count, and the node's status no longer says it runs them.
+    fn expire(&self) {
+        let mut report = self
+            .report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if report
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= REPORT_STALE)
+        {
+            *report = None;
+            torngat_agent::inventory::set_runs_controller(false);
+            torngat_agent::inventory::set_controller_keys(None);
+        }
+    }
+
+    fn membership(&self) -> Result<Option<Membership>, Res<()>> {
+        let cfg = crate::node_config(&self.data).map_err(Err)?;
+        let ca_pem =
+            std::fs::read(self.data.join("identity").join("ca.pem")).map_err(|e| Err(e.into()))?;
+        let ca_der = torngat_pki::pem_certs(&ca_pem)
+            .map_err(|e| Err(e.into()))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Err("identity/ca.pem holds no certificate".into()))?;
+        let ca =
+            Certificate::try_from(torngat_pki::cert_pem(&ca_der)).map_err(|e| Err(e.into()))?;
+        let member = cfg.member.as_ref().map(|m| Member {
+            id: m.id,
+            cluster: m.cluster.clone(),
+            kind: m.kind,
+            address: m.address,
+            bootstrap: m.bootstrap.clone(),
+        });
+        Ok(Some(Membership {
+            node: cfg.name.clone(),
+            ca,
+            end: member.is_none(),
+            member,
+            services: cfg.role == Role::Controller,
+        }))
+    }
+
+    /// Acts on what a report says for `node.json`: the first leader named is removed once the
+    /// program's store knows a voter; a `left` is written as the node's leave (once: a report
+    /// that names it again after the section went changes nothing).
+    fn take(&self, r: &Report) -> Res<()> {
+        let held = crate::node_config(&self.data)?.member.map(|m| m.id);
+        if let Some(id) = r.voters_known
+            && held == Some(id)
+        {
+            member::clear_bootstrap(&self.data, id)?;
+        }
+        if let Some(id) = r.left
+            && held == Some(id)
+        {
+            member::leave_as_controller(&self.data, Some(id))?;
+            let _ = self.left.send(true);
+        }
+        Ok(())
+    }
+}
+
+impl torngat_local::server::Handler for Local {
+    async fn hello(&self) -> Result<Option<Membership>, Refusal> {
+        self.membership()
+            .or_else(|e| e.map(|()| None))
+            .map_err(|e| refused(Code::Unavailable, e))
+    }
+
+    async fn peer_certificate(&self, id: u64, csr: Csr) -> Result<Chain, Refusal> {
+        let (pem, got) = torngat_agent::member_certificates(&self.cfg, csr.der())
+            .await
+            .map_err(|e| refused(Code::Failed, e))?;
+        if got != id {
+            return Err(refused(
+                Code::Failed,
+                format!("the controller issued member certificates for member {got}, not {id}"),
+            ));
+        }
+        Chain::try_from(pem).map_err(|e| refused(Code::Failed, e))
+    }
+
+    async fn controller_certificate(&self, csr: Csr, peer_csr: Csr) -> Result<Chain, Refusal> {
+        let answer = torngat_agent::member_certificates_with(&self.cfg, peer_csr.der(), csr.der())
+            .await
+            .map_err(|e| refused(Code::Failed, e))?;
+        if answer.controller_chain_pem.is_empty() {
+            return Err(refused(
+                Code::Denied,
+                "the controller gave no controller certificate (an earlier release)",
+            ));
+        }
+        Chain::try_from(answer.controller_chain_pem).map_err(|e| refused(Code::Failed, e))
+    }
+
+    async fn node_csr(&self) -> Result<NodeCsr, Refusal> {
+        let key = self.cfg.key.clone();
+        let der =
+            torngat_agent::blocking(move || key.csr()).map_err(|e| refused(Code::Failed, e))?;
+        let csr =
+            Csr::try_from(torngat_pki::csr_pem(&der)).map_err(|e| refused(Code::Failed, e))?;
+        let path = self.data.join("identity").join("node.pem");
+        let pem = std::fs::read_to_string(&path).map_err(|e| refused(Code::Unavailable, e))?;
+        let chain = Chain::try_from(pem).map_err(|e| refused(Code::Failed, e))?;
+        Ok(NodeCsr { csr, chain })
+    }
+
+    async fn node_certificate(&self, chain: Chain) -> Result<Outcome, Refusal> {
+        let path = self.data.join("identity").join("node.pem");
+        match torngat_agent::take_node_certificate(&self.cfg, &path, chain.as_str().as_bytes()) {
+            Ok(true) => {
+                tracing::info!("node certificate renewed by the controller program of this node");
+                Ok(Outcome::Taken)
+            }
+            Ok(false) => Ok(Outcome::Kept),
+            Err(why) => Err(refused(Code::Denied, why)),
+        }
+    }
+
+    async fn report(&self, r: Report) -> Result<(), Refusal> {
+        self.take(&r).map_err(|e| refused(Code::Failed, e))?;
+        torngat_agent::inventory::set_runs_controller(r.services == Some(true));
+        torngat_agent::inventory::set_controller_keys(r.controller_keys.clone());
+        if let Some(n) = r.peer_protocol {
+            torngat_agent::inventory::set_peer_protocol(n);
+        }
+        *self
+            .report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((r, tokio::time::Instant::now()));
+        Ok(())
+    }
+}
+
+/// Forgets the program's report once it is stale ([`Local::expire`]), for ever.
+pub(crate) async fn expire_reports(local: Arc<Local>) {
+    loop {
+        tokio::time::sleep(REPORT_STALE / 6).await;
+        local.expire();
+    }
+}
+
+/// The leave guard as the agent sees it: the controller program's word (its last report).
+struct Reported(Arc<Local>);
+
+/// A leave the controller program's guard holds back (or no report of it yet): tried again.
+#[derive(Debug)]
+struct Held(String);
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Held {}
+
+impl member::Allows for Reported {
+    fn allows(&self, id: u64, _votes: bool) -> Res<()> {
+        match self.0.last_report() {
+            Some(r) if r.leave_allowed == Some(id) => Ok(()),
+            Some(_) => Err(Box::new(Held(format!(
+                "the controller program's copy of the store does not allow the end of member \
+                 {id} yet (it still holds it as a member and has had a working leader within \
+                 the last minute): not acted on, tried again"
+            )))),
+            None => Err(Box::new(Held(format!(
+                "the controller program has not reported on member {id} yet: not acted on, \
+                 tried again"
+            )))),
+        }
+    }
+
+    fn retry_after(
+        &self,
+        e: &(dyn std::error::Error + Send + Sync + 'static),
+        other: Duration,
+    ) -> Duration {
+        if e.is::<Held>() { HELD_RETRY } else { other }
+    }
+}
+
+/// The agent's membership context for `cfg` (`node.json` at its start) in `data`.
+pub(crate) fn ctx(data: &Path, cfg: &NodeConfig, local: &Arc<Local>) -> member::Ctx {
+    let keys = local.clone();
+    member::Ctx {
+        data: data.to_path_buf(),
+        cfg: cfg.clone(),
+        ignored_addresses: Mutex::default(),
+        ignored_joins: Mutex::default(),
+        guard: Arc::new(Reported(local.clone())),
+        keys_held: Arc::new(move || {
+            keys.last_report()
+                .is_some_and(|r| r.controller_keys.is_some())
+        }),
+        #[cfg(test)]
+        on_loopback: false,
+    }
+}
+
+/// The node's membership while the agent runs: the controller program started when `node.json`
+/// has a member section, the controller's directory emptied of an ended membership's leftovers
+/// when it has none, and what the controller tells it (`told`) acted on as it changes
+/// ([`member::act`]). Ends with why the agent restarts after a change of membership (the program
+/// restarted, or stopped and its directory emptied, first), with `None` once `stop` is set, or
+/// when the program reported `left` (`left`, its leave written by the socket's handler).
+pub(crate) async fn membership(
+    ctx: member::Ctx,
+    supervisor: &Supervisor,
+    mut told: tokio::sync::watch::Receiver<Option<Vec<u8>>>,
+    mut left: tokio::sync::watch::Receiver<bool>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Res<Option<&'static str>> {
+    let started = if ctx.cfg.member.is_some() {
+        supervisor.start().await
+    } else {
+        supervisor.wipe(MemberKey::Keep).await
+    };
+    if let Err(e) = started {
+        tracing::error!(error = %e, "cannot start the controller program or empty its directory");
+    }
+    let mut act_at: Option<tokio::time::Instant> = None;
+    let mut listening = true;
+    loop {
+        tokio::select! {
+            r = told.changed() => if r.is_err() {
+                std::future::pending::<()>().await;
+            },
+            () = async {
+                match act_at {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+            ok = async { left.wait_for(|l| *l).await.is_ok() }, if listening => {
+                if ok {
+                    ended(supervisor, MemberKey::Keep).await?;
+                    return Ok(Some("this controller's membership of the store ended: a \
+                                    controller recovered alone replaced it"));
+                }
+                listening = false;
+                continue;
+            }
+            () = async {
+                let _ = stop.wait_for(|s| *s).await;
+            } => return Ok(None),
+        }
+        act_at = None;
+        let Some(json) = told.borrow_and_update().clone() else {
+            continue;
+        };
+        let acted = member::act(&ctx, &json);
+        let outcome = match acted {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot act on this node's membership: tried again");
+                act_at = Some(tokio::time::Instant::now() + ctx.guard.retry_after(&*e, RETRY));
+                continue;
+            }
+        };
+        let why = match outcome {
+            member::Outcome::Stay => continue,
+            member::Outcome::Joins(m) => {
+                // What an earlier membership left goes first; the section last.
+                if let Err(e) = supervisor.wipe(MemberKey::Keep).await {
+                    tracing::error!(error = %e, "cannot empty the controller's directory: tried again");
+                    act_at = Some(tokio::time::Instant::now() + RETRY);
+                    continue;
+                }
+                member::join(&ctx, *m)?;
+                supervisor.start().await?;
+                "this node became a member of the store"
+            }
+            member::Outcome::Moved => {
+                supervisor.restart().await?;
+                "this member's peer address was corrected"
+            }
+            member::Outcome::Promoted => {
+                supervisor.restart().await?;
+                "this standby became a controller member"
+            }
+            member::Outcome::Switched => {
+                supervisor.restart().await?;
+                "this node runs the controller's services from now on"
+            }
+            member::Outcome::Ended => {
+                // A controller's member key stays, as it did at its restart as a plain node; a
+                // standby's goes with its membership.
+                let key = match ctx.cfg.role {
+                    Role::Controller => MemberKey::Keep,
+                    Role::Agent => MemberKey::Remove,
+                };
+                ended(supervisor, key).await?;
+                "this node's membership of the store ended"
+            }
+        };
+        return Ok(Some(why));
+    }
+}
+
+/// After a membership ended on disk: the program stopped, then its directory emptied.
+async fn ended(supervisor: &Supervisor, key: MemberKey) -> Res<()> {
+    supervisor.stop().await?;
+    supervisor.wipe(key).await
+}
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+    use crate::member::MemberConfig;
+    use torngat_api::Name;
+    use torngat_api::node::{MemberAction, MemberInstruction, MemberKind, MemberLeader};
+
+    /// #144 step 1, S1-6: the agent's side never opens the controller's directory, nor uses the
+    /// controller's crates: a scan of its code (not its tests) for their names and for the
+    /// directory's paths, and of the membership functions it calls (those that write `node.json`).
+    #[test]
+    fn the_agent_side_names_nothing_of_the_controller() {
+        let text = include_str!("agent_side.rs");
+        let code: String = text
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for name in [
+            "torngat_controller",
+            "torngat_peer",
+            "torngat_store",
+            "torngat_keys",
+            "torngat_members",
+            "controller_dir",
+            "store_dir",
+            "member_key",
+            "key_files",
+            "recover::",
+            "program::",
+            "Standby",
+            "\"pki",
+            "\"store",
+            "\"keys",
+            "\"member",
+            "recover.json",
+            "/var/lib/torngat-controller",
+        ] {
+            assert!(!code.contains(name), "the agent's side names {name}");
+        }
+        let allowed = [
+            "member::Allows",
+            "member::Ctx",
+            "member::Outcome",
+            "member::act(",
+            "member::join(",
+            "member::clear_bootstrap(",
+            "member::leave_as_controller(",
+        ];
+        let mut rest = code.as_str();
+        while let Some(at) = rest.find("member::") {
+            let used = &rest[at..];
+            assert!(
+                allowed.iter().any(|a| used.starts_with(a)),
+                "{}",
+                &used[..used.len().min(40)]
+            );
+            rest = &rest[at + "member::".len()..];
+        }
+    }
+
+    #[test]
+    fn the_controller_user_is_read_from_passwd() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+                      torngat-dhcp:x:998:998::/:/usr/sbin/nologin\n\
+                      torngat-controller:x:997:996:Torngat controller:/var/lib/torngat-controller:/usr/sbin/nologin\n";
+        assert_eq!(user_ids(passwd, CONTROLLER_USER), Some((997, 996)));
+        assert_eq!(user_ids(passwd, "torngat-controllerx"), None);
+        assert_eq!(
+            user_ids("torngat-controller:x:a:1::/:/x\n", CONTROLLER_USER),
+            None
+        );
+        assert_eq!(user_ids("", CONTROLLER_USER), None);
+    }
+
+    fn local(data: &Path) -> (Arc<Local>, tokio::sync::watch::Receiver<bool>) {
+        let key = torngat_pki::ca::node_key().unwrap();
+        Local::new(
+            data,
+            torngat_agent::AgentConfig {
+                controller_url: "https://127.0.0.1:1".into(),
+                controller_name: torngat_pki::CONTROLLER_NAME.into(),
+                ca_pem: Vec::new(),
+                cert_pem: Vec::new(),
+                key: torngat_agent::NodeKey::File(key.serialize_pem().into_bytes()),
+                cert_path: None,
+                reconnect: torngat_agent::backoff::Policy::AGENT,
+                member: None,
+                follow: None,
+            },
+        )
+    }
+
+    /// The leave guard the agent acts on is the controller program's word: only a fresh report
+    /// that allows this member's end lets it through; no report, a report for another id, or one
+    /// past its time hold it back, tried again at the report's pace.
+    #[tokio::test(start_paused = true)]
+    async fn the_agent_ends_a_membership_only_when_the_program_s_fresh_report_allows_it() {
+        let data = tempfile::tempdir().unwrap();
+        let (local, _) = local(data.path());
+        let guard = Reported(local.clone());
+        let held = member::Allows::allows(&guard, 2, false).unwrap_err();
+        assert!(held.to_string().contains("has not reported"), "{held}");
+        assert_eq!(
+            member::Allows::retry_after(&guard, &*held, RETRY),
+            HELD_RETRY
+        );
+        let other: Box<dyn std::error::Error + Send + Sync> = "another failure".into();
+        assert_eq!(member::Allows::retry_after(&guard, &*other, RETRY), RETRY);
+        let report = |r: Report| {
+            *local.report.lock().unwrap() = Some((r, tokio::time::Instant::now()));
+        };
+        report(Report {
+            leave_allowed: Some(3),
+            ..Report::default()
+        });
+        assert!(member::Allows::allows(&guard, 2, false).is_err());
+        report(Report {
+            leave_allowed: Some(2),
+            ..Report::default()
+        });
+        assert!(member::Allows::allows(&guard, 2, false).is_ok());
+        tokio::time::advance(REPORT_STALE).await;
+        assert!(member::Allows::allows(&guard, 2, false).is_err(), "stale");
+        local.expire();
+        assert!(local.report.lock().unwrap().is_none());
+    }
+
+    fn node(member: Option<MemberConfig>, role: Role) -> NodeConfig {
+        NodeConfig {
+            role,
+            name: Name::new("s2").unwrap(),
+            controller: Some("192.0.2.1:7443".into()),
+            key: crate::node_key::KeyConfig::File,
+            member,
+            cleared_member: None,
+        }
+    }
+
+    fn write(data: &Path, cfg: &NodeConfig) {
+        std::fs::write(data.join("node.json"), serde_json::to_vec(cfg).unwrap()).unwrap();
+    }
+
+    fn uid() -> String {
+        "11".repeat(16)
+    }
+
+    fn standby(id: u64) -> MemberConfig {
+        MemberConfig {
+            kind: MemberKind::NonVoting,
+            address: Some("192.0.2.2:7445".parse().unwrap()),
+            ..MemberConfig::controller(id, crate::member::parse_uid(&uid()).unwrap())
+        }
+    }
+
+    fn told(id: u64, action: MemberAction, kind: MemberKind) -> Vec<u8> {
+        let join = action == MemberAction::Join;
+        serde_json::to_vec(&MemberInstruction {
+            id,
+            cluster_uid: uid(),
+            kind,
+            action,
+            address: join.then(|| "192.0.2.2:7445".parse().unwrap()),
+            leader: join.then(|| MemberLeader {
+                id: 1,
+                node: Name::new("ctl").unwrap(),
+                address: "192.0.2.1:7445".parse().unwrap(),
+                spki_sha256: "ab".repeat(32),
+            }),
+            run_controller: false,
+        })
+        .unwrap()
+    }
+
+    /// What the program was asked, in order, with whether `node.json` held a section then.
+    #[derive(Default)]
+    struct Recorded {
+        data: PathBuf,
+        calls: Mutex<Vec<(&'static str, bool)>>,
+    }
+
+    impl Recorded {
+        fn record(&self, what: &'static str) {
+            let held = crate::node_config(&self.data).unwrap().member.is_some();
+            self.calls.lock().unwrap().extend([(what, held)]);
+        }
+    }
+
+    impl Program for Recorded {
+        fn start(&self) -> Pending<'_> {
+            self.record("start");
+            Box::pin(async { Ok(()) })
+        }
+        fn stop(&self) -> Pending<'_> {
+            self.record("stop");
+            Box::pin(async { Ok(()) })
+        }
+        fn wipe(&self, key: MemberKey) -> Pending<'_> {
+            self.record(match key {
+                MemberKey::Keep => "wipe keep",
+                MemberKey::Remove => "wipe remove",
+            });
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    type Calls = Vec<(&'static str, bool)>;
+
+    /// The agent's membership loop on `node.json` in `data`, told `json` (or, with `left`, the
+    /// program's `left`): what it asked the program, in order, and why it ended.
+    async fn run_once(
+        data: &Path,
+        json: Option<Vec<u8>>,
+        left: bool,
+    ) -> (Calls, Option<&'static str>) {
+        let program = Arc::new(Recorded {
+            data: data.to_path_buf(),
+            calls: Mutex::default(),
+        });
+        let ctx = crate::member::tests::agent_ctx(data, Arc::new(crate::meeting::Guard::open()));
+        let (tell, told) = tokio::sync::watch::channel(None);
+        let (said_left, left_rx) = tokio::sync::watch::channel(false);
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let supervisor = Supervisor::Test(program.clone());
+        let run = membership(ctx, &supervisor, told, left_rx, stopped);
+        tokio::pin!(run);
+        tokio::select! {
+            r = &mut run => panic!("ended untold: {r:?}"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        if left {
+            crate::member::leave_as_controller(data, None).unwrap();
+            said_left.send_replace(true);
+        } else {
+            tell.send_replace(json);
+        }
+        let why = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .unwrap()
+            .unwrap();
+        let calls = program.calls.lock().unwrap().clone();
+        (calls, why)
+    }
+
+    /// #144 step 1, S1-6: the agent has the controller program's directory emptied only once the
+    /// program is stopped and `node.json` holds no section, and writes a new section only once the
+    /// directory is emptied; the member key goes only with a standby's membership, as before the
+    /// split.
+    #[tokio::test]
+    async fn the_agent_empties_the_controller_s_directory_only_with_no_section_and_the_program_stopped()
+     {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        // A plain node: emptied at the start (its member key kept); a join empties it again
+        // before its section is written, then starts the program.
+        write(d, &node(None, Role::Agent));
+        let join = told(5, MemberAction::Join, MemberKind::NonVoting);
+        let (calls, why) = run_once(d, Some(join), false).await;
+        assert_eq!(
+            calls,
+            [("wipe keep", false), ("wipe keep", false), ("start", true)]
+        );
+        assert!(why.is_some());
+        assert_eq!(crate::node_config(d).unwrap().member.unwrap().id, 5);
+        // A standby told to leave: started, then stopped and emptied with its key, its section
+        // gone first.
+        write(d, &node(Some(standby(5)), Role::Agent));
+        let leave = told(5, MemberAction::Leave, MemberKind::NonVoting);
+        let (calls, why) = run_once(d, Some(leave), false).await;
+        assert_eq!(
+            calls,
+            [("start", true), ("stop", false), ("wipe remove", false)]
+        );
+        assert!(why.is_some());
+        // A voter told to leave (its list names another controller): its key kept.
+        let voter = MemberConfig::controller(5, crate::member::parse_uid(&uid()).unwrap());
+        write(d, &node(Some(voter.clone()), Role::Controller));
+        crate::member::tests::list(d, &[("ctl", 1, 1)]);
+        let leave = told(5, MemberAction::Leave, MemberKind::Controller);
+        let (calls, _) = run_once(d, Some(leave), false).await;
+        assert_eq!(
+            calls,
+            [("start", true), ("stop", false), ("wipe keep", false)]
+        );
+        assert_eq!(crate::node_config(d).unwrap().role, Role::Agent);
+        // A voter that answered `left` (its leave written by the socket's handler first).
+        write(d, &node(Some(voter), Role::Controller));
+        let (calls, why) = run_once(d, None, true).await;
+        assert_eq!(
+            calls,
+            [("start", true), ("stop", false), ("wipe keep", false)]
+        );
+        assert!(why.unwrap().contains("recovered alone"));
+    }
+
+    /// What the program reports is acted on in `node.json` for the membership it names only:
+    /// the first leader goes once its store knows a voter, and a `left` writes the controller's
+    /// leave and tells the membership loop; another id changes nothing.
+    #[tokio::test]
+    async fn a_report_is_acted_on_for_the_section_s_membership_only() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let mut m = standby(5);
+        let join = told(5, MemberAction::Join, MemberKind::NonVoting);
+        m.bootstrap = serde_json::from_slice::<MemberInstruction>(&join)
+            .unwrap()
+            .leader;
+        write(d, &node(Some(m), Role::Agent));
+        let (local, mut left) = local(d);
+        local
+            .take(&Report {
+                voters_known: Some(4),
+                left: Some(4),
+                ..Report::default()
+            })
+            .unwrap();
+        let held = crate::node_config(d).unwrap().member.unwrap();
+        assert!(held.bootstrap.is_some());
+        assert!(!*left.borrow_and_update());
+        local
+            .take(&Report {
+                voters_known: Some(5),
+                ..Report::default()
+            })
+            .unwrap();
+        let held = crate::node_config(d).unwrap().member.unwrap();
+        assert!(held.bootstrap.is_none());
+        // A controller's `left`: its leave written (its list names another controller).
+        let voter = MemberConfig::controller(5, crate::member::parse_uid(&uid()).unwrap());
+        write(d, &node(Some(voter), Role::Controller));
+        crate::member::tests::list(d, &[("ctl", 1, 1)]);
+        local
+            .take(&Report {
+                left: Some(5),
+                ..Report::default()
+            })
+            .unwrap();
+        let cfg = crate::node_config(d).unwrap();
+        assert_eq!((cfg.role, cfg.member), (Role::Agent, None));
+        assert!(*left.borrow_and_update());
+    }
+}

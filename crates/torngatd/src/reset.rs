@@ -75,23 +75,35 @@ pub(crate) fn controller_address(s: &str) -> Res<String> {
     Ok(s.to_owned())
 }
 
-/// Resets the node whose state is in `data` (see the module's documentation). `controller` is
-/// `--controller`; `answer` reads the confirmation (asked on a node whose role is the
-/// controller's only).
+/// [`reset_in`] with one directory for the node's state and the controller's (tests).
+#[cfg(test)]
 pub(crate) fn reset(
     data: &Path,
     controller: Option<&str>,
+    answer: impl FnMut() -> Res<Zeroizing<String>>,
+) -> Res<Reset> {
+    reset_in(data, data, controller, answer)
+}
+
+/// Resets the node whose state is in `data`, and whose controller's state is in `cdata` (see the
+/// module's documentation). `controller` is `--controller`; `answer` reads the confirmation (asked
+/// on a node whose role is the controller's only). Until the command runs its controller half as
+/// the controller user (S1-7), this process opens both directories.
+pub(crate) fn reset_in(
+    data: &Path,
+    cdata: &Path,
+    controller: Option<&str>,
     mut answer: impl FnMut() -> Res<Zeroizing<String>>,
 ) -> Res<Reset> {
-    let _running = crate::hold_state(data)?;
+    let _running = crate::hold_both(data, cdata)?;
     // A controller that stood down after its store's recovery was refused (`recover.json` phase
     // `void`) is reset as any controller; any other recovery state refuses.
-    let void = crate::recover::void_or_refuse(data)?;
+    let void = crate::recover::void_or_refuse(cdata)?;
     let cfg = crate::node_config(data)?;
-    let store = member::store_dir(data);
+    let store = member::store_dir(cdata);
     let _store = torngat_store::lock(&store)
         .map_err(|e| format!("{e}: is torngatd running? Stop it before `torngatd member reset`"))?;
-    let dirs = member::member_dirs(data);
+    let dirs = member::member_dirs(cdata);
     let dials = match (cfg.role, controller) {
         (Role::Agent, Some(_)) => {
             return Err(
@@ -164,7 +176,7 @@ pub(crate) fn reset(
     let list = data.join(torngat_agent::controllers::LIST_FILE);
     let forgot = controller.is_some() && crate::forget_controllers(data)?;
     member::write_section(data, &marked, None)?;
-    let mut wiped = member::wipe_all(data)?;
+    let mut wiped = member::wipe_all(cdata)?;
     if forgot {
         wiped.push(list);
     }
@@ -176,31 +188,44 @@ pub(crate) fn reset(
         }
     }
     if void.is_some() {
-        crate::recover::remove_void(data)?;
+        crate::recover::remove_void(cdata)?;
     }
-    std::fs::File::open(data)?.sync_all()?;
+    for d in [data, cdata] {
+        std::fs::File::open(d)?.sync_all()?;
+    }
     Ok(Reset {
         section,
         wiped,
         dials,
-        replaced: crate::replaced::list(data)?,
+        replaced: crate::replaced::list(cdata)?,
     })
 }
 
-/// `torngatd member reset --replaced`: deletes the copies a restore set aside in `data`, after
-/// the confirmation `answer` reads, and nothing else. Refused while `torngatd` runs on the state
-/// directory. The copies deleted.
+/// [`reset_replaced_in`] with one directory for the node's state and the controller's (tests).
+#[cfg(test)]
 pub(crate) fn reset_replaced(
     data: &Path,
+    answer: impl FnMut() -> Res<Zeroizing<String>>,
+) -> Res<Vec<PathBuf>> {
+    reset_replaced_in(data, data, answer)
+}
+
+/// `torngatd member reset --replaced`: deletes the copies a restore set aside in the controller's
+/// directory `cdata`, after the confirmation `answer` reads, and nothing else. Refused while the
+/// agent runs on the node's state directory `data` or the controller program on `cdata`. The
+/// copies deleted.
+pub(crate) fn reset_replaced_in(
+    data: &Path,
+    cdata: &Path,
     mut answer: impl FnMut() -> Res<Zeroizing<String>>,
 ) -> Res<Vec<PathBuf>> {
-    let _running = crate::hold_state(data)?;
-    crate::recover::refuse_if_cut(data)?;
-    let found = crate::replaced::list(data)?;
+    let _running = crate::hold_both(data, cdata)?;
+    crate::recover::refuse_if_cut(cdata)?;
+    let found = crate::replaced::list(cdata)?;
     if found.is_empty() {
         return Err(format!(
             "nothing to delete: there is no copy set aside in {}",
-            data.join(crate::replaced::DIR).display()
+            cdata.join(crate::replaced::DIR).display()
         )
         .into());
     }
@@ -212,18 +237,20 @@ pub(crate) fn reset_replaced(
     if answer()?.trim() != "yes" {
         return Err("nothing deleted (not confirmed)".into());
     }
-    crate::replaced::remove_all(data)
+    crate::replaced::remove_all(cdata)
 }
 
 /// `torngatd member reset`: [`reset`] (or [`reset_replaced`]), and what it removed.
 pub(crate) fn run(data: &Path, controller: Option<&str>, replaced: bool) -> Res<()> {
+    let cdata = crate::controller_dir(data)?;
     if replaced {
-        for p in reset_replaced(data, crate::read_line)? {
+        for p in reset_replaced_in(data, &cdata, crate::read_line)? {
             println!("Deleted {}.", p.display());
         }
         return Ok(());
     }
-    let r = reset(data, controller, crate::read_line)?;
+    let r = reset_in(data, &cdata, controller, crate::read_line)?;
+
     if let Some((id, cluster, _)) = &r.section {
         println!(
             "Removed from node.json: membership of the store as member {id} of cluster {cluster}."

@@ -1,0 +1,53 @@
+[Unit]
+# Started and stopped by torngatd (the node's agent) while node.json gives the node a membership of
+# the store (#144 step 1): no [Install] section, nothing enables it.
+Description=Torngat controller program (store, API, control and join endpoints)
+Documentation=https://github.com/nelsoon/torngat
+After=network-online.target systemd-sysext.service
+
+[Service]
+# Never root: the program refuses to start as root. The user is made by sysusers.d.
+User=torngat-controller
+Group=torngat-controller
+# Its directory, its own: the store, the cluster CA, the platform key, its member key and
+# certificates, uploads, the copies a restore set aside, recover.json.
+StateDirectory=torngat-controller
+StateDirectoryMode=0700
+ExecStart=/usr/bin/torngatd controller
+Restart=on-failure
+RestartSec=2s
+# Its stop sequence ends within this (the services' grace, the store's stop).
+TimeoutStopSec=120s
+# It holds keys.
+LimitCORE=0
+# Open files (soft and hard): the store, and the controller's bounds on TLS handshakes in progress
+# (1024 control + 256 join + 256 on each of the API's two listeners) and on open API connections
+# (1024 on each), so that silent connections cannot use up the descriptors the rest needs.
+LimitNOFILE=65536
+MemorySwapMax=0
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The node's own state (its key and identity), the instances' and the boot partition: none of it
+# is the controller's. It asks the agent over /run/torngat/agent.sock instead.
+InaccessiblePaths=-/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot
