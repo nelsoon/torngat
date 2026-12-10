@@ -106,6 +106,23 @@ pub fn ctl(data: &Path) -> PathBuf {
     data.with_file_name(format!("{name}-controller"))
 }
 
+/// `args` of a `torngatd` command, with `--controller-child` for those that run in two halves
+/// (#144 step 1, S1-7a): their controller half then runs as a child process of the test's user,
+/// on the directory beside `--data` ([`ctl`]), where a node runs it as a unit of the controller's
+/// user.
+#[allow(dead_code)]
+pub fn halves<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let two = matches!(
+        args,
+        ["new-recovery-code" | "set-admin-key" | "recover-store", ..] | ["member", "reset", ..]
+    );
+    let mut all = args.to_vec();
+    if two {
+        all.push("--controller-child");
+    }
+    all
+}
+
 /// Where `rel`, a path a node's state named before #144 step 1 (S1-6), is now: its identity and
 /// `node.json` in the node's directory `data`, the rest in the controller's ([`ctl`]).
 #[allow(dead_code)]

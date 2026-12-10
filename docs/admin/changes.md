@@ -38,7 +38,11 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - Logs: the controller's are in `journalctl -u torngat-controller`, the agent's in `journalctl -u torngatd`.
 - Commands run with the controller stopped (`torngatd member reset`, `recover-store`, `restore`, `new-recovery-code`,
   `set-admin-key`): stop both, `systemctl stop torngatd torngat-controller`, then `systemctl start torngatd`
-  after (it starts the controller program). In this version they still run as root, and the files they write in
+  after (it starts the controller program). Run them as root, as before.
+- `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` do their work in
+  `/var/lib/torngat-controller` as the user `torngat-controller`, under the controller program's restrictions; nothing
+  to type differently. They refuse while any process of that user runs, and take no `--data` other than
+  `/var/lib/torngat`. `init` and `restore` still run as root in this version, and the files they write in
   `/var/lib/torngat-controller` are root's: the controller program cannot read them until a later version gives them
   back to its user.
 - Options of the API and the endpoints (`--api`, `--api-tls`, `--control`, `--join`) are the controller program's: set
