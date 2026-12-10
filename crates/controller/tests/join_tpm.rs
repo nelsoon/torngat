@@ -1,6 +1,6 @@
 //! TPM enrollment end to end, against a real (software) TPM: attested join, then mTLS with the
 //! TPM-held key; and boot proof, at join and on request. Needs `--features tpm-tests` and
-//! `TORNGAT_TEST_TCTI` / `TORNGAT_TEST_EK_CA` (`eval "$(scripts/swtpm.sh start)"`); skipped
+//! `TORNGAT_TEST_TCTI` / `TORNGAT_TEST_EK_CA` (`out=$(scripts/swtpm.sh start) && eval "$out"`); skipped
 //! without them.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
