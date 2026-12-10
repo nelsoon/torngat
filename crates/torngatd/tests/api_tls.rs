@@ -67,6 +67,7 @@ fn init(dir: &Path) -> std::path::PathBuf {
     let init = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args([
             "init",
+            "--controller-child",
             "--admin-key",
             &KEY.1,
             "--name",
@@ -98,6 +99,7 @@ fn init_takes_a_key_fingerprint_and_writes_no_secret() {
     let a = dir.path().join("a");
     let base = [
         "init",
+        "--controller-child",
         "--name",
         "n1",
         "--tpm",

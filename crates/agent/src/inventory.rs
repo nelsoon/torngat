@@ -174,6 +174,29 @@ pub fn runs_controller() -> Option<bool> {
         .then_some(true)
 }
 
+/// Why the node's controller program refuses to start, as the node reports it
+/// (`status.controller_refusal`): set by the daemon from the program's exit status, `None` once
+/// it reports again (or for a node that holds no membership).
+static CONTROLLER_REFUSAL: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+/// Sets the controller program's refusal reported from now on (sent within
+/// [`crate::HOST_EVERY`]); the one it replaces.
+pub fn set_controller_refusal(refusal: Option<&'static str>) -> Option<&'static str> {
+    std::mem::replace(
+        &mut *CONTROLLER_REFUSAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        refusal,
+    )
+}
+
+/// The controller program's refusal, as reported now.
+pub fn controller_refusal() -> Option<&'static str> {
+    *CONTROLLER_REFUSAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Collects this host's inventory.
 pub fn collect(agent_version: &str) -> NodeStatus {
     let arch = match std::env::consts::ARCH {
@@ -217,6 +240,7 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         boot: None,
         controller_keys: controller_keys(),
         runs_controller: runs_controller(),
+        controller_refusal: controller_refusal().map(str::to_owned),
     }
 }
 

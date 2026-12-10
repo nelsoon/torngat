@@ -72,16 +72,19 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - Commands run with the controller stopped (`torngatd member reset`, `recover-store`, `restore`, `new-recovery-code`,
   `set-admin-key`): stop both, `systemctl stop torngatd torngat-controller`, then `systemctl start torngatd`
   after (it starts the controller program). Run them as root, as before.
-- `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` do their work in
+- `init`, `restore`, `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` do their work in
   `/var/lib/torngat-controller` as the user `torngat-controller`, under the controller program's restrictions; nothing
   to type differently. They refuse while any process of that user runs, and take no `--data` other than
-  `/var/lib/torngat`. `init` and `restore` still run as root in this version, and the files they write in
-  `/var/lib/torngat-controller` are root's: the controller program cannot read them until a later version gives them
-  back to its user.
+  `/var/lib/torngat`. Nothing in `/var/lib/torngat-controller` is root's, so nothing there needs to be given back to the
+  controller's user.
+- An `init`, or a `restore` on an empty `/var/lib/torngat`, cut short is refused when run again, naming both
+  directories to remove (`/var/lib/torngat` and `/var/lib/torngat-controller`). The backup `restore` opens has no new
+  size limit.
 - Options of the API and the endpoints (`--api`, `--api-tls`, `--control`, `--join`) are the controller program's: set
   them in a drop-in of `torngat-controller.service` ([install](install.md)).
 - While a recovery is cut short (`/var/lib/torngat-controller/recover.json`) the controller program refuses to start and
-  is started again every 2 seconds; the agent runs on.
+  is started again every 2 seconds; the agent runs on. The node's status shows it: `status.controller_refusal` is
+  `recovery_cut_short` (the program's own word, read from its exit status, 78) until the program runs again.
 - The base image must have the `torngat-controller` user (made at boot by `systemd-sysusers` from the image): on an
   older base image the agent runs on and logs that the user is missing, nothing starts the controller's unit, and the node acts
   on no membership of the store. Install the node again from this release's host image.

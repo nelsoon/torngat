@@ -15,12 +15,13 @@ use torngat_store::{Key, Precondition, Store};
 use zeroize::Zeroizing;
 
 use crate::node_key::KeyConfig;
-use torngat_apiserver::admin_keys::{AdminKeys, admin_keys_key, former_token_key};
+use torngat_apiserver::admin_keys::{admin_keys_key, former_token_key};
 
+use crate::offline::Talk;
+use crate::offline::wire::{SetUp, Start};
 use crate::{
-    Cluster, NodeConfig, Res, Role, SET_UP_AGAIN, StoredSettings, check_stored_settings, data_root,
-    fresh_controller, node_key, open_store, platform_key_path, private_dir, read_line,
-    set_up_controller, write_private,
+    Cluster, NodeConfig, Res, Role, SET_UP_AGAIN, StoredSettings, check_stored_settings,
+    open_store, platform_key_path, private_dir, set_up_controller,
 };
 
 /// The version of a backup's contents (inside the sealed envelope, whose own format is
@@ -148,12 +149,6 @@ pub fn print_code(code: &RecoveryCode) -> Res<()> {
     Ok(())
 }
 
-/// Opens a backup and shows what it is.
-fn open(file: &Path, code: &RecoveryCode) -> Res<Contents> {
-    let sealed = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    decode(&code.open(sealed)?)
-}
-
 /// A backup's contents, of version 1 or [`CONTENTS_VERSION`] only: one made before versions, or by
 /// a later version, is refused with what it is, never read as something else; one of version 2
 /// without a cluster uid, or of version 1 with one, is refused too. Only the version is read first,
@@ -250,36 +245,6 @@ fn identity_of(key: &Key, value: &[u8], what: (&str, &str)) -> Res<NodeIdentity>
     })
 }
 
-/// The node a restore in place writes to, from what `data` (the node's state directory) and
-/// `cdata` (the controller's) hold: no `node.json` is a restore on an empty directory (`None`;
-/// refused over what an interrupted setup left); one is a restore in place on that stopped node
-/// of the cluster, which keeps its name, key, node certificate, volumes and pools and becomes the
-/// controller: its `node.json`, and both state directories held (as the agent and the controller
-/// program hold them) until the restore ends. Refused while either runs there, and while a store
-/// holds its store directory open.
-fn in_place_node(data: &Path, cdata: &Path) -> Res<Option<(Box<NodeConfig>, Vec<std::fs::File>)>> {
-    if !data.join("node.json").exists() {
-        fresh_controller(data, cdata)?;
-        return Ok(None);
-    }
-    // A node that never held a membership may have no controller's directory yet: made here, as
-    // root (#144 step 1: S1-7b gives `init` and `restore` the controller's user).
-    crate::private_dir(cdata)?;
-    let held = crate::hold_both(data, cdata)?;
-    crate::recover::refuse_if_cut(cdata)?;
-    let cfg = crate::node_config(data)?;
-    let store = crate::member::store_dir(cdata);
-    if store.exists() {
-        drop(torngat_store::lock(&store).map_err(|e| {
-            format!(
-                "{e}: is torngatd running? Stop both units before `torngatd restore`: \
-                     `systemctl stop torngatd torngat-controller`"
-            )
-        })?);
-    }
-    Ok(Some((Box::new(cfg), held)))
-}
-
 /// The controllers other than node `name` that the stopped store in `store` names (its member
 /// records of kind controller that are not removed), as `node (member id)`: the old cluster's,
 /// which a restore does not reach. Read once the restore is confirmed ([`torngat_store::applied_rows`]
@@ -322,35 +287,38 @@ fn old_controllers_note(found: Res<Vec<String>>) -> Option<String> {
 /// What the checks of a restore in place read on the node, before the prompt.
 struct InPlace {
     /// The node's `node.json`.
-    cfg: Box<NodeConfig>,
-    /// The state directories, held until the restore ends.
-    _held: Vec<std::fs::File>,
+    cfg: NodeConfig,
     /// Its identity, from its node certificate ([`identity_in_place`]).
     identity: NodeIdentity,
 }
 
-/// The checks of a restore in place on the node `cfg`, against the backup's CA, platform key and
-/// TPM setting, all made before the prompt and before anything is moved or written, so that a
+/// The checks of a restore in place on the node `cfg`, whose `identity/ca.pem` and
+/// `identity/node.pem` its node half sent (`own`), against the backup's CA, platform key and TPM
+/// setting, all made before the prompt and before anything is moved or written, so that a
 /// refusal leaves the node as it was: the node's CA file must be the backup's (the node is of that
 /// cluster); its key must not be in a file when the backup requires TPMs (in place the key is
-/// kept, never made again); a CA (`pki/`) or a platform key already on the node must be the
-/// backup's (never replaced); and its node certificate must be there.
+/// kept, never made again); a CA (`pki/`) or a platform key already in the controller's directory
+/// `data` must be the backup's (never replaced); and its node certificate must be there.
 fn check_in_place(
-    (data, cdata): (&Path, &Path),
-    (cfg, _held): (Box<NodeConfig>, Vec<std::fs::File>),
+    data: &Path,
+    (cfg, own): (NodeConfig, (Option<&str>, Option<&str>)),
     ca: &Ca,
     platform_key: &PlatformKey,
     policy: &TpmPolicy,
 ) -> Res<InPlace> {
-    let file = data.join("identity").join("ca.pem");
-    let own = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    if torngat_pki::pem_certs(&own)?.first().map(Vec::as_slice) != Some(ca.cert_der()) {
-        return Err(format!(
-            "{} is not the backup's CA: this node is not of the cluster the backup was made of \
-             (restore on an empty directory instead)",
-            file.display()
-        )
-        .into());
+    let (Some(own_ca), Some(node_pem)) = own else {
+        return Err(
+            "the node half sent no identity/ca.pem or identity/node.pem for a restore in place"
+                .into(),
+        );
+    };
+    let first = torngat_pki::pem_certs(own_ca.as_bytes()).ok();
+    if first.as_ref().and_then(|c| c.first()).map(Vec::as_slice) != Some(ca.cert_der()) {
+        return Err(
+            "identity/ca.pem is not the backup's CA: this node is not of the cluster the backup \
+             was made of (restore on an empty directory instead)"
+                .into(),
+        );
     }
     if policy.required && matches!(cfg.key, KeyConfig::File) {
         return Err(format!(
@@ -361,7 +329,7 @@ fn check_in_place(
         )
         .into());
     }
-    let pki = cdata.join("pki");
+    let pki = data.join("pki");
     if (pki.join("ca.key").exists() || pki.join("ca.pem").exists())
         && ca_held(&pki, ca)
             .map_err(|e| format!("{}: {e}", pki.display()))?
@@ -370,29 +338,24 @@ fn check_in_place(
     {
         return Err(format!("{} holds another CA than the backup's", pki.display()).into());
     }
-    let path = platform_key_path(cdata);
+    let path = platform_key_path(data);
     if PlatformKey::load(&path)?.is_some_and(|k| k.id() != platform_key.id()) {
         return Err(format!("{} is not the backup's platform key", path.display()).into());
     }
-    let identity = identity_in_place(data, &cfg)?;
-    Ok(InPlace {
-        cfg,
-        _held,
-        identity,
-    })
+    let identity = identity_in_place(node_pem, &cfg)?;
+    Ok(InPlace { cfg, identity })
 }
 
 /// The identity of the node restored in place: its node certificate as it is (`identity/node.pem`,
-/// for the key it holds), never made again. [`fill`] keeps the backup's record instead when it is
-/// for the same key.
-fn identity_in_place(data: &Path, cfg: &NodeConfig) -> Res<NodeIdentity> {
-    let file = data.join("identity").join("node.pem");
-    let pem = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let leaf = torngat_pki::pem_certs(&pem)
-        .map_err(|e| format!("{}: {e}", file.display()))?
+/// `pem`, for the key it holds), never made again. [`fill`] keeps the backup's record instead when
+/// it is for the same key.
+fn identity_in_place(pem: &str, cfg: &NodeConfig) -> Res<NodeIdentity> {
+    let file = "identity/node.pem";
+    let leaf = torngat_pki::pem_certs(pem.as_bytes())
+        .map_err(|e| format!("{file}: {e}"))?
         .into_iter()
         .next()
-        .ok_or_else(|| format!("{}: no certificate", file.display()))?;
+        .ok_or_else(|| format!("{file}: no certificate"))?;
     Ok(NodeIdentity {
         spki_sha256: torngat_pki::spki_sha256(&leaf)?,
         key_storage: match cfg.key {
@@ -406,7 +369,6 @@ fn identity_in_place(data: &Path, cfg: &NodeConfig) -> Res<NodeIdentity> {
         ak_sha256: None,
     })
 }
-
 /// The backup's identity record of node `name` (in `rows`), when it is for the key of `identity`:
 /// the one [`fill`] keeps, with the attestation keys it names.
 fn record_of_key(
@@ -472,43 +434,39 @@ fn keys_in_place(data: &Path, ca: &Ca, platform_key: &PlatformKey) -> Res<()> {
     Ok(())
 }
 
-/// Sets this machine up as the controller of the cluster a backup was made of: on an empty
-/// directory, or in place on a stopped node of that cluster.
-pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String, asked: Asked) -> Res<()> {
-    restore_with(data, file, tpm_device, asked, read_line).await
-}
-
-/// What a restore is asked for besides its files: `--peer-address`, `--keep-standby`, `--name`,
-/// `--admin-key` (required: the administrator keys of the restored store are that one key, never
-/// the backup's).
-pub type Asked = (
-    Option<std::net::SocketAddr>,
-    std::collections::BTreeSet<Name>,
-    Option<String>,
-    AdminKeys,
-);
-
-/// [`restore`], with the operator's answers (the recovery code, then the confirmation) from
-/// `answer`.
-async fn restore_with(
-    data: PathBuf,
-    file: PathBuf,
-    tpm_device: String,
-    (peer_address, keep, name, admin_keys): Asked,
-    mut answer: impl FnMut() -> Res<Zeroizing<String>>,
-) -> Res<()> {
-    // The controller's files go to its own directory; this process writes both until the command
-    // runs its controller half as the controller user (S1-7b).
-    let cdata = crate::controller_dir(&data)?;
-    let node = in_place_node(&data, &cdata)?;
-    if node.is_some() && name.is_some() {
-        return Err(
-            "--name is for a restore on an empty directory: in place, the node keeps its name"
-                .into(),
-        );
+/// The controller half of `restore` (`torngatd restore`'s node half: `offline::node_half::restore`),
+/// on the controller's directory `data`, which it holds: sets this machine up as the controller of
+/// the cluster a backup was made of, on an empty state directory (`start.node` none) or in place
+/// on a stopped node of that cluster (its `node.json`, `identity/ca.pem` and `identity/node.pem`
+/// in `start`). The backup and the recovery code come from the node half, and so does the node's
+/// key on an empty state directory, asked for once the restore is confirmed. What the node half is
+/// to write and show.
+pub(crate) async fn restore_half(
+    data: &Path,
+    start: &Start,
+    asked: &crate::offline::wire::Restore,
+    talk: &mut dyn Talk,
+) -> Res<SetUp> {
+    match &start.node {
+        None => crate::fresh_controller(data)?,
+        Some(_) => {
+            crate::recover::refuse_if_cut(data)?;
+            let store = crate::member::store_dir(data);
+            if store.exists() {
+                drop(torngat_store::lock(&store).map_err(|e| {
+                    format!(
+                        "{e}: is torngatd running? Stop both units before `torngatd restore`: \
+                         `systemctl stop torngatd torngat-controller`"
+                    )
+                })?);
+            }
+        }
     }
-    eprint!("Recovery code: ");
-    let b = open(&file, &RecoveryCode::parse(&answer()?)?)?;
+    let admin_keys = crate::admin_keys_from(&asked.admin_key, crate::ADMIN_KEY_NAME)?;
+    let keep: std::collections::BTreeSet<Name> = asked.keep.iter().cloned().collect();
+    let (code, sealed) = talk.backup()?;
+    let b = decode(&code.open(sealed)?)?;
+    drop(code);
     let find = |key: Key| b.store.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
     // A version 1 backup without them was not made by this version: refused too. The backup's
     // level is kept as it is (written below with the rest of its store).
@@ -531,17 +489,19 @@ async fn restore_with(
         Some(v) => serde_json::from_slice(v)?,
         None => TpmPolicy::default(),
     };
-    let mut in_place = node
-        .map(|node| check_in_place((&data, &cdata), node, &ca, &platform_key, &policy))
+    let own = (start.ca.as_deref(), start.node_pem.as_deref());
+    let in_place = start
+        .node
+        .clone()
+        .map(|cfg| check_in_place(data, (cfg, own), &ca, &platform_key, &policy))
         .transpose()?;
-    let name = match (&in_place, name) {
+    let name = match (&in_place, &asked.name) {
         (Some(p), _) => p.cfg.name.clone(),
         (None, Some(n)) => {
-            let n = crate::node_name(&n)?;
             // Another node's name would give the new node that node's records (its identity
             // replaced, its instances and volumes taken as this one's).
-            if n != b.name
-                && (find(keys::node(&n)?).is_some() || find(keys::node_identity(&n)?).is_some())
+            if *n != b.name
+                && (find(keys::node(n)?).is_some() || find(keys::node_identity(n)?).is_some())
             {
                 return Err(format!(
                     "node {n} is another node of the backup's cluster: a restore on an empty \
@@ -551,16 +511,12 @@ async fn restore_with(
                 )
                 .into());
             }
-            n
+            n.clone()
         }
         (None, None) => b.name.clone(),
     };
     let checked = check(&b.store, &name, &keep)?;
     let backup_has_members = checked.restorable.has_members;
-    let key_cfg = match &in_place {
-        Some(p) => p.cfg.key.clone(),
-        None => node_key::for_controller(policy.required, &tpm_device)?,
-    };
     let when = b
         .create_time
         .replace_nanosecond(0)?
@@ -574,15 +530,15 @@ async fn restore_with(
         .iter()
         .map(|(n, id)| format!("{n} (member {id})"))
         .collect::<Vec<_>>();
-    eprintln!(
-        "The backup of {of}, made on controller {} as of {when} (UTC).",
+    talk.say(&format!(
+        "The backup of {of}, made on controller {} as of {when} (UTC).\n",
         b.name
-    );
+    ))?;
     if !ending.is_empty() {
-        eprintln!(
-            "Every membership of the store it holds ends: {}.",
+        talk.say(&format!(
+            "Every membership of the store it holds ends: {}.\n",
             ending.join(", ")
-        );
+        ))?;
     }
     let off = match &in_place {
         Some(p) if p.cfg.role == Role::Controller || checked.holds_controller => {
@@ -601,18 +557,18 @@ async fn restore_with(
     let here = match &in_place {
         Some(p) => {
             if !checked.known {
-                eprintln!(
+                talk.say(&format!(
                     "Node {name} joined after the backup: the restored controller does not know \
                      its instances, which its agent stops at its first comparison, nor the \
-                     volumes made since, which stay on it unreadable."
-                );
+                     volumes made since, which stay on it unreadable.\n"
+                ))?;
             }
             if record_of_key(&b.store, &name, &p.identity)?.is_none() {
-                eprintln!(
+                talk.say(&format!(
                     "The backup has no identity record of node {name}'s key: the node is \
                      enrolled from its certificate alone, without an attestation key, so it \
-                     cannot prove its boot until it joins again with its TPM."
-                );
+                     cannot prove its boot until it joins again with its TPM.\n"
+                ))?;
             }
             format!(
                 "this node, {name}, in place (its key, volumes and instances kept; its copy of \
@@ -620,56 +576,58 @@ async fn restore_with(
                 crate::replaced::DIR
             )
         }
-        None => format!("this machine, as node {name}"),
+        None => {
+            // A TPM the cluster requires and this machine lacks: refused before the question.
+            talk.check_key(policy.required)?;
+            format!("this machine, as node {name}")
+        }
     };
-    eprint!(
+    let confirmed = talk.ask(&format!(
         "Restore it on {here}, which becomes the cluster's one controller? Changes made since \
          then are lost. {off} Type yes: "
-    );
-    if answer()?.trim() != "yes" {
+    ))?;
+    if confirmed.trim() != "yes" {
         return Err("not restored".into());
     }
     // Only now: the old store is read by opening it, which may write its own files.
-    let old_store = crate::member::store_dir(&cdata);
+    let old_store = crate::member::store_dir(data);
     if in_place.is_some()
         && old_store.exists()
         && let Some(note) = old_controllers_note(old_controllers(&old_store, &name))
     {
-        eprintln!("{note}");
+        talk.say(&format!("{note}\n"))?;
     }
 
-    data_root(&data)?;
-    private_dir(&cdata)?;
-    let (identity, set_aside) = match &mut in_place {
+    let (identity, set_aside, chain_pem) = match &in_place {
         Some(p) => {
-            let set_aside = crate::replaced::set_aside(&cdata, &p.cfg, OffsetDateTime::now_utc())?;
-            keys_in_place(&cdata, &ca, &platform_key)?;
-            (p.identity.clone(), set_aside)
+            let set_aside = crate::replaced::set_aside(data, &p.cfg, OffsetDateTime::now_utc())?;
+            keys_in_place(data, &ca, &platform_key)?;
+            (p.identity.clone(), set_aside, None)
         }
         None => {
-            private_dir(&cdata.join("keys"))?;
-            let path = platform_key_path(&cdata);
+            // Made by the node half, in the TPM the backup's cluster requires.
+            let key = talk.node_key(policy.required)?;
+            private_dir(&data.join("keys"))?;
+            let path = platform_key_path(data);
             platform_key.save(&path)?;
             PlatformKey::sync(&path)?;
-            (
-                set_up_controller(&data, &cdata, &ca, &name, &key_cfg)?,
-                None,
-            )
+            let (identity, chain) = set_up_controller(data, &ca, &name, &key)?;
+            (identity, None, Some(chain))
         }
     };
 
     let id = checked.restorable.id;
     // Its own peer key (a new one in place: the old member directory was set aside), written
     // durably before it is pinned.
-    let member_key = crate::member_key::MemberKey::load_or_make(&cdata, id)?;
-    let store = open_store(&cdata, Cluster::New, id).await?;
+    let member_key = crate::member_key::MemberKey::load_or_make(data, id)?;
+    let store = open_store(data, Cluster::New, id).await?;
     let filled = async {
         let filled = fill(
             &store,
             b.store,
             &name,
             &identity,
-            (peer_address, &member_key.spki_sha256()),
+            (asked.peer_address, &member_key.spki_sha256()),
             &keep,
             checked,
         )
@@ -701,35 +659,7 @@ async fn restore_with(
         .into());
     }
 
-    let member = Some(crate::member::MemberConfig::controller(
-        id,
-        crate::store_uid(&cdata)?,
-    ));
-    match in_place {
-        Some(p) => {
-            // Its agent dials its own control endpoint: no controller address.
-            let cfg = NodeConfig {
-                role: Role::Controller,
-                controller: None,
-                member,
-                cleared_member: None,
-                ..*p.cfg
-            };
-            crate::replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
-        }
-        None => {
-            let cfg = NodeConfig {
-                role: Role::Controller,
-                name: name.clone(),
-                controller: None,
-                key: key_cfg,
-                member,
-                cleared_member: None,
-            };
-            write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
-        }
-    }
-    println!(
+    let mut lines = vec![format!(
         "Restored controller {name}, member {id} of the store. Administrator keys: {}.",
         admin_keys
             .keys()
@@ -737,39 +667,51 @@ async fn restore_with(
             .map(|k| format!("{} ({})", k.fingerprint, k.name))
             .collect::<Vec<_>>()
             .join(", ")
-    );
+    )];
     if let Some(dir) = set_aside {
-        println!(
+        lines.push(format!(
             "This node's copy of the old store is set aside in {} (deleted only by `torngatd \
              member reset --replaced`).",
             dir.display()
-        );
+        ));
     }
-    match address {
-        Some(a) if backup_has_members && peer_address.is_none() => println!(
+    lines.push(match address {
+        Some(a) if backup_has_members && asked.peer_address.is_none() => format!(
             "Member {id} of the store (this controller) has the peer address {a}, the backup's."
         ),
-        Some(a) => println!(
+        Some(a) => format!(
             "Member {id} of the store (this controller) has the peer address {a}, given with \
              --peer-address."
         ),
-        None => println!(
+        None => format!(
             "Member {id} of the store (this controller) has no peer address: set it once with \
              `torngat node set-roles {name} <its roles> --peer-address <ip>` before adding \
              controllers."
         ),
-    }
-    println!(
+    });
+    lines.push(
         "The other nodes connect again if this machine has the address they dial (the old \
          controller's)."
+            .to_owned(),
     );
-    print_standbys(&standbys, &roles_taken);
-    for line in controller_lines(&controllers, &removing_controllers, &controller_roles_taken) {
-        println!("{line}");
+    lines.extend(standby_lines(&standbys, &roles_taken));
+    lines.extend(controller_lines(
+        &controllers,
+        &removing_controllers,
+        &controller_roles_taken,
+    ));
+    let member = crate::member::MemberConfig::controller(id, crate::store_uid(data)?);
+    // One frame each, before the set-up: shown once `node.json` is written.
+    for line in &lines {
+        talk.later(line)?;
     }
-    Ok(())
+    Ok(SetUp {
+        name,
+        ca_pem: ca.cert_pem().to_owned(),
+        chain_pem,
+        member,
+    })
 }
-
 /// What became of the backup's controller members (ended, or being removed: none kept) and of the
 /// role `controller` on other nodes than this one, each with what to do on the node. A member's
 /// role is said to be taken away only when it was (its node record is in the backup).
@@ -824,11 +766,15 @@ fn controller_lines(
     lines
 }
 
-/// Says what became of the backup's standby controllers, kept or not, and of the role on the
-/// nodes not kept, and which ones need `torngatd member reset`.
-fn print_standbys(standbys: &[torngat_members::RestoredStandby], roles_taken: &[Name]) {
+/// What became of the backup's standby controllers, kept or not, and of the role on the nodes
+/// not kept, and which ones need `torngatd member reset`: lines for the operator.
+fn standby_lines(
+    standbys: &[torngat_members::RestoredStandby],
+    roles_taken: &[Name],
+) -> Vec<String> {
+    let mut lines = Vec::new();
     if !standbys.is_empty() {
-        println!("Standby controllers of the backup (each membership ended):");
+        lines.push("Standby controllers of the backup (each membership ended):".to_owned());
     }
     for s in standbys {
         let what = if s.kept {
@@ -839,7 +785,10 @@ fn print_standbys(standbys: &[torngat_members::RestoredStandby], roles_taken: &[
             "not kept (--keep-standby): its role standby-controller taken away; on the node, run \
              `torngatd member reset` to clear its old copy"
         };
-        println!("    {} (member {} of the backup): {what}", s.node, s.old);
+        lines.push(format!(
+            "    {} (member {} of the backup): {what}",
+            s.node, s.old
+        ));
     }
     let others: Vec<&str> = roles_taken
         .iter()
@@ -847,12 +796,13 @@ fn print_standbys(standbys: &[torngat_members::RestoredStandby], roles_taken: &[
         .map(Name::as_str)
         .collect();
     if !others.is_empty() {
-        println!(
+        lines.push(format!(
             "The role standby-controller was also taken away from these nodes, which held it \
              without a current membership: {}",
             others.join(", ")
-        );
+        ));
     }
+    lines
 }
 
 /// What [`check`] found in a backup.
@@ -1151,7 +1101,7 @@ mod tests {
     }
 
     /// The administrator key the tests restore with.
-    fn test_keys() -> AdminKeys {
+    fn test_keys() -> torngat_apiserver::admin_keys::AdminKeys {
         crate::admin_keys_from(&format!("torngatk1-sha256:{}", "ab".repeat(32)), "admin").unwrap()
     }
 
@@ -1394,14 +1344,22 @@ mod tests {
         let file = dir.path().join("backup");
         std::fs::write(&file, sealed).unwrap();
         let mut answers = vec![Zeroizing::new("yes".to_owned()), code.encode().unwrap()];
-        let r = restore_with(
-            data.to_path_buf(),
-            file,
-            "none".into(),
-            (None, Default::default(), None, test_keys()),
-            move || answers.pop().ok_or_else(|| "no more answers".into()),
-        )
-        .await;
+        // Both halves of the command, the controller's in this process (#144 step 1, S1-7b).
+        let args = crate::offline::node_half::RestoreArgs {
+            backup: file,
+            tpm_device: "none".into(),
+            peer_address: None,
+            keep: Vec::new(),
+            name: None,
+            admin_key: test_keys().keys()[0].fingerprint.to_string(),
+        };
+        let launch = crate::offline::Launch::in_process(crate::controller_dir(data)?, false);
+        let r = crate::offline::node_half::restore(
+            data,
+            &args,
+            &mut move || answers.pop().ok_or_else(|| "no more answers".into()),
+            &launch,
+        );
         assert!(r.is_err() && !data.exists(), "refused, nothing written");
         r
     }

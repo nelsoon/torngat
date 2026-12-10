@@ -576,7 +576,17 @@ pub struct NodeStatus {
     /// member a voter, which the leader's own Raft view gates). Absent: no.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs_controller: Option<bool>,
+    /// Why the node's controller program refuses to start, as the node reports it from the
+    /// program's exit status (untrusted: the program's word, relayed by the agent, shown and acted
+    /// on by nothing): [`CONTROLLER_REFUSAL_RECOVERY_CUT_SHORT`] now. A lowercase token, so that
+    /// a reason added later reads here too. Absent: none known, or a node of an earlier release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_refusal: Option<String>,
 }
+
+/// `status.controller_refusal`: a recovery of the store (`torngatd recover-store`) was cut short
+/// on the node, and its controller program refuses to start until it is run again.
+pub const CONTROLLER_REFUSAL_RECOVERY_CUT_SHORT: &str = "recovery_cut_short";
 
 /// The ids of the keys a controller member holds (`status.controller_keys`): never the keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -964,6 +974,10 @@ pub enum InventoryError {
     BadNodeRoles,
     #[error("controller key ids are not a SHA-256 and a platform key id in lowercase hex")]
     BadControllerKeys,
+    #[error(
+        "the controller program's refusal is not a lowercase token of at most {MAX_REASON_LEN} letters, digits or '_'"
+    )]
+    BadControllerRefusal,
 }
 
 /// True if `s` is short and free of control characters (safe to store, index and log).
@@ -990,6 +1004,13 @@ impl NodeStatus {
         }
         if let Some(k) = &self.controller_keys {
             k.validate()?;
+        }
+        if self
+            .controller_refusal
+            .as_deref()
+            .is_some_and(|r| !reason_text(r))
+        {
+            return Err(InventoryError::BadControllerRefusal);
         }
         self.inventory.validate()
     }
@@ -1899,6 +1920,57 @@ mod tests {
         }
         let old: Previous =
             serde_json::from_str(r#"{"agent_version":"2026.1.0","control_protocol":1}"#)?;
+        assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
+        Ok(())
+    }
+
+    /// V2 (#144 step 1, S1-7b): why a node's controller program refuses to start, as the node
+    /// reports it: absent by default and then not written; the known answer read and written as
+    /// it is; a lowercase token when validated (a reason added later passes, text that is not a
+    /// token does not); and a status with it read by a controller of the previous release, which
+    /// skips the field (`NodeStatus` does not deny unknown fields).
+    #[test]
+    fn the_controller_refusal_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let without: NodeStatus = serde_json::from_str(r#"{"agent_version":"2026.1.0"}"#)?;
+        assert_eq!(without.controller_refusal, None);
+        assert!(!serde_json::to_string(&without)?.contains("controller_refusal"));
+        let text = r#"{"agent_version":"2026.1.0","controller_refusal":"recovery_cut_short"}"#;
+        let with: NodeStatus = serde_json::from_str(text)?;
+        assert_eq!(
+            with.controller_refusal.as_deref(),
+            Some(CONTROLLER_REFUSAL_RECOVERY_CUT_SHORT)
+        );
+        assert!(
+            serde_json::to_string(&with)?.contains(r#""controller_refusal":"recovery_cut_short""#)
+        );
+        assert_eq!(with.validate(), Ok(()));
+        let reason = |r: &str| NodeStatus {
+            controller_refusal: Some(r.to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(reason("a_later_reason2").validate(), Ok(()));
+        for bad in [
+            "",
+            "Recovery_cut_short",
+            "2recovery",
+            "recovery cut short",
+            "recovery\u{1b}[2J",
+            &"r".repeat(MAX_REASON_LEN + 1),
+        ] {
+            assert_eq!(
+                reason(bad).validate(),
+                Err(InventoryError::BadControllerRefusal),
+                "{bad:?}"
+            );
+        }
+        assert!(serde_json::from_str::<NodeStatus>(r#"{"controller_refusal":1}"#).is_err());
+        /// The status as the previous release reads it (unknown fields skipped).
+        #[derive(Deserialize)]
+        struct Previous {
+            #[serde(default)]
+            agent_version: Option<String>,
+        }
+        let old: Previous = serde_json::from_str(text)?;
         assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
         Ok(())
     }

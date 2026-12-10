@@ -38,6 +38,10 @@
    systemctl start torngatd
    ```
 
+   Run it as root: it does the controller's part of its work in `/var/lib/torngat-controller` as the user
+   `torngat-controller` by itself. If it stops part-way, it refuses when run again and names the two directories to
+   remove, `/var/lib/torngat` and `/var/lib/torngat-controller`.
+
    Store the recovery code that it shows: it opens [backups](backup.md). Keep the `CA: sha256:...` line it prints:
    clients check the cluster against it (`torngat trust`, see [Connect](cli.md#connect)). `--peer-address` is where other controllers
    will reach this one. It can be left out and set once later, before adding standby controllers (see

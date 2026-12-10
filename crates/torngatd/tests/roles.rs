@@ -15,7 +15,7 @@ static KEY: std::sync::LazyLock<(String, String)> = std::sync::LazyLock::new(com
 /// `torngatd init` on `data` with `extra` arguments: its output.
 fn init(data: &Path, extra: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(["init", "--admin-key", &KEY.1])
+        .args(["init", "--controller-child", "--admin-key", &KEY.1])
         .args(["--name", "n1", "--tpm", "optional", "--tpm-device", "none"])
         .arg("--allow-unsealed-root")
         .args(extra)

@@ -41,7 +41,7 @@ use torngat_agent::inventory::{DiskProtection, disk_protection};
 use torngat_agent::storage::{Cryptsetup, Formats};
 use torngat_api::Name;
 use torngat_apiserver::{Listener, serve_tls};
-use torngat_pki::{Ca, JoinToken, ServerRole, TpmPolicy};
+use torngat_pki::{Ca, ServerRole};
 
 mod agent_side;
 mod backup;
@@ -191,6 +191,10 @@ enum Cmd {
         /// boot shows them, otherwise optional.
         #[arg(long, value_enum, default_value_t = boot::BootProof::Auto)]
         boot_proof: boot::BootProof,
+        /// Tests only, refused as root: the controller half runs as a child process of this
+        /// one, as its user, in the directory beside --data.
+        #[arg(long, hide = true)]
+        controller_child: bool,
     },
     /// Enroll this node into an existing cluster.
     Join {
@@ -308,6 +312,10 @@ enum Cmd {
         /// removed since the backup does not come back).
         #[arg(long, allow_hyphen_values = true)]
         admin_key: String,
+        /// Tests only, refused as root: the controller half runs as a child process of this
+        /// one, as its user, in the directory beside --data.
+        #[arg(long, hide = true)]
+        controller_child: bool,
     },
     /// Disaster recovery only: make this stopped controller the only voter of its store when its
     /// cluster lost its majority for good (the other controllers off and never coming back), on
@@ -675,16 +683,24 @@ fn fresh(data: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Also refuses what an interrupted setup left, in the node's directory `data` (its identity) or
-/// in the controller's `cdata`.
-fn fresh_controller(data: &Path, cdata: &Path) -> Res<()> {
+/// The node half of `init` and of a `restore` on an empty state directory: refuses a node, and
+/// what an interrupted setup left in the node's directory `data` (its identity), naming both
+/// directories to remove (owner's decision S7-8 a).
+fn fresh_node(data: &Path) -> Res<()> {
     fresh(data)?;
-    let partial =
-        data.join("identity").exists() || CONTROLLER_STATE.iter().any(|d| cdata.join(d).exists());
-    if partial {
+    if data.join("identity").exists() {
+        return Err(offline::partial_setup(data)?.into());
+    }
+    Ok(())
+}
+
+/// Their controller half: refuses what an interrupted setup left in the controller's directory
+/// `cdata`.
+fn fresh_controller(cdata: &Path) -> Res<()> {
+    if CONTROLLER_STATE.iter().any(|d| cdata.join(d).exists()) {
         return Err(format!(
-            "{} or {} holds a partial setup; remove it to start over",
-            data.display(),
+            "{} holds a partial setup (of an `init` or a `restore` cut short): remove it, and the \
+             node's state directory if it holds one too (its identity/), to start over",
             cdata.display()
         )
         .into());
@@ -875,35 +891,44 @@ async fn load_platform_key(
 /// node's) that marks it complete; the node's `identity/` is the other.
 const CONTROLLER_STATE: [&str; 3] = ["pki", "store", "keys"];
 
-/// Writes the CA, the controller's and the API's certificates (in the controller's directory
-/// `cdata`) and this node's identity (in the node's `data`). The operator is the trust root, so
-/// this node is enrolled without attestation.
+/// The controller program's exit status when it refuses to start because a recovery of the store
+/// was cut short (`recover.json`): the agent reads it from the unit (or its child) and reports it
+/// in the node's status (`status.controller_refusal`). Pinned: the agent and the program of one
+/// release agree on it, and a change is a change of what a node reports
+/// (`the_exit_status_of_a_recovery_cut_short_is_pinned`). Not one of systemd's own (200 and above)
+/// nor 1 or 2 (any failure, a bad command line).
+pub(crate) const EXIT_RECOVERY_CUT_SHORT: u8 = 78;
+
+/// The exit status of `torngatd` for its error `e`.
+fn exit_status(e: &(dyn std::error::Error + 'static)) -> u8 {
+    if e.is::<program::CutShort>() {
+        EXIT_RECOVERY_CUT_SHORT
+    } else {
+        1
+    }
+}
+
+/// The controller half of `init` and of a `restore` on an empty state directory: writes the CA,
+/// the controller's and the API's certificates in the controller's directory `cdata`, and signs
+/// the node's certificate for the key its node half made (`key`). The operator is the trust root,
+/// so this node is enrolled without attestation. Its identity record, and its certificate chain
+/// for the node half to write.
 fn set_up_controller(
-    data: &Path,
     cdata: &Path,
     ca: &Ca,
     name: &Name,
-    key_cfg: &KeyConfig,
-) -> Res<torngat_pki::NodeIdentity> {
+    key: &offline::wire::KeyMade,
+) -> Res<(torngat_pki::NodeIdentity, String)> {
     let pki = cdata.join("pki");
-    let ident = data.join("identity");
     private_dir(&pki)?;
-    private_dir(&ident)?;
     ca.save(&pki)?;
     for role in [ServerRole::Controller, ServerRole::Api] {
         certs::issue(&pki, ca, role)?;
     }
-    let (key, _) = node_key::create_or_resume(&ident, key_cfg, node_key::SaveTpmKey::Now)?;
-    let me = ca.sign_node_csr(&key.csr()?, name)?;
-    let mut identity = me.identity(key.storage())?;
-    // Close our TPM session first: some TPM transports take one client at a time.
-    drop(key);
-    if let KeyConfig::Tpm { tcti } = key_cfg {
-        identity.ek_sha256 = node_key::ek_pin(tcti).ok();
-    }
-    write_private(&ident.join("ca.pem"), ca.cert_pem().as_bytes())?;
-    write_private(&ident.join("node.pem"), me.chain_pem.as_bytes())?;
-    Ok(identity)
+    let me = ca.sign_node_csr(&key.csr, name)?;
+    let mut identity = me.identity(key.storage)?;
+    identity.ek_sha256.clone_from(&key.ek_sha256);
+    Ok((identity, me.chain_pem))
 }
 
 /// The settings of a store as stored (`None`: not there), for [`check_stored_settings`].
@@ -1006,221 +1031,10 @@ fn check_root_sealed(allow_unsealed: bool) -> Res<DiskProtection> {
     Err(format!("the root file system {why} (--allow-unsealed-root accepts that)").into())
 }
 
-async fn init(
-    data: PathBuf,
-    (name, admin_key): (String, String),
-    (tpm, boot_proof): (TpmRequirement, boot::BootProof),
-    tpm_device: String,
-    tpm_ca: Vec<PathBuf>,
-    roles: Vec<NodeRole>,
-    peer_address: Option<SocketAddr>,
-) -> Res<()> {
-    let name = node_name(&name)?;
-    let admin_keys = admin_keys_from(&admin_key, ADMIN_KEY_NAME)?;
-    let cdata = controller_dir(&data)?;
-    fresh_controller(&data, &cdata)?;
-    let required = tpm == TpmRequirement::Required;
-    let key_cfg = node_key::for_controller(required, &tpm_device)?;
-    let (boot_policy, boot_line) = boot::for_init(
-        boot_proof,
-        required,
-        Path::new(torngat_agent::BOOT_EVENT_LOG),
-    )?;
-    // Vendor roots for TPM endorsement certificates: checked as the store keeps them, before
-    // anything is written.
-    let mut roots = Vec::new();
-    for f in &tpm_ca {
-        let pem = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
-        roots.extend(
-            torngat_pki::pem_certs(&pem)
-                .map_err(|_| format!("{}: expected PEM certificates", f.display()))?,
-        );
-    }
-    torngat_controller::tpm_roots::encode(&roots).map_err(|e| format!("--tpm-ca: {e}"))?;
-
-    data_root(&data)?;
-    // Until `init` runs its controller half as the controller user (S1-7b), this
-    // process makes the controller's directory and its files.
-    private_dir(&cdata)?;
-    let ca = Ca::generate()?;
-    let my_identity = set_up_controller(&data, &cdata, &ca, &name, &key_cfg)?;
-
-    let store = open_store(&cdata, Cluster::New, torngat_members::FIRST_ID).await?;
-    let setup = async {
-        // Its own peer key, written durably before its pin (#144, S1-3).
-        let member_key = member_key::MemberKey::load_or_make(&cdata, torngat_members::FIRST_ID)?;
-        let platform_key = load_platform_key(&store, &cdata).await?;
-        let code = backup::new_code(&store, &platform_key).await?;
-        store
-            .put(
-                torngat_controller::keys::tpm_policy()?,
-                serde_json::to_vec(&TpmPolicy { required })?,
-                torngat_store::Precondition::Absent,
-            )
-            .await?;
-        store
-            .put(
-                torngat_controller::keys::boot_policy()?,
-                serde_json::to_vec(&boot_policy)?,
-                torngat_store::Precondition::Absent,
-            )
-            .await?;
-        // The administrator key's fingerprint (the key is only on the administrator's machine) and
-        // the TPM vendor roots: cluster state, which backups carry.
-        store
-            .put(
-                torngat_apiserver::admin_keys::admin_keys_key()?,
-                admin_keys.encode()?,
-                torngat_store::Precondition::Absent,
-            )
-            .await?;
-        torngat_controller::tpm_roots::write(&store, &roots).await?;
-        // The cluster level starts at this release: the only member runs it.
-        let level = torngat_controller::level::own().ok_or("this build has no release version")?;
-        torngat_members::level::write_first(&store, level).await?;
-        torngat_controller::identity::enroll(&store, &name, &my_identity).await?;
-        // This node is the store's first member (Raft id 1, as the store was opened), a
-        // controller voter; the next member takes id 2. Without a peer address it takes no part
-        // in the peer transport, and no other member can be added.
-        torngat_members::init_first(
-            &store,
-            torngat_members::NewMember {
-                node: name.clone(),
-                kind: torngat_api::node::MemberKind::Controller,
-                address: peer_address,
-                spki_sha256: my_identity.spki_sha256.clone(),
-            },
-            time::OffsetDateTime::now_utc(),
-        )
-        .await?;
-        // Its member key, pinned with its record: its peer certificates are only for it.
-        torngat_members::pin(&store, torngat_members::FIRST_ID, &member_key.spki_sha256()).await?;
-        // The store's history: every node's `Sync` stream names it.
-        torngat_controller::sync_history::ensure_history(&store).await?;
-        // Server-side, so that the agent's registration only finds it and keeps its roles.
-        torngat_controller::create_first_node(
-            &store,
-            &name,
-            roles.iter().copied().map(Into::into).collect(),
-        )
-        .await?;
-        let token = JoinToken::generate()?;
-        let rec = token.record(
-            None,
-            torngat_pki::token::DEFAULT_TTL,
-            "created by init".into(),
-        );
-        let key = torngat_controller::keys::join_token(token.id())?;
-        store
-            .put(
-                key,
-                serde_json::to_vec(&rec)?,
-                torngat_store::Precondition::Absent,
-            )
-            .await?;
-        Res::Ok((token, code))
-    }
-    .await;
-    store.shutdown().await?;
-    let (token, code) = setup?;
-
-    let cfg = NodeConfig {
-        role: Role::Controller,
-        name: name.clone(),
-        controller: None,
-        key: key_cfg.clone(),
-        member: Some(member::MemberConfig::controller(
-            torngat_members::FIRST_ID,
-            store_uid(&cdata)?,
-        )),
-        cleared_member: None,
-    };
-    write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
-    // Its roles, as its agent keeps them when told: it starts with them at once.
-    torngat_agent::roles::write(
-        &data,
-        &torngat_api::node::NodeRoles::new(roles.iter().copied().map(Into::into).collect()),
-    )?;
-    let join_token = data.join("join-token");
-    write_private(&join_token, token.encode(&ca.hash()).as_bytes())?;
-
-    println!("Cluster created; this node is {name}.");
-    println!("  CA:          {}", ca.hash());
-    println!("  Node key:    {key_cfg}");
-    match peer_address {
-        Some(a) => println!("  Peer address: {a} (member 1 of the store)"),
-        None => println!(
-            "  Peer address: none (member 1 of the store): no other controller or standby \
-             controller can be added until it is set, once: torngat node set-roles {name} <its \
-             roles> --peer-address <ip>"
-        ),
-    }
-    println!(
-        "  Roles:       {}",
-        roles
-            .iter()
-            .filter_map(|r| clap::ValueEnum::to_possible_value(r).map(|v| v.get_name().to_owned()))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    println!(
-        "  TPM policy:  {}",
-        if required {
-            "required (only attested TPM keys may join)"
-        } else {
-            "optional (file keys allowed)"
-        }
-    );
-    println!("  Boot proof:  {boot_line}");
-    if required && roots.is_empty() {
-        println!(
-            "  No TPM vendor roots (--tpm-ca): joins need a token pinned to the TPM (ek_sha256, see `torngatd tpm-pin`)."
-        );
-    }
-    println!("  Admin key:   {admin_key} (admin)");
-    println!(
-        "  Join token:  {} (single use, expires in 24 h)",
-        join_token.display()
-    );
-    println!(
-        "  API:         https://<this host>:{API_TLS_PORT} (clients check the CA above); \
-         https://127.0.0.1:8080 on this machine (torngat's default)"
-    );
-    println!(
-        "On the administrator's machine, take the CA with: torngat trust --api \
-         https://<this host>:{API_TLS_PORT} --ca-fingerprint {}",
-        ca.hash()
-    );
-    println!(
-        "Start this node with: torngatd run --data {}",
-        data.display()
-    );
-    println!(
-        "Add a node: copy the join token to it, then run\n  torngatd join --controller <this host> --token-file <file>"
-    );
-    println!(
-        "More join tokens: torngat with the administrator's key (POST /v1/platform/joinTokens)."
-    );
-    println!();
-    backup::print_code(&code)?;
-    Ok(())
-}
-
 fn read_line() -> Res<zeroize::Zeroizing<String>> {
     let mut s = zeroize::Zeroizing::new(String::with_capacity(256));
     std::io::stdin().read_line(&mut s)?;
     Ok(s)
-}
-
-/// Holds the node's state directory `data` and the controller's `cdata` ([`hold_state`]): the
-/// agent holds the first while it runs, the controller program the second. `cdata` is not held
-/// again when it is `data` (tests of one directory).
-pub(crate) fn hold_both(data: &Path, cdata: &Path) -> Res<Vec<std::fs::File>> {
-    let mut held = vec![hold_state(data)?];
-    if cdata != data {
-        held.extend([hold_state(cdata)?]);
-    }
-    Ok(held)
 }
 
 /// Opens a stopped controller's store (in the controller's directory `cdata`, which the caller
@@ -1711,9 +1525,12 @@ async fn run(
             let serving = tokio::spawn(server.serve(local.clone(), async move {
                 let _ = serving_stopped.wait_for(|s| *s).await;
             }));
-            let expiry = tokio::spawn(agent_side::expire_reports(local.clone()));
             let ctx = agent_side::ctx(&data, &cfg, &local);
             let supervisor = Arc::new(supervisor);
+            let expiry = tokio::spawn(agent_side::expire_reports(
+                local.clone(),
+                supervisor.clone(),
+            ));
             let membership = {
                 let supervisor = supervisor.clone();
                 tokio::spawn(async move {
@@ -3081,7 +2898,7 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
-            std::process::ExitCode::FAILURE
+            std::process::ExitCode::from(exit_status(&*e))
         }
     }
 }
@@ -3139,18 +2956,22 @@ async fn main_async() -> Res<()> {
             peer_address,
             boot_proof,
             admin_key,
+            controller_child,
         } => {
             check_root_sealed(allow_unsealed_root)?;
-            init(
-                data,
-                (name, admin_key),
-                (tpm, boot_proof),
+            let launch = offline::Launch::for_node(&data, controller_child)?;
+            let args = offline::node_half::InitArgs {
+                name,
+                admin_key,
+                tpm,
+                boot_proof,
                 tpm_device,
                 tpm_ca,
                 roles,
                 peer_address,
-            )
-            .await
+                boot_log: PathBuf::from(torngat_agent::BOOT_EVENT_LOG),
+            };
+            offline::node_half::init(&data, &args, &launch)
         }
         Cmd::SetController { data, controller } => {
             torngat_agent::stage::require_root()?;
@@ -3188,20 +3009,23 @@ async fn main_async() -> Res<()> {
             keep_standby,
             name,
             admin_key,
+            controller_child,
         } => {
             check_root_sealed(allow_unsealed_root)?;
             let keep = keep_standby
                 .iter()
                 .map(|n| node_name(n))
                 .collect::<Res<_>>()?;
-            let admin_keys = admin_keys_from(&admin_key, ADMIN_KEY_NAME)?;
-            backup::restore(
-                data,
+            let launch = offline::Launch::for_node(&data, controller_child)?;
+            let args = offline::node_half::RestoreArgs {
                 backup,
                 tpm_device,
-                (peer_address, keep, name, admin_keys),
-            )
-            .await
+                peer_address,
+                keep,
+                name,
+                admin_key,
+            };
+            offline::node_half::restore(&data, &args, &mut read_line, &launch)
         }
         Cmd::RecoverStore {
             data,
@@ -3334,6 +3158,15 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
+    /// #144 step 1, S1-7b (Q16 a): the exit status of a recovery cut short is pinned. The agent
+    /// of one release reads the program of the same release, but the value is also what a node's
+    /// status is made of: a change is a change of the contract, not a refactoring.
+    #[test]
+    fn the_exit_status_of_a_recovery_cut_short_is_pinned() {
+        assert_eq!(EXIT_RECOVERY_CUT_SHORT, 78);
+        assert!(!matches!(EXIT_RECOVERY_CUT_SHORT, 0..=2 | 200..));
+    }
+
     /// The stop order: the membership task ends before the socket stops serving (a restart or a
     /// wipe of the program under way is finished while the program can still ask the agent).
     #[tokio::test(start_paused = true)]
@@ -3393,11 +3226,14 @@ mod tests {
             std::fs::create_dir(d.join(dir)).unwrap();
         }
         member_key::MemberKey::load_or_make(d, torngat_members::FIRST_ID).unwrap();
-        let e = fresh_controller(d, d).unwrap_err().to_string();
-        assert!(e.contains("holds a partial setup"), "{e}");
+        // Each half checks its own directory (#144 step 1, S1-7b), here one directory for both.
+        for e in [fresh_node(d), fresh_controller(d)] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("holds a partial setup"), "{e}");
+        }
         std::fs::remove_dir(d.join("store")).unwrap();
         assert!(
-            fresh_controller(d, d).is_err(),
+            fresh_node(d).is_err() && fresh_controller(d).is_err(),
             "any of what the setup made"
         );
     }
