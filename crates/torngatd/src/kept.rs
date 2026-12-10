@@ -14,7 +14,8 @@
 //!   tells the agent it may end it (`leave_allowed`, `left`). The wipe (`torngatd controller-wipe`)
 //!   empties the directory only with it, or with no copy at all (the program never ran there) and
 //!   no store; the copy goes last, so that a wipe cut short is finished by the next one. Once
-//!   recorded, the evidence is never taken back: each kind is a fact no later state undoes.
+//!   recorded, the evidence is never taken back: each kind is a fact no later state undoes, but
+//!   for a standby re-added under the same id (`meeting::Seen`).
 //! - **One update at a time** in the process ([`UPDATE`]): each reads the copy, changes it and
 //!   writes it whole under one lock, so that two never lose each other's change.
 //!

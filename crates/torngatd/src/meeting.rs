@@ -13,8 +13,8 @@
 //!   agrees (its record `removing` or `removed` at its last read behind the leader, or it is
 //!   no longer in its replica's committed membership after it was seen there: not a voter for a
 //!   controller, not a voter nor a learner for a member that does not vote), or the leader
-//!   refuses its key as a removed member's. Each is a fact no later state undoes, kept for good
-//!   once recorded (S1-6b, B1).
+//!   refuses its key as a removed member's. Each is a fact no later state undoes (but for a
+//!   standby re-added under the same id: [`Seen`]), kept for good once recorded (S1-6b, B1).
 //!   Otherwise it is refused and tried again. Since #144 step 1, S1-6b (owner's decision Q6 a,
 //!   2026-12-10), a replica without a working leader for [`Timing::no_leader`] no longer allows
 //!   it: an old standby of a forced recovery, or a voter the recovered controller never called,
@@ -141,8 +141,19 @@ pub(crate) struct Watch {
 /// The members a replica has seen in its committed membership since its watch started: as voters,
 /// and in it at all (voters and learners). Out of the membership is evidence only for a member
 /// seen in it first (#144 step 1, S1-6b, B1): a learner that replays its log from the start goes
-/// through earlier memberships that do not hold it yet, while a member id taken out never comes
-/// back (ids only grow), nor a voter taken out (only a record `removing` is demoted).
+/// through earlier memberships that do not hold it yet.
+///
+/// - A voter taken out does not come back as a voter while its record is current: only a record
+///   `removing` is demoted (`torngat_controller::membership::demotion`). This relies on no
+///   production caller of `Store::change_voters_if` (openraft's `ReplaceAllVoters`), which can
+///   take out any voter: today only tests call it. In a joint membership `voter_ids()` is the
+///   union of both sets, so a voter is out only once the joint change is over.
+/// - A learner taken out can come back under the same id: the membership reconciler adds again a
+///   learner whose record is current when Raft no longer has it (after a restore, or a snapshot
+///   of an older lineage). For a standby, out after in is therefore not always for good, and its
+///   `Records` evidence, once recorded, outlives such a re-add. That only weakens the check behind
+///   a later leave, an authenticated instruction of its own cluster's controller (which may end
+///   the membership anyway): no unauthenticated actor gains anything.
 #[derive(Debug, Default)]
 struct Seen {
     voters: std::collections::BTreeSet<NodeId>,
@@ -442,7 +453,8 @@ impl std::fmt::Display for Held {
 impl std::error::Error for Held {}
 
 /// What `w`'s replica says that member `id`'s membership is over, if it does, each a fact no later
-/// state undoes (B1: the evidence is kept for good): the leader refused this replica's own member
+/// state undoes but for a standby re-added under the same id ([`Seen`]; B1: the evidence is kept
+/// for good): the leader refused this replica's own member
 /// as removed ([`Evidence::Refused`]); its own record was `removing` or `removed` at the last read
 /// behind the leader's read index, or it is out of the replica's committed membership after the
 /// replica saw it in it (`votes`: as a voter; otherwise: as a voter or a learner; [`Seen`])
