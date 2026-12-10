@@ -470,8 +470,6 @@ async fn a_node_whose_compute_is_being_removed_starts_no_instance() {
     }
     power(&api, "vm-2", "stopped").await;
     in_phase(&api, "vm-2", "stopped").await;
-    // A third, not placed yet.
-    create_instance(&api, "vm-3").await;
 
     // `compute` taken away in the store itself.
     let mut node = stored(&e, "n2").await;
@@ -485,6 +483,10 @@ async fn a_node_whose_compute_is_being_removed_starts_no_instance() {
         .await
         .unwrap();
     keeps(data.path(), &told(&[])).await;
+    // A third, made now: no node has `compute`, so the scheduler places it nowhere. Made before,
+    // the scheduler could place it on n2 first, and the write below would then overwrite the
+    // node's report of it.
+    create_instance(&api, "vm-3").await;
 
     // A stopped instance turned on again is not started.
     power(&api, "vm-2", "running").await;
