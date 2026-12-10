@@ -18,8 +18,9 @@
 //!   would. A session that was served and then refused with a hint (the leader moved) starts the
 //!   next round with the hint, at once. A hinted leader that cannot serve yet (`UNAVAILABLE` with
 //!   a retry hint: its index is not ready just after it took over) is dialed again before the
-//!   round goes on, within its retry hint and at most [`HINTED_RETRY_MAX`]
-//!   ([`Round::retry_hinted`]).
+//!   round goes on, at 0.5 s doubling, each wait spread at random over the upper half of its
+//!   step, within its retry hint and at most [`HINTED_RETRY_MAX`] in a round, the same hint
+//!   followed again included ([`Round::retry_hinted`]).
 //! - **The fence** (`<data>/sync-fence.json`, [`Fence`]): the store history and the highest
 //!   revision the node acted on in it. A comparison of that history made at a lower revision (a
 //!   leader deposed but not yet told, which the node meets after a restart) is refused: the node
@@ -220,18 +221,23 @@ impl Round {
         }
     }
 
-    /// Dials `hint` next, at once, if the round may still follow a hint. Whether it will.
+    /// Dials `hint` next, at once, if the round may still follow a hint. Whether it will. The same
+    /// hint followed again keeps its waits ([`Round::retry_hinted`]): one bound per hinted
+    /// leader in a round, not one per time it is named.
     pub fn follow(&mut self, hint: SocketAddr) -> bool {
         if self.hints == 0 {
             return false;
         }
         self.hints -= 1;
-        self.queue.push_front(hint.to_string());
-        self.hinted = Some(Hinted {
-            addr: hint.to_string(),
-            until: None,
-            wait: HINTED_FIRST_WAIT,
-        });
+        let addr = hint.to_string();
+        self.queue.push_front(addr.clone());
+        if self.hinted.as_ref().is_none_or(|h| h.addr != addr) {
+            self.hinted = Some(Hinted {
+                addr,
+                until: None,
+                wait: HINTED_FIRST_WAIT,
+            });
+        }
         true
     }
 

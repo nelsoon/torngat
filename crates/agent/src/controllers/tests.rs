@@ -696,6 +696,50 @@ fn a_hinted_leader_not_ready_yet_is_dialed_again_within_its_retry_hint() {
     }
 }
 
+/// S1 (pre-PR review): the 10 s are per round, not per hint followed. A hinted leader whose
+/// retries ran out, hinted again by another candidate in the same round, is dialed once more at
+/// once (a hint is followed as before) but not dialed again on its not-ready answer: its wait is
+/// over, it does not start another one.
+#[test]
+fn a_hinted_leader_followed_again_in_the_same_round_gets_no_second_wait() {
+    let list = [
+        a("192.0.2.1:7443"),
+        a("192.0.2.2:7443"),
+        a("192.0.2.3:7443"),
+    ];
+    let mut round = Round::new("n1", None, None, &list, None);
+    round.next();
+    let hint = a("198.51.100.9:7443");
+    assert!(round.follow(hint));
+    assert_eq!(round.next(), Some(hint.to_string()));
+    let mut t = Instant::now();
+    let mut retries = 0;
+    while let Some(w) = round.retry_hinted(&hint.to_string(), &not_ready(10_000), t, u64::MAX) {
+        retries += 1;
+        assert!(retries <= MOST_HINTED_RETRIES);
+        t += w;
+        assert_eq!(round.next(), Some(hint.to_string()));
+    }
+    assert_eq!(retries, 4);
+    // The round goes on; the next candidate names the same leader again.
+    assert!(round.next().is_some());
+    assert!(round.follow(hint));
+    assert_eq!(round.next(), Some(hint.to_string()), "followed at once");
+    assert_eq!(
+        round.retry_hinted(&hint.to_string(), &not_ready(10_000), t, u64::MAX),
+        None,
+        "no second wait in the same round"
+    );
+    // Another hint followed meanwhile is a wait of its own.
+    let other = a("198.51.100.8:7443");
+    assert!(round.follow(other));
+    assert_eq!(round.next(), Some(other.to_string()));
+    assert_eq!(
+        round.retry_hinted(&other.to_string(), &not_ready(10_000), t, u64::MAX),
+        Some(Duration::from_millis(500) - Duration::from_nanos(1))
+    );
+}
+
 /// Q9-6: nodes that a leader change sends to the same hinted leader, not ready yet, do not dial it
 /// again at the same time: the waits differ with the random value, within their bounds.
 #[test]
