@@ -263,7 +263,7 @@ fn in_place_node(data: &Path, cdata: &Path) -> Res<Option<(Box<NodeConfig>, Vec<
         return Ok(None);
     }
     // A node that never held a membership may have no controller's directory yet: made here, as
-    // root (#144 step 1: S1-7 gives the offline commands the controller's user).
+    // root (#144 step 1: S1-7b gives `init` and `restore` the controller's user).
     crate::private_dir(cdata)?;
     let held = crate::hold_both(data, cdata)?;
     crate::recover::refuse_if_cut(cdata)?;
@@ -498,7 +498,7 @@ async fn restore_with(
     mut answer: impl FnMut() -> Res<Zeroizing<String>>,
 ) -> Res<()> {
     // The controller's files go to its own directory; this process writes both until the command
-    // runs its controller half as the controller user (S1-7).
+    // runs its controller half as the controller user (S1-7b).
     let cdata = crate::controller_dir(&data)?;
     let node = in_place_node(&data, &cdata)?;
     if node.is_some() && name.is_some() {

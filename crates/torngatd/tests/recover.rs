@@ -34,7 +34,7 @@ fn name(n: &str) -> Name {
 /// The real program, `args` on `data`, with `input` on its standard input.
 fn torngatd(args: &[&str], data: &Path, input: &str) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(args)
+        .args(common::halves(args))
         .arg("--data")
         .arg(data)
         .stdin(Stdio::piped())
@@ -334,7 +334,7 @@ impl Lost {
     /// [`Lost::recover`] that waits for the prompt, runs `meanwhile`, then types the confirmation.
     fn recover_after(&self, args: &[&str], meanwhile: impl FnOnce()) -> Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-            .args(self.args(args))
+            .args(common::halves(&self.args(args)))
             .arg("--data")
             .arg(&self.data)
             .stdin(Stdio::piped())
@@ -1507,6 +1507,146 @@ fn run_refuses_an_interrupted_recovery() {
             refused_on(d, &args, "yes\n", "torngatd recover-store` again");
         }
     }
+}
+
+/// #144 step 1, S1-7a, S7-2: the controller half never has the node half's standard error (the
+/// operator's terminal): while it waits for the confirmation, its standard error is a pipe, not
+/// its node half's, which copies it.
+#[test]
+fn the_half_s_standard_error_is_not_the_node_half_s() {
+    let lost = Lost::new();
+    let ctl = common::ctl(&lost.data);
+    let mut seen = None;
+    let o = lost.recover_after(&Lost::without(), || {
+        let mut halves = Vec::new();
+        for e in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else {
+                continue;
+            };
+            let args: Vec<String> = cmd
+                .split(|b| *b == 0)
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect();
+            if args.iter().any(|a| a == "controller-half")
+                && args.iter().any(|a| Path::new(a) == ctl)
+            {
+                halves.push(e.path());
+            }
+        }
+        assert_eq!(halves.len(), 1, "{halves:?}");
+        let half = &halves[0];
+        let status = std::fs::read_to_string(half.join("status")).unwrap();
+        let parent = status
+            .lines()
+            .find_map(|l| l.strip_prefix("PPid:"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let its = std::fs::read_link(half.join("fd/2")).unwrap();
+        let node_half = std::fs::read_link(format!("/proc/{parent}/fd/2")).unwrap();
+        seen = Some((its, node_half));
+    });
+    let (ok, out) = said(&o);
+    assert!(ok, "{out}");
+    let (its, node_half) = seen.unwrap();
+    assert!(its.to_string_lossy().starts_with("pipe:"), "{its:?}");
+    assert_ne!(its, node_half);
+}
+
+/// #144 step 1, S1-7a: only a recovery checks the node's CA (`identity/ca.pem`); a swap cut short
+/// is finished without it, and a recovery without it is refused, nothing changed.
+#[test]
+fn a_cut_swap_is_finished_without_the_node_s_ca() {
+    let lost = Lost::new();
+    let d = &lost.data;
+    let ca = d.join("identity/ca.pem");
+    let kept_ca = std::fs::read(&ca).unwrap();
+    std::fs::remove_file(&ca).unwrap();
+    let before = trees(d);
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(!ok && out.contains("identity/ca.pem"), "{out}");
+    assert!(trees(d) == before, "a recovery refused changes nothing");
+    std::fs::write(&ca, &kept_ca).unwrap();
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(ok, "{out}");
+
+    // Cut inside the swap (as `an_interrupted_recovery_is_finished_or_started_again`), the node's
+    // CA gone.
+    let aside = std::fs::read_dir(common::ctl(d).join("replaced"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    let recovered = tree(&common::ctl(d).join("store"));
+    std::fs::rename(
+        common::ctl(d).join("store"),
+        common::ctl(d).join("store.new"),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(common::ctl(d).join("member")).unwrap();
+    std::fs::write(
+        common::ctl(d).join("recover.json"),
+        format!(
+            r#"{{"phase":"swap","version":1,"cluster":"{}","id":1,"forced":{{"term":9,"leader":1,"index":99}},"aside":"{aside}"}}"#,
+            lost.uid
+        ),
+    )
+    .unwrap();
+    std::fs::remove_file(&ca).unwrap();
+    let (ok, out) = said(&lost.recover(&Lost::without(), ""));
+    assert!(ok && out.contains("cut short was finished"), "{out}");
+    assert!(tree(&common::ctl(d).join("store")) == recovered);
+    assert!(!common::ctl(d).join("recover.json").exists());
+}
+
+/// #144 step 1, S1-7a, O2c: the command's node half killed at the prompt (an SSH session that
+/// drops): its controller half ends at once on its closed input (its directory's lock is free),
+/// leaving a cut state the next run handles: its copy, no recovery state, the store untouched.
+/// The recovery run again succeeds.
+#[test]
+fn a_recovery_whose_node_half_dies_is_a_cut_recovery() {
+    let lost = Lost::new();
+    let d = &lost.data;
+    let ctl = common::ctl(d);
+    let store = tree(&ctl.join("store"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(common::halves(&lost.args(&Lost::without())))
+        .arg("--data")
+        .arg(d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = c.stderr.take().unwrap();
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains(ASKED) {
+        let mut b = [0u8; 256];
+        let n = stderr.read(&mut b).unwrap();
+        assert!(n > 0, "{}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&b[..n]);
+    }
+    c.kill().unwrap();
+    c.wait().unwrap();
+    let dir = std::fs::File::open(&ctl).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while dir.try_lock().is_err() {
+        assert!(
+            Instant::now() < end,
+            "the controller half still holds its directory"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(dir);
+    assert!(ctl.join("store.new").is_dir(), "its copy is left");
+    assert!(!ctl.join("recover.json").exists());
+    assert!(tree(&ctl.join("store")) == store, "the store is untouched");
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(ok, "{out}");
+    assert!(!ctl.join("store.new").exists());
 }
 
 /// Row 35: `--show` prints the store's vote, last entry and voters, read from a copy, and changes
