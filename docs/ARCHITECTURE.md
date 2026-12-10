@@ -58,6 +58,20 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   controller restart. Control, join and API connections set `TCP_NODELAY` on both sides; the
   control endpoint's pending-connection queue is sized for every node coming back at once
   (`CONTROL_BACKLOG`, capped by the kernel at `net.core.somaxconn`, which the image raises).
+- The control protocol (agent and controllers, port 7443) has a number (`torngat_proto::protocol`):
+  a release speaks its own and the one before it (number 1: 1 and "none", a release before
+  numbers). The agent announces both in `Register` and on the first `Sync` page, the controller in
+  the `Register` answer and in `Start`; a session is spoken in the highest number both speak
+  (`agree`). With none in common the controller refuses `Register` and `Sync`
+  (`FAILED_PRECONDITION`, its numbers in `torngat-control-protocol` and
+  `torngat-control-protocol-oldest`) after authentication and before reading the report; a node
+  that shares none with a controller's answer or `Start` ends the session before its first
+  heartbeat. Either way the round ends, the agent says so once a minute and tries again after a
+  minute more than its usual wait, and stops nothing. The controller keeps the node's number as
+  `status.control_protocol` (server-set). The three protocol numbers share no constant and no
+  rule: the control number is agreed per session; the peer protocol number
+  (`torngat_peer::PEER_PROTOCOL`) follows the cluster level; the local protocol
+  (`torngat_local::PROTOCOL`) is matched exactly between one node's agent and controller program.
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
   `World::roles_of`), takes them only from a complete comparison and keeps them whole
   (`<data>/roles.json`, `crates/agent/src/roles.rs`). Its guest paths (the QEMU runtime, the

@@ -249,6 +249,7 @@ async fn register_records_the_connection_s_address_not_the_reported_one() {
     c.register(RegisterRequest {
         api_version: API_VERSION.into(),
         node_status_json: serde_json::to_vec(&status).unwrap(),
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -278,6 +279,7 @@ async fn an_unchanged_registration_writes_nothing() {
     let request = || RegisterRequest {
         api_version: API_VERSION.into(),
         node_status_json: serde_json::to_vec(&serde_json::json!({"agent_version": "x"})).unwrap(),
+        ..Default::default()
     };
     c.register(request()).await.unwrap();
     let key = torngat_controller::keys::node(&n("n1")).unwrap();

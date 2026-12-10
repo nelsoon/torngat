@@ -319,6 +319,7 @@ fn start(history: &[u8]) -> Msg {
     Msg::Start(Start {
         history: history.to_vec(),
         stream: 7,
+        ..Default::default()
     })
 }
 

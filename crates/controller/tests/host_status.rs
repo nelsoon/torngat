@@ -36,6 +36,7 @@ async fn register(cfg: &AgentConfig, host: Value) -> Result<(), tonic::Status> {
     c.register(RegisterRequest {
         api_version: API_VERSION.into(),
         node_status_json: serde_json::to_vec(&json!({"host": host})).unwrap(),
+        ..Default::default()
     })
     .await
     .map(|_| ())
@@ -166,6 +167,7 @@ async fn register_raw(cfg: &AgentConfig, body: &[u8]) -> Result<(), tonic::Statu
     c.register(RegisterRequest {
         api_version: API_VERSION.into(),
         node_status_json: body.to_vec(),
+        ..Default::default()
     })
     .await
     .map(|_| ())

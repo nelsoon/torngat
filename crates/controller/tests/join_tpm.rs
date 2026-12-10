@@ -557,6 +557,7 @@ async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
         .register(torngat_proto::v1::RegisterRequest {
             api_version: torngat_proto::API_VERSION.into(),
             node_status_json: serde_json::to_vec(&status).unwrap(),
+            ..Default::default()
         })
         .await
         .unwrap();

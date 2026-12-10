@@ -20,6 +20,7 @@ fn register(status: &NodeStatus) -> RegisterRequest {
     RegisterRequest {
         api_version: torngat_proto::API_VERSION.into(),
         node_status_json: serde_json::to_vec(status).unwrap(),
+        ..Default::default()
     }
 }
 

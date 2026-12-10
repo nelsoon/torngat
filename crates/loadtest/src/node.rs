@@ -188,6 +188,9 @@ impl FakeNode {
         let register = RegisterRequest {
             api_version: API_VERSION.into(),
             node_status_json: self.status.to_string().into_bytes(),
+            // This release's numbers, as the agent announces them.
+            protocol: torngat_proto::CONTROL_PROTOCOL,
+            protocol_oldest: torngat_proto::CONTROL_PROTOCOL_OLDEST,
         };
         if let Err(e) = timed(&stats, "register", client.register(register)).await {
             return e;
@@ -418,6 +421,8 @@ fn flap_tasks(
                             let r = RegisterRequest {
                                 api_version: API_VERSION.into(),
                                 node_status_json: status.to_string().into_bytes(),
+                                protocol: torngat_proto::CONTROL_PROTOCOL,
+                                protocol_oldest: torngat_proto::CONTROL_PROTOCOL_OLDEST,
                             };
                             timed(&stats, "flap.register", client.register(r))
                                 .await

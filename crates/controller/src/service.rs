@@ -15,6 +15,7 @@ use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Role};
 use torngat_api::{Name, Object, ObjectMeta, Scope};
 use torngat_hostupdate::status::StatusFault;
 use torngat_proto::API_VERSION;
+use torngat_proto::protocol::{NOT_OF_FORM, Speaks};
 use torngat_proto::v1::control_server::Control;
 use torngat_proto::v1::*;
 use torngat_store::{Precondition, StoreError};
@@ -45,6 +46,8 @@ pub struct ControlService {
     member_certs: Arc<RenewalLimit>,
     /// Why each node's host status was last not accepted, to warn once per cause.
     host_faults: Arc<HostFaults>,
+    /// The control protocol numbers each node was last refused for, to warn once per pair.
+    protocol_faults: Arc<Faults<Speaks>>,
     /// What reaches each node, from which its streams' sets are built.
     index: NodeIndex,
 }
@@ -52,22 +55,26 @@ pub struct ControlService {
 /// Nodes whose last host-status fault [`HostFaults`] remembers at most.
 const MAX_HOST_FAULTS: usize = 4096;
 
-/// The last reason each node's host status was not accepted: a warning is logged when it
-/// changes, not at every `Register`. Bounded: past [`MAX_HOST_FAULTS`] nodes an arbitrary one is
-/// forgotten (it may be warned about again), so deleted nodes cannot pile up.
+/// The last fault of each node (why its host status was not accepted, or the control protocol
+/// numbers it was refused for): a warning is logged when it changes, not at every `Register`.
+/// Bounded: past [`MAX_HOST_FAULTS`] nodes an arbitrary one is forgotten (it may be warned about
+/// again), so deleted nodes cannot pile up.
 #[derive(Debug)]
-pub(crate) struct HostFaults {
+pub(crate) struct Faults<V> {
     max: usize,
-    last: Mutex<HashMap<Name, &'static str>>,
+    last: Mutex<HashMap<Name, V>>,
 }
 
-impl Default for HostFaults {
+/// Why each node's host status was last not accepted.
+pub(crate) type HostFaults = Faults<&'static str>;
+
+impl<V: Copy + PartialEq> Default for Faults<V> {
     fn default() -> Self {
         Self::with_max(MAX_HOST_FAULTS)
     }
 }
 
-impl HostFaults {
+impl<V: Copy + PartialEq> Faults<V> {
     pub(crate) fn with_max(max: usize) -> Self {
         Self {
             max: max.max(1),
@@ -76,7 +83,7 @@ impl HostFaults {
     }
 
     /// Records `fault` (`None`: accepted) for `node`; true when it is a new one to warn about.
-    pub(crate) fn note(&self, node: &Name, fault: Option<&'static str>) -> bool {
+    pub(crate) fn note(&self, node: &Name, fault: Option<V>) -> bool {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         match fault {
             None => {
@@ -137,6 +144,8 @@ impl Report {
             held_certificate_expire_time: self.held_certificate_expire_time,
             // Server-set: what the controller saw of the connection, and the member record.
             control_address: None,
+            // Server-set: from the registration's own field.
+            control_protocol: None,
             member: None,
             member_error: None,
             // Server-set: shown from the controller's record of the node's last boot check.
@@ -195,13 +204,57 @@ impl ControlService {
         }
         index.follow_leader(ctl.leader.clone());
         Self {
-            sync: crate::sync_service::SyncCtx::new(index.clone(), ctl.store.clone()),
+            sync: crate::sync_service::SyncCtx::new(index.clone(), ctl.store.clone())
+                .speaking(ctl.control_protocol()),
             ctl,
             renewals: Arc::default(),
             member_certs: Arc::default(),
             host_faults: Arc::default(),
+            protocol_faults: Arc::default(),
             index,
         }
+    }
+
+    /// The node `me`'s control protocol numbers as its `Register` announces them, judged against
+    /// this controller's: of their form (else `INVALID_ARGUMENT`) and sharing a number with it
+    /// (else the refusal of [`torngat_proto::protocol::refusal`]). A refusal is logged once per
+    /// node and announced pair, as numbers only.
+    fn judge(&self, me: &Name, own: u32, oldest: u32) -> Result<Speaks, Status> {
+        let mine = self.ctl.control_protocol();
+        let node = match Speaks::checked(own, oldest) {
+            Ok(n) => n,
+            Err(e) => {
+                if self.protocol_faults.note(me, Some(e.0)) {
+                    tracing::warn!(node = %me, node_protocol = own, node_oldest = oldest,
+                        "control protocol refused: this node's numbers are not of their form");
+                }
+                return Err(Status::invalid_argument(NOT_OF_FORM));
+            }
+        };
+        match torngat_proto::protocol::agree(node, mine) {
+            Ok(session) => {
+                self.protocol_faults.note(me, None);
+                tracing::debug!(node = %me, session, "control protocol of a registration");
+                Ok(node)
+            }
+            Err(_) => {
+                if self.protocol_faults.note(me, Some(node)) {
+                    tracing::warn!(node = %me, node_protocol = node.own, node_oldest = node.oldest,
+                        controller_protocol = mine.own, controller_oldest = mine.oldest,
+                        "control protocol refused: no number in common with this node");
+                }
+                Err(torngat_proto::protocol::refusal(mine, node))
+            }
+        }
+    }
+
+    /// The answer of an accepted `Register`: this controller's numbers.
+    fn registered(&self) -> Response<RegisterResponse> {
+        let mine = self.ctl.control_protocol();
+        Response::new(RegisterResponse {
+            protocol: mine.own,
+            protocol_oldest: mine.oldest,
+        })
     }
 }
 
@@ -474,11 +527,16 @@ impl Control for ControlService {
         // becomes a member): the controller's view of the connection, never the node's report.
         let control_address = req.remote_addr().map(|a| a.ip().to_canonical());
         let req = req.into_inner();
+        // The control protocol first: refused, nothing of the report is read, nothing written,
+        // and the node is not counted live.
+        let speaks = self.judge(&me, req.protocol, req.protocol_oldest)?;
         check_version(&req.api_version)?;
         let (mut reported, sent_host) = serde_json::from_slice::<Report>(&req.node_status_json)
             .map_err(|_| Status::invalid_argument("malformed node status"))?
             .split();
         reported.control_address = control_address;
+        // Server-set: from the registration's own field, never from the report ("none": absent).
+        reported.control_protocol = (speaks.own != 0).then_some(speaks.own);
         reported
             .validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -528,7 +586,7 @@ impl Control for ControlService {
                     // Nothing new: nothing is written (nor its update time moved).
                     if status == node.status {
                         self.ctl.live.touch(&me);
-                        return Ok(Response::new(RegisterResponse {}));
+                        return Ok(self.registered());
                     }
                     node.status = status;
                     node.metadata.update_time = Some(OffsetDateTime::now_utc());
@@ -562,7 +620,7 @@ impl Control for ControlService {
                         return Err(Status::permission_denied("node is not enrolled"));
                     }
                     self.ctl.live.touch(&me);
-                    return Ok(Response::new(RegisterResponse {}));
+                    return Ok(self.registered());
                 }
                 Err(StoreError::PreconditionFailed { .. }) => continue,
                 Err(e) => return Err(store_err(e)),

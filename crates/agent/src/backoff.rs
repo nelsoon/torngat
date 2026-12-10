@@ -22,6 +22,10 @@ pub struct Policy {
     pub max: Duration,
     /// A session that received its first comparison and then lasted this long was healthy.
     pub healthy: Duration,
+    /// Added to the wait after a round that ended for the control protocol (no number in common
+    /// with the controller, or its numbers not of their form): a node not served for its number
+    /// tries again no sooner than this.
+    pub refused: Duration,
 }
 
 impl Policy {
@@ -33,11 +37,13 @@ impl Policy {
     /// control endpoint's queue absorbs. A longer cap belongs with admission on the controller and
     /// a retry hint (the controller sends one, `torngat-retry-after-ms`; the agent does not read
     /// it yet). The reset rule keeps a controller that fails again
-    /// soon after it starts from bringing every node back at the shortest wait.
+    /// soon after it starts from bringing every node back at the shortest wait. A round refused
+    /// for the control protocol waits a minute more: an update ends it, not a retry.
     pub const AGENT: Policy = Policy {
         first: Duration::from_secs(1),
         max: Duration::from_secs(20),
         healthy: Duration::from_secs(120),
+        refused: Duration::from_secs(60),
     };
 }
 
@@ -144,7 +150,8 @@ mod tests {
             Policy {
                 first: S(1),
                 max: S(20),
-                healthy: S(120)
+                healthy: S(120),
+                refused: S(60),
             }
         );
         assert_eq!(Policy::default(), Policy::AGENT);
@@ -216,6 +223,7 @@ mod tests {
             first: Duration::from_millis(100),
             max: Duration::from_millis(300),
             healthy: S(1),
+            refused: S(1),
         };
         let mut b = Backoff::new(p);
         let caps: Vec<_> = (0..4)
@@ -236,6 +244,7 @@ mod tests {
             first: Duration::ZERO,
             max: Duration::ZERO,
             healthy: Duration::ZERO,
+            refused: Duration::ZERO,
         };
         let mut b = Backoff::new(zero);
         for held in [None, Some(Duration::ZERO), Some(S(1)), None] {
@@ -248,6 +257,7 @@ mod tests {
             first: S(2),
             max: S(1),
             healthy: S(1),
+            refused: S(1),
         });
         b.next(None, 0);
         assert_eq!(b.cap(), S(2));

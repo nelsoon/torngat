@@ -130,6 +130,9 @@ mod tests {
             last: true,
             history: vec![0xff; MAX_HISTORY_BYTES],
             kinds: vec![i32::MAX; 64],
+            // The control protocol numbers at their longest on the wire.
+            protocol: u32::MAX,
+            protocol_oldest: u32::MAX,
         };
         assert!(
             page.encoded_len() <= MAX_SYNC_UP_BYTES,

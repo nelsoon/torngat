@@ -238,3 +238,19 @@ refused`, with the member id and the reason). The node asks again by itself, a m
 | controller log: "a controller recovered alone (`torngatd recover-store`) says it replaced this membership" | a former controller was called by a controller recovered with `recover-store`; the log says what it answered | `Left`: it is a plain node now, wiped at its next start; `Refused`: the recovered controller stands down; `Wait`: it is asked again |
 | `torngatd restore`: `is not the backup's CA` | a restore in place on a node of another cluster | restore on an empty `/var/lib/torngat` instead, or on a node of that cluster |
 | `torngatd restore`: `holds its key in a file while the backup's cluster requires TPMs` | a restore in place keeps the node's key | restore on a node whose key is in its TPM, or on an empty `/var/lib/torngat` |
+
+## The control protocol
+
+A node and a controller each speak two numbers of the control protocol, their release's and the one before it (see
+[Controllers and nodes of two releases work together](changes.md#controllers-and-nodes-of-two-releases-work-together)).
+A node refused for it keeps running its instances; nothing is stopped or removed on it, and it is served at its first
+try once the older side is updated.
+
+| Message | What it means | What to do |
+|---|---|---|
+| node log: `control protocol refused: this node is not served until it is updated; what it runs keeps running` (at most once a minute, with the numbers of both sides and the controller's address) | the node's release is two or more releases behind the controller's: they share no number. The node tries again every minute or so | update the node, one release at a time. `torngat node get NAME` shows the number of its last accepted registration |
+| node log: `control protocol refused: this node is not served until this controller is updated; what it runs keeps running` | the controller's release is two or more releases behind the node's (for example, a node updated ahead of its controllers, or controllers sent back to an older image) | update the controllers, one release at a time |
+| node log: `control protocol refused: this controller's numbers are not of their form` | the controller announced numbers this node cannot read | check that the address the node dials is one of your controllers, and its release |
+| node log (a node of a release before numbers): `control protocol: this node announces no number (a release before protocol numbers); ...: update this node`, at each try | the node is older than the release before the controller's | update the node |
+| controller log: `control protocol refused: no number in common with this node` (once per node and numbers, with both sides' numbers) | that node is not served by this controller | update the older side, one release at a time |
+| controller log: `control protocol refused: this node's numbers are not of their form` | the node announced numbers that no release uses: it is refused (`INVALID_ARGUMENT`) and nothing it reports is kept | check the node's software: a release of Torngat never sends this |

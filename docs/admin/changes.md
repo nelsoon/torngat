@@ -26,6 +26,39 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Controllers and nodes of two releases work together
+
+The protocol between a node and the controllers (the control protocol) now has a number, and each release speaks two:
+its own and the one before it. When a node connects, it and the controller each say which numbers they speak, and
+they talk in the highest number both speak. This release is number 1, and it also speaks with the release before it,
+which has no number: a node of this release works with a controller of the previous one, and a node of the previous
+release with a controller of this one. So from this release on, controllers and nodes do not need to be updated
+together, and there is no order between them: update the controllers first or the nodes first. Update one release at
+a time, as for [the cluster level](#the-cluster-level): a node and a controller two releases apart share no number.
+
+`torngat node get NAME` shows the number the node's agent spoke at its last accepted registration
+(`status.control_protocol`; absent for a node of a release before numbers). `torngat node list` has no column for it.
+
+A node that shares no number with the controller is refused: it is not served (no changes reach it, it is not counted
+live, nothing new is placed on it), and what it runs keeps running: its instances are not stopped and nothing is
+removed from it. Its log says, once a minute, `control protocol refused: this node is not served until it is updated`
+(or `until this controller is updated`, when the controller is the older side), with the numbers of both sides; it
+tries again every minute or so, and is served at its first try once the older side is updated. The controller's log
+says `control protocol refused: no number in common with this node` once per node and numbers. A node of a release
+before numbers that is refused by a later controller prints the controller's message (`control protocol: this node
+announces no number ...: update this node`) in its log at each try. See
+[troubleshooting](troubleshooting.md#the-control-protocol).
+
+A node whose operating system was updated two releases ahead of its controller is refused in the same way, so it
+completes no comparison with its controller, and it returns to its previous image by
+[the rule of a trial boot](#a-new-host-version-is-kept-only-once-the-node-reaches-its-controller).
+
+This covers the control protocol only. Rolling upgrades are still not supported (see
+[Deleting an instance takes two steps](#deleting-an-instance-takes-two-steps-breaking)): the store's forms follow the
+cluster level, and the members of the store keep their own peer protocol number.
+
+Going back to the previous release is a plain update back: it ignores the numbers.
+
 ## The controller runs as a program of its own (breaking)
 
 On a controller, and on a node that keeps a copy of the store, the store, the keys, the certificates and the API, control
@@ -522,6 +555,8 @@ What this means for you:
   while such an instance is on it.
 - **Update the controller and every node together**, as for the [sync protocol](#controller-and-nodes-are-updated-together-the-sync-protocol-breaking):
   a node of the previous version never reports a `deleting` instance stopped, so its instances stay `deleting`.
+  (That was for that release; from control protocol 1 on, see
+  [Controllers and nodes of two releases work together](#controllers-and-nodes-of-two-releases-work-together).)
 - **Every controller and every API server must run this version before any instance is deleted.** An API server
   of the previous version still removes an instance in one write, whatever its node does. A controller of the
   previous version can mark the delete's operation done while the instance still runs on its node, and a controller
@@ -552,6 +587,8 @@ the stream it asks for, `controller session ended` in the node's log) and it tri
 its instances keep running as they are and nothing new is started or stopped on it, but image imports on it stop and
 the consoles of its instances cannot be opened; it catches up when both sides run this version. Going back to the
 previous version means going back on the controller and every node, also together.
+(That was for that release; from control protocol 1 on, see
+[Controllers and nodes of two releases work together](#controllers-and-nodes-of-two-releases-work-together).)
 
 What you see:
 
@@ -842,6 +879,7 @@ part of one build reports the same two values:
 | The controller's API | `torngat version`, or `torngat api GET /v1/version` | `{"version": "2026.1.0", "name": "..."}` |
 | A node's daemon | `torngatd --version` on the node | `2026.1.0 (unnamed)` |
 | A node's agent, as the controller knows it | `torngat node list` (`AGENT VERSION`), `torngat node get NAME` | the bare version |
+| The control protocol number a node's agent speaks, as the controller knows it | `torngat node get NAME` (`status.control_protocol`) | a number (absent: a release before numbers); see [above](#controllers-and-nodes-of-two-releases-work-together) |
 | A node's image and platform extension, as the controller knows them | `torngat node list` (`OS`, `PLATFORM`), `torngat node get NAME` (`status.host`) | the bare version (see [below](#a-nodes-host-image-and-last-update)) |
 | A node's image | `hostnamectl`, or `/etc/os-release` on the node | `PRETTY_NAME="Torngat 2026.1.0 unnamed (Debian ...)"`, and `TORNGAT_RELEASE_NAME=` |
 

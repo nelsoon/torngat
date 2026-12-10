@@ -102,6 +102,9 @@ pub struct Controller {
     /// Whether this controller is current as the leader ([`leader::Current`]): recorded by its
     /// node index's confirmations.
     pub current: leader::Current,
+    /// The control protocol numbers this controller speaks (this release's, unless a test builds
+    /// a controller of another number: [`Controller::with_control_protocol`]).
+    control_protocol: torngat_proto::protocol::Speaks,
 }
 
 impl Controller {
@@ -116,8 +119,21 @@ impl Controller {
             boot_nonces: Arc::default(),
             leader: leader::Leader::unnamed(store.clone()),
             current: leader::Current::new(store.clone()),
+            control_protocol: torngat_proto::protocol::Speaks::THIS_RELEASE,
             store,
         }
+    }
+
+    /// Speaks the control protocol numbers `speaks` instead of this release's: for tests of a
+    /// cluster of two releases.
+    pub fn with_control_protocol(mut self, speaks: torngat_proto::protocol::Speaks) -> Self {
+        self.control_protocol = speaks;
+        self
+    }
+
+    /// The control protocol numbers this controller speaks.
+    pub fn control_protocol(&self) -> torngat_proto::protocol::Speaks {
+        self.control_protocol
     }
 
     /// Names the leader with `leader` (its node and addresses, from the member records).
