@@ -45,9 +45,11 @@ and join endpoints now run in the controller program, `torngat-controller.servic
   them in a drop-in of `torngat-controller.service` ([install](install.md)).
 - While a recovery is cut short (`/var/lib/torngat-controller/recover.json`) the controller program refuses to start and
   is started again every 2 seconds; the agent runs on.
-- The base image must have the `torngat-controller` user (made at boot by `systemd-sysusers` from the image): an
-  extension of this version on an older base image cannot start the controller program.
+- The base image must have the `torngat-controller` user (made at boot by `systemd-sysusers` from the image): on an
+  older base image the agent runs on and logs that the user is missing, the controller's unit fails, and the node acts
+  on no membership of the store. Install the node again from this release's host image.
 - `torngat-install-extension` restarts the controller program too, after `torngatd`.
+- The controller program is started again 2 seconds after any failure, without a limit.
 
 ## A node runs instances only with compute (breaking)
 

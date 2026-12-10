@@ -75,7 +75,7 @@ With several controllers, each one answers the API. A controller that does not l
 sends the client to the network address (port 8443) of the controller that leads, which checks it again and does the
 work. That address is the IP address the controllers know the leader by (its peer address, which `torngat member
 list` shows) at port 8443, whatever `--api-tls` says: so with several controllers, keep each one's network listener
-on its peer address, port 8443 (or on every address, the default). `torngatd run` logs a warning at start when
+on its peer address, port 8443 (or on every address, the default). The controller program logs a warning at start when
 `--api-tls` does not take that address. The machine you administer from must reach port 8443 of every controller, not
 only of the one you give it. Give the client the address of every controller ([several addresses](cli.md#connect)).
 An SSH tunnel to the loopback listener works to the controller that leads only (a controller that does not lead

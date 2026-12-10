@@ -607,8 +607,12 @@ One executable, two programs:
   unit runs (only with the program stopped and no member section). The program
   (`crates/torngatd/src/program.rs`) refuses root, refuses a recovery cut short before it asks the
   agent, takes its membership from `hello` and reports its state; the agent acts on a report only
-  for the section's id. Still to come: the wipe on the program's own evidence and the CA pinned
-  across restarts (S1-6b), the offline commands' halves as the controller user (S1-7).
+  for the section's id. The program keeps the membership of its first `hello` and ends with a
+  failure when a later one names another (its unit starts it again); the agent switches the node
+  to the controller's role on the program's `keys_held`, from a fresh report. A node without the
+  controller's user (an older base image) runs its agent alone. Still to come: the wipe on the
+  program's own evidence and the CA pinned across restarts (S1-6b), the offline commands' halves
+  as the controller user (S1-7).
 - A node learns its roles from the controller. The paths that run guests start only on a node
   with the compute role, or while instances of its own remain (see the node's
   roles under Components).
