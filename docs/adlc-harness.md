@@ -349,3 +349,17 @@ Not needed for test fixes, docs, or small bugs with a known cause outside those 
 - Nits and doc polish found late go to a follow-up issue, unless they concern data loss or
   secrets.
 - A third fix round needs the owner's go first.
+
+## 7. Friction and flaky tests
+Friction is anything in how the work is done that costs time or blocks it: a tool, a hook or
+agent rule, CI, or the PR process. Examples: a yanked dependency failing every PR, a guard
+refusing a routine command, a stacked PR left behind its base.
+
+- Each friction gets its own issue with the label `friction`, filed by the agent when it hits
+  it, without asking the owner. The body says what happened, what it cost, and the fix (done,
+  proposed, or none known). A proposed fix that changes the harness still needs the owner.
+- The issue is closed when the fix is in place. When another issue already tracks the fix, the
+  friction issue links to it instead of repeating it.
+- Product bugs are not friction: they get their own issue or go on an existing one.
+- Flaky tests are not filed one by one: each goes as a comment on #139, with the test, the
+  failure and how often it passed alone.
