@@ -1736,17 +1736,27 @@ async fn a_comparison_cut_by_a_leader_change_stops_nothing() {
     three.stop_schedulers();
     let dir = TempDir::new().unwrap();
     let cfg = three.node("n1", 1, dir.path()).await;
-    // About 12 MB of answer (200 messages of about 60 KiB): well over what the transport holds
-    // for a node that does not read, about 3.4 MB: the client's HTTP/2 stream window (2 MiB), the
-    // server's HTTP/2 send buffer (400 KiB) and `SEND_QUEUE` (16) messages of about 60 KiB, about
-    // 1 MB. Measured: 57 of the 200 reach the node.
-    const MANY: usize = 200;
-    let user_data = "x".repeat(60 * 1024);
+    // About 8 MB of answer (400 messages of about 20 KiB): well over what the transport holds
+    // for a node that does not read, about 3 MB: the client's HTTP/2 stream window (2 MiB), the
+    // server's HTTP/2 send buffer (400 KiB) and `SEND_QUEUE` (16) messages. The bulk is in the
+    // labels (64, at the longest key and value), which the node gets: user data is not sent to
+    // nodes (`for_node`), so 200 instances of 60 KiB of it made 200 small messages, all held by
+    // the transport, `Compared` included, before the leader changed (#139). Measured with the
+    // gate frozen after 3 s: 98 of the 400 had passed it.
+    const MANY: usize = 400;
+    let labels: serde_json::Map<String, serde_json::Value> = (0..64)
+        .map(|i| {
+            (
+                format!("k{i:02}-{}", "k".repeat(59)),
+                json!("v".repeat(255)),
+            )
+        })
+        .collect();
     for k in 0..MANY {
         let o = json!({
             "metadata": {"name": format!("vm-{k}"), "scope": scope(), "uid": Uuid::now_v7(),
-                         "generation": 2},
-            "spec": {"vcpus": 1, "memory_mib": 64, "user_data": user_data},
+                         "generation": 2, "labels": labels},
+            "spec": {"vcpus": 1, "memory_mib": 64},
             "status": {"node": "n1", "phase": "scheduled"},
         });
         three
