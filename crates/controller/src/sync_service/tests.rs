@@ -350,6 +350,11 @@ async fn comparisons_at_once_are_bounded() {
     let end = p.ended().await;
     assert_eq!(end.code(), tonic::Code::Unavailable);
     assert!(end.metadata().get("torngat-retry-after-ms").is_some());
+    // Its task gives the node's inventory turn back as it ends, after the status: the next stream
+    // opens once the stream is gone (its sender is dropped last), or it could be refused for the
+    // turn still held.
+    let gone = tokio::time::timeout(Duration::from_secs(10), p.down.recv()).await;
+    assert!(matches!(gone, Ok(None)), "{gone:?}");
     // A turn that comes within the wait: compared.
     let cx = SyncCtx {
         plan_wait: Duration::from_secs(5),
