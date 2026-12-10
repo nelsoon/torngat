@@ -16,6 +16,8 @@
 # symlink to its target's mtime, and attributes or eol and filter settings change the checked-out
 # bytes of an unchanged blob; so if any tracked symlink or .gitattributes, info/attributes or the
 # core.autocrlf, core.eol and filter.* settings differ from the manifest's, every path is new.
+# Not hashed: attributes or settings outside this list (a global or system attributes file,
+# attr.tree, core.symlinks, lfs.*); none of them is set in CI.
 # A file whose working-tree content or mode differs from the index counts as changed. `git diff`
 # honours assume-unchanged, skip-worktree and clean filters, so this assumes a fresh checkout, as
 # in CI. The script writes only under target/ and changes only the mtimes of tracked paths and
