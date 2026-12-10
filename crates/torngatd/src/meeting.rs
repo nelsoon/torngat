@@ -870,14 +870,17 @@ fn note(
         return;
     }
     match f.failure {
-        // The same message for both (Q10-2 a′: a voter's listener now takes a former member's
-        // address, and its gate refuses it as removed, where before it closed it before TLS).
-        Failure::ClosedBeforeTls | Failure::Removed => tracing::error!(member, %node, error = %f,
-            "the connection to an old voter closed before TLS, or it refused this controller as \
-             removed: its side removed this controller (as during a split), or its listener \
-             closed the connection (it was stopping). If its side removed this controller, this \
-             controller does not stand down for that: the two sides are two clusters until one \
-             is reset by hand (`torngatd member reset`)"),
+        Failure::ClosedBeforeTls => tracing::error!(member, %node, error = %f,
+            "the connection to an old voter closed before TLS: its side removed this controller \
+             (as during a split), or its listener closed the connection (it was stopping). If its \
+             side removed this controller, this controller does not stand down for that: the two \
+             sides are two clusters until one is reset by hand (`torngatd member reset`)"),
+        // Q10-2 a′: a voter's listener takes this controller's former address, and its gate
+        // refuses it as removed, where before it closed it before TLS.
+        Failure::Removed => tracing::error!(member, %node, error = %f,
+            "an old voter refused this controller as removed: its side removed this controller \
+             (as during a split). This controller does not stand down for that: the two sides \
+             are two clusters until one is reset by hand (`torngatd member reset`)"),
         Failure::Unknown => tracing::warn!(member, %node, error = %f,
             "an old voter does not know the call (an earlier release, or it runs no store): \
              asked again; until it does, it is not told"),

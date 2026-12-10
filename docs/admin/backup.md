@@ -319,8 +319,8 @@ A former controller whose list of controllers names no other controller does not
 and is asked again): reset it by hand. A former controller the recovered controller cannot reach (another network, a
 firewall on its peer port) is not told: two of them started together there form a cluster of their own with the same
 keys until they are reset. If the other side removed the recovered controller while they were apart, it refuses
-its calls: the recovered controller logs `the connection to an old voter closed before TLS, or it refused this
-controller as removed` every minute and
+its calls: the recovered controller logs `the connection to an old voter closed before TLS` or `an old
+voter refused this controller as removed` every minute and
 does not stand down (once, it can also be a former controller that was stopping). Decide which side to keep and reset the controllers of the other by hand. A former controller of
 an earlier version does not know the call (logged every minute): upgrade it, or reset it by hand. A restore does not
 carry a recovery over: the restored cluster never calls the former controllers.

@@ -157,7 +157,8 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   `recover.json` phase `void` and its run ends (its services never start after it); at each start
   a void controller runs its agent and a control endpoint that sends every call to that leader, no
   store and no API, until `torngatd member reset`. A call closed before TLS, or refused as removed
-  (the old side removed the recovered controller) changes nothing and is logged as an error. The leave guard (`Guard`,
+  (the old side removed the recovered controller) changes nothing and is logged as an error. The
+  leave guard (`Guard`,
   in every controller and standby) holds an instruction that ends this node's membership (a leave,
   a join of a later id) until the node's own replica confirms it (its record `removing` or
   `removed` at its last read behind the leader, every 10 s, or out of a committed membership) or a

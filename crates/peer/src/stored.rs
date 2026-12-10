@@ -28,7 +28,8 @@
 //! voter's handshake only when that view holds no recovery record, or one that is `active` with
 //! every old voter `left` (Q10-2-a4: while an old voter waits, the side the recovery replaced may
 //! still win, and its removals are not facts yet). Not while it cannot tell: before the first
-//! read, after a failed one, a copy not read from a view, a recovery record that does not decode,
+//! read, after a failed read of the keeping task (a failed refresh keeps the last good view
+//! and its permission), a copy not read from a view, a recovery record that does not decode,
 //! or one that is `void`. The recovery writes its record before it ends any member, so a view
 //! that holds those removals holds the record.
 //!
