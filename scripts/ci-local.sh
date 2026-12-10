@@ -19,6 +19,7 @@ scripts/test-release-name.sh | grep -v '^ok'
 scripts/test-boot-check.sh | grep -v "^ok"
 scripts/test-release-workflow.sh | grep -v '^ok'
 scripts/test-ci-workflow.sh | grep -v '^ok'
+scripts/test-ci-mtimes.sh | grep -v '^ok'
 scripts/test-notes-map-test.sh | grep -v '^ok'
 scripts/test-notes-map.sh --lenient | grep -v '^ok'
 cargo fmt --all --check

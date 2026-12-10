@@ -274,6 +274,29 @@ entry until `main` is fixed: a red scheduled run on `main` must be acted on. The
 state (`target/swtpm-*`) and incremental build data (switched off with `CARGO_INCREMENTAL=0`, and
 excluded from the cache as well) are not cached. The step before the save prints the sizes of what
 is cached. GitHub evicts the oldest entries when the repository's cache limit is exceeded.
+Cargo decides from mtimes whether a workspace crate is compiled again, and a fresh checkout makes
+every file new, so `target/` alone would keep only the third-party crates. `scripts/ci-mtimes.sh`
+keeps a manifest in the cache (`target/ci-mtimes`): a format version, the time it was written, a
+hash of the inputs below, each tracked file's mode, git blob id and mtime, and each directory's
+mtime. Its `restore` step, right after the cache restore and before any cargo step, gives a file its
+recorded mtime back only when its mode and blob id are the recorded ones, and a directory only when
+nothing under it was added, removed or changed; every other tracked path is set to the current time,
+which must be later than the manifest's (if not, it removes `target/`: a cold build, not a failure).
+Cargo takes a symlink's mtime from its target, and attributes and the eol and filter settings change
+the checked-out bytes of an unchanged blob: if any tracked symlink or `.gitattributes`,
+`info/attributes`, or `core.autocrlf`, `core.eol` or `filter.*` differ from the manifest's hash of
+them, every tracked path is new. Attributes or settings outside that list (a global or system
+attributes file, `attr.tree`, `core.symlinks`, `lfs.*`) are not hashed; none is set in CI. It never
+follows a symlink and never reads a commit date: a file
+changed by a commit dated before the cache is new all the same, and cargo compiles its crate and the
+crates above it. A missing, damaged or other-version manifest changes nothing, and the workspace
+crates build cold. Its `save` step runs only where the cache is saved, just before the save, so the
+manifest's time is later than everything the cache holds. `scripts/test-ci-mtimes.sh` (local and CI)
+tests it on scratch repositories: path by path, with cargo on a small workspace in both directions
+(an unchanged crate is not compiled; any change is, a back-dated commit and a retargeted symlink
+included), and against changed copies of the script. `docs/SECURITY-NOTES.md`, "CI build cache",
+holds both rules (only `main` writes the cache; an object is reused only for the content it was
+built from).
 `scripts/test-ci-workflow.sh` (local and CI) checks these rules on `ci.yml` and on mutated copies of
 it. No executable outside `target/` (not `~/.cargo/bin`) is cached: `cargo-nextest`, which runs the
 tests, is installed on every run by `taiki-e/install-action` (pinned to a commit SHA, tool version
@@ -354,6 +377,11 @@ The `architect` writes the spec. It holds:
 
 The owner approves the decisions. The code starts after that, and the reviewers check the code
 against the spec.
+
+A spec can be overtaken. Before an implementation is briefed from it, the orchestrator lists the
+PRs merged in the same area since the spec was written, and has the spec checked against them.
+That check finds a conflict with a later decision before any code is written. A conflict goes
+to the owner with options, like any other decision.
 
 Not needed for test fixes, docs, or small bugs with a known cause outside those areas.
 
