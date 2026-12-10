@@ -392,9 +392,11 @@ async fn nodes_get_their_networks() {
     );
 
     // Its instance is on a private network: the node gets an address on the egress network.
-    // By then its interfaces have addresses: none of the allocations reach the node.
+    // By then its interfaces have addresses: none of the allocations reach the node. The address
+    // can be made before the stream opens (a slow runner): then the comparison has it already,
+    // and no change comes after it.
+    let mut set = set;
     let egress = loop {
-        let set = stream.message().await.unwrap().unwrap();
         let got: NodeNetworks = serde_json::from_slice(&set.networks_json).unwrap();
         assert!(got.networks.iter().all(|x| x.status.allocations.is_empty()));
         assert!(
@@ -405,6 +407,11 @@ async fn nodes_get_their_networks() {
         if let Some(e) = got.egress {
             break e;
         }
+        set = tokio::time::timeout(Duration::from_secs(20), stream.message())
+            .await
+            .expect("the node's egress address within 20 s")
+            .unwrap()
+            .unwrap();
     };
     let lan: Network = read(&e, keys::network(&p, &n("lan")).unwrap())
         .await
