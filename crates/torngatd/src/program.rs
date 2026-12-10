@@ -25,9 +25,8 @@
 //!   what an ended membership left in the directory, only with the program's own evidence that it
 //!   ended (or no copy, the program never ran there, and no store).
 //!
-//! What it does not do yet (S1-7b): `init` and `restore` still open its directory as root; the
-//! other offline commands do their work there in a controller half as its user
-//! ([`crate::offline`], S1-7a).
+//! The offline commands, `init` and `restore` included, do their work in its directory in a
+//! controller half as its user ([`crate::offline`], S1-7a and S1-7b): no root process opens it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

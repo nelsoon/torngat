@@ -1,10 +1,12 @@
 //! The node half of an offline command: the process the operator starts, as root. It holds the
 //! node's state directory and the terminal, reads and writes `node.json`, starts the controller
 //! half ([`super::Launch`]) and relays it: what it says to show, what it asks to answer, the
-//! recovery code it made to print. It opens nothing under the controller's directory: a scan of
+//! recovery code it made to print; for `init` and `restore` it makes the node's key and hands the
+//! half the recovery code typed and the backup read. It opens nothing under the controller's directory: a scan of
 //! this file keeps the controller's crates and paths out of it
 //! (`the_node_half_names_nothing_of_the_controller`, not a proof), and what the half hands back
-//! is checked before it is used (an address it writes in `node.json`, a recovery code).
+//! is checked before it is used (an address it writes in `node.json`, a recovery code, the CA, the
+//! certificate and the member section of a set-up).
 
 use std::path::{Path, PathBuf};
 

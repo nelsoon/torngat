@@ -1,6 +1,6 @@
 //! The offline commands in two halves (#144 step 1, S1-7a): `new-recovery-code`, `set-admin-key`,
-//! `recover-store` (and its `--show`), `member reset` (and its `--replaced`). `init` and `restore`
-//! still run in one process as root (S1-7b).
+//! `recover-store` (and its `--show`), `member reset` (and its `--replaced`); and (S1-7b) `init`
+//! and `restore`, on an empty state directory and in place.
 //!
 //! - The process the operator starts, as root, is the **node half** ([`node_half`]): it alone has
 //!   the terminal; it holds the node's directory (`/var/lib/torngat`, its lock and `node.json`),
@@ -18,6 +18,14 @@
 //! - They talk over the controller half's standard input and output ([`wire`]); every question to
 //!   the operator is asked by the node half. The half ends at once when its input closes (the node
 //!   half gone): as if killed, a state the commands' cut tests already cover.
+//! - `init` and `restore` make the node's own key, its request and (`init`) its join token in the
+//!   node half, which holds the TPM only before it starts the half (`init`) or only once the half
+//!   runs (`restore`): tpm2-tss opens it without close-on-exec. The join token never crosses, only
+//!   its record; the backup `restore` opens crosses sealed, in frames ([`wire::send_blob`]). The
+//!   controller half hands back the CA, the node's certificate and its member section, which the
+//!   node half checks ([`check_set_up`]) before it writes `identity/` and `node.json`. One cut
+//!   before that leaves a partial setup, which the next `init` or `restore` refuses, naming both
+//!   directories ([`partial_setup`]).
 //! - Before it starts the half, the node half refuses while any process of the controller's user
 //!   runs (a scan of `/proc`: such a process could read what the half holds). A check, not a lock:
 //!   a process started after it is not seen.
