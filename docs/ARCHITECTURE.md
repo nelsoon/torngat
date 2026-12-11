@@ -32,7 +32,9 @@ revision, base64url in quotes. It is opaque by contract, not hidden: anyone can 
 it carries no authority (the server only compares it with what it stores). No raw store
 revision is part of the API contract, so the token's format can change behind a new version. A
 token of another cluster (one from before a restore) or of an older write is refused (`409`), one
-that does not decode is a bad request.
+that does not decode is a bad request. An update without an etag is read-modify-write: when its
+compare-and-swap loses to a status the platform wrote, it reads the object again and retries, a
+bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
 
 ## Components
 

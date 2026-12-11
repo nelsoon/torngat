@@ -64,7 +64,8 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
 - Organization, project and instance names: lowercase letters, digits and `-`, starting with a letter, at
   most 63 characters.
 - `spec` is replaced as a whole by a `PATCH`. Read the object again if the `etag` is refused: someone
-  else changed it.
+  else changed it. A `PATCH` without an `etag` is not refused because the platform updates `status` while
+  it is handled; it is refused with `409 ABORTED` if someone else changes `spec` or `labels` meanwhile.
 - An `etag` is text to send back as it was read, quotes included: do not build or change one. One that no longer
   names the object as it is now (it changed, or the platform was restored from a backup since) is refused with
   `409 ABORTED`. One the API cannot read is refused with `400 INVALID_ARGUMENT`: a changed or made-up text, and for

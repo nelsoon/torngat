@@ -2245,6 +2245,53 @@ async fn updates_survive_status_changes() {
     e.store.shutdown().await.unwrap();
 }
 
+/// An instance update without an etag is read-modify-write: a status the controller writes in
+/// between is read again, not a `409` (#139). With an etag, a status written since the client
+/// read is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn instance_updates_survive_status_changes() {
+    let e = env().await;
+    let uri = format!("{BASE}?instance_id=vm-s");
+    let (s, v) = call(&e.app, "POST", &uri, Some(json!({"spec": spec()})), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let segs = ["orgs", "acme", "projects", "web", "instances", "vm-s"];
+    let key = torngat_store::Key::new("compute", segs).unwrap();
+    let store = e.store.clone();
+    let platform = tokio::spawn(async move {
+        for i in 0..200 {
+            let cur = store.get(&key).await.unwrap().unwrap();
+            let mut v: Value = serde_json::from_slice(&cur.value).unwrap();
+            v["status"]["message"] = json!(format!("{i}"));
+            let _ = store
+                .put(
+                    key.clone(),
+                    serde_json::to_vec(&v).unwrap(),
+                    torngat_store::Precondition::Revision(cur.revision),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let one = format!("{BASE}/vm-s");
+    for mib in 1..40 {
+        let b = json!({"spec": {"vcpus": 2, "memory_mib": 1024 + mib * 64}});
+        let (s, v) = call(&e.app, "PATCH", &one, Some(b), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["spec"]["memory_mib"], 1024 + mib * 64);
+    }
+    platform.await.unwrap();
+
+    let (_, cur) = call(&e.app, "GET", &one, None, true).await;
+    edit(&e.store, &segs, "compute", |v| {
+        v["status"]["message"] = json!("after")
+    })
+    .await;
+    let b = json!({"etag": cur["metadata"]["etag"], "labels": {"a": "b"}});
+    let (s, v) = call(&e.app, "PATCH", &one, Some(b), true).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn instance_disks() {
     let e = storage_env().await;
