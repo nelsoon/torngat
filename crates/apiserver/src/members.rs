@@ -38,7 +38,7 @@ use crate::{ApiError, AppState};
 /// Rounds of [`follow_roles`] at most: each round makes or marks one record, then reads again.
 const ROUNDS: usize = 4;
 
-fn member_err(e: MemberError) -> ApiError {
+pub(crate) fn member_err(e: MemberError) -> ApiError {
     match e {
         MemberError::Store(e) => e.into(),
         e @ (MemberError::NoCounter
@@ -48,7 +48,12 @@ fn member_err(e: MemberError) -> ApiError {
         | MemberError::Controller(_)
         | MemberError::State { .. }
         | MemberError::NotCleared { .. }
-        | MemberError::BadForm { .. }) => ApiError::FailedPrecondition(e.to_string()),
+        | MemberError::BadForm { .. }
+        | MemberError::NotEnded { .. }
+        | MemberError::OtherNode { .. }
+        | MemberError::OtherRole { .. }
+        | MemberError::StillMember { .. }
+        | MemberError::AlreadyEnded { .. }) => ApiError::FailedPrecondition(e.to_string()),
         e @ MemberError::BadAddress => ApiError::InvalidArgument(e.to_string()),
         e => ApiError::Internal(e.to_string()),
     }
@@ -62,7 +67,7 @@ pub(crate) async fn read(st: &AppState) -> Result<Members, ApiError> {
 }
 
 /// `members`, its records that cannot be read logged.
-fn logged(members: Members) -> Members {
+pub(crate) fn logged(members: Members) -> Members {
     let unreadable: Vec<_> = members.unreadable().collect();
     if !unreadable.is_empty() {
         tracing::error!(ids = ?unreadable,
@@ -100,27 +105,38 @@ pub(crate) fn status(members: &Members, node: &Name) -> (Option<MemberStatus>, O
 pub(crate) async fn list(
     axum::extract::State(st): axum::extract::State<AppState>,
 ) -> Result<axum::Json<MemberList>, ApiError> {
-    let nodes = torngat_store::Prefix::new("platform", ["nodes"])
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let raft = torngat_members::raft_prefix().map_err(|e| member_err(e.into()))?;
-    let (rows, _) = st.store.read_prefixes(&[raft, nodes]).await?;
-    // Each node's report, by name; a node record that does not decode has none to show (logged).
-    let reports: BTreeMap<Name, Option<MembershipReport>> = rows
-        .iter()
-        .filter(|(k, _)| k.as_str().starts_with("platform/nodes/"))
-        .filter_map(|(k, v)| match serde_json::from_slice::<Node>(&v.value) {
-            Ok(n) => Some((n.metadata.name, n.status.membership)),
-            Err(e) => {
-                tracing::warn!(key = %k.as_str(), error = %e,
-                    "a node record cannot be read: its report is not shown in the member list");
-                None
-            }
-        })
+    let rows = with_nodes(&st).await?;
+    // Each node's report, by name.
+    let reports: BTreeMap<Name, Option<MembershipReport>> = nodes(&rows)
+        .map(|n| (n.metadata.name, n.status.membership))
         .collect();
     let members = logged(Members::from_rows(rows));
     let mut list = health(&members, &st.store.group(), st.store.id());
     decorate(&mut list, &members, &reports, OffsetDateTime::now_utc());
     Ok(axum::Json(list))
+}
+
+/// The member records with their marks and pins, and the node records, in one linearizable view.
+pub(crate) async fn with_nodes(st: &AppState) -> Result<torngat_store::Rows, ApiError> {
+    let nodes = torngat_store::Prefix::new("platform", ["nodes"])
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let raft = torngat_members::raft_prefix().map_err(|e| member_err(e.into()))?;
+    Ok(st.store.read_prefixes(&[raft, nodes]).await?.0)
+}
+
+/// The node records among `rows` (a read of `platform/nodes` with other prefixes); one that does
+/// not decode is left out, so its report is not shown (logged).
+pub(crate) fn nodes(rows: &torngat_store::Rows) -> impl Iterator<Item = Node> + '_ {
+    rows.iter()
+        .filter(|(k, _)| k.as_str().starts_with("platform/nodes/"))
+        .filter_map(|(k, v)| match serde_json::from_slice::<Node>(&v.value) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                tracing::warn!(key = %k.as_str(), error = %e,
+                    "a node record cannot be read: its report is not shown");
+                None
+            }
+        })
 }
 
 /// Adds to `list` (from [`health`]) the removals of the member roles (owner's decision Q53 b):

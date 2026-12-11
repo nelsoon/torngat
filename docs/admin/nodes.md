@@ -397,22 +397,55 @@ Until then:
 - `torngat member list` lists the membership after the current ones, with a line under the table: how long it has
   waited (`in progress`, then `failed` once it waits longer than ten minutes; `failed` still ends by itself when the node
   reports), what the node reports, and what its machine may still hold. `torngat node get <node>` shows the same
-  in `status.role_removals`. Neither is stored: both are worked out at each read.
+  in `status.role_removals`, and `torngat node removals` shows the removals of every node, a node deleted under an
+  earlier release included. None of it is stored: it is worked out at each read.
+
+Once a removal is over, `torngat node removals --ended` (or `torngat member list --removed`) shows how it ended
+(`reported`: the node said so; `never joined`; `restore`: a restore ended it; `forced` or `forgotten`: an
+administrator ended the wait, with the fingerprint of the key that did) and when.
 
 A node that reports no membership at all runs an earlier release, or could not read its `node.json` (its log says
 so): update it. A node that reports holding nothing has not reported that membership cleared: it does not end the
 wait (a membership that ended under an earlier release is such a one, see
 [changes](changes.md#a-node-is-made-a-member-again-only-once-it-cleared-its-old-membership)).
 
-If a node never reports its removal cleared (it is off, or its copy cannot be wiped), there is no command on the
-controller's side yet to end the wait: run [`torngatd member reset`](#clear-a-standbys-copy) on the node, which
-clears what it holds, and the node then reports it (except for a membership that ended before this release, which
-the node can never report cleared: see
-[changes](changes.md#a-node-is-made-a-member-again-only-once-it-cleared-its-old-membership)). A node that is gone for good keeps its removal waiting until a
-later release adds a way to end the wait from the controller.
+If a node never reports its removal cleared (it is off, or its copy cannot be wiped), run
+[`torngatd member reset`](#clear-a-standbys-copy) on the node if you can: it clears what it holds, and the node then
+reports it. A node that is gone for good, or a membership that ended before this release (which the node can never
+report cleared: see
+[changes](changes.md#a-node-is-made-a-member-again-only-once-it-cleared-its-old-membership)), needs the wait ended
+from the controller (below).
 
 Remove controllers' memberships before you count on a node being clear: a controller's machine may still hold the
 cluster CA's key and the platform key until it reports its membership cleared.
+
+### End a removal's wait from the controller
+
+`torngat member forget <node>` (or `torngat node force-remove <node> <role>`, for one role) stops the cluster's wait
+for a removed membership the node never reported cleared. It erases nothing on the node, and sends it nothing: it
+only records that the wait ended, by your administrator key. It shows first what that machine may still hold, and
+asks you to type the node's name:
+
+```text
+member 7 (n2): its node holds a membership
+The cluster stops waiting for n2 (member 7). Nothing is erased on it. It may still hold a copy of the store, its
+member keys, the cluster CA's key and the platform key. They are not revoked. Run `torngatd member reset` on that
+machine, or wipe it.
+Type the node's name (n2) to go on:
+```
+
+Use it only for a machine you will reset or wipe, or that is gone. If it was a controller, its copy of the cluster
+CA's key and the platform key are not revoked: anyone who holds that machine's disk holds them. After it:
+
+- the node can be [removed](#remove-a-node), and its removal is listed by `torngat node removals --ended`, with what
+  its machine may still hold, until the node reports that membership cleared;
+- the node can be given a member role again only once it reports that it holds no membership: run
+  [`torngatd member reset`](#clear-a-standbys-copy) on it first, or wipe it and join it again.
+
+It is refused while the controller still takes the member out of the store's group (`requested`: wait for it; a
+controller whose removal waits for a majority of the voters that answer needs
+[a recovery](backup.md#a-cluster-that-lost-most-of-its-controllers)), while the node holds a current membership (it
+waits until that one ends), and when nothing waits. `compute` has no removal to force in this release.
 
 ### Give a standby a fresh copy
 
@@ -760,7 +793,10 @@ On such a node, stop `torngatd` and run `torngatd member reset`: it shows what i
 clears and asks you to type `yes`; the node keeps its list of controllers, so `--controller` is not
 needed, but it is needed on a node whose `node.json` has no controller address, such as the first controller (see
 [Clear a standby's copy](#clear-a-standbys-copy)). Or wipe the node. Changing the
-keys themselves is not possible in this version.
+keys themselves is not possible in this version. A controller removed that never reports its membership cleared
+(its machine is gone or cannot be started) keeps its removal waiting until you end the wait with
+`torngat node force-remove <node> controller` ([End a removal's wait from the
+controller](#end-a-removals-wait-from-the-controller)): it does not revoke the keys that machine holds.
 
 A controller checks that its membership is current each time it starts its services. One that is already running
 when it is removed keeps serving until it is told to leave or restarts.
@@ -896,7 +932,8 @@ DELETE /v1/platform/nodes/<name>
 - Refused while anything is on the node: storage pools, instances (also one that is `deleting`: it goes once this node has
   stopped it), host networks, an image it is importing, or a membership of the controllers' store that is not
   `removed` ([Standby controllers](#standby-controllers)), or a removed membership that still waits for the node to
-  report it cleared ([A removal waits for its node](#a-removal-waits-for-its-node)). Move or
+  report it cleared ([A removal waits for its node](#a-removal-waits-for-its-node); for a node that is gone, end the
+  wait first: [End a removal's wait from the controller](#end-a-removals-wait-from-the-controller)). Move or
   delete them first; the message says what is left.
 - Then it is decommissioned (nothing more is placed there) and checked again; if something was placed on it in
   between, it is put back as it was and the removal is refused. Then its identity goes (it can no longer connect to

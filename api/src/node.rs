@@ -47,6 +47,17 @@ impl Role {
             Role::Compute | Role::Storage | Role::Gateway => None,
         }
     }
+
+    /// Its name, as it is sent and shown (`controller`, `standby-controller`, ...).
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Controller => "controller",
+            Role::Compute => "compute",
+            Role::Storage => "storage",
+            Role::Gateway => "gateway",
+            Role::StandbyController => "standby-controller",
+        }
+    }
 }
 
 /// The port of a member's peer listener when the address given for it has none.
@@ -210,15 +221,22 @@ pub enum RemovalState {
     Forced,
 }
 
-/// A removal of a role from a node that is not over (`status.role_removals`). Server-set: computed
-/// at each read from the member records, their cleared marks and the node's own report, never
-/// taken from the agent nor stored with the node.
+/// A removal of a role from a node: one that is not over (`status.role_removals`,
+/// `GET /v1/platform/roleRemovals`), or one that ended (`GET /v1/platform/roleRemovals?state=ended`,
+/// the answer of an administrator's force or forget). Server-set: computed at each read from the
+/// member records, their cleared marks and the node's own report, never taken from the agent nor
+/// stored with the node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleRemoval {
+    /// The node, where the entry is listed apart from it (`GET /v1/platform/roleRemovals`, the
+    /// answer of force and forget); absent in the node's own `status.role_removals`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<crate::Name>,
     /// The role being removed (`controller` or `standby-controller`: its member record's kind).
     pub role: Role,
     pub state: RemovalState,
-    /// When it entered its state: for a member role, when its record entered its state.
+    /// When it entered its state: for a member role, when its record entered its state (for one
+    /// that ended, when its record became `removed`).
     #[serde(with = "time::serde::rfc3339")]
     pub since: time::OffsetDateTime,
     /// When it is shown failed if it still waits then; absent while it has no time limit (a
@@ -235,17 +253,111 @@ pub struct RoleRemoval {
     /// What the node reports of that membership, as a token: [`NODE_REPORTS_HELD`],
     /// `clearing:<reason>` ([`NODE_REPORTS_CLEARING`]), [`NODE_REPORTS_CLEARED`],
     /// [`NODE_REPORTS_NOTHING`], [`NODE_REPORTS_UNKNOWN_PARTS`] or [`NODE_REPORTS_NONE`]. The
-    /// node's word, shown: what ends a removal is the leader's cleared mark.
-    pub node_reports: String,
+    /// node's word, shown: what ends a removal is the leader's cleared mark. Absent where the
+    /// node's report is not read (the answer of force and forget), and where its node record is
+    /// gone or cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_reports: Option<String>,
     /// What the node's machine may still hold of the role: [`MAY_HOLD_STORE`],
     /// [`MAY_HOLD_MEMBER_KEYS`], and for a controller [`MAY_HOLD_CA_KEY`] and
     /// [`MAY_HOLD_PLATFORM_KEY`]. A lowercase token each, so that one added later reads here too.
+    /// For a removal that ended: only one an administrator forced or forgot, until its node
+    /// reports that membership cleared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub may_hold: Vec<String>,
     /// Why its state cannot be told for sure: a cleared mark that cannot be read, which decides
     /// nothing (the state shown is computed without it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// For a removal that ended: how, as a token ([`HOW_REPORTED`], [`HOW_NEVER_JOINED`],
+    /// [`HOW_RESTORE`], [`HOW_FORCED`], [`HOW_FORGOTTEN`]), so that one added later reads here too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub how: Option<String>,
+    /// For a removal an administrator forced or forgot: the fingerprint of the administrator's key
+    /// that did it (`torngatk1-sha256:<64 lowercase hex>`), when it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// For a removal that ended: when (on the clock of the controller that ended it).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub ended: Option<time::OffsetDateTime>,
+}
+
+/// `how`: the node reported that membership cleared.
+pub const HOW_REPORTED: &str = "reported";
+/// `how`: no peer key was ever pinned for the member (it never joined) and its node reports
+/// holding nothing.
+pub const HOW_NEVER_JOINED: &str = "never_joined";
+/// `how`: a restore made a new cluster, which waits for no node of the old one.
+pub const HOW_RESTORE: &str = "restore";
+/// `how`: an administrator forced the removal (`torngat node force-remove`).
+pub const HOW_FORCED: &str = "forced";
+/// `how`: an administrator forgot the membership (`torngat member forget`).
+pub const HOW_FORGOTTEN: &str = "forgotten";
+
+/// The removals of roles from nodes (`GET /v1/platform/roleRemovals`, operator API): those that are
+/// not over, or with `?state=ended` those that ended, of every node, records whose node record is
+/// gone included.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleRemovalList {
+    pub removals: Vec<RoleRemoval>,
+}
+
+/// Body of `POST /v1/platform/nodes/{node}:forceRemoveRole` (operator API): ends the wait for the
+/// removal the caller saw. For a member role (`controller`, `standby-controller`), `member` names
+/// its member record (one id per call); for `compute`, `number` names its removal. A stale view
+/// never forces another removal: an id or a number that is not one that waits is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForceRemoveRole {
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+}
+
+impl ForceRemoveRole {
+    /// `member` (above 0) for a member role, and only for one; `number` (above 0) for `compute`,
+    /// and only for it; no other role has a removal to force.
+    pub fn validate(&self) -> Result<(), String> {
+        let role = self.role.name();
+        match (self.role.member_kind(), self.member, self.number) {
+            (Some(_), Some(m), None) if m > 0 => Ok(()),
+            (Some(_), _, _) => Err(format!(
+                "the removal of {role} is forced by its member id: give `member` (above 0) and no \
+                 `number`"
+            )),
+            (None, None, Some(n)) if n > 0 && self.role == Role::Compute => Ok(()),
+            (None, _, _) if self.role == Role::Compute => Err(
+                "the removal of compute is forced by its number: give `number` (above 0) and no \
+                 `member`"
+                    .into(),
+            ),
+            (None, _, _) => Err(format!("the role {role} has no removal to force")),
+        }
+    }
+}
+
+/// Body of `POST /v1/platform/members/{node}:forget` (operator API): ends the wait for member
+/// `member` of that node (one id per call) without its node's word.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgetMember {
+    pub member: u64,
+}
+
+impl ForgetMember {
+    /// A member id above 0.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.member == 0 {
+            return Err("`member` is a member id, above 0".into());
+        }
+        Ok(())
+    }
 }
 
 /// `node_reports`: the node reports that it holds a membership (this one or another).
@@ -2014,14 +2126,18 @@ mod tests {
         assert_eq!(MemberKind::Controller.role(), Role::Controller);
         assert_eq!(MemberKind::NonVoting.role(), Role::StandbyController);
         let r = RoleRemoval {
+            node: None,
             role: Role::Controller,
             state: Failed,
             since: time::OffsetDateTime::UNIX_EPOCH,
             limit: Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1)),
             member: Some(3),
-            node_reports: "clearing:busy".into(),
+            node_reports: Some("clearing:busy".into()),
             may_hold: MemberKind::Controller.may_hold(),
             error: None,
+            how: None,
+            by: None,
+            ended: None,
         };
         let status = NodeStatus {
             role_removals: vec![r],
@@ -2046,6 +2162,139 @@ mod tests {
         }
         let read: Result<Previous, _> = serde_json::from_str(&text);
         assert!(read.is_ok(), "{read:?}", read = read.err());
+    }
+
+    /// Role removal, RR-4: an ended removal on the wire (known answers, only ever added to), the
+    /// list of removals, the `how` tokens, and the bodies of force and forget. An entry with the new
+    /// fields reads in the form of the previous release (RR-3's, `node_reports` required), so a
+    /// node's `status.role_removals` reads as before; the answer of force and forget has no
+    /// `node_reports` and is read only by this release's clients.
+    #[test]
+    fn ended_removals_and_their_requests_on_the_wire() {
+        assert_eq!(
+            [
+                HOW_REPORTED,
+                HOW_NEVER_JOINED,
+                HOW_RESTORE,
+                HOW_FORCED,
+                HOW_FORGOTTEN
+            ],
+            ["reported", "never_joined", "restore", "forced", "forgotten"]
+        );
+        // A role's name in a refusal is its name on the wire.
+        for r in Role::ALL {
+            assert_eq!(
+                serde_json::to_value(r).unwrap_or_default(),
+                serde_json::Value::from(r.name())
+            );
+        }
+        let t = time::OffsetDateTime::UNIX_EPOCH;
+        let by = format!("torngatk1-sha256:{}", "ab".repeat(32));
+        let forced = RoleRemoval {
+            node: Some(crate::Name::new("n2").unwrap_or_else(|e| unreachable!("{e}"))),
+            role: Role::Controller,
+            state: RemovalState::Forced,
+            since: t,
+            limit: None,
+            member: Some(4),
+            node_reports: Some(NODE_REPORTS_HELD.into()),
+            may_hold: MemberKind::Controller.may_hold(),
+            error: None,
+            how: Some(HOW_FORCED.into()),
+            by: Some(by.clone()),
+            ended: Some(t + time::Duration::minutes(20)),
+        };
+        let forgotten = RoleRemoval {
+            role: Role::StandbyController,
+            member: Some(5),
+            node_reports: None,
+            may_hold: MemberKind::NonVoting.may_hold(),
+            how: Some(HOW_FORGOTTEN.into()),
+            ..forced.clone()
+        };
+        let reported = RoleRemoval {
+            state: RemovalState::Done,
+            member: Some(6),
+            node_reports: Some(NODE_REPORTS_CLEARED.into()),
+            may_hold: Vec::new(),
+            how: Some(HOW_REPORTED.into()),
+            by: None,
+            ..forced.clone()
+        };
+        let list = RoleRemovalList {
+            removals: vec![forced.clone(), forgotten.clone(), reported.clone()],
+        };
+        let text = serde_json::to_string(&list).unwrap_or_default();
+        assert_eq!(
+            text,
+            format!(
+                r#"{{"removals":[{{"node":"n2","role":"controller","state":"forced","since":"1970-01-01T00:00:00Z","member":4,"node_reports":"held","may_hold":["store","member_keys","ca_key","platform_key"],"how":"forced","by":"{by}","ended":"1970-01-01T00:20:00Z"}},{{"node":"n2","role":"standby-controller","state":"forced","since":"1970-01-01T00:00:00Z","member":5,"may_hold":["store","member_keys"],"how":"forgotten","by":"{by}","ended":"1970-01-01T00:20:00Z"}},{{"node":"n2","role":"controller","state":"done","since":"1970-01-01T00:00:00Z","member":6,"node_reports":"cleared","how":"reported","ended":"1970-01-01T00:20:00Z"}}]}}"#
+            )
+        );
+        let back: RoleRemovalList =
+            serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back, list);
+        // The previous release's form of an entry reads one that has the new fields.
+        #[derive(Deserialize)]
+        struct Previous {
+            #[allow(dead_code)]
+            role: Role,
+            #[allow(dead_code)]
+            state: RemovalState,
+            #[allow(dead_code)]
+            node_reports: String,
+        }
+        for r in [&forced, &reported] {
+            let one = serde_json::to_string(r).unwrap_or_default();
+            let read: Result<Previous, _> = serde_json::from_str(&one);
+            assert!(read.is_ok(), "{one}: {:?}", read.err());
+        }
+
+        // Force: a member id for a member role, a number for compute, nothing else.
+        let force = |v: serde_json::Value| serde_json::from_value::<ForceRemoveRole>(v);
+        let ok = force(serde_json::json!({"role": "standby-controller", "member": 5}))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            serde_json::to_string(&ok).unwrap_or_default(),
+            r#"{"role":"standby-controller","member":5}"#
+        );
+        for (body, valid) in [
+            (serde_json::json!({"role": "controller", "member": 4}), true),
+            (
+                serde_json::json!({"role": "standby-controller", "member": 5}),
+                true,
+            ),
+            (serde_json::json!({"role": "compute", "number": 3}), true),
+            (serde_json::json!({"role": "controller"}), false),
+            (
+                serde_json::json!({"role": "controller", "member": 0}),
+                false,
+            ),
+            (
+                serde_json::json!({"role": "controller", "member": 4, "number": 1}),
+                false,
+            ),
+            (serde_json::json!({"role": "compute"}), false),
+            (serde_json::json!({"role": "compute", "number": 0}), false),
+            (serde_json::json!({"role": "compute", "member": 4}), false),
+            (serde_json::json!({"role": "storage", "number": 1}), false),
+            (serde_json::json!({"role": "gateway", "member": 1}), false),
+        ] {
+            let r = force(body.clone()).unwrap_or_else(|e| unreachable!("{body}: {e}"));
+            assert_eq!(r.validate().is_ok(), valid, "{body}: {:?}", r.validate());
+        }
+        assert!(
+            force(serde_json::json!({"role": "controller", "member": 4, "all": true})).is_err()
+        );
+        // Forget: one member id, above 0.
+        let forget = |v: serde_json::Value| serde_json::from_value::<ForgetMember>(v);
+        let f = forget(serde_json::json!({"member": 5})).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(f, ForgetMember { member: 5 });
+        assert!(f.validate().is_ok());
+        let zero = forget(serde_json::json!({"member": 0})).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(zero.validate().is_err());
+        assert!(forget(serde_json::json!({})).is_err());
+        assert!(forget(serde_json::json!({"member": 5, "members": [5]})).is_err());
     }
 
     /// What a node reports of a member, as a `node_reports` token: none, a later release's part,

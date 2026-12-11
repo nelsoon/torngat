@@ -57,16 +57,12 @@ pub const COMPUTE_LIMIT: Duration = Duration::minutes(60);
 /// name in the API. Only `compute` has one ([`MemberError::NoRemovalRecord`] for another role: a
 /// member role's removal is its member record and its cleared mark).
 pub fn removal_key(node: &Name, role: Role) -> Result<Key, MemberError> {
-    let name = match serde_json::to_value(role) {
-        Ok(serde_json::Value::String(name)) => name,
-        _ => format!("{role:?}"),
-    };
     if role != Role::Compute {
-        return Err(MemberError::NoRemovalRecord(name));
+        return Err(MemberError::NoRemovalRecord(role.name().to_owned()));
     }
     Ok(Key::new(
         "platform",
-        ["roleremovals", node.as_str(), &name],
+        ["roleremovals", node.as_str(), role.name()],
     )?)
 }
 
@@ -331,6 +327,7 @@ pub fn shown(
         State::Done | State::Forced => return None,
     };
     Some(torngat_api::node::RoleRemoval {
+        node: None,
         role: record.kind.role(),
         state,
         since: record.since,
@@ -339,9 +336,54 @@ pub fn shown(
             .then(|| record.since.checked_add(MEMBER_LIMIT))
             .flatten(),
         member: Some(id),
-        node_reports: MembershipReport::of_member(report, id),
+        node_reports: Some(MembershipReport::of_member(report, id)),
         may_hold: record.kind.may_hold(),
         error,
+        how: None,
+        by: None,
+        ended: None,
+    })
+}
+
+/// What the API shows of member `id`'s removal once it ended (role removal, RR-4: the separate
+/// call of owner's decisions Q53 b and Q80 a, and the answer of force and forget), from its
+/// `record` and its cleared `mark`: how, by whom for an administrator's act, and when. `report` is
+/// what its node reports (`None`: not read, or the node record is gone; `Some(None)`: no report).
+/// What the machine may still hold is shown only for a mark an administrator wrote (`forced`,
+/// `forgotten`: the node did not clear it), and only until the node reports that membership
+/// cleared (at `id` or above; the cluster is not compared, display only). `None` for a record that
+/// was never being removed.
+pub fn ended(
+    id: NodeId,
+    record: &Record,
+    mark: &Mark,
+    report: Option<Option<&MembershipReport>>,
+) -> Option<torngat_api::node::RoleRemoval> {
+    use torngat_api::node::{NODE_REPORTS_CLEARED, RemovalState};
+    let state = match member_state(record, Some(mark), mark.time)? {
+        State::Forced => RemovalState::Forced,
+        _ => RemovalState::Done,
+    };
+    let node_reports = report.map(|r| MembershipReport::of_member(r, id));
+    let by_admin = matches!(mark.how, How::Forced | How::Forgotten);
+    let cleared = node_reports.as_deref() == Some(NODE_REPORTS_CLEARED);
+    Some(torngat_api::node::RoleRemoval {
+        node: Some(record.node.clone()),
+        role: record.kind.role(),
+        state,
+        since: record.since,
+        limit: None,
+        member: Some(id),
+        node_reports,
+        may_hold: if by_admin && !cleared {
+            record.kind.may_hold()
+        } else {
+            Vec::new()
+        },
+        error: None,
+        how: Some(mark.how.token().to_owned()),
+        by: mark.by.map(|b| b.to_string()),
+        ended: Some(mark.time),
     })
 }
 

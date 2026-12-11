@@ -1,0 +1,451 @@
+//! Role removal, RR-4: an administrator's force and forget of a member role's removal
+//! (`cleared::end_wait`), and what the API shows of a removal that ended (`removal::ended`).
+
+use torngat_api::node::{ClearedMembership, HeldMembership, MembershipReport, RemovalState, Role};
+
+use super::*;
+use crate::cleared::{self, How, Mark};
+use crate::removal;
+
+const UID: &str = "00112233445566778899aabbccddeeff";
+
+/// The fingerprint of an administrator's key, as the API writes it (#141).
+fn admin(byte: &str) -> torngat_pki::admin::AdminFingerprint {
+    torngat_pki::admin::AdminFingerprint::parse(&format!("torngatk1-sha256:{}", byte.repeat(32)))
+        .unwrap()
+}
+
+/// A new member record of `node` of `kind`, moved on to `to` (`removing`, or `removed`).
+async fn ended_as(s: &Store, node: &str, kind: MemberKind, to: MemberState) -> NodeId {
+    let id = create(s, &NewMember { kind, ..new(node) }, at(1))
+        .await
+        .unwrap();
+    set_state(s, id, &[MemberState::Adding], MemberState::Removing, at(2))
+        .await
+        .unwrap();
+    if to == MemberState::Removed {
+        set_state(s, id, &[MemberState::Removing], MemberState::Removed, at(3))
+            .await
+            .unwrap();
+    }
+    id
+}
+
+/// The stored value of member `id`'s mark, if any.
+async fn mark_value(s: &Store, id: NodeId) -> Option<Vec<u8>> {
+    s.get(&cleared::mark_key(id).unwrap())
+        .await
+        .unwrap()
+        .map(|v| v.value)
+}
+
+/// Force and forget write the member's cleared mark, `forced` or `forgotten`, with the
+/// administrator's key and the time given, and answer with the record and that mark; the mark is
+/// read back as written. The gate's first half then holds for that node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_and_forget_write_their_mark_with_the_administrator() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let standby = ended_as(&s, "n2", MemberKind::NonVoting, MemberState::Removed).await;
+    let controller = ended_as(&s, "n3", MemberKind::Controller, MemberState::Removed).await;
+    let (record, m) = cleared::end_wait(
+        &s,
+        &name("n2"),
+        standby,
+        How::Forced,
+        Some(MemberKind::NonVoting),
+        Some(admin("ab")),
+        at(50),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        m,
+        Mark {
+            how: How::Forced,
+            time: at(50),
+            by: Some(admin("ab")),
+        }
+    );
+    assert_eq!(
+        (record.node.as_str(), record.state),
+        ("n2", MemberState::Removed)
+    );
+    let (_, m3) = cleared::end_wait(
+        &s,
+        &name("n3"),
+        controller,
+        How::Forgotten,
+        None,
+        Some(admin("cd")),
+        at(51),
+    )
+    .await
+    .unwrap();
+    assert_eq!((m3.how, m3.by), (How::Forgotten, Some(admin("cd"))));
+    let members = read(&s).await.unwrap();
+    assert_eq!(members.cleared(standby).unwrap(), Some(&m));
+    assert_eq!(members.cleared(controller).unwrap(), Some(&m3));
+    assert!(members.uncleared(&name("n2")).unwrap().is_empty());
+    assert!(members.uncleared(&name("n3")).unwrap().is_empty());
+    // A controller's removal is forced as a controller's.
+    let other = ended_as(&s, "n4", MemberKind::Controller, MemberState::Removed).await;
+    let (_, m4) = cleared::end_wait(
+        &s,
+        &name("n4"),
+        other,
+        How::Forced,
+        Some(MemberKind::Controller),
+        None,
+        at(52),
+    )
+    .await
+    .unwrap();
+    assert_eq!((m4.how, m4.by), (How::Forced, None));
+    s.shutdown().await.unwrap();
+}
+
+/// Force and forget are refused, writing nothing, for what does not wait for that node: an id
+/// without a record, another node's record, a force of another role, a node that holds a current
+/// record (owner's decision Q82 a), a record still `removing`, a wait already ended (whoever ended
+/// it: the stored mark is named and kept byte for byte), a mark that cannot be read, a record of
+/// the store that cannot be read (it could be the node's), and a mark no administrator writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_and_forget_refuse_what_does_not_wait() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let removed = ended_as(&s, "n2", MemberKind::NonVoting, MemberState::Removed).await;
+    let removing = ended_as(&s, "n3", MemberKind::NonVoting, MemberState::Removing).await;
+    // A removed record beside a current one of the same node (a renewal before RR-3: written
+    // past the gate, as such a renewal left them).
+    let old = ended_as(&s, "n5", MemberKind::NonVoting, MemberState::Removed).await;
+    let (next, _) = read(&s).await.unwrap().counter().unwrap();
+    let live = Record {
+        node: name("n5"),
+        kind: MemberKind::NonVoting,
+        state: MemberState::Ready,
+        address: Some("10.0.0.5:7445".parse().unwrap()),
+        spki_sha256: "ab".repeat(32),
+        since: at(4),
+        keys_sent: None,
+    };
+    s.put(
+        record_key(next).unwrap(),
+        encode(&live).unwrap(),
+        Precondition::Absent,
+    )
+    .await
+    .unwrap();
+    let unused = next + 10;
+    let force = |node: &'static str, id, kind| {
+        let s = s.clone();
+        async move {
+            cleared::end_wait(
+                &s,
+                &name(node),
+                id,
+                How::Forced,
+                kind,
+                Some(admin("ab")),
+                at(9),
+            )
+            .await
+        }
+    };
+    let forget = |node: &'static str, id| {
+        let s = s.clone();
+        async move { cleared::end_wait(&s, &name(node), id, How::Forgotten, None, None, at(9)).await }
+    };
+    let standby = Some(MemberKind::NonVoting);
+    let r = force("n2", unused, standby).await;
+    assert!(
+        matches!(r, Err(MemberError::NoRecord(i)) if i == unused),
+        "{r:?}"
+    );
+    let r = forget("n2", unused).await;
+    assert!(matches!(r, Err(MemberError::NoRecord(_))), "{r:?}");
+    let r = forget("n4", removed).await;
+    assert!(
+        matches!(&r, Err(MemberError::OtherNode { node, id }) if node.as_str() == "n4" && *id == removed),
+        "{r:?}"
+    );
+    let r = force("n2", removed, Some(MemberKind::Controller)).await;
+    assert!(
+        matches!(
+            r,
+            Err(MemberError::OtherRole {
+                kind: MemberKind::NonVoting,
+                role: Role::Controller,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    for r in [force("n5", old, standby).await, forget("n5", old).await] {
+        assert!(
+            matches!(r, Err(MemberError::StillMember { id, .. }) if id == next),
+            "{r:?}"
+        );
+    }
+    for r in [
+        force("n3", removing, standby).await,
+        forget("n3", removing).await,
+    ] {
+        assert!(
+            matches!(
+                r,
+                Err(MemberError::NotEnded {
+                    state: MemberState::Removing,
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+    }
+    for id in [unused, removed, removing, old] {
+        assert_eq!(
+            mark_value(&s, id).await,
+            None,
+            "member {id}: nothing written"
+        );
+    }
+    // Not an administrator's act: refused before anything is read or written.
+    for how in [How::Reported, How::NeverJoined, How::Restore] {
+        let r = cleared::end_wait(&s, &name("n2"), removed, how, None, None, at(9)).await;
+        assert!(
+            matches!(r, Err(MemberError::BadForm { .. })),
+            "{how:?} {r:?}"
+        );
+    }
+    assert_eq!(mark_value(&s, removed).await, None);
+    // Already ended, by the leader's pass: refused, the pass's mark named and kept.
+    let pass = Mark::new(How::Reported, at(7));
+    cleared::mark(&s, removed, &pass).await.unwrap();
+    let kept = mark_value(&s, removed).await;
+    for r in [
+        force("n2", removed, standby).await,
+        forget("n2", removed).await,
+    ] {
+        assert!(
+            matches!(r, Err(MemberError::AlreadyEnded { how: How::Reported, time, .. }) if time == at(7)),
+            "{r:?}"
+        );
+    }
+    assert_eq!(mark_value(&s, removed).await, kept);
+    // A mark that cannot be read: an error, and nothing written over it.
+    let other = ended_as(&s, "n6", MemberKind::NonVoting, MemberState::Removed).await;
+    s.put(
+        cleared::mark_key(other).unwrap(),
+        b"{}".to_vec(),
+        Precondition::Absent,
+    )
+    .await
+    .unwrap();
+    let r = forget("n6", other).await;
+    assert!(matches!(r, Err(MemberError::BadForm { .. })), "{r:?}");
+    assert_eq!(mark_value(&s, other).await, Some(b"{}".to_vec()));
+    // A record of the store that cannot be read: nothing is decided for any node.
+    let waits = ended_as(&s, "n7", MemberKind::NonVoting, MemberState::Removed).await;
+    s.put(
+        record_key(waits + 20).unwrap(),
+        b"{}".to_vec(),
+        Precondition::Absent,
+    )
+    .await
+    .unwrap();
+    let r = forget("n7", waits).await;
+    assert!(matches!(r, Err(MemberError::Format { .. })), "{r:?}");
+    assert_eq!(mark_value(&s, waits).await, None);
+    s.shutdown().await.unwrap();
+}
+
+/// A force and the leader's pass at once leave one mark: the force is answered with its own mark
+/// only when it wrote it, and otherwise with the pass's, named as such (never a force that
+/// another writer's mark stands for).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_force_and_the_pass_at_once_leave_one_mark() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    for round in 0..6 {
+        let node = format!("n{round}");
+        let id = ended_as(&s, &node, MemberKind::NonVoting, MemberState::Removed).await;
+        let forcing = {
+            let (s, node) = (s.clone(), name(&node));
+            tokio::spawn(async move {
+                cleared::end_wait(
+                    &s,
+                    &node,
+                    id,
+                    How::Forced,
+                    Some(MemberKind::NonVoting),
+                    Some(admin("ab")),
+                    at(9),
+                )
+                .await
+            })
+        };
+        let passing = {
+            let s = s.clone();
+            tokio::spawn(
+                async move { cleared::mark(&s, id, &Mark::new(How::Reported, at(8))).await },
+            )
+        };
+        let forced = forcing.await.unwrap();
+        let (_, pass_wrote) = passing.await.unwrap().unwrap();
+        let stored = read(&s)
+            .await
+            .unwrap()
+            .cleared(id)
+            .unwrap()
+            .cloned()
+            .unwrap();
+        match forced {
+            Ok((_, m)) => {
+                assert_eq!(m, stored);
+                assert_eq!(stored.how, How::Forced);
+                assert!(!pass_wrote, "round {round}: two writers");
+            }
+            Err(MemberError::AlreadyEnded { how, .. }) => {
+                assert_eq!((how, stored.how), (How::Reported, How::Reported));
+                assert!(pass_wrote, "round {round}");
+            }
+            Err(e) => panic!("round {round}: {e}"),
+        }
+    }
+    s.shutdown().await.unwrap();
+}
+
+/// What the API shows of a removal that ended (owner's decisions Q53 b, Q80 a): its node, how, by
+/// whom, when; `forced` for an administrator's act, `done` for any other; what the machine may
+/// still hold only for an administrator's act, until the node reports that membership cleared at
+/// its id or above; the node's report absent where it is not read. Nothing for a current record.
+#[test]
+fn an_ended_removal_is_shown_with_how_by_whom_and_what_may_remain() {
+    let record = |kind, state| Record {
+        node: name("n2"),
+        kind,
+        state,
+        address: None,
+        spki_sha256: "ab".repeat(32),
+        since: at(100),
+        keys_sent: None,
+    };
+    let removed = record(MemberKind::Controller, MemberState::Removed);
+    let forced = Mark {
+        how: How::Forced,
+        time: at(200),
+        by: Some(admin("ab")),
+    };
+    let held = MembershipReport {
+        held: Some(HeldMembership {
+            cluster_uid: UID.into(),
+            id: 9,
+            kind: "non_voting".into(),
+        }),
+        ..Default::default()
+    };
+    let cleared_at = |id| MembershipReport {
+        cleared: Some(ClearedMembership {
+            cluster_uid: UID.into(),
+            id,
+        }),
+        ..Default::default()
+    };
+    let e = removal::ended(4, &removed, &forced, Some(Some(&held))).unwrap();
+    assert_eq!(
+        (
+            e.node.as_ref().map(Name::as_str),
+            e.role,
+            e.state,
+            e.since,
+            e.limit,
+            e.member
+        ),
+        (
+            Some("n2"),
+            Role::Controller,
+            RemovalState::Forced,
+            at(100),
+            None,
+            Some(4)
+        )
+    );
+    assert_eq!(
+        (
+            e.how.as_deref(),
+            e.by,
+            e.ended,
+            e.node_reports.as_deref(),
+            e.error
+        ),
+        (
+            Some("forced"),
+            Some(admin("ab").to_string()),
+            Some(at(200)),
+            Some("held"),
+            None
+        )
+    );
+    assert_eq!(
+        e.may_hold,
+        ["store", "member_keys", "ca_key", "platform_key"]
+    );
+    // Not read, no report, cleared below its id: it may still hold them.
+    for report in [None, Some(None), Some(Some(&cleared_at(3)))] {
+        let e = removal::ended(4, &removed, &forced, report).unwrap();
+        assert_eq!(e.may_hold.len(), 4, "{report:?}");
+    }
+    assert_eq!(
+        removal::ended(4, &removed, &forced, None)
+            .unwrap()
+            .node_reports,
+        None
+    );
+    // Since reported cleared, at its id or above: nothing more is said to remain.
+    for id in [4, 5] {
+        let e = removal::ended(4, &removed, &forced, Some(Some(&cleared_at(id)))).unwrap();
+        assert_eq!(
+            (e.state, e.may_hold.len(), e.node_reports.as_deref()),
+            (RemovalState::Forced, 0, Some("cleared"))
+        );
+    }
+    // Forgotten: forced too, its own `how`; a standby may hold less.
+    let standby = record(MemberKind::NonVoting, MemberState::Removed);
+    let forgotten = Mark {
+        how: How::Forgotten,
+        ..forced
+    };
+    let e = removal::ended(4, &standby, &forgotten, Some(None)).unwrap();
+    assert_eq!(
+        (e.state, e.how.as_deref(), e.role, e.may_hold.clone()),
+        (
+            RemovalState::Forced,
+            Some("forgotten"),
+            Role::StandbyController,
+            vec!["store".to_owned(), "member_keys".to_owned()]
+        )
+    );
+    // The node's own word, a record that never joined, a restore (of a record still `removing`
+    // too): done, nothing said to remain, no administrator.
+    for (how, state) in [
+        (How::Reported, MemberState::Removed),
+        (How::NeverJoined, MemberState::Removed),
+        (How::Restore, MemberState::Removing),
+    ] {
+        let e = removal::ended(
+            4,
+            &record(MemberKind::Controller, state),
+            &Mark::new(how, at(200)),
+            Some(Some(&held)),
+        )
+        .unwrap();
+        assert_eq!(
+            (e.state, e.how.as_deref(), e.by, e.may_hold.len()),
+            (RemovalState::Done, Some(how.token()), None, 0),
+            "{how:?}"
+        );
+    }
+    // A current record was never being removed.
+    let current = record(MemberKind::Controller, MemberState::Voter);
+    assert_eq!(removal::ended(4, &current, &forced, None), None);
+}

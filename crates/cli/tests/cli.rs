@@ -2496,3 +2496,186 @@ async fn the_cli_reads_console_output_through_a_follower() {
     );
     three.shutdown().await;
 }
+
+/// A member record of node `node` of `kind`, removed (its role taken away, out of Raft), without
+/// a cleared mark; the store's first member is written first if it has none.
+async fn removed_member(e: &Env, node: &str, kind: torngat_api::node::MemberKind) -> u64 {
+    use torngat_api::node::MemberState;
+    let now = time::OffsetDateTime::now_utc();
+    let new = |n: &str, kind| torngat_members::NewMember {
+        node: torngat_api::Name::new(n).unwrap(),
+        kind,
+        address: Some("10.0.0.2:7445".parse().unwrap()),
+        spki_sha256: "ab".repeat(32),
+    };
+    if torngat_members::read(&e.store)
+        .await
+        .unwrap()
+        .counter()
+        .is_err()
+    {
+        let first = new("c0", torngat_api::node::MemberKind::Controller);
+        torngat_members::init_first(&e.store, first, now)
+            .await
+            .unwrap();
+    }
+    let id = torngat_members::create(&e.store, &new(node, kind), now)
+        .await
+        .unwrap();
+    for (from, to) in [
+        (MemberState::Adding, MemberState::Removing),
+        (MemberState::Removing, MemberState::Removed),
+    ] {
+        torngat_members::set_state(&e.store, id, &[from], to, now)
+            .await
+            .unwrap();
+    }
+    id
+}
+
+/// `torngat member forget` and `torngat node force-remove` (spec row 6, owner's decisions Q81 a,
+/// Q85 a): before anything is sent they show the removal, what its node reports and what ending
+/// its wait leaves (fixed texts: a standby's, a controller's keys not revoked); without a terminal
+/// they refuse unless `--confirm` names the node, and nothing is written; confirmed, the wait ends
+/// with the administrator's key and the answer says again what may remain. `torngat node removals`
+/// and `torngat member list --removed` then show it; nothing waits any more. Compute has no removal
+/// to force in this release.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_confirmation_names_what_may_remain() {
+    use torngat_api::node::MemberKind;
+    use torngat_members::cleared::How;
+    let e = Env::new().await;
+    let standby = removed_member(&e, "n1", MemberKind::NonVoting).await;
+    let mark = |id| {
+        let store = e.store.clone();
+        async move {
+            torngat_members::read(&store)
+                .await
+                .unwrap()
+                .cleared(id)
+                .unwrap()
+                .cloned()
+        }
+    };
+    let standby_text = format!(
+        "The cluster stops waiting for n1 (member {standby}). Nothing is erased on it. It may \
+         still hold a copy of the store and its member keys. Run `torngatd member reset` on that \
+         machine, or wipe it."
+    );
+    // Not confirmed (no terminal), or confirmed with another name: shown, refused, nothing written.
+    for args in [
+        &["member", "forget", "n1"][..],
+        &["member", "forget", "n1", "--confirm", "n2"][..],
+    ] {
+        let o = e.run(args).await;
+        assert_eq!(o.code, 1, "{args:?}: {}", o.stdout);
+        assert!(o.stderr.contains(&standby_text), "{}", o.stderr);
+        assert!(
+            o.stderr
+                .contains(&format!("member {standby} (n1): its node")),
+            "{}",
+            o.stderr
+        );
+        assert!(o.stderr.contains("not confirmed"), "{}", o.stderr);
+        assert_eq!(mark(standby).await, None, "{args:?}: nothing written");
+    }
+    // The running list shows it.
+    let o = e.ok(&["node", "removals", "n1"]).await;
+    assert!(
+        o.stdout.contains("n1    standby-controller") && o.stdout.contains("in progress"),
+        "{}",
+        o.stdout
+    );
+    // Confirmed: ended with this administrator's key; the answer says what may remain.
+    let o = e.ok(&["member", "forget", "n1", "--confirm", "n1"]).await;
+    assert!(
+        o.stdout.contains(&format!(
+            "member {standby} (n1): the wait ended (forgotten). {standby_text}"
+        )),
+        "{}",
+        o.stdout
+    );
+    let m = mark(standby).await.unwrap();
+    assert_eq!(
+        (m.how, m.by.map(|b| b.to_string())),
+        (
+            How::Forgotten,
+            Some(testing::admin().0.unwrap().to_string())
+        )
+    );
+    // Shown as ended, with what may remain; nothing waits any more.
+    for args in [
+        &["node", "removals", "--ended"][..],
+        &["member", "list", "--removed"][..],
+    ] {
+        let o = e.ok(args).await;
+        assert!(o.stdout.contains("forgotten"), "{args:?}: {}", o.stdout);
+        assert!(
+            o.stderr.contains(&format!(
+                "member {standby} (n1), forgotten: its machine may still hold a copy of the store \
+                 and its member keys"
+            )),
+            "{args:?}: {}",
+            o.stderr
+        );
+    }
+    let o = e.ok(&["node", "removals", "-o", "json"]).await;
+    assert_eq!(o.json()["removals"], json!([]));
+    let o = e.run(&["member", "forget", "n1", "--confirm", "n1"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr
+            .contains("no removal of a member role waits on node n1"),
+        "{}",
+        o.stderr
+    );
+    // A controller's: its keys named, not revoked; forced by its role.
+    let controller = removed_member(&e, "n1", MemberKind::Controller).await;
+    let o = e
+        .run(&[
+            "node",
+            "force-remove",
+            "n1",
+            "standby-controller",
+            "--confirm",
+            "n1",
+        ])
+        .await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr
+            .contains("no removal of standby-controller waits on node n1"),
+        "{}",
+        o.stderr
+    );
+    let o = e
+        .ok(&[
+            "node",
+            "force-remove",
+            "n1",
+            "controller",
+            "--confirm",
+            "n1",
+        ])
+        .await;
+    assert!(
+        o.stdout.contains(&format!(
+            "member {controller} (n1): the wait ended (forced). The cluster stops waiting for n1 \
+             (member {controller}). Nothing is erased on it. It may still hold a copy of the \
+             store, its member keys, the cluster CA's key and the platform key. They are not \
+             revoked. Run `torngatd member reset` on that machine, or wipe it."
+        )),
+        "{}",
+        o.stdout
+    );
+    assert_eq!(mark(controller).await.unwrap().how, How::Forced);
+    let o = e
+        .run(&["node", "force-remove", "n1", "compute", "--confirm", "n1"])
+        .await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("no removal of compute waits on node n1"),
+        "{}",
+        o.stderr
+    );
+}

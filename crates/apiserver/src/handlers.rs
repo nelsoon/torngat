@@ -832,8 +832,9 @@ async fn on_node(st: &AppState, n: &Name) -> Result<Vec<&'static str>, ApiError>
         Ok(waiting) if waiting.is_empty() => None,
         Ok(_) => Some(
             "a removal of a member role that is not over (its node has not reported the \
-             membership cleared, see `torngat member list`: wait for it, or run `torngatd member \
-             reset` on the node)",
+             membership cleared, see `torngat node removals`: wait for it, run `torngatd member \
+             reset` on the node, or end the wait from here with `torngat member forget`, which \
+             erases nothing on the node)",
         ),
         Err(_) => Some(
             "a removal of a member role that cannot be told (a cleared mark that cannot be read)",

@@ -34,6 +34,7 @@ mod images;
 mod join_tokens;
 mod members;
 mod networks;
+mod removals;
 mod renewal_tokens;
 pub mod routes;
 mod settings;

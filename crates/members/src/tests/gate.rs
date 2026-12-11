@@ -447,7 +447,7 @@ fn a_removal_is_shown_until_it_is_over() {
             Some(2)
         )
     );
-    assert_eq!((s.node_reports.as_str(), s.error), ("held", None));
+    assert_eq!((s.node_reports.as_deref(), s.error), (Some("held"), None));
     assert_eq!(s.may_hold, ["store", "member_keys"]);
     let s = shown(&removed, &m, early).unwrap();
     assert_eq!((s.state, s.limit), (RemovalState::InProgress, Some(early)));
