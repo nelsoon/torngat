@@ -162,6 +162,48 @@ async fn register(cfg: &AgentConfig, status: serde_json::Value) {
     .unwrap();
 }
 
+/// `status.membership_time` (#240, owner's decision Q116 b) is server-set: `Register` stamps the
+/// time it stores a report, whatever the agent sends in its place, and again at each registration
+/// that carries one, unchanged or not (that registration writes); a registration without a report
+/// leaves no time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn register_stamps_when_it_stores_the_report() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let time_of = async || {
+        let v = e
+            .store
+            .get(&torngat_controller::keys::node(&n("n1")).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice::<Node>(&v.value)
+            .unwrap()
+            .status
+            .membership_time
+    };
+    register(&cfg, serde_json::json!({"agent_version": "x"})).await;
+    assert_eq!(time_of().await, None, "no report, no time");
+    let before = time::OffsetDateTime::now_utc();
+    let sent = serde_json::json!({
+        "membership": {},
+        "membership_time": "2099-01-01T00:00:00Z"
+    });
+    register(&cfg, sent.clone()).await;
+    let first = time_of().await.expect("a time");
+    assert!(
+        first >= before && first <= time::OffsetDateTime::now_utc(),
+        "the controller's time, not the agent's: {first}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    register(&cfg, sent).await;
+    let second = time_of().await.expect("a time");
+    assert!(second > first, "stamped again: {first} then {second}");
+    register(&cfg, serde_json::json!({"agent_version": "x"})).await;
+    assert_eq!(time_of().await, None, "the report gone, its time too");
+    e.store.shutdown().await.unwrap();
+}
+
 /// RR-3 (#240, spec row 3): a node's report is read only from its own node record, where
 /// `Register` stored it, and ends only its own removals' wait. Node n1 reports a membership
 /// cleared at n2's removed member's id, in this cluster: the leader's pass writes nothing for n2's

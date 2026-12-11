@@ -186,6 +186,12 @@ impl Report {
             runs_controller: self.runs_controller,
             // Untrusted too, validated with the rest: shown, acted on by nothing.
             controller_refusal: self.controller_refusal,
+            // Server-set, never from the agent: when this report is stored (#240, Q116 b), on the
+            // leader's clock (only a leader writes). The member gate believes a report that holds
+            // nothing only if it was stored after an administrator ended a removal's wait, so a
+            // report is stamped again at each registration that carries one, unchanged or not:
+            // such a registration always writes.
+            membership_time: self.membership.is_some().then(OffsetDateTime::now_utc),
             // Untrusted, validated with the rest: stored in the caller's own node record and read
             // from there only, by the leader's removal pass and the member gate (role removal).
             membership: self.membership,

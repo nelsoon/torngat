@@ -105,6 +105,79 @@ async fn force_and_forget_write_their_mark_with_the_administrator() {
     s.shutdown().await.unwrap();
 }
 
+/// An administrator's mark is never before the node's stored report (owner's decision Q119 c, a
+/// guard behind #380): a leader whose clock is behind the time the node's report was stored dates
+/// the mark just after that report, so that report is never believed as later than the mark by
+/// the gate; otherwise the mark keeps the time given, also without a node record (a forget of a
+/// deleted node) and for a record whose time cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_s_mark_is_never_before_the_node_s_report() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let stored = |t: i64| {
+        serde_json::to_vec(&serde_json::json!({
+            "status": {"membership": {}, "membership_time": cleared::rfc3339(at(t))}
+        }))
+        .unwrap()
+    };
+    let node_key = |n: &str| Key::new("platform", ["nodes", n]).unwrap();
+    let mut ended = Vec::new();
+    for (n, value) in [
+        ("n2", Some(stored(100))),
+        ("n3", Some(stored(40))),
+        ("n4", None),
+        (
+            "n5",
+            Some(br#"{"status":{"membership_time":"yesterday"}}"#.to_vec()),
+        ),
+    ] {
+        let id = ended_as(&s, n, MemberKind::NonVoting, MemberState::Removed).await;
+        if let Some(v) = value {
+            s.put(node_key(n), v, Precondition::Absent).await.unwrap();
+        }
+        let how = if n == "n4" {
+            How::Forgotten
+        } else {
+            How::Forced
+        };
+        let kind = (how == How::Forced).then_some(MemberKind::NonVoting);
+        let (_, m) = cleared::end_wait(&s, &name(n), id, how, kind, None, at(50))
+            .await
+            .unwrap();
+        ended.push((n, m.time));
+    }
+    let just_after = at(100) + time::Duration::MICROSECOND;
+    assert_eq!(
+        ended,
+        [
+            ("n2", just_after),
+            ("n3", at(50)),
+            ("n4", at(50)),
+            ("n5", at(50))
+        ]
+    );
+    // n2's report, stored before the mark, is not believed; one stored after it is.
+    let members = read(&s).await.unwrap();
+    let mut n2: torngat_api::node::Node = serde_json::from_value(serde_json::json!({
+        "metadata": {"name": "n2", "scope": {"kind": "platform"}},
+        "spec": {"roles": ["standby-controller"]},
+        "status": {"phase": "active", "membership": {}}
+    }))
+    .unwrap();
+    n2.status.membership_time = Some(at(100));
+    assert!(crate::admit::gate(&n2, &members).is_err());
+    n2.status.membership_time = Some(just_after + time::Duration::MICROSECOND);
+    assert!(crate::admit::gate(&n2, &members).is_ok());
+    // The rule alone.
+    assert_eq!(cleared::after_report(at(50), None), at(50));
+    assert_eq!(cleared::after_report(at(50), Some(at(49))), at(50));
+    assert_eq!(
+        cleared::after_report(at(50), Some(at(50))),
+        at(50) + time::Duration::MICROSECOND
+    );
+    s.shutdown().await.unwrap();
+}
+
 /// Force and forget are refused, writing nothing, for what does not wait for that node: an id
 /// without a record, another node's record, a force of another role, a node that holds a current
 /// record (owner's decision Q82 a), a record still `removing`, a wait already ended (whoever ended

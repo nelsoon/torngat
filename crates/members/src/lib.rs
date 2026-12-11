@@ -561,6 +561,28 @@ impl Members {
         Ok(waiting)
     }
 
+    /// The latest administrator's end of a wait for a removed record of `node` (a mark `forced` or
+    /// `forgotten`), with its id; an error for a mark that cannot be read. The member gate believes
+    /// a report of that node only if it was stored after it ([`admit::gate`], owner's decisions
+    /// Q116 b, Q118 b).
+    pub fn ended_by_administrator(
+        &self,
+        node: &Name,
+    ) -> Result<Option<(NodeId, &cleared::Mark)>, MemberError> {
+        let mut latest: Option<(NodeId, &cleared::Mark)> = None;
+        for (id, r) in self.records() {
+            if &r.node != node || r.is_current() {
+                continue;
+            }
+            if let Some(m) = self.cleared(id)?.filter(|m| m.how.by_administrator())
+                && latest.is_none_or(|(_, l)| m.time > l.time)
+            {
+                latest = Some((id, m));
+            }
+        }
+        Ok(latest)
+    }
+
     /// The cleared mark of member `id` ([`cleared`]): `None` when it has none; an error when the
     /// mark does not decode, which decides nothing (neither a mark nor its absence).
     pub fn cleared(&self, id: NodeId) -> Result<Option<&cleared::Mark>, MemberError> {

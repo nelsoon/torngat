@@ -74,6 +74,12 @@ pub enum How {
 }
 
 impl How {
+    /// Whether an administrator ended the wait (`forced`, `forgotten`), not the node's report or
+    /// the store's own facts.
+    pub fn by_administrator(self) -> bool {
+        matches!(self, How::Forced | How::Forgotten)
+    }
+
     /// Its name, as it is stored and shown (`torngat_api::node::HOW_REPORTED`, ...).
     pub fn token(self) -> &'static str {
         use torngat_api::node as n;
@@ -115,7 +121,7 @@ impl Mark {
 
     fn well_formed(&self) -> bool {
         // Only an administrator's act names one.
-        self.by.is_none() || matches!(self.how, How::Forgotten | How::Forced)
+        self.by.is_none() || self.how.by_administrator()
     }
 }
 
@@ -199,6 +205,46 @@ pub async fn mark(store: &Store, id: NodeId, m: &Mark) -> Result<(Mark, bool), M
     Err(MemberError::Contended)
 }
 
+/// The time of an administrator's mark (owner's decision Q119 c): `now`, or just after `reported`
+/// (when the node's report was stored, [`report_time`]) if `now` is not after it. The member gate
+/// believes a report that holds nothing only if it was stored after such a mark
+/// ([`crate::admit::gate`]); with this, a report stored before the mark never looks later than it,
+/// whatever the clocks of the leaders that stamped them. A guard behind keeping the controllers'
+/// clocks right (#380): it should change nothing on a cluster whose clocks agree.
+pub fn after_report(now: OffsetDateTime, reported: Option<OffsetDateTime>) -> OffsetDateTime {
+    match reported {
+        Some(r) if r >= now => r + time::Duration::MICROSECOND,
+        _ => now,
+    }
+}
+
+/// When node `node`'s membership report was stored (`status.membership_time`), read from its node
+/// record: `None` when the record is absent, has no such time, or does not decode (the gate does
+/// not admit a node whose record does not decode). A store error is an error.
+pub async fn report_time(
+    store: &Store,
+    node: &Name,
+) -> Result<Option<OffsetDateTime>, MemberError> {
+    /// The one field read of the node record.
+    #[derive(Deserialize, Default)]
+    struct Status {
+        #[serde(default, with = "time::serde::rfc3339::option")]
+        membership_time: Option<OffsetDateTime>,
+    }
+    #[derive(Deserialize)]
+    struct NodeRecord {
+        #[serde(default)]
+        status: Status,
+    }
+    // The key of `torngat_controller::keys::node`, which depends on this crate.
+    let key = Key::new("platform", ["nodes", node.as_str()])?;
+    Ok(store.get(&key).await?.and_then(|v| {
+        serde_json::from_slice::<NodeRecord>(&v.value)
+            .ok()
+            .and_then(|n| n.status.membership_time)
+    }))
+}
+
 /// An administrator ends the wait for member `id` of `node` (role removal, RR-4): `how` is
 /// [`How::Forced`] (`torngat node force-remove`; `kind`, the kind of member the forced role makes)
 /// or [`How::Forgotten`] (`torngat member forget`; `kind` `None`), `by` the administrator's key.
@@ -216,8 +262,9 @@ pub async fn mark(store: &Store, id: NodeId, m: &Mark) -> Result<(Mark, bool), M
 /// node holds a current record ([`MemberError::StillMember`], owner's decision Q82 a). A mark
 /// there that cannot be read is an error, and nothing is written over it. What was read still
 /// holds when the mark is written: a removed record never changes, and no current record of the
-/// node can be made while that one has no mark ([`crate::create`]). Returns the record and the
-/// mark written.
+/// node can be made while that one has no mark ([`crate::create`]). The mark's time is `now`, or
+/// just after the node's report if the clock is behind it ([`after_report`]). Returns the record
+/// and the mark written.
 pub async fn end_wait(
     store: &Store,
     node: &Name,
@@ -227,7 +274,7 @@ pub async fn end_wait(
     by: Option<AdminFingerprint>,
     now: OffsetDateTime,
 ) -> Result<(crate::Record, Mark), MemberError> {
-    if !matches!(how, How::Forced | How::Forgotten) {
+    if !how.by_administrator() {
         return Err(bad_form(WHAT, mark_key(id)?.as_str())(FormatError));
     }
     let members = crate::read(store).await?;
@@ -274,7 +321,8 @@ pub async fn end_wait(
         });
     }
     let record = record.clone();
-    match mark(store, id, &Mark { how, time: now, by }).await? {
+    let time = after_report(now, report_time(store, node).await?);
+    match mark(store, id, &Mark { how, time, by }).await? {
         (stored, true) => Ok((record, stored)),
         (stored, false) => Err(ended(&stored)),
     }

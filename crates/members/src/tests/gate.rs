@@ -192,6 +192,83 @@ fn the_member_gate_needs_every_removal_cleared_and_a_node_that_holds_nothing() {
     }
 }
 
+/// Members with node n2's records 2 and 3 removed, each with the mark given (how, at what time).
+fn members_marked(marks: &[(NodeId, How, i64)]) -> Members {
+    let mut rows = vec![
+        row(next_id_key().unwrap(), encode_next_id(4).unwrap()),
+        row(
+            record_key(2).unwrap(),
+            encode(&record("n2", MemberKind::NonVoting, MemberState::Removed)).unwrap(),
+        ),
+        row(
+            record_key(3).unwrap(),
+            encode(&record("n2", MemberKind::Controller, MemberState::Removed)).unwrap(),
+        ),
+    ];
+    for (id, how, t) in marks {
+        let value = cleared::encode_mark(&Mark::new(*how, at(*t))).unwrap();
+        rows.extend([row(cleared::mark_key(*id).unwrap(), value)]);
+    }
+    Members::from_rows(rows)
+}
+
+/// The gate's half (b) after an administrator ended a wait (#240, owner's decisions Q116 b,
+/// Q118 b): once a removed record of the node was `forced` or `forgotten`, a report that holds
+/// nothing is believed only if the controller stored it after that mark (`membership_time`); one
+/// stored at the mark's time, before it, or without a time is refused, naming the latest such
+/// mark. `reported`, `never_joined` and `restore` marks ask for no later report (a restore drops
+/// the backup's reports instead).
+#[test]
+fn after_a_force_or_a_forget_only_a_later_report_is_believed() {
+    let stamped = |t: Option<i64>| {
+        let mut n = node("n2", Some(MembershipReport::default()));
+        n.status.membership_time = t.map(at);
+        n
+    };
+    for how in [How::Forced, How::Forgotten] {
+        let members = members_marked(&[(2, how, 200), (3, How::Reported, 300)]);
+        for t in [None, Some(100), Some(200)] {
+            let m = refusal(admit::gate(&stamped(t), &members));
+            assert!(
+                m.contains("not after the wait for member 2 was ended")
+                    && m.contains(how.token())
+                    && m.contains("systemctl restart torngatd"),
+                "{m}"
+            );
+            if t.is_none() {
+                assert!(m.contains("without a time"), "{m}");
+            }
+        }
+        assert!(admit::gate(&stamped(Some(201)), &members).is_ok());
+    }
+    // The latest administrator's mark of the node is the one a report must follow.
+    let members = members_marked(&[(2, How::Forced, 200), (3, How::Forgotten, 300)]);
+    let m = refusal(admit::gate(&stamped(Some(250)), &members));
+    assert!(m.contains("member 3"), "{m}");
+    assert!(admit::gate(&stamped(Some(301)), &members).is_ok());
+    // Marks no administrator wrote ask for no later report.
+    for how in [How::Reported, How::NeverJoined, How::Restore] {
+        let members = members_marked(&[(2, how, 200), (3, How::Reported, 200)]);
+        assert!(admit::gate(&stamped(None), &members).is_ok(), "{how:?}");
+        assert!(
+            admit::gate(&stamped(Some(100)), &members).is_ok(),
+            "{how:?}"
+        );
+    }
+    // Another node's forced record asks nothing of n2.
+    let rows = vec![
+        row(next_id_key().unwrap(), encode_next_id(6).unwrap()),
+        row(
+            record_key(5).unwrap(),
+            encode(&record("n5", MemberKind::NonVoting, MemberState::Removed)).unwrap(),
+        ),
+        row(
+            cleared::mark_key(5).unwrap(),
+            cleared::encode_mark(&Mark::new(How::Forced, at(200))).unwrap(),
+        ),
+    ];
+    assert!(admit::gate(&stamped(None), &Members::from_rows(rows)).is_ok());
+}
 /// The gate is part of the grant's checks for a new member only (`Grant::NewMember`): a standby
 /// made a controller under its id and a renewal's pre-check (`Grant::SameMember`) are not gated.
 /// It comes after every other check, so a node that fails one is told that one first.

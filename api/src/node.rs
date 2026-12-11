@@ -835,6 +835,18 @@ pub struct NodeStatus {
     /// node holds nothing and never cleared anything. Absent: a node of an earlier release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership: Option<MembershipReport>,
+    /// When the controller stored [`NodeStatus::membership`]: the leader's clock at the node's
+    /// last registration that carried a report. Server-set: never taken from the agent. Absent
+    /// when there is no report, when it was stored by an earlier release, and after a restore
+    /// (which drops the backup's reports). The member gate believes a report that holds nothing
+    /// only if it was stored after an administrator ended a removal's wait (`forced`,
+    /// `forgotten`): an earlier one may come from before the node joined.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub membership_time: Option<time::OffsetDateTime>,
     /// The removals of the node's roles that are not over. Server-set: computed at each read from
     /// the member records, their cleared marks and [`NodeStatus::membership`], never taken from
     /// the agent nor stored with the node.
@@ -2837,6 +2849,40 @@ mod tests {
         }
         let old: Previous = serde_json::from_str(text)?;
         assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
+        Ok(())
+    }
+
+    /// `status.membership_time` (#240, Q116 b) on the wire: RFC 3339, absent when not set, and
+    /// skipped by the previous release (it reads the rest of the status as before). Known answer
+    /// of the stored form; only added to.
+    #[test]
+    fn the_membership_time_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let none = NodeStatus {
+            membership: Some(MembershipReport::default()),
+            ..Default::default()
+        };
+        assert!(!serde_json::to_string(&none)?.contains("membership_time"));
+        let at = time::OffsetDateTime::from_unix_timestamp_nanos(1_796_983_200_000_001_000)?;
+        let with = NodeStatus {
+            membership: Some(MembershipReport::default()),
+            membership_time: Some(at),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&with)?;
+        assert!(
+            text.contains(r#""membership":{},"membership_time":"2026-12-11T10:00:00.000001Z""#),
+            "{text}"
+        );
+        let read: NodeStatus = serde_json::from_str(&text)?;
+        assert_eq!(read, with);
+        #[derive(Deserialize)]
+        struct Previous {
+            #[serde(default)]
+            membership: Option<MembershipReport>,
+        }
+        let old: Previous = serde_json::from_str(&text)?;
+        assert_eq!(old.membership, Some(MembershipReport::default()));
+        assert!(serde_json::from_str::<NodeStatus>(r#"{"membership_time":"yesterday"}"#).is_err());
         Ok(())
     }
 
