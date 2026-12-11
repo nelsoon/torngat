@@ -433,7 +433,7 @@ torngat -o json version    # {"client": {...}, "server": {...} or null}
 `torngat version` works without a key file and when the server cannot be reached: it then prints the client's version
 only, with a note on standard error (and `"server": null` with `-o json`). With several addresses, the server's
 version is that of the first controller that answers (every controller answers it itself, without sending the client
-to the leader): give one address to see the version of a given controller. The server's version comes from
+to the leader, unless it cannot reach the leader: it then answers `503` and the client tries the next address): give one address to see the version of a given controller. The server's version comes from
 `GET /v1/version` (`{"version": "...", "name": "..."}`), which needs an administrator's key like every other route: to
 see the server's version, `torngat version` needs a key file (`--key-file`, or the default one) that the cluster
 takes.

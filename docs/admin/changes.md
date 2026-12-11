@@ -88,15 +88,17 @@ Going back to the previous release is a plain update back: it ignores the number
   `Retry-After`: nothing was done, and the client tries its next address. The previous version answered `503`
   without it, which the client took as a change that may have been made.
 - A controller or standby that cannot reach the leader (cut off from it, or removed and still running) answers
-  every request `503` with `Retry-After`, `torngat version` and the redirect to the leader included: its copy may
-  be behind, so it no longer checks your key against it. The client tries its next address. These answers do not
+  every request `503` with `Retry-After`, `torngat version`, the redirect to the leader and a request without a key
+  included: its copy may be behind, so it no longer checks your key against it. The client tries its next address. These answers do not
   count towards the limit of refused requests.
 - Any request may carry `consistency=leader` in its query, to be answered by the leader, current. Any other value of
   `consistency`, an empty one or the parameter twice is refused `400` once your key is checked. A controller of the
   previous version ignores the parameter (and answers every read from the leader anyway).
 - A read may also carry `min_revision`, the `etag` of a change without its quotes, to be answered with a state that
   holds that change. Anything else in it (a number, an `etag` from before a restore into a new cluster, the parameter
-  twice) is refused `400`. Every read is answered by the leader, which always meets it.
+  twice) is refused `400`. Every read is answered by the leader, which always meets it. After `torngatd recover-store`
+  the cluster keeps its identity, so an `etag` from before is still taken as met although the recovery may have lost
+  that change, as for an `etag` sent with a change (see [What is lost](backup.md#what-is-lost)).
 
 ## A node is made a member again only once it cleared its old membership
 

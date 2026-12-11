@@ -736,17 +736,18 @@ mod tests {
         }
     }
 
-    /// #144 8d, Q89/Q95/Q92 a: how a read is served, for every combination. The leader, a member
-    /// without the services, the administrator and `consistency=leader` always get the leader;
-    /// otherwise a route built for the leader only gets it too, one built for the current state
-    /// here reads behind a read index, and a semi-stale read is served from the copy only while it
-    /// is fresh, behind a read index otherwise. No combination serves the administrator from a
-    /// copy.
+    /// #144 8d, Q89/Q95/Q92 a: how a read is served. A hand-written table of the cases served off
+    /// the leader (a tenant's read without `consistency=leader`, on a controller with its
+    /// services, that does not lead), then properties over every combination: the leader, a member
+    /// without the services, the administrator and `consistency=leader` always get the leader, as
+    /// does a route built for the leader only; the copy as it is only for a fresh semi-stale read.
     #[test]
     fn a_read_is_served_by_the_leader_its_copy_or_behind_a_read_index() {
         use crate::Runs;
+        use CopyRead::{CurrentHere, Never, SemiStale};
+        use ReadMode::{Copy, Leader, ReadIndexThenCopy};
         use torngat_api::read::Consistency;
-        use torngat_members::leader::Follow;
+        use torngat_members::leader::Follow::{Behind, Fresh, Lost};
         let other = Leading::Other(Known {
             id: 2,
             node: None,
@@ -754,52 +755,75 @@ mod tests {
             api: Some("192.0.2.7:8443".parse().unwrap()),
             join: None,
         });
-        let mut seen = BTreeMap::new();
+        let tenant = |allows, leading: &Leading, follow| {
+            read_mode(
+                Runs::Services,
+                Caller::Tenant,
+                allows,
+                None,
+                leading,
+                follow,
+            )
+        };
+        for (allows, leading, follow, want) in [
+            (SemiStale, &Leading::Nobody, Fresh, Copy),
+            (SemiStale, &Leading::Nobody, Behind, ReadIndexThenCopy),
+            (SemiStale, &Leading::Nobody, Lost, ReadIndexThenCopy),
+            (SemiStale, &other, Fresh, Copy),
+            (SemiStale, &other, Behind, ReadIndexThenCopy),
+            (SemiStale, &other, Lost, ReadIndexThenCopy),
+            (CurrentHere, &Leading::Nobody, Fresh, ReadIndexThenCopy),
+            (CurrentHere, &Leading::Nobody, Behind, ReadIndexThenCopy),
+            (CurrentHere, &Leading::Nobody, Lost, ReadIndexThenCopy),
+            (CurrentHere, &other, Fresh, ReadIndexThenCopy),
+            (CurrentHere, &other, Behind, ReadIndexThenCopy),
+            (CurrentHere, &other, Lost, ReadIndexThenCopy),
+        ] {
+            assert_eq!(
+                tenant(allows, leading, follow),
+                want,
+                "{allows:?} {leading:?} {follow:?}"
+            );
+        }
+        let mut cases = 0;
         for runs in [Runs::Services, Runs::NoServices] {
             for caller in [Caller::Administrator, Caller::Tenant] {
-                for allows in [CopyRead::Never, CopyRead::SemiStale, CopyRead::CurrentHere] {
+                for allows in [Never, SemiStale, CurrentHere] {
                     for consistency in [None, Some(Consistency::Leader)] {
                         for leading in [Leading::Me, Leading::Nobody, other.clone()] {
-                            for follow in [Follow::Fresh, Follow::Behind, Follow::Lost] {
+                            for follow in [Fresh, Behind, Lost] {
+                                cases += 1;
                                 let got =
                                     read_mode(runs, caller, allows, consistency, &leading, follow);
-                                let leader = matches!(leading, Leading::Me)
-                                    || runs == Runs::NoServices
-                                    || caller == Caller::Administrator
-                                    || consistency.is_some();
-                                let want = if leader {
-                                    ReadMode::Leader
-                                } else {
-                                    match allows {
-                                        CopyRead::Never => ReadMode::Leader,
-                                        CopyRead::CurrentHere => ReadMode::ReadIndexThenCopy,
-                                        CopyRead::SemiStale if follow == Follow::Fresh => {
-                                            ReadMode::Copy
-                                        }
-                                        CopyRead::SemiStale => ReadMode::ReadIndexThenCopy,
-                                    }
-                                };
                                 let case = format!(
                                     "{runs:?} {caller:?} {allows:?} {consistency:?} \
                                      {leading:?} {follow:?}"
                                 );
-                                assert_eq!(got, want, "{case}");
-                                if caller == Caller::Administrator {
-                                    assert_eq!(got, ReadMode::Leader, "Q92 a: {case}");
+                                if matches!(leading, Leading::Me)
+                                    || runs == Runs::NoServices
+                                    || caller == Caller::Administrator
+                                    || consistency.is_some()
+                                    || allows == Never
+                                {
+                                    assert_eq!(got, Leader, "{case}");
                                 }
-                                *seen.entry(format!("{got:?}")).or_insert(0) += 1;
+                                if got == Copy {
+                                    assert!(
+                                        allows == SemiStale
+                                            && follow == Fresh
+                                            && caller == Caller::Tenant
+                                            && runs == Runs::Services
+                                            && !matches!(leading, Leading::Me)
+                                            && consistency.is_none(),
+                                        "{case}"
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        // 216 cases: each mode reached, and a copy only by a tenant's read without
-        // `consistency=leader` off the leader on a controller with its services (2 leadings: none
-        // known, another): as it is when fresh and semi-stale; behind a read index when semi-stale
-        // and behind or lost (2 states), or built for the current state (3 states).
-        assert_eq!(seen.values().sum::<i32>(), 216);
-        assert_eq!(seen["Copy"], 2, "{seen:?}");
-        assert_eq!(seen["ReadIndexThenCopy"], 2 * 2 + 2 * 3, "{seen:?}");
+        assert_eq!(cases, 216);
     }
 }

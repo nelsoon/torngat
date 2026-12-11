@@ -383,8 +383,8 @@ async fn a_redirect_to_a_former_leader_goes_on_or_stops() {
 /// Case 6: in an election (here a controller cut off that started one, and so knows no leader),
 /// a controller answers the administrator `503` with `Retry-After: 1`; the next address of the
 /// client's list then answers. Its copy cannot catch up with a leader, so it checks no key and
-/// answers any caller with a certificate the same, its version included (Q102 a, Q114); a caller
-/// without one is refused `401` first.
+/// answers every caller the same, its version and a caller without a certificate included (Q102
+/// a, Q114, and the first review's fix): a member out of the quorum answers nothing.
 /// The CLI's side: `crates/cli` `the_cli_moves_on_at_a_503_or_an_unreachable_address`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_leader_is_a_503_and_the_cli_moves_on() {
@@ -433,7 +433,13 @@ async fn no_leader_is_a_503_and_the_cli_moves_on() {
         );
         assert!(refused.header("location").is_none());
         let refused = three.call(three.api(cut), None, method, path, None).await;
-        assert_eq!(refused.status, 401, "{}", refused.text());
+        assert_eq!(refused.status, 503, "{}", refused.text());
+        assert_eq!(
+            refused.header("retry-after"),
+            Some("1"),
+            "{}",
+            refused.text()
+        );
     }
     // The version too: a member cut off from the leader answers nothing (Q102 a).
     let v = three
@@ -573,7 +579,8 @@ async fn a_body_is_not_read_before_the_redirect() {
 }
 
 /// Case 11: a controller cut off from the others sends the administrator to the leader it last
-/// knew, or answers `503`; never anything else, and it does nothing itself.
+/// knew while its copy is still fresh (up to 3 s after its last read index of the leader), then
+/// answers `503`, as it cannot catch up (Q102 a); never anything else, and it does nothing itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_off_follower_answers_503_or_its_last_leader() {
     let three = Three::form(Listener::Network).await;
@@ -600,6 +607,44 @@ async fn a_cut_off_follower_answers_503_or_its_last_leader() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert_eq!(three.store(cut).op_counts(), before);
+    three.shutdown().await;
+}
+
+/// #144 8d, entry 62's allowance (Q112 a): a controller that does not lead and whose copy is not
+/// fresh asks its store one read index, and nothing else, for a request it sends on; a second
+/// request, its copy fresh now, asks nothing. A caller without a certificate is refused `401` there
+/// while it follows the leader (the `503` of a member that cannot catch up is for one that does
+/// not).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_behind_asks_its_store_one_read_index_to_send_on() {
+    let three = Three::form(Listener::Network).await;
+    let leader = three.leader_id().await;
+    let follower = three.others(leader)[0];
+    assert_ne!(
+        three.current(follower).follow(),
+        torngat_members::leader::Follow::Fresh,
+        "nothing records it here"
+    );
+    let before = three.store(follower).op_counts();
+    let a = three
+        .call(three.api(follower), admin(), "GET", TOKENS, None)
+        .await;
+    assert_eq!(a.status, 307, "{}", a.text());
+    let after = three.store(follower).op_counts();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 0));
+    let a = three
+        .call(three.api(follower), admin(), "GET", TOKENS, None)
+        .await;
+    assert_eq!(a.status, 307, "{}", a.text());
+    assert_eq!(
+        three.store(follower).op_counts(),
+        after,
+        "fresh: nothing asked"
+    );
+    let a = three
+        .call(three.api(follower), None, "GET", TOKENS, None)
+        .await;
+    assert_eq!(a.status, 401, "{}", a.text());
     three.shutdown().await;
 }
 

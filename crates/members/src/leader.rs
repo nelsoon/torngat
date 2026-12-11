@@ -173,8 +173,9 @@ struct CurrentState {
     /// ([`Current::read_from`]). None: this member cannot catch up, and is never fresh.
     source: std::sync::OnceLock<Arc<dyn ReadIndexed>>,
     /// One catch-up at a time ([`Current::catch_up`]): requests that find the copy behind wait for
-    /// the one in flight instead of each asking the leader.
-    catching: tokio::sync::Mutex<()>,
+    /// the one in flight instead of each asking the leader. Holds the last attempt that failed:
+    /// when it ended, and why, which a request that asked before then takes as its own answer.
+    catching: tokio::sync::Mutex<Option<(Instant, CatchUpError)>>,
 }
 
 #[derive(Debug, Default)]
@@ -220,14 +221,18 @@ pub trait ReadIndexed: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<(), ReadIndexError>> + Send + '_>>;
 }
 
-/// Why a member could not catch up with the leader ([`Current::catch_up`]).
-#[derive(Debug, thiserror::Error)]
+/// Why a member could not catch up with the leader ([`Current::catch_up`]). Shared by every
+/// request that waited for the same attempt.
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum CatchUpError {
     /// No read index source was given ([`Current::read_from`]).
     #[error("no way to ask the leader for a read index")]
     NoSource,
     #[error("no read index of the leader applied: {0}")]
-    ReadIndex(ReadIndexError),
+    ReadIndex(Arc<dyn std::error::Error + Send + Sync>),
+    /// Not done within `confirmed_for`: the read index, or the wait for another request's.
+    #[error("no read index of the leader applied in time")]
+    TimedOut,
 }
 
 /// Records the follower half of `current` while it runs: every `every`, unless this replica takes
@@ -282,7 +287,7 @@ impl Current {
             grace,
             held: Mutex::default(),
             source: std::sync::OnceLock::new(),
-            catching: tokio::sync::Mutex::new(()),
+            catching: tokio::sync::Mutex::new(None),
         }))
     }
 
@@ -294,28 +299,43 @@ impl Current {
     }
 
     /// Makes this member's copy fresh, if it is not ([`Follow::Fresh`]): one read index of the
-    /// leader, bounded by `confirmed_for`, recorded once applied. One at a time: a request that
-    /// finds another under way waits for it, then asks only if the copy is still not fresh. For
-    /// the API on a member that does not lead (Q102 a): a copy that cannot catch up answers
-    /// nothing.
+    /// leader, bounded by `confirmed_for`, recorded once applied. For the API on a member that does
+    /// not lead (Q102 a): a copy that cannot catch up answers nothing. One at a time, and each
+    /// request answered within about `confirmed_for` of its call: a request that finds another
+    /// under way waits for it (at most `confirmed_for` from its call: [`CatchUpError::TimedOut`]
+    /// then), then is answered by it when it made the copy fresh, or when it failed after this
+    /// request asked (its error, not asked again); only otherwise does it ask itself. So requests
+    /// that pile up behind a leader that does not answer share one failure, not one each.
     pub async fn catch_up(&self) -> Result<(), CatchUpError> {
-        let _one = self.0.catching.lock().await;
+        let asked = Instant::now();
+        let bound = tokio::time::Instant::now() + self.0.confirmed_for;
+        let mut last = tokio::time::timeout_at(bound, self.0.catching.lock())
+            .await
+            .map_err(|_| CatchUpError::TimedOut)?;
         if self.follow() == Follow::Fresh {
             return Ok(());
         }
-        self.apply_read_index().await
+        if let Some((ended, e)) = &*last
+            && *ended >= asked
+        {
+            return Err(e.clone());
+        }
+        let outcome = self.apply_read_index().await;
+        *last = outcome.clone().err().map(|e| (Instant::now(), e));
+        outcome
     }
 
-    /// One read index of the leader from the source, bounded by `confirmed_for`, recorded with the
-    /// time it was asked once applied.
+    /// One read index of the leader from the source, bounded by `confirmed_for` (also for a source
+    /// that does not keep to the deadline it is given), recorded with the time it was asked once
+    /// applied.
     async fn apply_read_index(&self) -> Result<(), CatchUpError> {
         let source = self.0.source.get().ok_or(CatchUpError::NoSource)?;
         let at = Instant::now();
         let deadline = tokio::time::Instant::now() + self.0.confirmed_for;
-        source
-            .apply_read_index(deadline)
+        tokio::time::timeout_at(deadline, source.apply_read_index(deadline))
             .await
-            .map_err(CatchUpError::ReadIndex)?;
+            .map_err(|_| CatchUpError::TimedOut)?
+            .map_err(|e| CatchUpError::ReadIndex(e.into()))?;
         self.record_read_index(at);
         Ok(())
     }
@@ -377,7 +397,7 @@ impl Current {
 
     /// Records a read index of the leader applied, asked at `at`. The latest start is kept: one
     /// that ends after a later one does not age it.
-    pub fn record_read_index(&self, at: Instant) {
+    fn record_read_index(&self, at: Instant) {
         let mut held = self.held();
         held.followed = Some(held.followed.map_or(at, |t| t.max(at)));
     }
@@ -572,6 +592,8 @@ mod tests {
     struct Source {
         fail: std::sync::atomic::AtomicBool,
         asked: std::sync::atomic::AtomicUsize,
+        /// How long an answer takes, in ms (30 at least), whatever the deadline.
+        delay_ms: std::sync::atomic::AtomicU64,
     }
 
     impl ReadIndexed for Source {
@@ -582,9 +604,10 @@ mod tests {
             use std::sync::atomic::Ordering::SeqCst;
             self.asked.fetch_add(1, SeqCst);
             let fail = self.fail.load(SeqCst);
+            let delay = Duration::from_millis(self.delay_ms.load(SeqCst).max(30));
             Box::pin(async move {
                 // As a leader's answer: not at once.
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(delay).await;
                 if fail {
                     Err("no leader".into())
                 } else {
@@ -694,6 +717,81 @@ mod tests {
         current.catch_up().await.unwrap();
         assert_eq!(current.follow(), Follow::Fresh);
         assert_eq!(source.asked.load(SeqCst), 3);
+        store.shutdown().await.unwrap();
+    }
+
+    /// The fix of the first review (8d): requests that pile up behind a read index that fails
+    /// share its failure. With a source that fails after nearly the whole bound, ten requests at
+    /// once ask once, and all are answered within about one bound of their call, not one bound
+    /// each in turn; a request made after that failure asks again.
+    #[tokio::test]
+    async fn requests_behind_a_failed_catch_up_share_its_failure() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let store = no_leader(dir.path()).await;
+        let bound = Duration::from_millis(300);
+        let current = Current::with_bounds(store.clone(), bound, Duration::from_millis(600));
+        let source = Arc::new(Source::default());
+        source.fail.store(true, SeqCst);
+        source.delay_ms.store(250, SeqCst);
+        assert!(current.read_from(source.clone()));
+        let started = Instant::now();
+        let all = catch_up_at_once(10, &current).await;
+        let took = started.elapsed();
+        assert!(
+            all.iter()
+                .all(|r| matches!(r, Err(CatchUpError::ReadIndex(_)))),
+            "{all:?}"
+        );
+        assert_eq!(source.asked.load(SeqCst), 1, "one ask for all");
+        assert!(took < bound + Duration::from_millis(150), "{took:?}");
+        assert!(current.catch_up().await.is_err());
+        assert_eq!(source.asked.load(SeqCst), 2, "asked again after it");
+        store.shutdown().await.unwrap();
+    }
+
+    /// A catch-up is bounded by `confirmed_for` whatever its source does: a source that ignores
+    /// its deadline is cut at the bound, and a request that waits for another's catch-up waits
+    /// at most the bound from its own call.
+    #[tokio::test]
+    async fn a_catch_up_is_answered_within_its_bound() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let store = no_leader(dir.path()).await;
+        let bound = Duration::from_millis(300);
+        let current = Current::with_bounds(store.clone(), bound, Duration::from_millis(600));
+        let source = Arc::new(Source::default());
+        source.delay_ms.store(5_000, SeqCst);
+        assert!(current.read_from(source.clone()));
+        let started = Instant::now();
+        let r = current.catch_up().await;
+        assert!(matches!(r, Err(CatchUpError::TimedOut)), "{r:?}");
+        let took = started.elapsed();
+        assert!(
+            took >= bound && took < bound + Duration::from_millis(150),
+            "{took:?}"
+        );
+        // Another catch-up under way for 1 s, past the bound: this one does not wait for it.
+        let (taken, rx) = tokio::sync::oneshot::channel();
+        let holder = tokio::spawn({
+            let current = current.clone();
+            async move {
+                let _held = current.0.catching.lock().await;
+                let _ = taken.send(());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        rx.await.unwrap();
+        let started = Instant::now();
+        let r = current.catch_up().await;
+        assert!(matches!(r, Err(CatchUpError::TimedOut)), "{r:?}");
+        let took = started.elapsed();
+        assert!(
+            took >= bound && took < bound + Duration::from_millis(150),
+            "{took:?}"
+        );
+        holder.await.unwrap();
+        assert_eq!(source.asked.load(SeqCst), 1);
         store.shutdown().await.unwrap();
     }
 

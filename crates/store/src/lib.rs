@@ -580,24 +580,18 @@ impl Store {
                 "member {to} is not a voter: leadership goes to voters only"
             )));
         }
-        // Raft stopped: our own stop, or a fault.
-        let stopped = |e: &dyn std::fmt::Display| {
-            self.check_open()
-                .err()
-                .unwrap_or_else(|| StoreError::Raft(e.to_string()))
-        };
         self.raft
             .trigger()
             .transfer_leader(to)
             .await
-            .map_err(|e| stopped(&e))?;
+            .map_err(|e| self.stopped(&e))?;
         self.raft
             .wait(Some(wait))
             .current_leader(to, "leadership transferred")
             .await
             .map_err(|e| match e {
                 openraft::metrics::WaitError::Timeout(..) => StoreError::Unavailable,
-                e @ openraft::metrics::WaitError::ShuttingDown => stopped(&e),
+                e @ openraft::metrics::WaitError::ShuttingDown => self.stopped(&e),
             })?;
         Ok(())
     }
@@ -928,7 +922,7 @@ impl Store {
     /// #144 8d), and a local read made after it ([`Store::local_list`], [`Store::local_get`]) is
     /// at least that new. Reads nothing. [`StoreError::Unavailable`] at the deadline (a replica
     /// cut off, too far behind, or a position not committed yet); [`StoreError::Closed`] once
-    /// the store stops.
+    /// the store stops, a Raft error if Raft stopped by a fault.
     pub async fn wait_applied(
         &self,
         index: u64,
@@ -943,8 +937,16 @@ impl Store {
             .map(drop)
             .map_err(|e| match e {
                 openraft::metrics::WaitError::Timeout(..) => StoreError::Unavailable,
-                openraft::metrics::WaitError::ShuttingDown => StoreError::Closed,
+                e @ openraft::metrics::WaitError::ShuttingDown => self.stopped(&e),
             })
+    }
+
+    /// Raft stopped under a call: [`StoreError::Closed`] after our own stop, a Raft error for a
+    /// fault.
+    fn stopped(&self, e: &dyn std::fmt::Display) -> StoreError {
+        self.check_open()
+            .err()
+            .unwrap_or_else(|| StoreError::Raft(e.to_string()))
     }
 
     /// Subscribes to changes under `prefix`, as they are applied on *this* replica. To watch

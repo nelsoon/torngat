@@ -29,9 +29,11 @@ refused with `400 INVALID_ARGUMENT`.
 
 To read something at least as new as a change you made, give `min_revision` with the `etag` the change answered,
 without its quotes: the answer then holds that change and everything before it. The `etag` is opaque: copy it as you
-got it. One that is not an `etag` of this platform (one from before a restore, for instance), a number, or the
-parameter given twice is refused with `400 INVALID_ARGUMENT`: read again without it. Today every read is current,
-so it is always met.
+got it. One that is not an `etag` of this platform (one from before the platform was restored from a backup, for
+instance), a number, or the parameter given twice is refused with `400 INVALID_ARGUMENT`: read again without it.
+Today every read is current, so it is always met. After your operator recovered the platform from the loss of most
+of its controllers, an `etag` from before is still accepted, though the change it names may have been lost: read
+the object again.
 
 ## Instances
 

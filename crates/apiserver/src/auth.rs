@@ -243,12 +243,7 @@ pub async fn require_admin(
                 .ok_or(ApiError::TooManyRefusals)
         })
         .transpose()?;
-    // The place given back: no refusal counted.
-    let give_back = |reserved| {
-        if let (Some(l), Some(r)) = (limited, reserved) {
-            l.limit.release(r);
-        }
-    };
+    let place_held = Held { limited, reserved };
     let leading = state.leader.leading();
     let route = req
         .extensions()
@@ -257,33 +252,39 @@ pub async fn require_admin(
     let place = routes::place_on(state.runs, route, &leading);
     // No header is read: a bearer token is not a credential.
     let presented = req.extensions().get::<ClientKey>().and_then(|k| k.0);
-    let ok = match presented {
-        None => false,
-        // A key not in the list read at most a second ago is refused from it; one in it is
-        // confirmed by a read now (of the store, or of this replica's copy). A key that cannot
-        // be checked now (the store does not answer) keeps its place in the caller's count, as a
-        // refusal does: a store outage gives no free tries. A copy that cannot catch up with the
-        // leader looks at no key, and gives the place back (Q113 a).
-        Some(fp) => match key_check_on(state.runs, route, place, &leading) {
-            KeyCheck::Current => state.admin_keys.holds(&state.store, &fp).await,
-            // Only a copy that follows the leader closely checks a key (Q102 a): one behind
-            // catches up first, or answers nothing.
-            KeyCheck::ThisCopy => match state.current.catch_up().await {
-                Ok(()) => state.admin_keys.held_here(&state.store, &fp).await,
-                Err(e) => {
-                    tracing::debug!(error = %e, "this copy cannot catch up with the leader");
-                    give_back(reserved);
-                    return Err(ApiError::KeyUnchecked);
-                }
-            },
-        }
-        .map_err(unchecked)?,
-    };
-    if !ok {
-        // The reservation is kept: it counts the refusal.
-        return Err(ApiError::Unauthenticated);
+    let check = key_check_on(state.runs, route, place, &leading);
+    // Only a copy that follows the leader closely answers (Q102 a): one behind catches up first,
+    // or answers every request `503`, a caller without a certificate included. It looked at no
+    // key: the caller's place is given back (Q113 a).
+    if check == KeyCheck::ThisCopy
+        && let Err(e) = state.current.catch_up().await
+    {
+        log_behind(&e);
+        return Err(ApiError::KeyUnchecked);
     }
-    give_back(reserved);
+    // A key not in the list read at most a second ago is refused from it; one in it is confirmed
+    // by a read now (of the store, or of this replica's copy). A key that cannot be checked now
+    // (the store does not answer) keeps its place in the caller's count, as a refusal does: a
+    // store outage gives no free tries.
+    let checked = match presented {
+        None => Ok(false),
+        Some(fp) => match check {
+            KeyCheck::Current => state.admin_keys.holds(&state.store, &fp).await,
+            KeyCheck::ThisCopy => state.admin_keys.held_here(&state.store, &fp).await,
+        }
+        .map_err(unchecked),
+    };
+    match checked {
+        Ok(true) => drop(place_held),
+        Ok(false) => {
+            place_held.count();
+            return Err(ApiError::Unauthenticated);
+        }
+        Err(e) => {
+            place_held.count();
+            return Err(e);
+        }
+    }
     if let Err(e) = read_params(req.uri(), state.cluster) {
         drain(req.into_body());
         return Err(e);
@@ -301,6 +302,44 @@ pub async fn require_admin(
         }
     }
 }
+
+/// A caller's place in its refusal count, taken before its key is looked at: given back when
+/// dropped (its key matched, its copy could not catch up, or the request was cancelled while it
+/// waited), unless the refusal is counted ([`Held::count`]).
+struct Held<'a> {
+    limited: Option<&'a Limited>,
+    reserved: Option<Reservation>,
+}
+
+impl Held<'_> {
+    /// The refusal counts: the place is kept.
+    fn count(mut self) {
+        self.reserved = None;
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let (Some(l), Some(r)) = (self.limited, self.reserved.take()) {
+            l.limit.release(r);
+        }
+    }
+}
+
+/// Logs that this member's copy cannot catch up with the leader, at most once every
+/// [`BEHIND_LOG_EVERY`]: every request finds it so while it lasts.
+fn log_behind(e: &torngat_members::leader::CatchUpError) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if last.is_none_or(|t| t.elapsed() >= BEHIND_LOG_EVERY) {
+        *last = Some(Instant::now());
+        tracing::info!(error = %e,
+            "this member's copy cannot catch up with the leader: every request is answered 503");
+    }
+}
+
+/// How often at most [`log_behind`] logs.
+const BEHIND_LOG_EVERY: Duration = Duration::from_secs(10);
 
 /// The read parameters of `uri`'s query ([`torngat_api::read`]), checked on every route once
 /// the caller is authenticated, wherever the request is served: a value that is not one of
@@ -561,6 +600,38 @@ mod tests {
                 .is_none()
         );
         assert!(l.reserve(a, t0 + REFUSAL_WINDOW).is_some(), "a new window");
+    }
+
+    /// The fix of the first review (8d): a place held for a request is given back when it is
+    /// dropped (a key matched, a copy that could not catch up, or the request cancelled while it
+    /// waited: its future dropped), and kept only when the refusal is counted.
+    #[test]
+    fn a_place_held_is_given_back_unless_the_refusal_counts() {
+        let limited = Limited {
+            limit: RefusalLimit::default(),
+            source: ip("192.0.2.1"),
+        };
+        let hold = || Held {
+            limited: Some(&limited),
+            reserved: Some(
+                limited
+                    .limit
+                    .reserve(limited.source, Instant::now())
+                    .unwrap_or_else(|| unreachable!("refused too early")),
+            ),
+        };
+        for _ in 0..MAX_REFUSALS * 3 {
+            drop(hold());
+        }
+        for _ in 0..MAX_REFUSALS {
+            hold().count();
+        }
+        assert!(
+            limited
+                .limit
+                .reserve(limited.source, Instant::now())
+                .is_none()
+        );
     }
 
     #[test]
