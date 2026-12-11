@@ -2678,4 +2678,90 @@ async fn the_confirmation_names_what_may_remain() {
         "{}",
         o.stderr
     );
+    // A node that holds a current membership beside a removed one (a renewal before the member
+    // gate left such a pair; written as it was): refused before anything is shown or asked.
+    let old = removed_member(&e, "n2", MemberKind::NonVoting).await;
+    let members = torngat_members::read(&e.store).await.unwrap();
+    let (next, rev) = members.counter().unwrap();
+    let live = torngat_members::Record {
+        node: torngat_api::Name::new("n2").unwrap(),
+        kind: MemberKind::NonVoting,
+        state: torngat_api::node::MemberState::Ready,
+        address: Some("10.0.0.2:7445".parse().unwrap()),
+        spki_sha256: "cd".repeat(32),
+        since: time::OffsetDateTime::now_utc(),
+        keys_sent: None,
+    };
+    e.store
+        .put(
+            torngat_members::record_key(next).unwrap(),
+            torngat_members::encode(&live).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    e.store
+        .put(
+            torngat_members::next_id_key().unwrap(),
+            torngat_members::encode_next_id(next + 1).unwrap(),
+            torngat_store::Precondition::Revision(rev),
+        )
+        .await
+        .unwrap();
+    let o = e.run(&["member", "forget", "n2", "--confirm", "n2"]).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(
+        o.stderr
+            .contains(&format!("node n2 is member {next} of the store now")),
+        "{}",
+        o.stderr
+    );
+    assert!(
+        !o.stderr.contains("The cluster stops waiting") && !o.stderr.contains("Type the node"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(mark(old).await, None);
+}
+
+/// `--confirm` takes only a node's name: a key's fingerprint or key text given there by mistake is
+/// refused by the parser (exit 2), nothing is sent, and none of it is printed.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_text_is_never_a_confirmation() {
+    let e = Env::new().await;
+    let (file, _) = torngat_pki::admin::new_admin_key("pasted").unwrap();
+    let line = file
+        .lines()
+        .skip_while(|l| !l.contains("PRIVATE KEY"))
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    let fingerprint = format!("torngatk1-sha256:{}", "ab".repeat(32));
+    let padded = format!(" {line} ");
+    for text in [
+        fingerprint.as_str(),
+        file.as_str(),
+        padded.as_str(),
+        line.as_str(),
+    ] {
+        for args in [
+            &["member", "forget", "n1", "--confirm", text][..],
+            &[
+                "node",
+                "force-remove",
+                "n1",
+                "controller",
+                "--confirm",
+                text,
+            ][..],
+        ] {
+            let o = e.run(args).await;
+            assert_eq!(o.code, 2, "{args:?}: {}", o.stderr);
+            for out in [&o.stdout, &o.stderr] {
+                for part in [text.trim(), "PRIVATE", "BEGIN", "abababab"] {
+                    assert!(!out.contains(part), "{args:?} printed {part}: {out}");
+                }
+            }
+        }
+    }
 }

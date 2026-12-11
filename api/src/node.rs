@@ -236,7 +236,8 @@ pub struct RoleRemoval {
     pub role: Role,
     pub state: RemovalState,
     /// When it entered its state: for a member role, when its record entered its state (for one
-    /// that ended, when its record became `removed`).
+    /// that ended, when its record became `removed`; for one a restore ended while its record was
+    /// still `removing`, when it became `removing`: `ended` says when the restore marked it).
     #[serde(with = "time::serde::rfc3339")]
     pub since: time::OffsetDateTime,
     /// When it is shown failed if it still waits then; absent while it has no time limit (a

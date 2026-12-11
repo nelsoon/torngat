@@ -268,7 +268,9 @@ member keys. Run `torngatd member reset` on that machine, or wipe it.
 (for a former controller: `a copy of the store, its member keys, the cluster CA's key and the platform key. They
 are not revoked.`), then asks you to type the node's name. Without a terminal (a script) it does nothing unless
 `--confirm <node>` gives the same name. It ends each waiting membership of the node it showed, one at a time, and
-prints the same lines again with the answer. It is refused, and nothing is written, for a membership still being
+prints the same lines again with the answer (one that ended meanwhile is said and skipped; if another is refused,
+the ones already ended are still printed, with `-o json` too). It is refused before anything is asked, and nothing
+is written, for a membership still being
 removed by the controller (`requested`; for a controller whose removal waits for a majority that answers, see
 [A cluster that lost most of its controllers](backup.md#a-cluster-that-lost-most-of-its-controllers)), while the node holds a current membership, and when nothing
 waits. It works for a node whose record was deleted under an earlier release; `node force-remove` needs the node.

@@ -208,13 +208,13 @@ pub async fn mark(store: &Store, id: NodeId, m: &Mark) -> Result<(Mark, bool), M
 /// Refused, writing nothing, from one view of the members ([`crate::read`]): while a member record
 /// cannot be read (it could be the node's); for an id without a record
 /// ([`MemberError::NoRecord`]), of another node ([`MemberError::OtherNode`]) or, for a force, of
-/// another kind ([`MemberError::OtherRole`]); while the node holds a current record
-/// ([`MemberError::StillMember`], owner's decision Q82 a); for a record not `removed`
-/// ([`MemberError::NotEnded`]: one `removing` is the reconciler's to move on); and once the wait
-/// ended ([`MemberError::AlreadyEnded`], with the mark there, whoever wrote it: also when another
-/// writer, the leader's removal pass, wrote it first, so that an answer never claims an end
-/// another writer's mark stands for). A mark there that cannot be
-/// read is an error, and nothing is written over it. What was read still holds when the mark is
+/// another kind ([`MemberError::OtherRole`]); once the wait ended ([`MemberError::AlreadyEnded`],
+/// with the mark there, whoever wrote it and whatever the record's state, a restore's on a record
+/// left `removing` included: also when another writer, the leader's removal pass, wrote it first,
+/// so that an answer never claims an end another writer's mark stands for); for a record not
+/// `removed` ([`MemberError::NotEnded`]: one `removing` is the reconciler's to move on); while the
+/// node holds a current record ([`MemberError::StillMember`], owner's decision Q82 a). A mark
+/// there that cannot be read is an error, and nothing is written over it. What was read still holds when the mark is
 /// written: a removed record never changes, and no current record of the node can be made while
 /// that one has no mark ([`crate::create`]). Returns the record and the mark written.
 pub async fn end_wait(
@@ -249,7 +249,17 @@ pub async fn end_wait(
             role: k.role(),
         });
     }
-    // A record still `removing` is current itself: named as such first.
+    let ended = |m: &Mark| MemberError::AlreadyEnded {
+        id,
+        how: m.how,
+        time: m.time,
+    };
+    // A mark there ends it, whatever the record's state (a restore marks a record it leaves
+    // `removing`): named before the state.
+    if let Some(stored) = members.cleared(id)? {
+        return Err(ended(stored));
+    }
+    // A record still `removing` is current itself: named as such before the current record.
     if record.state != MemberState::Removed {
         return Err(MemberError::NotEnded {
             id,
@@ -261,14 +271,6 @@ pub async fn end_wait(
             node: node.clone(),
             id: cid,
         });
-    }
-    let ended = |m: &Mark| MemberError::AlreadyEnded {
-        id,
-        how: m.how,
-        time: m.time,
-    };
-    if let Some(stored) = members.cleared(id)? {
-        return Err(ended(stored));
     }
     let record = record.clone();
     match mark(store, id, &Mark { how, time: now, by }).await? {

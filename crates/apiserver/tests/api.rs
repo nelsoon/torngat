@@ -4417,15 +4417,23 @@ async fn force_and_forget_are_for_administrators_and_only_for_a_removal_that_wai
         assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
     // Bodies of another form.
+    let by_other = format!("torngatk1-sha256:{}", "ef".repeat(32));
     for body in [
         json!({"role": "standby-controller"}),
         json!({"role": "standby-controller", "member": gone, "number": 1}),
         json!({"role": "storage", "number": 1}),
         json!({"role": "standby-controller", "member": gone, "all": true}),
+        // Who did it is never taken from the body.
+        json!({"role": "standby-controller", "member": gone, "by": by_other}),
     ] {
         refused(force("n1", body).await, "INVALID_ARGUMENT", "");
     }
-    for body in [json!({"member": 0}), json!({}), json!({"members": [gone]})] {
+    for body in [
+        json!({"member": 0}),
+        json!({}),
+        json!({"members": [gone]}),
+        json!({"member": gone, "by": by_other}),
+    ] {
         refused(forget("n1", body).await, "INVALID_ARGUMENT", "");
     }
     // A node that does not exist: force answers 404 (forget is for a record whose node is gone).
@@ -4592,6 +4600,19 @@ async fn an_ended_wait_lets_the_node_back_only_on_its_own_report() {
         set_spec(&e, "n1", back.clone()).await,
         "FAILED_PRECONDITION",
         "`torngatd member reset` on the node",
+    );
+    assert_eq!(record_of(&e.store, "n1").await, None);
+    // Still clearing it: refused too.
+    reports(
+        &e,
+        "n1",
+        Some(json!({"clearing": {"cluster_uid": uid, "id": gone, "reason": "busy"}})),
+    )
+    .await;
+    refused(
+        set_spec(&e, "n1", back.clone()).await,
+        "FAILED_PRECONDITION",
+        &format!("node n1 is still clearing member {gone}"),
     );
     assert_eq!(record_of(&e.store, "n1").await, None);
     reports(&e, "n1", Some(json!({}))).await;
@@ -4770,6 +4791,26 @@ async fn role_removals_are_listed_running_or_ended_with_what_may_remain() {
     let r = of(&removals(ENDED).await, gone).unwrap();
     assert_eq!(r["node_reports"], "cleared");
     assert!(r.get("may_hold").is_none(), "{r}");
+    // A mark that cannot be read may be an end: in both lists, with why, never left out.
+    member_candidate(&e.store, "n4", "file", "active", Some("10.0.0.5")).await;
+    let odd = removed_standby(&e, "n4").await;
+    e.store
+        .put(
+            torngat_members::cleared::mark_key(odd).unwrap(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    for uri in [LIST, ENDED] {
+        let r = of(&removals(uri).await, odd).unwrap_or_else(|| panic!("{uri}: member {odd}"));
+        assert!(
+            r["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("nothing is decided")),
+            "{uri}: {r}"
+        );
+    }
     e.store.shutdown().await.unwrap();
 }
 

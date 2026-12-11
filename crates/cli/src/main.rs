@@ -1859,7 +1859,9 @@ fn confirm_name(
 /// and what ending its wait does and may leave (owner's decision Q85 a), asks once for the typed
 /// confirmation, then ends each, one call per member id it showed (owner's decision Q81 a), and
 /// shows each answer again with what may remain. A removal still `requested` is the controller's
-/// to move on: refused here.
+/// to move on, and nothing is ended while the node holds a current membership: refused here,
+/// before anything is asked. A wait that ended meanwhile is said and the others go on; after any
+/// other refusal, the answers received are still shown (`-o json` too), with what is left.
 async fn end_waits(
     c: &Client,
     cli: &Cli,
@@ -1891,6 +1893,14 @@ async fn end_waits(
             None => format!("no removal of {what} waits on node {node}"),
         });
     }
+    // The server refuses while the node holds a current membership (owner's decision Q82 a): said
+    // before anything is asked.
+    if let Some(id) = current_member(c, node).await? {
+        return Err(format!(
+            "node {node} is member {id} of the store now: the wait for an earlier membership of it \
+             is not ended while it holds one (it ends when that one does)"
+        ));
+    }
     for r in &waiting {
         eprintln!("{}", output::removal_line(r).unwrap_or_default());
         eprintln!("{}", output::end_wait_text(r));
@@ -1904,7 +1914,9 @@ async fn end_waits(
         &mut stdin.lock(),
         &mut std::io::stderr(),
     )?;
+    let json = cli.output == Some(Format::Json);
     let mut answers = Vec::new();
+    let mut failed = None;
     for r in &waiting {
         let id = r["member"].as_u64().unwrap_or_default();
         let (path, body) = match role {
@@ -1917,25 +1929,26 @@ async fn end_waits(
                 json!({ "member": id }),
             ),
         };
-        let out = c
+        let a = match c
             .request("POST", &path, Some(body.to_string().into_bytes()))
             .await
-            .map_err(|e| {
-                let ended: Vec<String> = answers
-                    .iter()
-                    .map(|a| output::field(a, "/member"))
-                    .collect();
-                match ended.as_slice() {
-                    [] => format!("member {id}: {e}"),
-                    _ => format!(
-                        "member {id}: {e} (the wait for member {} ended; run this again for the \
-                         rest)",
-                        ended.join(", ")
-                    ),
-                }
-            })?;
-        let a = parse(&out)?;
-        if cli.output != Some(Format::Json) {
+        {
+            Ok(out) => parse(&out)?,
+            // Ended meanwhile (its node reported it, or another administrator): said, and the
+            // others go on.
+            Err(e)
+                if e.text
+                    .contains(&format!("the wait for member {id} already ended")) =>
+            {
+                eprintln!("member {id} ({node}): {e}");
+                continue;
+            }
+            Err(e) => {
+                failed = Some(format!("member {id}: {e}"));
+                break;
+            }
+        };
+        if !json {
             print(&format!(
                 "member {id} ({node}): the wait ended ({}). {}\n",
                 output::field(&a, "/how"),
@@ -1944,10 +1957,34 @@ async fn end_waits(
         }
         answers.push(a);
     }
-    if cli.output == Some(Format::Json) {
+    // The answers received, also before a failure.
+    if json {
         print_json(&json!(answers));
     }
-    Ok(())
+    match failed {
+        None => Ok(()),
+        Some(e) if answers.is_empty() => Err(e),
+        Some(e) => {
+            let ended: Vec<String> = answers
+                .iter()
+                .map(|a| output::field(a, "/member"))
+                .collect();
+            Err(format!(
+                "{e} (the wait for member {} ended; run this again for the rest)",
+                ended.join(", ")
+            ))
+        }
+    }
+}
+
+/// The current member (not `removed`) of node `node`, from the member list, if any.
+async fn current_member(c: &Client, node: &Name) -> Result<Option<String>, String> {
+    let list = parse(&c.request("GET", "/v1/platform/members", None).await?)?;
+    Ok(list["members"].as_array().and_then(|ms| {
+        ms.iter()
+            .find(|m| m["node"] == node.as_str() && m["state"] != "removed")
+            .map(|m| output::field(m, "/id"))
+    }))
 }
 
 /// Makes a renewal token for node `name` and writes it to `out`, a new file of mode 0600, made

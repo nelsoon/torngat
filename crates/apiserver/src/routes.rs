@@ -274,7 +274,9 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     // `{node}:renewalToken`, `{node}:forceRemoveRole`
     .add(Post, NODE, Security, removals::post_node)
     .add(Get, "/v1/platform/members", Nodes, members::list)
-    // `{node}:renew`, `{node}:forget`
+    // `{node}:renew`, `{node}:forget`: writes (a forget writes a cleared mark). If `Nodes` reads
+    // are ever served from any controller's copy (8d), these stay with the leader, as
+    // `{node}:forceRemoveRole` does (`Security`).
     .add(
         Post,
         "/v1/platform/members/{node}",

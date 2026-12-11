@@ -169,6 +169,10 @@ async fn end(
                  for a majority in reach: see `torngatd recover-store`)",
                 state.name()
             )),
+            // What the store holds of the node decides nothing: said, not a server error.
+            e @ (MemberError::Duplicate(_) | MemberError::Format { .. }) => {
+                ApiError::FailedPrecondition(e.to_string())
+            }
             e => member_err(e),
         })?;
     let by = by.0.map_or_else(|| "none".to_owned(), |f| f.to_string());
@@ -192,7 +196,8 @@ pub(crate) struct RemovalsQuery {
 /// of every node, as `status.role_removals` shows it with its node named; with `?state=ended`,
 /// each that ended (`done`, `forced`), with how, by whom and when, and for one an administrator
 /// forced or forgot what its machine may still hold until its node reports that membership
-/// cleared. Records whose node record is gone are listed too (without what the node reports). The
+/// cleared. Records whose node record is gone are listed too (without what the node reports); a
+/// record whose mark cannot be read is in both lists, with why (`error`). The
 /// records and the nodes are read in one view. Display only: the node's report decides nothing
 /// here.
 pub(crate) async fn list(
@@ -219,14 +224,18 @@ pub(crate) async fn list(
         .filter_map(|(id, r)| {
             // `None`: the node record is gone (or cannot be read).
             let report = reports.get(&r.node).map(Option::as_ref);
-            if ended {
-                let mark = members.cleared(id).ok().flatten()?;
-                return removal::ended(id, r, mark, report);
+            let running = || {
+                let mut e = removal::shown(&members, id, r, report.flatten(), now)?;
+                e.node = Some(r.node.clone());
+                e.node_reports = report.map(|rep| MembershipReport::of_member(rep, id));
+                Some(e)
+            };
+            match (ended, members.cleared(id)) {
+                (true, Ok(mark)) => removal::ended(id, r, mark?, report),
+                // A mark that cannot be read may be an end: shown in both lists, with why
+                // (`error`), its state computed without it.
+                (false, _) | (true, Err(_)) => running(),
             }
-            let mut e = removal::shown(&members, id, r, report.flatten(), now)?;
-            e.node = Some(r.node.clone());
-            e.node_reports = report.map(|rep| MembershipReport::of_member(rep, id));
-            Some(e)
         })
         .collect();
     Ok(Json(RoleRemovalList { removals }))

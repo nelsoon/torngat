@@ -232,6 +232,19 @@ async fn force_and_forget_refuse_what_does_not_wait() {
         );
     }
     assert_eq!(mark_value(&s, removed).await, kept);
+    // A restore's mark on a record it left `removing`: ended, not still being removed.
+    cleared::mark(&s, removing, &Mark::new(How::Restore, at(8)))
+        .await
+        .unwrap();
+    for r in [
+        force("n3", removing, standby).await,
+        forget("n3", removing).await,
+    ] {
+        assert!(
+            matches!(r, Err(MemberError::AlreadyEnded { how: How::Restore, time, .. }) if time == at(8)),
+            "{r:?}"
+        );
+    }
     // A mark that cannot be read: an error, and nothing written over it.
     let other = ended_as(&s, "n6", MemberKind::NonVoting, MemberState::Removed).await;
     s.put(
@@ -427,10 +440,10 @@ fn an_ended_removal_is_shown_with_how_by_whom_and_what_may_remain() {
     );
     // The node's own word, a record that never joined, a restore (of a record still `removing`
     // too): done, nothing said to remain, no administrator.
-    for (how, state) in [
-        (How::Reported, MemberState::Removed),
-        (How::NeverJoined, MemberState::Removed),
-        (How::Restore, MemberState::Removing),
+    for (how, state, token) in [
+        (How::Reported, MemberState::Removed, "reported"),
+        (How::NeverJoined, MemberState::Removed, "never_joined"),
+        (How::Restore, MemberState::Removing, "restore"),
     ] {
         let e = removal::ended(
             4,
@@ -441,11 +454,36 @@ fn an_ended_removal_is_shown_with_how_by_whom_and_what_may_remain() {
         .unwrap();
         assert_eq!(
             (e.state, e.how.as_deref(), e.by, e.may_hold.len()),
-            (RemovalState::Done, Some(how.token()), None, 0),
+            (RemovalState::Done, Some(token), None, 0),
             "{how:?}"
         );
     }
     // A current record was never being removed.
     let current = record(MemberKind::Controller, MemberState::Voter);
     assert_eq!(removal::ended(4, &current, &forced, None), None);
+}
+
+/// What the API shows of how a wait ended (`How::token`) is the mark's stored form, for every
+/// way: the two are written in two places (the serde names, `torngat_api::node::HOW_*`).
+#[test]
+fn how_is_shown_as_it_is_stored() {
+    // A way added stops this from compiling until it is named here (then add it to the list).
+    let all = |h: How| match h {
+        How::Reported | How::NeverJoined | How::Forgotten | How::Forced | How::Restore => h,
+    };
+    for h in [
+        How::Reported,
+        How::NeverJoined,
+        How::Forgotten,
+        How::Forced,
+        How::Restore,
+    ]
+    .map(all)
+    {
+        assert_eq!(
+            serde_json::to_value(h).unwrap(),
+            serde_json::json!(h.token()),
+            "{h:?}"
+        );
+    }
 }
