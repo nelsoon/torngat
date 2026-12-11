@@ -14,8 +14,9 @@
 //!   server authentication only), is for that key, is the cluster CA's and is valid now. A kept
 //!   chain is served at start without asking anyone.
 //! - Asked when there is none valid, and again once two thirds of its life have passed, looked at
-//!   at start and each hour, only once the store knows a voter. A renewed chain is written before
-//!   it is presented. A failure waits one minute, doubling up to 16, each new reason logged once.
+//!   at start and each hour, only once the store knows a voter (looked at every 5 s until then).
+//!   A renewed chain is written before it is presented. A failure waits one minute, doubling up
+//!   to 16, each new reason logged once.
 //! - A leader of an earlier release refuses the call as unknown: no certificate (or the one held,
 //!   kept while valid), asked again every minute, and said at `warn` once a minute.
 //! - The listeners open only once a certificate is held. One that cannot be opened, or that ends,
@@ -45,6 +46,9 @@ pub(crate) const KEY: &str = "api.key";
 pub(crate) const CHAIN: &str = "api.pem";
 /// How often the certificate held is looked at for renewal.
 const LOOK_EVERY: Duration = Duration::from_secs(3600);
+/// How often a member whose store knows no voter yet (just joined) looks again: a read of its own
+/// replica's state, nothing asked of anyone.
+const VOTER_LOOK: Duration = Duration::from_secs(5);
 /// How often a member whose leader does not know the call asks again, and says so.
 const OLDER_LEADER_EVERY: Duration = Duration::from_secs(60);
 /// How long the leader may take to answer.
@@ -205,7 +209,7 @@ impl Waits {
                 *self = Self::default();
                 (LOOK_EVERY, Say::Nothing)
             }
-            Ok(Step::NoVoter) => (FIRST_WAIT, Say::Nothing),
+            Ok(Step::NoVoter) => (VOTER_LOOK, Say::Nothing),
             Err(Failure::OlderLeader) => {
                 let due = self
                     .older_said
