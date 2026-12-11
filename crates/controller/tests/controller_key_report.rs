@@ -240,7 +240,7 @@ fn the_scan_finds_fields_not_paths() {
 
 /// The items where the membership report's field (`NodeStatus.membership`, RR-2, #240) is named
 /// after a dot (role removal, RR-3, spec row 3).
-const MEMBERSHIP_READERS: [(&str, &str); 7] = [
+const MEMBERSHIP_READERS: [(&str, &str); 8] = [
     // The member gate's second half.
     ("crates/members/src/admit.rs", "gate"),
     // The leader's removal pass.
@@ -250,6 +250,9 @@ const MEMBERSHIP_READERS: [(&str, &str); 7] = [
     // What the API shows (`status.role_removals`, the member list's `node_reports`): display.
     ("crates/apiserver/src/handlers.rs", "with_server_status"),
     ("crates/apiserver/src/members.rs", "list"),
+    // The list of removals, running or ended (`GET /v1/platform/roleRemovals`, owner's decision
+    // Q83 a): display only. Force and forget do not read the report.
+    ("crates/apiserver/src/removals.rs", "list"),
     // The renewal's pre-check refuses a node that sends no report, or one with an unknown part
     // (owner's decision Q78 a): only whether there is a report it can read.
     ("crates/apiserver/src/members.rs", "renew"),

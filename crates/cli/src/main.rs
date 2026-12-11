@@ -204,12 +204,30 @@ enum LevelCmd {
 enum MemberCmd {
     /// List the members of the store with their health, as the leader sees it: place in Raft,
     /// entries behind the leader, time since they last answered
-    List,
+    List {
+        /// List instead the memberships whose removal ended (done by the node's report, forced or
+        /// forgotten), with what the machine of a forced or forgotten one may still hold until it
+        /// reports that membership cleared
+        #[arg(long)]
+        removed: bool,
+    },
     /// Give a standby controller a fresh copy of the store: its membership ends and it becomes a
     /// member again under a new number; the node wipes its copy and takes a new one by itself
     Renew {
         #[arg(value_parser = parse_name)]
         node: Name,
+    },
+    /// Stop waiting for a node whose controller or standby-controller role was taken away and
+    /// that never reported that membership cleared (it is gone, or cannot clear it). Nothing is
+    /// erased on the node: it may still hold a copy of the store and its member keys, and a
+    /// former controller the cluster CA's key and the platform key (not revoked); run `torngatd
+    /// member reset` there, or wipe it. Shows what may remain and asks you to type the node's name
+    Forget {
+        #[arg(value_parser = parse_name)]
+        node: Name,
+        /// Confirm without a terminal: the node's name again
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
     },
 }
 
@@ -261,6 +279,30 @@ enum NodeCmd {
         /// its control connection comes from
         #[arg(long, value_parser = parse_peer_address)]
         peer_address: Option<std::net::SocketAddr>,
+    },
+    /// List the removals of roles from nodes that are not over (state, since when, when they are
+    /// shown failed, what the node reports), of every node or of one; with --ended, those that
+    /// ended (how, when, by which administrator's key, what may remain on the machine)
+    Removals {
+        #[arg(value_parser = parse_name)]
+        node: Option<Name>,
+        #[arg(long)]
+        ended: bool,
+    },
+    /// Force the removal of a role from a node: stop waiting for the node to report it removed.
+    /// For controller and standby-controller, nothing is erased on the node: it may still hold a
+    /// copy of the store and its member keys, and a former controller the cluster CA's key and
+    /// the platform key (not revoked); run `torngatd member reset` there, or wipe it. Shows what
+    /// may remain and asks you to type the node's name
+    ForceRemove {
+        #[arg(value_parser = parse_name)]
+        node: Name,
+        /// controller or standby-controller
+        #[arg(value_parser = parse_role)]
+        role: torngat_api::node::Role,
+        /// Confirm without a terminal: the node's name again
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
     },
     /// Set the host OS image version a node is meant to run (`year.release.revision`), or `none`
     /// to clear it. The target is recorded and shown; it does not install anything: the node's
@@ -427,6 +469,40 @@ fn parse_roles(s: &str) -> Result<Roles, String> {
         })
         .collect::<Result<_, _>>()
         .map(Roles)
+}
+
+/// One role by its name.
+fn parse_role(s: &str) -> Result<torngat_api::node::Role, String> {
+    match parse_roles(s)?.0.as_slice() {
+        [r] => Ok(*r),
+        _ => Err("one role".into()),
+    }
+}
+
+/// What `set-roles` tells of the removals of the node's roles that are not over (a member role
+/// taken away starts one): each one's state, and the command that shows where it is. Cleaned for
+/// the terminal.
+fn removal_notes(answer: &[u8]) -> Vec<String> {
+    let Ok(v) = serde_json::from_slice::<Value>(answer) else {
+        return Vec::new();
+    };
+    let node = output::field(&v, "/metadata/name");
+    v.pointer("/status/role_removals")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            output::sanitize(
+                format!(
+                    "node {node}: the removal of its role {} is {} (`torngat node removals {node}` \
+                     shows where it is)",
+                    output::field(r, "/role"),
+                    output::field(r, "/state").replace('_', " ")
+                )
+                .as_bytes(),
+            )
+        })
+        .collect()
 }
 
 /// What `set-roles` tells when the node's member address was not given: the one recorded for a
@@ -1448,7 +1524,24 @@ async fn run(cli: &Cli) -> Result<(), String> {
     let project = cli.project.as_deref();
     match &cli.command {
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
-        Command::Member(MemberCmd::List) => {
+        Command::Member(MemberCmd::List { removed: true }) => {
+            show_removals(c, cli, None, true, |r| {
+                r.pointer("/member").is_some_and(Value::is_u64)
+            })
+            .await
+        }
+        Command::Node(NodeCmd::Removals { node, ended }) => {
+            show_removals(c, cli, node.as_ref(), *ended, |_| true).await
+        }
+        Command::Member(MemberCmd::Forget { node, confirm }) => {
+            end_waits(c, cli, node, None, confirm.as_ref()).await
+        }
+        Command::Node(NodeCmd::ForceRemove {
+            node,
+            role,
+            confirm,
+        }) => end_waits(c, cli, node, Some(*role), confirm.as_ref()).await,
+        Command::Member(MemberCmd::List { removed: false }) => {
             let v = parse(&c.request("GET", "/v1/platform/members", None).await?)?;
             if cli.output == Some(Format::Json) {
                 print_json(&v);
@@ -1497,6 +1590,9 @@ async fn run(cli: &Cli) -> Result<(), String> {
             if peer_address.is_none()
                 && let Some(note) = member_address_note(&out)
             {
+                eprintln!("{note}");
+            }
+            for note in removal_notes(&out) {
                 eprintln!("{note}");
             }
             Ok(())
@@ -1667,6 +1763,268 @@ async fn run(cli: &Cli) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// The removals of roles from nodes (`GET /v1/platform/roleRemovals`), those that are not over or
+/// with `ended` those that ended. A server of a release without the list answers `404`: said so.
+async fn removals(c: &Client, ended: bool) -> Result<Vec<Value>, String> {
+    let path = if ended {
+        "/v1/platform/roleRemovals?state=ended"
+    } else {
+        "/v1/platform/roleRemovals"
+    };
+    let body = c.request("GET", path, None).await.map_err(|e| {
+        if e.status == 404 {
+            "the controller runs a release without this command: update the controllers first"
+                .to_string()
+        } else {
+            e.into()
+        }
+    })?;
+    let v = parse(&body)?;
+    Ok(v["removals"].as_array().cloned().unwrap_or_default())
+}
+
+/// `torngat node removals` and `torngat member list --removed`: the removals (of `node` if given,
+/// those `keep` keeps), as a table with a line for each that has more to say, or as JSON.
+async fn show_removals(
+    c: &Client,
+    cli: &Cli,
+    node: Option<&Name>,
+    ended: bool,
+    keep: impl Fn(&Value) -> bool,
+) -> Result<(), String> {
+    let items: Vec<Value> = removals(c, ended)
+        .await?
+        .into_iter()
+        .filter(|r| node.is_none_or(|n| r["node"] == n.as_str()) && keep(r))
+        .collect();
+    if cli.output == Some(Format::Json) {
+        print_json(&json!({ "removals": items }));
+        return Ok(());
+    }
+    let cols = if ended {
+        &output::ENDED_REMOVALS
+    } else {
+        &output::REMOVALS
+    };
+    print(&output::render(cols, &items));
+    for line in items.iter().filter_map(output::removal_line) {
+        eprintln!("{line}");
+    }
+    Ok(())
+}
+
+/// The typed confirmation of an act that cannot be taken back (`force-remove`, `forget`): the
+/// node's name, given with `--confirm` (`given`), or typed at a prompt written to `out` and read
+/// from `input` when that is a terminal (`tty`). Refused otherwise. `--confirm` takes only a name
+/// (key text pasted there by mistake is refused by the parser, unprinted), and a wrong one is not
+/// repeated.
+fn confirm_name(
+    node: &Name,
+    given: Option<&Name>,
+    tty: bool,
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let refused = |why: &str| Err(format!("not confirmed ({why}): nothing was done"));
+    if let Some(g) = given {
+        return if g == node {
+            Ok(())
+        } else {
+            refused(&format!("--confirm does not name node {node}"))
+        };
+    }
+    if !tty {
+        return refused(&format!(
+            "standard input is not a terminal: give --confirm {node} to confirm without one"
+        ));
+    }
+    write!(out, "Type the node's name ({node}) to go on: ")
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("cannot ask for the confirmation: {e}"))?;
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .map_err(|e| format!("cannot read the confirmation: {e}"))?;
+    if line.trim_end_matches(['\n', '\r']) == node.as_str() {
+        Ok(())
+    } else {
+        refused("the name typed is not the node's")
+    }
+}
+
+/// `torngat node force-remove <node> <role>` (`role` given) and `torngat member forget <node>`:
+/// reads the removals that wait for the node (of that role), shows each with what its node reports
+/// and what ending its wait does and may leave (owner's decision Q85 a), asks once for the typed
+/// confirmation, then ends each, one call per member id it showed (owner's decision Q81 a), and
+/// shows each answer again with what may remain. Not asked for, and named on stderr: a removal
+/// whose mark cannot be read (nothing is decided from it) and one still `requested` (the
+/// controller's to move on). Refused before anything is asked: nothing waits, the node holds a
+/// current membership, or (force) the node does not exist. A wait that ended meanwhile is said and
+/// the others go on (in `-o json`, listed as `already_ended`); after any other refusal, the
+/// answers received are still shown (`-o json` too), with what is left.
+async fn end_waits(
+    c: &Client,
+    cli: &Cli,
+    node: &Name,
+    role: Option<torngat_api::node::Role>,
+    confirm: Option<&Name>,
+) -> Result<(), String> {
+    let what = role.map_or("a member role", |r| r.name());
+    let mine: Vec<Value> = removals(c, false)
+        .await?
+        .into_iter()
+        .filter(|r| {
+            r["node"] == node.as_str()
+                && r["member"].is_u64()
+                && role.is_none_or(|ro| r["role"] == ro.name())
+        })
+        .collect();
+    // A mark that cannot be read: said, never asked for.
+    let (unreadable, readable): (Vec<Value>, Vec<Value>) =
+        mine.into_iter().partition(|r| r.get("error").is_some());
+    for r in &unreadable {
+        eprintln!("{}", output::removal_line(r).unwrap_or_default());
+    }
+    let (waiting, requested): (Vec<Value>, Vec<Value>) = readable
+        .into_iter()
+        .partition(|r| r["state"] == "in_progress" || r["state"] == "failed");
+    let still = |r: &Value| {
+        format!(
+            "member {} of node {node} is still being removed by the controller (requested): its \
+             wait can be ended once it is removed (a voter whose removal waits for a majority in \
+             reach: see `torngatd recover-store`)",
+            output::field(r, "/member")
+        )
+    };
+    if waiting.is_empty() {
+        return Err(match (requested.first(), unreadable.first()) {
+            (Some(r), _) => still(r),
+            (None, Some(r)) => format!(
+                "the mark of member {} of node {node} cannot be read: nothing is ended from it",
+                output::field(r, "/member")
+            ),
+            (None, None) => format!("no removal of {what} waits on node {node}"),
+        });
+    }
+    for r in &requested {
+        eprintln!("{} (left as it is)", still(r));
+    }
+    if role.is_some()
+        && let Err(e) = c
+            .request("GET", &format!("/v1/platform/nodes/{node}"), None)
+            .await
+    {
+        return Err(match e.status {
+            404 => format!(
+                "node {node} does not exist: a force needs it (`torngat member forget {node}` \
+                 ends the wait of a membership whose node is gone)"
+            ),
+            _ => e.into(),
+        });
+    }
+    // The server refuses while the node holds a current membership (owner's decision Q82 a): said
+    // before anything is asked.
+    if let Some(id) = current_member(c, node).await? {
+        return Err(format!(
+            "node {node} is member {id} of the store now: the wait for an earlier membership of it \
+             is not ended while it holds one (it ends when that one does)"
+        ));
+    }
+    for r in &waiting {
+        eprintln!("{}", output::removal_line(r).unwrap_or_default());
+        eprintln!("{}", output::end_wait_text(r));
+    }
+    use std::io::IsTerminal;
+    let stdin = std::io::stdin();
+    confirm_name(
+        node,
+        confirm,
+        stdin.is_terminal(),
+        &mut stdin.lock(),
+        &mut std::io::stderr(),
+    )?;
+    let json = cli.output == Some(Format::Json);
+    let mut answers = Vec::new();
+    let mut skipped = Vec::new();
+    let mut failed = None;
+    for r in &waiting {
+        let id = r["member"].as_u64().unwrap_or_default();
+        let (path, body) = match role {
+            Some(ro) => (
+                format!("/v1/platform/nodes/{node}:forceRemoveRole"),
+                json!({"role": ro, "member": id}),
+            ),
+            None => (
+                format!("/v1/platform/members/{node}:forget"),
+                json!({ "member": id }),
+            ),
+        };
+        let a = match c
+            .request("POST", &path, Some(body.to_string().into_bytes()))
+            .await
+        {
+            Ok(out) => parse(&out)?,
+            // Ended meanwhile (its node reported it, or another administrator): said, and the
+            // others go on.
+            Err(e)
+                if e.status == 400
+                    && e.text.starts_with(&format!(
+                        "FAILED_PRECONDITION: the wait for member {id} already ended"
+                    )) =>
+            {
+                eprintln!("member {id} ({node}): {e}");
+                skipped.push(json!({
+                    "node": node.as_str(),
+                    "member": id,
+                    "state": "already_ended",
+                    "error": e.text,
+                }));
+                continue;
+            }
+            Err(e) => {
+                failed = Some(format!("member {id}: {e}"));
+                break;
+            }
+        };
+        if !json {
+            print(&format!(
+                "member {id} ({node}): the wait ended ({}). {}\n",
+                output::field(&a, "/how"),
+                output::end_wait_text(&a)
+            ));
+        }
+        answers.push(a);
+    }
+    // The answers received, also before a failure, and the waits found ended meanwhile.
+    if json {
+        print_json(&json!([&answers[..], &skipped[..]].concat()));
+    }
+    match failed {
+        None => Ok(()),
+        Some(e) if answers.is_empty() => Err(e),
+        Some(e) => {
+            let ended: Vec<String> = answers
+                .iter()
+                .map(|a| output::field(a, "/member"))
+                .collect();
+            Err(format!(
+                "{e} (the wait for member {} ended; run this again for the rest)",
+                ended.join(", ")
+            ))
+        }
+    }
+}
+
+/// The current member (not `removed`) of node `node`, from the member list, if any.
+async fn current_member(c: &Client, node: &Name) -> Result<Option<String>, String> {
+    let list = parse(&c.request("GET", "/v1/platform/members", None).await?)?;
+    Ok(list["members"].as_array().and_then(|ms| {
+        ms.iter()
+            .find(|m| m["node"] == node.as_str() && m["state"] != "removed")
+            .map(|m| output::field(m, "/id"))
+    }))
 }
 
 /// Makes a renewal token for node `name` and writes it to `out`, a new file of mode 0600, made
@@ -2773,5 +3131,47 @@ mod tests {
     fn query_values_are_encoded() {
         assert_eq!(encode("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
         assert_eq!(encode("abc-1._~"), "abc-1._~");
+    }
+
+    /// The typed confirmation of force and forget: the node's name typed at the prompt on a
+    /// terminal, or given with `--confirm`; anything else refuses, and without a terminal nothing
+    /// is read. A wrong `--confirm` value is not repeated.
+    #[test]
+    fn the_confirmation_is_the_node_s_name_typed_or_given() {
+        let node = n("n1");
+        let confirm = |given: Option<&Name>, tty: bool, typed: &str| {
+            let mut input = std::io::Cursor::new(typed.as_bytes().to_vec());
+            let mut out = Vec::new();
+            let r = confirm_name(&node, given, tty, &mut input, &mut out);
+            (r, String::from_utf8(out).unwrap(), input.position())
+        };
+        let (r, prompt, _) = confirm(None, true, "n1\n");
+        assert_eq!(r, Ok(()));
+        assert_eq!(prompt, "Type the node's name (n1) to go on: ");
+        assert_eq!(confirm(None, true, "n1\r\n").0, Ok(()));
+        for typed in ["yes\n", "n2\n", " n1\n", "\n", ""] {
+            let (r, _, _) = confirm(None, true, typed);
+            assert!(
+                r.as_ref()
+                    .is_err_and(|e| e.contains("not the node's") && e.contains("nothing was done")),
+                "{typed:?}: {r:?}"
+            );
+        }
+        // Given: no prompt, nothing read, on a terminal or not.
+        for tty in [true, false] {
+            let (r, prompt, read) = confirm(Some(&n("n1")), tty, "n2\n");
+            assert_eq!((r, prompt.as_str(), read), (Ok(()), "", 0));
+            let (r, _, read) = confirm(Some(&n("other-node")), tty, "n1\n");
+            let e = r.unwrap_err();
+            assert!(
+                e.contains("does not name node n1") && !e.contains("other-node"),
+                "{e}"
+            );
+            assert_eq!(read, 0);
+        }
+        // Without a terminal and without --confirm: refused, nothing read.
+        let (r, prompt, read) = confirm(None, false, "n1\n");
+        assert!(r.unwrap_err().contains("--confirm n1"));
+        assert_eq!((prompt.as_str(), read), ("", 0));
     }
 }

@@ -95,7 +95,8 @@ Going back to the previous release is a plain update back: it ignores the number
   own: the node joined) can never be reported cleared: their node wrote no mark when it left, and
   `torngatd member reset` writes none afterwards, so it reports holding nothing. Each shows in `torngat member list`
   as waiting, then `failed`, and its node can neither be given the role `controller` or `standby-controller` again
-  nor be removed, until a later release adds a way to end the wait from the controller. Nothing is lost meanwhile:
+  nor be removed, until you end the wait from the controller (`torngat member forget`, see
+  [An administrator can end a removal's wait](#an-administrator-can-end-a-removals-wait)). Nothing is lost meanwhile:
   its other roles, instances and volumes work as before. A restore records every membership of the backup as over.
 - A membership made before members had keys of their own looks like one whose node never joined: the controller
   records it as over as soon as its node reports holding nothing, though the node did join. Such a node is still made
@@ -109,8 +110,28 @@ Going back to the previous release is a plain update back: it ignores the number
 - `torngat member list` now lists removed memberships that wait for their node, with a line saying where each
   stands; `torngat node get` shows them in `status.role_removals` (worked out at each read, not stored). Read by an
   earlier client, they are extra rows in the table.
-- If a node never reports its removal cleared, the only way to end the wait in this release is `torngatd member reset`
-  on the node; a later release adds a way from the controller.
+- If a node never reports its removal cleared, run `torngatd member reset` on the node, or end the wait from the
+  controller ([An administrator can end a removal's wait](#an-administrator-can-end-a-removals-wait)).
+
+## An administrator can end a removal's wait
+
+- `torngat member forget <node>` and `torngat node force-remove <node> <role>` stop the cluster's wait for a removed
+  membership whose node never reported it cleared: a node that is gone, or a membership that ended before
+  [the release where a node is made a member again only once it cleared its old
+  membership](#a-node-is-made-a-member-again-only-once-it-cleared-its-old-membership). Nothing is erased on the node:
+  they show what its machine may still hold (for a former controller, the cluster CA's key and the platform key, not
+  revoked) and ask you to type the node's name. Then the node can be removed; it is made a member again only once it
+  reports that it holds nothing. See
+  [End a removal's wait from the controller](nodes.md#end-a-removals-wait-from-the-controller).
+- `torngat node removals` lists the removals that wait, of every node; `--ended` (or `torngat member list
+  --removed`) those that ended, how, when and by which administrator key.
+- **Update the controllers before you use these commands.** A controller of an earlier release does not know the calls:
+  the client says `the controller runs a release without this command: update the controllers first`. Nodes need no
+  update. Read by an earlier client or controller, the entries of `status.role_removals` and of the member list are
+  as before.
+- A removed membership left by a `torngat member renew` made before the member gate (an earlier release made the node
+  a member again while that one waited) cannot be ended while the node holds its current membership: it ends once that
+  one is removed and cleared too, or by `torngat member forget` then.
 
 ## No process debugs another or opens its memory; the node daemon is bounded (breaking)
 

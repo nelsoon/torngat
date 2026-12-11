@@ -3434,6 +3434,7 @@ dependencies = [
  "torngat-api",
  "torngat-apiserver",
  "torngat-controller",
+ "torngat-members",
  "torngat-pki",
  "torngat-store",
  "zeroize",

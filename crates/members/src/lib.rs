@@ -444,6 +444,37 @@ pub enum MemberError {
          no new member is made for it until it has"
     )]
     NotCleared { node: Name, id: NodeId },
+    /// An administrator's end of a wait ([`cleared::end_wait`]) names a member record of another
+    /// node.
+    #[error("member {id} is not a membership of node {node}")]
+    OtherNode { node: Name, id: NodeId },
+    /// An administrator's force ([`cleared::end_wait`]) names a member record of another kind than
+    /// the role it forces.
+    #[error("member {id} is a {kind} membership, not one of the role {role}", kind = kind.name(), role = role.name())]
+    OtherRole {
+        id: NodeId,
+        kind: MemberKind,
+        role: torngat_api::node::Role,
+    },
+    /// An administrator's end of a wait ([`cleared::end_wait`]) for a node that holds a current
+    /// membership: nothing of the node is ended beside a live membership (owner's decision Q82 a).
+    #[error(
+        "node {node} is member {id} of the store now: the wait for an earlier membership of it is \
+         not ended while it holds one (it ends when that one does)"
+    )]
+    StillMember { node: Name, id: NodeId },
+    /// The wait for member `id` already ended ([`cleared::end_wait`]): its cleared mark is there,
+    /// written by whoever ended it.
+    #[error(
+        "the wait for member {id} already ended: {how} at {time}",
+        how = how.token(),
+        time = cleared::rfc3339(*time)
+    )]
+    AlreadyEnded {
+        id: NodeId,
+        how: cleared::How,
+        time: OffsetDateTime,
+    },
     /// A role whose removal has no removal record ([`removal::removal_key`]).
     #[error("the role {0} has no removal record: only compute's removal is recorded")]
     NoRemovalRecord(String),

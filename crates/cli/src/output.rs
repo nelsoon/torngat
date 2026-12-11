@@ -304,7 +304,27 @@ fn removal_note(m: &Value) -> Option<String> {
         );
         return (reports == Some(n::NODE_REPORTS_CLEARED)).then(|| sanitize(note.as_bytes()));
     };
-    let said = match reports {
+    let held = may_hold(m);
+    let mut parts = vec![
+        format!(
+            "member {id} ({node}), its role being removed: {} since {}",
+            state.replace('_', " "),
+            field(m, "/since")
+        ),
+        format!("its node: {}", node_said(reports)),
+    ];
+    if !held.is_empty() {
+        parts.extend([format!("its machine may still hold {}", held.join(", "))]);
+    }
+    parts.extend(text("/removal_error").map(str::to_owned));
+    let note = parts.join("; ");
+    Some(sanitize(note.as_bytes()))
+}
+
+/// What a node reports of a membership (a `node_reports` token, `None`: not known), in words.
+fn node_said(reports: Option<&str>) -> String {
+    use torngat_api::node as n;
+    match reports {
         None => "nothing known (its node record is gone or cannot be read)".into(),
         Some(n::NODE_REPORTS_HELD) => "holds a membership".into(),
         // The API does not compare the report's cluster with the store's: a membership of
@@ -323,9 +343,14 @@ fn removal_note(m: &Value) -> Option<String> {
             Some(reason) => format!("still clearing it ({reason})"),
             None => t.to_owned(),
         },
-    };
-    let held: Vec<&str> = m
-        .pointer("/may_hold")
+    }
+}
+
+/// What a removal's machine may still hold (its `may_hold` tokens), in words, one fixed wording per
+/// token (a token this client does not know is shown as it is).
+fn may_hold(m: &Value) -> Vec<&str> {
+    use torngat_api::node as n;
+    m.pointer("/may_hold")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -337,22 +362,116 @@ fn removal_note(m: &Value) -> Option<String> {
             n::MAY_HOLD_PLATFORM_KEY => "the platform key",
             other => other,
         })
-        .collect();
-    let mut parts = vec![
-        format!(
-            "member {id} ({node}), its role being removed: {} since {}",
-            state.replace('_', " "),
-            field(m, "/since")
-        ),
-        format!("its node: {said}"),
-    ];
-    if !held.is_empty() {
-        parts.extend([format!("its machine may still hold {}", held.join(", "))]);
-    }
-    parts.extend(text("/removal_error").map(str::to_owned));
-    let note = parts.join("; ");
-    Some(sanitize(note.as_bytes()))
+        .collect()
 }
+
+/// `items` as a sentence: `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What ending the wait for removal `r` (an entry of `GET /v1/platform/roleRemovals`, or the
+/// answer of force or forget) does and may leave on its node's machine (owner's decision Q85 a):
+/// shown before the typed confirmation and again with the answer. The words come from its
+/// `may_hold` tokens, so that a key added there is named; the cluster's keys "are not revoked".
+/// Cleaned for the terminal.
+pub fn end_wait_text(r: &Value) -> String {
+    use torngat_api::node as n;
+    let (node, id) = (field(r, "/node"), field(r, "/member"));
+    let held = may_hold(r);
+    let mut text =
+        format!("The cluster stops waiting for {node} (member {id}). Nothing is erased on it.");
+    if !held.is_empty() {
+        text.push_str(&format!(" It may still hold {}.", and_list(&held)));
+        let keys = [n::MAY_HOLD_CA_KEY, n::MAY_HOLD_PLATFORM_KEY];
+        if r.pointer("/may_hold")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|t| keys.iter().any(|k| t == k)))
+        {
+            text.push_str(" They are not revoked.");
+        }
+        text.push_str(" Run `torngatd member reset` on that machine, or wipe it.");
+    }
+    sanitize(text.as_bytes())
+}
+
+/// A removal (`GET /v1/platform/roleRemovals`) as a line under its table: for one that waits, what
+/// its node reports; for one an administrator ended, what its machine may still hold, or that its
+/// node reported it cleared since. `None` when there is nothing to add. Cleaned for the terminal.
+pub fn removal_line(r: &Value) -> Option<String> {
+    use torngat_api::node as n;
+    let (node, id) = (field(r, "/node"), field(r, "/member"));
+    let text = |p: &str| r.pointer(p).and_then(Value::as_str);
+    let held = may_hold(r);
+    if let Some(error) = text("/error") {
+        // Its state was computed without the mark: said first, nothing else.
+        let line = format!("member {id} ({node}): its mark cannot be read: {error}");
+        return Some(sanitize(line.as_bytes()));
+    }
+    let line = match text("/how") {
+        // Still waiting.
+        None => format!(
+            "member {id} ({node}): its node {}",
+            node_said(text("/node_reports"))
+        ),
+        Some(how @ (n::HOW_FORCED | n::HOW_FORGOTTEN)) if !held.is_empty() => format!(
+            "member {id} ({node}), {how}: its machine may still hold {}; run `torngatd member \
+             reset` there, or wipe it",
+            and_list(&held)
+        ),
+        Some(how @ (n::HOW_FORCED | n::HOW_FORGOTTEN))
+            if text("/node_reports") == Some(n::NODE_REPORTS_CLEARED) =>
+        {
+            format!("member {id} ({node}), {how}: since reported cleared")
+        }
+        Some(_) => return None,
+    };
+    Some(sanitize(line.as_bytes()))
+}
+
+/// Removals that are not over (`GET /v1/platform/roleRemovals`).
+pub const REMOVALS: Columns = Columns {
+    headers: &[
+        "NODE",
+        "ROLE",
+        "MEMBER",
+        "STATE",
+        "SINCE",
+        "LIMIT",
+        "NODE REPORTS",
+    ],
+    row: |v| {
+        vec![
+            field(v, "/node"),
+            field(v, "/role"),
+            field(v, "/member"),
+            field(v, "/state").replace('_', " "),
+            field(v, "/since"),
+            field(v, "/limit"),
+            field(v, "/node_reports"),
+        ]
+    },
+};
+
+/// Removals that ended (`GET /v1/platform/roleRemovals?state=ended`).
+pub const ENDED_REMOVALS: Columns = Columns {
+    headers: &["NODE", "ROLE", "MEMBER", "STATE", "HOW", "ENDED", "BY"],
+    row: |v| {
+        vec![
+            field(v, "/node"),
+            field(v, "/role"),
+            field(v, "/member"),
+            field(v, "/state").replace('_', " "),
+            field(v, "/how").replace('_', " "),
+            field(v, "/ended"),
+            field(v, "/by"),
+        ]
+    },
+};
 
 /// A node's roles, `-` for none.
 fn roles(v: &Value) -> String {
@@ -743,6 +862,105 @@ mod tests {
         for other in ["held", "nothing", "not_reported"] {
             assert!(member_notes(&current(other)).is_empty(), "{other}");
         }
+    }
+
+    /// The text of force and forget (owner's decision Q85 a), fixed: what ending the wait does and
+    /// what may remain, from the removal's `may_hold` tokens (a standby's, a controller's whose
+    /// keys are not revoked, a token this client does not know shown as it is, nothing said to
+    /// remain once the node reported it cleared); cleaned for the terminal.
+    #[test]
+    fn the_end_of_a_wait_names_what_may_remain() {
+        let r = |held: Value| json!({"node": "n2", "member": 7, "may_hold": held});
+        assert_eq!(
+            end_wait_text(&r(json!(["store", "member_keys"]))),
+            "The cluster stops waiting for n2 (member 7). Nothing is erased on it. It may still \
+             hold a copy of the store and its member keys. Run `torngatd member reset` on that \
+             machine, or wipe it."
+        );
+        assert_eq!(
+            end_wait_text(&r(json!([
+                "store",
+                "member_keys",
+                "ca_key",
+                "platform_key"
+            ]))),
+            "The cluster stops waiting for n2 (member 7). Nothing is erased on it. It may still \
+             hold a copy of the store, its member keys, the cluster CA's key and the platform key. \
+             They are not revoked. Run `torngatd member reset` on that machine, or wipe it."
+        );
+        assert!(
+            end_wait_text(&r(json!(["store", "member_keys", "tpm_seal"])))
+                .contains("a copy of the store, its member keys and tpm_seal.")
+        );
+        assert_eq!(
+            end_wait_text(&json!({"node": "n2", "member": 7})),
+            "The cluster stops waiting for n2 (member 7). Nothing is erased on it."
+        );
+        assert!(end_wait_text(&json!({"node": "n\u{1b}[2", "member": 7})).contains("n^[[2"));
+    }
+
+    /// The removals as a table (running, ended) and the line under it: what a waiting one's node
+    /// reports; what a forced or forgotten one's machine may still hold, or that its node reported
+    /// it cleared since; nothing more for one done by the node's report.
+    #[test]
+    fn removals_and_their_lines() {
+        let running = json!({"node": "n1", "role": "standby-controller", "member": 4,
+            "state": "in_progress", "since": "2026-01-01T00:00:00Z",
+            "limit": "2026-01-01T00:10:00Z", "node_reports": "held",
+            "may_hold": ["store", "member_keys"]});
+        assert_eq!(
+            render(&REMOVALS, std::slice::from_ref(&running)),
+            "NODE  ROLE                MEMBER  STATE        SINCE                 LIMIT                 NODE REPORTS\n\
+             n1    standby-controller  4       in progress  2026-01-01T00:00:00Z  2026-01-01T00:10:00Z  held\n"
+        );
+        assert_eq!(
+            removal_line(&running).unwrap(),
+            "member 4 (n1): its node holds a membership"
+        );
+        let forced = json!({"node": "n1", "role": "controller", "member": 4, "state": "forced",
+            "how": "forced", "ended": "2026-01-02T00:00:00Z", "by": "torngatk1-sha256:ab",
+            "since": "2026-01-01T00:00:00Z", "node_reports": "held",
+            "may_hold": ["store", "member_keys", "ca_key", "platform_key"]});
+        assert_eq!(
+            render(&ENDED_REMOVALS, std::slice::from_ref(&forced)),
+            "NODE  ROLE        MEMBER  STATE   HOW     ENDED                 BY\n\
+             n1    controller  4       forced  forced  2026-01-02T00:00:00Z  torngatk1-sha256:ab\n"
+        );
+        assert_eq!(
+            removal_line(&forced).unwrap(),
+            "member 4 (n1), forced: its machine may still hold a copy of the store, its member \
+             keys, the cluster CA's key and the platform key; run `torngatd member reset` there, \
+             or wipe it"
+        );
+        let mut since = forced.clone();
+        since["how"] = json!("forgotten");
+        since["node_reports"] = json!("cleared");
+        since.as_object_mut().unwrap().remove("may_hold");
+        assert_eq!(
+            removal_line(&since).unwrap(),
+            "member 4 (n1), forgotten: since reported cleared"
+        );
+        let done = json!({"node": "n1", "member": 4, "state": "done", "how": "never_joined",
+            "node_reports": "nothing"});
+        assert_eq!(removal_line(&done), None);
+        assert_eq!(
+            render(&ENDED_REMOVALS, &[done]).lines().nth(1).unwrap(),
+            "n1    -     4       done   never joined  -      -"
+        );
+        // A mark that cannot be read: its error, before anything its state would say.
+        let mut odd = running.clone();
+        odd["error"] = json!(
+            "cleared mark platform/raft/cleared/4 is not in a form this version reads: nothing is decided from it"
+        );
+        assert_eq!(
+            removal_line(&odd).unwrap(),
+            "member 4 (n1): its mark cannot be read: cleared mark platform/raft/cleared/4 is not \
+             in a form this version reads: nothing is decided from it"
+        );
+        assert_eq!(
+            render(&ENDED_REMOVALS, &[odd]).lines().nth(1).unwrap(),
+            "n1    standby-controller  4       in progress  -    -      -"
+        );
     }
 
     #[test]
