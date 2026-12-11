@@ -212,8 +212,12 @@ pub(crate) fn forget_state(root: &Path, keep: &BTreeSet<Uuid>) -> Vec<Uuid> {
             continue;
         }
         let removed = match e.file_type() {
+            // Emptied by the forget unit, it goes without being listed: the agent may only search
+            // it (mode 0711). One not emptied is removed with what is in it, which needs read.
             // Does not follow links: what the instance's user left there is removed, not followed.
-            Ok(t) if t.is_dir() => std::fs::remove_dir_all(e.path()),
+            Ok(t) if t.is_dir() => {
+                std::fs::remove_dir(e.path()).or_else(|_| std::fs::remove_dir_all(e.path()))
+            }
             Ok(t) if t.is_symlink() => std::fs::remove_file(e.path()),
             _ => continue,
         };
@@ -1878,6 +1882,29 @@ mod tests {
         assert!(forget_state(&root, &BTreeSet::from([kept])).contains(&gone));
         assert!(!state.exists());
         assert!(stale_dirs(&root, &BTreeSet::from([kept])).is_empty());
+    }
+
+    /// On a node the agent is "other" to an instance's state directory (mode 0711: searchable,
+    /// not readable) and has no `CAP_DAC_OVERRIDE`: once the forget unit has emptied it, the agent
+    /// removes it without listing it. Here the test's user loses read on its own directory.
+    #[test]
+    fn an_emptied_state_directory_is_removed_without_reading_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vm");
+        let gone = Uuid::now_v7();
+        let state = root.join(gone.to_string());
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("console.log"), "x").unwrap();
+        let cmd = forget_command(state.to_str().unwrap().to_owned());
+        let status = std::process::Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o311)).unwrap();
+        assert_eq!(forget_state(&root, &BTreeSet::new()), vec![gone]);
+        assert!(!state.exists());
     }
 
     #[test]

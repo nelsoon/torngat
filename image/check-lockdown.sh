@@ -11,6 +11,8 @@
 # once set; a second word is refused all the same, so that the line says one thing. Both dev and
 # release images (Q13 a). Not in check-cmdline.sh: that one has a Rust copy the node applies to an
 # update's UKI, and the signed update test vectors have no lockdown= (an owner decision, see #144).
+# A word -- (after which the kernel reads no option, so a lockdown= there would not count) is
+# refused by check-cmdline.sh, which build.sh runs first; not checked again here.
 # NAME is only for the messages. Tested by scripts/test-image-keys.sh (the "lockdown, ..." cases).
 set -euo pipefail
 die() { echo "check-lockdown.sh: $*" >&2; exit 1; }

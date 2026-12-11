@@ -376,6 +376,7 @@ ok 'build order, --zfs: certificates and every directory up to / checked first' 
 usr=$tmp/usr initrd=$tmp/initrd
 wdt=$initrd/usr/lib/modules/6.12.0-1-amd64/kernel/drivers/watchdog
 usr_tree() {
+  local m
   rm -rf "$usr" "$initrd"
   mkdir -p "$usr/lib/systemd/system.conf.d" "$usr/lib/systemd/system/torngat-boot-check.service.d" "$usr/share" \
     "$initrd/usr/lib/systemd/system.conf.d" "$wdt"
@@ -386,6 +387,12 @@ usr_tree() {
   mkdir -p "$usr/lib/sysctl.d" "$initrd/usr/lib/sysctl.d"
   cp image/mkosi.extra/usr/lib/sysctl.d/99-torngat-hardening.conf "$usr/lib/sysctl.d/"
   cp image/mkosi.extra/usr/lib/sysctl.d/99-torngat-hardening.conf "$initrd/usr/lib/sysctl.d/"
+  # systemd-sysctl in the initrd; the image's own masks of the debug and tracing mounts in /usr.
+  mkdir -p "$initrd/usr/lib/systemd/system" "$usr/lib/systemd/system"
+  echo unit >"$initrd/usr/lib/systemd/system/systemd-sysctl.service"
+  echo program >"$initrd/usr/lib/systemd/systemd-sysctl"
+  cp -P image/mkosi.extra/usr/lib/systemd/system/sys-kernel-debug.mount \
+    image/mkosi.extra/usr/lib/systemd/system/sys-kernel-tracing.mount "$usr/lib/systemd/system/"
 }
 dev_dropin() {
   sed -n '/^  cat >"$extra\/usr\/$dev_hook" <<.EOF.$/,/^EOF$/p' image/build.sh | sed '1d;$d' \
@@ -419,6 +426,26 @@ usr_tree; sed -i 's/^kernel.yama.ptrace_scope = 3$/kernel.yama.ptrace_scope = 1/
 usr_check fail 'usr check, ptrace scope 1 in both: refused' release
 usr_tree; sed -i '/^kernel.kexec_load_disabled/d' "$initrd/usr/$hard"
 usr_check fail 'usr check, the initrd'"'"'s hardening file not the same: refused' release
+usr_tree; printf 'kernel.yama.ptrace_scope = 1\n' >"$usr/lib/sysctl.d/50-other.conf"
+usr_check fail 'usr check, another file sets the ptrace scope in /usr: refused' release
+usr_tree; printf -- '-kernel/yama/ptrace_scope=1\n' >"$initrd/usr/lib/sysctl.d/50-other.conf"
+usr_check fail 'usr check, another file sets the ptrace scope in the initrd (slashes, "-"): refused' release
+usr_tree; printf 'kernel.yama.ptrace_scope = 3\n' >>"$usr/$hard"; cp "$usr/$hard" "$initrd/usr/$hard"
+usr_check fail 'usr check, a second ptrace scope line in the hardening file: refused' release
+usr_tree; printf 'kernel.kptr_restrict = 2\n' >"$usr/lib/sysctl.d/50-other.conf"
+usr_check pass 'usr check, another sysctl file without the ptrace scope' release
+for f in lib/systemd/system/systemd-sysctl.service lib/systemd/systemd-sysctl; do
+  usr_tree; rm "$initrd/usr/$f"
+  usr_check fail "usr check, no /usr/$f in the initrd: refused" release
+  usr_tree; : >"$initrd/usr/$f"
+  usr_check fail "usr check, an empty /usr/$f in the initrd: refused" release
+done
+for mnt in sys-kernel-debug.mount sys-kernel-tracing.mount; do
+  usr_tree; rm "$usr/lib/systemd/system/$mnt"
+  usr_check fail "usr check, no mask $mnt in /usr: refused" release
+  usr_tree; rm "$usr/lib/systemd/system/$mnt"; echo "[Mount]" >"$usr/lib/systemd/system/$mnt"
+  usr_check fail "usr check, $mnt a unit, not a mask: refused" release
+done
 for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do
   usr_tree; rm "$wdt/$m.ko.xz"
   usr_check fail "usr check, no $m driver in the initrd: refused" release

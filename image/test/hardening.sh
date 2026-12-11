@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Lab test of the node's hardening (#144 step 1, S1-8; docs/SECURITY-NOTES.md "the controller
-# program", N7, N8, N10): the agent's bound, the kernel's settings, that no process reads the
-# controller program's memory, which long-running processes hold the capabilities that would, and
-# the one path still open (N10, H8).
+# program", N7, N8, N10): the agent's bound and system call filter, the kernel's settings, that no
+# process reads the controller program's memory, which long-running processes hold the capabilities
+# that would, and the one path still open (N10, H8).
 #
 #   NODE=ADDRESS SSH_KEY=KEY image/test/hardening.sh [SCENARIO...]   (no argument: all but reboot)
 #   image/test/hardening.sh list
@@ -23,9 +23,12 @@ port=${SSH_PORT:-22}
 wait_boot=${BOOT_WAIT:-900}
 # The agent's bound (torngatd.service; lab-only default, the unit test holds the file to it).
 agent_caps="CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_IPC_LOCK"
+agent_filter="~@debug bpf"
 ctl_dir=/var/lib/torngat-controller
 ca_key=$ctl_dir/pki/ca.key
-lab_sysctl=/etc/sysctl.d/10-torngat-lab-w3.conf
+# W3: the same name as the image's hardening file, so that this one replaces it in the root (an
+# operator's file in /etc wins over /usr's): only the initrd's copy can keep the scope at 3.
+lab_sysctl=/etc/sysctl.d/99-torngat-hardening.conf
 
 guest() {
   ssh -i "$SSH_KEY" -p "$port" -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
@@ -34,10 +37,20 @@ guest() {
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
 note() { echo "NOTE: $*"; }
-# A command run on the node under the agent's bound, as root (what the agent can do).
+# A command run on the node under the agent's bound, as root (what the agent can do): its
+# capabilities and its system call filter, as torngatd.service sets them. ssh joins its arguments
+# into one line for the node's shell: each is quoted once here, so that the bound and the command
+# reach systemd-run whole.
 as_agent() {
-  guest systemd-run --quiet --pipe --wait --collect -p "CapabilityBoundingSet=$agent_caps" \
-    -p NoNewPrivileges=yes -- /bin/sh -c "$1"
+  guest "systemd-run --quiet --pipe --wait --collect -p $(printf %q "CapabilityBoundingSet=$agent_caps") \
+    -p NoNewPrivileges=yes -p $(printf %q "SystemCallFilter=$agent_filter") -- /bin/sh -c $(printf %q "$1")"
+}
+# WHAT must be refused under the agent's bound, with the kernel's own answer MESSAGE (not a
+# command that failed for another reason): refused WHAT MESSAGE COMMAND.
+refused() {
+  local out
+  if out=$(as_agent "$3" 2>&1); then fail "the agent's bound $1"; fi
+  [[ $out == *"$2"* ]] || fail "the agent's bound did not $1, but not for the expected reason ($2): $out"
 }
 ctl_pid() { guest systemctl show -P MainPID torngat-controller.service; }
 
@@ -72,7 +85,47 @@ scenario_unit() {
     fail "the agent's socket is not root:torngat-controller 0660"
   [ "$(guest stat -c '%U:%G %a' /run/torngat-meta)" = "root:torngat-meta 2750" ] ||
     fail "/run/torngat-meta is not root:torngat-meta 2750"
-  ok "the agent's unit and process: the bound, no new privileges, its devices, its socket"
+  # Q67 a: its system call filter, a deny list with the debugging calls and bpf, applied.
+  got=$(guest systemctl show -P SystemCallFilter torngatd.service)
+  [[ $got == "~"* ]] || fail "torngatd's system call filter is not a deny list: $got"
+  for c in bpf ptrace perf_event_open process_vm_readv pidfd_getfd; do
+    [[ " ${got#\~} " == *" $c "* ]] || fail "torngatd's system call filter lets $c through"
+  done
+  guest "grep -q '^Seccomp:[[:space:]]*2' /proc/$pid/status" || fail "torngatd runs without its system call filter"
+  # Its device classes: each exists when the unit starts (a class missing then stays refused until
+  # the next start). zvol only with ZFS, virtblk only on a machine with virtio disks.
+  local cls missing=
+  for cls in $(guest "sed -n 's/^DeviceAllow=block-\\([a-z-]*\\) .*/\\1/p' /usr/lib/systemd/system/torngatd.service"); do
+    guest "grep -qE '^ *[0-9]+ $cls\$' /proc/devices" && continue
+    case $cls in
+      zvol) guest 'test -e /sys/module/zfs' || { note "no ZFS on this node: block-zvol absent"; continue; } ;;
+      virtblk) guest 'test -e /sys/module/virtio_blk' || { note "no virtio disks: block-virtblk absent"; continue; } ;;
+    esac
+    missing+="$cls "
+  done
+  [ -z "$missing" ] || fail "device classes of torngatd.service not in /proc/devices: $missing"
+  # The instances' state: under /var/lib/private, root's alone (0700), the only barrier to their
+  # console logs (mode 0606) for other users (SECURITY-NOTES, the instances' state).
+  [ "$(guest stat -c '%U:%G %a' /var/lib/private)" = "root:root 700" ] ||
+    fail "/var/lib/private is not root:root 0700"
+  ok "the agent's unit and process: the bound, no new privileges, the filter, its devices, its socket"
+}
+
+# Q67 a: under the agent's bound, bpf() and perf_event_open() are refused (the process is killed),
+# though it keeps CAP_SYS_ADMIN. Without the filter, as root, the same calls only fail on their
+# arguments: the process lives. x86-64 numbers: bpf 321, perf_event_open 298.
+scenario_syscalls() {
+  local c n out
+  guest 'command -v perl' >/dev/null || fail "no perl on the node: the system call checks need it"
+  for c in bpf:321 perf_event_open:298; do
+    n=${c#*:}
+    out=$(guest "perl -e 'syscall($n, 0, 0, 0, 0, 0); exit 0'; echo status \$?" 2>&1)
+    [ "$out" = "status 0" ] || fail "${c%%:*} without the filter: $out (the control does not hold)"
+    out=$(as_agent "perl -e 'syscall($n, 0, 0, 0, 0, 0); exit 0'; echo status \$?" 2>&1) || true
+    # 159: killed by SIGSYS (31), the filter's answer.
+    [[ $out == *"status 159"* ]] || fail "${c%%:*} is not refused under the agent's bound: $out"
+  done
+  ok "bpf() and perf_event_open() are refused under the agent's bound"
 }
 
 # N7: the kernel's settings, the masks; and Yama's scope cannot be lowered.
@@ -91,8 +144,9 @@ scenario_kernel() {
   for m in sys-kernel-debug.mount sys-kernel-tracing.mount; do
     [ "$(guest systemctl is-enabled "$m" 2>/dev/null || true)" = masked ] || fail "$m is not masked"
   done
-  # Set in the initrd (lab-only): systemd-sysctl ran there.
-  guest "journalctl -b -o cat -u systemd-sysctl.service | grep -q ." || note "no journal of systemd-sysctl"
+  # Set in the initrd: systemd-sysctl finished there, before the switch to the root.
+  guest "journalctl -b -o cat | awk '/Switching root/ {exit} /systemd-sysctl/ {f = 1} END {exit !f}'" ||
+    fail "systemd-sysctl did not run in the initrd (no journal of it before the switch to the root)"
   ok "the kernel: Yama 3 and not lowered, lockdown confidentiality, the sysctls, no swap, the masks"
 }
 
@@ -109,10 +163,13 @@ scenario_memory() {
   else
     note "no strace on the node: the ptrace check is the /proc/<pid>/mem one"
   fi
-  ! as_agent ": <$ca_key" 2>/dev/null || fail "the agent's bound opens $ca_key"
-  ! as_agent "chown root $ctl_dir" 2>/dev/null || fail "the agent's bound chowns $ctl_dir"
-  ! as_agent "chmod 0755 $ctl_dir" 2>/dev/null || fail "the agent's bound chmods $ctl_dir"
-  ! as_agent "ls $ctl_dir" >/dev/null 2>&1 || fail "the agent's bound lists $ctl_dir"
+  # A control: the bound runs a command, and opens a file root may read without CAP_DAC_OVERRIDE.
+  as_agent ': </etc/os-release' || fail "a command under the agent's bound does not run (the checks below would prove nothing)"
+  refused "open $ca_key" "Permission denied" ": <$ca_key"
+  # Real operands, and a change to nothing if it ever passed: the owner and mode it already has.
+  refused "chown $ctl_dir" "Operation not permitted" "chown --reference=$ctl_dir $ctl_dir"
+  refused "chmod $ctl_dir" "Operation not permitted" "chmod --reference=$ctl_dir $ctl_dir"
+  refused "list $ctl_dir" "Permission denied" "ls $ctl_dir"
   ok "no root reading of the controller's memory; the agent's bound neither opens nor changes its files"
 }
 
@@ -120,11 +177,16 @@ scenario_memory() {
 # Skipped: kernel threads (PPid 2), the test's own login (user.slice, limit 3), processes that end
 # while read. The list (lab-only default), each with its reason in SECURITY-NOTES N8.
 allowed_exe=" /usr/lib/systemd/systemd /usr/lib/systemd/systemd-journald /usr/lib/systemd/systemd-udevd
-  /usr/bin/udevadm /usr/lib/systemd/systemd-logind /usr/sbin/sshd /usr/sbin/agetty /usr/sbin/ovs-vswitchd
-  /usr/sbin/ovsdb-server /usr/sbin/dmeventd /usr/sbin/mdadm /usr/sbin/zed "
+  /usr/bin/udevadm /usr/lib/systemd/systemd-logind /usr/sbin/sshd /usr/lib/openssh/sshd-session
+  /usr/sbin/agetty /usr/sbin/ovs-vswitchd /usr/sbin/ovsdb-server /usr/sbin/dmeventd /usr/sbin/mdadm
+  /usr/sbin/zed "
+# A process the system manager forked and has not yet made the program it starts: its exe is
+# systemd-executor for an instant. One still that a second later is not tolerated.
+executor=/usr/lib/systemd/systemd-executor
 scenario_inventory() {
   local out
-  guest 'systemctl is-active -q torngat-boot-check.service' || fail "the boot check has not passed yet"
+  [ "$(guest systemctl show -P ActiveState torngat-boot-check.service)" != activating ] ||
+    fail "the boot check is still running: wait for it"
   # CAP_DAC_OVERRIDE 1, CAP_DAC_READ_SEARCH 2, CAP_SYS_MODULE 16, CAP_SYS_PTRACE 19.
   out=$(guest 'for s in /proc/[0-9]*/status; do
       p=${s%/status}; p=${p#/proc/}
@@ -140,6 +202,10 @@ scenario_inventory() {
   while read -r pid exe eff; do
     [ -n "$pid" ] || continue
     [ "$pid" = 1 ] && continue
+    if [ "$exe" = "$executor" ]; then
+      sleep 1
+      [ "$(guest readlink "/proc/$pid/exe" 2>/dev/null || true)" != "$executor" ] && continue
+    fi
     [[ $allowed_exe == *" $exe "* ]] || bad+="$pid $exe $eff; "
   done <<<"$out"
   [ -z "$bad" ] || fail "processes with one of the four capabilities, not on the list: $bad"
@@ -150,15 +216,19 @@ scenario_inventory() {
 # the controller's included. Recorded as open: the day this is refused, turn the test around on
 # purpose (and N10 changes). Only the exit status of an open is read: the key is never printed.
 scenario_path() {
-  if as_agent "systemd-run --quiet --pipe --wait --collect -p User=torngat-controller -- /bin/sh -c ': <$ca_key'"; then
+  local out
+  # The command says which user ran it, then opens the key (its exit status only).
+  if out=$(as_agent "systemd-run --quiet --pipe --wait --collect -p User=torngat-controller -- /bin/sh -c 'id -un; : <$ca_key'" 2>&1); then
+    [ "$out" = torngat-controller ] || fail "N10 (H8): the command did not run as torngat-controller: $out"
     ok "N10 (H8): the path through the system manager is still open, as SECURITY-NOTES states"
   else
-    fail "N10 (H8): the path through the system manager is closed: turn this test around and change N10"
+    fail "N10 (H8): the path through the system manager is closed ($out): turn this test around and change N10"
   fi
 }
 
 # W3: a lower ptrace scope written for the next boot does not take (needs a reboot).
 scenario_reboot() {
+  ! guest test -e "$lab_sysctl" || fail "$lab_sysctl exists on the node: not overwritten (remove it by hand first)"
   guest "printf 'kernel.yama.ptrace_scope = 1\\n' >$lab_sysctl"
   trap 'guest rm -f "$lab_sysctl" || true' EXIT
   guest systemctl reboot || true
@@ -173,7 +243,7 @@ scenario_reboot() {
   ok "W3: a lower ptrace scope in /etc/sysctl.d does not take"
 }
 
-all="tpm unit kernel memory inventory path"
+all="tpm unit syscalls kernel memory inventory path"
 if [ "${1:-}" = list ]; then
   echo "scenarios: $all reboot (reboot reboots the node; not in the default run)"
   exit 0

@@ -130,6 +130,22 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     })
 }
 
+/// The file at `path` is a socket as `torngatd.socket` makes it: of `owner` (the effective user),
+/// of `group`, mode 0660.
+fn made_socket(path: &Path, owner: u32, group: u32) -> std::io::Result<()> {
+    let m = std::fs::symlink_metadata(path)?;
+    let made = m.file_type().is_socket()
+        && m.uid() == owner
+        && m.gid() == group
+        && m.permissions().mode() & 0o7777 == 0o660;
+    made.then_some(()).ok_or_else(|| {
+        io_other(format!(
+            "{}: not a socket of this user, of the group given and mode 0660",
+            path.display()
+        ))
+    })
+}
+
 /// A socket at `p` may be replaced if no one listens on it (a leftover of an earlier run);
 /// anything else may not.
 fn replaceable(p: &Path) -> std::io::Result<()> {
@@ -250,16 +266,7 @@ impl Server {
             .parent()
             .ok_or_else(|| io_other(format!("{at}: no directory")))?;
         private_dir(dir)?;
-        let m = std::fs::symlink_metadata(&cfg.path)?;
-        let made = m.file_type().is_socket()
-            && m.uid() == rustix::process::geteuid().as_raw()
-            && m.gid() == cfg.group
-            && m.permissions().mode() & 0o7777 == 0o660;
-        if !made {
-            return Err(io_other(format!(
-                "{at}: not a socket of this user, of the group given and mode 0660"
-            )));
-        }
+        made_socket(&cfg.path, rustix::process::geteuid().as_raw(), cfg.group)?;
         std_listener.set_nonblocking(true)?;
         Ok(Self {
             listener: UnixListener::from_std(std_listener)?,
@@ -474,4 +481,27 @@ async fn relay_peer_certificate<H: Handler>(
     let chain = shared.handler.peer_certificate(id, csr).await?;
     *last = Some(Instant::now());
     Ok(chain)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::made_socket;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The socket passed must be the effective user's: one of another owner, as `torngatd.socket`
+    /// makes it otherwise, is refused.
+    #[test]
+    fn a_socket_of_another_owner_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let (me, gid) = (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
+        made_socket(&path, me, gid).unwrap();
+        assert!(made_socket(&path, me.wrapping_add(1), gid).is_err());
+    }
 }

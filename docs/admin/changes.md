@@ -69,12 +69,11 @@ included, and bounds the node daemon. See [what protects the controller](install
   command line), debugfs and tracefs are not mounted, core dumps are off, and the boot check waits for these and for
   no swap: a node with swap on fails its boot check.
 - `torngatd.service` runs as root bounded to `CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO` and `CAP_IPC_LOCK`,
-  with no new privileges and a list of devices. Its local socket is now made by `torngatd.socket` (same path, owner,
-  group and mode as before), started and stopped with it. The ZFS module is loaded by `torngat-zfs-load.service`
-  before `torngatd` starts, not by `torngatd.service` itself.
+  with no new privileges, no debugging or BPF system calls, and a list of devices. Its local socket is now made by
+  `torngatd.socket` (same path, owner, group and mode as before), started and stopped with it. The ZFS, md and loop
+  modules are loaded by `torngat-zfs-load.service` before `torngatd` starts, not by `torngatd.service` itself.
 - An instance's state directory is now mode 0711 and its console log 0606 (they were 0700 and 0600), so that
-  `torngatd` reaches the log; an instance started before this version gets these modes at its next start (until
-  then its console shows nothing and `torngatd`'s log says "Permission denied" on its `console.log`). A deleted
+  `torngatd` reaches the log. A deleted
   instance's state is removed by a short unit `torngat-vm-forget-<uid>.service` as the instance's own user, then by
   `torngatd`.
 - The metadata table's directory, `/run/torngat-meta`, is made by `torngatd.service` (mode 2750, group

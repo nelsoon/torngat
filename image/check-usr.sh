@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Checks the /usr of a built image, extracted in DIR, and the UKI's initrd, extracted in INITRD (build.sh
-# runs it once the image is built; it extracts only the initrd's system.conf.d, sysctl.d and watchdog drivers).
+# runs it once the image is built; it extracts only the initrd's system.conf.d, sysctl.d, watchdog drivers,
+# and systemd-sysctl's unit and program).
 #
 #   image/check-usr.sh dev|release DIR INITRD
 #
 # - The runtime watchdog is set (lib/systemd/system.conf.d/80-torngat.conf), in /usr and in the
 #   initrd, and the initrd has the drivers of the usual watchdogs: a hung initrd resets the machine.
 # - Yama's ptrace scope 3 (lib/sysctl.d/99-torngat-hardening.conf), the same file in /usr and in
-#   the initrd (#144 step 1).
+#   the initrd, the only line setting the scope in either; the initrd has systemd-sysctl; the
+#   kernel's debug and tracing mounts are masked in /usr (#144 step 1).
 # - No systemd-boot-update.service, systemd-sysupdate.timer or systemd-sysupdate-reboot.timer, under
 #   any path, except as a mask (a link to /dev/null: the root's template in /usr has the masks).
 # - The switch that makes the boot check fail (torngat.test.boot-check=, see build.sh) is in a --dev
@@ -28,6 +30,21 @@ grep -qx 'kernel.yama.ptrace_scope = 3' "$dir/$hardening" ||
   die "no kernel.yama.ptrace_scope = 3 in /usr/$hardening"
 cmp -s "$dir/$hardening" "$initrd/usr/$hardening" ||
   die "the initrd's /usr/$hardening is missing or not the same as /usr's"
+# That line is the only one setting the scope, in /usr and in the initrd: no other file (or second
+# line) sets it, to a lower value or at all (sysctl.d also takes "/" for "." and a leading "-").
+for t in "$dir" "$initrd/usr"; do
+  n=$(cat "$t"/lib/sysctl.d/* 2>/dev/null | grep -cE '^[[:space:]]*-?kernel[./]yama[./]ptrace_scope[[:space:]]*=') || true
+  [ "$n" = 1 ] || die "${t#"$dir"}/lib/sysctl.d sets kernel.yama.ptrace_scope $n times, not once"
+done
+# The initrd runs systemd-sysctl (its unit and its program are there), so that the file above is
+# applied before the root is mounted.
+for f in lib/systemd/system/systemd-sysctl.service lib/systemd/systemd-sysctl; do
+  [ -f "$initrd/usr/$f" ] && [ -s "$initrd/usr/$f" ] || die "no /usr/$f in the initrd"
+done
+# The kernel's debug and tracing file systems are never mounted: their units are masks.
+for m in sys-kernel-debug.mount sys-kernel-tracing.mount; do
+  [ "$(readlink "$dir/lib/systemd/system/$m")" = /dev/null ] || die "$m in /usr is not a mask (a link to /dev/null)"
+done
 # Intel's and AMD's chipset watchdogs, the ACPI one of many servers, and QEMU's.
 # Not empty: a stand-in left by an archive entry without data is not a driver.
 for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do

@@ -276,20 +276,24 @@ included (#144 step 1): Yama's ptrace scope 3 and the other settings of
 checks both), so that it is set before the root is mounted and cannot be lowered after;
 `lockdown=confidentiality` on the signed command line (`check-lockdown.sh`); debugfs and tracefs not
 mounted (`sys-kernel-debug.mount` and `sys-kernel-tracing.mount` masked). The boot check waits for the
-first two and for no swap (`boot-check`). The node daemon runs as root bounded to four capabilities, its
-local socket made by `torngatd.socket` and the ZFS module loaded before it starts
+first two and for no swap (`boot-check`). `check-usr.sh` also refuses a second line setting the ptrace
+scope (in `/usr` or the initrd), an initrd without `systemd-sysctl`, and debug or tracing mounts that are
+not masks. The node daemon runs as root bounded to four capabilities and without debugging or BPF system
+calls, its local socket made by `torngatd.socket` and the ZFS, md and loop modules loaded before it starts
 (`torngat-zfs-load.service`).
 
 `NODE=ADDRESS SSH_KEY=KEY image/test/hardening.sh [SCENARIO...]` is its lab test, run like
 `test/host-update.sh` against a node that is already up, a member of the store: the agent's unit and
-process, the kernel's settings (scenario `reboot` also writes a lower ptrace scope for the next boot,
+process, that `bpf()` and `perf_event_open()` are refused under its bound, the kernel's settings (scenario
+`reboot` also writes a lower ptrace scope for the next boot, under the hardening file's own name in `/etc`,
 then reboots), that root reads none of the controller program's memory and the agent's bound none of
 its files, which long-running processes hold `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`,
 `CAP_SYS_MODULE` or `CAP_SYS_PTRACE` (against a list, in `docs/SECURITY-NOTES.md` N8), and that the path
 the system manager still gives the agent is open (N10). It never prints a key: a file of the
 controller's is only opened and the exit status read. `hardening.sh list` names the scenarios. Several
 of these settings are lab-only defaults until a lab run confirms them (the capability set, the device
-list, the ZFS unit, lockdown, the N8 list, the owner of `/dev/tpmrm0`, the sysctl file in the initrd).
+list, the modules unit, the system call filter, lockdown, the N8 list, the owner of `/dev/tpmrm0`, the
+sysctl file in the initrd).
 
 ## Set up a node
 

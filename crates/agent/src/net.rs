@@ -296,13 +296,13 @@ fn tmp_of(path: &std::path::Path) -> PathBuf {
     path.with_extension("tmp")
 }
 
-/// `dir` is as the agent's unit makes the metadata table's: a directory of the agent's user, of
+/// `dir` is as the agent's unit makes the metadata table's: a directory of `owner` (the agent's user), of
 /// group `gid`, set-group-id, with `mode` (its other bits).
-fn group_dir(dir: &std::path::Path, gid: u32, mode: u32) -> std::io::Result<()> {
+fn group_dir(dir: &std::path::Path, owner: u32, gid: u32, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let m = std::fs::symlink_metadata(dir)?;
     let ok = m.file_type().is_dir()
-        && m.uid() == rustix::process::geteuid().as_raw()
+        && m.uid() == owner
         && m.gid() == gid
         && m.permissions().mode() & 0o7777 == mode | 0o2000;
     ok.then_some(()).ok_or_else(|| {
@@ -333,7 +333,7 @@ fn write_atomic(
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let dir = path.parent().unwrap_or(std::path::Path::new("/"));
     match gid {
-        Some(gid) => group_dir(dir, gid, dir_mode)?,
+        Some(gid) => group_dir(dir, rustix::process::geteuid().as_raw(), gid, dir_mode)?,
         None => {
             // One level: everything above it must already let the reader through.
             if let Err(e) = std::fs::create_dir(dir)
@@ -1511,5 +1511,22 @@ mod tests {
         assert_eq!((m.gid(), mode(&path)), (gid, 0o640));
         assert_eq!(std::fs::read(&path).unwrap(), b"{}");
         assert_eq!(mode(&dir), 0o2750);
+    }
+
+    /// The metadata table's directory must be the agent's own user's: one of another owner, as
+    /// the unit makes it otherwise, is refused.
+    #[test]
+    fn the_metadata_table_s_directory_of_another_owner_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("meta");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2750)).unwrap();
+        let (me, gid) = (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
+        group_dir(&dir, me, gid, 0o750).unwrap();
+        assert!(group_dir(&dir, me.wrapping_add(1), gid, 0o750).is_err());
     }
 }

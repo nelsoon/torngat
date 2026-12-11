@@ -1557,7 +1557,9 @@ async fn run(
         }
         None => {
             // An older base image: the node's own work goes on; nothing starts the controller's
-            // unit, and no membership is acted on.
+            // unit, and no membership is acted on. Nothing serves the socket passed: closed, not
+            // held, so that a client is refused at once instead of waiting.
+            drop(passed);
             tracing::error!(
                 "the user torngat-controller is missing (the base image's sysusers.d makes \
                  it): this node runs no controller program, and acts on no membership of the \

@@ -43,9 +43,15 @@ fn the_agent_is_root_bounded_to_four_capabilities() {
         "DevicePolicy=closed",
         "LimitCORE=0",
         "ProtectKernelModules=yes",
+        // Q67 a: no debugging calls, no BPF.
+        "SystemCallFilter=~@debug bpf",
     ] {
         assert!(l.contains(&want), "{want}");
     }
+    // Nothing allows them back: no allow-list filter after it, no error number that would let a
+    // refused call return.
+    assert_eq!(values(SERVICE, "SystemCallFilter"), ["~@debug bpf"]);
+    assert!(values(SERVICE, "SystemCallErrorNumber").is_empty());
     assert!(
         !l.iter()
             .any(|x| x.starts_with("User=") || x.starts_with("DynamicUser="))
@@ -103,6 +109,7 @@ fn the_agent_s_devices_are_listed() {
         "Before=torngatd.service",
         "Type=oneshot",
         "ExecStart=-/usr/sbin/modprobe -q zfs",
+        "ExecStart=-/usr/sbin/modprobe -q -a md_mod loop",
     ] {
         assert!(zfs.contains(&want), "{want}");
     }

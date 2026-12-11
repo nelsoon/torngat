@@ -169,11 +169,21 @@ user's alone (mode 0700). Every image also closes the ways other processes on th
   cannot read the kernel's memory (`/dev/mem`, `/proc/kcore`).
 - No core dumps, no swap: the boot check fails on a node with swap.
 - The node daemon, `torngatd.service`, runs as root but bounded to four capabilities (`CAP_NET_ADMIN`,
-  `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO`, `CAP_IPC_LOCK`) and a list of devices, for itself and everything it starts: it
-  cannot read or change files of other users, the controller's included. `systemctl show torngatd -p
+  `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO`, `CAP_IPC_LOCK`), a list of devices and no debugging or BPF system calls, for
+  itself and everything it starts: it cannot open or change files of other users, the controller's included. `systemctl show torngatd -p
   CapabilityBoundingSet` shows the bound.
 
-A root login (SSH, console) still has every capability: it can read the controller's files, though not its memory.
-Keep root logins to the people who may hold the cluster's keys. Not covered either: the system manager and what it
-is asked to run (the node daemon can still ask it to run a command as any user, the controller's included, until a
-later release), a kernel flaw, and whoever holds the machine itself.
+A root login (SSH, console) still has every capability: it can read the controller's files and its memory. Keep
+root logins to the people who may hold the cluster's keys. Not covered either:
+- the system manager and what it is asked to run: it can read the controller's memory, and the node daemon can
+  ask it to run a command as any user, the controller's included;
+- the node daemon reading the node's disks below the file system (it manages them: encryption, LVM, ZFS), and
+  with them the controller's files;
+- a kernel flaw, and whoever holds the machine itself.
+
+Some kernel settings cannot be lowered until the next boot, by anyone: `kernel.yama.ptrace_scope` (3),
+`kernel.unprivileged_bpf_disabled` (1) and `kernel.kexec_load_disabled` (1). A file in `/etc/sysctl.d` that sets
+them lower has no effect: they are set before the root file system is mounted.
+
+The node daemon only gets a disk whose kind of device was known when it started. A disk of a new kind plugged in
+while it runs (one whose driver is loaded only then) is refused to it until `systemctl restart torngatd`.
