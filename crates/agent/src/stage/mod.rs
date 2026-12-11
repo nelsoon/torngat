@@ -46,7 +46,9 @@
 //!    is installed as `torngat_<version>+1.efi` (written to a file beside it that does not end in
 //!    `.efi`, synced, renamed, the directory synced, then the file under its final name synced:
 //!    see `system::replace_file` for why in this order), then the record is written again with `installed` set: node status shows `staged`
-//!    only from that (the node daemon cannot read the boot partition).
+//!    only from that (the node daemon cannot read the boot partition). On a development image
+//!    only, a test can stop the command for good at a point of that install ([`StopPoint`],
+//!    [`test_stop`]), to cut the power there.
 //!
 //! A power cut leaves one of: the old state; the record and an empty (or half emptied, or half
 //! labelled) slot, shown as `failed` with `write_interrupted`; the record and a complete slot with
@@ -96,6 +98,73 @@ pub const TEMP_PREFIX: &str = ".stage-";
 /// The name of the temporary file the boot image `name` is written to before it is renamed.
 pub fn temp_name(name: &str) -> String {
     format!("{TEMP_PREFIX}{name}.tmp")
+}
+
+/// The word on the kernel command line that lets a test stop `stage` while it installs the boot
+/// image. `image/build.sh --dev` puts it on every development image's signed command line, and
+/// `image/check-cmdline.sh` refuses any `torngat.test.` word in a release build.
+pub const STOP_SWITCH: &str = "torngat.test.stage-stop";
+/// The variable that names the point to stop at, for one run of `stage`.
+pub const STOP_VARIABLE: &str = "TORNGAT_TEST_STAGE_STOP";
+
+/// A point of the boot image's install (`system::replace_file`) where a test stops `stage`, so
+/// that it can cut the power there (`image/test/host-update.sh` scenario 12). Development images
+/// only: see [`test_stop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopPoint {
+    /// Right after the rename of the temporary file to the boot image's name.
+    Rename,
+    /// After the first sync after the rename (the directory's).
+    Fsync1,
+    /// After the second (the file's, under its final name).
+    Fsync2,
+}
+
+impl StopPoint {
+    const ALL: [StopPoint; 3] = [StopPoint::Rename, StopPoint::Fsync1, StopPoint::Fsync2];
+
+    /// Its name in [`STOP_VARIABLE`], and in the line `stage` prints when it stops.
+    pub fn name(self) -> &'static str {
+        match self {
+            StopPoint::Rename => "rename",
+            StopPoint::Fsync1 => "fsync1",
+            StopPoint::Fsync2 => "fsync2",
+        }
+    }
+
+    /// The stop a test asks for: none unless `cmdline` (the running kernel's) has the word
+    /// [`STOP_SWITCH`]; then the point `asked` ([`STOP_VARIABLE`]) names, if it is set. A name
+    /// that is no point (or is not UTF-8) is refused, so that a test never runs a whole `stage`
+    /// it meant to cut: on a development image with the switch, a bad value fails every `stage`
+    /// (it alone reads the variable: `cancel` and the node's status never do).
+    pub fn asked(
+        cmdline: &[u8],
+        asked: Option<&std::ffi::OsStr>,
+    ) -> Result<Option<StopPoint>, DiskError> {
+        let switch = cmdline
+            .split(u8::is_ascii_whitespace)
+            .any(|w| w == STOP_SWITCH.as_bytes());
+        match asked {
+            Some(name) if switch => StopPoint::ALL
+                .into_iter()
+                .find(|p| name == p.name())
+                .map(Some)
+                .ok_or_else(|| {
+                    DiskError(format!(
+                        "{STOP_VARIABLE} must be rename, fsync1 or fsync2, not {}",
+                        crate::sanitize_to(&name.to_string_lossy(), 32)
+                    ))
+                }),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// The stop `stage` makes: the one asked for ([`Disk::asked_stop`]) only when the node's own
+/// image certificate (from its verified `/usr`) is a development one. On a release image there is
+/// none, whatever the command line or the environment says.
+pub fn test_stop(asked: Option<StopPoint>, certificate: &ImageCertificate) -> Option<StopPoint> {
+    asked.filter(|_| certificate.is_development())
 }
 
 /// A partition of the system disk, as its GPT entry says. The table is the eight entries of
@@ -196,9 +265,18 @@ pub trait Disk {
     /// size 0 is never a boot image (after a power cut a vfat rename can leave one under the
     /// entry's name): see [`BootFile`] and `live`.
     fn boot_images(&mut self) -> Result<Vec<BootFile>, DiskError>;
+    /// The stop a test asks for ([`StopPoint::asked`]), read by `stage` only (so that `cancel`
+    /// never fails on it); honoured only as [`test_stop`] says.
+    fn asked_stop(&mut self) -> Result<Option<StopPoint>, DiskError>;
     /// Writes `bytes` to a temporary file in the directory, syncs it, renames it to `name`, syncs
-    /// the directory.
-    fn install_boot_image(&mut self, name: &str, bytes: &[u8]) -> Result<(), DiskError>;
+    /// the directory, then syncs the file. With `stop` (a development image's test only:
+    /// [`test_stop`]) it stops for good at that point.
+    fn install_boot_image(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        stop: Option<StopPoint>,
+    ) -> Result<(), DiskError>;
     fn remove_boot_image(&mut self, name: &str) -> Result<(), DiskError>;
     fn set_label(&mut self, part: usize, label: &str) -> Result<(), DiskError>;
     fn set_uuid(&mut self, part: usize, uuid: Uuid) -> Result<(), DiskError>;
@@ -593,6 +671,8 @@ async fn stage_steps(
     params: &Params<'_>,
 ) -> Result<Outcome, StageError> {
     let booted = disk.booted()?;
+    // Before anything is written: a bad value of the test stop's variable fails here.
+    let asked = disk.asked_stop()?;
     let running = Version::parse(&booted.running_version).ok_or(StageError::RunningVersion)?;
     let certificate = ImageCertificate::from_pem(&booted.certificate)?;
     let named = torngat_hostupdate::version::uki_file(&files.uki_name)?;
@@ -771,7 +851,11 @@ async fn stage_steps(
         disk.set_uuid(i, uuid)?;
         disk.set_label(i, label)?;
     }
-    disk.install_boot_image(&format!("torngat_{}+1.efi", verified.version()), &files.uki)?;
+    disk.install_boot_image(
+        &format!("torngat_{}+1.efi", verified.version()),
+        &files.uki,
+        test_stop(asked, &certificate),
+    )?;
     // Only now does the record say so: node status shows `staged` from it.
     record.installed = true;
     disk.write_record(&record.to_bytes())?;
