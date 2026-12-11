@@ -2771,7 +2771,8 @@ async fn version() {
     e.store.shutdown().await.unwrap();
 }
 /// What a role that makes a member needs on a node: an identity (`storage`: `file` or `tpm`),
-/// its phase and the address its control connection came from (`None`: none seen).
+/// its phase and the address its control connection came from (`None`: none seen); and, as an
+/// agent of this release reports it, holding no membership (role removal's gate).
 async fn member_candidate(
     store: &Store,
     n: &str,
@@ -2781,6 +2782,7 @@ async fn member_candidate(
 ) {
     add_node(store, n).await;
     edit(store, &["nodes", n], "platform", |v| {
+        v["status"]["membership"] = json!({});
         v["status"]["phase"] = json!(phase);
         if let Some(a) = control {
             v["status"]["control_address"] = json!(a);
@@ -3067,6 +3069,8 @@ async fn the_standby_controller_role_makes_and_ends_a_member_record() {
     )
     .await
     .unwrap();
+    // Its node reported it cleared (role removal's gate: the leader's mark).
+    mark_cleared(&e, 3).await;
     let key = torngat_members::record_key(3).unwrap();
     let tombstone = e.store.get(&key).await.unwrap();
     let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
@@ -3605,8 +3609,9 @@ async fn a_member_s_address_is_corrected_only_while_adding() {
 /// The member list is the administrator's only: without a certificate, or with a key the store does
 /// not keep, it is refused and shows nothing. For the
 /// administrator: each record that is not removed, with its place in Raft as this controller (the
-/// leader) sees it; a member not in Raft yet has no lag; a removed record is not listed; a record
-/// that cannot be read is named.
+/// leader) sees it; a member not in Raft yet has no lag; a removed record is listed after them
+/// while its removal is not over, and not once it is (owner's decision Q53 b); a record that cannot
+/// be read is named.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_member_list_is_for_administrators_and_shows_raft_as_the_leader_sees_it() {
     use torngat_api::node::MemberState;
@@ -3657,7 +3662,30 @@ async fn the_member_list_is_for_administrators_and_shows_raft_as_the_leader_sees
         "{v}"
     );
     let m = v["members"].as_array().unwrap();
-    assert_eq!(m.len(), 2, "the removed record is not listed: {v}");
+    // Owner's decision Q53 b (role removal): a removed record whose removal is not over (no
+    // cleared mark yet) is listed after the current ones, with its removal's state and what its
+    // machine may still hold; once its mark is written it is not listed (below).
+    assert_eq!(
+        m.len(),
+        3,
+        "the removed record is listed while its removal waits: {v}"
+    );
+    assert_eq!(
+        (
+            &m[2]["id"],
+            &m[2]["state"],
+            &m[2]["removal"],
+            &m[2]["raft_role"]
+        ),
+        (
+            &json!(s3),
+            &json!("removed"),
+            &json!("in_progress"),
+            &json!("not_in_raft")
+        )
+    );
+    assert_eq!(m[2]["may_hold"], json!(["store", "member_keys"]));
+    assert!(m[1].get("removal").is_none(), "{v}");
     assert_eq!(
         (
             &m[0]["id"],
@@ -3673,6 +3701,23 @@ async fn the_member_list_is_for_administrators_and_shows_raft_as_the_leader_sees
     );
     assert_eq!(m[1]["address"], "192.0.2.7:7445");
     assert!(m[1].get("behind").is_none() && m[1].get("last_contact_ms").is_none());
+    // Its removal over (its mark written): the removed record is not listed.
+    torngat_members::cleared::mark(
+        &e.store,
+        s3,
+        &torngat_members::cleared::Mark::new(torngat_members::cleared::How::Reported, now),
+    )
+    .await
+    .unwrap();
+    let (s, v) = call(&e.app, "GET", MEMBERS, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let m = v["members"].as_array().unwrap();
+    assert_eq!(
+        m.len(),
+        2,
+        "a removed record whose removal is over is not listed: {v}"
+    );
+    assert_eq!((&m[0]["id"], &m[1]["id"]), (&json!(1), &json!(s2)));
     // A record this version cannot read: named, not hidden.
     e.store
         .put(
@@ -3749,6 +3794,42 @@ async fn renewing_a_member_is_for_a_standby_and_marks_its_record_removing() {
     edit(&e.store, &["nodes", "n1"], "platform", |v| {
         v["status"]["phase"] = json!("active");
     })
+    .await;
+    // A node that does not report its membership (an earlier release), or reports a part this
+    // release does not know (a later one), could never be made a member again: refused, nothing
+    // written, the message naming what to update (owner's decision Q78 a).
+    let uid = "00112233445566778899aabbccddeeff";
+    for (report, message) in [
+        (
+            None,
+            "node n1 runs a release that does not report its membership: update it first",
+        ),
+        (
+            Some(
+                json!({"held": {"cluster_uid": uid, "id": id, "kind": "non_voting"},
+                "unknown_parts": true}),
+            ),
+            "node n1 runs a newer release than the controllers: update the controllers first",
+        ),
+    ] {
+        reports(&e, "n1", report.clone()).await;
+        refused(
+            call(&e.app, "POST", &renew("n1"), None, true).await,
+            "FAILED_PRECONDITION",
+            message,
+        );
+        assert_eq!(
+            record_of(&e.store, "n1").await.unwrap().1.state,
+            MemberState::Adding,
+            "{report:?}"
+        );
+    }
+    // The membership it holds is not gated: it renews it.
+    reports(
+        &e,
+        "n1",
+        Some(json!({"held": {"cluster_uid": uid, "id": id, "kind": "non_voting"}})),
+    )
     .await;
     let (s, v) = call(&e.app, "POST", &renew("n1"), None, true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -3848,6 +3929,305 @@ async fn an_update_that_gives_the_role_while_its_record_is_removing_is_refused()
     let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
     assert_eq!(v["spec"]["roles"], json!(["compute"]));
     assert_eq!(record_of(&e.store, "n1").await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Node `n` with the role `standby-controller` given, then taken away, its record then removed
+/// (as the reconciler ends it): the removal of its role waits for its node. The removed id.
+async fn removed_standby(e: &Env, n: &str) -> u64 {
+    use torngat_api::node::MemberState;
+    let (s, v) = set_spec(e, n, json!({"roles": ["compute", "standby-controller"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = set_spec(e, n, json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (id, _) = record_of(&e.store, n).await.unwrap();
+    torngat_members::set_state(
+        &e.store,
+        id,
+        &[MemberState::Removing],
+        MemberState::Removed,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    id
+}
+
+/// Node `n`'s report of its membership, as `Register` stores it (`None`: no report).
+async fn reports(e: &Env, n: &str, membership: Option<Value>) {
+    edit(&e.store, &["nodes", n], "platform", |v| match &membership {
+        Some(m) => v["status"]["membership"] = m.clone(),
+        None => {
+            v["status"].as_object_mut().unwrap().remove("membership");
+        }
+    })
+    .await;
+}
+
+/// Writes member `id`'s cleared mark (as the leader's pass does).
+async fn mark_cleared(e: &Env, id: u64) {
+    torngat_members::cleared::mark(
+        &e.store,
+        id,
+        &torngat_members::cleared::Mark::new(
+            torngat_members::cleared::How::Reported,
+            time::OffsetDateTime::now_utc(),
+        ),
+    )
+    .await
+    .unwrap();
+}
+
+/// The member gate at the API (role removal, spec 4.6): a member role given back is refused while
+/// a removed record of the node has no cleared mark (whatever the node reports: its report that
+/// it cleared it is not the mark), while that mark cannot be read, and while the node reports no
+/// membership (an earlier release), holds or is clearing one, or reports a part this release does
+/// not know. Each refusal writes nothing (the roles and the records as they were). Once the mark
+/// is there and the node holds nothing, the role is given and a new member made. A renewal's own
+/// check is not gated (the node holds the membership it renews).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_role_given_back_before_the_node_cleared_is_refused() {
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+    let gone = removed_standby(&e, "n1").await;
+    let back = json!({"roles": ["compute", "standby-controller"]});
+    let uid = "00112233445566778899aabbccddeeff";
+    let unchanged = |e: &Env| {
+        let store = e.store.clone();
+        let app = e.app.clone();
+        async move {
+            let (_, v) = call(&app, "GET", "/v1/platform/nodes/n1", None, true).await;
+            assert_eq!(v["spec"]["roles"], json!(["compute"]), "{v}");
+            assert_eq!(record_of(&store, "n1").await, None);
+        }
+    };
+    // No mark: refused, whatever the node reports (holding nothing, or that it cleared it).
+    for report in [
+        json!({}),
+        json!({"cleared": {"cluster_uid": uid, "id": gone}}),
+    ] {
+        reports(&e, "n1", Some(report)).await;
+        refused(
+            set_spec(&e, "n1", back.clone()).await,
+            "FAILED_PRECONDITION",
+            &format!("was member {gone} of the store"),
+        );
+        unchanged(&e).await;
+    }
+    // A mark that cannot be read: nothing is decided.
+    let key = torngat_members::cleared::mark_key(gone).unwrap();
+    e.store
+        .put(
+            key.clone(),
+            b"not a mark".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    refused(
+        set_spec(&e, "n1", back.clone()).await,
+        "FAILED_PRECONDITION",
+        "nothing is decided",
+    );
+    unchanged(&e).await;
+    e.store
+        .delete(key, torngat_store::Precondition::None)
+        .await
+        .unwrap();
+    mark_cleared(&e, gone).await;
+    // The node's report: none, held, clearing, a later release's.
+    for (report, said) in [
+        (None, "does not report its membership"),
+        (
+            Some(json!({"held": {"cluster_uid": uid, "id": 9, "kind": "non_voting"}})),
+            "reports that it holds member 9",
+        ),
+        (
+            Some(json!({"clearing": {"cluster_uid": uid, "id": gone, "reason": "no_evidence"}})),
+            "still clearing",
+        ),
+        (
+            Some(json!({"cleared": {"cluster_uid": uid, "id": gone}, "unknown_parts": true})),
+            "a part this release does not know",
+        ),
+    ] {
+        reports(&e, "n1", report).await;
+        refused(
+            set_spec(&e, "n1", back.clone()).await,
+            "FAILED_PRECONDITION",
+            said,
+        );
+        unchanged(&e).await;
+    }
+    // Cleared and holding nothing: given, a new member.
+    reports(
+        &e,
+        "n1",
+        Some(json!({"cleared": {"cluster_uid": uid, "id": gone}})),
+    )
+    .await;
+    let (s, v) = set_spec(&e, "n1", back.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (id, _) = record_of(&e.store, "n1").await.unwrap();
+    assert!(id > gone);
+    // Its renewal is not gated: the node holds that membership.
+    reports(
+        &e,
+        "n1",
+        Some(json!({"held": {"cluster_uid": uid, "id": id, "kind": "non_voting"}})),
+    )
+    .await;
+    let (s, v) = call(&e.app, "POST", "/v1/platform/members/n1:renew", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["state"], "removing");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A node is not deleted while a removal of one of its member roles is not over (D5 a): its
+/// record removed without a cleared mark, or with one that cannot be read. Once the mark is there,
+/// it is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_whose_removal_is_not_over_is_not_deleted() {
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+    let gone = removed_standby(&e, "n1").await;
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v.to_string()
+            .contains("a removal of a member role that is not over"),
+        "{v}"
+    );
+    let key = torngat_members::cleared::mark_key(gone).unwrap();
+    e.store
+        .put(
+            key.clone(),
+            b"not a mark".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v.to_string().contains("cannot be told"), "{v}");
+    let (s, _) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::OK, "not deleted");
+    e.store
+        .delete(key, torngat_store::Precondition::None)
+        .await
+        .unwrap();
+    mark_cleared(&e, gone).await;
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    e.store.shutdown().await.unwrap();
+}
+
+/// `status.role_removals` (owner's decisions Q53 b, Q54 a, Q55 a): computed at each read, from the
+/// records, their marks and the node's own report, in the node's view and in the node list; never
+/// stored with the node. A removal that is over is not shown. A mark that cannot be read shows as
+/// an error on the entry, its state computed without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_removals_are_computed_at_each_read_and_never_stored() {
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+    let gone = removed_standby(&e, "n1").await;
+    let uid = "00112233445566778899aabbccddeeff";
+    reports(
+        &e,
+        "n1",
+        Some(json!({"clearing": {"cluster_uid": uid, "id": gone, "reason": "busy"}})),
+    )
+    .await;
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    let r = &v["status"]["role_removals"];
+    assert_eq!(r.as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(
+        (
+            &r[0]["role"],
+            &r[0]["state"],
+            &r[0]["member"],
+            &r[0]["node_reports"]
+        ),
+        (
+            &json!("standby-controller"),
+            &json!("in_progress"),
+            &json!(gone),
+            &json!("clearing:busy")
+        )
+    );
+    assert_eq!(r[0]["may_hold"], json!(["store", "member_keys"]));
+    assert!(
+        r[0]["limit"].is_string() && r[0].get("error").is_none(),
+        "{r}"
+    );
+    // In the node list too.
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes", None, true).await;
+    let listed = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["metadata"]["name"] == "n1")
+        .unwrap()
+        .clone();
+    assert_eq!(listed["status"]["role_removals"], *r);
+    // Never stored with the node.
+    let stored = e
+        .store
+        .get(&torngat_store::Key::new("platform", ["nodes", "n1"]).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: Value = serde_json::from_slice(&stored.value).unwrap();
+    assert!(stored["status"].get("role_removals").is_none(), "{stored}");
+    // A mark that cannot be read: shown with why, the state computed without it.
+    let key = torngat_members::cleared::mark_key(gone).unwrap();
+    e.store
+        .put(
+            key.clone(),
+            b"not a mark".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    let r = &v["status"]["role_removals"][0];
+    assert_eq!(r["state"], "in_progress", "{v}");
+    assert!(
+        r["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("nothing is decided")),
+        "{r}"
+    );
+    // The member list says the same of that record.
+    let (_, v) = call(&e.app, "GET", "/v1/platform/members", None, true).await;
+    let row = v["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == json!(gone))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&row["removal"], &row["node_reports"]),
+        (&json!("in_progress"), &json!("clearing:busy"))
+    );
+    assert!(row["removal_error"].is_string(), "{row}");
+    // Over: shown nowhere.
+    e.store
+        .delete(key, torngat_store::Precondition::None)
+        .await
+        .unwrap();
+    mark_cleared(&e, gone).await;
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert!(v["status"].get("role_removals").is_none(), "{v}");
     e.store.shutdown().await.unwrap();
 }
 

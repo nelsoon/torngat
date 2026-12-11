@@ -20,8 +20,9 @@
 //!   once. [`Members`] reads it with the records ([`Members::pin`]).
 //! - `platform/raft/cleared/<id>`: the cleared mark of member `<id>` ([`cleared`], role removal
 //!   RR-1), written once: the cluster stopped waiting for that member's node to finish removing
-//!   that membership. [`Members`] reads it with the records ([`Members::cleared`]). Nothing writes
-//!   one yet.
+//!   that membership. [`Members`] reads it with the records ([`Members::cleared`]). The leader's
+//!   removal pass writes it (`torngat_controller::removals`), and `restore` for each record of the
+//!   backup that has none.
 //!
 //! Outside `platform/raft`, `platform/roleremovals/<node>/<role>` is the removal record of a role
 //! without a member record ([`removal`]); [`Members`] does not read it. Nothing writes one yet.
@@ -436,6 +437,13 @@ pub enum MemberError {
          one being removed, by a restore)"
     )]
     NotEnded { id: NodeId, state: MemberState },
+    /// A removed record of the node has no cleared mark: no new member is made for it ([`create`],
+    /// the member gate's first half).
+    #[error(
+        "node {node} was member {id} of the store and has not reported that membership cleared: \
+         no new member is made for it until it has"
+    )]
+    NotCleared { node: Name, id: NodeId },
     /// A role whose removal has no removal record ([`removal::removal_key`]).
     #[error("the role {0} has no removal record: only compute's removal is recorded")]
     NoRemovalRecord(String),
@@ -497,6 +505,29 @@ impl Members {
     /// or the pin does not decode (no key is then taken for that member).
     pub fn pin(&self, id: NodeId) -> Option<&str> {
         self.pins.get(&id)?.as_deref().ok()
+    }
+
+    /// Whether a peer key was ever pinned for member `id` ([`peerkeys`]): an error for a pin that
+    /// does not decode, which decides nothing (it is neither a pin nor its absence).
+    pub fn pinned(&self, id: NodeId) -> Result<bool, MemberError> {
+        match self.pins.get(&id) {
+            None => Ok(false),
+            Some(Ok(_)) => Ok(true),
+            Some(Err(e)) => Err(format_error(pin_key(id)?.as_str())(*e)),
+        }
+    }
+
+    /// The removed records of `node` that have no cleared mark, with their id; an error for a mark
+    /// that cannot be read (it decides nothing). The first half of the member gate
+    /// ([`admit::gate`], [`create`]).
+    pub fn uncleared(&self, node: &Name) -> Result<Vec<(NodeId, &Record)>, MemberError> {
+        let mut waiting = Vec::new();
+        for (id, r) in self.records() {
+            if &r.node == node && !r.is_current() && self.cleared(id)?.is_none() {
+                waiting.push((id, r));
+            }
+        }
+        Ok(waiting)
     }
 
     /// The cleared mark of member `id` ([`cleared`]): `None` when it has none; an error when the
@@ -565,8 +596,8 @@ impl Members {
     /// Whether a restore of `node` can take these members ([`restore`]'s rules), and what it makes:
     /// the restored controller's new id, and the peer address of the node's current record if it
     /// has one. Any number of voters is taken, of any node: a restore ends every membership. Refused
-    /// for records without a counter, a record or a first controller's id that cannot be read, and
-    /// two records of one node that are not removed. Run on a backup's rows before a restore
+    /// for records without a counter, a record, a cleared mark or a first controller's id that
+    /// cannot be read, and two records of one node that are not removed. Run on a backup's rows before a restore
     /// writes anything (its id is the Raft id the restored store is opened with), and again on the
     /// restored store.
     pub fn restorable(&self, node: &Name) -> Result<Restorable, MemberError> {
@@ -585,6 +616,11 @@ impl Members {
         }
         let (next, _) = self.counter()?;
         self.readable()?;
+        // A restore writes a mark for each record that has none (role removal): a mark it cannot
+        // read is refused here, before anything is written, not after it began.
+        for id in self.marks.keys() {
+            self.cleared(*id)?;
+        }
         // A new id, never one given before: past the counter, and past a record left at or above
         // it by a creator that stopped before raising it.
         let id = self.highest().map_or(next, |h| next.max(h + 1));
@@ -757,7 +793,10 @@ async fn set_first(store: &Store, id: NodeId) -> Result<(), MemberError> {
 
 /// Makes `new` a member in state [`MemberState::Adding`] with a new Raft id, unless its node
 /// already has a record that is not removed ([`MemberError::AlreadyMember`], whatever its kind:
-/// the caller decides whether that one will do). The id.
+/// the caller decides whether that one will do), or has a removed record without its cleared mark
+/// ([`MemberError::NotCleared`]; a mark that cannot be read: [`MemberError::BadForm`]), both
+/// checked in the one view the record is created from (the member gate's first half, role
+/// removal). The id.
 pub async fn create(
     store: &Store,
     new: &NewMember,
@@ -779,6 +818,12 @@ pub async fn create(
             return Err(MemberError::AlreadyMember {
                 node: new.node.clone(),
                 id,
+            });
+        }
+        if let Some((id, _)) = members.uncleared(&new.node)?.first() {
+            return Err(MemberError::NotCleared {
+                node: new.node.clone(),
+                id: *id,
             });
         }
         let (next, rev) = members.counter()?;
@@ -1016,15 +1061,19 @@ pub struct RestoredStandby {
 ///   backup; the counter is raised past it, and it is named the first controller ([`first_key`]).
 ///   Restore makes no standby: the caller keeps the role `standby-controller` only on the nodes
 ///   named in `keep` and takes it away from every other node, and the running leader's reconciler
-///   makes a kept one a member again (a new id) under the role's checks, once it passes them; the
-///   node joins it once it has cleared its old copy (`torngatd member reset`). No controller is
+///   makes a kept one a member again (a new id) under the role's checks, once it passes them,
+///   which include the member gate: only once the node reports that it holds no membership, so
+///   after it cleared its old copy (`torngatd member reset`). Every record of the backup that has
+///   no cleared mark gets one (`restore`, [`cleared::mark`]), once the ends are written: the new
+///   cluster uid means that no node can report the old ids; the restored controller's new record
+///   gets none. No controller is
 ///   kept: the caller takes the role `controller` away from every other node. A name in `keep`
 ///   that is not a standby of the backup, or is `node`, is refused before anything is written
 ///   ([`Members::keepable`]). A record of another node already `removing` is left as it is (the
 ///   reconciler ends it). Removed records stay as the backup has them: no id is taken again, no
 ///   record deleted.
-/// - Anything else (records without a counter, a record or the first controller's id that cannot
-///   be read, two current records of one node) is refused, and nothing is written.
+/// - Anything else (records without a counter, a record, a cleared mark or the first controller's
+///   id that cannot be read, two current records of one node) is refused, and nothing is written.
 ///
 /// The store is to be opened as the Raft id [`Members::restorable`] gives for these members: the
 /// record is written at that id, which [`Restored::id`] returns.
@@ -1091,6 +1140,14 @@ pub async fn restore(
             old: id,
         })
         .collect();
+    // Every record of the backup is ended now (`removed`, or `removing`); under the new cluster
+    // uid no node can report one of them cleared, so the restore ends their wait itself. A mark
+    // already there is kept as it is.
+    for (id, _) in members.records() {
+        if members.cleared(id)?.is_none() {
+            cleared::mark(store, id, &cleared::Mark::new(cleared::How::Restore, now)).await?;
+        }
+    }
     let record = Record {
         node: node.clone(),
         kind: MemberKind::Controller,
@@ -1119,10 +1176,12 @@ pub async fn restore(
         removing_controllers,
     })
 }
+
 /// `torngat member renew`: marks `node`'s non-voting record `removing` (compare-and-swap from the
-/// state read), so that the reconciler takes it out of Raft and marks it `removed`; then, as the
-/// node still holds the role, the reconciler makes it a new member (a new id), and the node, told
-/// of a later membership of its cluster, wipes its copy and joins under that id. Refused for a
+/// state read), so that the reconciler takes it out of Raft and marks it `removed`; the node, told
+/// to leave, wipes its copy and reports it cleared, the leader marks the record cleared, and then,
+/// as the node still holds the role, the reconciler makes it a new member (a new id, under the
+/// member gate, [`admit::gate`]), which the node joins. Refused for a
 /// node with no record that is not removed ([`MemberError::NotMember`]), a controller
 /// ([`MemberError::Controller`]), and a record already `removing` ([`MemberError::State`]). The
 /// record's id and the record as written. Whether the node holds the role is the caller's check.

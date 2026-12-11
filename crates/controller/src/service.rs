@@ -186,8 +186,11 @@ impl Report {
             runs_controller: self.runs_controller,
             // Untrusted too, validated with the rest: shown, acted on by nothing.
             controller_refusal: self.controller_refusal,
-            // Untrusted, validated with the rest: read by nothing yet (role removal).
+            // Untrusted, validated with the rest: stored in the caller's own node record and read
+            // from there only, by the leader's removal pass and the member gate (role removal).
             membership: self.membership,
+            // Server-set: computed at each read by the API, never stored.
+            role_removals: Vec::new(),
             // decides-nothing: begin
             host: None,
         };

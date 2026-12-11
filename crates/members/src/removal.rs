@@ -32,9 +32,9 @@
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
-use torngat_api::node::{MemberState, Role};
+use torngat_api::node::{MemberState, MembershipReport, Role};
 use torngat_pki::admin::AdminFingerprint;
-use torngat_store::{Key, Precondition, Store, StoreError};
+use torngat_store::{Key, NodeId, Precondition, Store, StoreError};
 
 use crate::cleared::{How, Mark};
 use crate::{ATTEMPTS, FormatError, MemberError, Record, bad_form};
@@ -303,6 +303,84 @@ pub fn member_state(record: &Record, mark: Option<&Mark>, now: OffsetDateTime) -
         None if record.state == MemberState::Removing => Some(State::Requested),
         None if past(record.since, MEMBER_LIMIT, now) => Some(State::Failed),
         None => Some(State::InProgress),
+    }
+}
+
+/// What the API shows of member `id`'s removal (`status.role_removals`, a row of the member list),
+/// from its `record`, its cleared mark in `members` and its node's report (`report`; `None`:
+/// none), at `now`: `None` for a record that is not being removed, and for a removal that is over
+/// (an ended one is not shown in these lists, owner's decision Q53 b). A mark that cannot be read
+/// decides nothing: the state is computed without it and the entry says why (`error`, owner's
+/// decision Q54 a).
+pub fn shown(
+    members: &crate::Members,
+    id: NodeId,
+    record: &Record,
+    report: Option<&MembershipReport>,
+    now: OffsetDateTime,
+) -> Option<torngat_api::node::RoleRemoval> {
+    use torngat_api::node::RemovalState;
+    let (mark, error) = match members.cleared(id) {
+        Ok(mark) => (mark, None),
+        Err(e) => (None, Some(format!("{e}: nothing is decided from it"))),
+    };
+    let state = match member_state(record, mark, now)? {
+        State::Requested => RemovalState::Requested,
+        State::InProgress => RemovalState::InProgress,
+        State::Failed => RemovalState::Failed,
+        State::Done | State::Forced => return None,
+    };
+    Some(torngat_api::node::RoleRemoval {
+        role: record.kind.role(),
+        state,
+        since: record.since,
+        // A record still `removing` has no time limit.
+        limit: (record.state == MemberState::Removed)
+            .then(|| record.since.checked_add(MEMBER_LIMIT))
+            .flatten(),
+        member: Some(id),
+        node_reports: MembershipReport::of_member(report, id),
+        may_hold: record.kind.may_hold(),
+        error,
+    })
+}
+
+/// Whether the leader's removal pass ends the wait for member `id` (its `record`, removed, without
+/// a cleared mark), and how: the mark it writes. From the node's report as stored in its own node
+/// record (`report`; `None`: none), whether a peer key was ever pinned for `id` (`pinned`; a pin
+/// that cannot be read must be passed as pinned, or decide nothing), and the store's cluster uid
+/// (`cluster_uid`, 32 lowercase hex digits; `None`: unknown, then only `never_joined` applies).
+///
+/// - [`How::Reported`]: the report says `cleared` for this cluster at `id` or above (ids only grow
+///   and are never given twice, so a report made before member `id` existed cannot name it).
+/// - [`How::NeverJoined`] (owner's decision Q23 a): no peer key was ever pinned for `id` (its node
+///   never got a peer certificate, so never received anything of the store), and the report is
+///   there, holding nothing and clearing nothing.
+///
+/// Nothing for a record that is not removed, without a report, for a report that holds or is
+/// clearing a membership, and for one with a part this release does not know (owner's decision
+/// Q66 a: it is neither cleared nor holding nothing, whatever its known parts say).
+pub fn clears(
+    id: NodeId,
+    record: &Record,
+    pinned: bool,
+    report: Option<&MembershipReport>,
+    cluster_uid: Option<&str>,
+) -> Option<How> {
+    let report = report.filter(|r| !r.has_unknown_parts())?;
+    if record.state != MemberState::Removed || report.held.is_some() || report.clearing.is_some() {
+        return None;
+    }
+    let covers = report
+        .cleared
+        .as_ref()
+        .is_some_and(|c| Some(c.cluster_uid.as_str()) == cluster_uid && c.id >= id);
+    if covers {
+        Some(How::Reported)
+    } else if !pinned {
+        Some(How::NeverJoined)
+    } else {
+        None
     }
 }
 

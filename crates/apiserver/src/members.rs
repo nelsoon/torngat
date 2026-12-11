@@ -21,12 +21,15 @@
 //! roles but fails before its record is made is repaired by the next update of the node (the
 //! same roles sent again).
 
+use std::collections::BTreeMap;
+
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::node::{
-    MemberHealth, MemberKind, MemberList, MemberState, MemberStatus, Node, NodePhase, NodeSpec,
-    RaftRole, Role,
+    MemberHealth, MemberKind, MemberList, MemberState, MemberStatus, MembershipReport, Node,
+    NodePhase, NodeSpec, RaftRole, Role, RoleRemoval,
 };
+use torngat_members::admit::Grant;
 use torngat_members::{MemberError, Members, NewMember};
 
 use crate::handlers::{decode, name, node_key};
@@ -43,7 +46,9 @@ fn member_err(e: MemberError) -> ApiError {
         | MemberError::AddressFixed { .. }
         | MemberError::NotMember(_)
         | MemberError::Controller(_)
-        | MemberError::State { .. }) => ApiError::FailedPrecondition(e.to_string()),
+        | MemberError::State { .. }
+        | MemberError::NotCleared { .. }
+        | MemberError::BadForm { .. }) => ApiError::FailedPrecondition(e.to_string()),
         e @ MemberError::BadAddress => ApiError::InvalidArgument(e.to_string()),
         e => ApiError::Internal(e.to_string()),
     }
@@ -51,23 +56,25 @@ fn member_err(e: MemberError) -> ApiError {
 
 /// The member records, by a linearizable read. Records that cannot be read are logged.
 pub(crate) async fn read(st: &AppState) -> Result<Members, ApiError> {
-    let members = torngat_members::read(&st.store).await.map_err(member_err)?;
+    Ok(logged(
+        torngat_members::read(&st.store).await.map_err(member_err)?,
+    ))
+}
+
+/// `members`, its records that cannot be read logged.
+fn logged(members: Members) -> Members {
     let unreadable: Vec<_> = members.unreadable().collect();
     if !unreadable.is_empty() {
         tracing::error!(ids = ?unreadable,
             "member records cannot be read: no node's membership can be told");
     }
-    Ok(members)
+    members
 }
 
-/// The kind of `node`'s member record that is not removed, if it has one (an error when that
-/// cannot be told).
-pub(crate) async fn member_kind(
-    st: &AppState,
-    node: &Name,
-) -> Result<Option<MemberKind>, ApiError> {
-    Ok(read(st)
-        .await?
+/// The kind of `node`'s member record that is not removed in `members`, if it has one (an error
+/// when that cannot be told).
+pub(crate) fn member_kind(members: &Members, node: &Name) -> Result<Option<MemberKind>, ApiError> {
+    Ok(members
         .current(node)
         .map_err(member_err)?
         .map(|(_, _, r)| r.kind))
@@ -86,19 +93,102 @@ pub(crate) fn status(members: &Members, node: &Name) -> (Option<MemberStatus>, O
 /// each member record that is not removed, with its place in Raft's membership, how far it is
 /// behind the leader and when it last answered, from this controller's Raft metrics when it is
 /// the leader. Elsewhere the Raft fields are left out, and `raft_note` says why. Member
-/// certificates' expiry is not recorded by the controller, so it is not shown.
+/// certificates' expiry is not recorded by the controller, so it is not shown. After them, each
+/// removed record whose removal is not over (owner's decision Q53 b); every row has its removal's
+/// state and what its machine may still hold while it has one, and what its node reports of it
+/// ([`decorate`]). The records and the nodes are read in one view.
 pub(crate) async fn list(
     axum::extract::State(st): axum::extract::State<AppState>,
 ) -> Result<axum::Json<MemberList>, ApiError> {
-    let members = read(&st).await?;
-    Ok(axum::Json(health(
-        &members,
-        &st.store.group(),
-        st.store.id(),
-    )))
+    let nodes = torngat_store::Prefix::new("platform", ["nodes"])
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let raft = torngat_members::raft_prefix().map_err(|e| member_err(e.into()))?;
+    let (rows, _) = st.store.read_prefixes(&[raft, nodes]).await?;
+    // Each node's report, by name; a node record that does not decode has none to show (logged).
+    let reports: BTreeMap<Name, Option<MembershipReport>> = rows
+        .iter()
+        .filter(|(k, _)| k.as_str().starts_with("platform/nodes/"))
+        .filter_map(|(k, v)| match serde_json::from_slice::<Node>(&v.value) {
+            Ok(n) => Some((n.metadata.name, n.status.membership)),
+            Err(e) => {
+                tracing::warn!(key = %k.as_str(), error = %e,
+                    "a node record cannot be read: its report is not shown in the member list");
+                None
+            }
+        })
+        .collect();
+    let members = logged(Members::from_rows(rows));
+    let mut list = health(&members, &st.store.group(), st.store.id());
+    decorate(&mut list, &members, &reports, OffsetDateTime::now_utc());
+    Ok(axum::Json(list))
 }
 
-/// The member list of [`list`], from `members` and what replica `me`'s Raft says (`group`).
+/// Adds to `list` (from [`health`]) the removals of the member roles (owner's decision Q53 b):
+/// after the current records, each removed record whose removal is not over; on every row whose
+/// record is being removed, or removed, its removal's state, what its machine may still hold and
+/// why its state cannot be told for sure (a cleared mark that cannot be read); on every row, what
+/// its node reports of that membership (`reports`: each node's `status.membership` by name; a row
+/// whose node record is not there has none). A removal that is over is not listed.
+fn decorate(
+    list: &mut MemberList,
+    members: &Members,
+    reports: &BTreeMap<Name, Option<MembershipReport>>,
+    now: OffsetDateTime,
+) {
+    // Removed records are never in Raft's membership: as the leader sees them, not in it.
+    let not_in_raft = list.raft_note.is_none().then_some(RaftRole::NotInRaft);
+    let records: BTreeMap<_, _> = members.records().collect();
+    let removed = records.iter().filter(|(_, r)| !r.is_current());
+    let rows: Vec<MemberHealth> = std::mem::take(&mut list.members)
+        .into_iter()
+        .chain(removed.map(|(id, r)| MemberHealth {
+            raft_role: not_in_raft,
+            ..row(*id, r)
+        }))
+        .collect();
+    for mut m in rows {
+        let Some(r) = records.get(&m.id) else {
+            continue;
+        };
+        let report = reports.get(&r.node);
+        m.node_reports = report.map(|rep| MembershipReport::of_member(rep.as_ref(), m.id));
+        let report = report.and_then(Option::as_ref);
+        match torngat_members::removal::shown(members, m.id, r, report, now) {
+            Some(removal) => {
+                m.removal = Some(removal.state);
+                m.may_hold = removal.may_hold;
+                m.removal_error = removal.error;
+            }
+            // A removed record whose removal is over.
+            None if !r.is_current() => continue,
+            None => {}
+        }
+        list.members.extend([m]);
+    }
+}
+
+/// A member's row of the list, without what Raft says of it.
+fn row(id: torngat_store::NodeId, r: &torngat_members::Record) -> MemberHealth {
+    MemberHealth {
+        id,
+        node: r.node.clone(),
+        kind: r.kind,
+        state: r.state,
+        address: r.address,
+        since: r.since,
+        raft_role: None,
+        behind: None,
+        last_contact_ms: None,
+        keys_sent: r.keys_sent,
+        removal: None,
+        may_hold: Vec::new(),
+        removal_error: None,
+        node_reports: None,
+    }
+}
+
+/// The member list of [`list`], from `members` and what replica `me`'s Raft says (`group`): the
+/// records that are not removed.
 fn health(
     members: &Members,
     group: &torngat_store::GroupView,
@@ -118,18 +208,7 @@ fn health(
         .records()
         .filter(|(_, r)| r.is_current())
         .map(|(id, r)| {
-            let mut m = MemberHealth {
-                id,
-                node: r.node.clone(),
-                kind: r.kind,
-                state: r.state,
-                address: r.address,
-                since: r.since,
-                raft_role: None,
-                behind: None,
-                last_contact_ms: None,
-                keys_sent: r.keys_sent,
-            };
+            let mut m = row(id, r);
             if leads {
                 m.raft_role = Some(if id == me {
                     RaftRole::Leader
@@ -159,18 +238,35 @@ fn health(
     }
 }
 
+/// The removals of `node`'s member roles that are not over (`status.role_removals`), from
+/// `members` and the node's own report (`report`), at `now`.
+pub(crate) fn removals(
+    members: &Members,
+    node: &Name,
+    report: Option<&MembershipReport>,
+    now: OffsetDateTime,
+) -> Vec<RoleRemoval> {
+    members
+        .records()
+        .filter(|(_, r)| &r.node == node)
+        .filter_map(|(id, r)| torngat_members::removal::shown(members, id, r, report, now))
+        .collect()
+}
+
 /// The custom method on a member: `{node}:renew`.
 const RENEW: &str = ":renew";
 
 /// `POST /v1/platform/members/{node}:renew` (operator API, behind the administrator's token like
 /// every route): gives a standby controller a fresh copy of the store under a new member id. Its
 /// record is marked `removing` ([`torngat_members::renew`]); the reconciler takes it out of Raft,
-/// marks it `removed`, and, as the node still holds the role, makes it a new member; the node,
-/// told of a later membership of its cluster, wipes its copy and joins under the new id. Refused
-/// for a node that does not exist, is being removed, does not hold the role `standby-controller`,
-/// would not pass the checks of the role's grant now (so that the reconciler can make the new
-/// member: `torngat_members::admit::admissible`, with the reason; nothing written), has no current
-/// record, is a controller, or whose record is already being removed. The record as now written
+/// marks it `removed`; the node, told to leave, wipes its copy and reports it cleared, and, as it
+/// still holds the role, the reconciler then makes it a new member (role removal's gate), which it
+/// joins under the new id. Refused for a node that does not exist, is being removed, does not hold
+/// the role `standby-controller`, does not report its membership (a release that does not, or a
+/// report with a part this release does not know: it could never be made a member again), would
+/// not pass the checks of the role's grant now (so that the reconciler can make the new member:
+/// `torngat_members::admit::admissible`, with the reason; nothing written), has no current record,
+/// is a controller, or whose record is already being removed. The record as now written
 /// (`removing`).
 pub(crate) async fn renew(
     axum::extract::State(st): axum::extract::State<AppState>,
@@ -205,14 +301,31 @@ pub(crate) async fn renew(
     {
         return Err(member_err(MemberError::Controller(id)));
     }
-    joins(&st, &found, &members).await.map_err(|e| match e {
-        ApiError::InvalidArgument(m) | ApiError::FailedPrecondition(m) => {
-            ApiError::FailedPrecondition(format!(
-                "node {n} cannot be renewed: it could not be made a member again: {m}"
-            ))
+    // A node that does not report its membership (an earlier release), or reports a part this
+    // release does not know (a later one), could never pass the gate of the new member: refused
+    // now (owner's decision Q78 a), each with what to update.
+    let refused = match &found.status.membership {
+        None => Some("runs a release that does not report its membership: update it first"),
+        Some(m) if m.has_unknown_parts() => {
+            Some("runs a newer release than the controllers: update the controllers first")
         }
-        e => e,
-    })?;
+        Some(_) => None,
+    };
+    if let Some(why) = refused {
+        return Err(ApiError::FailedPrecondition(format!("node {n} {why}")));
+    }
+    // Otherwise not gated: the node necessarily holds the membership it renews. The new member
+    // the reconciler makes after it is (`follow_roles`).
+    joins(&st, &found, &members, Grant::SameMember)
+        .await
+        .map_err(|e| match e {
+            ApiError::InvalidArgument(m) | ApiError::FailedPrecondition(m) => {
+                ApiError::FailedPrecondition(format!(
+                    "node {n} cannot be renewed: it could not be made a member again: {m}"
+                ))
+            }
+            e => e,
+        })?;
     let (id, r) = torngat_members::renew(&st.store, &n, OffsetDateTime::now_utc())
         .await
         .map_err(|e| match e {
@@ -301,7 +414,10 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
                 spec: new.clone(),
                 ..old.clone()
             };
-            return joins(st, &candidate, &members).await.map(|_| ());
+            // The same record and id: not a new member, not gated.
+            return joins(st, &candidate, &members, Grant::SameMember)
+                .await
+                .map(|_| ());
         }
         if r.kind != kind {
             return Err(ApiError::FailedPrecondition(format!(
@@ -323,7 +439,9 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
         spec: new.clone(),
         ..old.clone()
     };
-    joins(st, &candidate, &members).await.map(|_| ())
+    joins(st, &candidate, &members, Grant::NewMember)
+        .await
+        .map(|_| ())
 }
 
 /// Whether voter `id` of `node` may be taken out of the voters now
@@ -359,9 +477,14 @@ fn removable_voter(st: &AppState, node: &Name, id: torngat_store::NodeId) -> Res
 /// for a node that holds the role. Checked before the node's record is written and again where its
 /// member record is made: an update that leaves the spec as it is writes nothing and checks nothing
 /// before.
-async fn joins(st: &AppState, node: &Node, members: &Members) -> Result<NewMember, ApiError> {
+async fn joins(
+    st: &AppState,
+    node: &Node,
+    members: &Members,
+    grant: Grant,
+) -> Result<NewMember, ApiError> {
     use torngat_members::admit::Refusal;
-    torngat_members::admit::admissible(&st.store, node, members)
+    torngat_members::admit::admissible(&st.store, node, members, grant)
         .await
         .map_err(|e| match e {
             Refusal::Invalid(m) => ApiError::InvalidArgument(m),
@@ -551,7 +674,7 @@ pub(crate) async fn follow_roles(
                 let Some(n) = live else {
                     return Ok(members);
                 };
-                let new = joins(st, n, &members)
+                let new = joins(st, n, &members, Grant::NewMember)
                     .await
                     .map_err(|e| stored_without_member(node, e))?;
                 match torngat_members::create(&st.store, &new, now).await {
@@ -560,6 +683,11 @@ pub(crate) async fn follow_roles(
                             "member record made (adding)");
                     }
                     Err(MemberError::AlreadyMember { .. }) => {}
+                    // The member gate's first half, in `create`'s own view (`BadForm`: one of the
+                    // node's cleared marks that cannot be read; an unreadable counter is `Format`).
+                    Err(e @ (MemberError::NotCleared { .. } | MemberError::BadForm { .. })) => {
+                        return Err(stored_without_member(node, member_err(e)));
+                    }
                     Err(e) => return Err(member_err(e)),
                 }
             }
@@ -763,7 +891,7 @@ mod tests {
             serde_json::json!({
                 "metadata": {"name": "n2", "scope": {"kind": "platform"}},
                 "spec": {"roles": ["controller"], "peer_address": "10.0.0.5:7445"},
-                "status": {"phase": "active"},
+                "status": {"phase": "active", "membership": {}},
             }),
         )
         .await;
@@ -797,13 +925,21 @@ mod tests {
             matches!(&e, ApiError::FailedPrecondition(m) if m.contains("send the same update again")),
             "{e:?}"
         );
-        // The reconciler ends it; the same update again makes the controller's record.
+        // The reconciler ends it, its node clears it and holds nothing (role removal's gate: the
+        // leader's mark, the node's report); the same update again makes the controller's record.
         torngat_members::set_state(
             &store,
             old,
             &[MemberState::Removing],
             MemberState::Removed,
             now,
+        )
+        .await
+        .unwrap();
+        torngat_members::cleared::mark(
+            &store,
+            old,
+            &torngat_members::cleared::Mark::new(torngat_members::cleared::How::Reported, now),
         )
         .await
         .unwrap();

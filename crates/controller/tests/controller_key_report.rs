@@ -37,8 +37,8 @@ fn ident(c: char) -> bool {
 }
 
 /// The code without its comment lines and without its test modules: each `mod` item under a
-/// `#[cfg(...)]` that names `test` (`mod tests;`, or `mod tests { ... }` to its matching brace).
-/// Other items under such an attribute (a test helper) stay scanned.
+/// `#[cfg(...)]` that names `test` (`mod tests;`, or `mod tests { ... }` to its matching brace;
+/// `pub` or `pub(crate)` too). Other items under such an attribute (a test helper) stay scanned.
 fn code(text: &str) -> String {
     let text = text
         .lines()
@@ -51,7 +51,9 @@ fn code(text: &str) -> String {
         let attr_end = rest[at..].find(")]").map_or(rest.len(), |e| at + e + 2);
         let item = rest[attr_end..].trim_start();
         let module = rest[at..attr_end].contains("test")
-            && (item.starts_with("mod ") || item.starts_with("pub mod "));
+            && ["mod ", "pub mod ", "pub(crate) mod "]
+                .iter()
+                .any(|m| item.starts_with(m));
         if !module {
             kept.extend([&rest[..attr_end]]);
             rest = &rest[attr_end..];
@@ -120,6 +122,34 @@ fn fields_named(code: &str) -> Vec<String> {
     found
 }
 
+/// Whether `parent` (a module's source) declares its file module `name` only under a
+/// `#[cfg(...)]` that names `test`: `mod name;` is in its text, and not in what [`code`] keeps.
+fn declared_for_tests(parent: &str, name: &str) -> bool {
+    let declares = |text: &str| {
+        text.lines()
+            .any(|l| l.trim_end().ends_with(&format!("mod {name};")))
+    };
+    declares(parent) && !declares(&code(parent))
+}
+
+/// Whether the file `f` is a test module's own file: its parent module (`mod.rs`, `lib.rs` or
+/// `main.rs` beside it, or the file named as its directory) declares it for tests only.
+fn test_module_file(f: &Path) -> bool {
+    let (Some(dir), Some(name)) = (f.parent(), f.file_stem()) else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    [
+        dir.join("mod.rs"),
+        dir.join("lib.rs"),
+        dir.join("main.rs"),
+        dir.with_extension("rs"),
+    ]
+    .iter()
+    .filter_map(|p| std::fs::read_to_string(p).ok())
+    .any(|text| declared_for_tests(&text, &name))
+}
+
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
@@ -186,4 +216,119 @@ fn the_scan_finds_fields_not_paths() {
                fn after() { s.controller_keys }\n\
                #[cfg(all(test, feature = \"x\"))]\nmod tests { fn t() { s.controller_keys } }";
     assert_eq!(fields_named(&code(src)), ["decide", "after"]);
+    // A test module visible to the crate (`pub(crate) mod tests`) is cut too.
+    let src = "fn decide() { node.status.controller_keys }\n\
+               #[cfg(test)]\npub(crate) mod tests { fn t() { s.controller_keys } }";
+    assert_eq!(fields_named(&code(src)), ["decide"]);
+    // A file module is test code only when its parent declares it for tests: a `tests.rs`
+    // declared plainly is scanned.
+    assert!(declared_for_tests(
+        "fn a() {}\n#[cfg(test)]\nmod tests;\n",
+        "tests"
+    ));
+    assert!(declared_for_tests(
+        "#[cfg(test)]\npub(crate) mod tests;",
+        "tests"
+    ));
+    assert!(!declared_for_tests("pub mod tests;\nfn a() {}", "tests"));
+    assert!(!declared_for_tests(
+        "#[cfg(test)]\nfn helper() {}\nmod tests;",
+        "tests"
+    ));
+    assert!(!declared_for_tests("#[cfg(test)]\nmod tests;", "other"));
+}
+
+/// The items where the membership report's field (`NodeStatus.membership`, RR-2, #240) is named
+/// after a dot (role removal, RR-3, spec row 3).
+const MEMBERSHIP_READERS: [(&str, &str); 7] = [
+    // The member gate's second half.
+    ("crates/members/src/admit.rs", "gate"),
+    // The leader's removal pass.
+    ("crates/controller/src/removals.rs", "members_once"),
+    // The decoding of the report: it passes the field on, validated with the rest.
+    ("crates/controller/src/service.rs", "split"),
+    // What the API shows (`status.role_removals`, the member list's `node_reports`): display.
+    ("crates/apiserver/src/handlers.rs", "with_server_status"),
+    ("crates/apiserver/src/members.rs", "list"),
+    // The renewal's pre-check refuses a node that sends no report, or one with an unknown part
+    // (owner's decision Q78 a): only whether there is a report it can read.
+    ("crates/apiserver/src/members.rs", "renew"),
+    // openraft's stored membership in a snapshot's head, not the node's report.
+    ("crates/peer/src/wire.rs", "decode_head"),
+];
+
+/// The name of the `fn` or `struct` that holds each `.<name>` (a word after a dot, not a method
+/// call: `.membership()` is not the field).
+fn fields_read(code: &str, name: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (at, _) in code.match_indices(&format!(".{name}")) {
+        let before = &code[..at];
+        let after = &code[at + 1 + name.len()..];
+        if after.chars().next().is_some_and(|c| ident(c) || c == '(') {
+            continue;
+        }
+        let item = ["fn ", "struct "]
+            .iter()
+            .filter_map(|k| before.rfind(k).map(|i| i + k.len()))
+            .max()
+            .map(|i| {
+                before[i..]
+                    .chars()
+                    .take_while(|c| ident(*c))
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        found.extend([item]);
+    }
+    found
+}
+
+/// What a node reports of its membership is read only by the member gate and the leader's removal
+/// pass, besides its decoding and what the API shows (spec row 3, M13). Skipped: the node's agent
+/// (`crates/agent`, which sends the report), the report's builder in the daemon
+/// (`crates/torngatd/src/agent_side.rs`), the CLI (it prints answers), `api/` (where the field is
+/// defined, outside `crates/`), and test code: test modules, `tests/` directories, and a file
+/// whose parent declares it only for tests (as `crates/torngatd/src/reset/tests.rs`, whose
+/// harness stands in for the agent; a `tests.rs` declared plainly is scanned). The rest of
+/// `crates/torngatd` is scanned. A scan of the source for the field after a dot, not a proof, as
+/// the one above.
+#[test]
+fn the_membership_report_is_read_only_by_the_removal_pass_and_the_gate() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    rust_files(&root.join("crates"), &mut files);
+    let mut seen = Vec::new();
+    for f in files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let skipped = [
+            "crates/agent/",
+            "crates/cli/",
+            "crates/torngatd/src/agent_side.rs",
+        ];
+        // `rust_files` already leaves out every `tests/` directory.
+        if skipped.iter().any(|s| rel.starts_with(s)) || test_module_file(&f) {
+            continue;
+        }
+        for item in fields_read(&code(&std::fs::read_to_string(&f).unwrap()), "membership") {
+            assert!(
+                MEMBERSHIP_READERS.contains(&(rel.as_str(), item.as_str())),
+                "{rel}: `{item}` reads the node's membership report"
+            );
+            seen.extend([(rel.clone(), item)]);
+        }
+    }
+    for (file, item) in MEMBERSHIP_READERS {
+        assert!(
+            seen.iter().any(|(f, i)| f == file && i == item),
+            "{file}: {item} not seen: {seen:?}"
+        );
+    }
+    // The matcher: a field after a dot, not a method of that name nor a longer word.
+    let src = "fn gate() { node.status.membership.as_ref() }\n\
+               fn other() { m.membership(); m.membership_config; membership::run() }";
+    assert_eq!(fields_read(src, "membership"), ["gate"]);
 }

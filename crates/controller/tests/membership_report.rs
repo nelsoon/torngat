@@ -1,8 +1,9 @@
 //! What a node reports of its membership of the store (`status.membership`, RR-2, #240) over
 //! `Register`: the agent sends it in its first registration and again at once when the daemon
 //! changes it, not at the next look of its status (60 s); the controller stores it with the node,
-//! validated with the rest of the status, and decides nothing from it yet. A test program of its
-//! own: the report is a global of the agent's process, which another test's sessions would send.
+//! validated with the rest of the status, and the leader's removal pass reads it from there only
+//! (RR-3). A test program of its own: the report is a global of the agent's process, which another
+//! test's sessions would send.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -146,5 +147,127 @@ async fn a_report_with_an_unknown_part_is_stored_as_such() {
     let got = stored(&e, "n1").await.expect("a membership stored");
     assert!(got.has_unknown_parts(), "{got:?}");
     assert_eq!((got.held, got.cleared, got.clearing), (None, None, None));
+    e.store.shutdown().await.unwrap();
+}
+
+/// Registers `status` (a node status as JSON) for the node of `cfg`, as its agent does.
+async fn register(cfg: &AgentConfig, status: serde_json::Value) {
+    let mut c = torngat_agent::connect(cfg).await.unwrap();
+    c.register(torngat_proto::v1::RegisterRequest {
+        api_version: torngat_proto::API_VERSION.into(),
+        node_status_json: serde_json::to_vec(&status).unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+}
+
+/// RR-3 (#240, spec row 3): a node's report is read only from its own node record, where
+/// `Register` stored it, and ends only its own removals' wait. Node n1 reports a membership
+/// cleared at n2's removed member's id, in this cluster: the leader's pass writes nothing for n2's
+/// record. n2's own report of it, once registered, ends it (`reported`); the mark names no
+/// administrator; a later report of a part this release does not know is not read as cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn register_cannot_clear_another_node_s_record() {
+    use torngat_api::node::MemberState::{Adding, Removed, Removing};
+    use torngat_members::cleared::How;
+    let e = common::env_with(Vec::new(), false, false).await;
+    let uid = torngat_store::ClusterUid::from_bytes([0x42; 16]);
+    let now = time::OffsetDateTime::now_utc();
+    let member = |node: &str| torngat_members::NewMember {
+        node: n(node),
+        kind: torngat_api::node::MemberKind::NonVoting,
+        address: Some("192.0.2.7:7445".parse().unwrap()),
+        spki_sha256: "cd".repeat(32),
+    };
+    torngat_members::init_first(&e.store, member("c0"), now)
+        .await
+        .unwrap();
+    let cfg1 = node_cfg(&e, "n1", "active").await;
+    let cfg2 = node_cfg(&e, "n2", "active").await;
+    let removed = |node: &'static str| {
+        let (store, new) = (e.store.clone(), member(node));
+        async move {
+            let id = torngat_members::create(&store, &new, now).await.unwrap();
+            // It got a peer certificate once: only a report of it cleared ends its wait.
+            torngat_members::pin(&store, id, &"ab".repeat(32))
+                .await
+                .unwrap();
+            for (from, to) in [(Adding, Removing), (Removing, Removed)] {
+                torngat_members::set_state(&store, id, &[from], to, now)
+                    .await
+                    .unwrap();
+            }
+            id
+        }
+    };
+    let gone = removed("n2").await;
+    let cleared = |id: u64| serde_json::json!({"membership": {"cleared": {"cluster_uid": uid.to_string(), "id": id}}});
+    register(&cfg1, cleared(gone)).await;
+    register(&cfg2, serde_json::json!({"membership": {}})).await;
+    let pass = || torngat_controller::removals::members_once(&e.store, Some(&uid), now);
+    assert_eq!(pass().await.unwrap(), Vec::new());
+    let m = torngat_members::read(&e.store).await.unwrap();
+    assert_eq!(m.cleared(gone).unwrap(), None);
+    // n2's own report.
+    register(&cfg2, cleared(gone)).await;
+    assert_eq!(pass().await.unwrap(), vec![(gone, How::Reported)]);
+    let m = torngat_members::read(&e.store).await.unwrap();
+    let mark = m.cleared(gone).unwrap().unwrap();
+    assert_eq!((mark.how, mark.by), (How::Reported, None));
+    // Again: nothing more is written.
+    assert_eq!(pass().await.unwrap(), Vec::new());
+    // A later removal of n2, reported cleared beside a part this release does not know (a later
+    // release's report, as stored): not cleared (owner's decision Q66 a).
+    let again = removed("n2").await;
+    let mut flagged = cleared(again);
+    flagged["membership"]["retired"] = serde_json::json!({});
+    register(&cfg2, flagged).await;
+    assert_eq!(pass().await.unwrap(), Vec::new());
+    register(&cfg2, cleared(again)).await;
+    assert_eq!(pass().await.unwrap(), vec![(again, How::Reported)]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// The controller's scheduler runs the removal pass in its rounds (role removal, M1): a removed
+/// record that never got a peer key is marked `never_joined` by itself once its node registers a
+/// report that holds nothing (this controller is given no cluster uid, so only that rule applies).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_scheduler_s_rounds_run_the_removal_pass() {
+    use torngat_api::node::MemberState::{Adding, Removed, Removing};
+    let e = env(Vec::new(), false).await;
+    let now = time::OffsetDateTime::now_utc();
+    let member = |node: &str| torngat_members::NewMember {
+        node: n(node),
+        kind: torngat_api::node::MemberKind::NonVoting,
+        address: Some("192.0.2.7:7445".parse().unwrap()),
+        spki_sha256: "cd".repeat(32),
+    };
+    torngat_members::init_first(&e.store, member("c0"), now)
+        .await
+        .unwrap();
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let id = torngat_members::create(&e.store, &member("n1"), now)
+        .await
+        .unwrap();
+    for (from, to) in [(Adding, Removing), (Removing, Removed)] {
+        torngat_members::set_state(&e.store, id, &[from], to, now)
+            .await
+            .unwrap();
+    }
+    register(&cfg, serde_json::json!({"membership": {}})).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let m = torngat_members::read(&e.store).await.unwrap();
+        if let Some(mark) = m.cleared(id).unwrap() {
+            assert_eq!(
+                (mark.how, mark.by),
+                (torngat_members::cleared::How::NeverJoined, None)
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no mark written");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     e.store.shutdown().await.unwrap();
 }

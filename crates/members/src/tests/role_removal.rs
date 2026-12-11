@@ -583,16 +583,27 @@ fn reading(m: &Members) -> String {
 /// decodes it goes through: the controller's, the peer transport's roster, a controller's start,
 /// the recovery's meeting, `restore` and `recover-store`): the marks are read apart, and a mark
 /// that does not decode is not a record that does not decode.
+///
+/// One exception since role removal's restore marks (RR-3): a restore writes a mark for every
+/// record of the backup that has none, so it refuses a backup holding a mark it cannot read, before
+/// it writes anything (`restorable`); readable marks change nothing of it.
 #[test]
 fn marks_change_no_reading_of_the_members() {
     let (members, others) = rows_with_marks();
+    let unreadable = cleared::mark_key(3).unwrap();
+    let readable = others.iter().filter(|(k, _)| *k != unreadable).cloned();
     let without = Members::from_rows(members.clone());
-    let with = Members::from_rows(members.into_iter().chain(others));
+    let with = Members::from_rows(members.iter().cloned().chain(readable));
     assert_eq!(reading(&with), reading(&without));
-    assert!(with.unreadable().next().is_none());
     assert!(with.restorable(&name("c1")).is_ok());
-    assert_eq!(with.cleared(2).unwrap(), Some(&mark_of(How::Reported, 2)));
-    assert!(with.cleared(3).is_err());
+    let all = Members::from_rows(members.into_iter().chain(others));
+    assert!(all.unreadable().next().is_none());
+    assert!(matches!(
+        all.restorable(&name("c1")),
+        Err(MemberError::BadForm { key, .. }) if key == unreadable.as_str()
+    ));
+    assert_eq!(all.cleared(2).unwrap(), Some(&mark_of(How::Reported, 2)));
+    assert!(all.cleared(3).is_err());
     assert_eq!(without.cleared(2).unwrap(), None);
 }
 
@@ -650,7 +661,35 @@ async fn a_store_with_marks_recovers_and_restores() {
     );
     old.shutdown().await.unwrap();
 
-    // A restore of the backup, the removal record with it.
+    // A restore of the backup, the removal record with it. Since role removal's restore marks
+    // (RR-3), a backup holding a mark that cannot be read is refused before anything is written;
+    // without it, the readable mark is kept byte for byte.
+    let restore_into = |s: Store| async move {
+        let r = restore(
+            &s,
+            &name("c1"),
+            &"ef".repeat(32),
+            &"9a".repeat(32),
+            None,
+            &BTreeSet::new(),
+            at(6),
+        )
+        .await;
+        (s, r)
+    };
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    write_backup(&s, &backup).await;
+    let (s, refused) = restore_into(s).await;
+    assert!(
+        matches!(&refused, Err(MemberError::BadForm { key, .. }) if key == marks[1].as_str()),
+        "{refused:?}"
+    );
+    assert_eq!(raft_values(&s).await, backup, "nothing written");
+    s.shutdown().await.unwrap();
+    let mut backup = backup;
+    backup.remove(marks[1].as_str());
+    let marks = &marks[..1];
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
     write_backup(&s, &backup).await;
@@ -661,19 +700,10 @@ async fn a_store_with_marks_recovers_and_restores() {
     )
     .await
     .unwrap();
-    let restored = restore(
-        &s,
-        &name("c1"),
-        &"ef".repeat(32),
-        &"9a".repeat(32),
-        None,
-        &BTreeSet::new(),
-        at(6),
-    )
-    .await
-    .unwrap();
+    let (s, restored) = restore_into(s).await;
+    let restored = restored.unwrap();
     let after = raft_values(&s).await;
-    for k in &marks {
+    for k in marks {
         assert_eq!(after[k.as_str()], backup[k.as_str()], "{k}");
     }
     let m = read(&s).await.unwrap();

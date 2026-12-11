@@ -300,7 +300,8 @@ update the controllers (see [Updates and changes](changes.md#standbys-answer-the
 Taking the role away removes it: the controller takes the member out of the store's group (also when the node is
 off or unreachable), its membership becomes `removed` and stays so, and the node, when it hears of it, stops its copy,
 deletes it, its member certificate and its member key, and restarts `torngatd` once, as a plain node. Its connections to the other members are
-refused from then on. Giving it the role again makes it a new member, with a new number.
+refused from then on. Giving it the role again makes it a new member, with a new number, once the node has
+reported its old copy cleared (see [A removal waits for its node](#a-removal-waits-for-its-node)).
 
 ### Network
 
@@ -340,7 +341,7 @@ ID  NODE  KIND        STATE  PEER ADDRESS   RAFT     BEHIND  LAST CONTACT
 
 | Column | Meaning |
 |---|---|
-| `ID`, `NODE`, `KIND`, `STATE`, `PEER ADDRESS` | its membership, as in `status.member` (removed members are not listed) |
+| `ID`, `NODE`, `KIND`, `STATE`, `PEER ADDRESS` | its membership, as in `status.member`; a `removed` membership is listed only while its removal waits for its node (see [A removal waits for its node](#a-removal-waits-for-its-node)) |
 | `RAFT` | `leader`, `voter`, `learner` (a standby that receives the store), or `not in raft` (being added, or taken out) |
 | `BEHIND` | how many changes of the store it has not confirmed yet: the leader's last change minus the last one the member confirmed |
 | `LAST CONTACT` | how long ago it last answered the leader (`-`: not since the leader took over) |
@@ -374,6 +375,45 @@ and what the restored cluster tells them is refused. The restore keeps the role 
 (`--keep-standby`), and the restored controller makes each a member again with a new number; it prints them all:
 [clear the copy](#clear-a-standbys-copy) of each kept one, and it joins the restored cluster.
 
+### A removal waits for its node
+
+When a membership ends (the role taken away, a renewal, a restore), the controller's own part is quick: the member
+is taken out of the store's group and its membership becomes `removed`. The node then has to empty what it holds of
+it (its copy of the store, its member keys and, for a controller, the cluster CA's key and the platform key) and say
+so: it reports, in `status.membership`, the membership it holds, one it is still clearing (with why), or one it
+cleared. The controller that leads takes the node's word for its own node only, and once the node reports that
+membership (or a later one of the same cluster) cleared, with nothing else held, it records the removal as over. A
+membership whose node never made a member key for it (it never joined) is over once the node reports holding
+nothing.
+
+Until then:
+
+- The node is not made a member again: giving the role back is refused (`node ... was member N of the store,
+  removed since ..., and has not reported that membership cleared`), and a renewal or a kept standby waits. A node
+  is made a member only once every ended membership of it is over and it reports that it holds no membership
+  (`torngat node set-roles` says which: no report, one held, one still clearing, or a part this release does not
+  know).
+- The node cannot be removed ([Remove a node](#remove-a-node)).
+- `torngat member list` lists the membership after the current ones, with a line under the table: how long it has
+  waited (`in progress`, then `failed` once it waits longer than ten minutes; `failed` still ends by itself when the node
+  reports), what the node reports, and what its machine may still hold. `torngat node get <node>` shows the same
+  in `status.role_removals`. Neither is stored: both are worked out at each read.
+
+A node that reports no membership at all runs an earlier release, or could not read its `node.json` (its log says
+so): update it. A node that reports holding nothing has not reported that membership cleared: it does not end the
+wait (a membership that ended under an earlier release is such a one, see
+[changes](changes.md#a-node-is-made-a-member-again-only-once-it-cleared-its-old-membership)).
+
+If a node never reports its removal cleared (it is off, or its copy cannot be wiped), there is no command on the
+controller's side yet to end the wait: run [`torngatd member reset`](#clear-a-standbys-copy) on the node, which
+clears what it holds, and the node then reports it (except for a membership that ended before this release, which
+the node can never report cleared: see
+[changes](changes.md#a-node-is-made-a-member-again-only-once-it-cleared-its-old-membership)). A node that is gone for good keeps its removal waiting until a
+later release adds a way to end the wait from the controller.
+
+Remove controllers' memberships before you count on a node being clear: a controller's machine may still hold the
+cluster CA's key and the platform key until it reports its membership cleared.
+
 ### Give a standby a fresh copy
 
 To give a standby a fresh copy of the store inside the cluster (its copy is lost, damaged, or you want it started
@@ -384,11 +424,13 @@ torngat member renew n2
 torngat member list          # its old number goes, a new one comes, then `ready`
 ```
 
-Its membership ends (`removing`, then `removed`), and, as the node still has the role `standby-controller`, the
-controller makes it a member again under a new number, with the same checks as when the role is given (the node active,
-enrolled, a peer address). The node wipes its copy, restarts `torngatd` once (its instances keep running), and receives
-a whole new copy, then every change. Refused for a node without the role, for a controller, while its membership is
-already being removed (wait for it), and for a node that could not be made a member again now (not active, not
+Its membership ends (`removing`, then `removed`); the node wipes its copy, restarts `torngatd` once (its instances
+keep running) and reports its copy cleared; then, as the node still has the role `standby-controller`, the controller
+makes it a member again under a new number, with the same checks as when the role is given (the node active,
+enrolled, a peer address, its old membership over: see [A removal waits for its node](#a-removal-waits-for-its-node)),
+and the node receives a whole new copy, then every change. A renewal of a node that is off waits until it is back. Refused for a node without the role, for a controller, while its membership is
+already being removed (wait for it), for a node that does not report its membership (an earlier release: update
+it first) or runs a newer release than the controllers (update them first), and for a node that could not be made a member again now (not active, not
 enrolled, a key in a file while the cluster requires TPMs, no peer address): the message says why, and nothing changes.
 Other changes of the node work during a renewal (its target host version, its other roles), except giving the role
 `standby-controller` back after it was taken away: that is refused while the old membership is still being removed. If the node stops passing those
@@ -416,7 +458,8 @@ touched: the node's identity and key, its instances, volumes and pools stay as t
 the admin token files that an earlier version wrote, if there are any (`admin-token`, `admin-token.new`): on a node
 that is not the controller they would be a live credential of a cluster that still takes that token. It is refused
 while `torngatd` runs, and when there is nothing to clear.
-Nothing can run it from another machine.
+Nothing can run it from another machine. Once `torngatd` starts again, the node reports the membership it cleared,
+which ends a removal that waited for it ([A removal waits for its node](#a-removal-waits-for-its-node)).
 
 On a controller of a cluster that a restore replaced (a former voter, or the old first controller), it shows the
 cluster and member number it clears and asks you to type `yes`: on a controller that still serves its cluster, the
@@ -731,6 +774,10 @@ node whose `node.json` has no controller address (the first controller), give `-
 After a restore of the cluster, every controller member's membership has ended and its role `controller` was taken
 away: clear each such node with `torngatd member reset`, then give it the role again if it should be a controller.
 
+Giving the role `controller` (or `standby-controller`) back to a node whose earlier membership is still being
+removed is refused until the node has reported that membership cleared, so that its old copy and keys are gone
+before it is made a member again (see [A removal waits for its node](#a-removal-waits-for-its-node)).
+
 ## Target host version
 
 An administrator can record, for each node, the version of the host operating system image it is meant to run. The
@@ -848,7 +895,8 @@ DELETE /v1/platform/nodes/<name>
 - Refused for the node the controller runs on.
 - Refused while anything is on the node: storage pools, instances (also one that is `deleting`: it goes once this node has
   stopped it), host networks, an image it is importing, or a membership of the controllers' store that is not
-  `removed` ([Standby controllers](#standby-controllers)). Move or
+  `removed` ([Standby controllers](#standby-controllers)), or a removed membership that still waits for the node to
+  report it cleared ([A removal waits for its node](#a-removal-waits-for-its-node)). Move or
   delete them first; the message says what is left.
 - Then it is decommissioned (nothing more is placed there) and checked again; if something was placed on it in
   between, it is put back as it was and the removal is refused. Then its identity goes (it can no longer connect to
