@@ -75,20 +75,34 @@ pub(crate) fn path(data: &Path) -> PathBuf {
     data.join(member::MEMBER_DIR).join(FILE)
 }
 
-/// A refusal to empty the directory: no evidence that its membership ended.
+/// A refusal to empty the directory: no evidence that its membership ended. `torngatd` ends with
+/// [`crate::EXIT_NO_EVIDENCE`] on it.
 #[derive(Debug)]
-pub(crate) struct NoEvidence(NodeId);
+pub(crate) enum NoEvidence {
+    /// The copy of member `.0` records no end.
+    Copy(NodeId),
+    /// A store with something in it, at `.0`, and no copy.
+    Store(PathBuf),
+}
 
 impl std::fmt::Display for NoEvidence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "member {}: this controller program has no evidence of its own that its membership \
-             ended (its record removed on its copy of the store, the leader refusing it as \
-             removed, or its `left` to a controller recovered alone): nothing is wiped. If the \
-             membership is over for good, `torngatd member reset` clears it",
-            self.0
-        )
+        match self {
+            Self::Copy(id) => write!(
+                f,
+                "member {id}: this controller program has no evidence of its own that its \
+                 membership ended (its record removed on its copy of the store, the leader \
+                 refusing it as removed, or its `left` to a controller recovered alone): nothing \
+                 is wiped. If the membership is over for good, `torngatd member reset` clears it"
+            ),
+            Self::Store(store) => write!(
+                f,
+                "{}: a store, and no copy of its membership: this controller program has no \
+                 evidence that its membership ended, nothing is wiped. If the membership is over \
+                 for good, `torngatd member reset` clears it",
+                store.display()
+            ),
+        }
     }
 }
 
@@ -251,7 +265,7 @@ pub(crate) fn ended(data: &Path, id: NodeId) -> bool {
 /// anything in it (a copy lost while a store stays is no evidence: refused).
 pub(crate) fn wipe_allowed(data: &Path) -> Res<()> {
     match Kept::read(data)? {
-        Some(k) if k.ended.is_none() => Err(Box::new(NoEvidence(k.member.id))),
+        Some(k) if k.ended.is_none() => Err(Box::new(NoEvidence::Copy(k.member.id))),
         Some(_) => Ok(()),
         None => {
             let store = member::store_dir(data);
@@ -263,13 +277,7 @@ pub(crate) fn wipe_allowed(data: &Path) -> Res<()> {
             if empty {
                 return Ok(());
             }
-            Err(format!(
-                "{}: a store, and no copy of its membership: this controller program has no \
-                 evidence that its membership ended, nothing is wiped. If the membership is \
-                 over for good, `torngatd member reset` clears it",
-                store.display()
-            )
-            .into())
+            Err(Box::new(NoEvidence::Store(store)))
         }
     }
 }

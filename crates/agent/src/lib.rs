@@ -1645,9 +1645,9 @@ async fn report(
 }
 
 /// Keeps the controller's copy of the node's status current, from what the session registered
-/// (`last`): the host status at once and every [`HOST_EVERY`]; the inventory at once (the session
-/// registers without asking the disks, which can take a while), then every [`INVENTORY_EVERY`].
-/// Only a status that changed is sent.
+/// (`last`): the host status at once and every [`HOST_EVERY`], and as soon as the membership
+/// changes; the inventory at once (the session registers without asking the disks, which can take
+/// a while), then every [`INVENTORY_EVERY`]. Only a status that changed is sent.
 async fn refresh_inventory(
     mut client: ControlClient<Channel>,
     mut last: torngat_api::node::NodeStatus,
@@ -1666,16 +1666,19 @@ async fn refresh_inventory(
         let keys = inventory::controller_keys();
         let runs = inventory::runs_controller();
         let refusal = inventory::controller_refusal().map(str::to_owned);
+        let membership = inventory::membership();
         if host != last.host
             || keys != last.controller_keys
             || runs != last.runs_controller
             || refusal != last.controller_refusal
+            || membership != last.membership
         {
             let now = torngat_api::node::NodeStatus {
                 host: host.clone(),
                 controller_keys: keys,
                 runs_controller: runs,
                 controller_refusal: refusal,
+                membership,
                 ..last.clone()
             };
             report(&mut client, &mut last, now, &kept).await;
@@ -1693,7 +1696,11 @@ async fn refresh_inventory(
         kept.0
             .looks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        tokio::time::sleep(HOST_EVERY).await;
+        // The membership is sent at once when it changes (`inventory::set_membership`).
+        tokio::select! {
+            () = tokio::time::sleep(HOST_EVERY) => {}
+            () = inventory::changed() => {}
+        }
     }
 }
 
