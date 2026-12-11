@@ -250,7 +250,10 @@ fn remove_pair(data: &Path, role: torngat_pki::ServerRole, files: [&str; 2]) -> 
 
 /// A member certificate's key at `path` (PEM: the controller certificate's, the API's): read, or
 /// made and written (0600) once, through a temp file synced and renamed, so that a crash leaves
-/// either no key or a whole one, never a part that no later start could read.
+/// either no key or a whole one, never a part that no later start could read (a temp file left
+/// by a cut write is replaced). One task makes each path's key (the promotion's for the
+/// controller's, the API task's for the API's): a second writer of the same path would replace
+/// the key silently, and a certificate issued for the first would no longer match it.
 pub(crate) fn key(path: &Path) -> Res<Zeroizing<String>> {
     match std::fs::read_to_string(path) {
         Ok(pem) => {
@@ -339,6 +342,30 @@ mod tests {
         assert_eq!(a, b);
         let spki = |pem: &str| torngat_pki::ca::csr_spki_sha256(&csr(pem).unwrap()).unwrap();
         assert_eq!(spki(&a), spki(&b));
+    }
+
+    /// A write of a member certificate's key cut short leaves its temp file (`<key>.tmp`, possibly
+    /// half written), never a partial key: the next start makes a whole key, readable, 0600, and
+    /// leaves no temp file. For the controller certificate's key and the API's.
+    #[test]
+    fn a_key_write_cut_short_leaves_no_partial_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for name in [CERT_KEY, crate::standby_api::KEY] {
+            let path = dir.path().join(name);
+            let tmp = dir.path().join(format!("{name}.tmp"));
+            std::fs::write(&tmp, "-----BEGIN PRIVATE KEY-----\nMIGH").unwrap();
+            let pem = key(&path).unwrap();
+            torngat_pki::ca::parse_node_key(&pem).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), *pem, "{name}");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name}");
+            assert!(
+                !tmp.exists(),
+                "{name}: the temp file of a cut write is left"
+            );
+            assert_eq!(key(&path).unwrap(), pem, "{name}: made again");
+        }
     }
 
     /// Once it signs its own certificates, a controller removes the controller certificate and key

@@ -325,11 +325,14 @@ fn a_member_that_leaves_removes_its_api_key() {
     }
 }
 
-/// Nothing of the API certificate crosses the local protocol (#144 8c): neither its messages and
-/// frames (`crates/local`) nor the agent's side name the API certificate, its files, its key or
-/// its call (a scan of their source, as `the_agent_side_names_nothing_of_the_controller` is).
+/// Nothing of the API certificate crosses the local protocol (#144 8c): its number stays 2, and
+/// neither its messages and frames (`crates/local`) nor the agent's side name the API
+/// certificate, its files, its key or its call (a scan of their source, as
+/// `the_agent_side_names_nothing_of_the_controller` is).
 #[test]
 fn nothing_of_the_api_certificate_crosses_the_local_protocol() {
+    // Its number is unchanged: nothing was added to it for the API certificate.
+    assert_eq!(torngat_local::PROTOCOL, 2);
     let sources = [
         ("agent_side.rs", include_str!("../agent_side.rs")),
         (
