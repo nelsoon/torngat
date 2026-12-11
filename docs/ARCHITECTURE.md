@@ -282,6 +282,19 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   it held the lead, `Current::lost_since` the session's opening; looked at every 500 ms; a close by
   the node after that is reported the same). The session's channels to the node are dropped
   before the close frame, which is given 1 s.
+- A member that does not run the controller's services (a standby, a controller member before it
+  holds the keys; #144 8c, `crates/torngatd/src/standby_api.rs`) serves the same router on the
+  same two listeners, with `AppState.runs` = `Runs::NoServices`: `routes::place_on` takes
+  `Leading::Me` for no leader known and `auth::key_check_on` always checks the key from its copy,
+  so it answers the version and sends on or answers `503`, whatever its replica takes itself for;
+  its consoles and backup refuse, it has no uploads, and its `current` is never recorded. Its
+  certificate (`api.torngat`) is the leader's, for a key it makes (`member/api.key`), asked on its
+  peer connection once its store knows a voter (`Cluster.IssueApiCertificate`,
+  `crates/peer/src/api_cert.rs`; the leader's checks in `member_certs::issue_api`), written to
+  `member/api.pem`, renewed at two thirds of its life. Its listeners open once it holds one and are
+  opened again every 30 s after a failure: they never stop the store. It never reports that it runs
+  the services. Under a leader of an earlier release (the call unknown) it serves no API and says
+  so once a minute.
 - Joins through any controller (`crates/controller/src/join_pass.rs`): the join endpoint of a
   controller that does not lead offers each accepted connection, before any TLS
   (`tls::incoming_diverted`, a `Divert`), to the pass, which looks at who leads (`Leader::leading`,
@@ -453,7 +466,8 @@ of the model from day one.
   cluster CA, for 30 days each: a peer certificate `<node>.peer.torngat` (server and client
   authentication, for the member's own key, `member/peer-<id>.key`, a file key the controller side
   makes: `crates/torngatd/src/member_key.rs`), and `<node>.controller.torngat` and
-  `api.torngat` (server authentication only, keys of their own). Node certificates stay client
+  `api.torngat` (server authentication only, keys of their own; the API's is issued to a member
+  without the controller's services on its peer connection, below). Node certificates stay client
   authentication only. Members speak TLS 1.3 to each other; the dialer checks the exact peer name
   and the key pinned for that member, the listener the peer profile (`crates/pki/src/member.rs`).
   A node asks for them on its control connection (`IssueMemberCertificates`): only with a member
@@ -463,7 +477,13 @@ of the model from day one.
   at every later one; and, asked for with a CSR by a controller member that learns (`learner` or
   `ready`), its controller certificate. A member renews its peer certificate on its own peer
   connection to the leader (`Cluster.RenewPeer`, `crates/peer/src/renew.rs`), for the pinned key
-  only; once it expired, through the control connection again.
+  only; once it expired, through the control connection again. A member that does not run the
+  controller's services asks the leader on the same connection for its API certificate
+  (`Cluster.IssueApiCertificate`, `crates/peer/src/api_cert.rs`, the handler on the listener's
+  `Answers`): a `learner` or `ready` record of either kind, enrolled, the caller's key the pin, the
+  CSR's key neither the peer key nor the node key, once a minute per member, by the confirmed
+  leader (`member_certs::issue_api`); nothing is written to the store. A voter signs its own
+  `pki/api.*` and removes the leader-issued pair at each start (`promotion::remove_leader_issued`).
 - The cluster CA's key (`pki/ca.key`) and the platform key (`keys/platform.key`) are on the first controller, and
   on each controller member once it took them. The member asks the leader on its own peer connection
   (`Cluster.TakeControllerKeys`, `crates/peer/src/keys.rs`; the leader's checks in
@@ -625,6 +645,9 @@ One executable, two programs:
   Renewals go over the member's own peer connection, not through the agent. Done in S1-3 on
   the single process; since S1-6 the key is in the controller's directory, and since S1-6b one per member id
   (`member/peer-<id>.key`).
+- A member that does not run the controller's services serves the API in the controller program
+  with a certificate the leader issues it on its peer connection (#144 8c), for a key the program
+  makes (`member/api.key`): nothing of it crosses the local socket, whose version stays 2.
 - The cluster keys (CA key and platform key) reach a new controller over its own peer
   connection to the leader, with the conditions of today, two of them
   reworded: the caller is a current controller member presenting its pinned key, and its node's

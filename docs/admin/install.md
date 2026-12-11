@@ -58,8 +58,8 @@
 |---|---|---|
 | 7443/tcp | controller | control connections from nodes (mutual TLS): every node must reach it on every controller |
 | 7444/tcp | controller | joining and renewal tokens, on every voting controller: a node may join at any of them, and each controller must reach port 7444 of the others (one that does not lead passes joins on to the leader) |
-| 8080/tcp | controller, loopback only | API, with TLS, for the controller itself ([below](#the-api)) |
-| 8443/tcp | controller | API, with TLS, for other machines ([below](#the-api)): the machine you administer from must reach it on every controller |
+| 8080/tcp | controller, standby, loopback only | API, with TLS, for the node itself ([below](#the-api)) |
+| 8443/tcp | controller, standby | API, with TLS, for other machines ([below](#the-api)): the machine you administer from must reach it on every controller (a standby sends everything but the version on to the controller that leads) |
 | 22/tcp | every node | SSH |
 
 Put them on a management network.
