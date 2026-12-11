@@ -41,7 +41,9 @@ node; without them no update can be made.
 - Going back to the previous release: etags read since the update are refused with `400` ("malformed etag") until the
   object is read again. Read it again and retry.
 - The etag is opaque by contract, not secret: it carries the cluster's identity and the position of the write, which
-  anyone holding it can decode. It grants nothing: the API only compares it with the object as stored now.
+  anyone holding it can decode. It grants nothing: the API only compares it with the object as stored now. The
+  position counts every write of the cluster, so a tenant can tell from its own etags how fast the cluster as a whole
+  is written to, other tenants' writes included (as with the numeric etags before). Hiding it is planned (#155).
 
 ## Controllers and nodes of two releases work together
 

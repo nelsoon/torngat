@@ -315,7 +315,11 @@ mod tests {
                 b'\'' => {
                     // A character literal, or a lifetime (left as code).
                     let len = match next {
-                        Some(b'\\') => b[i + 2..].iter().position(|&c| c == b'\'').map(|p| p + 3),
+                        // The escaped character itself may be a quote (`'\''`).
+                        Some(b'\\') => b
+                            .get(i + 3..)
+                            .and_then(|r| r.iter().position(|&c| c == b'\''))
+                            .map(|p| p + 4),
                         Some(c) => {
                             let n = match c {
                                 0..0x80 => 1,
@@ -427,6 +431,7 @@ mod tests {
     #[test]
     fn test_mods_are_blanked_and_the_rest_kept() {
         let text = "fn a() {}\n#[cfg(test)]\n#[allow(x)]\nmod tests {\n    fn b() { let c = '{'; \
+                    let q = ['\\'','{']; \
                     let s = \"}}\"; let r = r#\"}\"#; /* } */ }\n    // }\n}\nfn after() {}\n\
                     #[cfg(test)]\npub(crate) mod other;\n#[cfg(test)]\nfn helper() {}\n";
         let (kept, files) = without_test_mods(text);
@@ -442,7 +447,9 @@ mod tests {
     /// of their own), an `Etag` is built (`Etag(`, `Etag::from`, `Etag {`) or its text parsed
     /// (`.0.parse`) only here. Every other etag a server gives is made by [`etag`], from a token.
     /// Wrapping a client's text unread, `.map(Etag)`, is allowed: it builds nothing from a
-    /// revision, and the codec reads it.
+    /// revision, and the codec reads it. The check guards against honest drift, not a determined
+    /// author: other forms (`.0.as_str().parse`, `Etag::default`, `try_from`, an etag written as
+    /// JSON text) are not matched.
     #[test]
     fn etags_are_made_only_by_the_codec() {
         const FORBIDDEN: [&str; 4] = ["Etag(", "Etag::from", "Etag {", ".0.parse"];
