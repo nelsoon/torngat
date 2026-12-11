@@ -117,3 +117,66 @@ async fn a_member_certificate_is_signed_only_by_the_confirmed_leader() {
     assert_eq!(issued.id, 1);
     e.store.shutdown().await.unwrap();
 }
+
+/// #144 8c: a member's API certificate (`issue_api`, the leader's side of
+/// `Cluster.IssueApiCertificate`) is signed only once the leadership is confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_confirmed_leader_issues_an_api_certificate() {
+    let e = env_with(Vec::new(), false, false).await;
+    let now = OffsetDateTime::now_utc();
+    torngat_members::init_first(
+        &e.store,
+        torngat_members::NewMember {
+            node: n("c1"),
+            kind: MemberKind::Controller,
+            address: Some("10.0.0.1:7445".parse().unwrap()),
+            spki_sha256: "00".repeat(32),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let cfg = common::node_cfg(&e, "n1", "active").await;
+    let cert = torngat_pki::pem_certs(&cfg.cert_pem).unwrap().remove(0);
+    let id = torngat_members::create(
+        &e.store,
+        &torngat_members::NewMember {
+            node: n("n1"),
+            kind: MemberKind::NonVoting,
+            address: Some("10.0.0.9:7445".parse().unwrap()),
+            spki_sha256: torngat_pki::spki_sha256(&cert).unwrap(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let peer = torngat_pki::ca::node_key().unwrap();
+    let peer_csr = torngat_pki::ca::node_csr(&peer).unwrap();
+    torngat_controller::member_certs::issue(&e.store, &e.ca, &n("n1"), &cert, &peer_csr, &[], now)
+        .await
+        .unwrap();
+    torngat_members::set_state(
+        &e.store,
+        id,
+        &[torngat_api::node::MemberState::Adding],
+        torngat_api::node::MemberState::Learner,
+        now,
+    )
+    .await
+    .unwrap();
+    let caller = torngat_peer::auth::Caller {
+        id,
+        spki_sha256: torngat_pki::ca::csr_spki_sha256(&peer_csr).unwrap(),
+    };
+    let api_csr = torngat_pki::ca::node_csr(&torngat_pki::ca::node_key().unwrap()).unwrap();
+    let issue =
+        || torngat_controller::member_certs::issue_api(&e.store, &e.ca, &caller, &api_csr, now);
+    e.store.refuse_confirmations(true);
+    assert_eq!(
+        issue().await.err().map(|s| s.code()),
+        Some(tonic::Code::Unavailable)
+    );
+    e.store.refuse_confirmations(false);
+    issue().await.unwrap();
+    e.store.shutdown().await.unwrap();
+}

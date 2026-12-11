@@ -23,6 +23,8 @@
 //!   peer connection, for the key pinned for it (#144, S1-3).
 //! - [`keys`]: the keys a leader needs, given by the leader to a controller member that does not
 //!   vote yet, on that member's own peer connection, never through its node's agent (#144, S1-4).
+//! - [`api_cert`]: the certificate of a member's API listeners (`api.torngat`), issued by the
+//!   leader on the member's own peer connection, for a key the member made for them (#144, 8c).
 //!
 //! **Protocol numbers.** A member supports its own number and the previous one
 //! ([`Protocol`]): it accepts a request in either and answers in the request's number, and it
@@ -69,6 +71,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod api_cert;
 pub mod append;
 pub mod auth;
 mod conn;
@@ -198,7 +201,8 @@ impl Protocol {
 pub const MAX_MESSAGE_BYTES: usize = 40 << 20;
 /// The largest message the `Election` service decodes: a vote or a hand-over is under 1 KiB.
 pub const MAX_ELECTION_MESSAGE_BYTES: usize = 64 << 10;
-/// The largest message the `Cluster` service decodes: a read index request is under 100 bytes.
+/// The largest message the `Cluster` service decodes: a read index request is under 100 bytes, a
+/// CSR of a P-256 key (a peer renewal, an API certificate) a few hundred.
 pub const MAX_CLUSTER_MESSAGE_BYTES: usize = 4 << 10;
 /// The largest answer a dialer decodes: Raft's answers and a read index are small (a vote, a log
 /// id, a conflict hint).

@@ -214,8 +214,10 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 ///    the version, against [`crate::admin_keys::KeyCache::holds`] (a key removed is refused from
 ///    the commit of its removal); on any other controller, when the request is only sent on, told
 ///    that no leader is known, or answered its version, against this replica's own copy
-///    ([`crate::admin_keys::KeyCache::held_here`]). A caller refused here gets `401` and learns
-///    nothing more: no address, no controller named.
+///    ([`crate::admin_keys::KeyCache::held_here`]). A member without the controller's services
+///    ([`crate::Runs::NoServices`]) serves nothing but its version and checks every key from its
+///    own copy, whatever it takes itself for ([`routes::place_on`], [`key_check_on`]). A caller
+///    refused here gets `401` and learns nothing more: no address, no controller named.
 /// 3. Then it is served here or, for the administrator on a controller that does not lead, sent
 ///    `307` to the same path and query on the leader's API, before the body is read (the client
 ///    proves its key there again; nothing is done here, nothing is written for the leader), or
@@ -242,7 +244,7 @@ pub async fn require_admin(
         .extensions()
         .get::<MatchedPath>()
         .and_then(|p| gate.table.find(req.method(), p.as_str()));
-    let place = routes::place(route, &leading);
+    let place = routes::place_on(state.runs, route, &leading);
     // No header is read: a bearer token is not a credential.
     let presented = req.extensions().get::<ClientKey>().and_then(|k| k.0);
     let ok = match presented {
@@ -251,7 +253,7 @@ pub async fn require_admin(
         // confirmed by a read now (of the store, or of this replica's copy). A key that cannot
         // be checked now (the store does not answer) keeps its place in the caller's count, as a
         // refusal does: a store outage gives no free tries.
-        Some(fp) => match key_check(route, place, &leading) {
+        Some(fp) => match key_check_on(state.runs, route, place, &leading) {
             KeyCheck::Current => state.admin_keys.holds(&state.store, &fp).await?,
             KeyCheck::ThisCopy => state.admin_keys.held_here(&state.store, &fp).await?,
         },
@@ -334,6 +336,21 @@ fn key_check(route: Option<&routes::Route>, place: Place, leading: &Leading) -> 
     }
 }
 
+/// [`key_check`] on a member that `runs`: a member without the controller's services
+/// ([`crate::Runs::NoServices`]) serves nothing the keys guard ([`routes::place_on`]), and checks a
+/// key from its own copy only, whatever it takes itself for.
+fn key_check_on(
+    runs: crate::Runs,
+    route: Option<&routes::Route>,
+    place: Place,
+    leading: &Leading,
+) -> KeyCheck {
+    match runs {
+        crate::Runs::NoServices => KeyCheck::ThisCopy,
+        crate::Runs::Services => key_check(route, place, leading),
+    }
+}
+
 /// `307` to `uri`'s path and query on the API at `leader`: the method and body are sent again
 /// there, by the client. The body was not read here.
 fn redirect(leader: SocketAddr, uri: &Uri) -> Result<Response, ApiError> {
@@ -409,6 +426,32 @@ mod tests {
         }
         assert_eq!(key_check(None, Place::Here, &other), KeyCheck::Current);
         assert_eq!(key_check(None, Place::NoLeader, &other), KeyCheck::ThisCopy);
+
+        // #144 8c: a member without the controller's services checks every key from its own copy,
+        // whatever it takes itself for, the leader included; a controller with them as above.
+        use crate::Runs;
+        for g in groups {
+            let r = route(g);
+            for leading in [&other, &Leading::Nobody, &Leading::Me] {
+                let place = routes::place_on(Runs::NoServices, Some(&r), leading);
+                assert_eq!(
+                    key_check_on(Runs::NoServices, Some(&r), place, leading),
+                    KeyCheck::ThisCopy,
+                    "{g:?} {leading:?}"
+                );
+                for place in [Place::Here, Place::NoLeader, Place::Redirect(api)] {
+                    assert_eq!(
+                        key_check_on(Runs::Services, Some(&r), place, leading),
+                        key_check(Some(&r), place, leading),
+                        "{g:?} {leading:?} {place:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            key_check_on(Runs::NoServices, None, Place::NoLeader, &Leading::Me),
+            KeyCheck::ThisCopy
+        );
     }
 
     fn ip(s: &str) -> Source {

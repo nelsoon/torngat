@@ -107,6 +107,7 @@ async fn the_gate_takes_its_members_from_the_stored_records() {
             spki_sha256: c1.spki(),
             kind: Kind::Controller,
             removed: false,
+            learns: false,
         }
     );
     for call in [Call::Append, Call::Vote, Call::ReadIndex] {
@@ -802,6 +803,7 @@ async fn the_bootstrap_latch_is_one_per_replica() {
         spki_sha256: c1.spki(),
         kind: Kind::Controller,
         removed: false,
+        learns: false,
     };
     let bootstrap = || crate::Bootstrap {
         leader: leader.clone(),
@@ -1238,6 +1240,50 @@ async fn cleared_marks_change_nothing_of_the_roster() {
     assert!(roster.with_formers().is_some(), "former addresses taken");
     for call in [Call::Append, Call::Vote, Call::ReadIndex] {
         assert_eq!(gate.admit(Some(&certs(&c, &c1)), call).unwrap().id, 1);
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// #144 8c (Q69 b): the roster says of each member whether its record learns (`learner` or
+/// `ready`), from this replica's records: not while `adding`, nor once `voter`, `removing` or
+/// `removed`.
+#[tokio::test]
+async fn the_roster_says_which_members_learn() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n2) = (Cred::new(&c.ca, "c1", now), Cred::new(&c.ca, "n2", now));
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let roster = StoredRoster::start(store.clone());
+    shows(&roster, "the first member", |m| m.by_id(1).is_some()).await;
+    assert!(
+        !roster.members().unwrap().by_id(1).unwrap().learns,
+        "a voter"
+    );
+    let id = torngat_members::create(&store, &new(&n2, MemberKind::NonVoting, 2), at(1))
+        .await
+        .unwrap();
+    shows(&roster, "member 2 adding", |m| m.by_id(id).is_some()).await;
+    assert!(
+        !roster.members().unwrap().by_id(id).unwrap().learns,
+        "adding"
+    );
+    let steps = [
+        (MemberState::Adding, MemberState::Learner, true),
+        (MemberState::Learner, MemberState::Ready, true),
+        (MemberState::Ready, MemberState::Removing, false),
+        (MemberState::Removing, MemberState::Removed, false),
+    ];
+    for (k, (from, to, learns)) in steps.into_iter().enumerate() {
+        torngat_members::set_state(&store, id, &[from], to, at(2 + k as i64))
+            .await
+            .unwrap();
+        shows(&roster, &format!("member 2 {to:?}"), |m| {
+            m.by_id(id)
+                .is_some_and(|m| m.learns == learns && m.removed == (to == MemberState::Removed))
+        })
+        .await;
     }
     store.shutdown().await.unwrap();
 }

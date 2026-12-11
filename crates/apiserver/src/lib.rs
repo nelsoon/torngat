@@ -96,6 +96,20 @@ pub struct AppState {
     pub leader: torngat_members::leader::Leader,
     /// Whether this controller is current as the leader (not used by a route yet).
     pub current: torngat_members::leader::Current,
+    /// What kind of member serves it ([`Runs`]).
+    pub runs: Runs,
+}
+
+/// What kind of member serves the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runs {
+    /// A controller that runs the controller's services (a voter, or a learner being promoted).
+    Services,
+    /// A member that does not run them (a standby, a controller member before it holds the keys,
+    /// #144 8c): it answers only its version, sends everything else to the leader or answers that
+    /// none is known, also when its replica takes itself for the leader, and checks a key from its
+    /// own copy only ([`routes::place_on`], [`auth`]).
+    NoServices,
 }
 
 async fn not_found() -> ApiError {

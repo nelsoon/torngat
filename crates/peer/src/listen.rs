@@ -36,7 +36,7 @@ use torngat_proto::peer::v1::snapshot_server::SnapshotServer;
 
 use crate::auth::{Authority, Gate};
 use crate::conn::{Connections, Counted};
-use crate::service::{ClusterService, PeerService};
+use crate::service::{Answers, ClusterService, PeerService};
 use crate::{
     KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, Limits, MAX_CLUSTER_MESSAGE_BYTES,
     MAX_ELECTION_MESSAGE_BYTES, MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS,
@@ -114,19 +114,19 @@ pub struct PeerListener {
     cert: Arc<PeerCert>,
     limits: Limits,
     stats: Arc<Stats>,
-    meeting: Option<crate::recovered::Meeting>,
-    renewal: Option<crate::renew::Signer>,
-    keys: Option<crate::keys::Giver>,
+    answers: Answers,
 }
 
 impl std::fmt::Debug for PeerListener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let a = &self.answers;
         f.debug_struct("PeerListener")
             .field("authority", &self.authority)
             .field("limits", &self.limits)
-            .field("meeting", &self.meeting.is_some())
-            .field("renewal", &self.renewal.is_some())
-            .field("keys", &self.keys.is_some())
+            .field("meeting", &a.meeting.is_some())
+            .field("renewal", &a.renewal.is_some())
+            .field("keys", &a.keys.is_some())
+            .field("api", &a.api.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -139,30 +139,35 @@ impl PeerListener {
             cert,
             limits: Limits::DEFAULT,
             stats: Arc::default(),
-            meeting: None,
-            renewal: None,
-            keys: None,
+            answers: Answers::default(),
         }
     }
 
     /// Answers the meeting rule's call with `meeting` (a controller's listener); without it the
     /// call is refused as unknown.
     pub fn with_meeting(mut self, meeting: crate::recovered::Meeting) -> Self {
-        self.meeting = Some(meeting);
+        self.answers.meeting = Some(meeting);
         self
     }
 
     /// Answers the renewal of a member's peer certificate with `signer` (a member that holds the
     /// cluster CA); without it the call is refused as unknown.
     pub fn with_renewal(mut self, signer: crate::renew::Signer) -> Self {
-        self.renewal = Some(signer);
+        self.answers.renewal = Some(signer);
         self
     }
 
     /// Answers a controller member's call for the keys a leader needs with `giver` (a controller
     /// that holds them); without it the call is refused as unknown.
     pub fn with_keys(mut self, giver: crate::keys::Giver) -> Self {
-        self.keys = Some(giver);
+        self.answers.keys = Some(giver);
+        self
+    }
+
+    /// Answers a member's call for its API certificate with `signer` (a member that holds the
+    /// cluster CA); without it the call is refused as unknown.
+    pub fn with_api_certificates(mut self, signer: crate::api_cert::Signer) -> Self {
+        self.answers.api = Some(signer);
         self
     }
 
@@ -201,9 +206,7 @@ impl PeerListener {
         let cluster = ClusterServer::new(ClusterService::new(
             self.authority.clone(),
             self.stats.clone(),
-            self.meeting,
-            self.renewal,
-            self.keys,
+            self.answers,
         ))
         .max_decoding_message_size(MAX_CLUSTER_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_REPLY_BYTES);

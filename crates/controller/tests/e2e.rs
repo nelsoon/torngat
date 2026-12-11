@@ -126,6 +126,7 @@ async fn env() -> Env {
         controller_node: None,
         leader: torngat_controller::leader::Leader::unnamed(store.clone()),
         current: torngat_controller::leader::Current::new(store.clone()),
+        runs: torngat_apiserver::Runs::Services,
     });
     Env {
         api,
