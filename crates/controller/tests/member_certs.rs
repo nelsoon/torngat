@@ -87,6 +87,21 @@ async fn member(e: &common::Env, node: &str, spki: String) -> u64 {
     .unwrap()
 }
 
+/// Member `id`'s cleared mark, as the leader writes it once its node reports it cleared (role
+/// removal): without it no new member is made for that node.
+async fn cleared(e: &common::Env, id: u64) {
+    torngat_members::cleared::mark(
+        &e.store,
+        id,
+        &torngat_members::cleared::Mark::new(
+            torngat_members::cleared::How::Reported,
+            OffsetDateTime::now_utc(),
+        ),
+    )
+    .await
+    .unwrap();
+}
+
 fn denied(r: Result<MemberCertificates, tonic::Status>, why: &str) {
     let s = r.unwrap_err();
     assert_eq!(s.code(), tonic::Code::PermissionDenied, "{why}: {s}");
@@ -532,6 +547,7 @@ async fn a_controller_certificate_goes_only_to_a_controller_that_learns() {
     // A controller record still adding, then being removed: refused.
     set(id, MemberState::Learner, MemberState::Removing).await;
     set(id, MemberState::Removing, MemberState::Removed).await;
+    cleared(&e, id).await;
     let id = torngat_members::create(
         &e.store,
         &NewMember {
@@ -747,6 +763,8 @@ async fn pins_of_ended_members_issue_nothing() {
         .unwrap_err();
     assert_eq!(s.code(), tonic::Code::PermissionDenied, "{s}");
 
+    // Its node reported it cleared (role removal's gate): a new member may be made.
+    cleared(&e, old).await;
     let new = member(&e, "n1", spki).await;
     assert_ne!(new, old);
     let k2 = member_key();

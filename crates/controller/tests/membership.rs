@@ -17,7 +17,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tempfile::TempDir;
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::node::{MemberKind, MemberState, NodePhase};
+use torngat_api::node::{
+    ClearedMembership, ClearingMembership, HeldMembership, MemberKind, MemberState,
+    MembershipReport, NodePhase,
+};
 use torngat_controller::membership::{self, RaftView, Step};
 use torngat_members::{Members, NewMember};
 use torngat_peer::listen::Stats;
@@ -902,12 +905,13 @@ async fn an_unreadable_level_holds_adds_and_not_removals() {
         .await
         .unwrap();
     let steps = reconcile_until(&s, 2, MemberState::Removed).await;
-    // The node still holds the role: in the pass that ended member 2, the records follow it and
-    // the same node is made a member again.
-    assert_eq!(
-        steps,
-        vec![Step::Remove(2), Step::Removed(2), Step::Made(3)]
-    );
+    // The node still holds the role, but member 2 is not cleared yet (role removal's gate): not
+    // made a member again in the pass that ended member 2.
+    assert_eq!(steps, vec![Step::Remove(2), Step::Removed(2)]);
+    // Its node clears it and reports it: the records follow the role, and the same node is made a
+    // member again.
+    cleared_by_its_node(&c, &s, 2).await;
+    assert_eq!(makes_a_member(&s).await, Some(3));
 
     // That member: `adding`, id 3, not added while the level is unreadable.
     let node = c.creds[&2].node.clone();
@@ -963,6 +967,8 @@ async fn the_records_follow_the_roles() {
             .await
             .unwrap();
     }
+    // Its node cleared it and reported holding nothing (role removal's gate: the leader's mark).
+    cleared_by_its_node(&c, s, 2).await;
     // Not active: no new member while it does not pass the grant's checks.
     let k = torngat_controller::keys::node(node).unwrap();
     let v = s.get(&k).await.unwrap().unwrap();
@@ -1033,6 +1039,273 @@ async fn the_records_follow_the_roles() {
             .unwrap()
             .is_none()
     );
+    leader.stop().await;
+}
+
+/// `m<id>`'s node reports `membership` (as `Register` stores it).
+async fn reports(c: &Cluster, s: &Store, id: NodeId, membership: Option<MembershipReport>) {
+    edit_node(s, &c.creds[&id].node, |n| n.status.membership = membership).await;
+}
+
+/// `m<id>`'s node reports member `id` cleared in its cluster, and the leader's removal pass writes
+/// its mark.
+async fn cleared_by_its_node(c: &Cluster, s: &Store, id: NodeId) {
+    let cleared = MembershipReport {
+        cleared: Some(ClearedMembership {
+            cluster_uid: c.uid.to_string(),
+            id,
+        }),
+        ..Default::default()
+    };
+    reports(c, s, id, Some(cleared)).await;
+    let at = OffsetDateTime::now_utc();
+    let written = torngat_controller::removals::members_once(s, Some(&c.uid), at)
+        .await
+        .unwrap();
+    assert_eq!(written, vec![(id, torngat_members::cleared::How::Reported)]);
+}
+
+/// Whether a pass of the reconciler on `s` made a member.
+async fn makes_a_member(s: &Store) -> Option<NodeId> {
+    membership::reconcile_once(s, OffsetDateTime::now_utc())
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|st| match st {
+            Step::Made(id) => Some(id),
+            _ => None,
+        })
+}
+
+/// The member gate on the reconciler's own new member (spec row 1, role removal): a renewed standby
+/// (its record removed, the role held) is made a member again only once the removal is cleared,
+/// by its node's report of it and the leader's mark, and its node reports holding nothing. Until
+/// then nothing is made: no report (an earlier release), the membership still held, still
+/// clearing, cleared in another cluster or at a lower id, a later release's report. The pass's
+/// mark, then the reconciler's member, follow the report without an administrator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_is_made_a_member_only_once_its_removals_are_cleared() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let s = leader.store();
+    let node = &c.creds[&2].node;
+    // A renewal: the record marked removing, then removed by the reconciler.
+    torngat_members::renew(s, node, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    reconcile_until(s, 2, MemberState::Removed).await;
+    let uid = c.uid.to_string();
+    let part =
+        |cleared: Option<(&str, NodeId)>, held: Option<NodeId>, clearing: bool| MembershipReport {
+            cleared: cleared.map(|(u, id)| ClearedMembership {
+                cluster_uid: u.into(),
+                id,
+            }),
+            held: held.map(|id| HeldMembership {
+                cluster_uid: uid.clone(),
+                id,
+                kind: "non_voting".into(),
+            }),
+            clearing: clearing.then(|| ClearingMembership {
+                cluster_uid: uid.clone(),
+                id: 2,
+                reason: "no_evidence".into(),
+            }),
+            ..Default::default()
+        };
+    let later: MembershipReport = serde_json::from_value(serde_json::json!({
+        "cleared": {"cluster_uid": uid, "id": 2}, "retired": {}
+    }))
+    .unwrap();
+    let other = "ffeeddccbbaa99887766554433221100";
+    for report in [
+        None,
+        Some(part(None, Some(2), false)),
+        Some(part(None, None, true)),
+        Some(part(Some((other, 2)), None, false)),
+        Some(part(Some((&uid, 1)), None, false)),
+        Some(later),
+        // Holds nothing, but never said member 2 is cleared: its peer key was pinned.
+        Some(MembershipReport::default()),
+    ] {
+        reports(&c, s, 2, report.clone()).await;
+        let written =
+            torngat_controller::removals::members_once(s, Some(&c.uid), OffsetDateTime::now_utc())
+                .await
+                .unwrap();
+        assert_eq!(written, Vec::new(), "{report:?}");
+        assert_eq!(makes_a_member(s).await, None, "{report:?}");
+    }
+    let m = torngat_members::read(s).await.unwrap();
+    assert!(m.cleared(2).unwrap().is_none());
+    assert!(m.current(node).unwrap().is_none());
+    // Its node reports it cleared: the pass marks it. Its removal cleared, the node is still
+    // made a member only while it reports holding nothing: not with no report, nor while it holds
+    // a membership (another cluster's) or clears one, nor with a later release's report.
+    cleared_by_its_node(&c, s, 2).await;
+    let mut held = part(None, Some(5), false);
+    held.held
+        .iter_mut()
+        .for_each(|h| h.cluster_uid = other.into());
+    let later: MembershipReport = serde_json::from_value(serde_json::json!({
+        "cleared": {"cluster_uid": uid, "id": 2}, "retired": {}
+    }))
+    .unwrap();
+    for report in [None, Some(held), Some(part(None, None, true)), Some(later)] {
+        reports(&c, s, 2, report.clone()).await;
+        assert_eq!(makes_a_member(s).await, None, "{report:?}");
+    }
+    // Holding nothing: the reconciler makes the new member.
+    reports(&c, s, 2, Some(MembershipReport::default())).await;
+    assert_eq!(makes_a_member(s).await, Some(3));
+    // The new member's node holds nothing yet: one current record, nothing more made.
+    assert_eq!(makes_a_member(s).await, None);
+    leader.stop().await;
+}
+
+/// Member `id`'s record, from `adding`, ended `removed` (as the reconciler ends it).
+async fn ended(s: &Store, id: NodeId) {
+    let at = OffsetDateTime::now_utc();
+    for (from, to) in [
+        (MemberState::Adding, MemberState::Removing),
+        (MemberState::Removing, MemberState::Removed),
+    ] {
+        torngat_members::set_state(s, id, &[from], to, at)
+            .await
+            .unwrap();
+    }
+}
+
+/// The leader's removal pass (role removal, spec row 3): a removed record is marked `reported`
+/// only from its own node's stored report, cleared in this cluster at its id or above, with
+/// nothing else held, clearing or unknown. Not from a report of another cluster, of a lower id, of
+/// a membership held or still clearing, of a part this release does not know, nor from holding
+/// nothing (its node joined: a peer key was pinned). No report, or a pass that does not know the
+/// cluster, decides nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_stored_report_of_the_node_itself_clears_its_record() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store().clone();
+    c.standby_record(&s).await;
+    ended(&s, 2).await;
+    assert!(torngat_members::read(&s).await.unwrap().pinned(2).unwrap());
+    let uid = c.uid.to_string();
+    let cleared = |u: &str, id: NodeId| MembershipReport {
+        cleared: Some(ClearedMembership {
+            cluster_uid: u.into(),
+            id,
+        }),
+        ..Default::default()
+    };
+    let mut with_held = cleared(&uid, 2);
+    with_held.held = Some(HeldMembership {
+        cluster_uid: uid.clone(),
+        id: 9,
+        kind: "non_voting".into(),
+    });
+    let mut with_clearing = cleared(&uid, 2);
+    with_clearing.clearing = Some(ClearingMembership {
+        cluster_uid: uid.clone(),
+        id: 2,
+        reason: "busy".into(),
+    });
+    let later: MembershipReport = serde_json::from_value(serde_json::json!({
+        "cleared": {"cluster_uid": uid, "id": 2}, "retired": {}
+    }))
+    .unwrap();
+    let pass = async |cluster: Option<&ClusterUid>| {
+        torngat_controller::removals::members_once(&s, cluster, OffsetDateTime::now_utc()).await
+    };
+    for report in [
+        None,
+        Some(cleared("ffeeddccbbaa99887766554433221100", 2)),
+        Some(cleared(&uid, 1)),
+        Some(with_held),
+        Some(with_clearing),
+        Some(later),
+        Some(MembershipReport::default()),
+    ] {
+        reports(&c, &s, 2, report.clone()).await;
+        assert_eq!(pass(Some(&c.uid)).await.unwrap(), Vec::new(), "{report:?}");
+    }
+    // The node's own report, but a pass that does not know the cluster: nothing.
+    reports(&c, &s, 2, Some(cleared(&uid, 3))).await;
+    assert_eq!(pass(None).await.unwrap(), Vec::new());
+    assert!(
+        torngat_members::read(&s)
+            .await
+            .unwrap()
+            .cleared(2)
+            .unwrap()
+            .is_none()
+    );
+    // Cleared at a later id of this cluster: `reported`.
+    assert_eq!(
+        pass(Some(&c.uid)).await.unwrap(),
+        vec![(2, torngat_members::cleared::How::Reported)]
+    );
+    leader.stop().await;
+}
+
+/// The leader's removal pass writes its marks with no administrator (`by` absent: only an
+/// administrator's act names one), each once: `reported` for a node that reported it cleared,
+/// `never_joined` for a record that never got a peer key, whose node reports holding nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pass_writes_no_administrator() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store().clone();
+    c.standby_record(&s).await;
+    ended(&s, 2).await;
+    // m3: a record whose node never joined (no peer key pinned).
+    let m3 = &c.creds[&3].node;
+    torngat_controller::create_first_node(&s, m3, standby_role())
+        .await
+        .unwrap();
+    let at = OffsetDateTime::now_utc();
+    let new = NewMember {
+        node: m3.clone(),
+        kind: MemberKind::NonVoting,
+        address: Some(c.addresses[&3]),
+        spki_sha256: c.creds[&3].spki.clone(),
+    };
+    assert_eq!(torngat_members::create(&s, &new, at).await.unwrap(), 3);
+    ended(&s, 3).await;
+    let m = torngat_members::read(&s).await.unwrap();
+    assert!(!m.pinned(3).unwrap(), "m3 never joined");
+    // No report from m3: not even `never_joined`.
+    reports(&c, &s, 3, None).await;
+    reports(
+        &c,
+        &s,
+        2,
+        Some(MembershipReport {
+            cleared: Some(ClearedMembership {
+                cluster_uid: c.uid.to_string(),
+                id: 2,
+            }),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let pass = || torngat_controller::removals::members_once(&s, Some(&c.uid), at);
+    assert_eq!(
+        pass().await.unwrap(),
+        vec![(2, torngat_members::cleared::How::Reported)]
+    );
+    reports(&c, &s, 3, Some(MembershipReport::default())).await;
+    assert_eq!(
+        pass().await.unwrap(),
+        vec![(3, torngat_members::cleared::How::NeverJoined)]
+    );
+    assert_eq!(pass().await.unwrap(), Vec::new(), "each once");
+    let m = torngat_members::read(&s).await.unwrap();
+    for id in [2, 3] {
+        let mark = m.cleared(id).unwrap().unwrap();
+        assert_eq!(mark.by, None, "member {id}");
+    }
     leader.stop().await;
 }
 
@@ -1136,6 +1409,8 @@ async fn the_records_follow_the_roles_and_leave_controller_records_alone() {
     let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
     n.status.phase = NodePhase::Active;
     n.spec.peer_address = Some(SocketAddr::new(ip(9), 7445));
+    // It holds no membership (role removal's gate passes: the records below get their marks).
+    n.status.membership = Some(MembershipReport::default());
     s.put(
         k,
         serde_json::to_vec(&n).unwrap(),
@@ -1186,6 +1461,14 @@ async fn the_records_follow_the_roles_and_leave_controller_records_alone() {
                 .await
                 .unwrap();
         }
+        // Its node cleared it (the leader's mark), so that only the kind stops a new record.
+        torngat_members::cleared::mark(
+            s,
+            id,
+            &torngat_members::cleared::Mark::new(torngat_members::cleared::How::Reported, at),
+        )
+        .await
+        .unwrap();
         ended.push(id);
     }
     let ended = ended[1];
@@ -1664,6 +1947,119 @@ async fn a_voter_taken_away_leaves_the_voters_then_raft_and_ends_removed() {
     // Member 1 writes alone again.
     put(s, "alone").await;
     member.stop().await;
+    leader.stop().await;
+}
+
+/// Whether node `m<id>` passes the checks for a new member now (the API's and the reconciler's).
+async fn admissible(c: &Cluster, s: &Store, id: NodeId) -> Result<(), String> {
+    let k = torngat_controller::keys::node(&c.creds[&id].node).unwrap();
+    let node: torngat_api::node::Node =
+        serde_json::from_slice(&s.get(&k).await.unwrap().unwrap().value).unwrap();
+    let members = torngat_members::read(s).await.unwrap();
+    torngat_members::admit::admissible(s, &node, &members, torngat_members::admit::Grant::NewMember)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Role removal end to end, for a voter (spec row 7): a voter whose role is taken away ends
+/// `removed` on real stores; given the role back, its node is refused while it still holds the
+/// membership, while it clears it, and once it holds nothing but the removal is not recorded as
+/// cleared. Once its node reports the membership cleared, the leader's pass writes the mark, and
+/// only then is the node made a member again, under a new id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_removed_and_given_the_role_back_joins_only_after_it_cleared() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let mut member = second_voter(&c, leader.store()).await;
+    let s = leader.store().clone();
+    removing_voter(&s, 2).await;
+    reconcile_until(&s, 2, MemberState::Removed).await;
+    member.stop().await;
+    // Its node passes a controller's own checks (its key in its TPM, boot lists set): only the
+    // gate can refuse it.
+    let now = OffsetDateTime::now_utc();
+    let identity = NodeIdentity {
+        spki_sha256: c.creds[&2].spki.clone(),
+        key_storage: KeyStorage::Tpm,
+        issue_time: now,
+        not_after: now + time::Duration::days(365),
+        ek_sha256: None,
+        renewal_token: None,
+        ak_sha256: None,
+    };
+    s.put(
+        Key::new("platform", ["nodeidentities", c.creds[&2].node.as_str()]).unwrap(),
+        serde_json::to_vec(&identity).unwrap(),
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    let lists = BTreeSet::from(["ab".repeat(32)]);
+    let boot = torngat_pki::BootPolicy {
+        version: torngat_pki::BOOT_POLICY_VERSION,
+        required: false,
+        pk: lists.clone(),
+        kek: lists.clone(),
+        db: lists.clone(),
+        boot: lists,
+    };
+    s.put(
+        torngat_controller::keys::boot_policy().unwrap(),
+        serde_json::to_vec(&boot).unwrap(),
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    let uid = c.uid.to_string();
+    let held = MembershipReport {
+        held: Some(HeldMembership {
+            cluster_uid: uid.clone(),
+            id: 2,
+            kind: "controller".into(),
+        }),
+        ..Default::default()
+    };
+    let clearing = MembershipReport {
+        clearing: Some(ClearingMembership {
+            cluster_uid: uid.clone(),
+            id: 2,
+            reason: "pending".into(),
+        }),
+        ..Default::default()
+    };
+    for report in [
+        Some(held),
+        Some(clearing),
+        Some(MembershipReport::default()),
+    ] {
+        reports(&c, &s, 2, report.clone()).await;
+        let pass =
+            torngat_controller::removals::members_once(&s, Some(&c.uid), OffsetDateTime::now_utc())
+                .await
+                .unwrap();
+        assert_eq!(pass, Vec::new(), "{report:?}");
+        let refused = admissible(&c, &s, 2).await.unwrap_err();
+        assert!(
+            refused.contains("was member 2 of the store"),
+            "{report:?}: {refused}"
+        );
+    }
+    cleared_by_its_node(&c, &s, 2).await;
+    admissible(&c, &s, 2).await.unwrap();
+    let again = torngat_members::create(
+        &s,
+        &NewMember {
+            node: c.creds[&2].node.clone(),
+            kind: MemberKind::Controller,
+            address: Some(c.addresses[&2]),
+            spki_sha256: c.creds[&2].spki.clone(),
+        },
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert!(again > 2, "a new id: {again}");
     leader.stop().await;
 }
 

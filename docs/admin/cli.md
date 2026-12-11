@@ -210,14 +210,19 @@ torngat member list -o json
 torngat member renew n2
 ```
 
-`member list` shows every member of the controllers' store that is not removed: its number, node, kind, state and
-peer address, and, from the controller that leads the store, its place there (`RAFT`), how many changes it is behind
+`member list` shows every member of the controllers' store that is not removed, then each removed one whose removal
+still waits for its node (see [A removal waits for its node](nodes.md#a-removal-waits-for-its-node)): its number,
+node, kind, state and peer address, and, from the controller that leads the store, its place there (`RAFT`), how many changes it is behind
 (`BEHIND`) and when it last answered (`LAST CONTACT`): whichever controller you give the client, the command is
 answered by the one that leads. Member certificates' expiry is not shown. Under the table, a line says how many
 voters there are and how many of them may be down (two voters tolerate none, three or four tolerate one; with
 exactly two, a warning that losing one for good means a [restore](backup.md#restore)), and a line
 for each controller member that does not vote yet says what it waits for: to be added, the keys a leader needs, or
-(once it holds them) to be made a voter. See [See the members](nodes.md#see-the-members) and
+(once it holds them) to be made a voter. A line for each removal that waits says its state (`in progress`, or
+`failed` past its time limit), since when, what the node reports (`no report (earlier release, or see the node's
+log)`, a membership held, still clearing and why, cleared) and what its machine may still hold; a current member
+whose node reports it cleared gets a line too (`cleared on the node: renew it or take its role away`). See
+[See the members](nodes.md#see-the-members) and
 [More controllers](nodes.md#more-controllers).
 
 `member renew <node>` gives a standby controller a fresh copy of the store, from the controller, while everything

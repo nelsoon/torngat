@@ -1348,6 +1348,12 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // The role given again once that removal is cleared (role removal's gate).
+        let cleared =
+            torngat_members::cleared::Mark::new(torngat_members::cleared::How::Reported, now);
+        torngat_members::cleared::mark(&f.ctl.store, 2, &cleared)
+            .await
+            .unwrap();
         let id = torngat_members::create(
             &f.ctl.store,
             &torngat_members::NewMember {

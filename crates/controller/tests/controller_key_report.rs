@@ -187,3 +187,86 @@ fn the_scan_finds_fields_not_paths() {
                #[cfg(all(test, feature = \"x\"))]\nmod tests { fn t() { s.controller_keys } }";
     assert_eq!(fields_named(&code(src)), ["decide", "after"]);
 }
+
+/// The items where the membership report's field (`NodeStatus.membership`, RR-2, #240) is named
+/// after a dot (role removal, RR-3, spec row 3).
+const MEMBERSHIP_READERS: [(&str, &str); 6] = [
+    // The member gate's second half.
+    ("crates/members/src/admit.rs", "gate"),
+    // The leader's removal pass.
+    ("crates/controller/src/removals.rs", "members_once"),
+    // The decoding of the report: it passes the field on, validated with the rest.
+    ("crates/controller/src/service.rs", "split"),
+    // What the API shows (`status.role_removals`, the member list's `node_reports`): display.
+    ("crates/apiserver/src/handlers.rs", "with_server_status"),
+    ("crates/apiserver/src/members.rs", "list"),
+    // openraft's stored membership in a snapshot's head, not the node's report.
+    ("crates/peer/src/wire.rs", "decode_head"),
+];
+
+/// The name of the `fn` or `struct` that holds each `.<name>` (a word after a dot, not a method
+/// call: `.membership()` is not the field).
+fn fields_read(code: &str, name: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (at, _) in code.match_indices(&format!(".{name}")) {
+        let before = &code[..at];
+        let after = &code[at + 1 + name.len()..];
+        if after.chars().next().is_some_and(|c| ident(c) || c == '(') {
+            continue;
+        }
+        let item = ["fn ", "struct "]
+            .iter()
+            .filter_map(|k| before.rfind(k).map(|i| i + k.len()))
+            .max()
+            .map(|i| {
+                before[i..]
+                    .chars()
+                    .take_while(|c| ident(*c))
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        found.extend([item]);
+    }
+    found
+}
+
+/// What a node reports of its membership is read only by the member gate and the leader's removal
+/// pass, besides its decoding and what the API shows (spec row 3, M13). The node's agent and
+/// daemon make the report (`crates/agent`, `crates/torngatd`), the CLI prints answers, and `api/`
+/// defines the field: those are skipped. A scan of the source for the field after a dot, not a
+/// proof, as the one above.
+#[test]
+fn the_membership_report_is_read_only_by_the_removal_pass_and_the_gate() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    rust_files(&root.join("crates"), &mut files);
+    let mut seen = Vec::new();
+    for f in files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let skipped = ["crates/agent", "crates/cli", "crates/torngatd"];
+        if skipped.iter().any(|s| rel.starts_with(s)) {
+            continue;
+        }
+        for item in fields_read(&code(&std::fs::read_to_string(&f).unwrap()), "membership") {
+            assert!(
+                MEMBERSHIP_READERS.contains(&(rel.as_str(), item.as_str())),
+                "{rel}: `{item}` reads the node's membership report"
+            );
+            seen.extend([(rel.clone(), item)]);
+        }
+    }
+    for (file, item) in MEMBERSHIP_READERS {
+        assert!(
+            seen.iter().any(|(f, i)| f == file && i == item),
+            "{file}: {item} not seen: {seen:?}"
+        );
+    }
+    // The matcher: a field after a dot, not a method of that name nor a longer word.
+    let src = "fn gate() { node.status.membership.as_ref() }\n\
+               fn other() { m.membership(); m.membership_config; membership::run() }";
+    assert_eq!(fields_read(src, "membership"), ["gate"]);
+}

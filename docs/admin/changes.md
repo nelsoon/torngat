@@ -59,12 +59,33 @@ cluster level, and the members of the store keep their own peer protocol number.
 
 Going back to the previous release is a plain update back: it ignores the numbers.
 
+## A node is made a member again only once it cleared its old membership
+
+- The controller that leads records a removed membership as over once its node reports it cleared (or, for one whose
+  node never joined, reports holding nothing). Until then the node is not made a member again: giving the role
+  `controller` or `standby-controller` back is refused, a renewal (`torngat member renew`) and a standby kept at a
+  restore wait, and the node cannot be removed. A node is also made a member only while it reports that it holds no
+  membership. See [A removal waits for its node](nodes.md#a-removal-waits-for-its-node).
+- **Update the nodes before you take away or give back a controller's or standby's role.** A node of an earlier
+  release sends no report, so it is not made a member until it is updated.
+- **Memberships that ended before this release** (removed under an earlier release, with a peer key: the node joined)
+  can never be reported cleared: their node wrote no mark when it left, and `torngatd member reset` writes none
+  afterwards, so it reports holding nothing. Each shows in `torngat member list` as waiting, then `failed`, and its
+  node can neither be given the role `controller` or `standby-controller` again nor be removed, until a later release
+  adds a way to end the wait from the controller. Nothing is lost meanwhile: its other roles, instances and volumes
+  work as before. A restore records every membership of the backup as over.
+- `torngat member list` now lists removed memberships that wait for their node, with a line saying where each
+  stands; `torngat node get` shows them in `status.role_removals` (worked out at each read, not stored). Read by an
+  earlier client, they are extra rows in the table.
+- If a node never reports its removal cleared, the only way to end the wait in this release is `torngatd member reset`
+  on the node; a later release adds a way from the controller.
+
 ## A node reports what it holds of the store's membership
 
 - The node's status has `status.membership`: the membership it holds (`held`), or one that ended and whose
   controller's directory was emptied (`cleared`), or not yet (`clearing`, with a reason): see
   [Clear a standby's copy](nodes.md#clear-a-standbys-copy). A controller of the previous release ignores the field; a
-  node of the previous release sends none. Nothing decides from it in this release.
+  node of the previous release sends none. From the next release on, the controller decides from it (below).
 - Every end of a node's membership (told to leave, told to join under a later number, or a controller's `left` after a
   recovery) now writes in `/var/lib/torngat/node.json` the mark that `torngatd member reset` already wrote
   (`cleared_member`). A node then no longer joins again under the number it left, or a lower one: it is given a new

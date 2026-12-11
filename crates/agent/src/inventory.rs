@@ -283,6 +283,7 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         runs_controller: runs_controller(),
         controller_refusal: controller_refusal().map(str::to_owned),
         membership: membership(),
+        role_removals: Vec::new(),
     }
 }
 

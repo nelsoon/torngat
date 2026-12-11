@@ -624,10 +624,13 @@ impl Leader {
     fn reconcile(&mut self) {
         let store = self.store().clone();
         // With the controller's first issuance in place (the standbys' certificates come from
-        // the CA here): the key of each current member without a pin is pinned (#144 S1-3).
+        // the CA here): the key of each current member without a pin is pinned (#144 S1-3). And
+        // the leader's removal pass, as the scheduler's round runs it: a removed record is cleared
+        // once its node reports it (role removal).
         self.tasks.extend([
             tokio::spawn(membership::run(store.clone(), Duration::from_millis(100))),
-            tokio::spawn(stand_in_pins(store)),
+            tokio::spawn(stand_in_pins(store.clone())),
+            tokio::spawn(removal_pass(store, self.uid)),
         ]);
     }
 
@@ -873,9 +876,10 @@ async fn join_and_start(
     member::Standby::start(&c.standby, &m).await.unwrap()
 }
 
-/// After a restore, a standby of the backup is a member of the restored cluster under a new id
-/// (its old record removed). Reset, it joins under that new id, takes a snapshot of the restored
-/// store and follows.
+/// After a restore, a standby of the backup kept is made a member of the restored cluster under a
+/// new id (its old record removed) once it is reset (role removal's gate: not while its node
+/// reports the old cluster's copy held). It joins under that new id, takes a snapshot of the
+/// restored store and follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     let ca = Arc::new(Ca::generate().unwrap());
@@ -998,8 +1002,20 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
         current_ids(&s, "s2").await.is_empty(),
         "restore makes no member"
     );
-    // The running leader's reconciler makes the kept one a member again, under the role's checks.
+    // The running leader's reconciler makes the kept one a member again, under the role's checks,
+    // which include that the node reports holding no membership (role removal): not while it
+    // reports the old cluster's copy held.
     restored.reconcile();
+    reports(&s, &name("s2"), d).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        current_ids(&s, "s2").await.is_empty(),
+        "no member while the node holds the old cluster's"
+    );
+    // The standby still holds the old cluster's copy: reset, its report then says it cleared it.
+    standby.stop().await.unwrap();
+    reset(d, None, unasked).unwrap();
+    reports(&s, &name("s2"), d).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let new_id = loop {
         if let [id] = current_ids(&s, "s2").await[..] {
@@ -1018,10 +1034,7 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     }
     let compacted = restored.compact().await;
 
-    // The standby still holds the old cluster's copy: reset, then told to join the restored
-    // cluster under its new id.
-    standby.stop().await.unwrap();
-    reset(d, None, unasked).unwrap();
+    // Told to join the restored cluster under its new id.
     let standby = join_and_start(d, &ca, &key, &restored.join(new_id, new_uid, standby_at)).await;
     record_state(&s, new_id, MemberState::Ready).await;
     applied(&standby.wired.store, last).await;
@@ -1142,9 +1155,11 @@ impl NodeLoop {
                 let (tell, told_rx) = tokio::sync::watch::channel(None);
                 let leader = leader.clone();
                 let node = c.cfg.name.clone();
+                let reported = data.clone();
                 let feed = tokio::spawn(async move {
                     loop {
                         let (l, cluster) = leader.lock().unwrap().clone();
+                        reports(&l, &node, &reported).await;
                         let now = told(&l, &node, cluster).await;
                         tell.send_if_modified(|v| {
                             let changed = *v != now;
@@ -1208,6 +1223,51 @@ async fn stand_in_pins(store: Store) {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// The leader's removal pass (`torngat_controller::removals`), every 100 ms, as the scheduler's
+/// round runs it, until it is stopped with its leader.
+async fn removal_pass(store: Store, uid: ClusterUid) {
+    loop {
+        let _ = torngat_controller::removals::members_once(
+            &store,
+            Some(&uid),
+            OffsetDateTime::now_utc(),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A stand-in for the node's agent (RR-2): what node `node` reports of its membership, from its
+/// `node.json` in `data` as the agent builds it with every wipe done (these tests' member loop
+/// wipes in-process), stored in its node record on `leader` when it changes. Nothing when the
+/// node has no record there (a cluster that does not know it).
+async fn reports(leader: &Store, node: &Name, data: &Path) {
+    let Ok(cfg) = crate::node_config(data) else {
+        return;
+    };
+    let now = crate::agent_side::membership_report(&cfg, crate::agent_side::Wiped::Done);
+    let Ok(k) = torngat_controller::keys::node(node) else {
+        return;
+    };
+    let Ok(Some(v)) = leader.get(&k).await else {
+        return;
+    };
+    let Ok(mut n) = serde_json::from_slice::<torngat_api::node::Node>(&v.value) else {
+        return;
+    };
+    if n.status.membership == now {
+        return;
+    }
+    n.status.membership = now;
+    let Ok(bytes) = serde_json::to_vec(&n) else {
+        return;
+    };
+    // Another write meanwhile: the next look writes it again.
+    let _ = leader
+        .put(k, bytes, Precondition::Revision(v.revision))
+        .await;
 }
 
 /// Waits (up to 30 s) until the leader `leader` knows member `id` holds its log up to `index`.
