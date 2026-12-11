@@ -92,6 +92,12 @@ pub struct FileDisk {
     pub log: Vec<String>,
     /// The test stop given to each `install_boot_image` call, in order.
     pub stops: Vec<Option<StopPoint>>,
+    /// The stop a test asks for, as [`Disk::asked_stop`] answers it.
+    pub test_stop: Option<StopPoint>,
+    /// [`Disk::asked_stop`] fails, as a bad value of the variable makes it.
+    pub bad_test_stop: bool,
+    /// [`Disk::asked_stop`] was called.
+    pub test_stop_read: bool,
 }
 
 /// A dropped disk releases its lock, as a dropped [`SystemDisk`] does, through [`Disk::unlock`].
@@ -205,6 +211,9 @@ impl FileDisk {
             boot_free: 1 << 30,
             log: Vec::new(),
             stops: Vec::new(),
+            test_stop: None,
+            bad_test_stop: false,
+            test_stop_read: false,
         }
     }
 
@@ -487,6 +496,14 @@ impl Disk for FileDisk {
                 name,
             })
             .collect())
+    }
+
+    fn asked_stop(&mut self) -> Result<Option<StopPoint>, DiskError> {
+        self.test_stop_read = true;
+        if self.bad_test_stop {
+            return Err(DiskError("a bad test stop".into()));
+        }
+        Ok(self.test_stop)
     }
 
     fn install_boot_image(

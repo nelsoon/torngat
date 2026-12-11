@@ -134,20 +134,25 @@ impl StopPoint {
 
     /// The stop a test asks for: none unless `cmdline` (the running kernel's) has the word
     /// [`STOP_SWITCH`]; then the point `asked` ([`STOP_VARIABLE`]) names, if it is set. A name
-    /// that is no point is refused, so that a test never runs a whole `stage` it meant to cut.
-    pub fn asked(cmdline: &[u8], asked: Option<&str>) -> Result<Option<StopPoint>, DiskError> {
+    /// that is no point (or is not UTF-8) is refused, so that a test never runs a whole `stage`
+    /// it meant to cut: on a development image with the switch, a bad value fails every `stage`
+    /// (it alone reads the variable: `cancel` and the node's status never do).
+    pub fn asked(
+        cmdline: &[u8],
+        asked: Option<&std::ffi::OsStr>,
+    ) -> Result<Option<StopPoint>, DiskError> {
         let switch = cmdline
             .split(u8::is_ascii_whitespace)
             .any(|w| w == STOP_SWITCH.as_bytes());
         match asked {
             Some(name) if switch => StopPoint::ALL
                 .into_iter()
-                .find(|p| p.name() == name)
+                .find(|p| name == p.name())
                 .map(Some)
                 .ok_or_else(|| {
                     DiskError(format!(
                         "{STOP_VARIABLE} must be rename, fsync1 or fsync2, not {}",
-                        crate::sanitize_to(name, 32)
+                        crate::sanitize_to(&name.to_string_lossy(), 32)
                     ))
                 }),
             _ => Ok(None),
@@ -155,7 +160,7 @@ impl StopPoint {
     }
 }
 
-/// The stop `stage` makes: the one asked for ([`Booted::test_stop`]) only when the node's own
+/// The stop `stage` makes: the one asked for ([`Disk::asked_stop`]) only when the node's own
 /// image certificate (from its verified `/usr`) is a development one. On a release image there is
 /// none, whatever the command line or the environment says.
 pub fn test_stop(asked: Option<StopPoint>, certificate: &ImageCertificate) -> Option<StopPoint> {
@@ -187,8 +192,6 @@ pub struct Booted {
     /// The kernel's boot id of this boot (`/proc/sys/kernel/random/boot_id`): the record keeps it,
     /// and a different one later means the machine has started since.
     pub boot_id: String,
-    /// The stop a test asks for ([`StopPoint::asked`]); honoured only as [`test_stop`] says.
-    pub test_stop: Option<StopPoint>,
 }
 
 /// The boot partition must have this much room left over the new boot image: file system
@@ -262,6 +265,9 @@ pub trait Disk {
     /// size 0 is never a boot image (after a power cut a vfat rename can leave one under the
     /// entry's name): see [`BootFile`] and `live`.
     fn boot_images(&mut self) -> Result<Vec<BootFile>, DiskError>;
+    /// The stop a test asks for ([`StopPoint::asked`]), read by `stage` only (so that `cancel`
+    /// never fails on it); honoured only as [`test_stop`] says.
+    fn asked_stop(&mut self) -> Result<Option<StopPoint>, DiskError>;
     /// Writes `bytes` to a temporary file in the directory, syncs it, renames it to `name`, syncs
     /// the directory, then syncs the file. With `stop` (a development image's test only:
     /// [`test_stop`]) it stops for good at that point.
@@ -665,6 +671,8 @@ async fn stage_steps(
     params: &Params<'_>,
 ) -> Result<Outcome, StageError> {
     let booted = disk.booted()?;
+    // Before anything is written: a bad value of the test stop's variable fails here.
+    let asked = disk.asked_stop()?;
     let running = Version::parse(&booted.running_version).ok_or(StageError::RunningVersion)?;
     let certificate = ImageCertificate::from_pem(&booted.certificate)?;
     let named = torngat_hostupdate::version::uki_file(&files.uki_name)?;
@@ -846,7 +854,7 @@ async fn stage_steps(
     disk.install_boot_image(
         &format!("torngat_{}+1.efi", verified.version()),
         &files.uki,
-        test_stop(booted.test_stop, &certificate),
+        test_stop(asked, &certificate),
     )?;
     // Only now does the record say so: node status shows `staged` from it.
     record.installed = true;

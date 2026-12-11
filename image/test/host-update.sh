@@ -37,14 +37,6 @@
 #              versions, torngat-platform_R.raw ... (at least the merged one and the next)
 #   VM_RESET   a command that resets the machine as a power cut would (a hard reset, not a shutdown),
 #              for scenario 5 only. The machine must come back by itself.
-#              Scenario 12 needs no variable to stop `stage`: the node stops it itself. On a --dev image
-#              (build.sh --dev puts torngat.test.stage-stop on the signed command line, and the image
-#              certificate is a development one) `stage` run with TORNGAT_TEST_STAGE_STOP=rename,
-#              fsync1 or fsync2 prints a line saying where it stopped and waits there for good
-#              (crates/agent/src/stage). No debugger is used: the node hardening of #144 refuses
-#              ptrace to root too. On
-#              a node whose command line has no switch (a release image), scenario 12 prints a CHECK
-#              "NOT RUN" and does not pass.
 #   VM_KILL_AND_COPY  scenario 12 only, instead of VM_RESET: a command that kills the VM at once (no
 #              shutdown), copies the boot partition raw from the VM's disk before anything boots again,
 #              prints the path of the copy on its last line and starts the VM again (it must come back by
@@ -61,6 +53,14 @@
 #              and the directory is read back, to check that the two names are where the computation said.
 #   BOOT_WAIT  seconds to wait for a boot, also one that falls back (default 1500)
 #   ATTEMPTS   how many cuts to try at each point of scenario 5 (default 3)
+#
+# Scenario 12's stop. It needs no variable to stop `stage`: the node stops it itself. On a --dev
+# image (build.sh --dev puts torngat.test.stage-stop on the signed command line, and the image
+# certificate is a development one), `stage` run with TORNGAT_TEST_STAGE_STOP=rename, fsync1 or
+# fsync2 prints a line saying where it stopped, then waits there for good, holding the stage lock
+# and writing nothing more (crates/agent/src/stage). No debugger is used: the node hardening of
+# #144 refuses ptrace to root too. On a node whose command line has no switch (a release image),
+# scenario 12 prints a CHECK "NOT RUN" and does not pass.
 #
 #   I_KNOW_THIS_NODE_IS_A_TEST_MACHINE   must equal NODE_NAME (required): the script changes the
 #              node's boot menu, reboots it, and scenario 3 RELABELS PARTITIONS OF THE RUNNING SYSTEM
@@ -127,6 +127,7 @@ block_unit=torngat-lab-block.service
 block_dir=/etc/systemd/system
 block_nft=/etc/torngat-lab-block.nft
 on_exit_restore= # a function the exit trap calls first (scenario 3: the labels)
+stage_pid=       # scenario 12: a stage stopped at its test stop on the node, until the cut
 DISK=
 ENTRIES=
 
@@ -288,7 +289,16 @@ settle() { # leaves nothing of an earlier scenario: no drop-in, no firewall rule
   guest "torngatd host-update cancel" >/dev/null 2>&1 || true
 }
 # On every exit: what a scenario registered to put back (the labels), then the drop-in and the rule.
+# A stage that scenario 12 left stopped at its test stop (a check failed before the cut): it holds
+# the node's host-update lock for good. Killed, waited for, then what it staged cancelled.
+stop_stage() {
+  [ -n "$stage_pid" ] || return 0
+  guest "kill $stage_pid 2>/dev/null; for i in \$(seq 100); do kill -0 $stage_pid 2>/dev/null || break; sleep 0.1; done; ! kill -0 $stage_pid 2>/dev/null && torngatd host-update cancel" >/dev/null 2>&1 ||
+    echo "FAIL: the stopped stage (pid $stage_pid) could not be ended and cancelled: ON THE NODE, BY HAND: kill $stage_pid; torngatd host-update cancel" >&2
+  stage_pid=
+}
 cleanup() {
+  stop_stage
   if [ -n "$on_exit_restore" ]; then
     "$on_exit_restore" || echo "FAIL: could not restore: DO THIS BY HAND ($on_exit_restore): $(labels | xargs)" >&2
   fi
@@ -1207,12 +1217,17 @@ cut_points=
 cut12() { # NAME POINT FILLERS
   local name=$1 pid res old raw state list v out tr
   [ "$(running)" = "$V" ] || { cuts_skipped=$((cuts_skipped + 1)); note "$name: SKIPPED, the node runs $(running), not $V (an earlier cut left it on the new version)"; return 1; }
-  guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+  out=$(guest "torngatd host-update cancel" 2>&1) ||
+    case $out in
+      *"another host-update command is running"*) fail "$name: another host-update command holds the node's lock (a stage left stopped by an earlier run?): $out" ;;
+      *) note "$name: cancel before the cut: $(echo $out)" ;;
+    esac
   drop_fillers
   make_fillers "$3"
   old=$(boot_id)
   pid=$(guest "rm -f /root/stage.out; TORNGAT_TEST_STAGE_STOP=$2 nohup torngatd host-update stage /root/update-$W >/root/stage.out 2>&1 </dev/null & echo \$!")
   [ -n "$pid" ] || fail "$name: stage did not start"
+  stage_pid=$pid
   res=$(guest "for i in \$(seq 3000); do grep -q 'stopped for a test after' /root/stage.out 2>/dev/null && { echo stopped; exit 0; }; kill -0 $pid 2>/dev/null || { echo ended; exit 0; }; sleep 0.1; done; echo timeout")
   [ "$res" = stopped ] || fail "$name: the stage did not stop at $2 ($res); its output: $(guest tail -2 /root/stage.out | xargs)"
   # The stop is at the planned place: the stage names the point it stopped at, and waits there.
@@ -1236,6 +1251,7 @@ cut12() { # NAME POINT FILLERS
   sleep 15
   wait_up 600 "$name"
   [ "$(boot_id)" != "$old" ] || fail "$name: the machine did not restart"
+  stage_pid= # gone with the cut
   cuts_hit=$((cuts_hit + 1))
   # After the restart.
   v=$(running)

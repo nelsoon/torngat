@@ -46,7 +46,6 @@ fn booted(running: &str) -> Booted {
         pcr_public_key: PCR.to_vec(),
         certificate: IMAGE_CRT.to_vec(),
         boot_id: BOOT.into(),
-        test_stop: None,
     }
 }
 
@@ -1128,7 +1127,9 @@ async fn an_unknown_record_format_is_refused() {
 #[test]
 fn a_test_stop_is_asked_only_with_the_switch_on_the_command_line() {
     let on = format!("root=/dev/mapper/root {STOP_SWITCH} panic=30");
-    let asked = |line: &str, name| StopPoint::asked(line.as_bytes(), name).unwrap();
+    let asked = |line: &str, name: Option<&str>| {
+        StopPoint::asked(line.as_bytes(), name.map(std::ffi::OsStr::new)).unwrap()
+    };
     for p in [StopPoint::Rename, StopPoint::Fsync1, StopPoint::Fsync2] {
         assert_eq!(asked(&on, Some(p.name())), Some(p));
         assert_eq!(asked(&format!("{STOP_SWITCH}\n"), Some(p.name())), Some(p));
@@ -1144,10 +1145,39 @@ fn a_test_stop_is_asked_only_with_the_switch_on_the_command_line() {
     }
     for bad in ["", "RENAME", "fsync3", "rename "] {
         assert!(
-            StopPoint::asked(on.as_bytes(), Some(bad)).is_err(),
+            StopPoint::asked(on.as_bytes(), Some(std::ffi::OsStr::new(bad))).is_err(),
             "{bad:?}"
         );
     }
+    // Not UTF-8: refused, not taken for no value.
+    use std::os::unix::ffi::OsStrExt;
+    assert!(
+        StopPoint::asked(
+            on.as_bytes(),
+            Some(std::ffi::OsStr::from_bytes(b"ren\xffame"))
+        )
+        .is_err()
+    );
+}
+
+/// Only `stage` reads the test stop: a bad value of the variable fails `stage` before anything is
+/// written, and never `cancel`.
+#[tokio::test]
+async fn only_stage_reads_the_test_stop() {
+    let w = World::new(Scenario::ReplacesOlder);
+    let before = snapshot(&w.disk(RUNNING));
+    let mut d = w.disk(RUNNING);
+    d.bad_test_stop = true;
+    let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+    assert!(matches!(r, Err(StageError::Disk(_))), "{r:?}");
+    untouched(&d, &before);
+    drop(d);
+    run_ok(&w).await;
+    let mut d = w.disk(RUNNING);
+    d.bad_test_stop = true;
+    assert_eq!(cancel(&mut d).unwrap(), v(NEW));
+    assert_cancelled(&d, &before, "a bad test stop");
+    assert!(!d.test_stop_read, "cancel read the test stop");
 }
 
 /// A release image never stops for a test: the stop asked for is dropped unless the node's own
@@ -1168,10 +1198,42 @@ async fn a_release_image_never_stops_for_a_test() {
 
     let w = World::new(Scenario::ReplacesOlder);
     let mut d = w.disk(RUNNING);
-    d.booted.test_stop = Some(StopPoint::Rename);
+    d.test_stop = Some(StopPoint::Rename);
     let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
     assert!(matches!(r, Ok(Outcome::Staged(s)) if s == v(NEW)), "{r:?}");
     assert_eq!(d.stops, [None]);
+}
+
+/// A development image does stop: a whole `stage` on a bundle signed by the development
+/// certificate, on a node whose own certificate is that one, installs its boot image with the
+/// stop asked for (the call site passes it through [`test_stop`]).
+#[tokio::test]
+async fn a_development_image_stops_where_asked() {
+    let w = World::new(Scenario::ReplacesOlder);
+    for e in std::fs::read_dir(&w.bundle).unwrap() {
+        let p = e.unwrap().path();
+        let n = p.file_name().unwrap().to_str().unwrap().to_owned();
+        if n.ends_with(".efi") {
+            std::fs::write(
+                &p,
+                include_bytes!("../../../hostupdate/tests/vectors-add-only/l1-uki-dev-signer.efi"),
+            )
+            .unwrap();
+        } else if n.contains("usr-x86-64-verity-sig.") {
+            let mut sig =
+                include_bytes!("../../../hostupdate/tests/vectors-add-only/l1-verity-sig-dev.json")
+                    .to_vec();
+            sig.resize(VERITY_SIG_SIZE, 0);
+            std::fs::write(&p, sig).unwrap();
+        }
+    }
+    let mut d = w.disk(RUNNING);
+    d.booted.certificate =
+        include_bytes!("../../../hostupdate/tests/vectors-add-only/l1-dev.crt").to_vec();
+    d.test_stop = Some(StopPoint::Rename);
+    let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+    assert!(matches!(r, Ok(Outcome::Staged(s)) if s == v(NEW)), "{r:?}");
+    assert_eq!(d.stops, [Some(StopPoint::Rename)]);
 }
 
 #[test]
