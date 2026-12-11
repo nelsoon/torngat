@@ -36,6 +36,7 @@ mod members;
 mod networks;
 mod removals;
 mod renewal_tokens;
+pub mod revision;
 pub mod routes;
 mod settings;
 mod storage;
@@ -84,6 +85,9 @@ pub struct AppState {
     pub admin_keys: admin_keys::KeyCache,
     /// Pin of the cluster CA, embedded in the join tokens this server hands out.
     pub ca_hash: torngat_pki::CaHash,
+    /// The uid of the store's cluster, in every revision token (etag) this server gives
+    /// ([`revision`]): a restore makes a new one, so a token from before it is refused.
+    pub cluster: torngat_store::ClusterUid,
     pub backup: Backup,
     /// Where image uploads are kept; `None`: uploads are refused.
     pub uploads: Option<torngat_uploads::Uploads>,

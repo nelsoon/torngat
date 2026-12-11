@@ -60,7 +60,7 @@ pub(crate) async fn require_type(st: &AppState, t: &Name) -> Result<(), ApiError
 async fn require(st: &AppState, key: Key, what: &str, n: &Name) -> Result<(), ApiError> {
     let found: Option<Object<serde_json::Value, serde_json::Value>> =
         match st.store.get(&key).await? {
-            Some(v) => Some(decode(v)?),
+            Some(v) => Some(decode(st, v)?),
             None => None,
         };
     match found {
@@ -147,7 +147,7 @@ pub async fn delete_pool(
         .find_for_delete(&st, &Scope::Platform, &n, query(q)?)
         .await?;
     let rev = cur.revision;
-    let p: StoragePool = decode(cur)?;
+    let p: StoragePool = decode(&st, cur)?;
     // A reservation made after this read changes the revision, so the delete fails.
     if !p.status.reservations.is_empty() {
         return Err(ApiError::FailedPrecondition(format!(
@@ -329,7 +329,7 @@ async fn find_by_uid(
     let Some(v) = st.store.get(&VOLUMES.key(scope, n)?).await? else {
         return Ok(None);
     };
-    let v: Volume = decode(v)?;
+    let v: Volume = decode(st, v)?;
     Ok((v.metadata.uid == uid).then_some(v))
 }
 
@@ -416,7 +416,7 @@ async fn undo(st: &AppState, scope: &Scope, n: &Name, uid: Uuid) -> Result<(), A
             return Ok(());
         };
         let rev = cur.revision;
-        let mut v: Volume = decode(cur)?;
+        let mut v: Volume = decode(st, cur)?;
         if v.metadata.uid != uid {
             return Ok(());
         }
@@ -477,7 +477,7 @@ pub async fn delete_volume(
     let n = name("volume", &volume)?;
     let cur = VOLUMES.find_for_delete(&st, &scope, &n, query(q)?).await?;
     let rev = cur.revision;
-    let mut v: Volume = decode(cur)?;
+    let mut v: Volume = decode(&st, cur)?;
     if let Some(e) = image_volume(&v) {
         return Err(e);
     }

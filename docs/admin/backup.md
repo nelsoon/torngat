@@ -281,6 +281,10 @@ and deletes made since, nodes removed, roles changed. Instances made since are s
 it connects, as after a restore; their disks are never deleted. Volumes made since are unknown, and their keys are
 gone.
 
+Etags read before the recovery are not refused as after a restore (the cluster keeps its identity), and one of a lost
+change can match a different, later change of the same object: after `recover-store`, read objects again before you
+change them with an etag, and tell the projects' users to do the same.
+
 ### The other controllers
 
 The recovered controller calls each of them at its peer address, every 10 seconds (every minute after 10 minutes),

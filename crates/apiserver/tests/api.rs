@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use torngat_apiserver::{ClientKey, router, testing};
+use torngat_apiserver::{ClientKey, revision, router, testing};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_store::Store;
 use tower::ServiceExt;
@@ -1046,6 +1046,87 @@ async fn malformed_etags_are_rejected() {
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
     }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The store revision of an etag the API gave, read with the codec, and the cluster it names.
+fn token(etag: &Value) -> revision::RevisionToken {
+    let text = etag.as_str().unwrap();
+    let inner = text.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+    revision::RevisionToken::decode(inner).unwrap()
+}
+
+/// Etags are revision tokens of this cluster, on every path that gives or takes one (an object's
+/// read, update and delete; a node's update, which sets its host target, and its removal). The
+/// same position in another cluster (a restored one), and the plain number in quotes that etags
+/// were before, are refused as stale (`409`); a text that is no token is a bad request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn etags_are_tokens_of_this_cluster_and_others_are_refused() {
+    let e = env().await;
+    let other = torngat_store::ClusterUid::from_bytes([0x12; 16]);
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        &format!("{BASE}?instance_id=vm-t"),
+        Some(json!({"spec": spec()})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let vm = format!("{BASE}/vm-t");
+    let (_, cur) = call(&e.app, "GET", &vm, None, true).await;
+    let read = token(&cur["metadata"]["etag"]);
+    assert_eq!(read.cluster, testing::cluster());
+
+    let foreign = json!(revision::etag(other, read.position).0);
+    let old = json!(format!("\"{}\"", read.position));
+    for (sent, status) in [
+        (foreign.clone(), StatusCode::CONFLICT),
+        (old.clone(), StatusCode::CONFLICT),
+        (json!("\"A!\""), StatusCode::BAD_REQUEST),
+    ] {
+        let body = json!({"etag": sent, "labels": {"a": "b"}});
+        let (s, v) = call(&e.app, "PATCH", &vm, Some(body), true).await;
+        assert_eq!(s, status, "{sent}: {v}");
+        let q = sent.as_str().unwrap().replace('"', "%22");
+        let (s, v) = call(&e.app, "DELETE", &format!("{vm}?etag={q}"), None, true).await;
+        assert_eq!(s, status, "{sent}: {v}");
+    }
+    let (_, now) = call(&e.app, "GET", &vm, None, true).await;
+    assert_eq!(now, cur, "nothing changed");
+
+    let body = json!({"etag": cur["metadata"]["etag"], "labels": {"a": "b"}});
+    let (s, changed) = call(&e.app, "PATCH", &vm, Some(body), true).await;
+    assert_eq!(s, StatusCode::OK, "{changed}");
+    let written = token(&changed["metadata"]["etag"]);
+    assert_eq!(written.cluster, testing::cluster());
+    assert!(written.position > read.position);
+    let (_, now) = call(&e.app, "GET", &vm, None, true).await;
+    assert_eq!(now["metadata"]["etag"], changed["metadata"]["etag"]);
+
+    // A node: its update (through the objects' common path) and its removal.
+    add_node(&e.store, "n1").await;
+    let n1 = "/v1/platform/nodes/n1";
+    let (_, node) = call(&e.app, "GET", n1, None, true).await;
+    let at = token(&node["metadata"]["etag"]);
+    assert_eq!(at.cluster, testing::cluster());
+    let target = json!({"roles": ["compute"], "host_version": "2026.2.0"});
+    for sent in [
+        json!(revision::etag(other, at.position).0),
+        json!(format!("\"{}\"", at.position)),
+    ] {
+        let body = json!({"etag": sent, "spec": target});
+        let (s, v) = call(&e.app, "PATCH", n1, Some(body), true).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{sent}: {v}");
+        let q = sent.as_str().unwrap().replace('"', "%22");
+        let (s, v) = call(&e.app, "DELETE", &format!("{n1}?etag={q}"), None, true).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{sent}: {v}");
+    }
+    let body = json!({"etag": node["metadata"]["etag"], "spec": target});
+    let (s, v) = call(&e.app, "PATCH", n1, Some(body), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["host_version"], "2026.2.0");
+    assert_eq!(token(&v["metadata"]["etag"]).cluster, testing::cluster());
     e.store.shutdown().await.unwrap();
 }
 
@@ -4715,8 +4796,9 @@ async fn the_boot_setting_is_for_administrators_and_follows_the_tpm_setting_by_d
         |required: bool| json!({"required": required, "pk": [], "kek": [], "db": [], "boot": []});
     let (s, v) = call(&e.app, "GET", B, None, true).await;
     assert_eq!(s, StatusCode::OK);
-    // No record yet: etag "0".
-    assert_eq!(split(v), (empty(true), json!("\"0\"")));
+    // No record yet: the etag of revision 0.
+    let none = revision::etag(testing::cluster(), 0).0;
+    assert_eq!(split(v), (empty(true), json!(none)));
     let (s, _) = call(
         &e.app,
         "PUT",
@@ -4785,6 +4867,10 @@ async fn the_boot_setting_is_for_administrators_and_follows_the_tpm_setting_by_d
     // "0" once a record exists: refused too; a malformed etag is a bad request.
     let mut zero = stored.clone();
     zero["etag"] = json!("\"0\"");
+    let (s, _) = call(&e.app, "PUT", B, Some(zero), true).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let mut zero = stored.clone();
+    zero["etag"] = json!(none);
     let (s, _) = call(&e.app, "PUT", B, Some(zero), true).await;
     assert_eq!(s, StatusCode::CONFLICT);
     let mut bad = stored;
