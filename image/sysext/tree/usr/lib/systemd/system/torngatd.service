@@ -58,12 +58,17 @@ LimitNOFILE=65536
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_IPC_LOCK
 AmbientCapabilities=
 NoNewPrivileges=yes
-# No debugging calls (ptrace, perf_event_open, process_vm_readv/writev, pidfd_getfd) and no BPF,
-# for it and all it starts (Q67 a): CAP_SYS_ADMIN would otherwise let it load BPF programs, which
-# read kernel and process memory. Nothing it runs uses them (lvm, cryptsetup, zfs, ip and nft
-# without their BPF commands, ovs, nvme, smartctl; QEMU runs in units of its own). A call
-# refused this way kills the process (SIGSYS).
-SystemCallFilter=~@debug bpf
+# No debugging calls (@debug: ptrace, perf_event_open, pidfd_getfd, ...), no BPF and no
+# process_vm_readv/writev (in @ipc, not @debug), for it and all it starts (owner's decision Q67 a):
+# a second layer beside Yama's scope 3, and CAP_SYS_ADMIN would otherwise let it load BPF
+# programs, which read kernel and process memory. Nothing it runs uses them (lvm, cryptsetup, zfs,
+# ip and nft without their BPF commands, ovs, nvme, smartctl; QEMU runs in units of its own).
+# A refused call fails with EPERM, the same denial (owner's decision Q68 a): a tool that probes a
+# call fails that call instead of being killed in the middle of its work. Native calls only: no
+# 32-bit entry point around the list.
+SystemCallFilter=~@debug bpf process_vm_readv process_vm_writev
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
 # Other users' processes are hidden from it (it has no CAP_SYS_PTRACE).
 ProtectProc=invisible
 # Devices: the standard pseudo devices and these only (lab-only default). Disks (SATA/SAS, virtio,

@@ -59,23 +59,26 @@ cluster level, and the members of the store keep their own peer protocol number.
 
 Going back to the previous release is a plain update back: it ignores the numbers.
 
-## No process reads the controller's memory; the node daemon is bounded (breaking)
+## No process debugs another or opens its memory; the node daemon is bounded (breaking)
 
-Every image, development builds included, now keeps processes on a node from reading each other's memory, root's
-included, and bounds the node daemon. See [what protects the controller](install.md#what-protects-the-controller).
+Every image, development builds included, now keeps processes on a node from attaching to each other (`ptrace`)
+or opening each other's memory (`/proc/<pid>/mem`), root's included, and bounds the node daemon. A root login and
+the system manager keep other ways to the controller's memory (they can change and restart its unit). See [what
+protects the controller](install.md#what-protects-the-controller).
 
 - Debuggers no longer work on a node, for any process and as root too (`kernel.yama.ptrace_scope = 3`, set before the
   root is mounted). The kernel is locked down in confidentiality mode (`lockdown=confidentiality` on the signed
   command line), debugfs and tracefs are not mounted, core dumps are off, and the boot check waits for these and for
   no swap: a node with swap on fails its boot check.
 - `torngatd.service` runs as root bounded to `CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO` and `CAP_IPC_LOCK`,
-  with no new privileges, no debugging or BPF system calls, and a list of devices. Its local socket is now made by
-  `torngatd.socket` (same path, owner, group and mode as before), started and stopped with it. The ZFS, md and loop
-  modules are loaded by `torngat-zfs-load.service` before `torngatd` starts, not by `torngatd.service` itself.
+  with no new privileges, a list of devices, and none of the system calls that debug another process or read its
+  memory (`ptrace`, `process_vm_readv`, BPF and the like fail with "Operation not permitted"). Its local socket is
+  now made by `torngatd.socket` (same path, owner, group and mode as before), started and stopped with it. The ZFS,
+  md and loop modules are loaded by `torngat-zfs-load.service` before `torngatd` starts, not by `torngatd.service`
+  itself.
 - An instance's state directory is now mode 0711 and its console log 0606 (they were 0700 and 0600), so that
-  `torngatd` reaches the log. A deleted
-  instance's state is removed by a short unit `torngat-vm-forget-<uid>.service` as the instance's own user, then by
-  `torngatd`.
+  `torngatd` reaches the log. A deleted instance's state is removed by a short unit
+  `torngat-vm-forget-<uid>.service` as the instance's own user, then by `torngatd`.
 - The metadata table's directory, `/run/torngat-meta`, is made by `torngatd.service` (mode 2750, group
   `torngat-meta`), not by `torngatd` itself.
 

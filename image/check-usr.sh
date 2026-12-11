@@ -33,7 +33,9 @@ cmp -s "$dir/$hardening" "$initrd/usr/$hardening" ||
 # That line is the only one setting the scope, in /usr and in the initrd: no other file (or second
 # line) sets it, to a lower value or at all (sysctl.d also takes "/" for "." and a leading "-").
 for t in "$dir" "$initrd/usr"; do
-  n=$(cat "$t"/lib/sysctl.d/* 2>/dev/null | grep -cE '^[[:space:]]*-?kernel[./]yama[./]ptrace_scope[[:space:]]*=') || true
+  # Each file on its own (grep -h, not cat): a file without a final newline cannot join its last
+  # line to the next file's first and hide it.
+  n=$(grep -hE '^[[:space:]]*-?kernel[./]yama[./]ptrace_scope[[:space:]]*=' "$t"/lib/sysctl.d/* 2>/dev/null | wc -l) || true
   [ "$n" = 1 ] || die "${t#"$dir"}/lib/sysctl.d sets kernel.yama.ptrace_scope $n times, not once"
 done
 # The initrd runs systemd-sysctl (its unit and its program are there), so that the file above is

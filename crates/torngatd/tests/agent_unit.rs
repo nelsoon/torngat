@@ -43,15 +43,22 @@ fn the_agent_is_root_bounded_to_four_capabilities() {
         "DevicePolicy=closed",
         "LimitCORE=0",
         "ProtectKernelModules=yes",
-        // Q67 a: no debugging calls, no BPF.
-        "SystemCallFilter=~@debug bpf",
+        // Q67 a: no debugging calls, no BPF, no process_vm_readv/writev (in @ipc, not @debug).
+        "SystemCallFilter=~@debug bpf process_vm_readv process_vm_writev",
+        // Q68 a: a refused call fails with EPERM, the same denial: a tool that probes a call
+        // fails that call instead of being killed in the middle of its work.
+        "SystemCallErrorNumber=EPERM",
+        // No other architecture's entry points around the list.
+        "SystemCallArchitectures=native",
     ] {
         assert!(l.contains(&want), "{want}");
     }
-    // Nothing allows them back: no allow-list filter after it, no error number that would let a
-    // refused call return.
-    assert_eq!(values(SERVICE, "SystemCallFilter"), ["~@debug bpf"]);
-    assert!(values(SERVICE, "SystemCallErrorNumber").is_empty());
+    // Nothing allows them back: one filter line only (a later allow list would add to it).
+    assert_eq!(
+        values(SERVICE, "SystemCallFilter"),
+        ["~@debug bpf process_vm_readv process_vm_writev"]
+    );
+    assert_eq!(values(SERVICE, "SystemCallErrorNumber"), ["EPERM"]);
     assert!(
         !l.iter()
             .any(|x| x.starts_with("User=") || x.starts_with("DynamicUser="))

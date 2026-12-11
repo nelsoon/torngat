@@ -432,6 +432,9 @@ usr_tree; printf -- '-kernel/yama/ptrace_scope=1\n' >"$initrd/usr/lib/sysctl.d/5
 usr_check fail 'usr check, another file sets the ptrace scope in the initrd (slashes, "-"): refused' release
 usr_tree; printf 'kernel.yama.ptrace_scope = 3\n' >>"$usr/$hard"; cp "$usr/$hard" "$initrd/usr/$hard"
 usr_check fail 'usr check, a second ptrace scope line in the hardening file: refused' release
+usr_tree; printf 'kernel.kptr_restrict = 2' >"$usr/lib/sysctl.d/10-no-newline.conf"
+printf 'kernel.yama.ptrace_scope = 1\n' >"$usr/lib/sysctl.d/20-other.conf"
+usr_check fail 'usr check, a scope line after a file without a final newline: refused' release
 usr_tree; printf 'kernel.kptr_restrict = 2\n' >"$usr/lib/sysctl.d/50-other.conf"
 usr_check pass 'usr check, another sysctl file without the ptrace scope' release
 for f in lib/systemd/system/systemd-sysctl.service lib/systemd/systemd-sysctl; do

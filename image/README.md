@@ -270,23 +270,26 @@ cards, unlocks the root with a USB keyboard, checks drivers, firmware files and 
 
 ## Hardening test
 
-Every image, dev or release, is built so that no process on the node reads another's memory, root's
-included (#144 step 1): Yama's ptrace scope 3 and the other settings of
+Every image, dev or release, is built so that no process on the node attaches to another (`ptrace`) or
+opens its memory (`/proc/<pid>/mem`), root's included (#144 step 1; a root login and PID 1 keep other ways,
+see `docs/SECURITY-NOTES.md` N10): Yama's ptrace scope 3 and the other settings of
 `usr/lib/sysctl.d/99-torngat-hardening.conf`, the same file in `/usr` and in the initrd (`check-usr.sh`
 checks both), so that it is set before the root is mounted and cannot be lowered after;
 `lockdown=confidentiality` on the signed command line (`check-lockdown.sh`); debugfs and tracefs not
 mounted (`sys-kernel-debug.mount` and `sys-kernel-tracing.mount` masked). The boot check waits for the
 first two and for no swap (`boot-check`). `check-usr.sh` also refuses a second line setting the ptrace
 scope (in `/usr` or the initrd), an initrd without `systemd-sysctl`, and debug or tracing mounts that are
-not masks. The node daemon runs as root bounded to four capabilities and without debugging or BPF system
-calls, its local socket made by `torngatd.socket` and the ZFS, md and loop modules loaded before it starts
+not masks. The node daemon runs as root bounded to four capabilities, with
+`SystemCallFilter=~@debug bpf process_vm_readv process_vm_writev` (a refused call fails with `EPERM`;
+native calls only), its local socket made by `torngatd.socket` and the ZFS, md and loop modules loaded before it starts
 (`torngat-zfs-load.service`).
 
 `NODE=ADDRESS SSH_KEY=KEY image/test/hardening.sh [SCENARIO...]` is its lab test, run like
 `test/host-update.sh` against a node that is already up, a member of the store: the agent's unit and
-process, that `bpf()` and `perf_event_open()` are refused under its bound, the kernel's settings (scenario
+process, that `bpf()`, `perf_event_open()`, `pidfd_getfd()` and `process_vm_readv()` fail with `EPERM` under
+its bound (x86-64 nodes only; skipped and said so otherwise), the kernel's settings (scenario
 `reboot` also writes a lower ptrace scope for the next boot, under the hardening file's own name in `/etc`,
-then reboots), that root reads none of the controller program's memory and the agent's bound none of
+then reboots), that root cannot ptrace the controller program or open its memory and the agent's bound opens none of
 its files, which long-running processes hold `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`,
 `CAP_SYS_MODULE` or `CAP_SYS_PTRACE` (against a list, in `docs/SECURITY-NOTES.md` N8), and that the path
 the system manager still gives the agent is open (N10). It never prints a key: a file of the

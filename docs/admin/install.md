@@ -162,21 +162,25 @@ On a node that is a controller, the controller program (`torngat-controller.serv
 as its own user, `torngat-controller`, with no capabilities, and its directory `/var/lib/torngat-controller` is that
 user's alone (mode 0700). Every image also closes the ways other processes on the node could read its memory:
 
-- No process may attach to another or read its memory, root included (`kernel.yama.ptrace_scope = 3`). It is set
-  before the root file system is mounted and cannot be lowered until the next boot: a debugger (`gdb`, `strace -p`)
-  does not work on the node, for any process.
+- No process may attach to another (`ptrace`) or open its memory (`/proc/<pid>/mem`), root included
+  (`kernel.yama.ptrace_scope = 3`). It is set before the root file system is mounted and cannot be lowered until
+  the next boot: a debugger (`gdb`, `strace -p`) does not work on the node, for any process.
 - The kernel is locked down in confidentiality mode (`lockdown=confidentiality` on the signed command line): root
   cannot read the kernel's memory (`/dev/mem`, `/proc/kcore`).
 - No core dumps, no swap: the boot check fails on a node with swap.
 - The node daemon, `torngatd.service`, runs as root but bounded to four capabilities (`CAP_NET_ADMIN`,
-  `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO`, `CAP_IPC_LOCK`), a list of devices and no debugging or BPF system calls, for
-  itself and everything it starts: it cannot open or change files of other users, the controller's included. `systemctl show torngatd -p
-  CapabilityBoundingSet` shows the bound.
+  `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO`, `CAP_IPC_LOCK`), a list of devices, and none of the system calls that debug
+  another process or read its memory (`ptrace`, `process_vm_readv`, BPF and the like: they fail with "Operation
+  not permitted"), for itself and everything it starts: it cannot open or change files of other users, the
+  controller's included. `systemctl show torngatd -p CapabilityBoundingSet -p SystemCallFilter` shows the bound.
 
-A root login (SSH, console) still has every capability: it can read the controller's files and its memory. Keep
-root logins to the people who may hold the cluster's keys. Not covered either:
-- the system manager and what it is asked to run: it can read the controller's memory, and the node daemon can
-  ask it to run a command as any user, the controller's included;
+A root login (SSH, console) still has every capability: it can read the controller's files, and it keeps other
+ways to the controller's memory than the two closed above. Through the system manager it can change the
+controller's unit (an `LD_PRELOAD` or another `ExecStart` in a drop-in) and restart it, which runs its own code
+inside the controller. Whether it can also read that memory with BPF is not verified (the kernel's lockdown may
+refuse it). Keep root logins to the people who may hold the cluster's keys. Not covered either:
+- the system manager (PID 1) and what it is asked to run: it starts the controller and can start it otherwise, and
+  the node daemon can ask it to run a command as any user, the controller's included;
 - the node daemon reading the node's disks below the file system (it manages them: encryption, LVM, ZFS), and
   with them the controller's files;
 - a kernel flaw, and whoever holds the machine itself.

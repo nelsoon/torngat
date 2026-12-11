@@ -715,7 +715,7 @@ controller's data or memory.
 | Path | After step 1 | Closed by |
 |---|---|---|
 | Read the controller's files | closed for the agent and the tools it starts | no `CAP_DAC_OVERRIDE`, no `CAP_DAC_READ_SEARCH`; a directory owned by another user at 0700; the access policy |
-| Read its memory (`ptrace`, `/proc/<pid>/mem`, core dumps, BPF) | closed for every process but a root login and PID 1 (a stated limit) | Yama `ptrace_scope=3` set in the initrd; the process is not dumpable; core dumps off; no debugging or BPF system calls for the agent |
+| Read its memory (`ptrace`, `/proc/<pid>/mem`, `process_vm_readv`, core dumps, BPF) | `ptrace` and `/proc/<pid>/mem` closed for every process, root included; a root login and PID 1 keep other ways (a drop-in and a restart of its unit), a stated limit | Yama `ptrace_scope=3` set in the initrd; the process is not dumpable; core dumps off; for the agent `SystemCallFilter=~@debug bpf process_vm_readv process_vm_writev` (`EPERM`) |
 | Read kernel memory | closed, if the image still works with it | `lockdown=confidentiality`; a closed device list |
 | Change a root-owned file that privileged code trusts | closed for the agent while its profile holds | the access policy: path and mount rules |
 | Be handed the keys, or a signature in the controller's name | closed, except before the pin | the member key; the cluster keys on the peer connection |
@@ -729,8 +729,9 @@ What step 1 does not guarantee:
 2. **A kernel exploit**, from any process. Lockdown narrows the kernel's interfaces. It does not
    fix kernel bugs.
 3. **A root login** (SSH, console). A root shell has every capability and no profile. It can
-   read the controller's files and its memory (a stated limit), and ask PID 1. Only the kernel
-   path is closed for it.
+   read the controller's files and ask PID 1. `ptrace`, `/proc/<pid>/mem` and the kernel's memory
+   are closed to it, but it keeps other ways to the controller's memory: a drop-in for the
+   controller's unit and a restart (a stated limit; BPF as root is unverified).
 4. **The base image's other root services**, such as the journal, udev, SSH and the Open
    vSwitch daemons, until each is inventoried and bounded. A test of the capability inventory
    lists each exception.

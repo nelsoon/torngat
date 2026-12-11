@@ -23,7 +23,7 @@ port=${SSH_PORT:-22}
 wait_boot=${BOOT_WAIT:-900}
 # The agent's bound (torngatd.service; lab-only default, the unit test holds the file to it).
 agent_caps="CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_IPC_LOCK"
-agent_filter="~@debug bpf"
+agent_filter="~@debug bpf process_vm_readv process_vm_writev"
 ctl_dir=/var/lib/torngat-controller
 ca_key=$ctl_dir/pki/ca.key
 # W3: the same name as the image's hardening file, so that this one replaces it in the root (an
@@ -43,7 +43,8 @@ note() { echo "NOTE: $*"; }
 # reach systemd-run whole.
 as_agent() {
   guest "systemd-run --quiet --pipe --wait --collect -p $(printf %q "CapabilityBoundingSet=$agent_caps") \
-    -p NoNewPrivileges=yes -p $(printf %q "SystemCallFilter=$agent_filter") -- /bin/sh -c $(printf %q "$1")"
+    -p NoNewPrivileges=yes -p $(printf %q "SystemCallFilter=$agent_filter") -p SystemCallErrorNumber=EPERM \
+    -p SystemCallArchitectures=native -- /bin/sh -c $(printf %q "$1")"
 }
 # WHAT must be refused under the agent's bound, with the kernel's own answer MESSAGE (not a
 # command that failed for another reason): refused WHAT MESSAGE COMMAND.
@@ -111,21 +112,25 @@ scenario_unit() {
   ok "the agent's unit and process: the bound, no new privileges, the filter, its devices, its socket"
 }
 
-# Q67 a: under the agent's bound, bpf() and perf_event_open() are refused (the process is killed),
-# though it keeps CAP_SYS_ADMIN. Without the filter, as root, the same calls only fail on their
-# arguments: the process lives. x86-64 numbers: bpf 321, perf_event_open 298.
+# Q67 a, Q68 a: under the agent's bound, bpf(), perf_event_open(), pidfd_getfd() and
+# process_vm_readv() fail with EPERM (1) and the process lives, though it keeps CAP_SYS_ADMIN.
+# Without the filter, as root, the same calls (all arguments 0) succeed or fail on their arguments,
+# never with EPERM: so the check fails if the filter is not there. The call's answer is printed:
+# "ok" or its errno. x86-64 numbers only.
 scenario_syscalls() {
   local c n out
+  [ "$(guest uname -m)" = x86_64 ] || { note "SKIPPED syscalls: the node is not x86_64 (the call numbers are x86-64's)"; return; }
   guest 'command -v perl' >/dev/null || fail "no perl on the node: the system call checks need it"
-  for c in bpf:321 perf_event_open:298; do
+  for c in bpf:321 perf_event_open:298 pidfd_getfd:438 process_vm_readv:310; do
     n=${c#*:}
-    out=$(guest "perl -e 'syscall($n, 0, 0, 0, 0, 0); exit 0'; echo status \$?" 2>&1)
-    [ "$out" = "status 0" ] || fail "${c%%:*} without the filter: $out (the control does not hold)"
-    out=$(as_agent "perl -e 'syscall($n, 0, 0, 0, 0, 0); exit 0'; echo status \$?" 2>&1) || true
-    # 159: killed by SIGSYS (31), the filter's answer.
-    [[ $out == *"status 159"* ]] || fail "${c%%:*} is not refused under the agent's bound: $out"
+    local call="perl -e '\$r = syscall($n, 0, 0, 0, 0, 0, 0); print \$r == -1 ? \$! + 0 : q(ok)'"
+    out=$(guest "$call" 2>&1)
+    [[ $out == ok || ($out =~ ^[0-9]+$ && $out != 1) ]] ||
+      fail "${c%%:*} without the filter: '$out', not success or an error other than EPERM (the control does not hold)"
+    out=$(as_agent "$call" 2>&1) || fail "${c%%:*} under the agent's bound: the process did not live ($out)"
+    [ "$out" = 1 ] || fail "${c%%:*} is not refused with EPERM under the agent's bound: '$out'"
   done
-  ok "bpf() and perf_event_open() are refused under the agent's bound"
+  ok "bpf(), perf_event_open(), pidfd_getfd() and process_vm_readv() fail with EPERM under the agent's bound"
 }
 
 # N7: the kernel's settings, the masks; and Yama's scope cannot be lowered.
@@ -150,7 +155,8 @@ scenario_kernel() {
   ok "the kernel: Yama 3 and not lowered, lockdown confidentiality, the sysctls, no swap, the masks"
 }
 
-# N7, H7: root cannot read the controller program's memory, nor (under the agent's bound) its files.
+# N7, H7: root cannot ptrace the controller program or open its memory, nor (under the agent's bound)
+# open or change its files.
 scenario_memory() {
   local pid
   pid=$(ctl_pid)
@@ -170,7 +176,7 @@ scenario_memory() {
   refused "chown $ctl_dir" "Operation not permitted" "chown --reference=$ctl_dir $ctl_dir"
   refused "chmod $ctl_dir" "Operation not permitted" "chmod --reference=$ctl_dir $ctl_dir"
   refused "list $ctl_dir" "Permission denied" "ls $ctl_dir"
-  ok "no root reading of the controller's memory; the agent's bound neither opens nor changes its files"
+  ok "root cannot ptrace the controller program or open its memory; the agent's bound neither opens nor changes its files"
 }
 
 # N8: which long-running processes hold a capability that reads another's memory or files.
@@ -185,8 +191,11 @@ allowed_exe=" /usr/lib/systemd/systemd /usr/lib/systemd/systemd-journald /usr/li
 executor=/usr/lib/systemd/systemd-executor
 scenario_inventory() {
   local out
-  [ "$(guest systemctl show -P ActiveState torngat-boot-check.service)" != activating ] ||
-    fail "the boot check is still running: wait for it"
+  local state
+  state=$(guest systemctl show -P ActiveState torngat-boot-check.service)
+  [ "$state" != activating ] || fail "the boot check is still running: wait for it"
+  # Passed (it stays active once it has): a failed or never-run check is not a node to count on.
+  [ "$state" = active ] || fail "the boot check is $state, not active (passed)"
   # CAP_DAC_OVERRIDE 1, CAP_DAC_READ_SEARCH 2, CAP_SYS_MODULE 16, CAP_SYS_PTRACE 19.
   out=$(guest 'for s in /proc/[0-9]*/status; do
       p=${s%/status}; p=${p#/proc/}

@@ -1886,7 +1886,10 @@ mod tests {
 
     /// On a node the agent is "other" to an instance's state directory (mode 0711: searchable,
     /// not readable) and has no `CAP_DAC_OVERRIDE`: once the forget unit has emptied it, the agent
-    /// removes it without listing it. Here the test's user loses read on its own directory.
+    /// removes it without listing it. Here the test's user loses read on its own directory. Run
+    /// as root, this proves nothing (root reads the directory anyway); the lab case
+    /// `a_deleted_instance_s_state_is_removed_under_the_agent_s_bound` (`tests/qemu_units.rs`)
+    /// runs it under the real bound.
     #[test]
     fn an_emptied_state_directory_is_removed_without_reading_it() {
         use std::os::unix::fs::PermissionsExt;
