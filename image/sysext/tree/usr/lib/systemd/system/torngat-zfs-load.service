@@ -1,0 +1,20 @@
+[Unit]
+# The modules whose devices torngatd's device list names, loaded before torngatd.service starts
+# (Wants= and After= there): ZFS if the image has it (/dev/zfs, the zvols), md (md, mdp) and loop.
+# A device class exists only once its module is loaded, and systemd sets torngatd's device list
+# when that unit starts, skipping a class that does not exist yet: the agent would be refused it
+# until its next start. The same holds for a disk of a class that no disk had when it started
+# (hot-plugged, its driver loaded only then): refused until torngatd restarts (lab-only: to be
+# seen on a node with a ZFS pool). torngatd cannot load modules itself. Nothing is imported by
+# this. No [Install] section.
+Description=Torngat: load the modules of the node daemon's devices
+Documentation=https://github.com/nelsoon/torngat
+Before=torngatd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# "-": an image without ZFS has no module, and that is not a failure.
+ExecStart=-/usr/sbin/modprobe -q zfs
+# md and loop: built as modules by the Debian kernel; "-": one built in is not a failure either.
+ExecStart=-/usr/sbin/modprobe -q -a md_mod loop

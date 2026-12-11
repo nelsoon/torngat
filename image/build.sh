@@ -325,6 +325,8 @@ for f in "${ukis[@]}"; do
   # end (the kernel would stop at it), so that section's text is what the kernel reads.
   objcopy -O binary --only-section=.cmdline "$f" "$extra/cmdline"
   "$here/check-cmdline.sh" "$mode" "${f##*/}" <"$extra/cmdline"
+  # And the kernel's lockdown, confidentiality mode, in dev and release builds alike (#144 step 1).
+  "$here/check-lockdown.sh" "${f##*/}" <"$extra/cmdline"
   cmdline=" $(tr -d '\0' <"$extra/cmdline") "
   [[ $cmdline =~ \ usrhash=([0-9a-f]{64})\  ]] || die "no usrhash= in the command line of ${f##*/}"
   [ -z "$dev" ] || [[ $cmdline == *" $stage_stop "* ]] || die "no $stage_stop in the command line of ${f##*/} (a --dev build)"
@@ -393,7 +395,7 @@ done
 [ "${#ukis[@]}" = 1 ] && [ "${ukis[0]##*/}" = "torngat_$version.efi" ] &&
   cmp -s "$out/torngat_$version.efi" "${ukis[0]}" ||
   die "$out/torngat_$version.efi is missing, or is not the UKI on the ESP, or that is not named torngat_$version.efi"
-# What is in /usr and the initrd: the watchdog, no units that update by themselves, and the test
+# What is in /usr and the initrd: the watchdog, Yama's scope, no units that update by themselves, and the test
 # switch in a --dev image only (check-usr.sh). /usr is read from the bundle's copy of slot A, the same
 # bytes as above; of the UKI's initrd only what check-usr.sh reads is extracted.
 fsck.erofs -d0 --extract="$extra.usr" --no-preserve "$out/torngat_$version.usr-x86-64.${a_uuid[0]//-/}.raw" ||
@@ -403,7 +405,8 @@ fsck.erofs -d0 --extract="$extra.usr" --no-preserve "$out/torngat_$version.usr-x
 # replaces a mask or adds the programs by the names and paths check-initrd knows (extract-initrd.py
 # refuses a path under a link). Code of another name in a later archive is not caught.
 "$here/extract-initrd.py" "$extra/initrd.check" "$extra.initrd/tree" "$extra/initrd.all" \
-  'usr/lib/systemd/system.conf.d/*' 'usr/lib/modules/*/kernel/drivers/watchdog/*' ||
+  'usr/lib/systemd/system.conf.d/*' 'usr/lib/modules/*/kernel/drivers/watchdog/*' 'usr/lib/sysctl.d/*' \
+  usr/lib/systemd/system/systemd-sysctl.service usr/lib/systemd/systemd-sysctl ||
   die "cannot extract the initrd of ${ukis[0]##*/}"
 "$here/tools/check-initrd" "$extra/initrd.all" || die "${ukis[0]##*/}: its initrd could merge extensions"
 "$here/check-usr.sh" "$mode" "$extra.usr" "$extra.initrd/tree"

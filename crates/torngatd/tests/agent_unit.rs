@@ -1,0 +1,173 @@
+//! The agent's units as the image ships them (#144 step 1, S1-8): `torngatd.service` runs it as
+//! root bounded to four capabilities, `torngatd.socket` makes its local socket. What the lab
+//! shows of them is in `image/test/hardening.sh`; these hold the files to it.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+const SERVICE: &str =
+    include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service");
+const SOCKET: &str =
+    include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.socket");
+const ZFS: &str =
+    include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngat-zfs-load.service");
+
+/// The agent's system call filter (Q67 a, Q71 a).
+const FILTER: &str = "SystemCallFilter=~@debug bpf process_vm_readv process_vm_writev \
+    fanotify_init open_tree move_mount fsopen fsconfig fsmount fspick mount_setattr";
+
+/// The unit's settings, comments left out.
+fn lines(unit: &str) -> Vec<&str> {
+    unit.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect()
+}
+
+/// The values of `key` in the unit, in order.
+fn values<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
+    lines(unit)
+        .into_iter()
+        .filter_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+        .collect()
+}
+
+/// N7: the agent runs with these four capabilities at most (lab-only default), for it and all it
+/// starts; never one of those that would give it the controller's files or memory.
+#[test]
+fn the_agent_is_root_bounded_to_four_capabilities() {
+    assert_eq!(
+        values(SERVICE, "CapabilityBoundingSet"),
+        ["CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_IPC_LOCK"]
+    );
+    let l = lines(SERVICE);
+    for want in [
+        "AmbientCapabilities=",
+        "NoNewPrivileges=yes",
+        "ProtectProc=invisible",
+        "DevicePolicy=closed",
+        "LimitCORE=0",
+        "ProtectKernelModules=yes",
+        // Q67 a: no debugging calls, no BPF, no process_vm_readv/writev (in @ipc, not @debug).
+        // Q71 a: no fanotify and none of the new mount calls (no idmapped mount, no file handed
+        // around its modes).
+        FILTER,
+        // Q68 a: a refused call fails with EPERM, the same denial: a tool that probes a call
+        // fails that call instead of being killed in the middle of its work.
+        "SystemCallErrorNumber=EPERM",
+        // No other architecture's entry points around the list.
+        "SystemCallArchitectures=native",
+        // Q71 a: no user namespace (in one, it would have every capability over a mount it
+        // clones).
+        "RestrictNamespaces=~user",
+    ] {
+        assert!(l.contains(&want), "{want}");
+    }
+    // Nothing allows them back: one filter line only (a later allow list would add to it).
+    assert_eq!(
+        values(SERVICE, "SystemCallFilter"),
+        [FILTER.strip_prefix("SystemCallFilter=").unwrap()]
+    );
+    assert_eq!(values(SERVICE, "SystemCallErrorNumber"), ["EPERM"]);
+    // One namespace line: a later one would replace or widen it.
+    assert_eq!(values(SERVICE, "RestrictNamespaces"), ["~user"]);
+    assert!(
+        !l.iter()
+            .any(|x| x.starts_with("User=") || x.starts_with("DynamicUser="))
+    );
+    // Nothing gives it a capability back (`+` runs a command as full root, only to make a
+    // directory, no module loads).
+    for (key, value) in l.iter().filter_map(|x| x.split_once('=')) {
+        if key.starts_with("Exec") && value.starts_with('+') {
+            assert!(value.starts_with("+/usr/bin/install -d "), "{key}={value}");
+        }
+        assert!(!value.contains("modprobe"), "{key}={value}");
+    }
+    let hidden: Vec<&str> = values(SERVICE, "InaccessiblePaths")
+        .iter()
+        .flat_map(|v| v.split_whitespace())
+        .collect();
+    for p in ["-/efi", "-/boot", "-/var/lib/torngat-controller"] {
+        assert!(hidden.contains(&p), "{p}");
+    }
+}
+
+/// Its devices: block classes and the control devices it uses, never `/dev/kvm`, `/dev/mem` or a
+/// class as wide as char-misc (lab-only default).
+#[test]
+fn the_agent_s_devices_are_listed() {
+    let allowed = values(SERVICE, "DeviceAllow");
+    assert!(!allowed.is_empty());
+    for a in &allowed {
+        let (dev, rights) = a.rsplit_once(' ').unwrap();
+        assert_eq!(rights, "rw", "{a}");
+        assert!(
+            dev.starts_with("block-") || dev.starts_with("/dev/"),
+            "a class other than block: {a}"
+        );
+        for never in ["/dev/kvm", "/dev/mem", "/dev/kmem", "/dev/port", "char-"] {
+            assert!(!dev.starts_with(never), "{a}");
+        }
+    }
+    for want in [
+        "/dev/net/tun",
+        "/dev/mapper/control",
+        "/dev/tpmrm0",
+        "/dev/zfs",
+    ] {
+        assert!(allowed.iter().any(|a| a.starts_with(want)), "{want}");
+    }
+    // ZFS's devices exist only once its module is loaded, before the list is set.
+    let wants = values(SERVICE, "Wants").join(" ");
+    let after = values(SERVICE, "After").join(" ");
+    assert!(
+        wants.contains("torngat-zfs-load.service") && after.contains("torngat-zfs-load.service")
+    );
+    let zfs = lines(ZFS);
+    for want in [
+        "Before=torngatd.service",
+        "Type=oneshot",
+        "ExecStart=-/usr/sbin/modprobe -q zfs",
+        "ExecStart=-/usr/sbin/modprobe -q -a md_mod loop",
+    ] {
+        assert!(zfs.contains(&want), "{want}");
+    }
+    assert!(!zfs.contains(&"[Install]"));
+}
+
+/// Q58 b: its socket is made by systemd as the agent made it (root's, the controller's group,
+/// 0660, at the path the controller asks on), and given to it as standard input; the agent is in
+/// no group (no `SupplementaryGroups=`).
+#[test]
+fn the_agent_s_socket_is_made_by_systemd_as_the_agent_made_it() {
+    let s = lines(SOCKET);
+    for want in [
+        format!("ListenStream={}", torngat_local::SOCKET),
+        "SocketUser=root".into(),
+        "SocketGroup=torngat-controller".into(),
+        "SocketMode=0660".into(),
+        "Accept=no".into(),
+        "PartOf=torngatd.service".into(),
+    ] {
+        assert!(s.contains(&want.as_str()), "{want}");
+    }
+    assert_eq!(values(SOCKET, "ListenStream").len(), 1, "one socket");
+    assert!(!s.contains(&"[Install]"), "started only with the agent");
+    let l = lines(SERVICE);
+    for want in ["Requires=torngatd.socket", "StandardInput=socket"] {
+        assert!(l.contains(&want), "{want}");
+    }
+    assert!(
+        values(SERVICE, "After")
+            .join(" ")
+            .contains("torngatd.socket")
+    );
+    // Its output never goes to the socket.
+    for key in ["StandardOutput", "StandardError"] {
+        assert_eq!(values(SERVICE, key), ["journal"], "{key}");
+    }
+    assert!(values(SERVICE, "SupplementaryGroups").is_empty());
+    // The metadata table's directory: set-group-id, of the metadata process's group.
+    assert!(l.contains(
+        &"ExecStartPre=+/usr/bin/install -d -m 2750 -o root -g torngat-meta /run/torngat-meta"
+    ));
+}

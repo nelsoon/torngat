@@ -166,6 +166,63 @@ async fn instances_are_units_of_their_own() {
     }
     assert_eq!(users.len(), 2, "two instances share a user");
 
+    // Q57 a (#144 step 1, S1-8): the state directory is 0711 and the console log 0606, so that the
+    // agent, root without CAP_DAC_OVERRIDE, reads it as "other"; but no other user reaches it:
+    // `/var/lib/private` is root's alone. Opened, never printed (`: <file`).
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let opens = |who: &[&str], path: &str| {
+            Command::new(who[0])
+                .args(&who[1..])
+                .args(["/bin/sh", "-c", ": <\"$0\"", path])
+                .status()
+                .unwrap()
+                .success()
+        };
+        let private = std::fs::metadata("/var/lib/private").unwrap();
+        assert_eq!(
+            (private.uid(), private.permissions().mode() & 0o777),
+            (0, 0o700)
+        );
+        let pids: Vec<String> = [ua, ub].iter().map(|u| show(*u, "MainPID")).collect();
+        let ids = |pid: &str| {
+            status(pid, "Uid")
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        for (i, u) in [ua, ub].into_iter().enumerate() {
+            let dir = format!("/var/lib/private/torngat-vm/{u}");
+            let m = std::fs::metadata(&dir).unwrap();
+            assert_eq!(
+                m.permissions().mode() & 0o7777,
+                0o711,
+                "the state directory"
+            );
+            let log = format!("{dir}/console.log");
+            let m = std::fs::metadata(&log).unwrap();
+            assert_eq!(m.permissions().mode() & 0o7777, 0o606, "the console log");
+            // The other instance's user, and nobody, cannot open it, by either path.
+            let other = ids(&pids[1 - i]);
+            for path in [log.as_str(), &console_log(u)] {
+                for who in [other.as_str(), "65534"] {
+                    let setpriv = ["setpriv", "--reuid", who, "--regid", who, "--clear-groups"];
+                    assert!(!opens(&setpriv, path), "another user opens a console log");
+                }
+                // Root under the agent's bounding set does (no CAP_DAC_OVERRIDE there).
+                let agent = [
+                    "setpriv",
+                    "--bounding-set",
+                    "-all,+net_admin,+sys_admin,+sys_rawio,+ipc_lock",
+                    "--inh-caps",
+                    "-all",
+                ];
+                assert!(opens(&agent, path), "the agent cannot open a console log");
+            }
+        }
+    }
+
     // Found again by a new agent.
     let found: BTreeSet<_> = rt().running().await.into_iter().collect();
     assert!(found.contains(&ua) && found.contains(&ub), "{found:?}");
@@ -561,4 +618,84 @@ fn qemu_size(uid: Uuid, pid: &str, volume: Uuid) -> u64 {
         .and_then(|n| n.pointer("/image/virtual-size"))
         .and_then(serde_json::Value::as_u64)
         .unwrap_or_else(|| panic!("no node {node}"))
+}
+
+/// The agent's bounding set, as `torngatd.service` sets it (`setpriv` form).
+const AGENT_BOUND: &str = "-all,+net_admin,+sys_admin,+sys_rawio,+ipc_lock";
+/// Set in the copy of this test run under the agent's bound: the instance whose state it forgets.
+const FORGET_UID: &str = "TORNGAT_TEST_FORGET_UID";
+
+/// A deleted instance's state is removed by the agent under its own bound (no
+/// `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH` or `CAP_FOWNER`): the forget unit empties it as the
+/// instance's user, then the agent removes the directory it may only search (mode 0711). The
+/// state is made as an instance's units make it; `forget` runs in a copy of this test started
+/// under `setpriv --bounding-set` with the unit's list.
+#[tokio::test]
+#[ignore = "needs root and systemd"]
+async fn a_deleted_instance_s_state_is_removed_under_the_agent_s_bound() {
+    let state = |u: Uuid| std::path::PathBuf::from(format!("/var/lib/private/torngat-vm/{u}"));
+    let others = |gone: Uuid| -> BTreeSet<Uuid> {
+        std::fs::read_dir("/var/lib/private/torngat-vm")
+            .into_iter()
+            .flatten()
+            .filter_map(|e| Uuid::parse_str(e.ok()?.file_name().to_str()?).ok())
+            .filter(|u| *u != gone)
+            .collect()
+    };
+    if let Ok(gone) = std::env::var(FORGET_UID) {
+        // The copy under the bound: it holds none of the three capabilities.
+        let caps = std::fs::read_to_string("/proc/self/status").unwrap();
+        let eff = caps
+            .lines()
+            .find_map(|l| l.strip_prefix("CapEff:"))
+            .map(|v| u64::from_str_radix(v.trim(), 16).unwrap())
+            .unwrap();
+        assert_eq!(
+            eff & ((1 << 1) | (1 << 2) | (1 << 3)),
+            0,
+            "not bounded: {eff:x}"
+        );
+        let gone = Uuid::parse_str(&gone).unwrap();
+        rt().forget(&others(gone)).await;
+        assert!(!state(gone).exists(), "state left");
+        return;
+    }
+    let gone = Uuid::now_v7();
+    let props: Vec<String> = qemu::forget_properties(gone)
+        .into_iter()
+        .filter(|p| !p.starts_with("Description="))
+        .chain(["Description=Torngat test: an instance's state".to_owned()])
+        .collect();
+    let mut c = Command::new("systemd-run");
+    c.args(["--quiet", "--wait", "--collect"]);
+    for p in &props {
+        c.arg("-p").arg(p);
+    }
+    let made = c
+        .args(["--", "/bin/sh", "-c"])
+        .arg(format!(
+            "cd /var/lib/torngat-vm/{gone} && : >uefi-vars.fd && : >console.log && chmod 0606 console.log && mkdir sub && : >sub/deep"
+        ))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    assert!(state(gone).join("console.log").exists());
+    let kept = others(gone);
+    let exe = std::env::current_exe().unwrap();
+    let bounded = Command::new("setpriv")
+        .args(["--bounding-set", AGENT_BOUND, "--inh-caps", "-all", "--"])
+        .arg(exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "a_deleted_instance_s_state_is_removed_under_the_agent_s_bound",
+        ])
+        .env(FORGET_UID, gone.to_string())
+        .status()
+        .unwrap();
+    assert!(bounded.success(), "forget under the agent's bound");
+    assert!(!state(gone).exists());
+    for u in kept {
+        assert!(state(u).exists(), "{u} removed");
+    }
 }

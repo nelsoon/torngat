@@ -15,6 +15,14 @@ esac
 
 # What is not healthy yet, if anything (one line).
 waiting_for() {
+  # The node's hardening (#144 step 1): no process reads another's memory with ptrace,
+  # /proc/<pid>/mem or process_vm_readv, root's included. The first two cannot be undone until the next boot; a swap could be turned on later.
+  [ "$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null)" = 3 ] ||
+    { echo "Yama's ptrace scope to be 3"; return; }
+  grep -q '\[confidentiality\]' /sys/kernel/security/lockdown 2>/dev/null ||
+    { echo "the kernel to be locked down (confidentiality)"; return; }
+  # A header line, and no swap under it: the controller's memory never goes to a disk.
+  [ "$(wc -l 2>/dev/null </proc/swaps)" = 1 ] || { echo "no swap to be on"; return; }
   [ -e /usr/lib/extension-release.d/extension-release.torngat-platform ] ||
     { echo "the platform extension to be merged"; return; }
   local u
