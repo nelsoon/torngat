@@ -4,7 +4,9 @@
 //! - The directory belongs to the instance's user, so a QEMU taken over by its guest controls
 //!   what is in it. The agent (root) opens the log without following a symlink and without
 //!   blocking, and only uses it if it is a regular file with one link not owned by root: never
-//!   another file it would leak or a FIFO it would hang on.
+//!   another file it would leak or a FIFO it would hang on. The agent runs without
+//!   `CAP_DAC_OVERRIDE` (#144 step 1): it reaches the log through its mode (0606, the directory
+//!   0711, see [`crate::qemu`]), as "other".
 //! - The log keeps its last [`KEEP`] bytes. What is before is cut out of the file (collapsed: it
 //!   shrinks, and QEMU appends on at its new end), so it stays small on disk and in size: QEMU's
 //!   unit limits its files' size. Where that cannot be done, the log starts over instead. Logs

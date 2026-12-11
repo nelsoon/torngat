@@ -1,0 +1,21 @@
+[Unit]
+# The agent's local socket, where the controller program asks it (crates/local). Made by systemd,
+# not by the agent: the agent has no CAP_CHOWN to give it the controller's group (#144 step 1), and
+# is not a member of that group. Pulled in by torngatd.service (Requires=), and stopped and
+# restarted with it, so that a connection never starts an agent an operator stopped. No [Install]
+# section, nothing enables it.
+Description=Torngat node daemon's local socket
+Documentation=https://github.com/nelsoon/torngat
+PartOf=torngatd.service
+
+[Socket]
+ListenStream=/run/torngat/agent.sock
+# As the agent made it before: root's, the controller's group, 0660. The agent checks all three
+# before it serves (torngat_local::server::Server::inherited), and admits only the controller's
+# user on each connection.
+SocketUser=root
+SocketGroup=torngat-controller
+SocketMode=0660
+DirectoryMode=0755
+# One listening socket, handed to torngatd.service as its standard input.
+Accept=no
