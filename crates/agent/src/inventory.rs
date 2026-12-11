@@ -197,6 +197,47 @@ pub fn controller_refusal() -> Option<&'static str> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// What the node reports of its membership of the store (`status.membership`): set by the daemon
+/// from `node.json` and its wipes of the controller's directory; `None` until it is set (and on a
+/// process that sets none).
+static MEMBERSHIP: std::sync::Mutex<Option<torngat_api::node::MembershipReport>> =
+    std::sync::Mutex::new(None);
+
+/// Told when a field of the status that is sent at once changed ([`set_membership`]): the status
+/// loop wakes then, not at its next look.
+static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Sets the membership reported from now on, sent at once (the status loop is woken); whether it
+/// changed.
+pub fn set_membership(report: Option<torngat_api::node::MembershipReport>) -> bool {
+    let changed = {
+        let mut m = MEMBERSHIP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = *m != report;
+        *m = report;
+        changed
+    };
+    if changed {
+        CHANGED.notify_one();
+    }
+    changed
+}
+
+/// The membership, as reported now.
+pub fn membership() -> Option<torngat_api::node::MembershipReport> {
+    MEMBERSHIP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Waits until a field sent at once changed (a change made before the wait, and not waited for
+/// yet, ends it at once).
+pub(crate) async fn changed() {
+    CHANGED.notified().await;
+}
+
 /// Collects this host's inventory.
 pub fn collect(agent_version: &str) -> NodeStatus {
     let arch = match std::env::consts::ARCH {
@@ -241,6 +282,7 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         controller_keys: controller_keys(),
         runs_controller: runs_controller(),
         controller_refusal: controller_refusal().map(str::to_owned),
+        membership: membership(),
     }
 }
 

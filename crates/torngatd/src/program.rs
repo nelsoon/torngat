@@ -702,12 +702,18 @@ pub(crate) async fn standby_loop(
 /// the program's own evidence that its membership ended, recorded in its copy (or no copy, the
 /// program never ran there, and no store; [`kept::wipe_allowed`]). The copy goes last, so a wipe
 /// cut short is finished by the next. A void recovery state of an ended membership is removed; a recovery
-/// cut short refuses.
+/// cut short refuses. What it removed is synced before it exits 0 ([`member::wipe`]).
+///
+/// Its refusals the agent reports in the node's status (`status.membership`, RR-2) end with their
+/// own exit status: [`crate::EXIT_NO_EVIDENCE`], [`crate::EXIT_BUSY`] (the directory held) and
+/// [`crate::EXIT_RECOVERY_CUT_SHORT`]; any other failure with 1.
 pub(crate) async fn wipe(data: PathBuf, socket: PathBuf) -> Res<()> {
     refuse_root()?;
     crate::private_dir(&data)?;
     let _running = crate::hold_state(&data)?;
-    crate::recover::refuse_if_cut_short(&data)?;
+    if let Some(why) = crate::recover::cut_short(&data)? {
+        return Err(CutShort(why).into());
+    }
     let ca = Kept::read(&data)?.map(|k| k.ca()).transpose()?;
     let (_client, m) = hello(&socket, ca).await?;
     if let Some(m) = &m
@@ -1008,6 +1014,46 @@ pub(crate) mod tests {
                 assert!(!args.data.join(gone).exists(), "{gone}");
             }
         }
+    }
+
+    /// RR-2 (#240, owner's decision Q50 a): the wipe's refusals that the agent reports end with
+    /// their own exit status: no evidence that the membership ended (a copy without it, or a store
+    /// without a copy) [`crate::EXIT_NO_EVIDENCE`], the directory held by another process
+    /// [`crate::EXIT_BUSY`], a recovery cut short [`crate::EXIT_RECOVERY_CUT_SHORT`]; any other
+    /// refusal (here the agent naming a membership) 1. A wipe that runs exits 0.
+    #[tokio::test]
+    async fn the_wipe_s_refusals_end_with_their_own_exit_status() {
+        let none = held(false, false);
+        let evidence = Some(Some(Evidence::Records));
+        let refused = |e: &crate::Res<()>| crate::exit_status(&**e.as_ref().unwrap_err());
+        for (ended, status) in [
+            (Some(None), crate::EXIT_NO_EVIDENCE),
+            (None, crate::EXIT_NO_EVIDENCE),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (args, _) = against_fake(dir.path(), Some(none.clone())).await;
+            fill(&args.data, &none, ended);
+            let e = wipe(args.data.clone(), args.socket).await;
+            assert_eq!(refused(&e), status, "{ended:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (args, _) = against_fake(dir.path(), Some(none.clone())).await;
+        fill(&args.data, &none, evidence);
+        std::fs::write(args.data.join("recover.json"), b"not json").unwrap();
+        let e = wipe(args.data.clone(), args.socket.clone()).await;
+        assert_eq!(refused(&e), crate::EXIT_RECOVERY_CUT_SHORT);
+        std::fs::remove_file(args.data.join("recover.json")).unwrap();
+        let held_by_another = crate::hold_state(&args.data).unwrap();
+        let e = wipe(args.data.clone(), args.socket.clone()).await;
+        assert_eq!(refused(&e), crate::EXIT_BUSY);
+        drop(held_by_another);
+        wipe(args.data.clone(), args.socket).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let member = held(true, false);
+        let (args, _) = against_fake(dir.path(), Some(member.clone())).await;
+        fill(&args.data, &member, evidence);
+        let e = wipe(args.data.clone(), args.socket).await;
+        assert_eq!(refused(&e), 1);
     }
 
     /// A later `hello` must name the membership of the first, but for the first leader named

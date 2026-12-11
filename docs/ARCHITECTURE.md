@@ -678,6 +678,15 @@ One executable, two programs:
   evidence (owner's decision Q6 a). The wipe unit empties the directory only with that record, or
   with no copy and no store (the program never ran there), and removes the copy last. The member
   key is one per member id, removed with the member directory by every wipe.
+- Role removal, the node's half (RR-2, #240): every end of a membership writes the mark
+  `cleared_member` in `node.json` in the replace that removes the section (the id the leave named,
+  the id below a later join's, or the id held on a `left`). The wipe syncs what it removed before
+  it exits 0, and exits 77 without the program's evidence, 75 with its directory held, 78 with a
+  recovery cut short. The agent reports `status.membership` from `node.json` and the wipes of its
+  own run (`agent_side::Clearing`): `held`, `cleared` only after a wipe begun under the mark exited
+  0, else `clearing` with the reason its exit status gives, `pending` before one ended, or
+  `no_wipe` without the controller's user; the agent's status loop sends a change at once. The
+  controller stores the report with the node, validated, and decides nothing from it yet (RR-3).
 - Where S1-7 stands (S1-7a and S1-7b, `crates/torngatd/src/offline.rs`): `init`, `restore`,
   `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` run in two halves. The node half, the
   process the operator starts as root, holds the node's directory, `node.json` and the terminal,
