@@ -16,6 +16,9 @@ rules and project invariants bind you.
 - Once the change works and before you report, do a simplify pass on the code you changed:
   reuse what already exists, simpler forms, dead code, wasted work. Then re-run the tests. The
   pass must not change behaviour or weaken a test.
+- Never wait with `pgrep -f` or any pattern that appears in the waiting command itself: the loop
+  matches itself and never ends. Wait on a PID (`while kill -0 <pid> 2>/dev/null; do sleep 5; done`)
+  or on a file the job writes when it ends.
 - Do not commit, push or open a PR unless the brief says so. No attribution trailers.
 - Report: what changed (files), what you ran, a `Simplify:` section (what the pass changed, or
   that it found nothing), what is left or uncertain.
