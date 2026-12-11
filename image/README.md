@@ -377,6 +377,18 @@ Development images (`--dev`) also have
 `torngat.test.boot-check=fail` on the signed command line, the boot check fails. A release build
 stops if any file in its `/usr` holds that string (`check-usr.sh`).
 
+Development images also carry `torngat.test.stage-stop` on their signed command line (`build.sh
+--dev` adds it, and stops when a UKI it built lacks it). On such a node `torngatd host-update stage`
+run with `TORNGAT_TEST_STAGE_STOP=rename`, `fsync1` or `fsync2` stops for good right after the boot
+image's rename, or after the first or second sync after it, and says so on standard error, so that
+`test/host-update.sh` scenario 12 can cut the power there without a debugger (the node hardening of
+#144 refuses `ptrace` to root too). The stop is made only when the node's own image certificate is
+a development one; a release build refuses the switch on its command line (`check-cmdline.sh`), and
+so does an update check on a release node. Only `stage` reads the variable: a value that is no
+point fails `stage` before it writes anything, never `cancel`. Do not leave
+`TORNGAT_TEST_STAGE_STOP` exported in a root shell on a development node: every later `stage` from
+that shell stops for good, holding the update lock until it is killed or the power is cut.
+
 Do not run `bootctl install` or `bootctl update` on a node. `update` replaces the boot loader on the
 ESP with the one in `/usr` when that one is newer (`systemd-bootx64.efi.signed`, which the build signs
 with the image key); with the same version, as in a fresh image, it changes nothing. The boot loader

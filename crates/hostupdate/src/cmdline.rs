@@ -212,6 +212,7 @@ mod tests {
                 Err(TestSwitch),
             ),
             (format!("{BASE} rd.torngat.test.x"), Err(TestSwitch)),
+            (format!("{BASE} torngat.test.stage-stop"), Err(TestSwitch)),
             (format!("{BASE} sysctl.kernel.panic=0"), Err(Sysctl)),
             (format!("{BASE} rd.sysctl/kernel/panic=0"), Err(Sysctl)),
             (format!("{BASE} panic=0"), Err(WrongValue)),
