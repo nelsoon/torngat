@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Lab test of the node's hardening (#144 step 1, S1-8; docs/SECURITY-NOTES.md "the controller
-# program", N7, N8, N10): the agent's bound and system call filter, the kernel's settings, that no
-# process reads the controller program's memory, which long-running processes hold the capabilities
-# that would, and the one path still open (N10, H8).
+# program", N7, N8, N10): the agent's bound, system call filter and namespaces, the kernel's
+# settings, that no process reads the controller program's memory with ptrace or /proc/<pid>/mem,
+# which long-running processes hold the capabilities that would, and the one path still open (N10,
+# H8).
 #
 #   NODE=ADDRESS SSH_KEY=KEY image/test/hardening.sh [SCENARIO...]   (no argument: all but reboot)
 #   image/test/hardening.sh list
@@ -23,7 +24,7 @@ port=${SSH_PORT:-22}
 wait_boot=${BOOT_WAIT:-900}
 # The agent's bound (torngatd.service; lab-only default, the unit test holds the file to it).
 agent_caps="CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_IPC_LOCK"
-agent_filter="~@debug bpf process_vm_readv process_vm_writev"
+agent_filter="~@debug bpf process_vm_readv process_vm_writev fanotify_init open_tree move_mount fsopen fsconfig fsmount fspick mount_setattr"
 ctl_dir=/var/lib/torngat-controller
 ca_key=$ctl_dir/pki/ca.key
 # W3: the same name as the image's hardening file, so that this one replaces it in the root (an
@@ -38,13 +39,13 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
 note() { echo "NOTE: $*"; }
 # A command run on the node under the agent's bound, as root (what the agent can do): its
-# capabilities and its system call filter, as torngatd.service sets them. ssh joins its arguments
+# capabilities, its system call filter and its namespaces, as torngatd.service sets them. ssh joins its arguments
 # into one line for the node's shell: each is quoted once here, so that the bound and the command
 # reach systemd-run whole.
 as_agent() {
   guest "systemd-run --quiet --pipe --wait --collect -p $(printf %q "CapabilityBoundingSet=$agent_caps") \
     -p NoNewPrivileges=yes -p $(printf %q "SystemCallFilter=$agent_filter") -p SystemCallErrorNumber=EPERM \
-    -p SystemCallArchitectures=native -- /bin/sh -c $(printf %q "$1")"
+    -p SystemCallArchitectures=native -p 'RestrictNamespaces=~user' -- /bin/sh -c $(printf %q "$1")"
 }
 # WHAT must be refused under the agent's bound, with the kernel's own answer MESSAGE (not a
 # command that failed for another reason): refused WHAT MESSAGE COMMAND.
@@ -86,12 +87,24 @@ scenario_unit() {
     fail "the agent's socket is not root:torngat-controller 0660"
   [ "$(guest stat -c '%U:%G %a' /run/torngat-meta)" = "root:torngat-meta 2750" ] ||
     fail "/run/torngat-meta is not root:torngat-meta 2750"
-  # Q67 a: its system call filter, a deny list with the debugging calls and bpf, applied.
+  # Q67 a, Q71 a: its system call filter, a deny list with the debugging calls, bpf, fanotify and
+  # the new mount calls, applied; a refused call answers EPERM (systemd shows it as a name or as
+  # its number, 1); native calls only.
   got=$(guest systemctl show -P SystemCallFilter torngatd.service)
   [[ $got == "~"* ]] || fail "torngatd's system call filter is not a deny list: $got"
-  for c in bpf ptrace perf_event_open process_vm_readv pidfd_getfd; do
+  for c in bpf ptrace perf_event_open process_vm_readv pidfd_getfd fanotify_init open_tree move_mount \
+    fsopen fsconfig fsmount fspick mount_setattr; do
     [[ " ${got#\~} " == *" $c "* ]] || fail "torngatd's system call filter lets $c through"
   done
+  got=$(guest systemctl show -P SystemCallErrorNumber torngatd.service)
+  [ "$got" = EPERM ] || [ "$got" = 1 ] || fail "torngatd's refused calls answer '$got', not EPERM"
+  got=$(guest systemctl show -P SystemCallArchitectures torngatd.service)
+  [ "$got" = native ] || fail "torngatd's system call architectures are '$got', not native"
+  # Q71 a: the namespaces it may make (systemd lists those allowed): no user namespace, and
+  # network and mount namespaces still (ip netns).
+  got=$(guest systemctl show -P RestrictNamespaces torngatd.service)
+  [[ " $got " != *" user "* && " $got " == *" net "* && " $got " == *" mnt "* ]] ||
+    fail "torngatd's namespaces are '$got': not without user, or without net and mnt"
   guest "grep -q '^Seccomp:[[:space:]]*2' /proc/$pid/status" || fail "torngatd runs without its system call filter"
   # Its device classes: each exists when the unit starts (a class missing then stays refused until
   # the next start). zvol only with ZFS, virtblk only on a machine with virtio disks.
@@ -112,16 +125,20 @@ scenario_unit() {
   ok "the agent's unit and process: the bound, no new privileges, the filter, its devices, its socket"
 }
 
-# Q67 a, Q68 a: under the agent's bound, bpf(), perf_event_open(), pidfd_getfd() and
-# process_vm_readv() fail with EPERM (1) and the process lives, though it keeps CAP_SYS_ADMIN.
-# Without the filter, as root, the same calls (all arguments 0) succeed or fail on their arguments,
-# never with EPERM: so the check fails if the filter is not there. The call's answer is printed:
-# "ok" or its errno. x86-64 numbers only.
+# Q71 a: no user namespace under the agent's bound, though root makes one without it. Q67 a,
+# Q68 a, Q71 a: under the bound, bpf(), perf_event_open(), pidfd_getfd(), process_vm_readv(),
+# fanotify_init() and open_tree() fail with EPERM (1) and the process lives, though it keeps
+# CAP_SYS_ADMIN. Without the filter, as root, the same calls (all arguments 0) succeed or fail on
+# their arguments, never with EPERM: so the check fails if the filter is not there. The call's
+# answer is printed: "ok" or its errno. x86-64 numbers only.
 scenario_syscalls() {
   local c n out
+  guest 'unshare -U true' || fail "root cannot make a user namespace without the bound (the control does not hold)"
+  refused "refuse a user namespace" "Operation not permitted" "unshare -U true"
+  ok "no user namespace under the agent's bound (unshare -U refused)"
   [ "$(guest uname -m)" = x86_64 ] || { note "SKIPPED syscalls: the node is not x86_64 (the call numbers are x86-64's)"; return; }
   guest 'command -v perl' >/dev/null || fail "no perl on the node: the system call checks need it"
-  for c in bpf:321 perf_event_open:298 pidfd_getfd:438 process_vm_readv:310; do
+  for c in bpf:321 perf_event_open:298 pidfd_getfd:438 process_vm_readv:310 fanotify_init:300 open_tree:428; do
     n=${c#*:}
     local call="perl -e '\$r = syscall($n, 0, 0, 0, 0, 0, 0); print \$r == -1 ? \$! + 0 : q(ok)'"
     out=$(guest "$call" 2>&1)
@@ -130,7 +147,7 @@ scenario_syscalls() {
     out=$(as_agent "$call" 2>&1) || fail "${c%%:*} under the agent's bound: the process did not live ($out)"
     [ "$out" = 1 ] || fail "${c%%:*} is not refused with EPERM under the agent's bound: '$out'"
   done
-  ok "bpf(), perf_event_open(), pidfd_getfd() and process_vm_readv() fail with EPERM under the agent's bound"
+  ok "bpf(), perf_event_open(), pidfd_getfd(), process_vm_readv(), fanotify_init() and open_tree() fail with EPERM under the agent's bound"
 }
 
 # N7: the kernel's settings, the masks; and Yama's scope cannot be lowered.
@@ -165,7 +182,13 @@ scenario_memory() {
   [ "$(guest stat -c %U "/proc/$pid/environ")" = root ] || fail "the controller program is dumpable"
   ! guest ": </proc/$pid/mem" 2>/dev/null || fail "root opens the controller program's memory"
   if guest command -v strace >/dev/null; then
-    ! guest "timeout 5 strace -p $pid -e trace=none" >/dev/null 2>&1 || fail "root attaches strace to it"
+    # Refused by the kernel: strace ends at once, status 1, with the kernel's answer. One that
+    # attached runs until timeout ends it (124): a failure, as is any other status.
+    local out st=0
+    out=$(guest "timeout 5 strace -p $pid -e trace=none 2>&1") || st=$?
+    [ "$st" != 124 ] || fail "root attaches strace to the controller program (it ran until the timeout)"
+    [ "$st" = 1 ] && [[ $out == *"Operation not permitted"* || $out == *PTRACE_SEIZE* ]] ||
+      fail "strace -p: status $st, not refused by the kernel: $out"
   else
     note "no strace on the node: the ptrace check is the /proc/<pid>/mem one"
   fi

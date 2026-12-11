@@ -6,7 +6,8 @@
 #
 # Exactly one lockdown= word, and it is lockdown=confidentiality (#144 step 1): root cannot read the
 # kernel's memory (/dev/mem, /proc/kcore, kprobes, BPF reading it), nor load an unsigned module, so
-# the agent (root without CAP_SYS_PTRACE) has no way around Yama to the controller program's memory.
+# the agent (root without CAP_SYS_PTRACE) has no way around Yama to the controller program's memory
+# through the kernel (its way through the system manager is SECURITY-NOTES N10's stated limit).
 # The kernel reads lockdown= alone (not rd.lockdown=, which nothing reads) and never lowers a mode
 # once set; a second word is refused all the same, so that the line says one thing. Both dev and
 # release images (Q13 a). Not in check-cmdline.sh: that one has a Rust copy the node applies to an

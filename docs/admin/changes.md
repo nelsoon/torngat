@@ -61,9 +61,10 @@ Going back to the previous release is a plain update back: it ignores the number
 
 ## No process debugs another or opens its memory; the node daemon is bounded (breaking)
 
-Every image, development builds included, now keeps processes on a node from attaching to each other (`ptrace`)
-or opening each other's memory (`/proc/<pid>/mem`), root's included, and bounds the node daemon. A root login and
-the system manager keep other ways to the controller's memory (they can change and restart its unit). See [what
+Every image, development builds included, now keeps processes on a node from reading each other's memory with
+`ptrace`, `/proc/<pid>/mem` or `process_vm_readv`, root's included, and bounds the node daemon. A root login, the
+system manager and the node daemon keep another way to the controller's memory (they can change and restart its
+unit). See [what
 protects the controller](install.md#what-protects-the-controller).
 
 - Debuggers no longer work on a node, for any process and as root too (`kernel.yama.ptrace_scope = 3`, set before the
@@ -72,7 +73,9 @@ protects the controller](install.md#what-protects-the-controller).
   no swap: a node with swap on fails its boot check.
 - `torngatd.service` runs as root bounded to `CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO` and `CAP_IPC_LOCK`,
   with no new privileges, a list of devices, and none of the system calls that debug another process or read its
-  memory (`ptrace`, `process_vm_readv`, BPF and the like fail with "Operation not permitted"). Its local socket is
+  memory (`ptrace`, `process_vm_readv`, BPF and the like fail with "Operation not permitted"), no `fanotify`, none
+  of the new mount calls (`open_tree`, `fsopen` and the like) and no user namespace (`unshare -U` fails under it),
+  so that it cannot go around other users' file modes. Its local socket is
   now made by `torngatd.socket` (same path, owner, group and mode as before), started and stopped with it. The ZFS,
   md and loop modules are loaded by `torngat-zfs-load.service` before `torngatd` starts, not by `torngatd.service`
   itself.

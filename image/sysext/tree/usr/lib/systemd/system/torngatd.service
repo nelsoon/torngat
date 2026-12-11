@@ -61,14 +61,21 @@ NoNewPrivileges=yes
 # No debugging calls (@debug: ptrace, perf_event_open, pidfd_getfd, ...), no BPF and no
 # process_vm_readv/writev (in @ipc, not @debug), for it and all it starts (owner's decision Q67 a):
 # a second layer beside Yama's scope 3, and CAP_SYS_ADMIN would otherwise let it load BPF
-# programs, which read kernel and process memory. Nothing it runs uses them (lvm, cryptsetup, zfs,
-# ip and nft without their BPF commands, ovs, nvme, smartctl; QEMU runs in units of its own).
+# programs, which read kernel and process memory. No fanotify and none of the new mount calls, and
+# no user namespace (owner's decision Q71 a): with CAP_SYS_ADMIN, fanotify hands it open files of
+# other users, and an idmapped clone of a mount would show it the controller's files as its own.
+# mount(2) stays (`ip netns`), which makes no idmapped mount. Nothing it runs uses them (lvm,
+# cryptsetup, zfs (pools imported with -N, zvols only), ip and nft without their BPF commands,
+# `ip netns` (network and mount namespaces only), ovs, nvme, smartctl, systemctl, systemd-run;
+# libudev's and systemd's open_tree falls back on EPERM; QEMU runs in units of its own). A kernel
+# from 6.15 adds open_tree_attr, to be named here then.
 # A refused call fails with EPERM, the same denial (owner's decision Q68 a): a tool that probes a
 # call fails that call instead of being killed in the middle of its work. Native calls only: no
 # 32-bit entry point around the list.
-SystemCallFilter=~@debug bpf process_vm_readv process_vm_writev
+SystemCallFilter=~@debug bpf process_vm_readv process_vm_writev fanotify_init open_tree move_mount fsopen fsconfig fsmount fspick mount_setattr
 SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
+RestrictNamespaces=~user
 # Other users' processes are hidden from it (it has no CAP_SYS_PTRACE).
 ProtectProc=invisible
 # Devices: the standard pseudo devices and these only (lab-only default). Disks (SATA/SAS, virtio,

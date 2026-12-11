@@ -15,8 +15,8 @@ esac
 
 # What is not healthy yet, if anything (one line).
 waiting_for() {
-  # The node's hardening (#144 step 1): no process attaches to another or opens its memory, root's
-  # included. The first two cannot be undone until the next boot; a swap could be turned on later.
+  # The node's hardening (#144 step 1): no process reads another's memory with ptrace,
+  # /proc/<pid>/mem or process_vm_readv, root's included. The first two cannot be undone until the next boot; a swap could be turned on later.
   [ "$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null)" = 3 ] ||
     { echo "Yama's ptrace scope to be 3"; return; }
   grep -q '\[confidentiality\]' /sys/kernel/security/lockdown 2>/dev/null ||
