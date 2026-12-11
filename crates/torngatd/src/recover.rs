@@ -150,16 +150,6 @@ impl State {
     }
 }
 
-/// [`refuse_if_cut`], but not for a controller that stood down (`recover.json` phase `void`, read
-/// as such whatever its membership): [`at_start`] tells what that one does, once the membership is
-/// known.
-pub(crate) fn refuse_if_cut_short(data: &Path) -> Res<()> {
-    match cut_short(data)? {
-        Some(why) => Err(why.into()),
-        None => Ok(()),
-    }
-}
-
 /// Why a recovery cut short refuses on `data` (`recover.json` read, of any phase but `void`, or
 /// not a state this release reads): `None` without one. A file that cannot be read is an error of
 /// its own (it refuses too, but is not known to be a recovery cut short).

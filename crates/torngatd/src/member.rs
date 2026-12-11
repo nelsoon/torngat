@@ -97,11 +97,15 @@ impl MemberConfig {
     }
 }
 
-/// `node.json`'s mark of a membership whose copy `torngatd member reset` cleared
-/// (`cleared_member`): a join of that cluster at that id or a lower one is stale, so that a reset
-/// made while the cluster still holds the member's record does not make the node join again under
-/// the id whose log it no longer has. A join of another cluster, or of a higher id of that
-/// cluster, is taken and removes the mark. Same version as the member section.
+/// `node.json`'s mark of an ended membership (`cleared_member`): this node holds nothing of any
+/// membership of that cluster at that id or below. Written in the same replace of `node.json` that
+/// removes the section, by every end of a membership (RR-2, #240: a leave, with the id it was
+/// told; a join of a later id M, with M - 1; the `left` of a controller recovered alone, with the
+/// id held: [`end`], [`act_as_controller`], [`leave_as_controller`]) and by `torngatd member
+/// reset` (the id held, or the mark already there). A join of that cluster at that id or a lower
+/// one is stale, so that a node does not join again under an id whose log it no longer has. A join
+/// of another cluster, or of a higher id of that cluster, is taken and removes the mark. Same
+/// version as the member section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Cleared {
@@ -119,6 +123,19 @@ impl Cleared {
             version: VERSION,
             cluster: m.cluster.clone(),
             id: m.id,
+        }
+    }
+
+    /// The mark an instruction of `cluster` that ends a membership leaves ([`ends`]): a leave's
+    /// own id (the one held or a later one), or the id below a later join's.
+    fn told(cluster: &str, action: MemberAction, told: NodeId) -> Self {
+        Self {
+            version: VERSION,
+            cluster: cluster.to_owned(),
+            id: match action {
+                MemberAction::Leave => told,
+                MemberAction::Join => told.saturating_sub(1),
+            },
         }
     }
 
@@ -776,6 +793,11 @@ pub(crate) fn member_dirs(data: &Path) -> [PathBuf; 2] {
 /// program (`torngatd controller-wipe`) asks the agent first, and refuses while the node holds a
 /// membership or the controller's role, or without the program's own evidence that the
 /// membership ended ([`crate::program::wipe`]).
+///
+/// What it removed is durable before it returns, in its order (RR-2, #240): `keys/` and the
+/// directory are synced once the keys and the store are gone, before the member directory (and
+/// the copy with it) goes, and the directory again after it, so that a node that reports the
+/// membership cleared once the wipe exited 0 does not find the keys back after a power cut.
 pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
     if role_on_disk(data)? == Some(Role::Controller) {
         return Err(
@@ -791,6 +813,8 @@ pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
     }
     let [store, member] = member_dirs(data);
     remove_dir(&store, &mut removed)?;
+    sync_dir(&data.join("keys"))?;
+    sync_dir(data)?;
     // Inside the member directory, all but the program's copy: the copy goes with the directory,
     // last.
     let copy = crate::kept::path(data);
@@ -811,7 +835,43 @@ pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
         gone.map_err(|e| format!("{}: {e}", p.display()))?;
     }
     remove_dir(&member, &mut removed)?;
+    sync_dir(data)?;
     Ok(removed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The directories [`sync_dir`] synced on this thread, each with whether `keys/platform.key`,
+    /// the store and the member directory were still there then (tests of the wipe's order).
+    pub(crate) static SYNCED: std::cell::RefCell<Vec<(PathBuf, [bool; 3])>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Syncs the directory `dir`, if it is there: what was removed in it is durable.
+fn sync_dir(dir: &Path) -> Res<()> {
+    match std::fs::File::open(dir) {
+        Ok(d) => d
+            .sync_all()
+            .map_err(|e| format!("{}: {e}", dir.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", dir.display()).into()),
+    }
+    #[cfg(test)]
+    SYNCED.with(|s| {
+        let data = if dir.ends_with("keys") {
+            dir.parent().unwrap_or(dir)
+        } else {
+            dir
+        };
+        let [store, member] = member_dirs(data);
+        let there = [
+            data.join("keys").join("platform.key").exists(),
+            store.exists(),
+            member.exists(),
+        ];
+        s.borrow_mut().extend([(dir.to_path_buf(), there)]);
+    });
+    Ok(())
 }
 
 /// Removes the directory `dir` whole, if it is there (noted in `removed`).
@@ -959,7 +1019,7 @@ pub(crate) fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
         // controller's, not taken.
         (MemberAction::Join, Some(id)) if i.id < id => Ok(Outcome::Stay),
         // A later membership of this cluster: the one held is over.
-        (MemberAction::Join, Some(id)) => end(ctx, id),
+        (MemberAction::Join, Some(id)) => end(ctx, id, &i),
         // The membership whose copy was cleared here (`torngatd member reset`), still current in
         // its cluster: joining it again under that id, with no log, is not taken.
         (MemberAction::Join, None)
@@ -988,7 +1048,9 @@ pub(crate) fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
                 bootstrap: i.leader.clone(),
             })))
         }
-        (MemberAction::Leave, Some(id)) if same_cluster && ends(i.action, i.id, id) => end(ctx, id),
+        (MemberAction::Leave, Some(id)) if same_cluster && ends(i.action, i.id, id) => {
+            end(ctx, id, &i)
+        }
         (MemberAction::Leave, _) => Ok(Outcome::Stay),
     }
 }
@@ -1073,7 +1135,8 @@ pub(crate) fn act_as_controller(
     }
     guard.allows(held.id, true)?;
     let why = format!("{:?} of member {}", i.action, i.id);
-    end_as_controller(data, &mut cfg, &why)?;
+    let mark = Cleared::told(&i.cluster_uid, i.action, i.id);
+    end_as_controller(data, &mut cfg, &why, mark)?;
     Ok(Outcome::Ended)
 }
 
@@ -1087,19 +1150,22 @@ pub(crate) fn leave_as_controller(data: &Path, id: Option<NodeId>) -> Res<()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut cfg = crate::node_config(data)?;
-    let ours = cfg
+    let held = cfg
         .member
         .as_ref()
-        .is_some_and(|m| id.is_none_or(|id| m.id == id));
-    if cfg.role != Role::Controller || !ours {
+        .filter(|m| id.is_none_or(|id| m.id == id))
+        .map(Cleared::of);
+    let Some(mark) = held.filter(|_| cfg.role == Role::Controller) else {
         return Err("this node is not that controller member".into());
-    }
-    end_as_controller(data, &mut cfg, "told by a controller recovered alone")
+    };
+    // No instruction: the mark is of the id held.
+    end_as_controller(data, &mut cfg, "told by a controller recovered alone", mark)
 }
 
-/// `cfg` (a controller's, read under the section's lock) written back as a plain node's, if its
-/// list names another controller; `why` says what ended it.
-fn end_as_controller(data: &Path, cfg: &mut NodeConfig, why: &str) -> Res<()> {
+/// `cfg` (a controller's, read under the section's lock) written back as a plain node's, with
+/// `mark` ([`Cleared`]) in the same replace, if its list names another controller; `why` says what
+/// ended it.
+fn end_as_controller(data: &Path, cfg: &mut NodeConfig, why: &str, mark: Cleared) -> Res<()> {
     if crate::listed_controller(cfg, data).is_err() {
         return Err(format!(
             "told its membership of its cluster ended ({why}) while its list of controllers \
@@ -1109,6 +1175,7 @@ fn end_as_controller(data: &Path, cfg: &mut NodeConfig, why: &str) -> Res<()> {
     }
     cfg.role = Role::Agent;
     cfg.member = None;
+    cfg.cleared_member = Some(mark);
     crate::replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&*cfg)?)?;
     tracing::warn!(
         why,
@@ -1138,12 +1205,35 @@ fn instruction(ctx: &Ctx, json: &[u8]) -> Res<MemberInstruction> {
     Ok(i)
 }
 
-/// Ends member `id`'s membership on disk, if the leave guard allows it (else an error, tried
-/// again): its section is written away (the program is stopped and the controller's directory
-/// emptied then, by the agent).
-fn end(ctx: &Ctx, id: NodeId) -> Res<Outcome> {
+/// Ends member `id`'s membership on disk, on the instruction `i` of its cluster, if the leave guard
+/// allows it (else an error, tried again): its section is written away with the mark of the id `i`
+/// names ([`Cleared::told`]) in the same replace (the program is stopped and the controller's
+/// directory emptied then, by the agent). `node.json` is read again from disk under the section's
+/// lock, as [`act_as_controller`] does, and written back only while its section is still that
+/// membership (else nothing: it is not this node's to end any more), so that nothing written
+/// since the agent's start (the first leader's removal) is written over.
+fn end(ctx: &Ctx, id: NodeId, i: &MemberInstruction) -> Res<Outcome> {
     ctx.guard.allows(id, false)?;
-    write_section(&ctx.data, &ctx.cfg, None)?;
+    let _held = SECTION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cfg = crate::node_config(&ctx.data)?;
+    if !cfg
+        .member
+        .as_ref()
+        .is_some_and(|m| m.id == id && m.cluster == i.cluster_uid)
+    {
+        // Ended meanwhile (another told end, or the controller program's): the mark written then
+        // stays, even when this instruction's id is higher; as `act_as_controller` does with no
+        // section. The next instruction of a higher id writes nothing either: there is no section.
+        return Ok(Outcome::Stay);
+    }
+    cfg.member = None;
+    cfg.cleared_member = Some(Cleared::told(&i.cluster_uid, i.action, i.id));
+    crate::replace_private(
+        &ctx.data.join("node.json"),
+        &serde_json::to_vec_pretty(&cfg)?,
+    )?;
     Ok(Outcome::Ended)
 }
 
@@ -1495,8 +1585,18 @@ pub(crate) mod tests {
         tokio::spawn(async move {
             let supervisor = crate::agent_side::Supervisor::Test(program);
             // The node's directory is the program's here: always there.
-            let r = crate::agent_side::membership(c.agent, &supervisor, true, told, left, stopped)
-                .await;
+            let clearing =
+                crate::agent_side::Clearing::new(&c.agent.data, &c.agent.cfg, true, true);
+            let r = crate::agent_side::membership(
+                c.agent,
+                &supervisor,
+                &clearing,
+                true,
+                told,
+                left,
+                stopped,
+            )
+            .await;
             supervisor.at_agent_stop().await?;
             r
         })
@@ -2695,6 +2795,245 @@ pub(crate) mod tests {
         for (f, bytes) in kept {
             assert_eq!(std::fs::read(d.join(f)).unwrap(), bytes, "{f}");
             assert!(!removed.contains(&d.join(f)), "{f}");
+        }
+    }
+
+    /// The mark of cluster 1 at `id`, as `node.json` holds it.
+    fn mark(id: NodeId) -> Option<Cleared> {
+        Some(Cleared {
+            version: VERSION,
+            cluster: uid(1).to_string(),
+            id,
+        })
+    }
+
+    /// RR-2 (#240, spec row 5; SECURITY-NOTES 43): a plain node's leave writes, in the replace of
+    /// `node.json` that removes its section, the mark of the id it was told (the one held, or a
+    /// later one: the controller names the node's latest record); a join of that cluster at that
+    /// id or below is then stale (not taken), one above it is taken.
+    #[tokio::test]
+    async fn an_end_writes_the_mark_of_the_id_it_was_told() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        for told_id in [2, 4] {
+            member(d, 2, false);
+            let c = ctx(d, &ca);
+            assert_eq!(
+                act(&c, &told(told_id, MemberAction::Leave)).await.unwrap(),
+                Outcome::Ended
+            );
+            let cfg = crate::node_config(d).unwrap();
+            assert_eq!(cfg.member, None);
+            assert_eq!(cfg.cleared_member, mark(told_id), "leave of {told_id}");
+            let c = ctx(d, &ca);
+            for stale in [2, told_id] {
+                assert_eq!(
+                    act(&c, &told(stale, MemberAction::Join)).await.unwrap(),
+                    Outcome::Stay,
+                    "join of {stale} after the leave of {told_id}"
+                );
+            }
+            let later = told(told_id + 1, MemberAction::Join);
+            assert!(matches!(act(&c, &later).await.unwrap(), Outcome::Joins(_)));
+            assert_eq!(crate::node_config(d).unwrap().cleared_member, None);
+        }
+        // An end the guard holds back writes neither the section's end nor the mark.
+        member(d, 2, false);
+        let held = Node {
+            agent: agent_ctx(d, Arc::new(Refuses)),
+            ..ctx(d, &ca)
+        };
+        let before = std::fs::read(d.join("node.json")).unwrap();
+        assert!(act(&held, &told(2, MemberAction::Leave)).await.is_err());
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+    }
+
+    /// A leave guard that never allows an end.
+    struct Refuses;
+
+    impl Allows for Refuses {
+        fn allows(&self, _id: NodeId, _votes: bool) -> Res<()> {
+            Err("not yet".into())
+        }
+        fn retry_after(
+            &self,
+            _e: &(dyn std::error::Error + Send + Sync + 'static),
+            other: Duration,
+        ) -> Duration {
+            other
+        }
+    }
+
+    /// RR-2 (#240, spec row 5): a join of a later id M of its own cluster ends the membership held
+    /// with the mark of M - 1: the node holds nothing of that cluster below M, and M itself is
+    /// taken.
+    #[tokio::test]
+    async fn a_join_of_a_later_id_marks_the_id_below_it() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, false);
+        let c = ctx(d, &ca);
+        assert_eq!(
+            act(&c, &told(5, MemberAction::Join)).await.unwrap(),
+            Outcome::Ended
+        );
+        assert_eq!(crate::node_config(d).unwrap().cleared_member, mark(4));
+        let c = ctx(d, &ca);
+        assert_eq!(
+            act(&c, &told(4, MemberAction::Join)).await.unwrap(),
+            Outcome::Stay
+        );
+        assert!(matches!(
+            act(&c, &told(5, MemberAction::Join)).await.unwrap(),
+            Outcome::Joins(_)
+        ));
+    }
+
+    /// A controller member 5 of cluster 1 whose `node.json` gives it the controller's role and
+    /// whose list names another controller.
+    fn voter(data: &Path, ca: &Ca) {
+        member(data, 5, false);
+        update_section(data, |m| {
+            m.kind = MemberKind::Controller;
+            (true, ())
+        })
+        .unwrap();
+        hold_keys(data, ca);
+        let mut cfg = crate::node_config(data).unwrap();
+        cfg.role = Role::Controller;
+        write_section(data, &cfg, cfg.member.clone()).unwrap();
+        list(data, &[("ctl", 1, 1)]);
+    }
+
+    /// RR-2 (#240, M1): a controller's end writes the mark by the same rule, from the instruction:
+    /// a leave of its id or a later one with that id, a join of a later id M with M - 1, with its
+    /// role and section written away in the same replace.
+    #[test]
+    fn a_controller_s_end_writes_the_mark_of_the_id_it_was_told() {
+        let ca = Ca::generate().unwrap();
+        for (action, told_id, marked) in [
+            (MemberAction::Leave, 5, 5),
+            (MemberAction::Leave, 7, 7),
+            (MemberAction::Join, 9, 8),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let d = data.path();
+            voter(d, &ca);
+            let i = instruction(told_id, 1, action);
+            assert_eq!(
+                act_as_controller(d, &i, &crate::meeting::Guard::open()).unwrap(),
+                Outcome::Ended
+            );
+            let cfg = crate::node_config(d).unwrap();
+            assert_eq!((cfg.role, cfg.member), (Role::Agent, None));
+            assert_eq!(cfg.cleared_member, mark(marked), "{action:?} of {told_id}");
+        }
+    }
+
+    /// RR-2 (#240, M1): the `left` of a controller recovered alone (the program's report, no
+    /// instruction) marks the id held; for another id nothing is written.
+    #[test]
+    fn a_controller_s_left_marks_the_id_it_held() {
+        let ca = Ca::generate().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        voter(d, &ca);
+        let before = std::fs::read(d.join("node.json")).unwrap();
+        assert!(leave_as_controller(d, Some(6)).is_err());
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        leave_as_controller(d, Some(5)).unwrap();
+        let cfg = crate::node_config(d).unwrap();
+        assert_eq!((cfg.role, cfg.member), (Role::Agent, None));
+        assert_eq!(cfg.cleared_member, mark(5));
+    }
+
+    /// RR-2 (#240, M5, spec row 4): what the wipe removed is durable in its order before it
+    /// returns: `keys/` synced once the platform key is gone, the directory once the store is gone
+    /// and before the member directory (with the program's copy, the evidence a wipe cut short is
+    /// finished on) goes, and the directory again last, once that is gone too.
+    #[test]
+    fn the_wipe_syncs_its_directory_before_it_exits() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Ca::generate().unwrap();
+        member(d, 2, false);
+        hold_keys(d, &ca);
+        SYNCED.with(|s| s.borrow_mut().clear());
+        wipe(d).unwrap();
+        let synced = SYNCED.with(|s| s.take());
+        let keys = d.join("keys");
+        assert!(
+            synced
+                .iter()
+                .any(|(p, [key, _, member])| *p == keys && !key && *member),
+            "{synced:?}"
+        );
+        assert!(
+            synced
+                .iter()
+                .any(|(p, [_, store, member])| p == d && !store && *member),
+            "{synced:?}"
+        );
+        assert_eq!(
+            synced.last(),
+            Some(&(d.to_path_buf(), [false, false, false])),
+            "{synced:?}"
+        );
+    }
+
+    /// RR-2 fix round 1: an end reads `node.json` again under the section's lock: what was written
+    /// since the agent read it at its start stays (here its controller address), and a section
+    /// that is no longer that membership is not ended again (nothing written).
+    #[tokio::test]
+    async fn an_end_reads_node_json_again_under_the_section_s_lock() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, false);
+        let c = ctx(d, &ca);
+        let mut now = crate::node_config(d).unwrap();
+        now.controller = Some("192.0.2.9:7443".into());
+        write_section(d, &now, now.member.clone()).unwrap();
+        assert_eq!(
+            act(&c, &told(2, MemberAction::Leave)).await.unwrap(),
+            Outcome::Ended
+        );
+        let after = crate::node_config(d).unwrap();
+        assert_eq!(after.controller.as_deref(), Some("192.0.2.9:7443"));
+        assert_eq!((after.member, after.cleared_member), (None, mark(2)));
+        // The section gone meanwhile (the agent's context still names it): nothing written.
+        member(d, 2, false);
+        let c = ctx(d, &ca);
+        plain(d);
+        let before = std::fs::read(d.join("node.json")).unwrap();
+        assert_eq!(
+            act(&c, &told(2, MemberAction::Leave)).await.unwrap(),
+            Outcome::Stay
+        );
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        // The section on disk another membership's (another id, another cluster) while the
+        // agent's context names member 2 of cluster 1: nothing written.
+        for other in [3, 0] {
+            member(d, 2, false);
+            let c = ctx(d, &ca);
+            let mut now = crate::node_config(d).unwrap();
+            let mut m = now.member.clone().unwrap();
+            if other == 0 {
+                m.cluster = uid(2).to_string();
+            } else {
+                m.id = other;
+            }
+            now.member = Some(m.clone());
+            write_section(d, &now, Some(m)).unwrap();
+            let before = std::fs::read(d.join("node.json")).unwrap();
+            assert_eq!(
+                act(&c, &told(2, MemberAction::Leave)).await.unwrap(),
+                Outcome::Stay,
+                "{other}"
+            );
+            assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
         }
     }
 }
