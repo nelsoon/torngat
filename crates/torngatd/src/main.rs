@@ -1513,6 +1513,9 @@ async fn run(
     control: SocketAddr,
     driver: torngat_agent::storage::Builtin,
 ) -> Res<()> {
+    // The local socket systemd made (`torngatd.socket`), passed as standard input: taken before
+    // anything is started, so that nothing the agent starts inherits it.
+    let passed = torngat_local::server::take_stdin_socket()?;
     // First of all, the state directory, held until the process ends: `member reset` refuses
     // while it is, and a second daemon on the same directory does not start.
     let _running = hold_state(&data)?;
@@ -1560,8 +1563,13 @@ async fn run(
     let (supervisor, mut membership, serving, expiry) = match supervised {
         Some((supervisor, socket)) => {
             let (local, left) = agent_side::Local::new(&data, agent_cfg.clone());
-            let server = torngat_local::server::Server::bind(&socket)
-                .map_err(|e| format!("{}: {e}", socket.path.display()))?;
+            // On a node, systemd made it (the agent has no CAP_CHOWN for its group); tests and
+            // the child form bind it.
+            let server = match passed {
+                Some(fd) => torngat_local::server::Server::inherited(fd, &socket),
+                None => torngat_local::server::Server::bind(&socket),
+            }
+            .map_err(|e| format!("{}: {e}", socket.path.display()))?;
             let serving = tokio::spawn(server.serve(local.clone(), async move {
                 let _ = serving_stopped.wait_for(|s| *s).await;
             }));
@@ -1590,7 +1598,9 @@ async fn run(
         }
         None => {
             // An older base image: the node's own work goes on; nothing starts the controller's
-            // unit, and no membership is acted on.
+            // unit, and no membership is acted on. Nothing serves the socket passed: closed, not
+            // held, so that a client is refused at once instead of waiting.
+            drop(passed);
             tracing::error!(
                 "the user torngat-controller is missing (the base image's sysusers.d makes \
                  it): this node runs no controller program, and acts on no membership of the \

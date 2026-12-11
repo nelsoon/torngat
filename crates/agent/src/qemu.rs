@@ -8,8 +8,13 @@
 //!   its instances again by listing the units.
 //! - State: `/var/lib/torngat-vm/<uid>/` (console log, trimmed to its end, see
 //!   [`crate::console`]; UEFI variables), kept while the instance is assigned to the node, removed
-//!   once it is not (deleted) and not running; and
-//!   0700 and owned by the instance's user. QEMU's own messages go to the journal.
+//!   once it is not (deleted) and not running; and owned by the instance's user. The agent has no
+//!   `CAP_DAC_OVERRIDE` (#144 step 1): the directory is 0711 and the console log 0606, so that it
+//!   reaches both as "other" (the UEFI variables stay 0600). Only root can get that far: the real
+//!   directory is under `/var/lib/private` (0700, root's), which systemd also hides from every
+//!   other instance's unit. A deleted instance's state is emptied by a short unit as its own user
+//!   ([`forget_properties`]), then the agent removes the empty directory. QEMU's own messages go
+//!   to the journal.
 //! - Control: QEMU's QMP and console sockets are made by systemd (root) in
 //!   `/run/torngat-vm-control/<uid>/` (root's, 0700; hidden from QEMU), through a socket unit bound
 //!   to the instance's (it stops with it), and handed to QEMU already listening. QEMU makes no
@@ -149,6 +154,11 @@ fn uefi_vars(uid: Uuid) -> String {
     format!("{}/uefi-vars.fd", state_dir(uid))
 }
 
+/// The mode of an instance's state directory: its user's, and searchable by the agent.
+const STATE_DIR_MODE: u32 = 0o711;
+/// The mode of its console log: its user's, and the agent reads and trims it as "other".
+const CONSOLE_LOG_MODE: u32 = 0o606;
+
 /// The console log, as the unit sees it.
 fn unit_console_log(uid: Uuid) -> String {
     format!("{}/{}", state_dir(uid), crate::console::LOG)
@@ -163,7 +173,9 @@ fn state_properties(uid: Uuid) -> Vec<String> {
     let mut p = vec![
         "DynamicUser=yes".into(),
         format!("StateDirectory=torngat-vm/{uid}"),
-        "StateDirectoryMode=0700".into(),
+        // Searchable by the agent as "other" (it has no CAP_DAC_OVERRIDE); nothing in it is
+        // listed or written by anyone but its user. See the module's text.
+        format!("StateDirectoryMode={STATE_DIR_MODE:04o}"),
         "UMask=0077".into(),
         "LimitCORE=0".into(),
         format!("LimitFSIZE={MAX_FILE}"),
@@ -200,8 +212,12 @@ pub(crate) fn forget_state(root: &Path, keep: &BTreeSet<Uuid>) -> Vec<Uuid> {
             continue;
         }
         let removed = match e.file_type() {
+            // Emptied by the forget unit, it goes without being listed: the agent may only search
+            // it (mode 0711). One not emptied is removed with what is in it, which needs read.
             // Does not follow links: what the instance's user left there is removed, not followed.
-            Ok(t) if t.is_dir() => std::fs::remove_dir_all(e.path()),
+            Ok(t) if t.is_dir() => {
+                std::fs::remove_dir(e.path()).or_else(|_| std::fs::remove_dir_all(e.path()))
+            }
             Ok(t) if t.is_symlink() => std::fs::remove_file(e.path()),
             _ => continue,
         };
@@ -211,6 +227,19 @@ pub(crate) fn forget_state(root: &Path, keep: &BTreeSet<Uuid>) -> Vec<Uuid> {
         }
     }
     gone
+}
+
+/// The instances not in `keep` with a state directory under `root` (named after their uid), which
+/// [`forget_unit`] empties before [`forget_state`] removes them.
+fn stale_dirs(root: &Path, keep: &BTreeSet<Uuid>) -> Vec<Uuid> {
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| named_uid(&e.file_name()))
+        .filter(|u| !keep.contains(u))
+        .collect()
 }
 
 /// The instance an entry under a state root is named after: its uid, in its exact (lowercase) form.
@@ -743,25 +772,68 @@ pub fn init_properties(uid: Uuid) -> Vec<String> {
 /// How long the first-start unit may take.
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The command of [`init_properties`]' unit.
+/// The short unit that empties a deleted instance's state directory, as the instance's user: the
+/// agent has no `CAP_DAC_OVERRIDE` to remove another user's files. Its directory is then empty,
+/// and the agent removes it (its parent is root's).
+fn forget_unit(uid: Uuid) -> String {
+    format!("{UNIT_PREFIX}forget-{uid}.service")
+}
+
+/// The settings of [`forget_unit`]: the instance's state, as its other units have it.
+pub fn forget_properties(uid: Uuid) -> Vec<String> {
+    let mut p = vec![
+        format!("Description=Torngat instance {uid}: its state removed"),
+        format!("RuntimeMaxSec={}", INIT_TIMEOUT.as_secs()),
+    ];
+    p.extend(state_properties(uid));
+    p
+}
+
+/// The command of [`forget_unit`] (`dir`: [`state_dir`]): everything in the directory, not
+/// following links (`find` never does, and its start is the real directory, not the link to it).
+fn forget_command(dir: String) -> Vec<String> {
+    vec![
+        "/usr/bin/find".into(),
+        dir,
+        "-mindepth".into(),
+        "1".into(),
+        "-delete".into(),
+    ]
+}
+
+/// The command of [`init_properties`]' unit. The console log's mode is set each time it runs, so
+/// that a log of another mode is given [`CONSOLE_LOG_MODE`] again ([`state_made`]).
 fn init_command(uid: Uuid, cfg: &QemuConfig) -> Vec<String> {
     vec![
         "/bin/sh".into(),
         "-c".into(),
-        r#"test -e "$1" || { cp --no-preserve=mode "$0" "$1.tmp" && mv "$1.tmp" "$1"; }; test -e "$2" || : >"$2""#.into(),
+        format!(
+            r#"test -e "$1" || {{ cp --no-preserve=mode "$0" "$1.tmp" && mv "$1.tmp" "$1"; }}; test -e "$2" || : >"$2"; chmod {CONSOLE_LOG_MODE:04o} "$2""#
+        ),
         cfg.firmware_vars.clone(),
         uefi_vars(uid),
         unit_console_log(uid),
     ]
 }
 
-/// Whether the instance's two files are there (regular files), or `Err` if something else is in
+/// Whether the instance's two files are there (regular files, the console log with
+/// [`CONSOLE_LOG_MODE`]: one of another mode is made again), or `Err` if something else is in
 /// their place.
 fn state_made(uid: Uuid) -> Result<bool, String> {
+    files_made(&uefi_vars(uid), &unit_console_log(uid))
+}
+
+/// [`state_made`] for the UEFI variables `vars` and the console log `log`.
+fn files_made(vars: &str, log: &str) -> Result<bool, String> {
+    use std::os::unix::fs::PermissionsExt;
     let mut made = true;
-    for f in [uefi_vars(uid), unit_console_log(uid)] {
-        match std::fs::symlink_metadata(&f) {
-            Ok(m) if m.file_type().is_file() => {}
+    for f in [vars, log] {
+        match std::fs::symlink_metadata(f) {
+            Ok(m) if m.file_type().is_file() => {
+                if f == log && m.permissions().mode() & 0o7777 != CONSOLE_LOG_MODE {
+                    made = false;
+                }
+            }
             Ok(_) => {
                 return Err(format!(
                     "{f} is not a file: the instance's state was changed"
@@ -1382,6 +1454,27 @@ impl Runtime for QemuRuntime {
 
     async fn forget(&self, keep: &BTreeSet<Uuid>) {
         let keep = keep.clone();
+        // Emptied first by a unit as the instance's own user: the agent cannot remove another
+        // user's files (no CAP_DAC_OVERRIDE). Then the empty directories are removed below.
+        let stale = {
+            let keep = keep.clone();
+            tokio::task::spawn_blocking(move || stale_dirs(Path::new(PRIVATE_STATE_ROOT), &keep))
+                .await
+                .unwrap_or_default()
+        };
+        for uid in stale {
+            let run = run_args(
+                &forget_unit(uid),
+                &["--wait"],
+                &[],
+                &forget_properties(uid),
+                forget_command(state_dir(uid)),
+            );
+            let run: Vec<&str> = run.iter().map(String::as_str).collect();
+            if let Err(e) = output(SYSTEMD_RUN, &run).await {
+                tracing::warn!(%uid, error = %e, "cannot empty the state of an instance no longer here");
+            }
+        }
         let r = tokio::task::spawn_blocking(move || {
             for uid in forget_state(Path::new(PRIVATE_STATE_ROOT), &keep) {
                 tracing::info!(%uid, "removed the state of an instance no longer here");
@@ -1675,6 +1768,146 @@ mod tests {
             assert!(s.iter().any(|x| x == want), "missing {want}");
         }
         assert!(s.contains(&format!("BindsTo={}", unit(uid))));
+    }
+
+    /// Q57 a: every unit of an instance gives its state directory mode 0711 (the agent, without
+    /// CAP_DAC_OVERRIDE, searches it as "other"), as its own dynamic user, files private by default.
+    #[test]
+    fn an_instance_s_state_directory_is_searchable_by_the_agent_only_as_other() {
+        let uid = Uuid::now_v7();
+        for p in [
+            properties(&inst("vm-1", 1, 512, &[])),
+            init_properties(uid),
+            forget_properties(uid),
+        ] {
+            for want in ["DynamicUser=yes", "StateDirectoryMode=0711", "UMask=0077"] {
+                assert_eq!(p.iter().filter(|x| *x == want).count(), 1, "{want}: {p:?}");
+            }
+            assert!(!p.iter().any(|x| x == "StateDirectoryMode=0700"));
+            assert!(
+                p.iter()
+                    .any(|x| x.starts_with("StateDirectory=torngat-vm/")),
+                "{p:?}"
+            );
+        }
+    }
+
+    /// Q57 a: the first-start command makes the UEFI variables private and the console log 0606
+    /// (the agent reads and trims it as "other"), and gives a log of another mode 0606 again
+    /// without touching the variables; [`files_made`] counts a log of another mode as not made, so
+    /// that the command runs again.
+    #[test]
+    fn the_first_start_makes_the_console_log_0606_and_the_variables_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n).to_str().unwrap().to_owned();
+        std::fs::write(at("template"), b"vars").unwrap();
+        let (vars, log) = (at("uefi-vars.fd"), at("console.log"));
+        let cfg = QemuConfig {
+            firmware_vars: at("template"),
+            ..Default::default()
+        };
+        let mode = |p: &str| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let run = || {
+            // As the unit runs it: its UMask, the instance's paths.
+            let cmd = init_command(Uuid::now_v7(), &cfg);
+            assert_eq!(cmd[..2], ["/bin/sh", "-c"]);
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("umask 077; {}", cmd[2]))
+                .args([&cfg.firmware_vars, &vars, &log])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        assert_eq!(files_made(&vars, &log), Ok(false));
+        run();
+        assert_eq!((mode(&vars), mode(&log)), (0o600, 0o606));
+        assert_eq!(files_made(&vars, &log), Ok(true));
+        std::fs::write(&vars, b"booted").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(files_made(&vars, &log), Ok(false), "a log of another mode");
+        run();
+        assert_eq!(mode(&log), 0o606);
+        assert_eq!(
+            std::fs::read(&vars).unwrap(),
+            b"booted",
+            "the variables kept"
+        );
+        assert_eq!(files_made(&vars, &log), Ok(true));
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        assert!(files_made(&vars, &log).is_err());
+    }
+
+    /// Q57 a: a deleted instance's state is emptied by a unit as its own user, which removes
+    /// everything in the directory and follows no link (what its QEMU left there), then the agent
+    /// removes the empty directory. Only directories named after an instance not kept are
+    /// emptied.
+    #[test]
+    fn a_deleted_instance_s_state_is_emptied_as_its_own_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vm");
+        let (kept, gone) = (Uuid::now_v7(), Uuid::now_v7());
+        let state = root.join(gone.to_string());
+        std::fs::create_dir_all(state.join("sub")).unwrap();
+        std::fs::create_dir(root.join(kept.to_string())).unwrap();
+        std::fs::write(state.join("console.log"), "x").unwrap();
+        std::fs::write(state.join("sub/deep"), "x").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("precious"), "y").unwrap();
+        std::os::unix::fs::symlink(&outside, state.join("link")).unwrap();
+        // Not an instance's directory, a link, a file.
+        std::fs::create_dir(root.join("other")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(Uuid::now_v7().to_string())).unwrap();
+        std::fs::write(root.join(Uuid::now_v7().to_string()), "z").unwrap();
+
+        assert_eq!(stale_dirs(&root, &BTreeSet::from([kept])), vec![gone]);
+
+        let p = forget_properties(gone);
+        assert!(p.contains(&format!("StateDirectory=torngat-vm/{gone}")));
+        assert!(p.contains(&"DynamicUser=yes".to_string()));
+        assert!(forget_unit(gone).starts_with(UNIT_PREFIX));
+        assert_eq!(forget_command(state_dir(gone))[1], state_dir(gone));
+        let cmd = forget_command(state.to_str().unwrap().to_owned());
+        let status = std::process::Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0, "emptied");
+        assert!(outside.join("precious").exists(), "a link followed");
+        // The agent's part: the empty directory (its parent is root's).
+        assert!(forget_state(&root, &BTreeSet::from([kept])).contains(&gone));
+        assert!(!state.exists());
+        assert!(stale_dirs(&root, &BTreeSet::from([kept])).is_empty());
+    }
+
+    /// On a node the agent is "other" to an instance's state directory (mode 0711: searchable,
+    /// not readable) and has no `CAP_DAC_OVERRIDE`: once the forget unit has emptied it, the agent
+    /// removes it without listing it. Here the test's user loses read on its own directory. Run
+    /// as root, this proves nothing (root reads the directory anyway); the lab case
+    /// `a_deleted_instance_s_state_is_removed_under_the_agent_s_bound` (`tests/qemu_units.rs`)
+    /// runs it under the real bound.
+    #[test]
+    fn an_emptied_state_directory_is_removed_without_reading_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vm");
+        let gone = Uuid::now_v7();
+        let state = root.join(gone.to_string());
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("console.log"), "x").unwrap();
+        let cmd = forget_command(state.to_str().unwrap().to_owned());
+        let status = std::process::Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o311)).unwrap();
+        assert_eq!(forget_state(&root, &BTreeSet::new()), vec![gone]);
+        assert!(!state.exists());
     }
 
     #[test]

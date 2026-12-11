@@ -68,7 +68,7 @@ expect_enforced() {
   local sb
   sb=$(guest 'od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c' | tr -d ' ')
   [ "$sb" = 1 ] || fail "Secure Boot is not on in the guest"
-  guest grep -q '\[integrity\]' /sys/kernel/security/lockdown || fail "the kernel is not locked down"
+  guest grep -q '\[confidentiality\]' /sys/kernel/security/lockdown || fail "the kernel is not locked down (confidentiality)"
 }
 
 shut_down() { # cleanly, unlike stop
