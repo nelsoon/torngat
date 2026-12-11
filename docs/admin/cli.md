@@ -220,7 +220,9 @@ exactly two, a warning that losing one for good means a [restore](backup.md#rest
 for each controller member that does not vote yet says what it waits for: to be added, the keys a leader needs, or
 (once it holds them) to be made a voter. A line for each removal that waits says its state (`in progress`, or
 `failed` past its time limit), since when, what the node reports (`no report (earlier release, or see the node's
-log)`, a membership held, still clearing and why, cleared) and what its machine may still hold; a current member
+log)`, a membership held, still clearing and why, `reports cleared (cluster not checked)`: the list does not compare
+the cluster the node names with this one, the controller does before it records the removal as over) and what its
+machine may still hold; a current member
 whose node reports it cleared gets a line too (`cleared on the node: renew it or take its role away`). See
 [See the members](nodes.md#see-the-members) and
 [More controllers](nodes.md#more-controllers).
@@ -228,7 +230,9 @@ whose node reports it cleared gets a line too (`cleared on the node: renew it or
 `member renew <node>` gives a standby controller a fresh copy of the store, from the controller, while everything
 runs: its membership ends and it becomes a member again under a new number (see
 [Give a standby a fresh copy](nodes.md#give-a-standby-a-fresh-copy)). It is refused for a node without the role
-`standby-controller`, for a controller, and while the membership is already being removed.
+`standby-controller`, for a controller, while the membership is already being removed, and for a node that does not
+report its membership (`runs a release that does not report its membership: update it first`), since it could not be
+made a member again.
 
 On a standby controller itself, with `torngatd` stopped, `torngatd member reset` clears a copy of another cluster
 (after a restore) or of a cluster that is gone; on a former controller it asks for `yes` and makes it a plain node

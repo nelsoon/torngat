@@ -3795,6 +3795,36 @@ async fn renewing_a_member_is_for_a_standby_and_marks_its_record_removing() {
         v["status"]["phase"] = json!("active");
     })
     .await;
+    // A node that does not report its membership (an earlier release), or reports a part this
+    // release does not know, could never be made a member again: refused, nothing written
+    // (owner's decision Q78 a).
+    let uid = "00112233445566778899aabbccddeeff";
+    for report in [
+        None,
+        Some(
+            json!({"held": {"cluster_uid": uid, "id": id, "kind": "non_voting"},
+            "unknown_parts": true}),
+        ),
+    ] {
+        reports(&e, "n1", report.clone()).await;
+        refused(
+            call(&e.app, "POST", &renew("n1"), None, true).await,
+            "FAILED_PRECONDITION",
+            "node n1 runs a release that does not report its membership: update it first",
+        );
+        assert_eq!(
+            record_of(&e.store, "n1").await.unwrap().1.state,
+            MemberState::Adding,
+            "{report:?}"
+        );
+    }
+    // The membership it holds is not gated: it renews it.
+    reports(
+        &e,
+        "n1",
+        Some(json!({"held": {"cluster_uid": uid, "id": id, "kind": "non_voting"}})),
+    )
+    .await;
     let (s, v) = call(&e.app, "POST", &renew("n1"), None, true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!((&v["id"], &v["state"]), (&json!(id), &json!("removing")));

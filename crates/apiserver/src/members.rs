@@ -22,9 +22,9 @@
 //! same roles sent again).
 
 use std::collections::BTreeMap;
+
 use time::OffsetDateTime;
 use torngat_api::Name;
-
 use torngat_api::node::{
     MemberHealth, MemberKind, MemberList, MemberState, MemberStatus, MembershipReport, Node,
     NodePhase, NodeSpec, RaftRole, Role, RoleRemoval,
@@ -104,12 +104,18 @@ pub(crate) async fn list(
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     let raft = torngat_members::raft_prefix().map_err(|e| member_err(e.into()))?;
     let (rows, _) = st.store.read_prefixes(&[raft, nodes]).await?;
-    // Each node's report, by name; a node record that does not decode has none to show.
+    // Each node's report, by name; a node record that does not decode has none to show (logged).
     let reports: BTreeMap<Name, Option<MembershipReport>> = rows
         .iter()
         .filter(|(k, _)| k.as_str().starts_with("platform/nodes/"))
-        .filter_map(|(_, v)| serde_json::from_slice::<Node>(&v.value).ok())
-        .map(|n| (n.metadata.name, n.status.membership))
+        .filter_map(|(k, v)| match serde_json::from_slice::<Node>(&v.value) {
+            Ok(n) => Some((n.metadata.name, n.status.membership)),
+            Err(e) => {
+                tracing::warn!(key = %k.as_str(), error = %e,
+                    "a node record cannot be read: its report is not shown in the member list");
+                None
+            }
+        })
         .collect();
     let members = logged(Members::from_rows(rows));
     let mut list = health(&members, &st.store.group(), st.store.id());
@@ -255,11 +261,12 @@ const RENEW: &str = ":renew";
 /// record is marked `removing` ([`torngat_members::renew`]); the reconciler takes it out of Raft,
 /// marks it `removed`; the node, told to leave, wipes its copy and reports it cleared, and, as it
 /// still holds the role, the reconciler then makes it a new member (role removal's gate), which it
-/// joins under the new id. Refused
-/// for a node that does not exist, is being removed, does not hold the role `standby-controller`,
-/// would not pass the checks of the role's grant now (so that the reconciler can make the new
-/// member: `torngat_members::admit::admissible`, with the reason; nothing written), has no current
-/// record, is a controller, or whose record is already being removed. The record as now written
+/// joins under the new id. Refused for a node that does not exist, is being removed, does not hold
+/// the role `standby-controller`, does not report its membership (a release that does not, or a
+/// report with a part this release does not know: it could never be made a member again), would
+/// not pass the checks of the role's grant now (so that the reconciler can make the new member:
+/// `torngat_members::admit::admissible`, with the reason; nothing written), has no current record,
+/// is a controller, or whose record is already being removed. The record as now written
 /// (`removing`).
 pub(crate) async fn renew(
     axum::extract::State(st): axum::extract::State<AppState>,
@@ -294,8 +301,20 @@ pub(crate) async fn renew(
     {
         return Err(member_err(MemberError::Controller(id)));
     }
-    // Not gated: the node necessarily holds the membership it renews. The new member the
-    // reconciler makes after it is (`follow_roles`).
+    // A node that does not report its membership (or reports a part this release does not know)
+    // could never pass the gate of the new member: refused now (owner's decision Q78 a).
+    if found
+        .status
+        .membership
+        .as_ref()
+        .is_none_or(MembershipReport::has_unknown_parts)
+    {
+        return Err(ApiError::FailedPrecondition(format!(
+            "node {n} runs a release that does not report its membership: update it first"
+        )));
+    }
+    // Otherwise not gated: the node necessarily holds the membership it renews. The new member
+    // the reconciler makes after it is (`follow_roles`).
     joins(&st, &found, &members, Grant::SameMember)
         .await
         .map_err(|e| match e {
@@ -663,7 +682,8 @@ pub(crate) async fn follow_roles(
                             "member record made (adding)");
                     }
                     Err(MemberError::AlreadyMember { .. }) => {}
-                    // The member gate's first half, in `create`'s own view.
+                    // The member gate's first half, in `create`'s own view (`BadForm`: one of the
+                    // node's cleared marks that cannot be read; an unreadable counter is `Format`).
                     Err(e @ (MemberError::NotCleared { .. } | MemberError::BadForm { .. })) => {
                         return Err(stored_without_member(node, member_err(e)));
                     }

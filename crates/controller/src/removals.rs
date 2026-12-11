@@ -4,8 +4,10 @@
 //!
 //! In each round of the scheduler on the confirmed leader ([`crate::Controller::run_scheduler`],
 //! early in the round, every 500 ms in `torngatd`): the member records and their marks are read
-//! once (one linearizable view); for each removed record without a mark, its node record is read
-//! and `torngat_members::removal::clears` decides:
+//! (one linearizable view of `platform/raft`); when every removed record has its mark, that is
+//! all. Otherwise they are read again with the node records, in one linearizable view of both
+//! prefixes (no read per record), and for each removed record without a mark
+//! `torngat_members::removal::clears` decides from its node's record in that view:
 //!
 //! - `reported`: the node's stored report says `cleared` for this cluster at the record's id or
 //!   above;
@@ -44,8 +46,34 @@ pub async fn members_once(
     cluster: Option<&torngat_store::ClusterUid>,
     now: OffsetDateTime,
 ) -> Result<Vec<(NodeId, How)>, ReconcileError> {
+    let raft = torngat_members::raft_prefix()?;
+    let (rows, _) = store
+        .read_prefixes(std::slice::from_ref(&raft))
+        .await
+        .map_err(crate::membership::not_leader)?;
+    let members = torngat_members::Members::from_rows(rows);
+    let waits = members
+        .records()
+        .any(|(id, r)| !r.is_current() && !matches!(members.cleared(id), Ok(Some(_))));
+    if !waits {
+        REFUSED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        return Ok(Vec::new());
+    }
+    let nodes = crate::keys::nodes()?;
+    let under = format!("{}/", nodes.as_str());
+    let (rows, _) = store
+        .read_prefixes(&[raft, nodes])
+        .await
+        .map_err(crate::membership::not_leader)?;
+    let (node_rows, rows): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|(k, _)| k.as_str().starts_with(&under));
+    let node_rows: BTreeMap<_, _> = node_rows.into_iter().collect();
+    let members = torngat_members::Members::from_rows(rows);
     let uid = cluster.map(ToString::to_string);
-    let members = torngat_members::read(store).await?;
     let mut written = Vec::new();
     let mut undecided = BTreeMap::new();
     for (id, record) in members.records() {
@@ -67,7 +95,7 @@ pub async fn members_once(
                 continue;
             }
         };
-        let node = match store.get(&crate::keys::node(&record.node)?).await? {
+        let node = match node_rows.get(&crate::keys::node(&record.node)?) {
             Some(v) => match serde_json::from_slice::<Node>(&v.value) {
                 Ok(n) => n,
                 Err(e) => {

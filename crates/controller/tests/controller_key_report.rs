@@ -37,8 +37,8 @@ fn ident(c: char) -> bool {
 }
 
 /// The code without its comment lines and without its test modules: each `mod` item under a
-/// `#[cfg(...)]` that names `test` (`mod tests;`, or `mod tests { ... }` to its matching brace).
-/// Other items under such an attribute (a test helper) stay scanned.
+/// `#[cfg(...)]` that names `test` (`mod tests;`, or `mod tests { ... }` to its matching brace;
+/// `pub` or `pub(crate)` too). Other items under such an attribute (a test helper) stay scanned.
 fn code(text: &str) -> String {
     let text = text
         .lines()
@@ -51,7 +51,9 @@ fn code(text: &str) -> String {
         let attr_end = rest[at..].find(")]").map_or(rest.len(), |e| at + e + 2);
         let item = rest[attr_end..].trim_start();
         let module = rest[at..attr_end].contains("test")
-            && (item.starts_with("mod ") || item.starts_with("pub mod "));
+            && ["mod ", "pub mod ", "pub(crate) mod "]
+                .iter()
+                .any(|m| item.starts_with(m));
         if !module {
             kept.extend([&rest[..attr_end]]);
             rest = &rest[attr_end..];
@@ -186,11 +188,15 @@ fn the_scan_finds_fields_not_paths() {
                fn after() { s.controller_keys }\n\
                #[cfg(all(test, feature = \"x\"))]\nmod tests { fn t() { s.controller_keys } }";
     assert_eq!(fields_named(&code(src)), ["decide", "after"]);
+    // A test module visible to the crate (`pub(crate) mod tests`) is cut too.
+    let src = "fn decide() { node.status.controller_keys }\n\
+               #[cfg(test)]\npub(crate) mod tests { fn t() { s.controller_keys } }";
+    assert_eq!(fields_named(&code(src)), ["decide"]);
 }
 
 /// The items where the membership report's field (`NodeStatus.membership`, RR-2, #240) is named
 /// after a dot (role removal, RR-3, spec row 3).
-const MEMBERSHIP_READERS: [(&str, &str); 6] = [
+const MEMBERSHIP_READERS: [(&str, &str); 7] = [
     // The member gate's second half.
     ("crates/members/src/admit.rs", "gate"),
     // The leader's removal pass.
@@ -200,6 +206,9 @@ const MEMBERSHIP_READERS: [(&str, &str); 6] = [
     // What the API shows (`status.role_removals`, the member list's `node_reports`): display.
     ("crates/apiserver/src/handlers.rs", "with_server_status"),
     ("crates/apiserver/src/members.rs", "list"),
+    // The renewal's pre-check refuses a node that sends no report, or one with an unknown part
+    // (owner's decision Q78 a): only whether there is a report it can read.
+    ("crates/apiserver/src/members.rs", "renew"),
     // openraft's stored membership in a snapshot's head, not the node's report.
     ("crates/peer/src/wire.rs", "decode_head"),
 ];
@@ -231,10 +240,13 @@ fn fields_read(code: &str, name: &str) -> Vec<String> {
 }
 
 /// What a node reports of its membership is read only by the member gate and the leader's removal
-/// pass, besides its decoding and what the API shows (spec row 3, M13). The node's agent and
-/// daemon make the report (`crates/agent`, `crates/torngatd`), the CLI prints answers, and `api/`
-/// defines the field: those are skipped. A scan of the source for the field after a dot, not a
-/// proof, as the one above.
+/// pass, besides its decoding and what the API shows (spec row 3, M13). Skipped: the node's agent
+/// (`crates/agent`, which sends the report), the report's builder in the daemon
+/// (`crates/torngatd/src/agent_side.rs`), the CLI (it prints answers), `api/` (where the field is
+/// defined, outside `crates/`), and test code (test modules, and the files of a test module:
+/// `tests.rs`, or under a `tests/` directory of `src/`, as `crates/torngatd/src/reset/tests.rs`,
+/// whose harness stands in for the agent). The rest of `crates/torngatd` is scanned. A scan of
+/// the source for the field after a dot, not a proof, as the one above.
 #[test]
 fn the_membership_report_is_read_only_by_the_removal_pass_and_the_gate() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -247,8 +259,13 @@ fn the_membership_report_is_read_only_by_the_removal_pass_and_the_gate() {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let skipped = ["crates/agent", "crates/cli", "crates/torngatd"];
-        if skipped.iter().any(|s| rel.starts_with(s)) {
+        let skipped = [
+            "crates/agent",
+            "crates/cli",
+            "crates/torngatd/src/agent_side.rs",
+        ];
+        // `rust_files` already leaves out every `tests/` directory.
+        if rel.ends_with("/tests.rs") || skipped.iter().any(|s| rel.starts_with(s)) {
             continue;
         }
         for item in fields_read(&code(&std::fs::read_to_string(&f).unwrap()), "membership") {

@@ -397,7 +397,9 @@ wait (a membership that ended under an earlier release is such a one, see
 
 If a node never reports its removal cleared (it is off, or its copy cannot be wiped), there is no command on the
 controller's side yet to end the wait: run [`torngatd member reset`](#clear-a-standbys-copy) on the node, which
-clears what it holds, and the node then reports it. A node that is gone for good keeps its removal waiting until a
+clears what it holds, and the node then reports it (except for a membership that ended before this release, which
+the node can never report cleared: see
+[changes](changes.md#a-node-is-made-a-member-again-only-once-it-cleared-its-old-membership)). A node that is gone for good keeps its removal waiting until a
 later release adds a way to end the wait from the controller.
 
 Remove controllers' memberships before you count on a node being clear: a controller's machine may still hold the
@@ -418,7 +420,8 @@ keep running) and reports its copy cleared; then, as the node still has the role
 makes it a member again under a new number, with the same checks as when the role is given (the node active,
 enrolled, a peer address, its old membership over: see [A removal waits for its node](#a-removal-waits-for-its-node)),
 and the node receives a whole new copy, then every change. A renewal of a node that is off waits until it is back. Refused for a node without the role, for a controller, while its membership is
-already being removed (wait for it), and for a node that could not be made a member again now (not active, not
+already being removed (wait for it), for a node that does not report its membership (an earlier release: update
+it first), and for a node that could not be made a member again now (not active, not
 enrolled, a key in a file while the cluster requires TPMs, no peer address): the message says why, and nothing changes.
 Other changes of the node work during a renewal (its target host version, its other roles), except giving the role
 `standby-controller` back after it was taken away: that is refused while the old membership is still being removed. If the node stops passing those

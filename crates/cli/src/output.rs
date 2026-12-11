@@ -307,7 +307,10 @@ fn removal_note(m: &Value) -> Option<String> {
     let said = match reports {
         None => "nothing known (its node record is gone or cannot be read)".into(),
         Some(n::NODE_REPORTS_HELD) => "holds a membership".into(),
-        Some(n::NODE_REPORTS_CLEARED) => "cleared it (the leader writes the mark)".into(),
+        // The API does not compare the report's cluster with the store's: a membership of
+        // another cluster cleared at a higher number shows so too (the leader compares it before
+        // it writes a mark).
+        Some(n::NODE_REPORTS_CLEARED) => "reports cleared (cluster not checked)".into(),
         Some(n::NODE_REPORTS_NOTHING) => {
             "holds nothing, but has not reported this membership cleared".into()
         }
@@ -687,7 +690,10 @@ mod tests {
             ),
             (Some("held"), "its node: holds a membership"),
             (Some("clearing:busy"), "its node: still clearing it (busy)"),
-            (Some("cleared"), "its node: cleared it"),
+            (
+                Some("cleared"),
+                "its node: reports cleared (cluster not checked)",
+            ),
             (
                 Some("nothing"),
                 "its node: holds nothing, but has not reported this membership cleared",

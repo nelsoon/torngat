@@ -253,7 +253,9 @@ pub const NODE_REPORTS_HELD: &str = "held";
 /// `node_reports`, the prefix of `clearing:<reason>`: the node ended a membership and has not
 /// cleared it yet ([`ClearingMembership::reason`]).
 pub const NODE_REPORTS_CLEARING: &str = "clearing";
-/// `node_reports`: the node reports that it cleared a membership at this member's id or above.
+/// `node_reports`: the node reports that it cleared a membership at this member's id or above,
+/// of some cluster: the API does not compare the cluster (it does not hold the store's uid), the
+/// leader does before it writes a mark.
 pub const NODE_REPORTS_CLEARED: &str = "cleared";
 /// `node_reports`: the node reports that it holds nothing, and has not reported this membership
 /// cleared (for example one that ended under an earlier release, which wrote no mark on the node).

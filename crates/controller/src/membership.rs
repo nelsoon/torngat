@@ -569,10 +569,16 @@ async fn promotable_now(store: &Store, id: NodeId) -> Result<bool, ReconcileErro
 
 /// Confirms that this replica leads ([`ReconcileError::NotLeader`] when it does not).
 pub(crate) async fn confirm(store: &Store) -> Result<(), ReconcileError> {
-    store.confirm_leader().await.map_err(|e| match e {
+    store.confirm_leader().await.map_err(not_leader)
+}
+
+/// A store call refused because this replica does not lead is [`ReconcileError::NotLeader`]
+/// (nothing failed: the leader does the work).
+pub(crate) fn not_leader(e: StoreError) -> ReconcileError {
+    match e {
         StoreError::NotLeader { .. } => ReconcileError::NotLeader,
         e => e.into(),
-    })
+    }
 }
 
 /// One pass: plans from what the store and Raft say now, and makes each step, this replica
@@ -784,7 +790,8 @@ pub async fn follow_roles(store: &Store, now: OffsetDateTime) -> Result<Vec<Step
                     Err(MemberError::AlreadyMember { .. }) => {}
                     // The member gate's first half, in `create`'s own view (a record of the node
                     // made and ended since this pass read the records): a refusal of this node,
-                    // not of the pass.
+                    // not of the pass. `BadForm` is one of the node's cleared marks that cannot be
+                    // read; an unreadable counter is `Format`, which fails the pass (below).
                     Err(e @ (MemberError::NotCleared { .. } | MemberError::BadForm { .. })) => {
                         refused.insert(node.clone(), e.to_string());
                     }

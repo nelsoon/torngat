@@ -1962,25 +1962,12 @@ async fn admissible(c: &Cluster, s: &Store, id: NodeId) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Role removal end to end, for a voter (spec row 7): a voter whose role is taken away ends
-/// `removed` on real stores; given the role back, its node is refused while it still holds the
-/// membership, while it clears it, and once it holds nothing but the removal is not recorded as
-/// cleared. Once its node reports the membership cleared, the leader's pass writes the mark, and
-/// only then is the node made a member again, under a new id.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_voter_removed_and_given_the_role_back_joins_only_after_it_cleared() {
-    let c = Cluster::new().await;
-    let mut leader = c.first().await;
-    let mut member = second_voter(&c, leader.store()).await;
-    let s = leader.store().clone();
-    removing_voter(&s, 2).await;
-    reconcile_until(&s, 2, MemberState::Removed).await;
-    member.stop().await;
-    // Its node passes a controller's own checks (its key in its TPM, boot lists set): only the
-    // gate can refuse it.
+/// Node `m<id>` passes a controller's own checks on `s` (its key in its TPM, the boot lists set),
+/// so that only the member gate can refuse it.
+async fn passes_a_controller_s_checks(c: &Cluster, s: &Store, id: NodeId) {
     let now = OffsetDateTime::now_utc();
     let identity = NodeIdentity {
-        spki_sha256: c.creds[&2].spki.clone(),
+        spki_sha256: c.creds[&id].spki.clone(),
         key_storage: KeyStorage::Tpm,
         issue_time: now,
         not_after: now + time::Duration::days(365),
@@ -1989,7 +1976,7 @@ async fn a_voter_removed_and_given_the_role_back_joins_only_after_it_cleared() {
         ak_sha256: None,
     };
     s.put(
-        Key::new("platform", ["nodeidentities", c.creds[&2].node.as_str()]).unwrap(),
+        Key::new("platform", ["nodeidentities", c.creds[&id].node.as_str()]).unwrap(),
         serde_json::to_vec(&identity).unwrap(),
         Precondition::None,
     )
@@ -2011,6 +1998,83 @@ async fn a_voter_removed_and_given_the_role_back_joins_only_after_it_cleared() {
     )
     .await
     .unwrap();
+}
+
+/// Role removal across a change of leader (spec row 7): of three voters, member 3 is removed
+/// while member 1 leads, and its node then reports the membership cleared. Leadership moves to
+/// member 2 before any mark is written. The replica that no longer leads writes none (its pass
+/// answers `NotLeader`, the store unchanged); the new leader's pass writes it, and only then does
+/// node m3 pass the member gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_is_cleared_by_the_next_leader_and_never_by_a_follower() {
+    let c = Cluster::new().await;
+    let mut m1 = c.first().await;
+    let mut m2 = voter_of(&c, m1.store(), 2).await;
+    let mut m3 = voter_of(&c, m1.store(), 3).await;
+    let s1 = m1.store().clone();
+    removing_voter(&s1, 3).await;
+    reconcile_until(&s1, 3, MemberState::Removed).await;
+    m3.stop().await;
+    passes_a_controller_s_checks(&c, &s1, 3).await;
+    reports(
+        &c,
+        &s1,
+        3,
+        Some(MembershipReport {
+            cleared: Some(ClearedMembership {
+                cluster_uid: c.uid.to_string(),
+                id: 3,
+            }),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let before = put(&s1, "before").await;
+    s1.transfer_leader(2, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let s2 = m2.store().clone();
+    leading(&s2).await;
+    applied(&s1, before).await;
+    let at = OffsetDateTime::now_utc();
+    let refused = torngat_controller::removals::members_once(&s1, Some(&c.uid), at).await;
+    assert!(
+        matches!(refused, Err(membership::ReconcileError::NotLeader)),
+        "{refused:?}"
+    );
+    let m = torngat_members::read(&s2).await.unwrap();
+    assert!(m.cleared(3).unwrap().is_none(), "a follower writes no mark");
+    assert!(
+        admissible(&c, &s2, 3)
+            .await
+            .unwrap_err()
+            .contains("was member 3 of the store")
+    );
+    let written = torngat_controller::removals::members_once(&s2, Some(&c.uid), at)
+        .await
+        .unwrap();
+    assert_eq!(written, vec![(3, torngat_members::cleared::How::Reported)]);
+    admissible(&c, &s2, 3).await.unwrap();
+    m1.stop().await;
+    m2.stop().await;
+}
+
+/// Role removal end to end, for a voter (spec row 7): a voter whose role is taken away ends
+/// `removed` on real stores; given the role back, its node is refused while it still holds the
+/// membership, while it clears it, and once it holds nothing but the removal is not recorded as
+/// cleared. Once its node reports the membership cleared, the leader's pass writes the mark, and
+/// only then is the node made a member again, under a new id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_removed_and_given_the_role_back_joins_only_after_it_cleared() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let mut member = second_voter(&c, leader.store()).await;
+    let s = leader.store().clone();
+    removing_voter(&s, 2).await;
+    reconcile_until(&s, 2, MemberState::Removed).await;
+    member.stop().await;
+    // Its node passes a controller's own checks: only the gate can refuse it.
+    passes_a_controller_s_checks(&c, &s, 2).await;
     let uid = c.uid.to_string();
     let held = MembershipReport {
         held: Some(HeldMembership {
