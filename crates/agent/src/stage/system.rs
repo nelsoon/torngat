@@ -808,6 +808,7 @@ mod tests {
             halt_at(stop, StopPoint::Rename);
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        // Never joined: the thread sleeps at its stop until the test program ends.
         std::thread::spawn(move || {
             halt_at(Some(StopPoint::Fsync1), StopPoint::Fsync1);
             let _ = tx.send(());
@@ -868,6 +869,8 @@ mod tests {
         install_into(dir.path(), "a.efi", b"a", None).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let path = dir.path().to_owned();
+        // Never joined: the thread sleeps at its stop until the test program ends (it holds no
+        // file open there, so the directory is still removed when the test returns).
         std::thread::spawn(move || {
             let _ = install_into(&path, "c.efi", b"c", Some(StopPoint::Rename));
             let _ = tx.send(());
