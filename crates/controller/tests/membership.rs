@@ -482,6 +482,67 @@ async fn a_standby_is_added_to_a_one_controller_cluster_gets_a_snapshot_and_foll
     leader.stop().await;
 }
 
+/// The lab's case (origin/main 105a2af): member 1 leads alone, its own record and pin written
+/// after other entries (`torngatd init` writes the policies, keys and roots first; a cluster that
+/// has run a while holds many more). A standby is then added and takes its first data by appends
+/// (nothing compacted). Its first batch holds Raft's first membership (member 1 a voter) but not
+/// member 1's record: from then on its replica knows a voter, so the transport's bootstrap rule
+/// no longer takes member 1, while its gate has no record of member 1 yet. It must still take the
+/// rest of the log from member 1 and follow, and no call is refused on either listener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_takes_the_log_by_appends_when_the_leader_s_record_is_past_its_first_batch() {
+    let c = Cluster::new().await;
+    let mut leader = c.start(1, None).await;
+    let s = leader.store().clone();
+    s.initialize(BTreeMap::from([(1, Node::default())]))
+        .await
+        .unwrap();
+    leading(&s).await;
+    // More entries before member 1's record than one append carries.
+    for i in 0..2 * torngat_store::MAX_PAYLOAD_ENTRIES {
+        put(&s, &format!("before{i}")).await;
+    }
+    let cred = &c.creds[&1];
+    torngat_members::init_first(
+        &s,
+        NewMember {
+            node: cred.node.clone(),
+            kind: MemberKind::Controller,
+            address: Some(c.addresses[&1]),
+            spki_sha256: cred.spki.clone(),
+        },
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    torngat_members::pin(&s, 1, &cred.spki).await.unwrap();
+    c.standby_record(&s).await;
+
+    let mut standby = c.start(2, Some(c.bootstrap())).await;
+    reconcile_until(&s, 2, MemberState::Ready).await;
+    let r = put(&s, "after").await;
+    let followed = standby
+        .store()
+        .raft()
+        .wait(Some(Duration::from_secs(20)))
+        .applied_index_at_least(Some(r), "applied")
+        .await;
+    let (log, applied, _) = standby.store().progress();
+    let refused = (
+        leader.refused(),
+        standby.refused(),
+        standby.stats.refused_source.load(Ordering::Relaxed),
+    );
+    standby.stop().await;
+    leader.stop().await;
+    assert!(
+        followed.is_ok(),
+        "the standby never took the log: its log {log}, applied {applied}, the leader's write \
+         {r}; refused (leader, standby's gate, standby's source filter) {refused:?}"
+    );
+    assert_eq!(refused, (0, 0, 0));
+}
+
 /// A learner is added only for a node that is active and is enrolled with the key its record
 /// holds: before that, a pass makes no step and Raft's membership stays as it is. (A node that
 /// does not exist: its record ends, `a_record_whose_node_is_gone_ends`.)
