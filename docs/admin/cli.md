@@ -99,6 +99,8 @@ torngat node set-roles n2 compute        # or controller,compute; none removes a
 torngat node set-roles n2 compute,standby-controller [--peer-address 10.0.0.2[:7445]]
 torngat node set-roles n3 compute,controller [--peer-address 10.0.0.3[:7445]]
 torngat node set-host-version n2 2026.2.0   # none clears it
+torngat node removals [n2] [--ended]
+torngat node force-remove n2 standby-controller [--confirm n2]   # or controller
 ```
 
 `node get` (or `node show`) prints the node's record as JSON. Its `status.controller_refusal`, when there, says why
@@ -134,6 +136,18 @@ them in `status.host` (see [A node's host image and last update](changes.md#a-no
 renew` on that node, see [A node whose certificate has expired](nodes.md#a-node-whose-certificate-has-expired)). It
 writes the token to `--out`, a file it makes with mode 0600 (it refuses one that exists), and never prints it. It is
 refused for the controller's own node, whose certificate its controller program renews when it starts.
+`node set-roles` that takes `controller` or `standby-controller` away prints a line for the removal it starts, and
+`node removals` shows where each removal of a role stands (see
+[A removal waits for its node](nodes.md#a-removal-waits-for-its-node)): of every node, or of the one named, its node,
+role, member number, state (`requested`, `in progress`, or `failed` past its time limit), since when, its time limit
+and what the node reports, with a line under the table in words. With `--ended` it shows the removals that ended
+instead: how (`reported`, `never joined`, `restore`: the node or a restore ended it; `forced`, `forgotten`: an
+administrator did), when, the administrator's key that did it, and for a forced or forgotten one a line saying what
+its machine may still hold, until the node reports that membership cleared (`since reported cleared` then).
+`node force-remove <node> <role>` stops the cluster's wait for the node to clear a `controller` or
+`standby-controller` membership that was taken away (see
+[End a removal's wait from the controller](nodes.md#end-a-removals-wait-from-the-controller)): it does exactly what
+`member forget` does (below), for that role only. `compute` has no removal to force in this release.
 
 ## Administrator keys
 
@@ -209,7 +223,9 @@ lowers it (see [The cluster level](changes.md#the-cluster-level)). Only an admin
 ```sh
 torngat member list
 torngat member list -o json
+torngat member list --removed
 torngat member renew n2
+torngat member forget n2 [--confirm n2]
 ```
 
 `member list` shows every member of the controllers' store that is not removed, then each removed one whose removal
@@ -235,6 +251,35 @@ runs: its membership ends and it becomes a member again under a new number (see
 `standby-controller`, for a controller, while the membership is already being removed, and for a node that does not
 report its membership (`runs a release that does not report its membership: update it first`) or runs a newer release
 than the controllers (`update the controllers first`), since it could not be made a member again.
+
+`member list --removed` lists the memberships whose removal ended, as `node removals --ended` does.
+
+`member forget <node>` stops the cluster's wait for a node whose `controller` or `standby-controller` role was taken
+away and that never reported that membership cleared (see
+[End a removal's wait from the controller](nodes.md#end-a-removals-wait-from-the-controller)). Nothing is erased on
+the node. It first shows each membership of the node that waits, what the node reports of it, and what its machine
+may still hold:
+
+```text
+The cluster stops waiting for n2 (member 7). Nothing is erased on it. It may still hold a copy of the store and its
+member keys. Run `torngatd member reset` on that machine, or wipe it.
+```
+
+(for a former controller: `a copy of the store, its member keys, the cluster CA's key and the platform key. They
+are not revoked.`), then asks you to type the node's name. Without a terminal (a script) it does nothing unless
+`--confirm <node>` gives the same name. It ends each waiting membership of the node it showed, one at a time, and
+prints the same lines again with the answer (one that ended meanwhile is said and skipped, and listed as
+`already_ended` with `-o json`; if another is refused, the ones already ended are still printed, with `-o json`
+too). A membership still being removed by the controller (`requested`) and one whose mark cannot be read are named
+and left as they are; if nothing else waits, the command is refused (for a controller whose removal waits for a
+majority that answers, see
+[A cluster that lost most of its controllers](backup.md#a-cluster-that-lost-most-of-its-controllers)). It is also
+refused before anything is asked while the node holds a current membership, and when nothing waits. It works for a
+node whose record was deleted under an earlier release; `node force-remove` needs the node, and says so first.
+`torngat api` can make the same calls (`POST /v1/platform/members/<node>:forget` with `{"member": 7}`,
+`POST /v1/platform/nodes/<node>:forceRemoveRole` with `{"role": "standby-controller", "member": 7}`) without the
+confirmation. A controller of a release without these commands answers `the controller runs a release without this
+command: update the controllers first`.
 
 On a standby controller itself, with `torngatd` stopped, `torngatd member reset` clears a copy of another cluster
 (after a restore) or of a cluster that is gone; on a former controller it asks for `yes` and makes it a plain node

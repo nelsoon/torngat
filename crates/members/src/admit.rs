@@ -114,8 +114,10 @@ pub fn gate(node: &Node, members: &Members) -> Result<(), Refusal> {
         return Err(Refusal::Precondition(format!(
             "node {name} was member {id} of the store, removed since {since}, and has not \
              reported that membership cleared (what it reports of it: {said}): it becomes a member \
-             again only once it has; wait for it, or run `torngatd member reset` on the node",
-            since = rfc3339(r.since),
+             again only once it has; wait for it, or run `torngatd member reset` on the node, or \
+             end the wait from here (`torngat member forget {name}`: nothing is erased on the \
+             node)",
+            since = crate::cleared::rfc3339(r.since),
             said = torngat_api::node::MembershipReport::of_member(report, *id),
         )));
     }
@@ -147,12 +149,6 @@ pub fn gate(node: &Node, members: &Members) -> Result<(), Refusal> {
         )));
     }
     Ok(())
-}
-
-/// `t` as RFC 3339, or as `time` writes it when that cannot be done.
-fn rfc3339(t: time::OffsetDateTime) -> String {
-    t.format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| t.to_string())
 }
 
 /// What `node` (with the spec it has, or would have) becomes a new member with: its peer address

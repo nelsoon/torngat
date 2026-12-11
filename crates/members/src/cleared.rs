@@ -23,16 +23,19 @@
 //!    node holds: a mark `forced` or `forgotten` is written while the node may still hold its
 //!    copy of the store and, for a controller, the cluster CA's key and the platform key.
 //!
-//! Who writes one (role removal, RR-3): the leader's removal pass (`torngat_controller::removals`,
-//! `reported` and `never_joined`, from the stored facts and the node's own report) and `restore`
-//! (`restore`, for each record of the backup that has none). Who reads one: the member gate
+//! Who writes one (role removal, RR-3 and RR-4): the leader's removal pass
+//! (`torngat_controller::removals`, `reported` and `never_joined`, from the stored facts and the
+//! node's own report), `restore` (`restore`, for each record of the backup that has none), and an
+//! administrator's force or forget through the API ([`end_wait`]: `forced`, `forgotten`, with the
+//! key the API connection's client proved). Who reads one: the member gate
 //! ([`crate::admit::gate`], [`crate::create`]), which makes no new member for a node while a
 //! removed record of it has none, and what the API shows of a removal
 //! ([`crate::removal::shown`]).
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use torngat_api::node::MemberState;
+use torngat_api::Name;
+use torngat_api::node::{MemberKind, MemberState};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_store::{Key, KeyError, NodeId, Precondition, Store, StoreError};
 
@@ -68,6 +71,26 @@ pub enum How {
     Forced,
     /// `torngatd restore`: the restored cluster has a new uid, so no node can report the old ids.
     Restore,
+}
+
+impl How {
+    /// Its name, as it is stored and shown (`torngat_api::node::HOW_REPORTED`, ...).
+    pub fn token(self) -> &'static str {
+        use torngat_api::node as n;
+        match self {
+            How::Reported => n::HOW_REPORTED,
+            How::NeverJoined => n::HOW_NEVER_JOINED,
+            How::Forgotten => n::HOW_FORGOTTEN,
+            How::Forced => n::HOW_FORCED,
+            How::Restore => n::HOW_RESTORE,
+        }
+    }
+}
+
+/// `t` as RFC 3339, or as `time` writes it when that cannot be done.
+pub(crate) fn rfc3339(t: OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| t.to_string())
 }
 
 /// A cleared mark: how the wait ended, when (the writer's clock), and for an administrator's act
@@ -174,4 +197,85 @@ pub async fn mark(store: &Store, id: NodeId, m: &Mark) -> Result<(Mark, bool), M
         }
     }
     Err(MemberError::Contended)
+}
+
+/// An administrator ends the wait for member `id` of `node` (role removal, RR-4): `how` is
+/// [`How::Forced`] (`torngat node force-remove`; `kind`, the kind of member the forced role makes)
+/// or [`How::Forgotten`] (`torngat member forget`; `kind` `None`), `by` the administrator's key.
+/// The one function of both commands: it writes member `id`'s cleared mark ([`mark`]) and nothing
+/// else. Nothing is sent to the node, nothing is erased there.
+///
+/// Refused, writing nothing, from one view of the members ([`crate::read`]): while a member record
+/// cannot be read (it could be the node's); for an id without a record
+/// ([`MemberError::NoRecord`]), of another node ([`MemberError::OtherNode`]) or, for a force, of
+/// another kind ([`MemberError::OtherRole`]); once the wait ended ([`MemberError::AlreadyEnded`],
+/// with the mark there, whoever wrote it and whatever the record's state, a restore's on a record
+/// left `removing` included: also when another writer, the leader's removal pass, wrote it first,
+/// so that an answer never claims an end another writer's mark stands for); for a record not
+/// `removed` ([`MemberError::NotEnded`]: one `removing` is the reconciler's to move on); while the
+/// node holds a current record ([`MemberError::StillMember`], owner's decision Q82 a). A mark
+/// there that cannot be read is an error, and nothing is written over it. What was read still
+/// holds when the mark is written: a removed record never changes, and no current record of the
+/// node can be made while that one has no mark ([`crate::create`]). Returns the record and the
+/// mark written.
+pub async fn end_wait(
+    store: &Store,
+    node: &Name,
+    id: NodeId,
+    how: How,
+    kind: Option<MemberKind>,
+    by: Option<AdminFingerprint>,
+    now: OffsetDateTime,
+) -> Result<(crate::Record, Mark), MemberError> {
+    if !matches!(how, How::Forced | How::Forgotten) {
+        return Err(bad_form(WHAT, mark_key(id)?.as_str())(FormatError));
+    }
+    let members = crate::read(store).await?;
+    // An error while a record cannot be read: it could be this node's current one.
+    let current = members.current(node)?;
+    let record = members
+        .records()
+        .find_map(|(i, r)| (i == id).then_some(r))
+        .ok_or(MemberError::NoRecord(id))?;
+    if &record.node != node {
+        return Err(MemberError::OtherNode {
+            node: node.clone(),
+            id,
+        });
+    }
+    if let Some(k) = kind.filter(|k| *k != record.kind) {
+        return Err(MemberError::OtherRole {
+            id,
+            kind: record.kind,
+            role: k.role(),
+        });
+    }
+    let ended = |m: &Mark| MemberError::AlreadyEnded {
+        id,
+        how: m.how,
+        time: m.time,
+    };
+    // A mark there ends it, whatever the record's state (a restore marks a record it leaves
+    // `removing`): named before the state.
+    if let Some(stored) = members.cleared(id)? {
+        return Err(ended(stored));
+    }
+    // A record still `removing` is current itself: named as such before the current record.
+    if record.state != MemberState::Removed {
+        return Err(MemberError::NotEnded {
+            id,
+            state: record.state,
+        });
+    }
+    if let Some((cid, _, _)) = current {
+        return Err(MemberError::StillMember {
+            node: node.clone(),
+            id: cid,
+        });
+    }
+    let record = record.clone();
+    match mark(store, id, &Mark { how, time: now, by }).await? {
+        (stored, true) => Ok((record, stored)),
+        (stored, false) => Err(ended(&stored)),
+    }
 }

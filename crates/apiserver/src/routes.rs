@@ -219,8 +219,8 @@ impl Routes {
 pub(crate) fn all() -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::{
-        admin_keys, backup, console, images, join_tokens, members, networks, renewal_tokens,
-        settings, storage,
+        admin_keys, backup, console, images, join_tokens, members, networks, removals, settings,
+        storage,
     };
     use Group::*;
     use Verb::*;
@@ -271,11 +271,19 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     .add(Get, NODE, Nodes, get_node)
     .add(Patch, NODE, Nodes, update_node)
     .add(Delete, NODE, Nodes, delete_node)
-    // `{node}:renewalToken`
-    .add(Post, NODE, Security, renewal_tokens::post_node)
+    // `{node}:renewalToken`, `{node}:forceRemoveRole`
+    .add(Post, NODE, Security, removals::post_node)
     .add(Get, "/v1/platform/members", Nodes, members::list)
-    // `{node}:renew`
-    .add(Post, "/v1/platform/members/{node}", Nodes, members::renew)
+    // `{node}:renew`, `{node}:forget`: writes (a forget writes a cleared mark). If `Nodes` reads
+    // are ever served from any controller's copy (8d), these stay with the leader, as
+    // `{node}:forceRemoveRole` does (`Security`).
+    .add(
+        Post,
+        "/v1/platform/members/{node}",
+        Nodes,
+        removals::post_member,
+    )
+    .add(Get, "/v1/platform/roleRemovals", Nodes, removals::list)
     .add(
         Get,
         "/v1/platform/joinTokens",

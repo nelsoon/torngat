@@ -427,7 +427,11 @@ of the model from day one.
   is not deleted while a removal of its member role is not over. The API computes, at each read,
   `status.role_removals` (the removals not over: state, since, limit, what the node reports,
   what its machine may still hold) and lists the removed records whose removal is not over in
-  the member list; neither is stored. `torngatd init` records its node as member 1, a controller voter, at the peer address
+  the member list; neither is stored. `GET /v1/platform/roleRemovals` lists them for every node, a node record gone
+  included, or with `?state=ended` the ones that ended (how, when, by whom). An administrator ends a wait by hand
+  (RR-4, `crates/apiserver/src/removals.rs`): `:forget` on a member, `:forceRemoveRole` on a node, one removed record
+  per call, which writes its mark (`forgotten`, `forced`, with the proved client key's fingerprint,
+  `torngat_members::cleared::end_wait`) and nothing else: nothing reaches the node. `torngatd init` records its node as member 1, a controller voter, at the peer address
   given with `--peer-address` (without one, no other member can be added until it is set, once,
   through the API), and records it as the first controller (`platform/raft/first`, versioned: the
   first controller is read there, never inferred from id 1; since nodes follow the leader nothing
@@ -731,7 +735,7 @@ One executable, two programs:
   command: the half that opens the controller's directory runs as the controller user.
 - Last in step 1: the gate of issue 240. A role is given back to a node only once the node has
   finished removing it, including the states where the node is removed and still clearing its
-  data. `torngat member forget` is part of it.
+  data. `torngat member forget` and `torngat node force-remove` end a wait by hand.
 
 Limit of the member key: the peer key leaves the TPM and becomes a file. Anyone who reads the
 controller's directory gets it. At the first issuance the leader cannot tell the controller
