@@ -199,8 +199,8 @@ pub enum Place {
 /// The position a member must have applied before it serves a read asked with a `min_revision`
 /// at `position` ([`crate::revision::min_position`]; #144 8d): none on the leader, whose reads
 /// are behind its own read index, so hold every write acknowledged and every position given
-/// out; elsewhere `position` itself (`Store::wait_applied`, then the copy), whatever the read's
-/// [`ReadMode`]. Pure.
+/// out; elsewhere `position` itself (the store's bounded wait for an applied position, then the
+/// copy), whatever the read's [`ReadMode`]. Pure.
 pub fn applied_first(leading: &Leading, position: Option<u64>) -> Option<u64> {
     match leading {
         Leading::Me => None,
