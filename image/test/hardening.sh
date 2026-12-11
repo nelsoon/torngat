@@ -124,13 +124,16 @@ scenario_unit() {
     fail "torngatd's namespaces are '$got': not without user, or without net and mnt"
   guest "grep -q '^Seccomp:[[:space:]]*2' /proc/$pid/status" || fail "torngatd runs without its system call filter"
   # Its device classes: each exists when the unit starts (a class missing then stays refused until
-  # the next start). zvol only with ZFS, virtblk only on a machine with virtio disks.
+  # the next start). zvol only with ZFS, virtblk only on a machine with virtio disks, sd only on one
+  # with SCSI, SATA or SAS disks (virtio-scsi included): each is registered by its driver, loaded
+  # only for such a disk. A class whose driver is loaded and that is still missing fails.
   local cls missing=
   for cls in $(guest "sed -n 's/^DeviceAllow=block-\\([a-z-]*\\) .*/\\1/p' /usr/lib/systemd/system/torngatd.service"); do
     guest "grep -qE '^ *[0-9]+ $cls\$' /proc/devices" && continue
     case $cls in
       zvol) guest 'test -e /sys/module/zfs' || { note "no ZFS on this node: block-zvol absent"; continue; } ;;
       virtblk) guest 'test -e /sys/module/virtio_blk' || { note "no virtio disks: block-virtblk absent"; continue; } ;;
+      sd) guest 'test -e /sys/module/sd_mod' || { note "no SCSI or SATA disks: block-sd absent"; continue; } ;;
     esac
     missing+="$cls "
   done
