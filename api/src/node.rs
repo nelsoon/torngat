@@ -63,6 +63,16 @@ pub enum MemberKind {
     NonVoting,
 }
 
+impl MemberKind {
+    /// Its name, as it is stored and shown (`controller`, `non_voting`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Controller => "controller",
+            Self::NonVoting => "non_voting",
+        }
+    }
+}
+
 /// Where a member of the store's Raft group is in its life. `removed` is for good: the record is
 /// kept (its Raft id is never used again) and never changes again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -582,11 +592,113 @@ pub struct NodeStatus {
     /// a reason added later reads here too. Absent: none known, or a node of an earlier release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_refusal: Option<String>,
+    /// What the node holds of a membership of the store, or cleared of one, as the node reports
+    /// it from its `node.json` and its last wipe of the controller's directory (untrusted: the
+    /// node's word, never a proof that its keys are gone). Present with none of its parts: the
+    /// node holds nothing and never cleared anything. Absent: a node of an earlier release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<MembershipReport>,
 }
 
 /// `status.controller_refusal`: a recovery of the store (`torngatd recover-store`) was cut short
 /// on the node, and its controller program refuses to start until it is run again.
 pub const CONTROLLER_REFUSAL_RECOVERY_CUT_SHORT: &str = "recovery_cut_short";
+
+/// What a node reports of its membership of the store (`status.membership`): at most one of the
+/// three parts. Unknown fields are skipped (here and in the parts), so that what a later release
+/// adds reads here too.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipReport {
+    /// `node.json` has a member section: this membership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldMembership>,
+    /// `node.json` has the mark of an ended membership, and a wipe of the controller's directory
+    /// exited 0 in the agent's run (or the node has no controller's directory): the node holds
+    /// nothing of any membership of that cluster at that id or below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared: Option<ClearedMembership>,
+    /// `node.json` has the mark, and no wipe exited 0 in the agent's run: why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearing: Option<ClearingMembership>,
+}
+
+/// `status.membership.held`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldMembership {
+    /// The cluster uid (32 lowercase hex digits).
+    pub cluster_uid: String,
+    /// The member's Raft id.
+    pub id: u64,
+    /// The member's kind, as [`MemberKind::name`] writes it; a lowercase token, so that a kind
+    /// added later reads here too.
+    pub kind: String,
+}
+
+/// `status.membership.cleared`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearedMembership {
+    /// The cluster uid (32 lowercase hex digits).
+    pub cluster_uid: String,
+    /// The node holds nothing of a membership of that cluster at this id or below.
+    pub id: u64,
+}
+
+/// `status.membership.clearing`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearingMembership {
+    /// The cluster uid (32 lowercase hex digits).
+    pub cluster_uid: String,
+    /// The id of the mark: the membership ended at this id or below.
+    pub id: u64,
+    /// Why it is not cleared yet: one of the `CLEARING_*` tokens; a lowercase token, so that a
+    /// reason added later reads here too.
+    pub reason: String,
+}
+
+/// `status.membership.clearing.reason`: the wipe refused, the controller program having no
+/// evidence of its own that the membership ended (`torngatd member reset` clears it).
+pub const CLEARING_NO_EVIDENCE: &str = "no_evidence";
+/// The wipe refused: the controller's directory is held by another process.
+pub const CLEARING_BUSY: &str = "busy";
+/// The wipe refused: a recovery of the store (`torngatd recover-store`) was cut short.
+pub const CLEARING_RECOVERY_CUT_SHORT: &str = "recovery_cut_short";
+/// The wipe failed for another reason (the node's log says which).
+pub const CLEARING_UNKNOWN: &str = "unknown";
+/// The wipe has not ended yet in the agent's run.
+pub const CLEARING_PENDING: &str = "pending";
+/// The node runs no wipe: its base image has no controller user (an older image).
+pub const CLEARING_NO_WIPE: &str = "no_wipe";
+
+impl MembershipReport {
+    /// At most one part; each with a cluster uid of its form, an id above 0, and a kind or reason
+    /// that is a lowercase token.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        let parts = [
+            self.held
+                .as_ref()
+                .map(|h| (h.cluster_uid.as_str(), h.id, Some(h.kind.as_str()))),
+            self.cleared
+                .as_ref()
+                .map(|c| (c.cluster_uid.as_str(), c.id, None)),
+            self.clearing
+                .as_ref()
+                .map(|c| (c.cluster_uid.as_str(), c.id, Some(c.reason.as_str()))),
+        ];
+        let mut set = parts.iter().flatten();
+        let good = match (set.next(), set.next()) {
+            (None, _) => true,
+            (Some(&(uid, id, token)), None) => {
+                lower_hex(uid, 32) && id > 0 && token.is_none_or(reason_text)
+            }
+            (Some(_), Some(_)) => false,
+        };
+        if good {
+            Ok(())
+        } else {
+            Err(InventoryError::BadMembership)
+        }
+    }
+}
 
 /// The ids of the keys a controller member holds (`status.controller_keys`): never the keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -978,6 +1090,11 @@ pub enum InventoryError {
         "the controller program's refusal is not a lowercase token of at most {MAX_REASON_LEN} letters, digits or '_'"
     )]
     BadControllerRefusal,
+    #[error(
+        "the membership report is not at most one of held, cleared and clearing, with a cluster \
+         uid, an id above 0 and a lowercase token"
+    )]
+    BadMembership,
 }
 
 /// True if `s` is short and free of control characters (safe to store, index and log).
@@ -1011,6 +1128,9 @@ impl NodeStatus {
             .is_some_and(|r| !reason_text(r))
         {
             return Err(InventoryError::BadControllerRefusal);
+        }
+        if let Some(m) = &self.membership {
+            m.validate()?;
         }
         self.inventory.validate()
     }
@@ -1973,6 +2093,240 @@ mod tests {
         let old: Previous = serde_json::from_str(text)?;
         assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
         Ok(())
+    }
+
+    /// RR-2 (#240, owner's decisions Q50 a, Q51 a, Q52 a): what a node reports of its
+    /// membership. Absent by default and then not written; present and empty is written `{}`; a
+    /// known answer for each part, read and written as it is; unknown fields skipped in the report
+    /// and in its parts (a later release's); and a status with it read by a controller of the
+    /// previous release, which skips the field. The kind names are those of [`MemberKind`], and
+    /// the reasons' tokens are pinned.
+    #[test]
+    fn the_membership_report_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let without: NodeStatus = serde_json::from_str(r#"{"agent_version":"2026.1.0"}"#)?;
+        assert_eq!(without.membership, None);
+        assert!(!serde_json::to_string(&without)?.contains("membership"));
+        let empty = NodeStatus {
+            membership: Some(MembershipReport::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&empty)?["membership"],
+            serde_json::json!({})
+        );
+        let uid = "00112233445566778899aabbccddeeff";
+        let known = [
+            (
+                r#"{"held":{"cluster_uid":"00112233445566778899aabbccddeeff","id":7,"kind":"controller"}}"#,
+                MembershipReport {
+                    held: Some(HeldMembership {
+                        cluster_uid: uid.into(),
+                        id: 7,
+                        kind: "controller".into(),
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                r#"{"held":{"cluster_uid":"00112233445566778899aabbccddeeff","id":7,"kind":"non_voting"}}"#,
+                MembershipReport {
+                    held: Some(HeldMembership {
+                        cluster_uid: uid.into(),
+                        id: 7,
+                        kind: "non_voting".into(),
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                r#"{"cleared":{"cluster_uid":"00112233445566778899aabbccddeeff","id":6}}"#,
+                MembershipReport {
+                    cleared: Some(ClearedMembership {
+                        cluster_uid: uid.into(),
+                        id: 6,
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                r#"{"clearing":{"cluster_uid":"00112233445566778899aabbccddeeff","id":6,"reason":"no_evidence"}}"#,
+                MembershipReport {
+                    clearing: Some(ClearingMembership {
+                        cluster_uid: uid.into(),
+                        id: 6,
+                        reason: "no_evidence".into(),
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (text, report) in known {
+            assert_eq!(serde_json::from_str::<MembershipReport>(text)?, report);
+            assert_eq!(serde_json::to_string(&report)?, text);
+            assert_eq!(report.validate(), Ok(()), "{text}");
+        }
+        for kind in [MemberKind::Controller, MemberKind::NonVoting] {
+            assert_eq!(serde_json::to_value(kind)?, kind.name());
+        }
+        assert_eq!(
+            [
+                CLEARING_NO_EVIDENCE,
+                CLEARING_BUSY,
+                CLEARING_RECOVERY_CUT_SHORT,
+                CLEARING_UNKNOWN,
+                CLEARING_PENDING,
+                CLEARING_NO_WIPE,
+            ],
+            [
+                "no_evidence",
+                "busy",
+                "recovery_cut_short",
+                "unknown",
+                "pending",
+                "no_wipe"
+            ]
+        );
+        // A later release's fields, in the report and in a part: skipped.
+        let later = r#"{"held":{"cluster_uid":"00112233445566778899aabbccddeeff","id":7,"kind":"witness","since":3},"retired":{"id":2}}"#;
+        let read: MembershipReport = serde_json::from_str(later)?;
+        assert_eq!(read.held.as_ref().map(|h| h.kind.as_str()), Some("witness"));
+        assert_eq!(read.validate(), Ok(()));
+        // A status with the field, as the previous release reads it (unknown fields skipped).
+        let text = r#"{"agent_version":"2026.1.0","membership":{"cleared":{"cluster_uid":"00112233445566778899aabbccddeeff","id":6}}}"#;
+        let with: NodeStatus = serde_json::from_str(text)?;
+        assert_eq!(with.validate(), Ok(()));
+        /// The status as the previous release reads it (unknown fields skipped).
+        #[derive(Deserialize)]
+        struct Previous {
+            #[serde(default)]
+            agent_version: Option<String>,
+        }
+        let old: Previous = serde_json::from_str(text)?;
+        assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
+        Ok(())
+    }
+
+    /// RR-2 (#240, Q52 a): the membership report is validated with the rest of the status: at
+    /// most one of its three parts, a cluster uid of 32 lowercase hex digits, an id above 0, and
+    /// a kind or reason that is a lowercase token (one added later passes). Each refusal is
+    /// `BadMembership`, and refuses the whole status.
+    #[test]
+    fn the_membership_report_is_validated() {
+        let uid = "00112233445566778899aabbccddeeff";
+        let held = |cluster_uid: &str, id: u64, kind: &str| HeldMembership {
+            cluster_uid: cluster_uid.into(),
+            id,
+            kind: kind.into(),
+        };
+        let cleared = |cluster_uid: &str, id: u64| ClearedMembership {
+            cluster_uid: cluster_uid.into(),
+            id,
+        };
+        let clearing = |cluster_uid: &str, id: u64, reason: &str| ClearingMembership {
+            cluster_uid: cluster_uid.into(),
+            id,
+            reason: reason.into(),
+        };
+        let status = |m: MembershipReport| NodeStatus {
+            membership: Some(m),
+            ..Default::default()
+        };
+        let good = [
+            MembershipReport::default(),
+            MembershipReport {
+                held: Some(held(uid, 1, "a_later_kind2")),
+                ..Default::default()
+            },
+            MembershipReport {
+                cleared: Some(cleared(uid, 1)),
+                ..Default::default()
+            },
+            MembershipReport {
+                clearing: Some(clearing(uid, 1, "a_later_reason")),
+                ..Default::default()
+            },
+        ];
+        for m in good {
+            assert_eq!(status(m.clone()).validate(), Ok(()), "{m:?}");
+        }
+        let mut bad = vec![
+            MembershipReport {
+                held: Some(held(uid, 7, "controller")),
+                cleared: Some(cleared(uid, 6)),
+                clearing: None,
+            },
+            MembershipReport {
+                held: Some(held(uid, 7, "controller")),
+                cleared: None,
+                clearing: Some(clearing(uid, 6, "busy")),
+            },
+            MembershipReport {
+                held: None,
+                cleared: Some(cleared(uid, 6)),
+                clearing: Some(clearing(uid, 6, "busy")),
+            },
+        ];
+        for (uid, id) in [
+            ("", 6),
+            ("00112233445566778899AABBCCDDEEFF", 6),
+            ("00112233445566778899aabbccddeef", 6),
+            ("00112233445566778899aabbccddeeff0", 6),
+            ("g0112233445566778899aabbccddeeff", 6),
+            (uid, 0),
+        ] {
+            bad.extend([
+                MembershipReport {
+                    held: Some(held(uid, id, "controller")),
+                    ..Default::default()
+                },
+                MembershipReport {
+                    cleared: Some(cleared(uid, id)),
+                    ..Default::default()
+                },
+                MembershipReport {
+                    clearing: Some(clearing(uid, id, "busy")),
+                    ..Default::default()
+                },
+            ]);
+        }
+        let long = "k".repeat(MAX_REASON_LEN + 1);
+        for token in [
+            "",
+            "Controller",
+            "2kind",
+            "non voting",
+            "kind\u{1b}[2J",
+            &long,
+        ] {
+            bad.extend([
+                MembershipReport {
+                    held: Some(held(uid, 7, token)),
+                    ..Default::default()
+                },
+                MembershipReport {
+                    clearing: Some(clearing(uid, 6, token)),
+                    ..Default::default()
+                },
+            ]);
+        }
+        for m in bad {
+            assert_eq!(
+                status(m.clone()).validate(),
+                Err(InventoryError::BadMembership),
+                "{m:?}"
+            );
+        }
+        // Of another type: refused when read.
+        for text in [
+            r#"{"held":{"cluster_uid":"00112233445566778899aabbccddeeff","id":7,"kind":1}}"#,
+            r#"{"cleared":{"cluster_uid":"00112233445566778899aabbccddeeff","id":-1}}"#,
+            r#"{"cleared":{"cluster_uid":"00112233445566778899aabbccddeeff"}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<MembershipReport>(text).is_err(),
+                "{text}"
+            );
+        }
     }
 
     /// What a controller member reports it holds: two ids of their form, never anything else;

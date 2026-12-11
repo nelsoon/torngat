@@ -490,6 +490,29 @@ reports, a hint, and nothing acts on it: before you run `recover-store`, check o
 `/var/lib/torngat-controller/recover.json` exists, or that `journalctl -u torngat-controller` has the line
 `... was cut short on this node`.
 
+`status.membership` is what the node reports of its membership of the store, read from its own `node.json`. It has
+at most one of three parts:
+
+- `held`: the node is a member (`cluster_uid`, `id`, `kind`: `controller` or `non_voting`);
+- `cleared`: its membership ended, and the controller's directory was emptied since the agent last started (or there
+  was none): the node holds nothing of that cluster's memberships at that `id` or below;
+- `clearing`: its membership ended, and its directory is not emptied yet. `reason` says why:
+  - `pending`: the wipe has not finished yet (seconds);
+  - `no_evidence`: the controller program has no evidence of its own that the membership ended. Nothing is removed
+    until it has, or until you run `torngatd member reset` on the node (`systemctl stop torngatd
+    torngat-controller` first);
+  - `busy`: another process holds `/var/lib/torngat-controller`;
+  - `recovery_cut_short`: a `torngatd recover-store` was cut short there
+    ([A recovery cut short](backup.md#a-recovery-cut-short));
+  - `no_wipe`: the base image has no `torngat-controller` user, so nothing empties the directory: install the node
+    again from this release's host image;
+  - `unknown`: any other failure; `journalctl -u torngatd -u torngat-controller-wipe` says which.
+
+The wipe is tried again every minute. `{}` (none of the three) means the node holds nothing and never ended a
+membership since it was set up or last reset. No `membership` at all means a node of an earlier release. What the
+node reports is its word, not a proof that the keys are gone from its disk; this release shows it and decides nothing
+from it.
+
 If `status.member_error` shows on the nodes, a membership record cannot be read (written by another version, or
 damaged): no node's membership can be told, and no member can be added until it is repaired.
 

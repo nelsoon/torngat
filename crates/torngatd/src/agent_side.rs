@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use torngat_api::node::{ClearedMembership, ClearingMembership, HeldMembership, MembershipReport};
 use torngat_local::message::{
     Certificate, Chain, Code, Csr, Member, Membership, NodeCsr, Outcome, Refusal, Report,
 };
@@ -184,10 +185,47 @@ impl Child {
             .status()
             .await?;
         if !status.success() {
-            return Err(format!("the controller's wipe ended with {status}").into());
+            return Err(Box::new(WipeFailed {
+                status: status.code(),
+                why: format!("the controller's wipe ended with {status}"),
+            }));
         }
         Ok(())
     }
+}
+
+/// The wipe ended with a failure: its exit status, when known ([`wipe_reason`]).
+#[derive(Debug)]
+struct WipeFailed {
+    status: Option<i32>,
+    why: String,
+}
+
+impl std::fmt::Display for WipeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for WipeFailed {}
+
+/// The reason a failed wipe gives the membership in the node's status (`clearing`, RR-2, owner's
+/// decision Q50 a), from its exit status alone: its refusals for want of evidence, for a directory
+/// held and for a recovery cut short each have their own; anything else, or no status known, is
+/// `unknown` (the log says which).
+fn wipe_reason(e: &(dyn std::error::Error + 'static)) -> &'static str {
+    use torngat_api::node::{
+        CLEARING_BUSY, CLEARING_NO_EVIDENCE, CLEARING_RECOVERY_CUT_SHORT, CLEARING_UNKNOWN,
+    };
+    let status = e.downcast_ref::<WipeFailed>().and_then(|w| w.status);
+    [
+        (crate::EXIT_NO_EVIDENCE, CLEARING_NO_EVIDENCE),
+        (crate::EXIT_BUSY, CLEARING_BUSY),
+        (crate::EXIT_RECOVERY_CUT_SHORT, CLEARING_RECOVERY_CUT_SHORT),
+    ]
+    .into_iter()
+    .find_map(|(exit, reason)| (status == Some(i32::from(exit))).then_some(reason))
+    .unwrap_or(CLEARING_UNKNOWN)
 }
 
 /// Starts the child again, after [`CHILD_RESTART`], when it ended with a failure while it is
@@ -245,15 +283,15 @@ async fn systemctl(verb: &str, unit: &str) -> Res<()> {
     Ok(())
 }
 
-/// The controller unit's last exit status (`ExecMainStatus`), while it waits to be started again
-/// or failed; `None` when it cannot be read or the unit is in another state (its process running:
+/// The last exit status of `unit` (`ExecMainStatus`), while it waits to be started again or
+/// failed; `None` when it cannot be read or the unit is in another state (its process running:
 /// a status read then would be its own, not yet ended).
-async fn exec_main_status() -> Option<i32> {
+async fn exec_main_status(unit: &str) -> Option<i32> {
     let out = tokio::process::Command::new("/usr/bin/systemctl")
         .args([
             "show",
             "--property=SubState,ExecMainCode,ExecMainStatus",
-            CONTROLLER_UNIT,
+            unit,
         ])
         .output()
         .await
@@ -309,7 +347,7 @@ impl Supervisor {
     /// known (the External form, which the test starts, and unit tests).
     async fn last_exit(&self) -> Option<i32> {
         match self {
-            Self::Systemd => exec_main_status().await,
+            Self::Systemd => exec_main_status(CONTROLLER_UNIT).await,
             Self::Child(c) => c.state.lock().await.exit,
             Self::External(_) => None,
             #[cfg(test)]
@@ -358,10 +396,17 @@ impl Supervisor {
 
     /// Empties what an ended membership left in the controller's directory, as the controller user
     /// (`torngatd controller-wipe`, which refuses without the program's own evidence that the
-    /// membership ended), and waits until it ended.
+    /// membership ended), and waits until it ended. A failure carries the wipe's exit status when
+    /// it is known ([`WipeFailed`]): the unit's once it failed, or the child's.
     pub(crate) async fn wipe(&self) -> Res<()> {
         match self {
-            Self::Systemd => systemctl("start", WIPE_UNIT).await,
+            Self::Systemd => match systemctl("start", WIPE_UNIT).await {
+                Ok(()) => Ok(()),
+                Err(e) => Err(Box::new(WipeFailed {
+                    status: exec_main_status(WIPE_UNIT).await,
+                    why: e.to_string(),
+                })),
+            },
             Self::Child(c) | Self::External(c) => c.wipe().await,
             #[cfg(test)]
             Self::Test(p) => p.wipe().await,
@@ -605,6 +650,187 @@ pub(crate) async fn expire_reports(local: Arc<Local>, supervisor: Arc<Supervisor
     }
 }
 
+/// Where the wipe of the controller's directory stands for the mark of an ended membership that
+/// `node.json` holds ([`membership_report`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wiped {
+    /// A wipe begun under this mark exited 0 in this run, or the mark needs none (no section and
+    /// no controller's directory at the agent's start).
+    Done,
+    /// The last wipe begun under this mark in this run failed: the reason ([`wipe_reason`]).
+    Failed(&'static str),
+    /// No wipe begun under this mark ended in this run yet.
+    Pending,
+    /// The node runs no wipe: it has no controller's user.
+    NoWipe,
+}
+
+/// What the node reports of its membership (`status.membership`, RR-2, #240), from `node.json`
+/// (`cfg`) and the wipe (`wiped`): its section is `held` (whatever the mark); otherwise its mark
+/// is `cleared` once the wipe is done, else `clearing` with why; neither is the empty report.
+/// `None` (the field absent, as a node of an earlier release) for a `node.json` whose section or
+/// mark is not of the form the status takes: a report the controller refuses would refuse the
+/// node's whole status.
+fn membership_report(cfg: &NodeConfig, wiped: Wiped) -> Option<MembershipReport> {
+    use torngat_api::node::{CLEARING_NO_WIPE, CLEARING_PENDING};
+    let mut r = MembershipReport::default();
+    if let Some(m) = &cfg.member {
+        r.held = Some(HeldMembership {
+            cluster_uid: m.cluster.clone(),
+            id: m.id,
+            kind: m.kind.name().to_owned(),
+        });
+    } else if let Some(c) = &cfg.cleared_member {
+        let clearing = |reason: &str| ClearingMembership {
+            cluster_uid: c.cluster.clone(),
+            id: c.id,
+            reason: reason.to_owned(),
+        };
+        match wiped {
+            Wiped::Done => {
+                r.cleared = Some(ClearedMembership {
+                    cluster_uid: c.cluster.clone(),
+                    id: c.id,
+                });
+            }
+            Wiped::Failed(reason) => r.clearing = Some(clearing(reason)),
+            Wiped::Pending => r.clearing = Some(clearing(CLEARING_PENDING)),
+            Wiped::NoWipe => r.clearing = Some(clearing(CLEARING_NO_WIPE)),
+        }
+    }
+    r.validate().is_ok().then_some(r)
+}
+
+/// A mark of an ended membership, as the wipes are recorded under it: its cluster and id.
+type Mark = (String, u64);
+
+/// The membership the node reports (`status.membership`), kept current by the agent: built from
+/// `node.json` as it is on disk and the wipes of this run ([`membership_report`]), and handed to
+/// the node's status when it changes, which sends it at once. `cleared` is reported only once a
+/// wipe begun under the mark `node.json` holds exited 0 in this run (or the node had no section
+/// and no controller's directory at the agent's start): a mark written after a wipe is not cleared
+/// by it.
+pub(crate) struct Clearing {
+    data: PathBuf,
+    /// Whether the node runs the wipe (it has the controller's user).
+    runs_wipe: bool,
+    /// The mark `node.json` held at the agent's start when it had no section and no controller's
+    /// directory: no wipe is needed for it.
+    no_directory: Option<Mark>,
+    /// The last wipe that ended in this run: the mark under which it began, and its reason if it
+    /// failed.
+    last: Mutex<Option<(Option<Mark>, Option<&'static str>)>>,
+    /// What was reported last.
+    reported: Mutex<Option<MembershipReport>>,
+}
+
+impl Clearing {
+    /// For `node.json` as the agent read it at its start (`cfg`), whether the controller's
+    /// directory was there then (`directory`), and whether the node runs the wipe.
+    pub(crate) fn new(data: &Path, cfg: &NodeConfig, directory: bool, runs_wipe: bool) -> Self {
+        let no_directory = cfg
+            .cleared_member
+            .as_ref()
+            .filter(|_| cfg.member.is_none() && !directory)
+            .map(|c| (c.cluster.clone(), c.id));
+        Self {
+            data: data.to_path_buf(),
+            runs_wipe,
+            no_directory,
+            last: Mutex::new(None),
+            reported: Mutex::new(None),
+        }
+    }
+
+    /// The mark `node.json` holds now (`None` too when it cannot be read).
+    fn mark(&self) -> Option<Mark> {
+        crate::node_config(&self.data)
+            .ok()?
+            .cleared_member
+            .map(|c| (c.cluster, c.id))
+    }
+
+    /// Where the wipe stands for `mark`.
+    fn wiped(&self, mark: &Mark) -> Wiped {
+        if self.no_directory.as_ref() == Some(mark) {
+            return Wiped::Done;
+        }
+        if !self.runs_wipe {
+            return Wiped::NoWipe;
+        }
+        let last = self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*last {
+            Some((Some(under), failed)) if under == mark => {
+                failed.map_or(Wiped::Done, Wiped::Failed)
+            }
+            _ => Wiped::Pending,
+        }
+    }
+
+    /// Records a wipe that ended, begun under `mark`, with `result`; then reports.
+    fn ended(&self, mark: Option<Mark>, result: &Res<()>) {
+        let failed = result.as_ref().err().map(|e| wipe_reason(&**e));
+        *self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((mark, failed));
+        self.report();
+    }
+
+    /// Builds the report from `node.json` as it is now and hands it to the node's status if it
+    /// changed (logged then). A `node.json` that cannot be read changes nothing.
+    pub(crate) fn report(&self) {
+        let cfg = match crate::node_config(&self.data) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read node.json for the membership report");
+                return;
+            }
+        };
+        let mark = cfg
+            .cleared_member
+            .as_ref()
+            .map(|c| (c.cluster.clone(), c.id));
+        let wiped = mark.as_ref().map_or(Wiped::Pending, |m| self.wiped(m));
+        let now = membership_report(&cfg, wiped);
+        let mut reported = self
+            .reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *reported == now {
+            return;
+        }
+        match &now {
+            None => tracing::error!(
+                "node.json's member section or mark is not of its form: no membership reported"
+            ),
+            Some(MembershipReport {
+                clearing: Some(c), ..
+            }) => tracing::warn!(cluster = %c.cluster_uid, id = c.id, reason = %c.reason,
+                "this node's ended membership is not cleared yet (shown in the node's status)"),
+            Some(MembershipReport {
+                cleared: Some(c), ..
+            }) => tracing::info!(cluster = %c.cluster_uid, id = c.id,
+                "this node's ended membership is cleared (shown in the node's status)"),
+            Some(r) => tracing::info!(held = ?r.held, "this node's membership"),
+        }
+        reported.clone_from(&now);
+        torngat_agent::inventory::set_membership(now);
+    }
+
+    /// What was reported last.
+    #[cfg(test)]
+    fn reported(&self) -> Option<MembershipReport> {
+        self.reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// The leave guard as the agent sees it: the controller program's word (its last report).
 struct Reported(Arc<Local>);
 
@@ -671,10 +897,13 @@ pub(crate) fn ctx(data: &Path, cfg: &NodeConfig, local: &Arc<Local>) -> member::
 /// until done, and what the controller tells it (`told`) acted on as it changes
 /// ([`member::act`]). Ends with why the agent restarts after a change of membership (the program
 /// restarted, or stopped and its directory emptied, first), with `None` once `stop` is set, or
-/// when the program reported `left` (`left`, its leave written by the socket's handler).
+/// when the program reported `left` (`left`, its leave written by the socket's handler). The
+/// membership the node reports (`clearing`) is reported again after each change it makes and each
+/// wipe.
 pub(crate) async fn membership(
     ctx: member::Ctx,
     supervisor: &Supervisor,
+    clearing: &Clearing,
     leftovers: bool,
     mut told: tokio::sync::watch::Receiver<Option<Vec<u8>>>,
     mut left: tokio::sync::watch::Receiver<bool>,
@@ -691,7 +920,7 @@ pub(crate) async fn membership(
     loop {
         if let Some(wipe) = at_start {
             let done = if wipe {
-                ended(supervisor).await
+                ended(supervisor, clearing).await
             } else {
                 supervisor.start().await
             };
@@ -716,7 +945,7 @@ pub(crate) async fn membership(
             } => {}
             ok = async { left.wait_for(|l| *l).await.is_ok() }, if listening => {
                 if ok {
-                    ended(supervisor).await?;
+                    ended(supervisor, clearing).await?;
                     return Ok(Some("this controller's membership of the store ended: a \
                                     controller recovered alone replaced it"));
                 }
@@ -740,11 +969,14 @@ pub(crate) async fn membership(
                 continue;
             }
         };
+        if !matches!(outcome, member::Outcome::Stay) {
+            clearing.report();
+        }
         let why = match outcome {
             member::Outcome::Stay => continue,
             member::Outcome::Joins(m) => {
                 // What an earlier membership left goes first; the section last.
-                if let Err(e) = supervisor.wipe().await {
+                if let Err(e) = wipe(supervisor, clearing).await {
                     tracing::error!(error = %e, "cannot empty the controller's directory: tried again");
                     act_at = Some(tokio::time::Instant::now() + RETRY);
                     continue;
@@ -766,7 +998,7 @@ pub(crate) async fn membership(
                 "this node runs the controller's services from now on"
             }
             member::Outcome::Ended => {
-                ended(supervisor).await?;
+                ended(supervisor, clearing).await?;
                 "this node's membership of the store ended"
             }
         };
@@ -774,10 +1006,19 @@ pub(crate) async fn membership(
     }
 }
 
-/// After a membership ended on disk: the program stopped, then its directory emptied.
-async fn ended(supervisor: &Supervisor) -> Res<()> {
+/// After a membership ended on disk: the program stopped, then its directory emptied ([`wipe`]).
+async fn ended(supervisor: &Supervisor, clearing: &Clearing) -> Res<()> {
     supervisor.stop().await?;
-    supervisor.wipe().await
+    wipe(supervisor, clearing).await
+}
+
+/// The controller's directory emptied ([`Supervisor::wipe`]), the wipe recorded under the mark
+/// `node.json` held when it began, and the membership reported.
+async fn wipe(supervisor: &Supervisor, clearing: &Clearing) -> Res<()> {
+    let mark = clearing.mark();
+    let result = supervisor.wipe().await;
+    clearing.ended(mark, &result);
+    result
 }
 #[cfg(test)]
 mod tests {
@@ -1151,7 +1392,8 @@ mod tests {
         let (said_left, left_rx) = tokio::sync::watch::channel(false);
         let (_stop, stopped) = tokio::sync::watch::channel(false);
         let supervisor = Supervisor::Test(program.clone());
-        let run = membership(ctx, &supervisor, true, told, left_rx, stopped);
+        let clearing = Clearing::new(data, &ctx.cfg, true, true);
+        let run = membership(ctx, &supervisor, &clearing, true, told, left_rx, stopped);
         tokio::pin!(run);
         tokio::select! {
             r = &mut run => panic!("ended untold: {r:?}"),
@@ -1243,7 +1485,16 @@ mod tests {
             let (_said_left, left) = tokio::sync::watch::channel(false);
             let (stop, stopped) = tokio::sync::watch::channel(false);
             let supervisor = Supervisor::Test(program.clone());
-            let run = membership(ctx(), &supervisor, leftovers, told, left, stopped);
+            let clearing = Clearing::new(d, &node(None, Role::Agent), leftovers, true);
+            let run = membership(
+                ctx(),
+                &supervisor,
+                &clearing,
+                leftovers,
+                told,
+                left,
+                stopped,
+            );
             tokio::pin!(run);
             tokio::select! {
                 r = &mut run => panic!("ended: {r:?}"),
@@ -1306,5 +1557,271 @@ mod tests {
         let cfg = crate::node_config(d).unwrap();
         assert_eq!((cfg.role, cfg.member), (Role::Agent, None));
         assert!(*left.borrow_and_update());
+    }
+
+    /// The mark of the test's cluster at `id`.
+    fn cleared(id: u64) -> Option<crate::member::Cleared> {
+        Some(crate::member::Cleared {
+            version: 1,
+            cluster: uid(),
+            id,
+        })
+    }
+
+    /// `node.json` with `member` and the mark of `marked`.
+    fn marked(member: Option<MemberConfig>, marked: Option<u64>) -> NodeConfig {
+        NodeConfig {
+            cleared_member: marked.and_then(cleared),
+            ..node(member, Role::Agent)
+        }
+    }
+
+    /// The report of the mark at `id`, cleared or clearing for `reason`.
+    fn report_of(id: u64, reason: Option<&str>) -> Option<MembershipReport> {
+        let cluster_uid = uid();
+        Some(match reason {
+            None => MembershipReport {
+                cleared: Some(ClearedMembership { cluster_uid, id }),
+                ..Default::default()
+            },
+            Some(r) => MembershipReport {
+                clearing: Some(ClearingMembership {
+                    cluster_uid,
+                    id,
+                    reason: r.into(),
+                }),
+                ..Default::default()
+            },
+        })
+    }
+
+    /// RR-2 (#240, spec section 4.1, Q51 a): the report is built from `node.json` and the wipe: a
+    /// section is `held` with its kind (whatever the mark and the wipe); a mark is `cleared` only
+    /// once the wipe is done, else `clearing` (its failure's reason, `pending`, `no_wipe`);
+    /// neither is the empty report; and a section or mark the status would refuse is no report at
+    /// all, never one that refuses the node's whole status.
+    #[test]
+    fn the_membership_report_follows_node_json_and_the_wipe() {
+        let all = [
+            Wiped::Done,
+            Wiped::Failed("no_evidence"),
+            Wiped::Pending,
+            Wiped::NoWipe,
+        ];
+        for w in all {
+            let held = membership_report(&marked(Some(standby(5)), Some(4)), w).unwrap();
+            assert_eq!(
+                held.held,
+                Some(HeldMembership {
+                    cluster_uid: uid(),
+                    id: 5,
+                    kind: "non_voting".into()
+                })
+            );
+            assert_eq!((held.cleared, held.clearing), (None, None));
+            assert_eq!(
+                membership_report(&marked(None, None), w),
+                Some(MembershipReport::default())
+            );
+        }
+        let voter = MemberConfig::controller(5, crate::member::parse_uid(&uid()).unwrap());
+        let held = membership_report(&marked(Some(voter), None), Wiped::Pending).unwrap();
+        assert_eq!(held.held.unwrap().kind, "controller");
+        let mark = marked(None, Some(4));
+        assert_eq!(membership_report(&mark, Wiped::Done), report_of(4, None));
+        for (w, reason) in [
+            (Wiped::Failed("busy"), "busy"),
+            (Wiped::Pending, "pending"),
+            (Wiped::NoWipe, "no_wipe"),
+        ] {
+            assert_eq!(membership_report(&mark, w), report_of(4, Some(reason)));
+        }
+        let mut bad = mark.clone();
+        bad.cleared_member.as_mut().unwrap().cluster = "not a uid".into();
+        assert_eq!(membership_report(&bad, Wiped::Done), None);
+        let mut bad = marked(Some(standby(5)), None);
+        bad.member.as_mut().unwrap().id = 0;
+        assert_eq!(membership_report(&bad, Wiped::Done), None);
+    }
+
+    /// A program whose wipes end with the exit statuses given, in order (0 or none: a success),
+    /// recording each.
+    struct Scripted {
+        wipes: Mutex<std::collections::VecDeque<i32>>,
+        ran: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Scripted {
+        fn new(wipes: &[i32]) -> Arc<Self> {
+            Arc::new(Self {
+                wipes: Mutex::new(wipes.iter().copied().collect()),
+                ran: Default::default(),
+            })
+        }
+    }
+
+    impl Program for Scripted {
+        fn start(&self) -> Pending<'_> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop(&self) -> Pending<'_> {
+            Box::pin(async { Ok(()) })
+        }
+        fn wipe(&self) -> Pending<'_> {
+            self.ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let status = self.wipes.lock().unwrap().pop_front().unwrap_or(0);
+            Box::pin(async move {
+                if status == 0 {
+                    return Ok(());
+                }
+                Err(Box::new(WipeFailed {
+                    status: Some(status),
+                    why: format!("exit {status}"),
+                })
+                    as Box<dyn std::error::Error + Send + Sync>)
+            })
+        }
+    }
+
+    /// RR-2 (#240, spec row 4, M6): `cleared` is reported only after a wipe that exited 0 in this
+    /// run, begun under the mark `node.json` holds: at the start a mark is `pending` until the
+    /// start's wipe ends, `clearing` with its reason while it fails (tried again), `cleared` once
+    /// one exits 0. A wipe that exited 0 before the mark was written, or under another mark,
+    /// clears nothing. A mark with no section and no controller's directory at the start needs no
+    /// wipe; a node without the controller's user runs none.
+    #[tokio::test(start_paused = true)]
+    async fn cleared_is_reported_only_after_a_wipe_that_exited_0_in_this_run() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let cfg = marked(None, Some(4));
+        write(d, &cfg);
+        let clearing = Clearing::new(d, &cfg, true, true);
+        clearing.report();
+        assert_eq!(clearing.reported(), report_of(4, Some("pending")));
+        let program = Scripted::new(&[i32::from(crate::EXIT_NO_EVIDENCE)]);
+        let ctx = crate::member::tests::agent_ctx(d, Arc::new(crate::meeting::Guard::open()));
+        let (_tell, told) = tokio::sync::watch::channel(None);
+        let (_said_left, left) = tokio::sync::watch::channel(false);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let supervisor = Supervisor::Test(program.clone());
+        let run = membership(ctx, &supervisor, &clearing, true, told, left, stopped);
+        tokio::pin!(run);
+        tokio::select! {
+            r = &mut run => panic!("ended: {r:?}"),
+            () = tokio::time::sleep(RETRY / 2) => {}
+        }
+        assert_eq!(clearing.reported(), report_of(4, Some("no_evidence")));
+        tokio::select! {
+            r = &mut run => panic!("ended: {r:?}"),
+            () = tokio::time::sleep(RETRY * 2) => {}
+        }
+        assert_eq!(program.ran.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(clearing.reported(), report_of(4, None));
+        stop.send_replace(true);
+        assert_eq!(run.await.unwrap(), None);
+
+        // A wipe that exited 0 with no mark, or under another mark, clears nothing of this one.
+        for before in [None, Some((uid(), 3))] {
+            write(d, &marked(None, None));
+            let clearing = Clearing::new(d, &marked(None, None), true, true);
+            clearing.ended(before, &Ok(()));
+            write(d, &cfg);
+            clearing.report();
+            assert_eq!(clearing.reported(), report_of(4, Some("pending")));
+            clearing.ended(clearing.mark(), &Ok(()));
+            assert_eq!(clearing.reported(), report_of(4, None));
+        }
+
+        // No section and no controller's directory at the start: no wipe needed, cleared. Without
+        // the controller's user: no wipe runs, `no_wipe` while the directory is there.
+        for (directory, runs, reason) in [
+            (false, true, None),
+            (false, false, None),
+            (true, false, Some("no_wipe")),
+        ] {
+            let clearing = Clearing::new(d, &cfg, directory, runs);
+            clearing.report();
+            assert_eq!(
+                clearing.reported(),
+                report_of(4, reason),
+                "{directory} {runs}"
+            );
+        }
+        // The mark written in this run on a node that had a section at its start: a wipe needed.
+        let clearing = Clearing::new(d, &marked(Some(standby(4)), None), false, true);
+        clearing.report();
+        assert_eq!(clearing.reported(), report_of(4, Some("pending")));
+    }
+
+    /// RR-2 (#240, Q50 a): a wipe that fails is reported `clearing` with the reason its exit status
+    /// gives, from the child's status (the child and External forms) as from the unit's:
+    /// [`crate::EXIT_NO_EVIDENCE`], [`crate::EXIT_BUSY`] and
+    /// [`crate::EXIT_RECOVERY_CUT_SHORT`] each their own, any other status or none `unknown`.
+    #[tokio::test]
+    async fn a_wipe_that_fails_is_reported_clearing_with_its_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let cfg = marked(None, Some(4));
+        write(d, &cfg);
+        for (status, reason) in [
+            (crate::EXIT_NO_EVIDENCE, "no_evidence"),
+            (crate::EXIT_BUSY, "busy"),
+            (crate::EXIT_RECOVERY_CUT_SHORT, "recovery_cut_short"),
+            (1, "unknown"),
+            (2, "unknown"),
+        ] {
+            let exe = d.join(format!("wipe-{status}"));
+            std::fs::write(&exe, format!("#!/bin/sh\nexit {status}\n")).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let supervisor = Supervisor::Child(Child::new(
+                exe,
+                d.join("c"),
+                d.join("agent.sock"),
+                Vec::new(),
+            ));
+            let clearing = Clearing::new(d, &cfg, true, true);
+            let e = wipe(&supervisor, &clearing).await.unwrap_err();
+            assert_eq!(wipe_reason(&*e), reason, "{status}");
+            assert_eq!(clearing.reported(), report_of(4, Some(reason)), "{status}");
+        }
+        let none = WipeFailed {
+            status: None,
+            why: "systemctl cannot say".into(),
+        };
+        assert_eq!(wipe_reason(&none), "unknown");
+        let other: Box<dyn std::error::Error + Send + Sync> = "not started".into();
+        assert_eq!(wipe_reason(&*other), "unknown");
+    }
+
+    /// RR-2 (#240): a membership that ends in the agent's run is reported with its mark: the
+    /// section written away with the mark of the leave's id, the program stopped, the wipe run,
+    /// and `cleared` once it exited 0.
+    #[tokio::test]
+    async fn an_end_in_this_run_is_reported_cleared_once_its_wipe_exited_0() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let cfg = marked(Some(standby(5)), None);
+        write(d, &cfg);
+        let clearing = Clearing::new(d, &cfg, true, true);
+        clearing.report();
+        assert!(clearing.reported().unwrap().held.is_some());
+        let program = Scripted::new(&[0]);
+        let ctx = crate::member::tests::agent_ctx(d, Arc::new(crate::meeting::Guard::open()));
+        let (tell, told) = tokio::sync::watch::channel(None);
+        let (_said_left, left) = tokio::sync::watch::channel(false);
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let supervisor = Supervisor::Test(program.clone());
+        tell.send_replace(Some(super::tests::told(
+            6,
+            MemberAction::Leave,
+            MemberKind::NonVoting,
+        )));
+        let why = membership(ctx, &supervisor, &clearing, false, told, left, stopped)
+            .await
+            .unwrap();
+        assert!(why.is_some());
+        assert_eq!(program.ran.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(clearing.reported(), report_of(6, None));
     }
 }

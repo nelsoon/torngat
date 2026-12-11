@@ -648,15 +648,28 @@ fn hold_state(data: &Path) -> Res<std::fs::File> {
     let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
     match dir.try_lock() {
         Ok(()) => Ok(dir),
-        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
-            "{}: torngatd is running on this state directory (stop it first: `systemctl stop \
-             torngatd torngat-controller`)",
-            data.display()
-        )
-        .into()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Box::new(Busy(data.to_path_buf()))),
         Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", data.display()).into()),
     }
 }
+
+/// [`hold_state`] refused: another process holds the state directory `.0`. `torngatd` ends with
+/// [`EXIT_BUSY`] on it.
+#[derive(Debug)]
+struct Busy(PathBuf);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: torngatd is running on this state directory (stop it first: `systemctl stop \
+             torngatd torngat-controller`)",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for Busy {}
 
 /// The controller program's state directory for the node whose state directory is `data`: beside
 /// it, its name with `-controller` (`/var/lib/torngat-controller` for `/var/lib/torngat`, as
@@ -898,11 +911,24 @@ const CONTROLLER_STATE: [&str; 3] = ["pki", "store", "keys"];
 /// (`the_exit_status_of_a_recovery_cut_short_is_pinned`). Not one of systemd's own (200 and above)
 /// nor 1 or 2 (any failure, a bad command line).
 pub(crate) const EXIT_RECOVERY_CUT_SHORT: u8 = 78;
+/// The exit status of `torngatd` refused because another process holds its state directory
+/// ([`Busy`]): the agent reads it from the wipe's unit (or its child) and reports the membership
+/// `clearing` with the reason `busy` (RR-2, #240, owner's decision Q50 a). Pinned as
+/// [`EXIT_RECOVERY_CUT_SHORT`] is (`the_wipe_s_exit_statuses_are_pinned`).
+pub(crate) const EXIT_BUSY: u8 = 75;
+/// The exit status of `torngatd controller-wipe` refused for want of the controller program's
+/// evidence that its membership ended ([`kept::NoEvidence`]): reported `clearing` with the reason
+/// `no_evidence`. Pinned with the others.
+pub(crate) const EXIT_NO_EVIDENCE: u8 = 77;
 
 /// The exit status of `torngatd` for its error `e`.
 fn exit_status(e: &(dyn std::error::Error + 'static)) -> u8 {
     if e.is::<program::CutShort>() {
         EXIT_RECOVERY_CUT_SHORT
+    } else if e.is::<Busy>() {
+        EXIT_BUSY
+    } else if e.is::<kept::NoEvidence>() {
+        EXIT_NO_EVIDENCE
     } else {
         1
     }
@@ -1517,7 +1543,17 @@ async fn run(
     // `/var/lib/torngat`): a node that never was a member has none, and the agent has none made
     // for it (the wipe's unit would make it). Its metadata alone: the agent opens nothing in it.
     let leftovers = controller_dir(&data)?.exists();
-    let (supervisor, mut membership, serving, expiry) = match supervisor(&data, socket, child)? {
+    let supervised = supervisor(&data, socket, child)?;
+    // What the node reports of its membership (`status.membership`), in its first registration
+    // already; then as the membership loop changes it and wipes.
+    let clearing = Arc::new(agent_side::Clearing::new(
+        &data,
+        &cfg,
+        leftovers,
+        supervised.is_some(),
+    ));
+    clearing.report();
+    let (supervisor, mut membership, serving, expiry) = match supervised {
         Some((supervisor, socket)) => {
             let (local, left) = agent_side::Local::new(&data, agent_cfg.clone());
             let server = torngat_local::server::Server::bind(&socket)
@@ -1537,6 +1573,7 @@ async fn run(
                     agent_side::membership(
                         ctx,
                         &supervisor,
+                        &clearing,
                         leftovers,
                         instructions,
                         left,
@@ -3165,6 +3202,26 @@ mod tests {
     fn the_exit_status_of_a_recovery_cut_short_is_pinned() {
         assert_eq!(EXIT_RECOVERY_CUT_SHORT, 78);
         assert!(!matches!(EXIT_RECOVERY_CUT_SHORT, 0..=2 | 200..));
+    }
+
+    /// RR-2 (#240, Q50 a): the wipe's exit statuses are pinned, as the agent reads them to report a
+    /// membership `clearing` with a reason: a change is a change of what a node reports. Each is
+    /// its own, none is systemd's (200 and above), 0, 1 or 2; and `torngatd` ends with each on its
+    /// error.
+    #[test]
+    fn the_wipe_s_exit_statuses_are_pinned() {
+        assert_eq!(
+            (EXIT_BUSY, EXIT_NO_EVIDENCE, EXIT_RECOVERY_CUT_SHORT),
+            (75, 77, 78)
+        );
+        for s in [EXIT_BUSY, EXIT_NO_EVIDENCE] {
+            assert!(!matches!(s, 0..=2 | 200..), "{s}");
+        }
+        let busy = Busy(PathBuf::from("/var/lib/torngat-controller"));
+        assert_eq!(exit_status(&busy), EXIT_BUSY);
+        assert_eq!(exit_status(&kept::NoEvidence::Copy(5)), EXIT_NO_EVIDENCE);
+        let store = kept::NoEvidence::Store(PathBuf::from("store"));
+        assert_eq!(exit_status(&store), EXIT_NO_EVIDENCE);
     }
 
     /// The stop order: the membership task ends before the socket stops serving (a restart or a

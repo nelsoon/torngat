@@ -59,6 +59,22 @@ cluster level, and the members of the store keep their own peer protocol number.
 
 Going back to the previous release is a plain update back: it ignores the numbers.
 
+## A node reports what it holds of the store's membership
+
+- The node's status has `status.membership`: the membership it holds (`held`), or one that ended and whose
+  controller's directory was emptied (`cleared`), or not yet (`clearing`, with a reason): see
+  [Clear a standby's copy](nodes.md#clear-a-standbys-copy). A controller of the previous release ignores the field; a
+  node of the previous release sends none. Nothing decides from it in this release.
+- Every end of a node's membership (told to leave, told to join under a later number, or a controller's `left` after a
+  recovery) now writes in `/var/lib/torngat/node.json` the mark that `torngatd member reset` already wrote
+  (`cleared_member`). A node then no longer joins again under the number it left, or a lower one: it is given a new
+  number (`torngat member renew`, or the role given again).
+- `torngatd controller-wipe` (the unit `torngat-controller-wipe.service`) syncs what it removed before it ends, and
+  ends with its own exit status when it refuses: 77 without the controller program's evidence that the membership
+  ended, 75 while another process holds `/var/lib/torngat-controller`, 78 while a recovery is cut short; 1 for any
+  other failure. Any `torngatd` command refused because another process holds its state directory now ends with 75
+  (it was 1).
+
 ## The controller runs as a program of its own (breaking)
 
 On a controller, and on a node that keeps a copy of the store, the store, the keys, the certificates and the API, control

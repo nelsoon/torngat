@@ -103,7 +103,10 @@ torngat node set-host-version n2 2026.2.0   # none clears it
 
 `node get` (or `node show`) prints the node's record as JSON. Its `status.controller_refusal`, when there, says why
 the node's controller program refuses to start (`recovery_cut_short`: a `torngatd recover-store` cut short): what the
-node reports, a hint to check on the node ([A recovery cut short](backup.md#a-recovery-cut-short)).
+node reports, a hint to check on the node ([A recovery cut short](backup.md#a-recovery-cut-short)). Its
+`status.membership` says whether the node holds a membership of the store (`held`), has cleared one that ended
+(`cleared`), or not yet (`clearing`, with a reason): see
+[Clear a standby's copy](nodes.md#clear-a-standbys-copy).
 `node list` shows each node's roles (`ROLES`, `-` for none). `node set-roles` replaces a node's roles: a node that joined
 has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles)). Unknown role names are refused, and so is removing `compute` while an instance is assigned to the node (see
 [Roles](nodes.md#roles)).
