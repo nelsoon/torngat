@@ -1691,6 +1691,7 @@ mod level_tests {
     }
 }
 
+mod force_forget;
 mod gate;
 mod role_removal;
 

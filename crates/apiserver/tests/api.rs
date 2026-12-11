@@ -4446,6 +4446,519 @@ async fn role_removals_are_computed_at_each_read_and_never_stored() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Member `id`'s cleared mark as the store holds it, if any.
+async fn stored_mark(e: &Env, id: u64) -> Option<torngat_members::cleared::Mark> {
+    torngat_members::read(&e.store)
+        .await
+        .unwrap()
+        .cleared(id)
+        .unwrap()
+        .cloned()
+}
+
+/// Writes a member record of node `n` as it is (as a release before the member gate could leave
+/// one: a removed record beside a current one of the same node), at the next id, the counter
+/// raised past it.
+async fn raw_record(e: &Env, n: &str, state: torngat_api::node::MemberState) -> u64 {
+    let (next, rev) = torngat_members::read(&e.store)
+        .await
+        .unwrap()
+        .counter()
+        .unwrap();
+    let r = torngat_members::Record {
+        node: torngat_api::Name::new(n).unwrap(),
+        kind: torngat_api::node::MemberKind::NonVoting,
+        state,
+        address: Some("10.0.0.9:7445".parse().unwrap()),
+        spki_sha256: "cd".repeat(32),
+        since: time::OffsetDateTime::now_utc(),
+        keys_sent: None,
+    };
+    e.store
+        .put(
+            torngat_members::record_key(next).unwrap(),
+            torngat_members::encode(&r).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    e.store
+        .put(
+            torngat_members::next_id_key().unwrap(),
+            torngat_members::encode_next_id(next + 1).unwrap(),
+            torngat_store::Precondition::Revision(rev),
+        )
+        .await
+        .unwrap();
+    next
+}
+
+/// Force and forget (role removal, RR-4; spec row 6): administrators' acts, behind the
+/// administrator's key; each ends the wait for one removed member record of the node, named by its
+/// id, and is refused, writing nothing, for a body of another form, a node that does not exist
+/// (force), an id without a record, another node's record, a force of another role, a record still
+/// being removed, a node that holds a current record (owner's decision Q82 a), a wait already
+/// ended, and `compute` (no removal of it waits in this release). The answer is the removal as it
+/// ended: forced or forgotten, by the caller's key, with what the machine may still hold, without
+/// the node's report. The methods that share the paths (`:renewalToken`, `:renew`) are unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_and_forget_are_for_administrators_and_only_for_a_removal_that_waits() {
+    use torngat_api::node::MemberState;
+    use torngat_members::cleared::How;
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    for n in ["n1", "n2", "n3", "n4"] {
+        member_candidate(&e.store, n, "file", "active", Some("10.0.0.5")).await;
+    }
+    let gone = removed_standby(&e, "n1").await;
+    let gone2 = removed_standby(&e, "n2").await;
+    // n3: its record still `removing`.
+    let (s, v) = set_spec(
+        &e,
+        "n3",
+        json!({"roles": ["compute", "standby-controller"]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = set_spec(&e, "n3", json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (removing, r) = record_of(&e.store, "n3").await.unwrap();
+    assert_eq!(r.state, MemberState::Removing);
+    // n4: a removed record beside a current one (left by a renewal before the member gate).
+    let old = raw_record(&e, "n4", MemberState::Removed).await;
+    let live = raw_record(&e, "n4", MemberState::Ready).await;
+    const FORCE: &str = "/v1/platform/nodes/n1:forceRemoveRole";
+    const FORGET: &str = "/v1/platform/members/n1:forget";
+    let force = |n: &str, body: Value| {
+        let app = e.app.clone();
+        let uri = format!("/v1/platform/nodes/{n}:forceRemoveRole");
+        async move { call(&app, "POST", &uri, Some(body), true).await }
+    };
+    let forget = |n: &str, body: Value| {
+        let app = e.app.clone();
+        let uri = format!("/v1/platform/members/{n}:forget");
+        async move { call(&app, "POST", &uri, Some(body), true).await }
+    };
+    let standby = |id: u64| json!({"role": "standby-controller", "member": id});
+    // Not an administrator: refused before anything is read.
+    for key in [ClientKey(None), other_key()] {
+        let (s, _) = call_as(&e.app, "POST", FORCE, Some(standby(gone)), key).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, _) = call_as(&e.app, "POST", FORGET, Some(json!({"member": gone})), key).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, _) = call_as(&e.app, "GET", "/v1/platform/roleRemovals", None, key).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    // Bodies of another form.
+    let by_other = format!("torngatk1-sha256:{}", "ef".repeat(32));
+    for body in [
+        json!({"role": "standby-controller"}),
+        json!({"role": "standby-controller", "member": gone, "number": 1}),
+        json!({"role": "storage", "number": 1}),
+        json!({"role": "standby-controller", "member": gone, "all": true}),
+        // Who did it is never taken from the body.
+        json!({"role": "standby-controller", "member": gone, "by": by_other}),
+    ] {
+        refused(force("n1", body).await, "INVALID_ARGUMENT", "");
+    }
+    for body in [
+        json!({"member": 0}),
+        json!({}),
+        json!({"members": [gone]}),
+        json!({"member": gone, "by": by_other}),
+    ] {
+        refused(forget("n1", body).await, "INVALID_ARGUMENT", "");
+    }
+    // A node that does not exist: force answers 404 (forget is for a record whose node is gone).
+    let (s, v) = force("n9", standby(gone)).await;
+    assert_eq!(
+        (s, &v["error"]["status"]),
+        (StatusCode::NOT_FOUND, &json!("NOT_FOUND")),
+        "{v}"
+    );
+    // An id without a record.
+    let (s, v) = forget("n1", json!({"member": 999})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (s, _) = force("n1", standby(999)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // Another node's record, another role, a record still being removed, a node that holds a
+    // current record, compute.
+    refused(
+        forget("n1", json!({"member": gone2})).await,
+        "FAILED_PRECONDITION",
+        &format!("member {gone2} is not a membership of node n1"),
+    );
+    refused(
+        force("n1", json!({"role": "controller", "member": gone})).await,
+        "FAILED_PRECONDITION",
+        "not one of the role controller",
+    );
+    for r in [
+        force("n3", standby(removing)).await,
+        forget("n3", json!({"member": removing})).await,
+    ] {
+        refused(
+            r,
+            "FAILED_PRECONDITION",
+            &format!("member {removing} of node n3 is removing"),
+        );
+    }
+    for r in [
+        force("n4", standby(old)).await,
+        forget("n4", json!({"member": old})).await,
+    ] {
+        refused(
+            r,
+            "FAILED_PRECONDITION",
+            &format!("node n4 is member {live} of the store now"),
+        );
+    }
+    // A current record named itself: not being removed (never "taken out of the group first").
+    for r in [
+        force("n4", standby(live)).await,
+        forget("n4", json!({"member": live})).await,
+    ] {
+        refused(
+            r,
+            "FAILED_PRECONDITION",
+            &format!("member {live} is not being removed (it is ready on node n4)"),
+        );
+    }
+    refused(
+        force("n1", json!({"role": "compute", "number": 1})).await,
+        "FAILED_PRECONDITION",
+        "no removal of compute number 1 waits on node n1",
+    );
+    for id in [gone, gone2, removing, old, live] {
+        assert_eq!(
+            stored_mark(&e, id).await,
+            None,
+            "member {id}: nothing written"
+        );
+    }
+    // Forced: the mark with the caller's key; the answer says what may remain.
+    let admin = testing::admin().0.unwrap();
+    let (s, v) = force("n1", standby(gone)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            &v["node"],
+            &v["role"],
+            &v["state"],
+            &v["member"],
+            &v["how"],
+            &v["by"]
+        ),
+        (
+            &json!("n1"),
+            &json!("standby-controller"),
+            &json!("forced"),
+            &json!(gone),
+            &json!("forced"),
+            &json!(admin.to_string())
+        )
+    );
+    assert_eq!(v["may_hold"], json!(["store", "member_keys"]));
+    assert!(
+        v.get("node_reports").is_none() && v["ended"].is_string(),
+        "{v}"
+    );
+    let m = stored_mark(&e, gone).await.unwrap();
+    assert_eq!((m.how, m.by), (How::Forced, Some(admin)));
+    // Again: the wait already ended, and how; the mark unchanged.
+    refused(
+        force("n1", standby(gone)).await,
+        "FAILED_PRECONDITION",
+        &format!("the wait for member {gone} already ended: forced at"),
+    );
+    refused(
+        forget("n1", json!({"member": gone})).await,
+        "FAILED_PRECONDITION",
+        "already ended: forced",
+    );
+    assert_eq!(stored_mark(&e, gone).await, Some(m));
+    // Forgotten.
+    let (s, v) = forget("n2", json!({"member": gone2})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["state"], &v["how"]),
+        (&json!("forced"), &json!("forgotten"))
+    );
+    assert_eq!(stored_mark(&e, gone2).await.unwrap().how, How::Forgotten);
+    // The renewal token's method on the same path is unchanged.
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        "/v1/platform/nodes/n1:renewalToken",
+        Some(json!({})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _) = call(
+        &e.app,
+        "POST",
+        "/v1/platform/nodes/n1:other",
+        Some(json!({})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(&e.app, "POST", "/v1/platform/members/n1:other", None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    e.store.shutdown().await.unwrap();
+}
+
+/// After force or forget (spec 3.4, "The gate after it"; D5 a): the mark satisfies the gate's first
+/// half only, so a node that still reports holding a membership is refused a member role (naming
+/// `torngatd member reset`), and one that reports holding nothing gets it; a node whose wait was
+/// forgotten can be deleted. A record whose node record is gone (deleted under an earlier release)
+/// is forgotten too, and nothing else ends its wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_wait_lets_the_node_back_only_on_its_own_report() {
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    for n in ["n1", "n2", "n3"] {
+        member_candidate(&e.store, n, "file", "active", Some("10.0.0.5")).await;
+    }
+    let gone = removed_standby(&e, "n1").await;
+    let uid = "00112233445566778899aabbccddeeff";
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        "/v1/platform/nodes/n1:forceRemoveRole",
+        Some(json!({"role": "standby-controller", "member": gone})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let back = json!({"roles": ["compute", "standby-controller"]});
+    reports(
+        &e,
+        "n1",
+        Some(json!({"held": {"cluster_uid": uid, "id": gone, "kind": "non_voting"}})),
+    )
+    .await;
+    refused(
+        set_spec(&e, "n1", back.clone()).await,
+        "FAILED_PRECONDITION",
+        "`torngatd member reset` on the node",
+    );
+    assert_eq!(record_of(&e.store, "n1").await, None);
+    // Still clearing it: refused too.
+    reports(
+        &e,
+        "n1",
+        Some(json!({"clearing": {"cluster_uid": uid, "id": gone, "reason": "busy"}})),
+    )
+    .await;
+    refused(
+        set_spec(&e, "n1", back.clone()).await,
+        "FAILED_PRECONDITION",
+        &format!("node n1 is still clearing member {gone}"),
+    );
+    assert_eq!(record_of(&e.store, "n1").await, None);
+    reports(&e, "n1", Some(json!({}))).await;
+    let (s, v) = set_spec(&e, "n1", back).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(record_of(&e.store, "n1").await.unwrap().0 > gone);
+    // Forgotten: the node is deleted.
+    let gone2 = removed_standby(&e, "n2").await;
+    let (s, _) = call(&e.app, "DELETE", "/v1/platform/nodes/n2", None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        "/v1/platform/members/n2:forget",
+        Some(json!({"member": gone2})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n2", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // A record whose node record is gone: forgotten.
+    let gone3 = removed_standby(&e, "n3").await;
+    e.store
+        .delete(
+            torngat_store::Key::new("platform", ["nodes", "n3"]).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        "/v1/platform/members/n3:forget",
+        Some(json!({"member": gone3})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        stored_mark(&e, gone3).await.unwrap().how,
+        torngat_members::cleared::How::Forgotten
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+/// `GET /v1/platform/roleRemovals` (owner's decision Q80 a): the removals that are not over, of
+/// every node, with the node named; with `?state=ended`, those that ended, with how, by whom and
+/// when; a forced one with what the machine may still hold until its node reports that membership
+/// cleared; one done by the node's own report with nothing said to remain; a record whose node
+/// record is gone listed without a report. Another `state`, or another parameter, is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_removals_are_listed_running_or_ended_with_what_may_remain() {
+    const LIST: &str = "/v1/platform/roleRemovals";
+    const ENDED: &str = "/v1/platform/roleRemovals?state=ended";
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    for n in ["n1", "n2", "n3"] {
+        member_candidate(&e.store, n, "file", "active", Some("10.0.0.5")).await;
+    }
+    let uid = "00112233445566778899aabbccddeeff";
+    let gone = removed_standby(&e, "n1").await;
+    let gone2 = removed_standby(&e, "n2").await;
+    let gone3 = removed_standby(&e, "n3").await;
+    reports(
+        &e,
+        "n1",
+        Some(json!({"held": {"cluster_uid": uid, "id": gone, "kind": "non_voting"}})),
+    )
+    .await;
+    e.store
+        .delete(
+            torngat_store::Key::new("platform", ["nodes", "n3"]).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    let removals = |uri: &'static str| {
+        let app = e.app.clone();
+        async move {
+            let (s, v) = call(&app, "GET", uri, None, true).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            v["removals"].as_array().unwrap().clone()
+        }
+    };
+    let of = |list: &[Value], id: u64| list.iter().find(|r| r["member"] == json!(id)).cloned();
+    for uri in [LIST, "/v1/platform/roleRemovals?state=running"] {
+        let running = removals(uri).await;
+        assert_eq!(running.len(), 3, "{running:?}");
+        let r = of(&running, gone).unwrap();
+        assert_eq!(
+            (&r["node"], &r["state"], &r["node_reports"]),
+            (&json!("n1"), &json!("in_progress"), &json!("held"))
+        );
+        let r3 = of(&running, gone3).unwrap();
+        assert_eq!(r3["node"], "n3");
+        assert!(r3.get("node_reports").is_none(), "{r3}");
+    }
+    assert!(removals(ENDED).await.is_empty());
+    for uri in [
+        "/v1/platform/roleRemovals?state=over",
+        "/v1/platform/roleRemovals?node=n1",
+    ] {
+        refused(
+            call(&e.app, "GET", uri, None, true).await,
+            "INVALID_ARGUMENT",
+            "",
+        );
+    }
+    // Forced, forgotten (its node record gone), and done by the node's report.
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        "/v1/platform/nodes/n1:forceRemoveRole",
+        Some(json!({"role": "standby-controller", "member": gone})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        "/v1/platform/members/n3:forget",
+        Some(json!({"member": gone3})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    mark_cleared(&e, gone2).await;
+    assert!(removals(LIST).await.is_empty());
+    let ended = removals(ENDED).await;
+    assert_eq!(ended.len(), 3, "{ended:?}");
+    let admin = testing::admin().0.unwrap().to_string();
+    let r = of(&ended, gone).unwrap();
+    assert_eq!(
+        (
+            &r["node"],
+            &r["state"],
+            &r["how"],
+            &r["by"],
+            &r["node_reports"]
+        ),
+        (
+            &json!("n1"),
+            &json!("forced"),
+            &json!("forced"),
+            &json!(admin),
+            &json!("held")
+        )
+    );
+    assert_eq!(r["may_hold"], json!(["store", "member_keys"]));
+    assert!(r["ended"].is_string() && r.get("limit").is_none(), "{r}");
+    let r3 = of(&ended, gone3).unwrap();
+    assert_eq!(
+        (&r3["how"], &r3["may_hold"]),
+        (&json!("forgotten"), &json!(["store", "member_keys"]))
+    );
+    assert!(r3.get("node_reports").is_none(), "{r3}");
+    let r2 = of(&ended, gone2).unwrap();
+    assert_eq!(
+        (&r2["state"], &r2["how"]),
+        (&json!("done"), &json!("reported"))
+    );
+    assert!(
+        r2.get("may_hold").is_none() && r2.get("by").is_none(),
+        "{r2}"
+    );
+    // Once the forced node reports that membership cleared, nothing more is said to remain.
+    reports(
+        &e,
+        "n1",
+        Some(json!({"cleared": {"cluster_uid": uid, "id": gone}})),
+    )
+    .await;
+    let r = of(&removals(ENDED).await, gone).unwrap();
+    assert_eq!(r["node_reports"], "cleared");
+    assert!(r.get("may_hold").is_none(), "{r}");
+    // A mark that cannot be read may be an end: in both lists, with why, never left out.
+    member_candidate(&e.store, "n4", "file", "active", Some("10.0.0.5")).await;
+    let odd = removed_standby(&e, "n4").await;
+    e.store
+        .put(
+            torngat_members::cleared::mark_key(odd).unwrap(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    for uri in [LIST, ENDED] {
+        let r = of(&removals(uri).await, odd).unwrap_or_else(|| panic!("{uri}: member {odd}"));
+        assert!(
+            r["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("nothing is decided")),
+            "{uri}: {r}"
+        );
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// `/v1/platform/settings/boot` (`docs/SECURITY-NOTES.md`, **boot proof**): administrators only;
 /// without a record, as required as TPMs are and nothing accepted; lists of SHA-256 digests,
 /// bounded, checked, stored as a versioned record.
