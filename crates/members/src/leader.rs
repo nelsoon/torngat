@@ -235,12 +235,12 @@ pub async fn follow_leader(current: Current, source: Arc<dyn ReadIndexed>, every
         }
         let now = current.follow();
         if now != was {
-            match (now, outcome) {
-                (Follow::Fresh, _) => tracing::info!("this member's copy follows the leader again"),
-                (_, Err(e)) => tracing::warn!(error = %e, state = ?now,
-                    "this member's copy does not follow the leader now: nothing is served from it"),
-                (_, Ok(())) => tracing::warn!(state = ?now,
-                    "this member's copy does not follow the leader now: nothing is served from it"),
+            if now == Follow::Fresh {
+                tracing::info!("this member's copy follows the leader again");
+            } else {
+                let error = outcome.err().map(|e| e.to_string());
+                tracing::warn!(?error, state = ?now,
+                    "this member's copy does not follow the leader now: nothing is served from it");
             }
             was = now;
         }

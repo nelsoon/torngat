@@ -196,11 +196,7 @@ impl torngat_members::leader::ReadIndexed for ReadIndexClient {
                 + '_,
         >,
     > {
-        Box::pin(async move {
-            let read = self.read(deadline).await?;
-            drop(read);
-            Ok(())
-        })
+        Box::pin(async move { self.read(deadline).await.map(drop).map_err(Into::into) })
     }
 }
 
