@@ -149,7 +149,9 @@ protects the controller](install.md#what-protects-the-controller).
   with no new privileges, a list of devices, and none of the system calls that debug another process or read its
   memory (`ptrace`, `process_vm_readv`, BPF and the like fail with "Operation not permitted"), no `fanotify`, none
   of the new mount calls (`open_tree`, `fsopen` and the like) and no user namespace (`unshare -U` fails under it),
-  so that it cannot go around other users' file modes. Its local socket is
+  so that it cannot go around other users' file modes. It is in group `tss`, the TPM's (`/dev/tpmrm0` is `tss:tss`
+  0660): without it (images built with the bound before this change) `torngatd` could not open the TPM and
+  restarted in a loop with "Permission denied" on `/dev/tpmrm0` on every node with a TPM. Its local socket is
   now made by `torngatd.socket` (same path, owner, group and mode as before), started and stopped with it. The ZFS,
   md and loop modules are loaded by `torngat-zfs-load.service` before `torngatd` starts, not by `torngatd.service`
   itself.
@@ -159,7 +161,8 @@ protects the controller](install.md#what-protects-the-controller).
 - The metadata table's directory, `/run/torngat-meta`, is made by `torngatd.service` (mode 2750, group
   `torngat-meta`), not by `torngatd` itself.
 
-Install the new image on every node (the platform extension alone gives the bound without the kernel's settings).
+Install the new image on every node (the platform extension alone gives the bound without the kernel's settings, and
+`torngatd` does not start on a base image without the group `tss`).
 
 ## A node reports what it holds of the store's membership
 

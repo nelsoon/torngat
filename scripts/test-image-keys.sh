@@ -393,6 +393,12 @@ usr_tree() {
   echo program >"$initrd/usr/lib/systemd/systemd-sysctl"
   cp -P image/mkosi.extra/usr/lib/systemd/system/sys-kernel-debug.mount \
     image/mkosi.extra/usr/lib/systemd/system/sys-kernel-tracing.mount "$usr/lib/systemd/system/"
+  # The TPM's rule as Debian's tpm-udev ships it, and group tss in the root's template.
+  mkdir -p "$usr/lib/udev/rules.d" "$usr/lib/torngat/root/etc"
+  printf '%s\n' 'KERNEL=="tpm[0-9]*", TAG+="systemd", MODE="0660", OWNER="tss"' \
+    'KERNEL=="tpmrm[0-9]*", TAG+="systemd", MODE="0660", OWNER="tss", GROUP="tss"' \
+    >"$usr/lib/udev/rules.d/60-tpm-udev.rules"
+  printf 'root:x:0:\ntss:x:101:\n' >"$usr/lib/torngat/root/etc/group"
 }
 dev_dropin() {
   sed -n '/^  cat >"$extra\/usr\/$dev_hook" <<.EOF.$/,/^EOF$/p' image/build.sh | sed '1d;$d' \
@@ -449,6 +455,14 @@ for mnt in sys-kernel-debug.mount sys-kernel-tracing.mount; do
   usr_tree; rm "$usr/lib/systemd/system/$mnt"; echo "[Mount]" >"$usr/lib/systemd/system/$mnt"
   usr_check fail "usr check, $mnt a unit, not a mask: refused" release
 done
+usr_tree; rm "$usr/lib/udev/rules.d/60-tpm-udev.rules"
+usr_check fail 'usr check, no TPM udev rule: refused' release
+usr_tree; sed -i '/tpmrm/s/GROUP="tss"/GROUP="root"/' "$usr/lib/udev/rules.d/60-tpm-udev.rules"
+usr_check fail 'usr check, /dev/tpmrm0 of another group: refused' release
+usr_tree; sed -i '/tpmrm/s/MODE="0660"/MODE="0600"/' "$usr/lib/udev/rules.d/60-tpm-udev.rules"
+usr_check fail 'usr check, /dev/tpmrm0 mode 0600 (no group access): refused' release
+usr_tree; sed -i '/^tss:/d' "$usr/lib/torngat/root/etc/group"
+usr_check fail 'usr check, no group tss in the root'"'"'s template: refused' release
 for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do
   usr_tree; rm "$wdt/$m.ko.xz"
   usr_check fail "usr check, no $m driver in the initrd: refused" release
