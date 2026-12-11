@@ -124,11 +124,19 @@ that does not decode is a bad request.
   service (`crates/peer`, `Cluster.ReadIndex`) asks the leader for a read index
   (`Store::read_index`) and the replica waits until it has applied it (`Store::linearized`,
   openraft's follower read), one read per index.
+  Every member that does not lead also applies a read index of the leader each second and records
+  when it asked (`torngat_members::leader::follow_leader`, the follower half of `Current`): its copy
+  is fresh for 3 s after that, behind until 10 s, then lost. It is the bound on how far behind the
+  leader a copy may be when something is served from it (#144 8d).
   A replica's local state without the leader (`Store::local_view`, with its applied index as the
   revision, and `Store::local_get`; both for the peer transport, the first for its authorization
   (its member list), the second for the stored level, which gives the peer protocol number and the
   standby's start-up check of its own numbers) may be behind by any amount; only the callers the
-  design allows use it, and a test pins them by file.
+  design allows use it, and a test pins them by file. `Store::local_list` (one page of it) and
+  `Store::wait_applied` (until a position is applied, by a deadline) are there for API reads served
+  from a member's copy, which come with R3; how each read is served (the leader, the copy, or the
+  copy behind a read index) is `routes::read_mode`, decided by the caller, `consistency=leader`
+  and the copy's follower half.
 - A stopped store can be read and forced offline, with no Raft core (`crates/store/src/recover.rs`),
   for the recovery of a controller whose cluster lost its majority (#234): `summary` shows its
   vote, its log's last, purged and committed entries, its applied entry and every membership it
@@ -268,13 +276,18 @@ that does not decode is a bad request.
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes
   and members, security settings and tokens, backup, version), and the group says where it is
   served. In this version every route but `GET /v1/version` is served by the leader. On a
-  controller that does not lead, `require_admin` checks the caller's key against its own copy of
-  the keys (`KeyCache::held_here`, `Store::local_get`, refusals from a copy read at most 1 s ago)
-  only for a request it sends on or the version (`auth::key_check`; anything else served off the
-  leader needs the current check), refuses any other caller `401`, then answers the administrator
-  `307` to the same path and query at the leader's API (the IP address of its member record at
-  port 8443, `torngat_members::leader::Leader`), before the request's body is read, or `503` with
-  `Retry-After: 1` when it knows no leader (or has not applied the keys yet); then it reads and
+  controller that does not lead, `require_admin` first makes sure its copy follows the leader
+  closely (`Current::catch_up`: a read index of the leader asked less than 3 s ago and applied,
+  or one asked now, each request answered within 3 s); a member that cannot catch up (cut off
+  from the leader, no leader known) answers every request `503` with `Retry-After: 1`, the version
+  and callers without a certificate included, and counts no refusal. Then it checks the caller's
+  key against its own copy of the keys (`KeyCache::held_here`, `Store::local_get`, refusals from
+  a copy read at most 1 s ago) only for a request it sends on or the version
+  (`auth::key_check`; anything else served off the leader needs the current check), refuses any
+  other caller `401`, then answers the administrator `307` to the same path and query at the
+  leader's API (the IP address of its member record at port 8443,
+  `torngat_members::leader::Leader`), before the request's body is read, or `503` with
+  `Retry-After: 1` when it has not applied the keys yet; then it reads and
   drops the body within bounds, so that a client still sending it gets the answer. The client
   proves its key to the leader again; no controller acts or writes for another. The CLI takes
   several API addresses and goes on to the next one only when nothing was done at one (nothing

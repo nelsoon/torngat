@@ -386,6 +386,140 @@ async fn missing_keys_are_an_error_not_a_refusal() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #144 8d (owner, 8a round 2, point 2): a key that cannot be checked now (the store does not
+/// answer) is `503` with `Retry-After`, as no leader is: nothing was done, so the client may send
+/// the request again, there or elsewhere. A caller without a key is still refused `401`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_cannot_be_checked_now_is_a_503_with_retry_after() {
+    let e = env().await;
+    e.store.shutdown().await.unwrap();
+    for (method, uri) in [("GET", BASE), ("POST", BASE), ("GET", "/v1/version")] {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .extension(testing::admin())
+            .body(Body::empty())
+            .unwrap();
+        let resp = e.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{method} {uri}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .map(|v| v.to_str().unwrap()),
+            Some("1"),
+            "{method} {uri}"
+        );
+    }
+    let (s, _) = call_as(&e.app, "GET", BASE, None, ClientKey(None)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+/// #144 8d: `consistency=leader` is accepted on every route (every read is the leader's in this
+/// version); any other value, an empty one or the parameter twice is `400`, only once the caller
+/// is authenticated (a caller without a key is refused `401` first). Other query parameters are
+/// left to the routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_consistency_parameter_is_checked_after_authentication() {
+    let e = env().await;
+    for uri in [
+        format!("{BASE}?consistency=leader"),
+        format!("{BASE}?page_size=1&consistency=leader"),
+        "/v1/version?consistency=leader".to_owned(),
+        "/v1/platform/nodes?consistency=leader".to_owned(),
+    ] {
+        let (s, v) = call(&e.app, "GET", &uri, None, true).await;
+        assert_eq!(s, StatusCode::OK, "{uri} {v}");
+    }
+    for q in [
+        "consistency=local",
+        "consistency=",
+        "consistency=Leader",
+        "consistency=leader&consistency=leader",
+    ] {
+        for path in [BASE, "/v1/version"] {
+            let uri = format!("{path}?{q}");
+            let (s, v) = call(&e.app, "GET", &uri, None, true).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{uri} {v}");
+            assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{uri}");
+            let (s, _) = call(&e.app, "GET", &uri, None, false).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// #144 8d: `min_revision` takes the revision token a write's etag carries (without its quotes),
+/// of this cluster, on every route, once the caller is authenticated: met on the leader, it
+/// changes nothing of the answer. A token that does not decode, a bare number (no Raft number
+/// crosses the API), one of another cluster, an empty one or the parameter twice is `400`; a
+/// caller refused learns nothing of it (`401` first).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_min_revision_parameter_is_checked_after_authentication() {
+    let e = env().await;
+    call(
+        &e.app,
+        "POST",
+        &format!("{BASE}?instance_id=vm-m"),
+        Some(json!({"spec": spec()})),
+        true,
+    )
+    .await;
+    let (_, vm) = call(&e.app, "GET", &format!("{BASE}/vm-m"), None, true).await;
+    let token = vm["metadata"]["etag"]
+        .as_str()
+        .unwrap()
+        .trim_matches('"')
+        .to_owned();
+    let position = revision::RevisionToken::decode(&token).unwrap().position;
+    for uri in [
+        format!("{BASE}/vm-m?min_revision={token}"),
+        format!("{BASE}?min_revision={token}&consistency=leader"),
+        format!("/v1/version?min_revision={token}"),
+    ] {
+        let (s, v) = call(&e.app, "GET", &uri, None, true).await;
+        assert_eq!(s, StatusCode::OK, "{uri} {v}");
+    }
+    let (_, got) = call(
+        &e.app,
+        "GET",
+        &format!("{BASE}/vm-m?min_revision={token}"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(got["metadata"]["etag"], vm["metadata"]["etag"]);
+    let elsewhere = revision::RevisionToken {
+        cluster: torngat_store::ClusterUid::from_bytes([0x5a; 16]),
+        position,
+    }
+    .encode();
+    assert_ne!(testing::cluster().as_bytes(), &[0x5a; 16]);
+    let quoted = format!("%22{token}%22");
+    let twice = format!("{token}&min_revision={token}");
+    for (q, why) in [
+        (elsewhere.as_str(), "another cluster"),
+        ("7", "a bare number"),
+        ("", "empty"),
+        ("AREREREREREREREREREREREAAAAAAAAA", "too short"),
+        (quoted.as_str(), "quoted"),
+        (twice.as_str(), "twice"),
+    ] {
+        for path in [BASE, "/v1/version"] {
+            let uri = format!("{path}?min_revision={q}");
+            let (s, v) = call(&e.app, "GET", &uri, None, true).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{why}: {uri} {v}");
+            assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{why}: {uri}");
+            let (s, _) = call(&e.app, "GET", &uri, None, false).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{why}: {uri}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// A flood of requests with a key the store does not hold costs the store at most one read per
 /// second (the list they are refused from is at most a second old), and none of them is let in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

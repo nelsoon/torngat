@@ -398,10 +398,12 @@ impl StandbyApi {
             ),
             controller_node: Some(node),
             leader: crate::roster_leader(&wired),
-            // Never recorded: nothing is served from this copy (8d).
             current: torngat_members::leader::Current::new(store.clone()),
             runs: torngat_apiserver::Runs::NoServices,
         };
+        // A read index of the leader each second, for the follower half of `Current` (#144 8d,
+        // Q91 a): stopped with the API.
+        let follow = crate::follow_leader(&wired, state.current.clone());
         let (tx, rx) = watch::channel(None);
         let asking = wired.clone();
         let certs = Certs {
@@ -417,7 +419,7 @@ impl StandbyApi {
             slot: tx,
         };
         let task = tokio::spawn(async move {
-            tokio::join!(certs.run(), serve(at, state, rx));
+            tokio::join!(certs.run(), serve(at, state, rx), follow);
         });
         Ok(Self { task })
     }

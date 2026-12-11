@@ -61,7 +61,9 @@ no option to skip the check.
   comma-separated or with `--api` again (`TORNGAT_API=https://10.0.0.1:8443,https://10.0.0.2:8443`): the client
   tries them in order, and goes on to the next one only when nothing was done at one: it cannot be reached (within 10
   seconds) or its certificate does not check, the leader it sent the client to cannot be reached, it answers `503`
-  with `Retry-After` (no controller leads at that moment), `429` (your address is held back after too many refused
+  with `Retry-After` (no controller leads at that moment, it cannot check your key at that moment, or it cannot
+  reach the leader), `429` (your
+  address is held back after too many refused
   requests: try another controller), or `503` to a read. When every address failed in
   one of these ways and one said `Retry-After`, the client waits that long (at most 2 seconds) and tries the list once
   more. Any other answer is the answer, a `503` to a change included: that change may have been made (see below).
@@ -431,7 +433,7 @@ torngat -o json version    # {"client": {...}, "server": {...} or null}
 `torngat version` works without a key file and when the server cannot be reached: it then prints the client's version
 only, with a note on standard error (and `"server": null` with `-o json`). With several addresses, the server's
 version is that of the first controller that answers (every controller answers it itself, without sending the client
-to the leader): give one address to see the version of a given controller. The server's version comes from
+to the leader, unless it cannot reach the leader: it then answers `503` and the client tries the next address): give one address to see the version of a given controller. The server's version comes from
 `GET /v1/version` (`{"version": "...", "name": "..."}`), which needs an administrator's key like every other route: to
 see the server's version, `torngat version` needs a key file (`--key-file`, or the default one) that the cluster
 takes.

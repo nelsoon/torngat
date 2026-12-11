@@ -196,6 +196,90 @@ pub enum Place {
     NoLeader,
 }
 
+/// The position a member must have applied before it serves a read asked with a `min_revision`
+/// at `position` ([`crate::revision::min_position`]; #144 8d): none on the leader, whose reads
+/// are behind its own read index, so hold every write acknowledged and every position given
+/// out; elsewhere `position` itself (the store's bounded wait for an applied position, then the
+/// copy), whatever the read's [`ReadMode`]. Pure.
+pub fn applied_first(leading: &Leading, position: Option<u64>) -> Option<u64> {
+    match leading {
+        Leading::Me => None,
+        Leading::Other(_) | Leading::Nobody => position,
+    }
+}
+
+/// Who presented a request's credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// The administrator's key: served by the leader only (Q92 a).
+    Administrator,
+    /// A tenant's token (R3).
+    Tenant,
+}
+
+/// How far a read may be served from a member's own copy: what its route is built for. In this
+/// version no route is built for either (every read is the leader's); R3 sets it group by group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyRead {
+    /// The leader's current state only (writes, security, every route until R3).
+    Never,
+    /// The copy as it is while it follows the leader closely (semi-stale, Q89/Q95 mode 1).
+    SemiStale,
+    /// The copy once it has applied a read index of the leader asked for this read (mode 2).
+    CurrentHere,
+}
+
+/// How a read is served (#144 8d, Q89/Q95), from [`read_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadMode {
+    /// The leader's current state: here on the leader, sent there ([`place`]) elsewhere.
+    Leader,
+    /// This member's copy as it is: it follows the leader closely.
+    Copy,
+    /// A bounded read index of the leader applied here, then this member's copy; `503` with
+    /// `Retry-After` when it cannot be applied in time.
+    ReadIndexThenCopy,
+}
+
+/// How a read by `caller` of a route built for `allows`, asked with `consistency`, is served on a
+/// member that `runs`, sees `leading` and whose copy is in the state `follow`:
+///
+/// - the leader serves every read itself, current;
+/// - a member without the controller's services ([`crate::Runs::NoServices`], 8c) serves nothing
+///   from its copy: the leader's ([`place_on`] then sends the caller there or answers `503`);
+/// - the administrator ([`Caller::Administrator`], Q92 a), `consistency=leader`, and a route
+///   built for the leader only ([`CopyRead::Never`]) get the leader;
+/// - a route built for the current state here reads behind a read index of the leader;
+/// - a semi-stale read is served from the copy while it is [`Follow::Fresh`], and otherwise first
+///   tries a read index (the owner's decision on a copy more than 3 s behind).
+///
+/// A write never comes here: its route is built for the leader only. Pure: nothing is read.
+pub fn read_mode(
+    runs: crate::Runs,
+    caller: Caller,
+    allows: CopyRead,
+    consistency: Option<torngat_api::read::Consistency>,
+    leading: &Leading,
+    follow: torngat_members::leader::Follow,
+) -> ReadMode {
+    use torngat_api::read::Consistency;
+    use torngat_members::leader::Follow;
+    if matches!(leading, Leading::Me)
+        || runs == crate::Runs::NoServices
+        || caller == Caller::Administrator
+        || consistency == Some(Consistency::Leader)
+    {
+        return ReadMode::Leader;
+    }
+    match (allows, follow) {
+        (CopyRead::Never, _) => ReadMode::Leader,
+        (CopyRead::SemiStale, Follow::Fresh) => ReadMode::Copy,
+        (CopyRead::SemiStale, Follow::Behind | Follow::Lost) | (CopyRead::CurrentHere, _) => {
+            ReadMode::ReadIndexThenCopy
+        }
+    }
+}
+
 /// The API's routes as they are added: the router, and the table of their groups.
 struct Routes {
     router: Router<AppState>,
@@ -632,5 +716,114 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #144 8d: a `min_revision` is always met on the leader; any other member applies its
+    /// position first.
+    #[test]
+    fn a_min_revision_is_met_on_the_leader_and_waited_for_elsewhere() {
+        let other = Leading::Other(Known {
+            id: 2,
+            node: None,
+            control: None,
+            api: None,
+            join: None,
+        });
+        for position in [None, Some(0), Some(7), Some(u64::MAX)] {
+            assert_eq!(applied_first(&Leading::Me, position), None, "{position:?}");
+            assert_eq!(applied_first(&other, position), position);
+            assert_eq!(applied_first(&Leading::Nobody, position), position);
+        }
+    }
+
+    /// #144 8d, Q89/Q95/Q92 a: how a read is served. A hand-written table of the cases served off
+    /// the leader (a tenant's read without `consistency=leader`, on a controller with its
+    /// services, that does not lead), then properties over every combination: the leader, a member
+    /// without the services, the administrator and `consistency=leader` always get the leader, as
+    /// does a route built for the leader only; the copy as it is only for a fresh semi-stale read.
+    #[test]
+    fn a_read_is_served_by_the_leader_its_copy_or_behind_a_read_index() {
+        use crate::Runs;
+        use CopyRead::{CurrentHere, Never, SemiStale};
+        use ReadMode::{Copy, Leader, ReadIndexThenCopy};
+        use torngat_api::read::Consistency;
+        use torngat_members::leader::Follow::{Behind, Fresh, Lost};
+        let other = Leading::Other(Known {
+            id: 2,
+            node: None,
+            control: None,
+            api: Some("192.0.2.7:8443".parse().unwrap()),
+            join: None,
+        });
+        let tenant = |allows, leading: &Leading, follow| {
+            read_mode(
+                Runs::Services,
+                Caller::Tenant,
+                allows,
+                None,
+                leading,
+                follow,
+            )
+        };
+        for (allows, leading, follow, want) in [
+            (SemiStale, &Leading::Nobody, Fresh, Copy),
+            (SemiStale, &Leading::Nobody, Behind, ReadIndexThenCopy),
+            (SemiStale, &Leading::Nobody, Lost, ReadIndexThenCopy),
+            (SemiStale, &other, Fresh, Copy),
+            (SemiStale, &other, Behind, ReadIndexThenCopy),
+            (SemiStale, &other, Lost, ReadIndexThenCopy),
+            (CurrentHere, &Leading::Nobody, Fresh, ReadIndexThenCopy),
+            (CurrentHere, &Leading::Nobody, Behind, ReadIndexThenCopy),
+            (CurrentHere, &Leading::Nobody, Lost, ReadIndexThenCopy),
+            (CurrentHere, &other, Fresh, ReadIndexThenCopy),
+            (CurrentHere, &other, Behind, ReadIndexThenCopy),
+            (CurrentHere, &other, Lost, ReadIndexThenCopy),
+        ] {
+            assert_eq!(
+                tenant(allows, leading, follow),
+                want,
+                "{allows:?} {leading:?} {follow:?}"
+            );
+        }
+        let mut cases = 0;
+        for runs in [Runs::Services, Runs::NoServices] {
+            for caller in [Caller::Administrator, Caller::Tenant] {
+                for allows in [Never, SemiStale, CurrentHere] {
+                    for consistency in [None, Some(Consistency::Leader)] {
+                        for leading in [Leading::Me, Leading::Nobody, other.clone()] {
+                            for follow in [Fresh, Behind, Lost] {
+                                cases += 1;
+                                let got =
+                                    read_mode(runs, caller, allows, consistency, &leading, follow);
+                                let case = format!(
+                                    "{runs:?} {caller:?} {allows:?} {consistency:?} \
+                                     {leading:?} {follow:?}"
+                                );
+                                if matches!(leading, Leading::Me)
+                                    || runs == Runs::NoServices
+                                    || caller == Caller::Administrator
+                                    || consistency.is_some()
+                                    || allows == Never
+                                {
+                                    assert_eq!(got, Leader, "{case}");
+                                }
+                                if got == Copy {
+                                    assert!(
+                                        allows == SemiStale
+                                            && follow == Fresh
+                                            && caller == Caller::Tenant
+                                            && runs == Runs::Services
+                                            && !matches!(leading, Leading::Me)
+                                            && consistency.is_none(),
+                                        "{case}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 216);
     }
 }

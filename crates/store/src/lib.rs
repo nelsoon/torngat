@@ -580,24 +580,18 @@ impl Store {
                 "member {to} is not a voter: leadership goes to voters only"
             )));
         }
-        // Raft stopped: our own stop, or a fault.
-        let stopped = |e: &dyn std::fmt::Display| {
-            self.check_open()
-                .err()
-                .unwrap_or_else(|| StoreError::Raft(e.to_string()))
-        };
         self.raft
             .trigger()
             .transfer_leader(to)
             .await
-            .map_err(|e| stopped(&e))?;
+            .map_err(|e| self.stopped(&e))?;
         self.raft
             .wait(Some(wait))
             .current_leader(to, "leadership transferred")
             .await
             .map_err(|e| match e {
                 openraft::metrics::WaitError::Timeout(..) => StoreError::Unavailable,
-                e @ openraft::metrics::WaitError::ShuttingDown => stopped(&e),
+                e @ openraft::metrics::WaitError::ShuttingDown => self.stopped(&e),
             })?;
         Ok(())
     }
@@ -894,6 +888,65 @@ impl Store {
             rows,
             applied_index,
         })
+    }
+
+    /// **Not linearizable.** One page of [`Store::local_view`]: up to `limit` (capped at
+    /// [`MAX_LIST`]; 0 returns nothing) keys under `prefix` after `start_after`, as *this replica*
+    /// has applied them, from one view, with the index of the last entry applied in that view.
+    /// What [`Store::list`] reads, minus the guarantee.
+    ///
+    /// For API reads served from a member's copy (#144 8d: semi-stale while the member follows
+    /// the leader closely, or after a read index of the leader, or once it has applied a position
+    /// the client names, [`Store::wait_applied`]), which bring their own bound on the staleness.
+    /// The same rules as [`Store::local_view`]: never to answer a call that needs the current
+    /// state, and a test fails if it is called from a file not named in its list.
+    ///
+    /// It does a blocking read of the local database: call it from a blocking context.
+    pub fn local_list(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+    ) -> Result<LocalView, StoreError> {
+        let (rows, applied_index) =
+            self.serving_sm()?
+                .list_applied_page(prefix, start_after, limit.min(MAX_LIST))?;
+        Ok(LocalView {
+            rows,
+            applied_index,
+        })
+    }
+
+    /// Waits until this replica has applied every entry up to `index`, at most until `deadline`:
+    /// a member's copy then holds every write up to that position (a client's `min_revision`,
+    /// #144 8d), and a local read made after it ([`Store::local_list`], [`Store::local_get`]) is
+    /// at least that new. Reads nothing. [`StoreError::Unavailable`] at the deadline (a replica
+    /// cut off, too far behind, or a position not committed yet); [`StoreError::Closed`] once
+    /// the store stops, a Raft error if Raft stopped by a fault.
+    pub async fn wait_applied(
+        &self,
+        index: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), StoreError> {
+        self.check_open()?;
+        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.raft
+            .wait(Some(wait))
+            .applied_index_at_least(Some(index), "applied up to the position asked")
+            .await
+            .map(drop)
+            .map_err(|e| match e {
+                openraft::metrics::WaitError::Timeout(..) => StoreError::Unavailable,
+                e @ openraft::metrics::WaitError::ShuttingDown => self.stopped(&e),
+            })
+    }
+
+    /// Raft stopped under a call: [`StoreError::Closed`] after our own stop, a Raft error for a
+    /// fault.
+    fn stopped(&self, e: &dyn std::fmt::Display) -> StoreError {
+        self.check_open()
+            .err()
+            .unwrap_or_else(|| StoreError::Raft(e.to_string()))
     }
 
     /// Subscribes to changes under `prefix`, as they are applied on *this* replica. To watch

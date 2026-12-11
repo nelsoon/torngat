@@ -183,6 +183,23 @@ impl ReadIndexClient {
     }
 }
 
+/// The follower half of `Current` (`torngat_members::leader::follow_leader`): one read index of
+/// the leader, under this module's rules, applied on this replica; the read it gives is not made.
+impl torngat_members::leader::ReadIndexed for ReadIndexClient {
+    fn apply_read_index(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(), torngat_members::leader::ReadIndexError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move { self.read(deadline).await.map(drop).map_err(Into::into) })
+    }
+}
+
 impl Dialer {
     /// The read index in `reply`, if it answers the request of `nonce` made to `leader` in the
     /// protocol number `sent`.
