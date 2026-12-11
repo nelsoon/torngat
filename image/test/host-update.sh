@@ -288,15 +288,16 @@ settle() { # leaves nothing of an earlier scenario: no drop-in, no firewall rule
   unblock
   guest "torngatd host-update cancel" >/dev/null 2>&1 || true
 }
-# On every exit: what a scenario registered to put back (the labels), then the drop-in and the rule.
 # A stage that scenario 12 left stopped at its test stop (a check failed before the cut): it holds
-# the node's host-update lock for good. Killed, waited for, then what it staged cancelled.
+# the node's host-update lock for good. Killed (only if that pid is still a torngatd stage),
+# waited for, then what it staged cancelled.
 stop_stage() {
   [ -n "$stage_pid" ] || return 0
-  guest "kill $stage_pid 2>/dev/null; for i in \$(seq 100); do kill -0 $stage_pid 2>/dev/null || break; sleep 0.1; done; ! kill -0 $stage_pid 2>/dev/null && torngatd host-update cancel" >/dev/null 2>&1 ||
+  guest "case \$(tr '\\0' ' ' 2>/dev/null </proc/$stage_pid/cmdline) in 'torngatd host-update stage '*) kill $stage_pid ;; esac; for i in \$(seq 100); do kill -0 $stage_pid 2>/dev/null || break; sleep 0.1; done; ! kill -0 $stage_pid 2>/dev/null && torngatd host-update cancel" >/dev/null 2>&1 ||
     echo "FAIL: the stopped stage (pid $stage_pid) could not be ended and cancelled: ON THE NODE, BY HAND: kill $stage_pid; torngatd host-update cancel" >&2
   stage_pid=
 }
+# On every exit: what a scenario registered to put back (the labels), then the drop-in and the rule.
 cleanup() {
   stop_stage
   if [ -n "$on_exit_restore" ]; then
@@ -1235,7 +1236,9 @@ cut12() { # NAME POINT FILLERS
   [ "$res" = "TORNGAT_TEST_STAGE_STOP=$2" ] || fail "$name: the stop is not at the planned place: the stage says '$res', not $2"
   guest "kill -0 $pid" || fail "$name: the stage did not wait at its stop: $(guest tail -2 /root/stage.out | xargs)"
   note "$name: stopped at $2 ($(guest "grep -o 'after [^(]*' /root/stage.out" | xargs)); boot partition (page cache): $(guest "ls /efi/EFI >/dev/null; ls -laA --time-style=+ $esp | tail -n +4" | xargs)"
-  # The cut.
+  # The cut. From here the stage is gone with the power (or the cut failed and the machine needs
+  # a look): no cleanup kills a pid that a later boot may have given to another process.
+  stage_pid=
   if [ -n "${VM_KILL_AND_COPY:-}" ]; then
     out=$(sh -c "$VM_KILL_AND_COPY") || fail "VM_KILL_AND_COPY failed"
     raw=$(tail -n 1 <<<"$out")
@@ -1251,7 +1254,6 @@ cut12() { # NAME POINT FILLERS
   sleep 15
   wait_up 600 "$name"
   [ "$(boot_id)" != "$old" ] || fail "$name: the machine did not restart"
-  stage_pid= # gone with the cut
   cuts_hit=$((cuts_hit + 1))
   # After the restart.
   v=$(running)
