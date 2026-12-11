@@ -216,8 +216,12 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 ///    that no leader is known, or answered its version, against this replica's own copy
 ///    ([`crate::admin_keys::KeyCache::held_here`]). A member without the controller's services
 ///    ([`crate::Runs::NoServices`]) serves nothing but its version and checks every key from its
-///    own copy, whatever it takes itself for ([`routes::place_on`], [`key_check_on`]). A caller
-///    refused here gets `401` and learns nothing more: no address, no controller named.
+///    own copy, whatever it takes itself for ([`routes::place_on`], [`key_check_on`]). A copy
+///    checks a key only while it follows the leader closely (the follower half of
+///    [`torngat_members::leader::Current`]): one behind first catches up with a bounded read index
+///    of the leader, and one that cannot answers `503` with `Retry-After`, the version and the
+///    redirect included (#144 8d, Q102 a: a member cut off from the leader answers nothing). A
+///    caller refused here gets `401` and learns nothing more: no address, no controller named.
 /// 3. Then it is served here or, for the administrator on a controller that does not lead, sent
 ///    `307` to the same path and query on the leader's API, before the body is read (the client
 ///    proves its key there again; nothing is done here, nothing is written for the leader), or
@@ -239,6 +243,12 @@ pub async fn require_admin(
                 .ok_or(ApiError::TooManyRefusals)
         })
         .transpose()?;
+    // The place given back: no refusal counted.
+    let give_back = |reserved| {
+        if let (Some(l), Some(r)) = (limited, reserved) {
+            l.limit.release(r);
+        }
+    };
     let leading = state.leader.leading();
     let route = req
         .extensions()
@@ -252,10 +262,20 @@ pub async fn require_admin(
         // A key not in the list read at most a second ago is refused from it; one in it is
         // confirmed by a read now (of the store, or of this replica's copy). A key that cannot
         // be checked now (the store does not answer) keeps its place in the caller's count, as a
-        // refusal does: a store outage gives no free tries.
+        // refusal does: a store outage gives no free tries. A copy that cannot catch up with the
+        // leader looks at no key, and gives the place back (Q113 a).
         Some(fp) => match key_check_on(state.runs, route, place, &leading) {
             KeyCheck::Current => state.admin_keys.holds(&state.store, &fp).await,
-            KeyCheck::ThisCopy => state.admin_keys.held_here(&state.store, &fp).await,
+            // Only a copy that follows the leader closely checks a key (Q102 a): one behind
+            // catches up first, or answers nothing.
+            KeyCheck::ThisCopy => match state.current.catch_up().await {
+                Ok(()) => state.admin_keys.held_here(&state.store, &fp).await,
+                Err(e) => {
+                    tracing::debug!(error = %e, "this copy cannot catch up with the leader");
+                    give_back(reserved);
+                    return Err(ApiError::KeyUnchecked);
+                }
+            },
         }
         .map_err(unchecked)?,
     };
@@ -263,9 +283,7 @@ pub async fn require_admin(
         // The reservation is kept: it counts the refusal.
         return Err(ApiError::Unauthenticated);
     }
-    if let (Some(l), Some(r)) = (limited, reserved) {
-        l.limit.release(r);
-    }
+    give_back(reserved);
     if let Err(e) = read_params(req.uri(), state.cluster) {
         drain(req.into_body());
         return Err(e);

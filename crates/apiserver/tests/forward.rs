@@ -234,6 +234,9 @@ async fn a_write_sent_to_a_follower_is_made_by_the_leader() {
     let three = Three::form(Listener::Network).await;
     let leader = three.leader_id().await;
     let follower = three.others(leader)[0];
+    // Its copy fresh, as the recorder keeps it in `torngatd run`: a copy behind catches up first
+    // with a read index of the leader, which counts as a read (Q112 a).
+    three.current(follower).catch_up().await.unwrap();
     let before = three.store(follower).op_counts();
 
     let first = three
@@ -289,6 +292,9 @@ async fn a_read_on_a_follower_sees_the_write_just_made() {
         .await;
     assert_eq!(made.status, 200, "{}", made.text());
     let name = made.json()["name"].as_str().unwrap().to_owned();
+    // Its copy fresh, as the recorder keeps it in `torngatd run`: a copy behind catches up first
+    // with a read index of the leader, which counts as a read (Q112 a).
+    three.current(b).catch_up().await.unwrap();
     let before = three.store(b).op_counts();
     let one = format!("{TOKENS}/{name}");
     let (read, hops) = three.follow(three.api(b), "GET", &one, None).await;
@@ -375,8 +381,10 @@ async fn a_redirect_to_a_former_leader_goes_on_or_stops() {
 }
 
 /// Case 6: in an election (here a controller cut off that started one, and so knows no leader),
-/// a controller answers the administrator `503` with `Retry-After: 1`, after it has checked the
-/// key (any other caller is refused first); the next address of the client's list then answers.
+/// a controller answers the administrator `503` with `Retry-After: 1`; the next address of the
+/// client's list then answers. Its copy cannot catch up with a leader, so it checks no key and
+/// answers any caller with a certificate the same, its version included (Q102 a, Q114); a caller
+/// without one is refused `401` first.
 /// The CLI's side: `crates/cli` `the_cli_moves_on_at_a_503_or_an_unreachable_address`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_leader_is_a_503_and_the_cli_moves_on() {
@@ -416,13 +424,24 @@ async fn no_leader_is_a_503_and_the_cli_moves_on() {
         let refused = three
             .call(three.api(cut), other(), method, path, None)
             .await;
+        assert_eq!(refused.status, 503, "{}", refused.text());
+        assert_eq!(
+            refused.header("retry-after"),
+            Some("1"),
+            "{}",
+            refused.text()
+        );
+        assert!(refused.header("location").is_none());
+        let refused = three.call(three.api(cut), None, method, path, None).await;
         assert_eq!(refused.status, 401, "{}", refused.text());
     }
-    // The version is this server's own: answered.
+    // The version too: a member cut off from the leader answers nothing (Q102 a).
     let v = three
         .call(three.api(cut), admin(), "GET", "/v1/version", None)
         .await;
-    assert_eq!(v.status, 200, "{}", v.text());
+    assert_eq!(v.status, 503, "{}", v.text());
+    assert_eq!(v.header("retry-after"), Some("1"), "{}", v.text());
+    assert!(v.header("location").is_none(), "{}", v.text());
     // The client's next address.
     let (a, _) = three
         .follow(
@@ -476,11 +495,13 @@ async fn a_caller_that_is_not_the_administrator_learns_no_address() {
     three.shutdown().await;
 }
 
-/// A key removed that a controller which does not lead has not applied yet still passes its own
-/// check there: it sends the administrator on, `307`; the leader, which checks against the store
-/// now, refuses it, `401`. Once the removal is applied there, it is refused there too.
+/// A key removed that a controller which does not lead has not applied, because it is cut off
+/// from the leader, does not pass there: its copy cannot catch up, so it checks no key and answers
+/// `503` with `Retry-After`, no address (Q102 a, Q114; before 8d it sent the administrator on with
+/// `307`). The leader, which checks against the store now, refuses it, `401`. Once the removal is
+/// applied there, it is refused there too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_key_removed_and_not_yet_applied_here_is_refused_by_the_leader() {
+async fn a_key_removed_is_not_passed_by_a_member_cut_off_from_the_leader() {
     let three = Three::form(Listener::Network).await;
     let leader = three.leader_id().await;
     let behind = three.others(leader)[0];
@@ -498,12 +519,13 @@ async fn a_key_removed_and_not_yet_applied_here_is_refused_by_the_leader() {
         )
         .await
         .unwrap();
-    // Not applied there: its copy still holds the key, so it sends the administrator on.
+    // Not applied there: its copy still holds the key, but cannot catch up, so it answers nothing.
     let a = three
         .call(three.api(behind), admin(), "GET", TOKENS, None)
         .await;
-    assert_eq!(a.status, 307, "{}", a.text());
-    assert_eq!(location(&a, TOKENS), three.api(leader));
+    assert_eq!(a.status, 503, "{}", a.text());
+    assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
+    assert!(a.header("location").is_none(), "{}", a.text());
     let a = three
         .call(three.api(leader), admin(), "GET", TOKENS, None)
         .await;
@@ -527,6 +549,9 @@ async fn a_body_is_not_read_before_the_redirect() {
     let three = Three::form(Listener::Network).await;
     let leader = three.leader_id().await;
     let follower = three.others(leader)[0];
+    // Its copy fresh, as the recorder keeps it in `torngatd run`: a copy behind catches up first
+    // with a read index of the leader, which counts as a read (Q112 a).
+    three.current(follower).catch_up().await.unwrap();
     let before = three.store(follower).op_counts();
     let path = "/v1/platform/images/big/upload/parts/1";
     let mut c = three.connect(three.api(follower), admin()).await;
@@ -578,6 +603,70 @@ async fn a_cut_off_follower_answers_503_or_its_last_leader() {
     three.shutdown().await;
 }
 
+/// #144 8d, Q113 a: a member that cannot catch up with the leader looks at no key, and gives the
+/// caller's place in its refusal count back: past the limit of refusals it still answers `503`,
+/// never `429`, and once it follows the leader again the administrator is sent on at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_cannot_catch_up_counts_no_refusal() {
+    let three = Three::form(Listener::Network).await;
+    let leader = three.leader_id().await;
+    let cut = three.others(leader)[0];
+    // Cut off, it keeps the leader it knows (it starts no election).
+    three.store(cut).raft().runtime_config().elect(false);
+    three.net.isolate(cut);
+    let limit = torngat_apiserver::auth::MAX_REFUSALS as usize;
+    for i in 0..limit + 5 {
+        let a = three
+            .call(three.api(cut), admin(), "GET", TOKENS, None)
+            .await;
+        assert_eq!(a.status, 503, "call {i}: {}", a.text());
+        assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
+    }
+    three.net.heal();
+    three.current(cut).catch_up().await.unwrap();
+    let a = three
+        .call(three.api(cut), admin(), "GET", TOKENS, None)
+        .await;
+    assert_eq!(a.status, 307, "{}", a.text());
+    assert_eq!(location(&a, TOKENS), three.api(leader));
+    three.shutdown().await;
+}
+
+/// #144 8d, Q102 a: a standby cut off from the leader it knows answers the administrator `503` with
+/// `Retry-After`, never the redirect it gives while it follows the leader: its copy cannot catch
+/// up, so it checks no key. Healed, it sends the administrator on again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_cut_off_from_the_leader_answers_503() {
+    let three = Three::form(Listener::Network).await;
+    let leader = three.leader_id().await;
+    let dir = three._dir.path().join("m4");
+    let (standby, at) = three
+        .standby(4, &dir, testing::ip(4), Listener::Network)
+        .await;
+    joined(&three, &standby).await;
+    tokio::time::sleep(admin_keys::CACHE_MAX_AGE).await;
+    let current = three.standby_current(standby.id());
+    current.catch_up().await.unwrap();
+    let a = three.call(at, admin(), "GET", TOKENS, None).await;
+    assert_eq!(a.status, 307, "{}", a.text());
+    three.net.isolate(standby.id());
+    // Its copy no longer fresh.
+    tokio::time::sleep(torngat_members::leader::CONFIRMED_FOR).await;
+    for path in [TOKENS, "/v1/version"] {
+        let a = three.call(at, admin(), "GET", path, None).await;
+        assert_eq!(a.status, 503, "{path}: {}", a.text());
+        assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
+        assert!(a.header("location").is_none(), "{}", a.text());
+    }
+    three.net.heal();
+    current.catch_up().await.unwrap();
+    let a = three.call(at, admin(), "GET", TOKENS, None).await;
+    assert_eq!(a.status, 307, "{}", a.text());
+    assert_eq!(location(&a, TOKENS), three.api(leader));
+    standby.shutdown().await.unwrap();
+    three.shutdown().await;
+}
+
 /// `standby` added to the store's group as a learner, as the leader makes a standby one, and its
 /// copy caught up with what the leader had applied (the administrator's key with it).
 async fn joined(three: &Three, standby: &torngat_store::Store) {
@@ -624,6 +713,13 @@ async fn a_standby_sends_the_administrator_to_the_leader() {
     // Its copy read without keys is kept up to `CACHE_MAX_AGE` (a 503 counts as a refusal on the
     // network listener: no polling).
     tokio::time::sleep(admin_keys::CACHE_MAX_AGE).await;
+    // Its copy fresh, as the recorder keeps it in `torngatd run`: a copy behind catches up first
+    // with a read index of the leader, which counts as a read (Q112 a).
+    three
+        .standby_current(standby.id())
+        .catch_up()
+        .await
+        .unwrap();
     let before = standby.op_counts();
     let first = three
         .call(at, admin(), "POST", TOKENS, Some(&token_request()))
@@ -1009,6 +1105,9 @@ async fn a_console_at_a_follower_is_sent_to_the_leader_before_the_upgrade() {
     let leader = three.leader_id().await;
     let follower = three.others(leader)[0];
     let path = format!("{CONSOLE}?mode=interactive");
+    // Its copy fresh, as the recorder keeps it in `torngatd run`: a copy behind catches up first
+    // with a read index of the leader, which counts as a read (Q112 a).
+    three.current(follower).catch_up().await.unwrap();
     let before = three.store(follower).op_counts();
     let refused = three.session(three.api(follower), &path).await.unwrap_err();
     assert_eq!(

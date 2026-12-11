@@ -87,6 +87,10 @@ Going back to the previous release is a plain update back: it ignores the number
 - A controller that cannot check your key at that moment (its store does not answer) answers `503` with
   `Retry-After`: nothing was done, and the client tries its next address. The previous version answered `503`
   without it, which the client took as a change that may have been made.
+- A controller or standby that cannot reach the leader (cut off from it, or removed and still running) answers
+  every request `503` with `Retry-After`, `torngat version` and the redirect to the leader included: its copy may
+  be behind, so it no longer checks your key against it. The client tries its next address. These answers do not
+  count towards the limit of refused requests.
 - Any request may carry `consistency=leader` in its query, to be answered by the leader, current. Any other value of
   `consistency`, an empty one or the parameter twice is refused `400` once your key is checked. A controller of the
   previous version ignores the parameter (and answers every read from the leader anyway).

@@ -221,8 +221,8 @@ async fn fronts() -> (
 
 /// Read indexes of the leader for the replica `me`, carried by the in-process Raft network `net`
 /// (under its cuts, [`TestNet::call`]): the leader among `all` that `me` knows gives one
-/// ([`Store::read_index`]) and `me` applies it ([`Store::linearized`]), as the peer transport's
-/// `ReadIndexClient` does between machines.
+/// ([`Store::read_index`]; `me` itself when it takes itself for the leader) and `me` applies it
+/// ([`Store::linearized`]), as the peer transport's `ReadIndexClient` does between machines.
 pub fn reads_in_process(
     net: TestNet,
     me: Store,
@@ -246,16 +246,17 @@ pub fn reads_in_process(
             >,
         > {
             Box::pin(async move {
-                let (id, leader) = self
-                    .me
-                    .known_leader()
-                    .and_then(|id| Some((id, self.all.get(&id)?)))
-                    .ok_or("no leader known")?;
-                let index = self
-                    .net
-                    .call(self.me.id(), id, leader.read_index())
-                    .await
-                    .map_err(|e| e.to_string())??;
+                let id = self.me.known_leader().ok_or("no leader known")?;
+                // As the peer transport: the leader reads its own index, with no hop.
+                let index = if id == self.me.id() {
+                    self.me.read_index().await?
+                } else {
+                    let leader = self.all.get(&id).ok_or("no leader known")?;
+                    self.net
+                        .call(self.me.id(), id, leader.read_index())
+                        .await
+                        .map_err(|e| e.to_string())??
+                };
                 self.me.linearized(index, deadline).await.map(drop)?;
                 Ok(())
             })
@@ -277,6 +278,10 @@ pub struct Three {
     pub port: u16,
     stores: BTreeMap<torngat_store::NodeId, Store>,
     currents: BTreeMap<torngat_store::NodeId, torngat_members::leader::Current>,
+    /// The same of each member served without the controller's services
+    /// ([`Three::serve_without_services`]).
+    others_currents:
+        std::sync::Mutex<BTreeMap<torngat_store::NodeId, torngat_members::leader::Current>>,
     /// The API's server TLS every member presents.
     config: Arc<rustls::ServerConfig>,
     /// Where member `id` is found, as the peer roster gives it.
@@ -371,6 +376,7 @@ impl Three {
             port,
             stores,
             currents,
+            others_currents: std::sync::Mutex::default(),
             config,
             records,
         };
@@ -424,6 +430,12 @@ impl Three {
     /// records in `torngatd run`, the test here.
     pub fn current(&self, id: torngat_store::NodeId) -> &torngat_members::leader::Current {
         &self.currents[&id]
+    }
+
+    /// Whether the member `id` served without the controller's services is current, as its API
+    /// sees it ([`Three::serve_without_services`]).
+    pub fn standby_current(&self, id: torngat_store::NodeId) -> torngat_members::leader::Current {
+        self.others_currents.lock().unwrap()[&id].clone()
     }
 
     /// The API of member `id`.
@@ -501,6 +513,10 @@ impl Three {
             store.clone(),
             self.stores.clone(),
         ));
+        self.others_currents
+            .lock()
+            .unwrap()
+            .insert(store.id(), state.current.clone());
         let acceptor = tokio_rustls::TlsAcceptor::from(self.config.clone());
         let incoming = futures_util::stream::unfold((front, acceptor), |(l, a)| async move {
             let (tcp, _) = l.accept().await.ok()?;
