@@ -24,6 +24,8 @@ port=${SSH_PORT:-22}
 wait_boot=${BOOT_WAIT:-900}
 # The agent's bound (torngatd.service; lab-only default, the unit test holds the file to it).
 agent_caps="CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_IPC_LOCK"
+# Its groups: tss, the TPM's (/dev/tpmrm0 is tss:tss 0660), and no other.
+agent_groups=tss
 agent_filter="~@debug bpf process_vm_readv process_vm_writev fanotify_init open_tree move_mount fsopen fsconfig fsmount fspick mount_setattr"
 ctl_dir=/var/lib/torngat-controller
 ca_key=$ctl_dir/pki/ca.key
@@ -31,20 +33,27 @@ ca_key=$ctl_dir/pki/ca.key
 # operator's file in /etc wins over /usr's): only the initrd's copy can keep the scope at 3.
 lab_sysctl=/etc/sysctl.d/99-torngat-hardening.conf
 
+# One argument is a line for the node's shell (pipes, redirections, quotes of its own); several are
+# one command and its arguments, each quoted once for that shell, so that `guest stat -c '%U %a' F`
+# reaches stat as three arguments (ssh joins its arguments with spaces, unquoted).
 guest() {
+  local line=$1
+  [ $# = 1 ] || line=$(printf '%q ' "$@")
   ssh -i "$SSH_KEY" -p "$port" -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "root@$NODE" "$@"
+    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "root@$NODE" "$line"
 }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
 note() { echo "NOTE: $*"; }
 # A command run on the node under the agent's bound, as root (what the agent can do): its
-# capabilities, its system call filter and its namespaces, as torngatd.service sets them. ssh joins its arguments
+# capabilities, its groups (as_groups= before the call to run it in none), its system call filter
+# and its namespaces, as torngatd.service sets them. ssh joins its arguments
 # into one line for the node's shell: each is quoted once here, so that the bound and the command
 # reach systemd-run whole.
 as_agent() {
   guest "systemd-run --quiet --pipe --wait --collect -p $(printf %q "CapabilityBoundingSet=$agent_caps") \
-    -p NoNewPrivileges=yes -p $(printf %q "SystemCallFilter=$agent_filter") -p SystemCallErrorNumber=EPERM \
+    -p NoNewPrivileges=yes -p $(printf %q "SupplementaryGroups=${as_groups-$agent_groups}") \
+    -p $(printf %q "SystemCallFilter=$agent_filter") -p SystemCallErrorNumber=EPERM \
     -p SystemCallArchitectures=native -p 'RestrictNamespaces=~user' -- /bin/sh -c $(printf %q "$1")"
 }
 # WHAT must be refused under the agent's bound, with the kernel's own answer MESSAGE (not a
@@ -56,15 +65,21 @@ refused() {
 }
 ctl_pid() { guest systemctl show -P MainPID torngat-controller.service; }
 
-# Before anything: the TPM's device must stay open to root without CAP_DAC_OVERRIDE (lab-only
-# default: if udev gives it another owner, the agent's TPM helper fails on every node).
+# Before anything: the agent's TPM helper opens the TPM's device. Debian's tpm-udev makes it
+# tss:tss 0660 and the agent is root without CAP_DAC_OVERRIDE: it opens it through group tss
+# (SupplementaryGroups=tss), not as root. Without the group it is refused (the agent restarted in a
+# loop on every node with a TPM until the group was added).
 scenario_tpm() {
   local owner
   owner=$(guest 'stat -c "%U:%G %a" /dev/tpmrm0 2>/dev/null || echo none')
   note "/dev/tpmrm0: $owner"
   [ "$owner" = none ] && { note "no TPM on this node"; return; }
   as_agent ': </dev/tpmrm0' || fail "/dev/tpmrm0 cannot be opened under the agent's bound ($owner)"
-  ok "the TPM opens under the agent's bound"
+  ok "the TPM opens under the agent's bound and groups"
+  # Without the group: refused by the file's mode (the kernel's answer), not for another reason.
+  [ "$owner" = "tss:tss 660" ] || { note "/dev/tpmrm0 is not tss:tss 0660 as the unit test assumes"; return; }
+  as_groups='' refused "refuse /dev/tpmrm0 without group tss" "Permission denied" ': </dev/tpmrm0'
+  ok "without group tss, the TPM is refused under the agent's bound (the group is what opens it)"
 }
 
 # N7: the agent's unit as shipped, and its process.
@@ -76,6 +91,8 @@ scenario_unit() {
   for p in NoNewPrivileges=yes DevicePolicy=closed ProtectProc=invisible LimitCORE=0; do
     [ "$(guest systemctl show -P "${p%%=*}" torngatd.service)" = "${p#*=}" ] || fail "torngatd: not $p"
   done
+  got=$(guest systemctl show -P SupplementaryGroups torngatd.service)
+  [ "$got" = "$agent_groups" ] || fail "torngatd's groups are '$got', not $agent_groups"
   pid=$(guest systemctl show -P MainPID torngatd.service)
   [ "$pid" != 0 ] || fail "torngatd is not running"
   guest "grep -q '^NoNewPrivs:[[:space:]]*1' /proc/$pid/status" || fail "torngatd has no NoNewPrivs"
@@ -107,13 +124,16 @@ scenario_unit() {
     fail "torngatd's namespaces are '$got': not without user, or without net and mnt"
   guest "grep -q '^Seccomp:[[:space:]]*2' /proc/$pid/status" || fail "torngatd runs without its system call filter"
   # Its device classes: each exists when the unit starts (a class missing then stays refused until
-  # the next start). zvol only with ZFS, virtblk only on a machine with virtio disks.
+  # the next start). zvol only with ZFS, virtblk only on a machine with virtio disks, sd only on one
+  # with SCSI, SATA or SAS disks (virtio-scsi included): each is registered by its driver, loaded
+  # only for such a disk. A class whose driver is loaded and that is still missing fails.
   local cls missing=
   for cls in $(guest "sed -n 's/^DeviceAllow=block-\\([a-z-]*\\) .*/\\1/p' /usr/lib/systemd/system/torngatd.service"); do
     guest "grep -qE '^ *[0-9]+ $cls\$' /proc/devices" && continue
     case $cls in
       zvol) guest 'test -e /sys/module/zfs' || { note "no ZFS on this node: block-zvol absent"; continue; } ;;
       virtblk) guest 'test -e /sys/module/virtio_blk' || { note "no virtio disks: block-virtblk absent"; continue; } ;;
+      sd) guest 'test -e /sys/module/sd_mod' || { note "no SCSI or SATA disks: block-sd absent"; continue; } ;;
     esac
     missing+="$cls "
   done

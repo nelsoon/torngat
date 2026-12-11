@@ -134,9 +134,147 @@ fn the_agent_s_devices_are_listed() {
     assert!(!zfs.contains(&"[Install]"));
 }
 
+/// `/dev/tpmrm0` as the image's udev makes it: Debian's `tpm-udev` (`60-tpm-udev.rules`, not in this
+/// repository: `KERNEL=="tpmrm[0-9]*", MODE="0660", OWNER="tss", GROUP="tss"`), nothing for other
+/// users. `image/test/hardening.sh` scenario `tpm` reads it on a node.
+const TPM: &str = "/dev/tpmrm0";
+const TPM_USER: &str = "tss";
+const TPM_GROUP: &str = "tss";
+
+/// The unit directories of the image: the host's (in `/usr` and in `/etc`), the initrd's and the
+/// platform extension's.
+const UNIT_DIRS: [&str; 4] = [
+    "sysext/tree/usr/lib/systemd/system",
+    "mkosi.extra/usr/lib/systemd/system",
+    "mkosi.extra/etc/systemd/system",
+    "initrd/mkosi.extra/usr/lib/systemd/system",
+];
+
+/// The service units the image ships, by name; links (masks, the `.wants` directories) left out.
+/// Drop-ins are not read: none may change the agent's unit (it has no `.d` directory).
+fn shipped_units() -> Vec<(String, String)> {
+    let image = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../image");
+    let mut units = Vec::new();
+    for dir in UNIT_DIRS {
+        for entry in std::fs::read_dir(image.join(dir)).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            assert!(
+                !(name.starts_with("torngatd") && name.ends_with(".service.d")),
+                "a drop-in directory for the agent's unit: {dir}/{name}"
+            );
+            if entry.file_type().unwrap().is_file() && name.ends_with(".service") {
+                units.push((name, std::fs::read_to_string(entry.path()).unwrap()));
+            }
+        }
+    }
+    units
+}
+
+/// Whether the last value of boolean setting `key` is true, in any of systemd's spellings.
+fn is_set(unit: &str, key: &str) -> bool {
+    matches!(
+        values(unit, key).last(),
+        Some(&("yes" | "y" | "true" | "t" | "on" | "1"))
+    )
+}
+
+/// Whether a device list entry's device can be the TPM's: its path (or a prefix or pattern of
+/// it), the raw device, or a class that can hold either.
+fn names_the_tpm(device: &str) -> bool {
+    device.starts_with("/dev/tpm") || device.starts_with("char-tpm") || device == "char-misc"
+}
+
+/// Whether the unit's devices let it open the TPM: no private `/dev`, and no device list or one
+/// that names it.
+fn reaches_the_tpm(unit: &str) -> bool {
+    if is_set(unit, "PrivateDevices") {
+        return false;
+    }
+    let allowed = values(unit, "DeviceAllow");
+    let closed = matches!(
+        values(unit, "DevicePolicy").last(),
+        Some(&("closed" | "strict"))
+    );
+    if allowed.is_empty() && !closed {
+        return true;
+    }
+    allowed
+        .iter()
+        .filter_map(|a| a.split_whitespace().next())
+        .any(names_the_tpm)
+}
+
+/// Whether the unit's process can open the TPM's device once it reaches it: as the device's user,
+/// in its group, or as root with `CAP_DAC_OVERRIDE` in its bound.
+fn opens_the_tpm(unit: &str) -> bool {
+    let user = values(unit, "User").last().copied().unwrap_or("root");
+    let dynamic = is_set(unit, "DynamicUser");
+    let in_group = values(unit, "Group")
+        .into_iter()
+        .chain(values(unit, "SupplementaryGroups"))
+        .flat_map(str::split_whitespace)
+        .any(|g| g == TPM_GROUP);
+    if in_group || (user == TPM_USER && !dynamic) {
+        return true;
+    }
+    if dynamic || !matches!(user, "root" | "0") {
+        return false;
+    }
+    let bound = values(unit, "CapabilityBoundingSet");
+    assert!(
+        !bound.iter().any(|b| b.starts_with('~')),
+        "a negative bound is not read here: {bound:?}"
+    );
+    bound.is_empty()
+        || bound
+            .iter()
+            .flat_map(|b| b.split_whitespace())
+            .any(|c| c == "CAP_DAC_OVERRIDE")
+}
+
+/// Every unit the image ships that can reach the TPM can also open it: the device is `tss:tss`
+/// 0660, so a unit run as root without `CAP_DAC_OVERRIDE` (the agent's, N7) needs the device's
+/// group. The agent's TPM helper, its child, opens it read-write on every node with a TPM; the
+/// controller's units never reach it. systemd takes a `#` within a line as part of the value (a
+/// group named `#`), so no setting holds one.
+#[test]
+fn every_shipped_unit_that_reaches_the_tpm_can_open_it() {
+    let units = shipped_units();
+    for (name, unit) in &units {
+        for l in lines(unit) {
+            assert!(
+                !l.contains('#'),
+                "{name}: a '#' in a setting is part of its value, not a comment: {l}"
+            );
+        }
+    }
+    let reaching: Vec<_> = units.iter().filter(|(_, u)| reaches_the_tpm(u)).collect();
+    let names: Vec<&str> = reaching.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"torngatd.service"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.starts_with("torngat-controller")),
+        "{names:?}"
+    );
+    for (name, unit) in reaching {
+        assert!(
+            opens_the_tpm(unit),
+            "{name} reaches {TPM} ({TPM_USER}:{TPM_GROUP} 0660) but cannot open it"
+        );
+    }
+    let rights: Vec<&str> = values(SERVICE, "DeviceAllow")
+        .into_iter()
+        .filter_map(|a| a.strip_prefix(TPM)?.strip_prefix(' '))
+        .collect();
+    assert!(
+        matches!(rights.as_slice(), [r] if r.contains('r') && r.contains('w')),
+        "the agent's TPM entry: {rights:?}"
+    );
+}
+
 /// Q58 b: its socket is made by systemd as the agent made it (root's, the controller's group,
-/// 0660, at the path the controller asks on), and given to it as standard input; the agent is in
-/// no group (no `SupplementaryGroups=`).
+/// 0660, at the path the controller asks on), and given to it as standard input; the agent is not
+/// in the controller's group (its only group is the TPM's, `tss`).
 #[test]
 fn the_agent_s_socket_is_made_by_systemd_as_the_agent_made_it() {
     let s = lines(SOCKET);
@@ -165,7 +303,9 @@ fn the_agent_s_socket_is_made_by_systemd_as_the_agent_made_it() {
     for key in ["StandardOutput", "StandardError"] {
         assert_eq!(values(SERVICE, key), ["journal"], "{key}");
     }
-    assert!(values(SERVICE, "SupplementaryGroups").is_empty());
+    // In no group but the TPM's (never the controller's, Q58 b).
+    assert_eq!(values(SERVICE, "SupplementaryGroups"), [TPM_GROUP]);
+    assert!(values(SERVICE, "Group").is_empty());
     // The metadata table's directory: set-group-id, of the metadata process's group.
     assert!(l.contains(
         &"ExecStartPre=+/usr/bin/install -d -m 2750 -o root -g torngat-meta /run/torngat-meta"
