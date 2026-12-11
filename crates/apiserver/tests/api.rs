@@ -418,6 +418,40 @@ async fn a_key_that_cannot_be_checked_now_is_a_503_with_retry_after() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
 
+/// #144 8d: `consistency=leader` is accepted on every route (every read is the leader's in this
+/// version); any other value, an empty one or the parameter twice is `400`, only once the caller
+/// is authenticated (a caller without a key is refused `401` first). Other query parameters are
+/// left to the routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_consistency_parameter_is_checked_after_authentication() {
+    let e = env().await;
+    for uri in [
+        format!("{BASE}?consistency=leader"),
+        format!("{BASE}?page_size=1&consistency=leader"),
+        "/v1/version?consistency=leader".to_owned(),
+        "/v1/platform/nodes?consistency=leader".to_owned(),
+    ] {
+        let (s, v) = call(&e.app, "GET", &uri, None, true).await;
+        assert_eq!(s, StatusCode::OK, "{uri} {v}");
+    }
+    for q in [
+        "consistency=local",
+        "consistency=",
+        "consistency=Leader",
+        "consistency=leader&consistency=leader",
+    ] {
+        for path in [BASE, "/v1/version"] {
+            let uri = format!("{path}?{q}");
+            let (s, v) = call(&e.app, "GET", &uri, None, true).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{uri} {v}");
+            assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{uri}");
+            let (s, _) = call(&e.app, "GET", &uri, None, false).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// A flood of requests with a key the store does not hold costs the store at most one read per
 /// second (the list they are refused from is at most a second old), and none of them is let in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -266,6 +266,10 @@ pub async fn require_admin(
     if let (Some(l), Some(r)) = (limited, reserved) {
         l.limit.release(r);
     }
+    if let Err(e) = read_params(req.uri()) {
+        drain(req.into_body());
+        return Err(e);
+    }
     match place {
         Place::Here => Ok(next.run(req).await),
         Place::Redirect(leader) => {
@@ -278,6 +282,16 @@ pub async fn require_admin(
             Err(ApiError::NoLeader)
         }
     }
+}
+
+/// The read parameters of `uri`'s query ([`torngat_api::read`]), checked on every route once
+/// the caller is authenticated, wherever the request is served: a value that is not one of
+/// them, an empty one or one given twice is `400` (#144 8d). `consistency=leader` changes
+/// nothing yet: every read is served by the leader until a call is served from a copy.
+fn read_params(uri: &Uri) -> Result<torngat_api::read::ReadParams, ApiError> {
+    axum::extract::Query::try_from_uri(uri)
+        .map(|axum::extract::Query(p)| p)
+        .map_err(|e| ApiError::InvalidArgument(format!("invalid query: {}", e.body_text())))
 }
 
 /// A key check that the store, or this replica's copy, could not answer now is said with

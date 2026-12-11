@@ -22,6 +22,11 @@ then repeat only what is missing (a create repeated after it was made answers `4
 NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
 you sent a create or delete again may mean that the first one was done.
 
+Every read today is answered with the current state. Any request may carry `consistency=leader` in its query: it
+asks that the request be answered current, never from data a few seconds old, and it stays so if the platform later
+answers some reads from such data. Any other value of `consistency`, an empty one, or the parameter given twice is
+refused with `400 INVALID_ARGUMENT`.
+
 ## Instances
 
 | Operation | Request |

@@ -1,0 +1,62 @@
+//! How a client may ask for a read to be served (#144 8d).
+//!
+//! A read call is served, call by call, from a controller's own copy while it follows the leader
+//! closely, from that copy once it is brought up to date with the leader, or by the leader: the
+//! server decides per call. A client that needs the leader's answer for one call says so with
+//! [`CONSISTENCY`]`=leader` ([`Consistency::Leader`]); the server then sends that call to the
+//! leader whatever its mode. Expected to be rarely used: the other modes already answer data no
+//! more than a few seconds behind, or current.
+//!
+//! The parameter is accepted on every route; any other value, an empty one, or the parameter
+//! given twice is refused `400` (after the caller is authenticated). A server of an earlier
+//! release ignores it, as it ignores any query parameter it does not know, and serves every call
+//! by the leader anyway.
+
+use serde::{Deserialize, Serialize};
+
+/// The query parameter's name.
+pub const CONSISTENCY: &str = "consistency";
+
+/// What a client may ask of a read with [`CONSISTENCY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Consistency {
+    /// Served by the leader, current: never from another controller's copy.
+    Leader,
+}
+
+/// The parameters of [`CONSISTENCY`] in a query string: what a server reads of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistency: Option<Consistency>,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// The parameter on the wire, as a client sends it and a server reads it: `leader` only;
+    /// known answers, only ever added.
+    #[test]
+    fn the_consistency_parameter_on_the_wire() {
+        assert_eq!(CONSISTENCY, "consistency");
+        assert_eq!(
+            serde_json::to_value(Consistency::Leader).unwrap(),
+            serde_json::json!("leader")
+        );
+        let p: ReadParams =
+            serde_json::from_value(serde_json::json!({"consistency": "leader"})).unwrap();
+        assert_eq!(p.consistency, Some(Consistency::Leader));
+        let none: ReadParams = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(none, ReadParams::default());
+        for bad in ["local", "Leader", "", "current"] {
+            assert!(
+                serde_json::from_value::<ReadParams>(serde_json::json!({"consistency": bad}))
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+}

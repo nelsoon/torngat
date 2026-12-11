@@ -59,6 +59,19 @@ cluster level, and the members of the store keep their own peer protocol number.
 
 Going back to the previous release is a plain update back: it ignores the numbers.
 
+## Controllers follow the leader's copy closely; `consistency=leader`
+
+- Every controller and standby that does not lead now asks the leader once a second how far the store has gone, and
+  notes when its own copy has caught up with it. Nothing is answered from a controller's copy yet: every request but
+  the version still goes to the leader. When a member cannot reach the leader its log says, once, that its copy does
+  not follow the leader now; it says so again when it does.
+- A controller that cannot check your key at that moment (its store does not answer) answers `503` with
+  `Retry-After`: nothing was done, and the client tries its next address. The previous version answered `503`
+  without it, which the client took as a change that may have been made.
+- Any request may carry `consistency=leader` in its query, to be answered by the leader, current. Any other value of
+  `consistency`, an empty one or the parameter twice is refused `400` once your key is checked. A controller of the
+  previous version ignores the parameter (and answers every read from the leader anyway).
+
 ## No process debugs another or opens its memory; the node daemon is bounded (breaking)
 
 Every image, development builds included, now keeps processes on a node from reading each other's memory with
@@ -202,9 +215,6 @@ and join endpoints now run in the controller program, `torngat-controller.servic
   passes it over for a read, but a change answered so is the answer (it cannot be told from a change whose outcome is
   unknown). So while controllers of both versions run, a controller of the previous version first in the client's
   list stops every change: update the controllers first, or put the leader first in the list.
-- A controller that cannot check your key at that moment (its store does not answer) answers `503` with
-  `Retry-After`: nothing was done, and the client tries its next address. The previous version answered `503`
-  without it, which the client took as a change that may have been made.
 - With several controllers, the network API listener must stay on each controller's peer address at port 8443 (or
   every address, the default): the others send the client there. `torngatd run` warns at start otherwise.
 - An SSH tunnel to a controller's loopback listener works to the controller that leads only; `torngat` run on
