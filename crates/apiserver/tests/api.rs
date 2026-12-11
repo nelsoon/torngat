@@ -4480,6 +4480,17 @@ async fn force_and_forget_are_for_administrators_and_only_for_a_removal_that_wai
             &format!("node n4 is member {live} of the store now"),
         );
     }
+    // A current record named itself: not being removed (never "taken out of the group first").
+    for r in [
+        force("n4", standby(live)).await,
+        forget("n4", json!({"member": live})).await,
+    ] {
+        refused(
+            r,
+            "FAILED_PRECONDITION",
+            &format!("member {live} is not being removed (it is ready on node n4)"),
+        );
+    }
     refused(
         force("n1", json!({"role": "compute", "number": 1})).await,
         "FAILED_PRECONDITION",

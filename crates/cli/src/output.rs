@@ -407,6 +407,11 @@ pub fn removal_line(r: &Value) -> Option<String> {
     let (node, id) = (field(r, "/node"), field(r, "/member"));
     let text = |p: &str| r.pointer(p).and_then(Value::as_str);
     let held = may_hold(r);
+    if let Some(error) = text("/error") {
+        // Its state was computed without the mark: said first, nothing else.
+        let line = format!("member {id} ({node}): its mark cannot be read: {error}");
+        return Some(sanitize(line.as_bytes()));
+    }
     let line = match text("/how") {
         // Still waiting.
         None => format!(
@@ -460,7 +465,7 @@ pub const ENDED_REMOVALS: Columns = Columns {
             field(v, "/node"),
             field(v, "/role"),
             field(v, "/member"),
-            field(v, "/state"),
+            field(v, "/state").replace('_', " "),
             field(v, "/how").replace('_', " "),
             field(v, "/ended"),
             field(v, "/by"),
@@ -941,6 +946,20 @@ mod tests {
         assert_eq!(
             render(&ENDED_REMOVALS, &[done]).lines().nth(1).unwrap(),
             "n1    -     4       done   never joined  -      -"
+        );
+        // A mark that cannot be read: its error, before anything its state would say.
+        let mut odd = running.clone();
+        odd["error"] = json!(
+            "cleared mark platform/raft/cleared/4 is not in a form this version reads: nothing is decided from it"
+        );
+        assert_eq!(
+            removal_line(&odd).unwrap(),
+            "member 4 (n1): its mark cannot be read: cleared mark platform/raft/cleared/4 is not \
+             in a form this version reads: nothing is decided from it"
+        );
+        assert_eq!(
+            render(&ENDED_REMOVALS, &[odd]).lines().nth(1).unwrap(),
+            "n1    standby-controller  4       in progress  -    -      -"
         );
     }
 

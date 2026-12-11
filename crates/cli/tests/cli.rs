@@ -2542,7 +2542,7 @@ async fn removed_member(e: &Env, node: &str, kind: torngat_api::node::MemberKind
 /// to force in this release.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_confirmation_names_what_may_remain() {
-    use torngat_api::node::MemberKind;
+    use torngat_api::node::{MemberKind, MemberState};
     use torngat_members::cleared::How;
     let e = Env::new().await;
     let standby = removed_member(&e, "n1", MemberKind::NonVoting).await;
@@ -2681,33 +2681,7 @@ async fn the_confirmation_names_what_may_remain() {
     // A node that holds a current membership beside a removed one (a renewal before the member
     // gate left such a pair; written as it was): refused before anything is shown or asked.
     let old = removed_member(&e, "n2", MemberKind::NonVoting).await;
-    let members = torngat_members::read(&e.store).await.unwrap();
-    let (next, rev) = members.counter().unwrap();
-    let live = torngat_members::Record {
-        node: torngat_api::Name::new("n2").unwrap(),
-        kind: MemberKind::NonVoting,
-        state: torngat_api::node::MemberState::Ready,
-        address: Some("10.0.0.2:7445".parse().unwrap()),
-        spki_sha256: "cd".repeat(32),
-        since: time::OffsetDateTime::now_utc(),
-        keys_sent: None,
-    };
-    e.store
-        .put(
-            torngat_members::record_key(next).unwrap(),
-            torngat_members::encode(&live).unwrap(),
-            torngat_store::Precondition::Absent,
-        )
-        .await
-        .unwrap();
-    e.store
-        .put(
-            torngat_members::next_id_key().unwrap(),
-            torngat_members::encode_next_id(next + 1).unwrap(),
-            torngat_store::Precondition::Revision(rev),
-        )
-        .await
-        .unwrap();
+    let next = raw_record(&e, "n2", MemberState::Ready).await;
     let o = e.run(&["member", "forget", "n2", "--confirm", "n2"]).await;
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(
@@ -2722,6 +2696,106 @@ async fn the_confirmation_names_what_may_remain() {
         o.stderr
     );
     assert_eq!(mark(old).await, None);
+    // A force needs the node: said before anything is shown or asked (n2 has no node record).
+    let o = e
+        .run(&[
+            "node",
+            "force-remove",
+            "n2",
+            "standby-controller",
+            "--confirm",
+            "n2",
+        ])
+        .await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(
+        o.stderr
+            .contains("node n2 does not exist: a force needs it")
+            && !o.stderr.contains("The cluster stops waiting"),
+        "{}",
+        o.stderr
+    );
+    // A mark that cannot be read: named with why, never asked for, nothing written.
+    let odd = removed_member(&e, "n3", MemberKind::NonVoting).await;
+    e.store
+        .put(
+            torngat_members::cleared::mark_key(odd).unwrap(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let o = e.run(&["member", "forget", "n3", "--confirm", "n3"]).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(
+        o.stderr
+            .contains(&format!("member {odd} (n3): its mark cannot be read: "))
+            && o.stderr.contains(&format!(
+                "the mark of member {odd} of node n3 cannot be read: nothing is ended from it"
+            ))
+            && !o.stderr.contains("The cluster stops waiting"),
+        "{}",
+        o.stderr
+    );
+    let o = e.ok(&["node", "removals", "--ended"]).await;
+    assert!(
+        o.stderr
+            .contains(&format!("member {odd} (n3): its mark cannot be read")),
+        "{}",
+        o.stderr
+    );
+    // A removal still `requested` beside one that waits: named, left as it is (and a `removing`
+    // record is current, so the call is refused before anything is asked).
+    let waits = removed_member(&e, "n5", MemberKind::NonVoting).await;
+    let requested = raw_record(&e, "n5", MemberState::Removing).await;
+    let o = e.run(&["member", "forget", "n5", "--confirm", "n5"]).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(
+        o.stderr.contains(&format!(
+            "member {requested} of node n5 is still being removed by the controller (requested)"
+        )) && o.stderr.contains("(left as it is)")
+            && o.stderr
+                .contains(&format!("node n5 is member {requested} of the store now")),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(mark(waits).await, None);
+}
+
+/// Writes a member record of node `node` of `state` as it is (as a release before the member gate
+/// could leave one beside a removed record of the same node), at the next id, the counter raised.
+async fn raw_record(e: &Env, node: &str, state: torngat_api::node::MemberState) -> u64 {
+    let (next, rev) = torngat_members::read(&e.store)
+        .await
+        .unwrap()
+        .counter()
+        .unwrap();
+    let r = torngat_members::Record {
+        node: torngat_api::Name::new(node).unwrap(),
+        kind: torngat_api::node::MemberKind::NonVoting,
+        state,
+        address: Some("10.0.0.2:7445".parse().unwrap()),
+        spki_sha256: "cd".repeat(32),
+        since: time::OffsetDateTime::now_utc(),
+        keys_sent: None,
+    };
+    e.store
+        .put(
+            torngat_members::record_key(next).unwrap(),
+            torngat_members::encode(&r).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    e.store
+        .put(
+            torngat_members::next_id_key().unwrap(),
+            torngat_members::encode_next_id(next + 1).unwrap(),
+            torngat_store::Precondition::Revision(rev),
+        )
+        .await
+        .unwrap();
+    next
 }
 
 /// `--confirm` takes only a node's name: a key's fingerprint or key text given there by mistake is

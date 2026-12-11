@@ -214,9 +214,10 @@ pub async fn mark(store: &Store, id: NodeId, m: &Mark) -> Result<(Mark, bool), M
 /// so that an answer never claims an end another writer's mark stands for); for a record not
 /// `removed` ([`MemberError::NotEnded`]: one `removing` is the reconciler's to move on); while the
 /// node holds a current record ([`MemberError::StillMember`], owner's decision Q82 a). A mark
-/// there that cannot be read is an error, and nothing is written over it. What was read still holds when the mark is
-/// written: a removed record never changes, and no current record of the node can be made while
-/// that one has no mark ([`crate::create`]). Returns the record and the mark written.
+/// there that cannot be read is an error, and nothing is written over it. What was read still
+/// holds when the mark is written: a removed record never changes, and no current record of the
+/// node can be made while that one has no mark ([`crate::create`]). Returns the record and the
+/// mark written.
 pub async fn end_wait(
     store: &Store,
     node: &Name,

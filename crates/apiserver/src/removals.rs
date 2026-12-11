@@ -29,7 +29,8 @@ use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::join::CreateRenewalTokenRequest;
 use torngat_api::node::{
-    ForceRemoveRole, ForgetMember, MemberKind, MembershipReport, Role, RoleRemoval, RoleRemovalList,
+    ForceRemoveRole, ForgetMember, MemberKind, MemberState, MembershipReport, Role, RoleRemoval,
+    RoleRemovalList,
 };
 use torngat_members::cleared::How;
 use torngat_members::{MemberError, Members, removal};
@@ -163,10 +164,18 @@ async fn end(
         .await
         .map_err(|e| match e {
             MemberError::NoRecord(id) => ApiError::NotFound(format!("member {id}")),
+            MemberError::NotEnded {
+                id,
+                state: MemberState::Removing,
+            } => ApiError::FailedPrecondition(format!(
+                "member {id} of node {n} is removing: the controller takes it out of the store's \
+                 group first, and its wait can be ended once it is removed (a voter whose removal \
+                 waits for a majority in reach: see `torngatd recover-store`)"
+            )),
+            // A current record: no removal of it was asked for.
             MemberError::NotEnded { id, state } => ApiError::FailedPrecondition(format!(
-                "member {id} of node {n} is {}: the controller takes it out of the store's group \
-                 first, and its wait can be ended once it is removed (a voter whose removal waits \
-                 for a majority in reach: see `torngatd recover-store`)",
+                "member {id} is not being removed (it is {} on node {n}): only the wait of a \
+                 removed membership is ended",
                 state.name()
             )),
             // What the store holds of the node decides nothing: said, not a server error.

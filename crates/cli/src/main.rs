@@ -1858,10 +1858,12 @@ fn confirm_name(
 /// reads the removals that wait for the node (of that role), shows each with what its node reports
 /// and what ending its wait does and may leave (owner's decision Q85 a), asks once for the typed
 /// confirmation, then ends each, one call per member id it showed (owner's decision Q81 a), and
-/// shows each answer again with what may remain. A removal still `requested` is the controller's
-/// to move on, and nothing is ended while the node holds a current membership: refused here,
-/// before anything is asked. A wait that ended meanwhile is said and the others go on; after any
-/// other refusal, the answers received are still shown (`-o json` too), with what is left.
+/// shows each answer again with what may remain. Not asked for, and named on stderr: a removal
+/// whose mark cannot be read (nothing is decided from it) and one still `requested` (the
+/// controller's to move on). Refused before anything is asked: nothing waits, the node holds a
+/// current membership, or (force) the node does not exist. A wait that ended meanwhile is said and
+/// the others go on (in `-o json`, listed as `already_ended`); after any other refusal, the
+/// answers received are still shown (`-o json` too), with what is left.
 async fn end_waits(
     c: &Client,
     cli: &Cli,
@@ -1879,18 +1881,47 @@ async fn end_waits(
                 && role.is_none_or(|ro| r["role"] == ro.name())
         })
         .collect();
-    let (waiting, requested): (Vec<Value>, Vec<Value>) = mine
+    // A mark that cannot be read: said, never asked for.
+    let (unreadable, readable): (Vec<Value>, Vec<Value>) =
+        mine.into_iter().partition(|r| r.get("error").is_some());
+    for r in &unreadable {
+        eprintln!("{}", output::removal_line(r).unwrap_or_default());
+    }
+    let (waiting, requested): (Vec<Value>, Vec<Value>) = readable
         .into_iter()
         .partition(|r| r["state"] == "in_progress" || r["state"] == "failed");
+    let still = |r: &Value| {
+        format!(
+            "member {} of node {node} is still being removed by the controller (requested): its \
+             wait can be ended once it is removed (a voter whose removal waits for a majority in \
+             reach: see `torngatd recover-store`)",
+            output::field(r, "/member")
+        )
+    };
     if waiting.is_empty() {
-        return Err(match requested.first() {
-            Some(r) => format!(
-                "member {} of node {node} is still being removed by the controller (requested): \
-                 its wait can be ended once it is removed (a voter whose removal waits for a \
-                 majority in reach: see `torngatd recover-store`)",
+        return Err(match (requested.first(), unreadable.first()) {
+            (Some(r), _) => still(r),
+            (None, Some(r)) => format!(
+                "the mark of member {} of node {node} cannot be read: nothing is ended from it",
                 output::field(r, "/member")
             ),
-            None => format!("no removal of {what} waits on node {node}"),
+            (None, None) => format!("no removal of {what} waits on node {node}"),
+        });
+    }
+    for r in &requested {
+        eprintln!("{} (left as it is)", still(r));
+    }
+    if role.is_some()
+        && let Err(e) = c
+            .request("GET", &format!("/v1/platform/nodes/{node}"), None)
+            .await
+    {
+        return Err(match e.status {
+            404 => format!(
+                "node {node} does not exist: a force needs it (`torngat member forget {node}` \
+                 ends the wait of a membership whose node is gone)"
+            ),
+            _ => e.into(),
         });
     }
     // The server refuses while the node holds a current membership (owner's decision Q82 a): said
@@ -1916,6 +1947,7 @@ async fn end_waits(
     )?;
     let json = cli.output == Some(Format::Json);
     let mut answers = Vec::new();
+    let mut skipped = Vec::new();
     let mut failed = None;
     for r in &waiting {
         let id = r["member"].as_u64().unwrap_or_default();
@@ -1937,10 +1969,18 @@ async fn end_waits(
             // Ended meanwhile (its node reported it, or another administrator): said, and the
             // others go on.
             Err(e)
-                if e.text
-                    .contains(&format!("the wait for member {id} already ended")) =>
+                if e.status == 400
+                    && e.text.starts_with(&format!(
+                        "FAILED_PRECONDITION: the wait for member {id} already ended"
+                    )) =>
             {
                 eprintln!("member {id} ({node}): {e}");
+                skipped.push(json!({
+                    "node": node.as_str(),
+                    "member": id,
+                    "state": "already_ended",
+                    "error": e.text,
+                }));
                 continue;
             }
             Err(e) => {
@@ -1957,9 +1997,9 @@ async fn end_waits(
         }
         answers.push(a);
     }
-    // The answers received, also before a failure.
+    // The answers received, also before a failure, and the waits found ended meanwhile.
     if json {
-        print_json(&json!(answers));
+        print_json(&json!([&answers[..], &skipped[..]].concat()));
     }
     match failed {
         None => Ok(()),
