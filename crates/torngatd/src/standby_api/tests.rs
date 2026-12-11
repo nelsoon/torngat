@@ -56,11 +56,6 @@ fn signed(ca: &Ca, csr: &[u8], at: OffsetDateTime) -> String {
         .chain_pem
 }
 
-/// What [`ask_leader`] makes of a leader that refuses the call as unknown.
-fn unknown() -> Failure {
-    Failure::OlderLeader
-}
-
 /// A leader that answers nothing.
 fn none() -> Failure {
     Failure::Other("no leader known".into())
@@ -237,7 +232,7 @@ async fn an_older_leader_means_no_api_said_once_a_minute() {
     let data = tempfile::tempdir().unwrap();
     let ca = Ca::generate().unwrap();
     let dir = data.path().join(crate::member::MEMBER_DIR);
-    let (ask, asked) = leader(&dir, |_| Err(unknown()));
+    let (ask, asked) = leader(&dir, |_| Err(Failure::OlderLeader));
     let (c, rx) = certs(data.path(), &ca, ask, true);
     let mut waits = Waits::default();
     for _ in 0..5 {
@@ -289,7 +284,7 @@ async fn an_older_leader_means_no_api_said_once_a_minute() {
     let csr = crate::promotion::csr(&key).unwrap();
     let old = OffsetDateTime::now_utc() - time::Duration::days(25);
     std::fs::write(files.dir.join(CHAIN), signed(&ca, &csr, old)).unwrap();
-    let (ask, _) = leader(&files.dir, |_| Err(unknown()));
+    let (ask, _) = leader(&files.dir, |_| Err(Failure::OlderLeader));
     let (c, rx) = certs(data.path(), &ca, ask, true);
     assert!(matches!(c.attempt().await, Err(Failure::OlderLeader)));
     assert!(rx.borrow().is_some(), "the one held was dropped");

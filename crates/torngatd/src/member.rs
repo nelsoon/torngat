@@ -705,24 +705,19 @@ impl Standby {
         };
         // Its API, served with a certificate the leader issues it (#144 8c): a failure to start it
         // leaves the store running.
-        let api = match &ctx.api {
-            Some((node, at)) => {
-                match crate::standby_api::StandbyApi::start(
-                    data,
-                    node.clone(),
-                    &ctx.ca_der,
-                    *at,
-                    wired.clone(),
-                ) {
-                    Ok(api) => Some(api),
-                    Err(e) => {
-                        tracing::error!(error = %e, "this member's API cannot start: it serves none");
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
+        let api = ctx.api.as_ref().and_then(|(node, at)| {
+            crate::standby_api::StandbyApi::start(
+                data,
+                node.clone(),
+                &ctx.ca_der,
+                *at,
+                wired.clone(),
+            )
+            .inspect_err(|e| {
+                tracing::error!(error = %e, "this member's API cannot start: it serves none");
+            })
+            .ok()
+        });
         Ok(Self {
             wired,
             stop,

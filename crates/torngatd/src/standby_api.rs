@@ -254,18 +254,12 @@ impl Certs {
         let other = |e: Box<dyn std::error::Error + Send + Sync>| Failure::Other(e.to_string());
         let key = self.files.key().map_err(other)?;
         let now = OffsetDateTime::now_utc();
+        let empty = self.slot.borrow().is_none();
+        if let Some(pem) = empty.then(|| self.files.kept(&key, now)).flatten() {
+            self.present(&pem, &key).map_err(other)?;
+            tracing::info!("API certificate kept on disk: served");
+        }
         let held = self.slot.borrow().as_ref().map(|s| s.validity());
-        let held = match held {
-            Some(v) => Some(v),
-            None => match self.files.kept(&key, now) {
-                Some(pem) => {
-                    self.present(&pem, &key).map_err(other)?;
-                    tracing::info!("API certificate kept on disk: served");
-                    self.slot.borrow().as_ref().map(|s| s.validity())
-                }
-                None => None,
-            },
-        };
         if held.is_some_and(|v| !torngat_pki::renew_due(&v, now)) {
             return Ok(Step::Held);
         }
