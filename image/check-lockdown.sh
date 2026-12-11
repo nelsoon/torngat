@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Checks that a UKI's signed command line puts the kernel in lockdown, confidentiality mode (build.sh
+# runs it on each UKI it built, after check-cmdline.sh, which checks the line's form).
+#
+#   image/check-lockdown.sh NAME <CMDLINE   (the UKI's .cmdline section as it is)
+#
+# Exactly one lockdown= word, and it is lockdown=confidentiality (#144 step 1): root cannot read the
+# kernel's memory (/dev/mem, /proc/kcore, kprobes, BPF reading it), nor load an unsigned module, so
+# the agent (root without CAP_SYS_PTRACE) has no way around Yama to the controller program's memory
+# through the kernel (its way through the system manager is SECURITY-NOTES N10's stated limit).
+# The kernel reads lockdown= alone (not rd.lockdown=, which nothing reads) and never lowers a mode
+# once set; a second word is refused all the same, so that the line says one thing. Both dev and
+# release images (Q13 a). Not in check-cmdline.sh: that one has a Rust copy the node applies to an
+# update's UKI, and the signed update test vectors have no lockdown= (an owner decision, see #144).
+# A word -- (after which the kernel reads no option, so a lockdown= there would not count) is
+# refused by check-cmdline.sh, which build.sh runs first; not checked again here.
+# NAME is only for the messages. Tested by scripts/test-image-keys.sh (the "lockdown, ..." cases).
+set -euo pipefail
+die() { echo "check-lockdown.sh: $*" >&2; exit 1; }
+[ $# = 1 ] || die "usage: check-lockdown.sh NAME <CMDLINE"
+name=$1
+cmdline=$(tr -d '\0')
+read -r -a words <<<"$cmdline"
+found=()
+for w in "${words[@]}"; do
+  # As the kernel reads a parameter's name: - and _ are the same.
+  [[ ${w//-/_} != lockdown=* && ${w//-/_} != lockdown ]] || found+=("$w")
+done
+[ "${#found[@]}" = 1 ] && [ "${found[0]}" = lockdown=confidentiality ] ||
+  die "the command line of $name must have lockdown=confidentiality once and no other lockdown option (it has: ${found[*]:-none})"

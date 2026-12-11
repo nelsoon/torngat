@@ -1533,47 +1533,42 @@ fn run_refuses_an_interrupted_recovery() {
 }
 
 /// #144 step 1, S1-7a, S7-2: the controller half never has the node half's standard error (the
-/// operator's terminal): while it waits for the confirmation, its standard error is a pipe, not
-/// its node half's, which copies it.
+/// operator's terminal): its standard error is a pipe, which the node half copies without control
+/// characters. The half is not dumpable (S1-8), so its `/proc/<pid>/fd` is closed to its own user:
+/// this is seen on what the node half writes instead. The half logs in colour (its environment
+/// has no `NO_COLOR`), the node half does not (`NO_COLOR=1`): every escape character reaching the
+/// node half's standard error would be one the half wrote there itself, and what is left of its
+/// colour codes (`[2m`) shows its log went through the copy.
 #[test]
 fn the_half_s_standard_error_is_not_the_node_half_s() {
     let lost = Lost::new();
-    let ctl = common::ctl(&lost.data);
-    let mut seen = None;
-    let o = lost.recover_after(&Lost::without(), || {
-        let mut halves = Vec::new();
-        for e in std::fs::read_dir("/proc").unwrap().flatten() {
-            let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else {
-                continue;
-            };
-            let args: Vec<String> = cmd
-                .split(|b| *b == 0)
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect();
-            if args.iter().any(|a| a == "controller-half")
-                && args.iter().any(|a| Path::new(a) == ctl)
-            {
-                halves.push(e.path());
-            }
-        }
-        assert_eq!(halves.len(), 1, "{halves:?}");
-        let half = &halves[0];
-        let status = std::fs::read_to_string(half.join("status")).unwrap();
-        let parent = status
-            .lines()
-            .find_map(|l| l.strip_prefix("PPid:"))
-            .unwrap()
-            .trim()
-            .to_owned();
-        let its = std::fs::read_link(half.join("fd/2")).unwrap();
-        let node_half = std::fs::read_link(format!("/proc/{parent}/fd/2")).unwrap();
-        seen = Some((its, node_half));
-    });
+    let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(common::halves(&lost.args(&Lost::without())))
+        .arg("--data")
+        .arg(&lost.data)
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "debug")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(lost.confirm().as_bytes())
+        .unwrap();
+    let o = c.wait_with_output().unwrap();
     let (ok, out) = said(&o);
     assert!(ok, "{out}");
-    let (its, node_half) = seen.unwrap();
-    assert!(its.to_string_lossy().starts_with("pipe:"), "{its:?}");
-    assert_ne!(its, node_half);
+    assert!(
+        !o.stderr.contains(&0x1b),
+        "the half wrote to the node half's standard error itself"
+    );
+    assert!(
+        out.contains("[2m"),
+        "nothing of the half's log came through the copy: {out}"
+    );
 }
 
 /// #144 step 1, S1-7a: only a recovery checks the node's CA (`identity/ca.pem`); a swap cut short

@@ -4,7 +4,12 @@
 //!   effective user, writable by no group and no other user. The socket is made there under a
 //!   temporary name, given its mode (0660) and group, then renamed into place: it is never
 //!   reachable at its path with another mode. A socket someone still listens on, or a file that
-//!   is not a socket, is refused, not replaced.
+//!   is not a socket, is refused, not replaced. That is [`Server::bind`], for the child form and
+//!   tests. On a node systemd makes the socket (`torngatd.socket`, with the same owner, group and
+//!   mode: the agent has no `CAP_CHOWN`) and passes it as standard input; the agent takes it
+//!   ([`take_stdin_socket`]) and serves it only once it is a listening socket bound at the path,
+//!   and the path a socket of its own user, of the group and mode it would have given it
+//!   ([`Server::inherited`]).
 //! - Each connection's peer is read from the kernel (`SO_PEERCRED`, through tokio's
 //!   `UnixStream::peer_cred`) before anything is read from it: every user but the one admitted
 //!   (never root) is closed at once. The mode is the first refusal, this the second.
@@ -15,6 +20,7 @@
 //! - `hello` first, with [`crate::PROTOCOL`]; a peer certificate only for the member section's
 //!   id, and one a minute for the whole socket.
 
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -124,6 +130,22 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     })
 }
 
+/// The file at `path` is a socket as `torngatd.socket` makes it: of `owner` (the effective user),
+/// of `group`, mode 0660.
+fn made_socket(path: &Path, owner: u32, group: u32) -> std::io::Result<()> {
+    let m = std::fs::symlink_metadata(path)?;
+    let made = m.file_type().is_socket()
+        && m.uid() == owner
+        && m.gid() == group
+        && m.permissions().mode() & 0o7777 == 0o660;
+    made.then_some(()).ok_or_else(|| {
+        io_other(format!(
+            "{}: not a socket of this user, of the group given and mode 0660",
+            path.display()
+        ))
+    })
+}
+
 /// A socket at `p` may be replaced if no one listens on it (a leftover of an earlier run);
 /// anything else may not.
 fn replaceable(p: &Path) -> std::io::Result<()> {
@@ -144,6 +166,21 @@ fn replaceable(p: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Takes the listening socket systemd passes as standard input (`StandardInput=socket` in
+/// `torngatd.service`, the socket of `torngatd.socket`): `None`, and standard input left as it
+/// is, when it is not a listening socket (the agent started by hand, over SSH, or in tests).
+/// Standard input is `/dev/null` afterwards, so that no program the agent starts inherits the
+/// socket; the descriptor returned is close-on-exec. Give it to [`Server::inherited`].
+pub fn take_stdin_socket() -> std::io::Result<Option<OwnedFd>> {
+    let stdin = std::io::stdin();
+    if !rustix::net::sockopt::socket_acceptconn(stdin.as_fd()).unwrap_or(false) {
+        return Ok(None);
+    }
+    let socket = stdin.as_fd().try_clone_to_owned()?;
+    rustix::stdio::dup2_stdin(std::fs::File::open("/dev/null")?)?;
+    Ok(Some(socket))
 }
 
 /// An error accepting a connection that may pass: logged, waited out, and accepting goes on.
@@ -200,6 +237,41 @@ impl Server {
                 Err(e)
             }
         }
+    }
+
+    /// Takes the socket systemd made (`torngatd.socket` on a node: the agent has no
+    /// `CAP_CHOWN` to give one its group) and passed as `listener` ([`take_stdin_socket`]), after
+    /// the checks [`Server::bind`] makes true by itself: a listening stream socket bound at
+    /// `cfg.path`, which is a socket of the effective user, of group `cfg.group` and mode 0660, in
+    /// a directory of that user's alone. Must be called within a tokio runtime.
+    pub fn inherited(listener: OwnedFd, cfg: &Config) -> std::io::Result<Self> {
+        use rustix::net::{SocketType, sockopt};
+        if cfg.peer_uid == 0 {
+            return Err(io_other("the admitted user may not be root".into()));
+        }
+        let at = cfg.path.display();
+        let listening = sockopt::socket_type(&listener).is_ok_and(|t| t == SocketType::STREAM)
+            && sockopt::socket_acceptconn(&listener).unwrap_or(false);
+        let std_listener = std::os::unix::net::UnixListener::from(listener);
+        let bound = std_listener
+            .local_addr()
+            .is_ok_and(|a| a.as_pathname() == Some(cfg.path.as_path()));
+        if !listening || !bound {
+            return Err(io_other(format!(
+                "{at}: the socket passed is not a listening stream socket bound there"
+            )));
+        }
+        let dir = cfg
+            .path
+            .parent()
+            .ok_or_else(|| io_other(format!("{at}: no directory")))?;
+        private_dir(dir)?;
+        made_socket(&cfg.path, rustix::process::geteuid().as_raw(), cfg.group)?;
+        std_listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener: UnixListener::from_std(std_listener)?,
+            peer_uid: cfg.peer_uid,
+        })
     }
 
     /// Serves connections with `handler` until `stop` completes (then every connection is
@@ -409,4 +481,27 @@ async fn relay_peer_certificate<H: Handler>(
     let chain = shared.handler.peer_certificate(id, csr).await?;
     *last = Some(Instant::now());
     Ok(chain)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::made_socket;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The socket passed must be the effective user's: one of another owner, as `torngatd.socket`
+    /// makes it otherwise, is refused.
+    #[test]
+    fn a_socket_of_another_owner_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let (me, gid) = (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
+        made_socket(&path, me, gid).unwrap();
+        assert!(made_socket(&path, me.wrapping_add(1), gid).is_err());
+    }
 }
