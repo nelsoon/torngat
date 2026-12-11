@@ -3351,6 +3351,7 @@ name = "torngat-apiserver"
 version = "2026.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "futures-util",
  "http-body-util",
  "hyper",

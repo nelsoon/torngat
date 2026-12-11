@@ -26,6 +26,25 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Etags are opaque tokens
+
+- An etag is now a token the API makes (in quotes, for example `"AREREREREREREREREREREREAAAAAAAAABw"`), no longer a
+  number. Send it back as it was read; never build one.
+- Etags read before the update are refused once, with `409` ("etag mismatch; re-read and retry"), as when the object
+  changed: read the object again and retry. `torngat` reads the object before each change, so its commands are not
+  affected; a script that keeps an etag across the update gets the `409` once.
+- An etag read before a [restore](backup.md#restore) is refused the same way after it, never taken for a change of
+  the restored cluster.
+- During the update of a cluster with several controllers, a change sent with an etag read from an updated controller
+  can reach a leader not updated yet, which refuses it with `400` ("malformed etag"); `torngat` does not retry a
+  `400`. Read the object again and retry (run the command again); once every controller is updated this stops.
+- Going back to the previous release: etags read since the update are refused with `400` ("malformed etag") until the
+  object is read again. Read it again and retry.
+- The etag is opaque by contract, not secret: it carries the cluster's identity and the position of the write, which
+  anyone holding it can decode. It grants nothing: the API only compares it with the object as stored now. The
+  position counts every write of the cluster, so a tenant can tell from its own etags how fast the cluster as a whole
+  is written to, other tenants' writes included (as with the numeric etags before). Hiding it is planned (#155).
+
 ## Controllers and nodes of two releases work together
 
 The protocol between a node and the controllers (the control protocol) now has a number, and each release speaks two:

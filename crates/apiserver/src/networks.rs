@@ -49,7 +49,7 @@ async fn exists<S: serde::de::DeserializeOwned, St: serde::de::DeserializeOwned 
 ) -> Result<Option<torngat_api::Object<S, St>>, ApiError> {
     match st.store.get(&kind.key(scope, n)?).await? {
         Some(v) => {
-            let o: torngat_api::Object<S, St> = decode(v)?;
+            let o: torngat_api::Object<S, St> = decode(st, v)?;
             Ok(o.metadata.delete_time.is_none().then_some(o))
         }
         None => Ok(None),
@@ -229,7 +229,7 @@ pub async fn delete_provider_network(
         .find_for_delete(&st, &Scope::Platform, &n, query(q)?)
         .await?;
     let rev = cur.revision;
-    let pn: ProviderNetwork = decode(cur)?;
+    let pn: ProviderNetwork = decode(&st, cur)?;
     // An allocation made after this read changes the revision, so the delete fails.
     if !pn.status.allocations.is_empty() {
         return Err(ApiError::FailedPrecondition(format!(
@@ -335,7 +335,7 @@ pub async fn delete_network(
     let n = name("network", &net)?;
     let cur = NETWORKS.find_for_delete(&st, &scope, &n, query(q)?).await?;
     let rev = cur.revision;
-    let net: Network = decode(cur)?;
+    let net: Network = decode(&st, cur)?;
     // An instance made after this read that lists it waits for it (its interface is not given
     // an address).
     let lists =

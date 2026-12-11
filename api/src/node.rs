@@ -254,8 +254,8 @@ pub const NODE_REPORTS_HELD: &str = "held";
 /// cleared it yet ([`ClearingMembership::reason`]).
 pub const NODE_REPORTS_CLEARING: &str = "clearing";
 /// `node_reports`: the node reports that it cleared a membership at this member's id or above,
-/// of some cluster: the API does not compare the cluster (it does not hold the store's uid), the
-/// leader does before it writes a mark.
+/// of some cluster: the API does not compare the cluster; the leader's removal pass does, before
+/// it writes a mark.
 pub const NODE_REPORTS_CLEARED: &str = "cleared";
 /// `node_reports`: the node reports that it holds nothing, and has not reported this membership
 /// cleared (for example one that ended under an earlier release, which wrote no mark on the node).
@@ -874,9 +874,9 @@ impl MembershipReport {
 
     /// What `report` (`None`: none) says of member `id`, as a `node_reports` token
     /// ([`RoleRemoval::node_reports`]), for display. A report with a part this release does not
-    /// know is that, whatever its known parts say; `cleared` only at `id` or above. The cluster is
-    /// not compared here (the API does not hold its uid): the leader compares it before it writes a
-    /// cleared mark.
+    /// know is that, whatever its known parts say; `cleared` only at `id` or above. The API does
+    /// not compare the cluster here; the leader's removal pass does, before it writes a cleared
+    /// mark.
     pub fn of_member(report: Option<&Self>, id: u64) -> String {
         let Some(r) = report else {
             return NODE_REPORTS_NONE.into();
