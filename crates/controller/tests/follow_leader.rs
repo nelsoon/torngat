@@ -1440,6 +1440,7 @@ async fn api_of(three: &Three, id: NodeId) -> SocketAddr {
         controller_node: None,
         leader: Leader::new(m.store.clone(), records()).with_ports(three.port, 8443),
         current: m.ctl.current.clone(),
+        runs: torngat_apiserver::Runs::Services,
     };
     let app = torngat_apiserver::router(state)
         .layer(axum::Extension(torngat_apiserver::testing::admin()));

@@ -61,6 +61,7 @@ impl Recorded {
             spki_sha256: self.spki_sha256.clone(),
             kind: Kind::Controller,
             removed: false,
+            learns: false,
         }
     }
 }

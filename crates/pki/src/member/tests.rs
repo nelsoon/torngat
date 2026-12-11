@@ -418,6 +418,50 @@ fn peer_name_requires_exactly_the_peer_profile() {
     assert!(peer_name(b"junk").is_err());
 }
 
+/// #144 8c: what a member keeps as its API's certificate has exactly the API profile: the one name
+/// `api.torngat`, server authentication only, not a CA. A member's API certificate from the CA's
+/// own profile has it; the server certificate a voter signs itself too; a controller's, a peer's
+/// or a node's does not.
+#[test]
+fn the_api_profile_is_one_name_and_server_authentication_only() {
+    use ExtendedKeyUsagePurpose::{Any, ClientAuth, CodeSigning, ServerAuth};
+    let ca = Ca::generate().unwrap();
+    let now = at(T);
+    let csr = node_csr(&node_key().unwrap()).unwrap();
+    let n = name("m1");
+    let api = ca
+        .sign_member_csr(MemberServer::Api, &n, &csr, now)
+        .unwrap();
+    assert!(is_api_certificate(&api.cert_der));
+    let own = ca.issue_server(crate::ServerRole::Api).unwrap();
+    assert!(is_api_certificate(&own.cert_der));
+    let controller = ca
+        .sign_member_csr(MemberServer::Controller, &n, &csr, now)
+        .unwrap();
+    assert!(!is_api_certificate(&controller.cert_der));
+    let (ok, _) = misissued(&ca, &[API_NAME], &[ServerAuth], now);
+    assert!(is_api_certificate(&ok.cert_der));
+    let cases: &[(&[&str], &[ExtendedKeyUsagePurpose])] = &[
+        (&[API_NAME, CONTROLLER_NAME], &[ServerAuth]),
+        (&[API_NAME], &[ServerAuth, ClientAuth]),
+        (&[API_NAME], &[ServerAuth, CodeSigning]),
+        (&[API_NAME], &[ServerAuth, Any]),
+        (&[API_NAME], &[ClientAuth]),
+        (&[API_NAME], &[]),
+        (&["m1.peer.torngat"], &[ServerAuth, ClientAuth]),
+        (&["api.torngat.evil"], &[ServerAuth]),
+    ];
+    for (sans, usages) in cases {
+        let (bad, _) = misissued(&ca, sans, usages, now);
+        assert!(
+            !is_api_certificate(&bad.cert_der),
+            "{sans:?} {usages:?} taken for an API certificate"
+        );
+    }
+    assert!(!is_api_certificate(ca.cert_der()));
+    assert!(!is_api_certificate(b"junk"));
+}
+
 /// The TLS between members (the dialer's and the listener's configurations) settles on the hybrid
 /// key exchange X25519 + ML-KEM-768, in a full handshake with no extra round trip.
 #[test]

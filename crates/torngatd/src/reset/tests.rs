@@ -507,8 +507,8 @@ impl Leader {
     }
 
     /// Starts member `id`'s store from `dir` and its listener at `addr` (bound again while the one
-    /// it had stopped is releasing it), which renews its members' peer certificates with the CA as
-    /// `torngatd run`'s does on a voter.
+    /// it had stopped is releasing it), which renews its members' peer certificates and issues
+    /// their API certificates with the CA as `torngatd run`'s does on a voter.
     async fn start(
         id: NodeId,
         ca: &Arc<Ca>,
@@ -546,13 +546,16 @@ impl Leader {
                 Err(e) => panic!("{e}"),
             }
         };
-        let listener =
-            wired
-                .listener(None)
-                .with_renewal(torngat_controller::member_certs::renewal_signer(
-                    wired.store.clone(),
-                    ca.clone(),
-                ));
+        let listener = wired
+            .listener(None)
+            .with_renewal(torngat_controller::member_certs::renewal_signer(
+                wired.store.clone(),
+                ca.clone(),
+            ))
+            .with_api_certificates(torngat_controller::member_certs::api_signer(
+                wired.store.clone(),
+                ca.clone(),
+            ));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let serve = tokio::spawn(async move {
             let _ = listener
@@ -1862,6 +1865,249 @@ async fn a_member_renews_on_its_peer_connection_while_its_certificate_is_valid()
         calls.recv().await.is_some(),
         "asked on the control connection"
     );
+    standby.stop().await.unwrap();
+    leader.stop().await;
+}
+
+/// The client of [`api_get`]: it trusts the cluster CA `ca` alone and verifies the server as
+/// `api.torngat` (as the CLI does), presenting the administrator key file `key` if given, and
+/// resumes no session.
+fn api_client(ca: &Ca, key: Option<&str>) -> Arc<rustls::ClientConfig> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca.cert_der().to_vec()))
+        .unwrap();
+    let b = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
+    let mut c = match key {
+        Some(file) => b
+            .with_client_auth_cert(
+                vec![CertificateDer::from_pem_slice(file.as_bytes()).unwrap()],
+                PrivateKeyDer::from_pem_slice(file.as_bytes()).unwrap(),
+            )
+            .unwrap(),
+        None => b.with_no_client_auth(),
+    };
+    // Each connection a full handshake: a resumed one shows the certificate of the first.
+    c.resumption = rustls::client::Resumption::disabled();
+    Arc::new(c)
+}
+
+/// `GET path` on the API at `at` with `client`: the leaf certificate the server presented, the
+/// status, and the `Location` header if any. `None` while nothing there answers TLS.
+async fn api_get(
+    client: &Arc<rustls::ClientConfig>,
+    at: SocketAddr,
+    path: &str,
+) -> Option<(Vec<u8>, u16, Option<String>)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let tcp = tokio::net::TcpStream::connect(at).await.ok()?;
+    let name = rustls::pki_types::ServerName::try_from("api.torngat").unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(client.clone())
+        .connect(name, tcp)
+        .await
+        .ok()?;
+    let leaf = tls.get_ref().1.peer_certificates()?.first()?.to_vec();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: api.torngat\r\nConnection: close\r\n\r\n");
+    tls.write_all(req.as_bytes()).await.ok()?;
+    let mut answer = Vec::new();
+    let _ = tls.read_to_end(&mut answer).await;
+    let answer = String::from_utf8_lossy(&answer);
+    let status = answer.split(' ').nth(1)?.parse().ok()?;
+    let location = answer.lines().take_while(|l| !l.is_empty()).find_map(|l| {
+        l.split_once(':')
+            .filter(|(h, _)| h.eq_ignore_ascii_case("location"))
+            .map(|(_, v)| v.trim().to_owned())
+    });
+    Some((leaf, status, location))
+}
+
+/// The standby `s2` of `leader` (its record as the API makes it, joined as `torngatd` does) with
+/// its API on `at`, and `before` done on its data directory between its join and its start.
+async fn standby_with_api(
+    leader: &Leader,
+    cluster: ClusterUid,
+    data: &Path,
+    at: crate::standby_api::At,
+    before: impl FnOnce(&Path),
+) -> (member::Standby, member::tests::Node) {
+    let standby_at = address(ip(2)).await;
+    let (key, spki) = member_key();
+    let id = standby_record(leader.store(), &spki, standby_at).await;
+    member::write_section(data, &node(None, Role::Agent), None).unwrap();
+    let i = leader.join(id, cluster, standby_at);
+    member::tests::join_as(&ctx(data, &leader.ca, &key), &i)
+        .await
+        .unwrap();
+    before(data);
+    let mut c = ctx(data, &leader.ca, &key);
+    Arc::get_mut(&mut c.standby).unwrap().api = Some((name("s2"), at));
+    let m = c.cfg.member.clone().unwrap();
+    let standby = member::Standby::start(&c.standby, &m).await.unwrap();
+    (standby, c)
+}
+
+/// The API's two addresses for a standby, on two loopback addresses of their own.
+async fn api_at() -> crate::standby_api::At {
+    crate::standby_api::At {
+        loopback: address(ip(1)).await,
+        network: address(ip(3)).await,
+        retry: Duration::from_millis(100),
+    }
+}
+
+/// An administrator key of the cluster of `leader`, written as `torngatd init` writes it: its key
+/// file (certificate, then key) and the client that presents it.
+async fn administrator(leader: &Leader) -> Arc<rustls::ClientConfig> {
+    let (file, fp) = torngat_pki::admin::new_admin_key("t").unwrap();
+    leader
+        .store()
+        .put(
+            torngat_apiserver::admin_keys::admin_keys_key().unwrap(),
+            torngat_apiserver::admin_keys::AdminKeys::one(name("t"), fp)
+                .encode()
+                .unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    api_client(&leader.ca, Some(&file))
+}
+
+/// The answer of [`api_get`] to the administrator `client` for `path` on the loopback listener
+/// `at` once there is one that is not `503` (its copy without the keys yet), 60 s at most: the
+/// loopback listener counts no refusal.
+async fn api_up(
+    client: &Arc<rustls::ClientConfig>,
+    at: SocketAddr,
+    path: &str,
+) -> (Vec<u8>, u16, Option<String>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match api_get(client, at, path).await {
+            Some(got) if got.1 != 503 => return got,
+            got => assert!(
+                tokio::time::Instant::now() < deadline,
+                "no API: {:?}",
+                got.map(|g| g.1)
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// #144 8c (Q37 a, Q38 a): a standby asks the leader, on its own peer connection, for an API
+/// certificate for a key it made, and serves the API's router with it on both its listeners: a
+/// client that verifies `api.torngat` against the cluster CA gets the version there, an
+/// administrator's request is sent to the leader's API address (`307`), and no key is `401` with
+/// no `Location`. The certificate and its key are the member's (`member/api.*`); the report to the
+/// agent never says that it runs the services. Its stop takes the API down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
+    let ca = Arc::new(Ca::generate().unwrap());
+    let cluster = uid(7);
+    let mut leader = Leader::open(&ca, cluster, address(ip(1)).await, &member_key()).await;
+    leader.init().await;
+    let admin = administrator(&leader).await;
+    leader.reconcile();
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    let at = api_at().await;
+    let (standby, c) = standby_with_api(&leader, cluster, d, at, |_| {}).await;
+
+    let (leaf, status, _) = api_up(&admin, at.loopback, "/v1/version").await;
+    assert_eq!(status, 200);
+    let network = api_get(&admin, at.network, "/v1/version").await.unwrap();
+    assert_eq!((&network.0, network.1), (&leaf, 200));
+    let dir = d.join(member::MEMBER_DIR);
+    let kept = std::fs::read(dir.join(crate::standby_api::CHAIN)).unwrap();
+    let kept = torngat_pki::pem_certs(&kept).unwrap();
+    assert_eq!(
+        kept.first(),
+        Some(&leaf),
+        "the chain kept is the one served"
+    );
+    assert!(torngat_pki::member::is_api_certificate(&leaf));
+    assert!(torngat_pki::issued_by(&leaf, ca.cert_der()));
+    let key = std::fs::read_to_string(dir.join(crate::standby_api::KEY)).unwrap();
+    assert_eq!(
+        torngat_pki::spki_der(&leaf).unwrap(),
+        torngat_pki::ca::node_key_spki(&key).unwrap(),
+        "for the member's own API key"
+    );
+    let (_, status, location) = api_get(&admin, at.loopback, "/v1/nodes").await.unwrap();
+    assert_eq!(status, 307);
+    assert_eq!(
+        location.as_deref(),
+        Some("https://127.0.0.1:8443/v1/nodes"),
+        "the leader's API address"
+    );
+    let anyone = api_client(&ca, None);
+    let nodes = api_get(&anyone, at.loopback, "/v1/nodes").await.unwrap();
+    assert_eq!((nodes.1, nodes.2), (401, None));
+    assert_eq!(
+        c.standby.reports.now().services,
+        None,
+        "reported as running the services"
+    );
+    standby.stop().await.unwrap();
+    assert!(
+        api_get(&admin, at.network, "/v1/version").await.is_none(),
+        "the API outlived the member"
+    );
+    leader.stop().await;
+}
+
+/// #144 8c: a standby that holds an API certificate due for renewal serves it at start, then asks
+/// the leader for a new one, writes it and presents it from the next handshake on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_presents_its_renewed_api_certificate() {
+    let ca = Arc::new(Ca::generate().unwrap());
+    let cluster = uid(7);
+    let mut leader = Leader::open(&ca, cluster, address(ip(1)).await, &member_key()).await;
+    leader.init().await;
+    let admin = administrator(&leader).await;
+    leader.reconcile();
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    let at = api_at().await;
+    let old = OffsetDateTime::now_utc() - time::Duration::days(25);
+    let issuer = ca.clone();
+    let (standby, _c) = standby_with_api(&leader, cluster, d, at, |d| {
+        let files = crate::standby_api::Files::of(d, issuer.cert_der());
+        let key = files.key().unwrap();
+        let csr = crate::promotion::csr(&key).unwrap();
+        let chain = issuer
+            .sign_member_csr(torngat_pki::MemberServer::Api, &name("s2"), &csr, old)
+            .unwrap()
+            .chain_pem;
+        std::fs::write(files.dir.join(crate::standby_api::CHAIN), chain).unwrap();
+    })
+    .await;
+    let renewed = OffsetDateTime::now_utc() + time::Duration::days(29);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut served = Vec::new();
+    loop {
+        let (leaf, status, _) = api_up(&admin, at.loopback, "/v1/version").await;
+        assert_eq!(status, 200);
+        let v = torngat_pki::Validity::of(&leaf).unwrap();
+        served.push(v.not_after);
+        if v.not_after > renewed {
+            let kept = d.join(member::MEMBER_DIR).join(crate::standby_api::CHAIN);
+            let kept = torngat_pki::pem_certs(&std::fs::read(kept).unwrap()).unwrap();
+            assert_eq!(kept.first(), Some(&leaf), "presented, not written");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never renewed: {served:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     standby.stop().await.unwrap();
     leader.stop().await;
 }

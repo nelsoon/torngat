@@ -144,7 +144,8 @@ impl PeerConn {
                 | Call::ReadIndex
                 | Call::Recovered
                 | Call::RenewPeer
-                | Call::ControllerKeys => Err(tonic::Status::internal("not a unary Raft call")),
+                | Call::ControllerKeys
+                | Call::ApiCertificate => Err(tonic::Status::internal("not a unary Raft call")),
             }
         })
         .await

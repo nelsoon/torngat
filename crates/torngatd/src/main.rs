@@ -58,6 +58,7 @@ mod promotion;
 mod recover;
 mod replaced;
 mod reset;
+mod standby_api;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
 /// Default ports: control (mTLS, agents), join (server-only TLS, enrollment) and the API on the
@@ -1754,7 +1755,8 @@ fn child_flags(
     flags
 }
 
-/// Where a controller's services listen.
+/// Where a controller's services listen; the API's two (`api`, `api_tls`) also on a member that
+/// does not run them ([`standby_api`]).
 #[derive(Clone, Copy)]
 struct Addresses {
     api: SocketAddr,
@@ -2007,6 +2009,9 @@ async fn run_controller(
     // once its services run (`desk`), it gives them to a controller member that does not vote yet,
     // on that member's peer connection (#144, S1-4).
     let signer = torngat_controller::member_certs::renewal_signer(store.clone(), opened.ca.clone());
+    // And, as the leader, it issues a member that does not run the controller's services the
+    // certificate of its API listeners, on that member's peer connection (#144 8c).
+    let api_signer = torngat_controller::member_certs::api_signer(store.clone(), opened.ca.clone());
     let desk = torngat_controller::controller_keys::Desk::default();
     let giver = desk.giver();
     let peer = {
@@ -2019,6 +2024,7 @@ async fn run_controller(
                     .with_meeting(meeting.clone())
                     .with_renewal(signer.clone())
                     .with_keys(giver.clone())
+                    .with_api_certificates(api_signer.clone())
             },
             move || own.own().map(|m| m.address),
             peer_stopped,
@@ -2485,6 +2491,41 @@ impl Services {
     }
 }
 
+/// Who leads, named from the member records `wired`'s replica applied (the peer transport's): where
+/// the API sends the administrator, on a voter and on a member without the services alike.
+pub(crate) fn roster_leader(wired: &torngat_peer::Wired) -> torngat_controller::leader::Leader {
+    let roster = wired.roster.clone();
+    torngat_controller::leader::Leader::new(
+        wired.store.clone(),
+        Arc::new(move |id| {
+            use torngat_peer::Roster as _;
+            let members = roster.members()?;
+            let m = members.iter().find(|m| m.id == id && !m.removed)?;
+            Some((m.node.clone(), m.address))
+        }),
+    )
+}
+
+/// One of the API's two listeners, opened at `addr` now, presenting `slot`, and the router of
+/// `state` served on it as `which` once the future it gives runs (it ends when the listener does):
+/// each listener with handshakes and connections of its own, so that a flood on the network one
+/// does not hold back the loopback one.
+pub(crate) fn api_listener(
+    addr: SocketAddr,
+    slot: Arc<torngat_controller::CertSlot>,
+    state: torngat_apiserver::AppState,
+    which: Listener,
+) -> Res<impl Future<Output = Result<(), String>> + Send + 'static> {
+    let l = torngat_controller::tls::listen(addr, torngat_controller::tls::API_BACKLOG)
+        .map_err(|e| format!("API on {addr}: {e}"))?;
+    let conns = torngat_controller::tls::api_incoming(l, slot)?;
+    Ok(async move {
+        serve_tls(conns, state, which)
+            .await
+            .map_err(|e| format!("API on {addr}: {e}"))
+    })
+}
+
 /// Starts the controller's services on the store `o` opened: an error is why they could not
 /// start, and nothing they started is left running.
 async fn start_services(
@@ -2559,15 +2600,7 @@ async fn start_services(
             })
         }
     };
-    let leader = torngat_controller::leader::Leader::new(
-        store.clone(),
-        Arc::new(move |id| {
-            use torngat_peer::Roster as _;
-            let members = roster.members()?;
-            let m = members.iter().find(|m| m.id == id && !m.removed)?;
-            Some((m.node.clone(), m.address))
-        }),
-    );
+    let leader = roster_leader(wired);
     let ctl = torngat_controller::Controller::new(store.clone(), platform_key.clone())
         .with_uploads(uploads.clone())
         .with_ca(ca.clone())
@@ -2592,21 +2625,33 @@ async fn start_services(
     // did not vote goes (only once its own pair is in place; again at each start until it is gone).
     if let Err(e) = promotion::remove_leader_issued(data) {
         tracing::error!(error = %e,
-            "cannot remove the controller certificate a leader issued this node: tried again at \
-             the next start");
+            "cannot remove the certificates a leader issued this node: tried again at the next \
+             start");
     }
-    // Each listener with handshakes and connections of its own: a flood on the network one does
-    // not hold back the loopback one.
-    let api_listener = |addr: SocketAddr| {
-        let api_slot = api_slot.clone();
-        async move {
-            let l = torngat_controller::tls::listen(addr, torngat_controller::tls::API_BACKLOG)
-                .map_err(|e| format!("API on {addr}: {e}"))?;
-            Res::Ok(torngat_controller::tls::api_incoming(l, api_slot)?)
-        }
+    let state = torngat_apiserver::AppState {
+        consoles: consoles(ctl.links.clone()),
+        controller_node: Some(node.clone()),
+        leader: leader.clone(),
+        current: ctl.current.clone(),
+        uploads: Some(uploads),
+        store: store.clone(),
+        admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
+        ca_hash: ca.hash(),
+        backup: torngat_apiserver::Backup::new(move || {
+            let backups = backups.clone();
+            async move {
+                // The whole store is read and encrypted: not on the threads that serve.
+                let rt = tokio::runtime::Handle::current();
+                tokio::task::spawn_blocking(move || rt.block_on(backups.make()))
+                    .await
+                    .map_err(|e| torngat_apiserver::ApiError::Internal(e.to_string()))?
+                    .map_err(backup::api_error)
+            }
+        }),
+        runs: torngat_apiserver::Runs::Services,
     };
-    let local_conns = api_listener(at.api).await?;
-    let network_conns = api_listener(at.api_tls).await?;
+    let local_api = api_listener(at.api, api_slot.clone(), state.clone(), Listener::Loopback)?;
+    let network_api = api_listener(at.api_tls, api_slot.clone(), state, Listener::Network)?;
     let renewer = certs::Renewer {
         cert,
         slot: slot.clone(),
@@ -2662,37 +2707,12 @@ async fn start_services(
         store.clone(),
         Duration::from_secs(1),
     ));
-    let links = ctl.links.clone();
-    let ctl_current = ctl.current.clone();
     let scheduler = tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(500)));
-    let state = torngat_apiserver::AppState {
-        consoles: consoles(links),
-        controller_node: Some(node.clone()),
-        leader,
-        current: ctl_current,
-        uploads: Some(uploads),
-        store: store.clone(),
-        admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
-        ca_hash: ca.hash(),
-        backup: torngat_apiserver::Backup::new(move || {
-            let backups = backups.clone();
-            async move {
-                // The whole store is read and encrypted: not on the threads that serve.
-                let rt = tokio::runtime::Handle::current();
-                tokio::task::spawn_blocking(move || rt.block_on(backups.make()))
-                    .await
-                    .map_err(|e| torngat_apiserver::ApiError::Internal(e.to_string()))?
-                    .map_err(backup::api_error)
-            }
-        }),
-    };
     let (api, api_tls) = (at.api, at.api_tls);
     let api_task = tokio::spawn(async move {
         tokio::select! {
-            r = serve_tls(local_conns, state.clone(), Listener::Loopback) =>
-                r.map_err(|e| format!("API on {api}: {e}")),
-            r = serve_tls(network_conns, state, Listener::Network) =>
-                r.map_err(|e| format!("API on {api_tls}: {e}")),
+            r = local_api => r,
+            r = network_api => r,
         }
     });
     // The keys a leader needs are given on the peer listener from now on, with this controller (its

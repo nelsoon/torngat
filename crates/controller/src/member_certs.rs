@@ -8,8 +8,9 @@
 //! signed) and every later one, here or on the peer connection ([`renew_peer`]), is only for it.
 //! And, asked for with a CSR, the controller certificate `<node>.controller.torngat`, for a key the
 //! node made and keeps, only to a member whose record is a controller's and that learns
-//! (`learner` or `ready`). The API certificate of a member comes with the members that serve the
-//! API: nothing uses it yet.
+//! (`learner` or `ready`). The API certificate of a member that does not run the controller's
+//! services (`api.torngat`, for a key it made for its API listeners) is never issued by this call:
+//! it is asked on the member's peer connection ([`issue_api`], #144 8c).
 //!
 //! The limit of the first issuance (#144, stated in `docs/SECURITY-NOTES.md`): the leader cannot
 //! tell which program of the node made the key it pins first; after the pin, no other key is
@@ -126,10 +127,16 @@ fn peer_key(peer_csr: &[u8]) -> Result<Vec<u8>, Status> {
             "no peer CSR: a member's peer certificate is for a key of its own, never the node key",
         ));
     }
-    let key = torngat_pki::ca::csr_spki_der(peer_csr)
-        .map_err(|e| Status::invalid_argument(format!("peer certificate: {e}")))?;
+    csr_key(peer_csr, "peer certificate")
+}
+
+/// The key of a member's CSR for the certificate `what` (DER SubjectPublicKeyInfo), its signature
+/// checked and the key one the CA signs for a member (P-256).
+fn csr_key(csr: &[u8], what: &str) -> Result<Vec<u8>, Status> {
+    let key = torngat_pki::ca::csr_spki_der(csr)
+        .map_err(|e| Status::invalid_argument(format!("{what}: {e}")))?;
     torngat_pki::member::check_peer_key(&key)
-        .map_err(|_| Status::invalid_argument("peer certificate: a member's key must be P-256"))?;
+        .map_err(|_| Status::invalid_argument(format!("{what}: a member's key must be P-256")))?;
     Ok(key)
 }
 
@@ -229,6 +236,95 @@ pub fn renewal_signer(store: Store, ca: Arc<torngat_pki::Ca>) -> torngat_peer::r
                     }
                     tracing::warn!(member = id, error = %e.message(),
                         "peer certificate renewal refused");
+                }
+            }
+            Ok(issued?.chain_pem)
+        })
+    })
+}
+
+/// The API certificate (`api.torngat`, server authentication, from `now` for `MEMBER_LIFETIME`) of
+/// member `caller` (the gate admitted its current peer certificate, for the key it presented), on
+/// its peer connection (`Cluster.IssueApiCertificate`, #144 8c), for the key of `csr` (the only
+/// thing of it used), in this order:
+/// 1. the CSR parses, its signature holds and its key is P-256 (else `INVALID_ARGUMENT`), before
+///    anything is read;
+/// 2. the caller's record, read linearizably, is current and `learner` or `ready`, whatever its
+///    kind (a voter signs its own; `adding`, `removing`, `removed` and no record are refused);
+/// 3. its node is still enrolled with the key its record names and is not decommissioned;
+/// 4. the key the gate admitted the caller with is the one pinned for it in the same read;
+/// 5. the CSR's key is neither that pinned peer key nor the record's node key (a key for one use;
+///    `INVALID_ARGUMENT`);
+/// 6. only as the confirmed leader, then signed. Nothing is written to the store, nothing pinned.
+///
+/// Refusals of 2 to 4 are `PERMISSION_DENIED`.
+pub async fn issue_api(
+    store: &Store,
+    ca: &torngat_pki::Ca,
+    caller: &torngat_peer::auth::Caller,
+    csr: &[u8],
+    now: OffsetDateTime,
+) -> Result<torngat_pki::Issued, Status> {
+    let key = csr_key(csr, "API certificate")?;
+    let members = torngat_members::read(store).await.map_err(member_err)?;
+    let record = members
+        .records()
+        .find(|(i, _)| *i == caller.id)
+        .map(|(_, r)| r)
+        .filter(|r| r.is_current())
+        .ok_or_else(|| Status::permission_denied("not a current member"))?;
+    if !matches!(record.state, MemberState::Learner | MemberState::Ready) {
+        return Err(Status::permission_denied(
+            "an API certificate is issued only to a member that is a learner or ready",
+        ));
+    }
+    enrolled(store, record).await?;
+    let pinned = members
+        .pin(caller.id)
+        .ok_or_else(|| Status::permission_denied("no peer key is pinned for this member"))?;
+    if !torngat_pki::digest_eq(pinned, &caller.spki_sha256) {
+        return Err(Status::permission_denied(
+            "the key of this connection is not the one pinned for this member",
+        ));
+    }
+    let hash = torngat_pki::hex_sha256(&key);
+    if torngat_pki::digest_eq(&hash, pinned) || torngat_pki::digest_eq(&hash, &record.spki_sha256) {
+        return Err(Status::invalid_argument(
+            "API certificate: the key of this request is the member's peer key or its node key",
+        ));
+    }
+    store.confirm_leader().await.map_err(store_err)?;
+    ca.sign_member_csr(torngat_pki::MemberServer::Api, &record.node, csr, now)
+        .map_err(internal)
+}
+
+/// The leader's side of `Cluster.IssueApiCertificate` on a member that holds the cluster CA:
+/// [`issue_api`] with the controller's clock, at most once a minute per member in a count of its
+/// own (not the peer renewal's: both may be due in the same minute), taken before anything is
+/// read and given back when the store did not answer; each issuance and each refusal logged with
+/// the member's id, never the request.
+pub fn api_signer(store: Store, ca: Arc<torngat_pki::Ca>) -> torngat_peer::api_cert::Signer {
+    let limit = Arc::new(RenewalLimit::<NodeId>::default());
+    Arc::new(move |caller, csr| {
+        let (store, ca, limit) = (store.clone(), ca.clone(), limit.clone());
+        Box::pin(async move {
+            let id = caller.id;
+            let taken = Instant::now();
+            if !limit.allow(&id, taken) {
+                return Err(Status::resource_exhausted(
+                    "an API certificate was asked for less than a minute ago",
+                ));
+            }
+            let issued = issue_api(&store, &ca, &caller, &csr, OffsetDateTime::now_utc()).await;
+            match &issued {
+                Ok(i) => tracing::info!(member = id, not_after = %i.not_after,
+                    "API certificate issued on the peer connection"),
+                Err(e) => {
+                    if e.code() == tonic::Code::Unavailable {
+                        limit.give_back(&id, taken);
+                    }
+                    tracing::warn!(member = id, error = %e.message(),
+                        "API certificate refused");
                 }
             }
             Ok(issued?.chain_pem)

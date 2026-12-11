@@ -84,6 +84,7 @@ impl Three {
                 spki_sha256: torngat_pki::spki_sha256(&issued.cert_der).unwrap(),
                 kind: Kind::Controller,
                 removed: false,
+                learns: false,
             };
             roster.update(|m| m.extend([member]));
             let tls_key = torngat_pki::tls::provider()

@@ -113,6 +113,8 @@ has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles
 `node set-roles` keeps a node's target host version; `node set-host-version <node> none` clears it.
 `standby-controller` makes the node a member of the controllers' store; `--peer-address` is where the other members
 reach it (see [Standby controllers](nodes.md#standby-controllers)); without it, `set-roles` prints the address it took.
+A standby answers the API too, on port 8443, and sends every request but the version to the controller that leads:
+it can be one of the addresses of `--api`.
 `controller` makes another node a controller that takes the keys and then votes, with stricter checks (its key in its TPM,
 the boot setting's `boot` and `db` lists set; see [More controllers](nodes.md#more-controllers)). Taking `controller`
 away from a voter, the first controller included, ends its membership; refused for the last voter and while the other

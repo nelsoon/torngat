@@ -336,6 +336,7 @@ impl Cluster {
                 spki_sha256: self.creds[&1].spki.clone(),
                 kind: Kind::Controller,
                 removed: false,
+                learns: false,
             },
         }
     }

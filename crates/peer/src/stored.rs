@@ -517,6 +517,7 @@ fn members(rows: torngat_store::Rows) -> Vec<Member> {
                     MemberKind::NonVoting => Kind::Standby,
                 },
                 removed: r.state == MemberState::Removed,
+                learns: matches!(r.state, MemberState::Learner | MemberState::Ready),
             })
         })
         .collect()

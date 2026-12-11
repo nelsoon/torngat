@@ -286,7 +286,16 @@ What happens then, by itself, within seconds once the node is connected:
 3. The controller adds it to the store's group as a member without a vote: the node receives a copy of the whole
    store, then every change. Its membership is `learner`, then `ready` once it has caught up.
 
-The standby keeps its copy up to date and serves nothing else yet: the API and the nodes still use the controller.
+The standby keeps its copy up to date. It also answers the API, on the same ports as a controller (8443, and 8080
+on the node itself), once the controller that leads gave it a certificate for it. It asks for one as soon as its
+membership is `learner` (within about 5 seconds), so it answers the API a few seconds after it joined. It
+answers `torngat version` itself and sends every other request to the controller that leads (`307`; the client
+follows), or answers `503` with `Retry-After` when it knows of none or does not yet hold the administrator
+keys. It never does the work itself, never takes part in a vote, and runs no control or join endpoint: the nodes
+still use the controllers. Its API certificate is renewed by the controller that leads,
+as its member certificate is. Under a controller of an earlier release it answers no API, and its log says so
+once a minute (`the leader is of an earlier release: this member serves no API until the leader is updated`):
+update the controllers (see [Updates and changes](changes.md#standbys-answer-the-api)).
 
 Taking the role away removes it: the controller takes the member out of the store's group (also when the node is
 off or unreachable), its membership becomes `removed` and stays so, and the node, when it hears of it, stops its copy,
@@ -596,8 +605,9 @@ that leads, at its peer address, port 8443, which does the work (the client foll
 port 8443, or on every address (the default): the controller program (`torngatd controller`) warns at start when `--api-tls` does not take it. Give
 the client the address of every controller, and let the machine you administer from reach port 8443 of each. A
 controller that is being made a voter (`learner` in `torngat member list`) answers the API too, as one that does not
-lead. A controller that has just joined and not yet caught up with the administrator keys answers `503` with
-`Retry-After`, to any client that presents a certificate; the client tries its next address. During
+lead. A [standby](#standby-controllers) answers it too, in the same way, so it may be in the client's list. A
+controller or standby that has just joined and not yet caught up with the administrator keys answers `503` with
+`Retry-After`, to any client that presents a certificate. The client then tries its next address. During
 an election no controller leads for a moment: the API answers `503` with `Retry-After`, and the client tries its
 next address, then the list once more. An SSH tunnel to a controller's loopback listener works on the leader only.
 
