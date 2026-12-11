@@ -20,7 +20,8 @@ use torngat_hostupdate::{RootHash, Slot};
 use uuid::{Uuid, uuid};
 
 use super::{
-    BootFile, Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, slot_parts, temp_name,
+    BootFile, Booted, Disk, DiskError, PartInfo, Source, StopPoint, TEMP_PREFIX, slot_parts,
+    temp_name,
 };
 
 const ESP: Uuid = uuid!("c12a7328-f81f-11d2-ba4b-00a0c93ec93b");
@@ -89,6 +90,8 @@ pub struct FileDisk {
     pub boot_free: u64,
     /// Every call, by name, in order.
     pub log: Vec<String>,
+    /// The test stop given to each `install_boot_image` call, in order.
+    pub stops: Vec<Option<StopPoint>>,
 }
 
 /// A dropped disk releases its lock, as a dropped [`SystemDisk`] does, through [`Disk::unlock`].
@@ -201,6 +204,7 @@ impl FileDisk {
             busy: Vec::new(),
             boot_free: 1 << 30,
             log: Vec::new(),
+            stops: Vec::new(),
         }
     }
 
@@ -485,7 +489,13 @@ impl Disk for FileDisk {
             .collect())
     }
 
-    fn install_boot_image(&mut self, name: &str, bytes: &[u8]) -> Result<(), DiskError> {
+    fn install_boot_image(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        stop: Option<StopPoint>,
+    ) -> Result<(), DiskError> {
+        self.stops.push(stop);
         let cut = self.call("install_boot_image")?;
         let esp = self.dir.join("esp");
         if cut && self.faults.cut_empty {

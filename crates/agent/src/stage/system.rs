@@ -30,8 +30,8 @@ use uuid::Uuid;
 
 use super::record::{BOOT_IMAGES, LOCK_PATH, RECORD_PATH};
 use super::{
-    BootFile, Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, TargetError, TargetSource,
-    other, slot_parts, temp_name,
+    BootFile, Booted, Disk, DiskError, PartInfo, STOP_SWITCH, STOP_VARIABLE, Source, StopPoint,
+    TEMP_PREFIX, TargetError, TargetSource, other, slot_parts, temp_name,
 };
 use crate::AgentConfig;
 use crate::host::Target;
@@ -109,7 +109,16 @@ fn sync_dir(dir: &Path) -> Result<(), DiskError> {
 /// loader or the firmware (not by this function) that a power cut interrupts. `stage` and
 /// `cancel` refuse such a state (`check_boot_dir`, by names and sizes) rather than remove either
 /// file.
-fn replace_file(dir: &Path, tmp: &str, name: &str, bytes: &[u8]) -> Result<(), DiskError> {
+///
+/// `at` is called at each [`StopPoint`], in order, once that step is done: a development image's
+/// test stops there ([`halt_at`]); otherwise it does nothing.
+fn replace_file(
+    dir: &Path,
+    tmp: &str,
+    name: &str,
+    bytes: &[u8],
+    at: &mut dyn FnMut(StopPoint),
+) -> Result<(), DiskError> {
     let write = || -> std::io::Result<()> {
         let mut f = OpenOptions::new()
             .write(true)
@@ -125,10 +134,35 @@ fn replace_file(dir: &Path, tmp: &str, name: &str, bytes: &[u8]) -> Result<(), D
         let _ = std::fs::remove_file(dir.join(tmp));
         return Err(DiskError::io(name, &e));
     }
+    at(StopPoint::Rename);
     sync_dir(dir)?;
+    at(StopPoint::Fsync1);
     File::open(dir.join(name))
         .and_then(|f| f.sync_all())
-        .map_err(|e| DiskError::io(name, &e))
+        .map_err(|e| DiskError::io(name, &e))?;
+    at(StopPoint::Fsync2);
+    Ok(())
+}
+
+/// A development image's test stop ([`super::test_stop`]): at `stop`, says so on standard error
+/// and waits for good, so that the test cuts the power with the boot partition exactly as that
+/// step left it. Never returns there; at any other point, or without a stop, does nothing.
+fn halt_at(stop: Option<StopPoint>, point: StopPoint) {
+    if stop != Some(point) {
+        return;
+    }
+    eprintln!(
+        "host-update stage: stopped for a test after {} ({STOP_SWITCH}, {STOP_VARIABLE}={}): cut the power now",
+        match point {
+            StopPoint::Rename => "the boot image's rename",
+            StopPoint::Fsync1 => "the first sync after the boot image's rename",
+            StopPoint::Fsync2 => "the second sync after the boot image's rename",
+        },
+        point.name()
+    );
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
 }
 
 fn remove(dir: &Path, name: &str) -> Result<(), DiskError> {
@@ -402,6 +436,7 @@ impl Disk for SystemDisk {
             certificate: read_capped(CERTIFICATE, MAX_CERTIFICATE_SIZE)?,
             boot_id: crate::host::boot_id(Path::new("/"))
                 .ok_or_else(|| DiskError("cannot read this boot's id".into()))?,
+            test_stop: StopPoint::asked(&cmdline, std::env::var(STOP_VARIABLE).ok().as_deref())?,
         })
     }
 
@@ -451,7 +486,13 @@ impl Disk for SystemDisk {
 
     fn write_record(&mut self, bytes: &[u8]) -> Result<(), DiskError> {
         let (dir, name) = Self::record_parts()?;
-        replace_file(&dir, &format!("{TEMP_PREFIX}{name}"), &name, bytes)
+        replace_file(
+            &dir,
+            &format!("{TEMP_PREFIX}{name}"),
+            &name,
+            bytes,
+            &mut |_| {},
+        )
     }
 
     fn clear_record(&mut self) -> Result<(), DiskError> {
@@ -477,10 +518,17 @@ impl Disk for SystemDisk {
             .collect()
     }
 
-    fn install_boot_image(&mut self, name: &str, bytes: &[u8]) -> Result<(), DiskError> {
+    fn install_boot_image(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        stop: Option<StopPoint>,
+    ) -> Result<(), DiskError> {
         plain_name(name)?;
         // Not ending in `.efi`: a half-written file is never a boot entry.
-        replace_file(&Self::dir(), &temp_name(name), name, bytes)
+        replace_file(&Self::dir(), &temp_name(name), name, bytes, &mut |p| {
+            halt_at(stop, p)
+        })
     }
 
     fn remove_boot_image(&mut self, name: &str) -> Result<(), DiskError> {
@@ -595,7 +643,10 @@ fn target_error(e: crate::AgentError) -> TargetError {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::panic, clippy::unwrap_used)]
-    use super::{SystemDisk, TargetError, replace_file, target_error, trailing_number, try_lock};
+    use super::{
+        StopPoint, SystemDisk, TargetError, halt_at, replace_file, target_error, trailing_number,
+        try_lock,
+    };
     use crate::stage::Disk;
 
     #[test]
@@ -648,15 +699,67 @@ mod tests {
     #[test]
     fn a_failed_write_leaves_no_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
-        replace_file(dir.path(), ".stage-x.tmp", "x", b"one").unwrap();
+        replace_file(dir.path(), ".stage-x.tmp", "x", b"one", &mut |_| {}).unwrap();
         assert_eq!(std::fs::read(dir.path().join("x")).unwrap(), b"one");
         assert!(!dir.path().join(".stage-x.tmp").exists());
         // The rename fails (the name is a directory that holds something): the temporary file is
         // removed again, and what was there is as it was.
         std::fs::create_dir(dir.path().join("y")).unwrap();
         std::fs::write(dir.path().join("y/keep"), b"k").unwrap();
-        assert!(replace_file(dir.path(), ".stage-y.tmp", "y", b"two").is_err());
+        assert!(replace_file(dir.path(), ".stage-y.tmp", "y", b"two", &mut |_| {}).is_err());
         assert!(!dir.path().join(".stage-y.tmp").exists());
         assert!(dir.path().join("y/keep").exists());
+    }
+
+    /// The test stops of `host-update.sh` scenario 12 are where it says they are: the first right
+    /// after the rename (the final name there, the temporary one gone), then one after each of the
+    /// two syncs, in that order; none when the write fails.
+    #[test]
+    fn the_test_stops_follow_the_rename_and_each_sync_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seen = Vec::new();
+        replace_file(dir.path(), ".stage-x.tmp", "x", b"one", &mut |p| {
+            let final_name = std::fs::read(dir.path().join("x")).ok();
+            let temp = dir.path().join(".stage-x.tmp").exists();
+            seen.push((p, final_name, temp));
+        })
+        .unwrap();
+        let after = |p| (p, Some(b"one".to_vec()), false);
+        assert_eq!(
+            seen,
+            [
+                after(StopPoint::Rename),
+                after(StopPoint::Fsync1),
+                after(StopPoint::Fsync2)
+            ]
+        );
+
+        std::fs::create_dir(dir.path().join("y")).unwrap();
+        std::fs::write(dir.path().join("y/keep"), b"k").unwrap();
+        let mut seen = Vec::new();
+        assert!(
+            replace_file(dir.path(), ".stage-y.tmp", "y", b"two", &mut |p| seen
+                .push(p))
+            .is_err()
+        );
+        assert!(seen.is_empty(), "{seen:?}");
+    }
+
+    /// A stop waits for good at its own point and passes every other one.
+    #[test]
+    fn a_test_stop_halts_only_at_its_point() {
+        for stop in [None, Some(StopPoint::Fsync1), Some(StopPoint::Fsync2)] {
+            halt_at(stop, StopPoint::Rename);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            halt_at(Some(StopPoint::Fsync1), StopPoint::Fsync1);
+            let _ = tx.send(());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_millis(300)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "returned from its own point"
+        );
     }
 }

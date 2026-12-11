@@ -46,6 +46,7 @@ fn booted(running: &str) -> Booted {
         pcr_public_key: PCR.to_vec(),
         certificate: IMAGE_CRT.to_vec(),
         boot_id: BOOT.into(),
+        test_stop: None,
     }
 }
 
@@ -1119,6 +1120,58 @@ async fn an_unknown_record_format_is_refused() {
         "{r:?}"
     );
     untouched(&d, &before);
+}
+
+/// The test stop of `host-update.sh` scenario 12 is asked only while the running kernel's command
+/// line has the switch, as a whole word; then the variable names the point, and a name that is no
+/// point is refused rather than ignored.
+#[test]
+fn a_test_stop_is_asked_only_with_the_switch_on_the_command_line() {
+    let on = format!("root=/dev/mapper/root {STOP_SWITCH} panic=30");
+    let asked = |line: &str, name| StopPoint::asked(line.as_bytes(), name).unwrap();
+    for p in [StopPoint::Rename, StopPoint::Fsync1, StopPoint::Fsync2] {
+        assert_eq!(asked(&on, Some(p.name())), Some(p));
+        assert_eq!(asked(&format!("{STOP_SWITCH}\n"), Some(p.name())), Some(p));
+    }
+    assert_eq!(asked(&on, None), None);
+    for off in [
+        "root=/dev/mapper/root panic=30",
+        "root=/dev/mapper/root torngat.test.stage-stop=1",
+        "root=/dev/mapper/root rd.torngat.test.stage-stop",
+        "root=/dev/mapper/root torngat.test.stage-stopx",
+    ] {
+        assert_eq!(asked(off, Some("rename")), None, "{off}");
+    }
+    for bad in ["", "RENAME", "fsync3", "rename "] {
+        assert!(
+            StopPoint::asked(on.as_bytes(), Some(bad)).is_err(),
+            "{bad:?}"
+        );
+    }
+}
+
+/// A release image never stops for a test: the stop asked for is dropped unless the node's own
+/// image certificate is a development one, and a whole `stage` runs on the release fixtures with
+/// a stop asked.
+#[tokio::test]
+async fn a_release_image_never_stops_for_a_test() {
+    let release = ImageCertificate::from_pem(IMAGE_CRT).unwrap();
+    let dev = ImageCertificate::from_pem(include_bytes!(
+        "../../../hostupdate/tests/vectors-add-only/l1-dev.crt"
+    ))
+    .unwrap();
+    for p in [StopPoint::Rename, StopPoint::Fsync1, StopPoint::Fsync2] {
+        assert_eq!(test_stop(Some(p), &release), None);
+        assert_eq!(test_stop(Some(p), &dev), Some(p));
+    }
+    assert_eq!(test_stop(None, &dev), None);
+
+    let w = World::new(Scenario::ReplacesOlder);
+    let mut d = w.disk(RUNNING);
+    d.booted.test_stop = Some(StopPoint::Rename);
+    let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+    assert!(matches!(r, Ok(Outcome::Staged(s)) if s == v(NEW)), "{r:?}");
+    assert_eq!(d.stops, [None]);
 }
 
 #[test]

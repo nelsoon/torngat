@@ -15,7 +15,8 @@
 #   --authorized-keys FILE  SSH public keys allowed to log in as root
 #   --zfs                   compile the ZFS kernel modules and include ZFS (see README.md: do not give
 #                           such an image to others without legal advice)
-#   --dev                   root autologin on the console (lab images only)
+#   --dev                   root autologin on the console, and the test switch torngat.test.stage-stop
+#                           on the signed command line (lab images only)
 #   --keys DIR              where the signing keys are (default: keys/ next to this script)
 #   --check-keys            only pick and check the signing keys (creating development pairs as a
 #                           --dev build would), then stop; needs neither root nor --torngatd
@@ -247,7 +248,12 @@ args=(--image-version="$version" --environment="TORNGAT_RELEASE_NAME=$release_na
   --verity-key="$key" --verity-certificate="$cert"
   --sign-expected-pcr-key="$pcr_key" --sign-expected-pcr-certificate="$pcr_cert"
   --initrd="$extra.initrd/initrd")
-[ -n "$dev" ] && args+=(--autologin=yes)
+# The switch that lets a test stop `torngatd host-update stage` at a point of the boot image's install
+# (test/host-update.sh scenario 12; the point is named per run). Appended to mkosi.conf's command line;
+# a release build refuses any torngat.test. word (check-cmdline.sh) and the code honours it only under
+# a development certificate. Checked on each UKI below.
+stage_stop=torngat.test.stage-stop
+[ -n "$dev" ] && args+=(--autologin=yes --kernel-command-line="$stage_stop")
 cd "$here"
 if [ -n "$zfs" ]; then
   # Compiled as a normal user: see zfs/mkosi.conf.
@@ -321,6 +327,7 @@ for f in "${ukis[@]}"; do
   "$here/check-cmdline.sh" "$mode" "${f##*/}" <"$extra/cmdline"
   cmdline=" $(tr -d '\0' <"$extra/cmdline") "
   [[ $cmdline =~ \ usrhash=([0-9a-f]{64})\  ]] || die "no usrhash= in the command line of ${f##*/}"
+  [ -z "$dev" ] || [[ $cmdline == *" $stage_stop "* ]] || die "no $stage_stop in the command line of ${f##*/} (a --dev build)"
   [ -z "${usrhash:-}" ] || [ "$usrhash" = "${BASH_REMATCH[1]}" ] || die "the UKIs are for different /usr"
   usrhash=${BASH_REMATCH[1]}
   # A policy for a later phase would let a substituted root unseal the disk key.

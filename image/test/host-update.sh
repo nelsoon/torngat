@@ -37,11 +37,14 @@
 #              versions, torngat-platform_R.raw ... (at least the merged one and the next)
 #   VM_RESET   a command that resets the machine as a power cut would (a hard reset, not a shutdown),
 #              for scenario 5 only. The machine must come back by itself.
-#   STRACE     scenario 12 only: the command that runs strace on the node, the way the lab provided it (the
-#              script installs nothing): the binary's path, or `env VAR=VALUE /path/strace` when it needs
-#              a library path. Debian's strace was copied to the node with its libraries into a directory
-#              of its own and run from there (`env LD_LIBRARY_PATH=/root/tools /root/tools/strace`). Unset:
-#              scenario 12 prints a CHECK "NOT RUN" and does not pass.
+#              Scenario 12 needs no variable to stop `stage`: the node stops it itself. On a --dev image
+#              (build.sh --dev puts torngat.test.stage-stop on the signed command line, and the image
+#              certificate is a development one) `stage` run with TORNGAT_TEST_STAGE_STOP=rename,
+#              fsync1 or fsync2 prints a line saying where it stopped and waits there for good
+#              (crates/agent/src/stage). No debugger is used: the node hardening of #144 refuses
+#              ptrace to root too. On
+#              a node whose command line has no switch (a release image), scenario 12 prints a CHECK
+#              "NOT RUN" and does not pass.
 #   VM_KILL_AND_COPY  scenario 12 only, instead of VM_RESET: a command that kills the VM at once (no
 #              shutdown), copies the boot partition raw from the VM's disk before anything boots again,
 #              prints the path of the copy on its last line and starts the VM again (it must come back by
@@ -1180,15 +1183,6 @@ esp_healthy() { # WHAT
   fi
   ok "$1: the boot partition is mounted ($opts) and dmesg holds no FAT-fs error"
 }
-# The strace line numbers of the stage's trace: "SYSCALL N F A": the boot image's rename is the Nth call of
-# SYSCALL (rename, renameat or renameat2), F fsyncs come before it, A after it.
-trace_points() { # FILE
-  awk -v tmp="/.stage-torngat_$W+1.efi.tmp\"" -v fin="/torngat_$W+1.efi\")" '
-    /^fsync\(/ { if (seen) a++; else f++; next }
-    /^rename(at2?)?\(/ { name = $0; sub(/\(.*/, "", name); c[name]++
-      if (!seen && index($0, tmp) && index($0, fin)) { seen = 1; sn = name; sc = c[name] } }
-    END { if (seen) print sn, sc, f + 0, a + 0 }' "$1"
-}
 # S12_PROBE: with F fillers, one whole `stage` (no cut): are the temporary and the final name where
 # filler_counts said (entries of the directory), read back from the device? This checks the model.
 probe12() { # F
@@ -1208,25 +1202,24 @@ probe12() { # F
   drop_fillers
 }
 cut_points=
-# One cut: $W staged under strace, stopped by SIGSTOP at the injected point, the machine cut, the checks.
-cut12() { # NAME SYSCALL WHEN WANT-FSYNCS-AFTER-RENAME FILLERS
-  local name=$1 pid res old raw state list v out tr pts
+# One cut: $W staged with the node's own test stop at POINT (rename: right after the boot image's
+# rename; fsync1, fsync2: after the first and the second sync after it), the machine cut, the checks.
+cut12() { # NAME POINT FILLERS
+  local name=$1 pid res old raw state list v out tr
   [ "$(running)" = "$V" ] || { cuts_skipped=$((cuts_skipped + 1)); note "$name: SKIPPED, the node runs $(running), not $V (an earlier cut left it on the new version)"; return 1; }
   guest "torngatd host-update cancel" >/dev/null 2>&1 || true
   drop_fillers
-  make_fillers "$5"
+  make_fillers "$3"
   old=$(boot_id)
-  pid=$(guest "rm -f /root/trace.lab /root/stage.out; nohup $STRACE --seccomp-bpf -qq -e trace=fsync,rename,renameat,renameat2 -e inject=$2:signal=SIGSTOP:when=$3 -o /root/trace.lab torngatd host-update stage /root/update-$W >/root/stage.out 2>&1 </dev/null & echo \$!")
+  pid=$(guest "rm -f /root/stage.out; TORNGAT_TEST_STAGE_STOP=$2 nohup torngatd host-update stage /root/update-$W >/root/stage.out 2>&1 </dev/null & echo \$!")
   [ -n "$pid" ] || fail "$name: stage did not start"
-  res=$(guest "for i in \$(seq 3000); do grep -q 'stopped by SIGSTOP' /root/trace.lab 2>/dev/null && { echo stopped; exit 0; }; kill -0 $pid 2>/dev/null || { echo ended; exit 0; }; sleep 0.1; done; echo timeout")
-  [ "$res" = stopped ] || fail "$name: the stage did not stop at $2 number $3 ($res); its output: $(guest tail -2 /root/stage.out | xargs)"
-  tr=$(mktemp -p "$scratch")
-  guest "cat /root/trace.lab" >"$tr"
-  pts=$(trace_points "$tr")
-  rm -f "$tr"
-  read -r _ _ _ res <<<"$pts"
-  [ "${res:-x}" = "$4" ] || fail "$name: the stop is not at the planned place: $res fsyncs after the boot image's rename, not $4 ($pts)"
-  note "$name: stopped with $4 fsyncs done after the boot image's rename; boot partition (page cache): $(guest "ls /efi/EFI >/dev/null; ls -laA --time-style=+ $esp | tail -n +4" | xargs)"
+  res=$(guest "for i in \$(seq 3000); do grep -q 'stopped for a test after' /root/stage.out 2>/dev/null && { echo stopped; exit 0; }; kill -0 $pid 2>/dev/null || { echo ended; exit 0; }; sleep 0.1; done; echo timeout")
+  [ "$res" = stopped ] || fail "$name: the stage did not stop at $2 ($res); its output: $(guest tail -2 /root/stage.out | xargs)"
+  # The stop is at the planned place: the stage names the point it stopped at, and waits there.
+  res=$(guest "grep -o 'TORNGAT_TEST_STAGE_STOP=[a-z0-9]*' /root/stage.out" | xargs)
+  [ "$res" = "TORNGAT_TEST_STAGE_STOP=$2" ] || fail "$name: the stop is not at the planned place: the stage says '$res', not $2"
+  guest "kill -0 $pid" || fail "$name: the stage did not wait at its stop: $(guest tail -2 /root/stage.out | xargs)"
+  note "$name: stopped at $2 ($(guest "grep -o 'after [^(]*' /root/stage.out" | xargs)); boot partition (page cache): $(guest "ls /efi/EFI >/dev/null; ls -laA --time-style=+ $esp | tail -n +4" | xargs)"
   # The cut.
   if [ -n "${VM_KILL_AND_COPY:-}" ]; then
     out=$(sh -c "$VM_KILL_AND_COPY") || fail "VM_KILL_AND_COPY failed"
@@ -1276,36 +1269,30 @@ cut12() { # NAME SYSCALL WHEN WANT-FSYNCS-AFTER-RENAME FILLERS
   drop_fillers
 }
 scenario_12() {
-  echo "== 12. a power cut between the boot image's rename and its syncs: never two names sharing data (needs STRACE, VM_RESET or VM_KILL_AND_COPY)"
-  if [ -z "${STRACE:-}" ]; then
-    check "12: NOT RUN: STRACE is not set (the command of a strace on the node, see the header): this scenario cannot pass without it"
+  echo "== 12. a power cut between the boot image's rename and its syncs: never two names sharing data (needs a --dev image, VM_RESET or VM_KILL_AND_COPY)"
+  if ! guest "tr ' ' '\n' </proc/cmdline | grep -qxF torngat.test.stage-stop"; then
+    check "12: NOT RUN: the node's command line has no torngat.test.stage-stop (a --dev image has it, see the header): this scenario cannot pass without it"
     return 0
   fi
   [ -n "${VM_KILL_AND_COPY:-}" ] || [ -n "${VM_RESET:-}" ] || fail "12: set VM_RESET (or VM_KILL_AND_COPY) to a command that cuts the power of the machine"
   need_running "$V" 12
   settle
-  guest "$STRACE -V" >/dev/null 2>&1 || fail "12: cannot run '$STRACE' on the node"
   scratch=$(mktemp -d)
   upload "$W"; target "$W"
   cuts_hit=0
   cuts_skipped=0
   cut_states=
-  local out p tracef pts sys cnt before after fill space need
-  # Traced runs without injection: where the boot image's rename is among the stage's calls. The first one
-  # finds the other slot as it was (it may hold an older version, whose removal takes calls of its own) and
-  # leaves it empty by its cancel, as every cut starts; the second is the one counted.
-  tracef="$scratch/trace0"
+  local p fill space need
+  # Two whole runs, each cancelled, as the traced runs before them were: the first finds the other slot as
+  # it was (it may hold an older version) and leaves it empty, as every cut starts. That the stops come in
+  # the order this scenario tests (the rename, then two syncs) is the code's, tested without a machine
+  # (crates/agent/src/stage/system.rs, the_test_stops_follow_the_rename_and_each_sync_after_it); each cut
+  # checks that the stage stopped at the point it was given.
   for _ in 1 2; do
-    guest "rm -f /root/trace.lab; $STRACE --seccomp-bpf -qq -e trace=fsync,rename,renameat,renameat2 -o /root/trace.lab torngatd host-update stage /root/update-$W >/root/stage.out 2>&1" ||
-      fail "12: the traced stage failed: $(guest cat /root/stage.out | tail -2 | xargs)"
-    guest "cat /root/trace.lab" >"$tracef"
+    guest "torngatd host-update stage /root/update-$W >/root/stage.out 2>&1" ||
+      fail "12: the whole stage failed: $(guest cat /root/stage.out | tail -2 | xargs)"
     guest "torngatd host-update cancel" >/dev/null 2>&1 || true
   done
-  pts=$(trace_points "$tracef")
-  [ -n "$pts" ] || fail "12: the trace holds no rename of .stage-torngat_$W+1.efi.tmp to torngat_$W+1.efi (the stage's calls are traced on its main thread only): $(head -c 600 "$tracef" | xargs)"
-  read -r sys cnt before after <<<"$pts"
-  [ "$after" -ge 2 ] || fail "12: fewer than two fsyncs after the boot image's rename ($after): the order this scenario tests is not there"
-  note "12: the boot image's rename is $sys number $cnt; $before fsyncs come before it, $after after it"
   local points="${S12_POINTS:-rename fsync1 fsync2}" fills= i idx
   filler_counts
   idx=($FILLS)
@@ -1321,15 +1308,13 @@ scenario_12() {
   need=$(($(stat -c %s "$BUNDLES/$W"/*.efi) / 1048576 * 2 + 32))
   for p in $points; do
     case $p in
-      rename) set -- "$sys" "$cnt" 0 ;;
-      fsync1) set -- fsync "$((before + 1))" 1 ;;
-      fsync2) set -- fsync "$((before + 2))" 2 ;;
+      rename | fsync1 | fsync2) ;;
       *) fail "12: S12_POINTS names '$p': rename, fsync1 or fsync2" ;;
     esac
     for fill in $fills; do
       space=$(guest "ls /efi/EFI >/dev/null; df -m --output=avail /efi | tail -1" | xargs)
       [ "$space" -ge "$need" ] || fail "12: only $space MiB are free on the boot partition (a cut can leave a boot image's clusters lost): restore the node's disk and run the rest with S12_POINTS (the points not yet run)"
-      cut12 "12.$p.$fill fillers" "$1" "$2" "$3" "$fill" || break 2
+      cut12 "12.$p.$fill fillers" "$p" "$fill" || break 2
     done
   done
   scratch_rm
@@ -1537,7 +1522,7 @@ case ${1:-all} in
 11 the second update of a node as installed: no file names R, every boot image's usrhash matches its
    slot's PARTUUIDs and labels, cancel leaves V's entry (R running from slot A, or V after scenario 1)
 12 a power cut between the boot image's rename and its two syncs, at four directory fillings: never two
-   names sharing data (V from B; needs STRACE and VM_RESET or VM_KILL_AND_COPY)
+   names sharing data (V from B; needs a --dev image and VM_RESET or VM_KILL_AND_COPY)
 13 a platform extension update with a running instance: it keeps its hypervisor process, torngatd
    restarts; an older extension is refused (the merged extension R or V; needs INSTANCE, EXTENSIONS)
 14 an OS update through the reboot path with a running instance: the shutdown stops it cleanly, the
