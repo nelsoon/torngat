@@ -9,12 +9,17 @@
 //! - [`Current`] answers whether this controller was current lately ([`Lead`]). The leader's half:
 //!   a quorum confirmed it as the leader less than `confirmed_for` ago (3 s); not confirmed for
 //!   `grace` (10 s), or known not to lead, it has lost. The half for a member that does not lead
-//!   (a read index of the leader applied lately) comes with the local reads that need it.
+//!   ([`Follow`]): it applied a read index of the leader asked less than `confirmed_for` ago;
+//!   none for `grace`, it has lost. [`follow_leader`] records it, a read index each second
+//!   ([`FOLLOW_EVERY`]), taken through [`ReadIndexed`] (the peer transport gives it: this crate
+//!   does not depend on it).
 //!
 //! Lives here, under the crates that route (`torngat_controller` for nodes, `torngat_apiserver`
 //! for the API), because neither of those depends on the other.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -153,8 +158,9 @@ pub const CONFIRMED_FOR: Duration = Duration::from_secs(3);
 /// Eight times the longest election timeout.
 pub const CONFIRM_GRACE: Duration = Duration::from_secs(10);
 
-/// Whether this controller is current, as the leader: shared by whoever confirms it (the node
-/// index's task) and whoever asks.
+/// Whether this controller is current: as the leader ([`Lead`]), shared by whoever confirms it
+/// (the node index's task) and whoever asks; and as a member that does not lead ([`Follow`]),
+/// recorded by [`follow_leader`].
 #[derive(Clone)]
 pub struct Current(Arc<CurrentState>);
 
@@ -172,12 +178,80 @@ struct Confirmation {
     at: Option<Instant>,
     /// The last confirmation said definitely that it does not lead.
     lost: bool,
+    /// When the read index of the leader this replica last applied was asked: taken before the
+    /// request left, so the copy holds every write acknowledged before then.
+    followed: Option<Instant>,
+}
+
+/// What a member that does not lead may do from its own copy, from the last read index of the
+/// leader it applied ([`Current::follow`]). Apart from [`Lead`]: the leader's half and this one
+/// are recorded by different tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Follow {
+    /// A read index of the leader applied, asked less than `confirmed_for` ago: the copy holds
+    /// every write acknowledged up to then, and may serve.
+    Fresh,
+    /// Older, within `grace`: it serves nothing from its copy without a new read index.
+    Behind,
+    /// None for `grace`, or never: what it holds from the leader (a stream, 7d) ends.
+    Lost,
+}
+
+/// How often [`follow_leader`] asks the leader for a read index.
+pub const FOLLOW_EVERY: Duration = Duration::from_secs(1);
+
+/// Why a read index was not applied ([`ReadIndexed::apply_read_index`]): for the log only.
+pub type ReadIndexError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Applies a read index of the leader on this replica: asks the leader for one after the call
+/// began, and waits until this replica has applied it, by `deadline`. The peer transport gives it
+/// (`torngat_peer::read::ReadIndexClient`, under its rules for an index that crosses between
+/// members); tests give their own.
+pub trait ReadIndexed: Send + Sync + 'static {
+    fn apply_read_index(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ReadIndexError>> + Send + '_>>;
+}
+
+/// Records the follower half of `current` while it runs: every `every`, unless this replica takes
+/// itself for the leader (whose half the leader's confirmations record), a read index of the
+/// leader from `source`, bounded by `current`'s `confirmed_for` (one that took longer could not
+/// make the copy fresh). Each change of [`Follow`] is logged once. Runs until dropped.
+pub async fn follow_leader(current: Current, source: Arc<dyn ReadIndexed>, every: Duration) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut was = current.follow();
+    loop {
+        tick.tick().await;
+        if current.0.store.believes_leader() {
+            continue;
+        }
+        let at = Instant::now();
+        let deadline = tokio::time::Instant::now() + current.0.confirmed_for;
+        let outcome = source.apply_read_index(deadline).await;
+        if outcome.is_ok() {
+            current.record_read_index(at);
+        }
+        let now = current.follow();
+        if now != was {
+            match (now, outcome) {
+                (Follow::Fresh, _) => tracing::info!("this member's copy follows the leader again"),
+                (_, Err(e)) => tracing::warn!(error = %e, state = ?now,
+                    "this member's copy does not follow the leader now: nothing is served from it"),
+                (_, Ok(())) => tracing::warn!(state = ?now,
+                    "this member's copy does not follow the leader now: nothing is served from it"),
+            }
+            was = now;
+        }
+    }
 }
 
 impl std::fmt::Debug for Current {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Current")
             .field("lead", &self.lead())
+            .field("follow", &self.follow())
             .finish_non_exhaustive()
     }
 }
@@ -242,6 +316,22 @@ impl Current {
             Err(_) => {}
         }
         (before, self.lead_of(&held))
+    }
+
+    /// What this member may do from its own copy now, as a member that does not lead.
+    pub fn follow(&self) -> Follow {
+        match self.held().followed.map(|t| t.elapsed()) {
+            Some(age) if age < self.0.confirmed_for => Follow::Fresh,
+            Some(age) if age < self.0.grace => Follow::Behind,
+            _ => Follow::Lost,
+        }
+    }
+
+    /// Records a read index of the leader applied, asked at `at`. The latest start is kept: one
+    /// that ends after a later one does not age it.
+    pub fn record_read_index(&self, at: Instant) {
+        let mut held = self.held();
+        held.followed = Some(held.followed.map_or(at, |t| t.max(at)));
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, Confirmation> {
@@ -418,6 +508,125 @@ mod tests {
         assert_eq!(current.lead(), Lead::Serving);
         current.record(old, &Ok(()));
         assert_eq!(current.lead(), Lead::Serving, "still the newer start");
+        store.shutdown().await.unwrap();
+    }
+
+    /// A store of one replica that knows no leader (not initialized): a member that does not lead.
+    async fn no_leader(dir: &std::path::Path) -> Store {
+        let net = TestNet::default();
+        Store::open(dir, 1, torngat_store::default_config(), net.factory(1))
+            .await
+            .unwrap()
+    }
+
+    /// A read index of the leader that applies or fails as told, counting the requests.
+    #[derive(Default)]
+    struct Source {
+        fail: std::sync::atomic::AtomicBool,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ReadIndexed for Source {
+        fn apply_read_index(
+            &self,
+            _deadline: tokio::time::Instant,
+        ) -> Pin<Box<dyn Future<Output = Result<(), ReadIndexError>> + Send + '_>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.asked.fetch_add(1, SeqCst);
+            let fail = self.fail.load(SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err("no leader".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    /// The follower half (3.2 of the spec): fresh while a read index of the leader was applied,
+    /// asked less than the bound ago; behind after it; lost after the grace, or never recorded. A
+    /// read index recorded late does not age a newer one. Apart from the leader's half.
+    #[tokio::test]
+    async fn a_member_follows_while_it_applied_a_read_index_lately() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = no_leader(dir.path()).await;
+        let current = Current::with_bounds(
+            store.clone(),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+        );
+        assert_eq!(current.follow(), Follow::Lost, "never recorded");
+        current.record_read_index(Instant::now());
+        assert_eq!(current.follow(), Follow::Fresh);
+        assert_eq!(current.lead(), Lead::Lost, "the leader's half is apart");
+        let old = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        current.record_read_index(old);
+        assert_eq!(current.follow(), Follow::Fresh, "still the newer start");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(current.follow(), Follow::Behind);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(current.follow(), Follow::Lost);
+        current.record_read_index(Instant::now());
+        assert_eq!(current.follow(), Follow::Fresh);
+        store.shutdown().await.unwrap();
+    }
+
+    /// The recorder (Q40 a, Q91 a): on a member that does not lead it asks for a read index at
+    /// each tick and records the ones applied, so the copy stays fresh; once they fail, it goes
+    /// behind, then lost; applied again, fresh again.
+    #[tokio::test]
+    async fn the_recorder_keeps_a_member_fresh_while_read_indexes_apply() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let store = no_leader(dir.path()).await;
+        let current = Current::with_bounds(
+            store.clone(),
+            Duration::from_millis(300),
+            Duration::from_millis(600),
+        );
+        let source = Arc::new(Source::default());
+        let task = tokio::spawn(follow_leader(
+            current.clone(),
+            source.clone(),
+            Duration::from_millis(50),
+        ));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(current.follow(), Follow::Fresh, "kept fresh past the bound");
+        assert!(
+            source.asked.load(SeqCst) >= 5,
+            "{}",
+            source.asked.load(SeqCst)
+        );
+        source.fail.store(true, SeqCst);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(current.follow(), Follow::Behind);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(current.follow(), Follow::Lost);
+        source.fail.store(false, SeqCst);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(current.follow(), Follow::Fresh);
+        task.abort();
+        store.shutdown().await.unwrap();
+    }
+
+    /// A replica that takes itself for the leader asks no read index (its half is the leader's).
+    #[tokio::test]
+    async fn the_leader_asks_itself_no_read_index() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let current = Current::new(store.clone());
+        let source = Arc::new(Source::default());
+        let task = tokio::spawn(follow_leader(
+            current.clone(),
+            source.clone(),
+            Duration::from_millis(20),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(source.asked.load(SeqCst), 0);
+        assert_eq!(current.follow(), Follow::Lost);
+        task.abort();
         store.shutdown().await.unwrap();
     }
 }

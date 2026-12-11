@@ -386,6 +386,38 @@ async fn missing_keys_are_an_error_not_a_refusal() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #144 8d (owner, 8a round 2, point 2): a key that cannot be checked now (the store does not
+/// answer) is `503` with `Retry-After`, as no leader is: nothing was done, so the client may send
+/// the request again, there or elsewhere. A caller without a key is still refused `401`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_cannot_be_checked_now_is_a_503_with_retry_after() {
+    let e = env().await;
+    e.store.shutdown().await.unwrap();
+    for (method, uri) in [("GET", BASE), ("POST", BASE), ("GET", "/v1/version")] {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .extension(testing::admin())
+            .body(Body::empty())
+            .unwrap();
+        let resp = e.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{method} {uri}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .map(|v| v.to_str().unwrap()),
+            Some("1"),
+            "{method} {uri}"
+        );
+    }
+    let (s, _) = call_as(&e.app, "GET", BASE, None, ClientKey(None)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
 /// A flood of requests with a key the store does not hold costs the store at most one read per
 /// second (the list they are refused from is at most a second old), and none of them is let in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

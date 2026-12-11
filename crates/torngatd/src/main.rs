@@ -2324,6 +2324,23 @@ async fn linearized(
         .await
 }
 
+/// Records the follower half of `current` for the member of `wired`, a read index of the leader
+/// each second while it does not lead ([`torngat_members::leader::follow_leader`] with the peer
+/// transport's read index): on a voter from its services' start, on a member without the
+/// controller's services with its API. Runs until dropped.
+pub(crate) fn follow_leader(
+    wired: &torngat_peer::Wired,
+    current: torngat_members::leader::Current,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let source =
+        torngat_peer::read::ReadIndexClient::new(wired.dialer.clone(), wired.store.clone());
+    torngat_members::leader::follow_leader(
+        current,
+        Arc::new(source),
+        torngat_members::leader::FOLLOW_EVERY,
+    )
+}
+
 /// Reads `key` on this replica behind the leader's read index ([`linearized`]).
 async fn read_now(
     wired: &torngat_peer::Wired,
@@ -2703,6 +2720,9 @@ async fn start_services(
         wired.dialer.protocol().clone(),
         member::LEVEL_EVERY,
     ));
+    // While it does not lead: a read index of the leader each second, for the follower half of
+    // `Current` (#144 8d, Q91 a).
+    tokio::spawn(follow_leader(wired, ctl.current.clone()));
     let members = tokio::spawn(torngat_controller::membership::run(
         store.clone(),
         Duration::from_secs(1),
@@ -4286,6 +4306,37 @@ mod tests {
         let services = program.find("if m.services \u{7b}").unwrap();
         let to_controller = program.find("run_controller(").unwrap();
         assert!(services < to_controller);
+    }
+
+    /// #144 8d, Q91 a: the follower half of `Current` is recorded on every member that does not
+    /// lead: a voter from its services' start, for the `Current` its API and node index share; a
+    /// member without the services with its API, for its API's `Current`, stopped with it. A scan
+    /// of the source, not a proof (the recorder itself: `torngat_members::leader`'s tests and
+    /// `torngat_peer`'s `a_follower_is_fresh_only_while_it_applies_the_leaders_read_index`).
+    #[test]
+    fn every_member_that_does_not_lead_records_its_follower_half() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text = std::fs::read_to_string(src.join("main.rs")).unwrap();
+        let code = code_of(&text);
+        let services = item(code, "\nasync fn start_services(");
+        assert!(services.contains("tokio::spawn(follow_leader(wired, ctl.current.clone()));"));
+        assert!(services.contains("current: ctl.current.clone(),"));
+        let helper = item(code, "\npub(crate) fn follow_leader(");
+        assert!(helper.contains("torngat_peer::read::ReadIndexClient::new("));
+        assert!(helper.contains("torngat_members::leader::FOLLOW_EVERY"));
+        let text = std::fs::read_to_string(src.join("standby_api.rs")).unwrap();
+        let standby = code_of(&text);
+        assert!(
+            standby.contains("let follow = crate::follow_leader(&wired, state.current.clone());")
+        );
+        assert!(standby.contains("tokio::join!(certs.run(), serve(at, state, rx), follow);"));
+        // Nowhere else: one recorder per member.
+        let calls = |c: &str| c.matches("follow_leader(").count();
+        assert_eq!(
+            (calls(code), calls(standby)),
+            (3, 1),
+            "defined, called twice"
+        );
     }
 
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk its

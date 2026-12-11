@@ -37,6 +37,10 @@ pub enum ApiError {
     /// [`ApiError::NoLeader`]. Names no controller.
     #[error("this controller has not caught up with the cluster yet: retry")]
     NotCaughtUp,
+    /// The caller's key could not be checked now (the store, or this replica's copy, did not
+    /// answer): nothing was done, `503` with `Retry-After` as [`ApiError::NoLeader`] (#144 8d).
+    #[error("the caller's key cannot be checked now: retry")]
+    KeyUnchecked,
     /// Details are logged, never returned to the client.
     #[error("internal error")]
     Internal(String),
@@ -52,9 +56,10 @@ impl ApiError {
             ApiError::AlreadyExists(_) => (StatusCode::CONFLICT, "ALREADY_EXISTS"),
             ApiError::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),
             ApiError::FailedPrecondition(_) => (StatusCode::BAD_REQUEST, "FAILED_PRECONDITION"),
-            ApiError::Unavailable | ApiError::NoLeader | ApiError::NotCaughtUp => {
-                (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE")
-            }
+            ApiError::Unavailable
+            | ApiError::NoLeader
+            | ApiError::NotCaughtUp
+            | ApiError::KeyUnchecked => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         }
     }
@@ -111,7 +116,10 @@ impl IntoResponse for ApiError {
             );
         }
         // Nothing was done: the client may send the request elsewhere, or again after a second.
-        if matches!(self, ApiError::NoLeader | ApiError::NotCaughtUp) {
+        if matches!(
+            self,
+            ApiError::NoLeader | ApiError::NotCaughtUp | ApiError::KeyUnchecked
+        ) {
             resp.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from_static(RETRY_AFTER),

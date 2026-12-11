@@ -174,6 +174,9 @@ and join endpoints now run in the controller program, `torngat-controller.servic
   passes it over for a read, but a change answered so is the answer (it cannot be told from a change whose outcome is
   unknown). So while controllers of both versions run, a controller of the previous version first in the client's
   list stops every change: update the controllers first, or put the leader first in the list.
+- A controller that cannot check your key at that moment (its store does not answer) answers `503` with
+  `Retry-After`: nothing was done, and the client tries its next address. The previous version answered `503`
+  without it, which the client took as a change that may have been made.
 - With several controllers, the network API listener must stay on each controller's peer address at port 8443 (or
   every address, the default): the others send the client there. `torngatd run` warns at start otherwise.
 - An SSH tunnel to a controller's loopback listener works to the controller that leads only; `torngat` run on

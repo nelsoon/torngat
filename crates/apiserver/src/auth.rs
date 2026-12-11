@@ -254,9 +254,10 @@ pub async fn require_admin(
         // be checked now (the store does not answer) keeps its place in the caller's count, as a
         // refusal does: a store outage gives no free tries.
         Some(fp) => match key_check_on(state.runs, route, place, &leading) {
-            KeyCheck::Current => state.admin_keys.holds(&state.store, &fp).await?,
-            KeyCheck::ThisCopy => state.admin_keys.held_here(&state.store, &fp).await?,
-        },
+            KeyCheck::Current => state.admin_keys.holds(&state.store, &fp).await,
+            KeyCheck::ThisCopy => state.admin_keys.held_here(&state.store, &fp).await,
+        }
+        .map_err(unchecked)?,
     };
     if !ok {
         // The reservation is kept: it counts the refusal.
@@ -276,6 +277,15 @@ pub async fn require_admin(
             drain(req.into_body());
             Err(ApiError::NoLeader)
         }
+    }
+}
+
+/// A key check that the store, or this replica's copy, could not answer now is said with
+/// `Retry-After` ([`ApiError::KeyUnchecked`]): nothing was done. Any other failure is kept.
+fn unchecked(e: ApiError) -> ApiError {
+    match e {
+        ApiError::Unavailable => ApiError::KeyUnchecked,
+        e => e,
     }
 }
 

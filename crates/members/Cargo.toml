@@ -13,6 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tokio = { version = "1.35", features = ["time"] }
 tracing = "0.1"
 torngat-api = { path = "../../api" }
 torngat-pki = { path = "../pki" }

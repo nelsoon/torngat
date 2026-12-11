@@ -369,6 +369,42 @@ async fn three_members_elect_replicate_and_hand_over_leadership() {
     c.stop_all().await;
 }
 
+/// #144 8d, the follower half of `Current` over the sockets: a follower's recorder, given this
+/// crate's read index, keeps its copy fresh while the leader answers; once the other two members
+/// stop, no read index is applied and the copy is not fresh past the bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_is_fresh_only_while_it_applies_the_leaders_read_index() {
+    use torngat_members::leader::{Current, Follow, follow_leader};
+    let mut c = Cluster::new();
+    form_three(&mut c).await;
+    let all = stores(&c, &[1, 2, 3]);
+    let refs: Vec<&Store> = all.iter().collect();
+    let leader = leader_of(&refs, None).await;
+    let follower = (1..=3).find(|i| *i != leader).unwrap();
+    let bound = Duration::from_secs(1);
+    let current = Current::with_bounds(c.store(follower).clone(), bound, 3 * bound);
+    let source = Arc::new(ReadIndexClient::new(
+        c.nodes[&follower].dialer.clone(),
+        c.store(follower).clone(),
+    ));
+    let task = tokio::spawn(follow_leader(
+        current.clone(),
+        source,
+        Duration::from_millis(200),
+    ));
+    until("the follower's copy is fresh", || {
+        current.follow() == Follow::Fresh
+    })
+    .await;
+    for id in (1..=3).filter(|i| *i != follower) {
+        c.nodes.get_mut(&id).unwrap().stop().await;
+    }
+    tokio::time::sleep(bound + Duration::from_millis(300)).await;
+    assert_ne!(current.follow(), Follow::Fresh, "no leader answers");
+    task.abort();
+    c.stop_all().await;
+}
+
 /// A standby added as a learner to three voters whose logs were compacted gets a snapshot over
 /// the sockets (from the leader its promotion named), then reads behind the leader's read index
 /// and sees a write acknowledged before; a follower asked for a read index refuses.

@@ -118,6 +118,10 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   service (`crates/peer`, `Cluster.ReadIndex`) asks the leader for a read index
   (`Store::read_index`) and the replica waits until it has applied it (`Store::linearized`,
   openraft's follower read), one read per index.
+  Every member that does not lead also applies a read index of the leader each second and records
+  when it asked (`torngat_members::leader::follow_leader`, the follower half of `Current`): its copy
+  is fresh for 3 s after that, behind until 10 s, then lost. It is the bound on how far behind the
+  leader a copy may be when something is served from it (#144 8d).
   A replica's local state without the leader (`Store::local_view`, with its applied index as the
   revision, and `Store::local_get`; both for the peer transport, the first for its authorization
   (its member list), the second for the stored level, which gives the peer protocol number and the
