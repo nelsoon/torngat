@@ -1,15 +1,24 @@
 //! Revision tokens: how a position in the store is given to clients (#144, owner's decisions Q88 a
 //! and Q96 a).
 //!
-//! A client never sees a store revision (a Raft log index) itself, only a token that carries it
-//! with a format version and the cluster's uid. Clients treat the token as opaque and never decode
-//! it; only this module makes or reads one. An etag is a token in quotes ([`etag`],
-//! [`etag_position`]); a later read parameter (`min_revision`, #144 8d) takes the same token.
+//! No raw store revision (a Raft log index) is part of the API contract: a client is given a token
+//! that carries it with a format version and the cluster's uid. The token is opaque by contract,
+//! not hidden: anyone can decode it and read the position and the uid, and anyone can forge one.
+//! A token carries no authority: the server only compares it with what it stores now, and a
+//! forged one can do no more than a stale one or none. Clients treat it as opaque and never
+//! decode it, so that its format can change; only this module makes or reads one on the server.
+//! An etag is a token in quotes ([`etag`], [`etag_position`]); a later read parameter
+//! (`min_revision`, #144 8d) takes the same token.
 //!
 //! The cluster uid is in it so that a token of another cluster is refused: a restore makes a new
 //! cluster with a new uid (`torngat_store::cluster`), and its store's revisions start again, so a
 //! token from before a restore never names a position of the restored store. The uid is an
-//! identifier, not a credential (docs/SECURITY-NOTES.md, **store**), so it is carried as it is.
+//! identifier, not a credential (docs/SECURITY-NOTES.md, **store**), so it is carried as it is,
+//! and every client, tenants included, sees it. `torngatd recover-store` keeps the uid: see
+//! SECURITY-NOTES, **restore**, for the etags of writes a recovery loses.
+//!
+//! The module is public for the tests of this crate and of `torngatd`, which decode the etags the
+//! API gives; it belongs to the server (AGPL), not to the `api` crate clients build on.
 //!
 //! Format version 1: base64url without padding (RFC 4648 §5) of 25 bytes: the version (1), the
 //! cluster uid (16 bytes), the store revision (8 bytes, big-endian). Every text has one reading
@@ -25,8 +34,10 @@ use torngat_store::{ClusterUid, Versioned};
 
 use crate::ApiError;
 
+/// Format version 1.
+const V1: u8 = 1;
 /// The format version this release writes.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = V1;
 /// Length of a version 1 token, decoded: the version, the uid, the position.
 const V1_LEN: usize = 1 + 16 + 8;
 /// Longer texts are refused before they are decoded: far more than any version needs.
@@ -63,7 +74,7 @@ impl RevisionToken {
         let bytes = URL_SAFE_NO_PAD.decode(text).map_err(|_| Malformed)?;
         match bytes.split_first() {
             // The uid's 16 bytes, then exactly the position's 8.
-            Some((1, rest)) => {
+            Some((&V1, rest)) => {
                 let (uid, position) = rest.split_first_chunk::<16>().ok_or(Malformed)?;
                 Ok(Self {
                     cluster: ClusterUid::from_bytes(*uid),
@@ -248,19 +259,200 @@ mod tests {
         }
     }
 
-    /// No store revision becomes an etag outside this module: an `Etag` is built (`Etag(`) only
-    /// here, in the code of every crate of the workspace (each file's own tests aside). Every
-    /// other etag a server gives is made by [`etag`], from a token.
+    /// Which bytes of `b` are code: not in a comment, a string (raw ones included) or a character
+    /// literal.
+    fn code_mask(b: &[u8]) -> Vec<bool> {
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let mut code = vec![true; b.len()];
+        let mut i = 0;
+        while i < b.len() {
+            let next = b.get(i + 1).copied();
+            let end = match b[i] {
+                b'/' if next == Some(b'/') => b[i..]
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .map_or(b.len(), |p| i + p),
+                b'/' if next == Some(b'*') => {
+                    let (mut j, mut depth) = (i + 2, 1);
+                    while j < b.len() && depth > 0 {
+                        match (b[j], b.get(j + 1).copied()) {
+                            (b'/', Some(b'*')) => (depth, j) = (depth + 1, j + 2),
+                            (b'*', Some(b'/')) => (depth, j) = (depth - 1, j + 2),
+                            _ => j += 1,
+                        }
+                    }
+                    j
+                }
+                b'r' | b'b' if i == 0 || !ident(b[i - 1]) => {
+                    let k = if b[i] == b'b' && next == Some(b'r') {
+                        i + 2
+                    } else {
+                        i + 1
+                    };
+                    let hashes = b[k.min(b.len())..]
+                        .iter()
+                        .take_while(|&&c| c == b'#')
+                        .count();
+                    if (b[i] == b'r' || k == i + 2) && b.get(k + hashes) == Some(&b'"') {
+                        let mut close = vec![b'"'];
+                        close.extend(std::iter::repeat_n(b'#', hashes));
+                        let from = k + hashes + 1;
+                        b[from..]
+                            .windows(close.len())
+                            .position(|w| w == close.as_slice())
+                            .map_or(b.len(), |p| from + p + close.len())
+                    } else {
+                        i + 1
+                    }
+                }
+                b'"' => {
+                    let mut j = i + 1;
+                    while j < b.len() && b[j] != b'"' {
+                        j += if b[j] == b'\\' { 2 } else { 1 };
+                    }
+                    j + 1
+                }
+                b'\'' => {
+                    // A character literal, or a lifetime (left as code).
+                    let len = match next {
+                        Some(b'\\') => b[i + 2..].iter().position(|&c| c == b'\'').map(|p| p + 3),
+                        Some(c) => {
+                            let n = match c {
+                                0..0x80 => 1,
+                                0xe0..0xf0 => 3,
+                                0xf0.. => 4,
+                                _ => 2,
+                            };
+                            (b.get(i + 1 + n) == Some(&b'\'')).then_some(n + 2)
+                        }
+                        None => None,
+                    };
+                    len.map_or(i + 1, |l| i + l)
+                }
+                _ => i + 1,
+            };
+            let end = end.min(b.len());
+            // Only a comment, string or character literal spans more than its first byte.
+            if end > i + 1 {
+                code[i..end].iter_mut().for_each(|c| *c = false);
+            }
+            i = end;
+        }
+        code
+    }
+
+    /// `text` with every `#[cfg(test)] mod` blanked (spaces, its lines kept, so line numbers stay
+    /// true), and the names of the test modules kept in files of their own (`#[cfg(test)] mod x;`).
+    fn without_test_mods(text: &str) -> (String, Vec<String>) {
+        const ATTR: &[u8] = b"#[cfg(test)]";
+        let mut b = text.as_bytes().to_vec();
+        let code = code_mask(&b);
+        let at_code = |i: usize, pat: &[u8], b: &[u8]| code[i] && b[i..].starts_with(pat);
+        let skip_ws = |mut i: usize, b: &[u8]| {
+            while i < b.len() && (b[i].is_ascii_whitespace() || !code[i]) {
+                i += 1;
+            }
+            i
+        };
+        let mut files = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if !at_code(i, ATTR, &b) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut j = skip_ws(i + ATTR.len(), &b);
+            // Other attributes, then a visibility.
+            while at_code(j, b"#[", &b) {
+                j = j + b[j..].iter().position(|&c| c == b']').unwrap() + 1;
+                j = skip_ws(j, &b);
+            }
+            if at_code(j, b"pub", &b) {
+                j += 3;
+                if b[j] == b'(' {
+                    j += b[j..].iter().position(|&c| c == b')').unwrap() + 1;
+                }
+                j = skip_ws(j, &b);
+            }
+            if !at_code(j, b"mod ", &b) {
+                // Another item under the attribute: scanned.
+                i = j.max(i + 1);
+                continue;
+            }
+            j = skip_ws(j + 4, &b);
+            let name_len = b[j..]
+                .iter()
+                .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
+                .count();
+            let name = String::from_utf8(b[j..j + name_len].to_vec()).unwrap();
+            j = skip_ws(j + name_len, &b);
+            let end = match b[j] {
+                b';' => {
+                    files.push(name);
+                    j + 1
+                }
+                b'{' => {
+                    let mut depth = 0usize;
+                    let mut k = j;
+                    loop {
+                        if code[k] {
+                            match b[k] {
+                                b'{' => depth += 1,
+                                b'}' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        k += 1;
+                    }
+                    k + 1
+                }
+                other => panic!("unexpected {:?} after a test mod", char::from(other)),
+            };
+            for c in &mut b[start..end] {
+                if *c != b'\n' {
+                    *c = b' ';
+                }
+            }
+            i = end;
+        }
+        (String::from_utf8(b).unwrap(), files)
+    }
+
+    #[test]
+    fn test_mods_are_blanked_and_the_rest_kept() {
+        let text = "fn a() {}\n#[cfg(test)]\n#[allow(x)]\nmod tests {\n    fn b() { let c = '{'; \
+                    let s = \"}}\"; let r = r#\"}\"#; /* } */ }\n    // }\n}\nfn after() {}\n\
+                    #[cfg(test)]\npub(crate) mod other;\n#[cfg(test)]\nfn helper() {}\n";
+        let (kept, files) = without_test_mods(text);
+        assert_eq!(kept.lines().count(), text.lines().count());
+        assert!(kept.contains("fn a() {}") && kept.contains("fn after() {}"));
+        assert!(kept.contains("fn helper() {}"), "only mods are cut");
+        assert!(!kept.contains("fn b()") && !kept.contains("mod other"));
+        assert_eq!(files, ["other"]);
+    }
+
+    /// No store revision becomes an etag outside this module, and no etag is read outside it: in
+    /// the code of every crate of the workspace (its `#[cfg(test)] mod`s aside, inline or in files
+    /// of their own), an `Etag` is built (`Etag(`, `Etag::from`, `Etag {`) or its text parsed
+    /// (`.0.parse`) only here. Every other etag a server gives is made by [`etag`], from a token.
+    /// Wrapping a client's text unread, `.map(Etag)`, is allowed: it builds nothing from a
+    /// revision, and the codec reads it.
     #[test]
     fn etags_are_made_only_by_the_codec() {
+        const FORBIDDEN: [&str; 4] = ["Etag(", "Etag::from", "Etag {", ".0.parse"];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let this = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/revision.rs");
         let mut dirs = vec![root.join("api/src")];
         for entry in std::fs::read_dir(root.join("crates")).unwrap() {
             dirs.push(entry.unwrap().path().join("src"));
         }
-        let mut found = Vec::new();
-        let mut files = 0;
+        let mut paths = Vec::new();
         while let Some(dir) = dirs.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -270,25 +462,52 @@ mod tests {
                 if path.is_dir() {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|e| e == "rs") {
-                    files += 1;
-                    if path.canonicalize().unwrap() == this.canonicalize().unwrap() {
-                        continue;
-                    }
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    let code = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
-                    for (i, line) in code.lines().enumerate() {
-                        // The type's own definition.
-                        if line.contains("Etag(") && !line.contains("pub struct Etag(") {
-                            found.push(format!("{}:{}: {line}", path.display(), i + 1));
-                        }
-                    }
+                    paths.push(path.canonicalize().unwrap());
                 }
             }
         }
-        assert!(files > 100, "the workspace's sources were not found");
+        // Test modules in files of their own, named by their parent; then every other file.
+        let mut kept = std::collections::BTreeMap::new();
+        let mut test_files = std::collections::BTreeSet::new();
+        for path in &paths {
+            let (code, mods) = without_test_mods(&std::fs::read_to_string(path).unwrap());
+            let dir = path.parent().unwrap();
+            let stem = path.file_stem().unwrap();
+            let own = if ["mod", "lib", "main"].iter().any(|s| *s == stem) {
+                dir.to_owned()
+            } else {
+                dir.join(stem)
+            };
+            for m in mods {
+                test_files.insert(own.join(format!("{m}.rs")));
+                test_files.insert(own.join(&m).join("mod.rs"));
+            }
+            kept.insert(path.clone(), code);
+        }
+        let this = this.canonicalize().unwrap();
+        let mut found = Vec::new();
+        let mut lines = 0;
+        for (path, code) in &kept {
+            if *path == this || test_files.contains(path) {
+                continue;
+            }
+            for (i, line) in code.lines().enumerate() {
+                lines += 1;
+                // The type's own definition.
+                if FORBIDDEN.iter().any(|p| line.contains(p)) && !line.contains("pub struct Etag(")
+                {
+                    found.push(format!("{}:{}: {line}", path.display(), i + 1));
+                }
+            }
+        }
+        assert!(
+            paths.len() > 100 && lines > 100_000,
+            "the workspace's sources were not found"
+        );
+        assert!(!test_files.is_empty(), "no test module file was found");
         assert!(
             found.is_empty(),
-            "an etag made outside the codec: {found:#?}"
+            "an etag made or read outside the codec: {found:#?}"
         );
     }
 }

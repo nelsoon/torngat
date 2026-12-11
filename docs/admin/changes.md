@@ -35,6 +35,13 @@ node; without them no update can be made.
   affected; a script that keeps an etag across the update gets the `409` once.
 - An etag read before a [restore](backup.md#restore) is refused the same way after it, never taken for a change of
   the restored cluster.
+- During the update of a cluster with several controllers, a change sent with an etag read from an updated controller
+  can reach a leader not updated yet, which refuses it with `400` ("malformed etag"); `torngat` does not retry a
+  `400`. Read the object again and retry (run the command again); once every controller is updated this stops.
+- Going back to the previous release: etags read since the update are refused with `400` ("malformed etag") until the
+  object is read again. Read it again and retry.
+- The etag is opaque by contract, not secret: it carries the cluster's identity and the position of the write, which
+  anyone holding it can decode. It grants nothing: the API only compares it with the object as stored now.
 
 ## Controllers and nodes of two releases work together
 

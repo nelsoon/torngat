@@ -15,6 +15,19 @@ mod common;
 /// fingerprint ([`torngatd`] adds it).
 static KEY: LazyLock<(String, String)> = LazyLock::new(common::admin_key);
 
+/// The cluster uid of the first item's etag in a list the API answered, read with the API's codec,
+/// and the uid in the store's `cluster` file of the controller of `data`: the program wires the
+/// one in the other.
+fn etag_uid(list: &str, data: &Path) -> (torngat_store::ClusterUid, torngat_store::ClusterUid) {
+    let v: serde_json::Value = serde_json::from_str(list).unwrap();
+    let items = v.as_object().unwrap().values().find_map(|x| x.as_array());
+    let etag = items.unwrap()[0]["metadata"]["etag"].as_str().unwrap();
+    let inner = etag.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+    let token = torngat_apiserver::revision::RevisionToken::decode(inner).unwrap();
+    let file = torngat_store::ClusterUid::read(&common::ctl(data).join("store")).unwrap();
+    (token.cluster, file.unwrap())
+}
+
 fn json(v: impl serde::Serialize) -> serde_json::Value {
     serde_json::to_value(v).unwrap()
 }
@@ -277,6 +290,9 @@ fn backup_and_restore() {
         (&json(1), &json("voter"))
     );
     let volumes = r.get(VOLUMES);
+    // Its etags carry the store's cluster uid.
+    let (before, file) = etag_uid(&volumes, &a);
+    assert_eq!(before, file);
     let backup = r.backup();
     assert_eq!(r.send(None, "GET", "/v1/platform/backup", "").0, 401);
     let file = dir.path().join("backup");
@@ -405,6 +421,10 @@ fn backup_and_restore() {
     assert_eq!(restored["address"], "192.0.2.20:7445", "the address given");
     assert_ne!(restored["since"], member["since"], "{restored}");
     assert_eq!(strip(&r.get(VOLUMES)), strip(&volumes));
+    // The restored cluster's etags carry its new uid, so none from before the restore is taken.
+    let (after, file) = etag_uid(&r.get(VOLUMES), &b);
+    assert_eq!(after, file);
+    assert_ne!(after, before, "the restore made a new cluster uid");
     assert!(!r.get(TOKENS).contains("created by init"));
     // The backup's key is replaced: refused, as a caller without a key is.
     assert_eq!(r.send(Some(&KEY.0), "GET", TOKENS, "").0, 401);

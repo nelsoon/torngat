@@ -28,9 +28,11 @@ Every object has metadata (validated name, scope, uid, cell, generation, etag, t
 Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time return an
 `Operation`. Creates accept a `request_id` for idempotency; updates carry an `etag`. An etag is a
 revision token (`crates/apiserver/src/revision.rs`): a format version, the cluster uid and the store
-revision, base64url in quotes; clients treat it as opaque, and no store revision crosses the API
-otherwise. A token of another cluster (one from before a restore) or of an older write is refused
-(`409`), one that does not decode is a bad request.
+revision, base64url in quotes. It is opaque by contract, not hidden: anyone can decode it, and
+it carries no authority (the server only compares it with what it stores). No raw store
+revision is part of the API contract, so the token's format can change behind a new version. A
+token of another cluster (one from before a restore) or of an older write is refused (`409`), one
+that does not decode is a bad request.
 
 ## Components
 
