@@ -33,9 +33,14 @@ ca_key=$ctl_dir/pki/ca.key
 # operator's file in /etc wins over /usr's): only the initrd's copy can keep the scope at 3.
 lab_sysctl=/etc/sysctl.d/99-torngat-hardening.conf
 
+# One argument is a line for the node's shell (pipes, redirections, quotes of its own); several are
+# one command and its arguments, each quoted once for that shell, so that `guest stat -c '%U %a' F`
+# reaches stat as three arguments (ssh joins its arguments with spaces, unquoted).
 guest() {
+  local line=$1
+  [ $# = 1 ] || line=$(printf '%q ' "$@")
   ssh -i "$SSH_KEY" -p "$port" -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "root@$NODE" "$@"
+    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "root@$NODE" "$line"
 }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
