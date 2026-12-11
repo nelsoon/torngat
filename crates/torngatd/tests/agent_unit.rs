@@ -141,19 +141,28 @@ const TPM: &str = "/dev/tpmrm0";
 const TPM_USER: &str = "tss";
 const TPM_GROUP: &str = "tss";
 
-/// The service units the image ships (the host's, the initrd's and the platform extension's), by
-/// name; links (the `.wants` directories) left out.
+/// The unit directories of the image: the host's (in `/usr` and in `/etc`), the initrd's and the
+/// platform extension's.
+const UNIT_DIRS: [&str; 4] = [
+    "sysext/tree/usr/lib/systemd/system",
+    "mkosi.extra/usr/lib/systemd/system",
+    "mkosi.extra/etc/systemd/system",
+    "initrd/mkosi.extra/usr/lib/systemd/system",
+];
+
+/// The service units the image ships, by name; links (masks, the `.wants` directories) left out.
+/// Drop-ins are not read: none may change the agent's unit (it has no `.d` directory).
 fn shipped_units() -> Vec<(String, String)> {
     let image = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../image");
     let mut units = Vec::new();
-    for dir in [
-        "sysext/tree/usr/lib/systemd/system",
-        "mkosi.extra/usr/lib/systemd/system",
-        "initrd/mkosi.extra/usr/lib/systemd/system",
-    ] {
+    for dir in UNIT_DIRS {
         for entry in std::fs::read_dir(image.join(dir)).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().into_string().unwrap();
+            assert!(
+                !(name.starts_with("torngatd") && name.ends_with(".service.d")),
+                "a drop-in directory for the agent's unit: {dir}/{name}"
+            );
             if entry.file_type().unwrap().is_file() && name.ends_with(".service") {
                 units.push((name, std::fs::read_to_string(entry.path()).unwrap()));
             }
@@ -162,10 +171,24 @@ fn shipped_units() -> Vec<(String, String)> {
     units
 }
 
+/// Whether the last value of boolean setting `key` is true, in any of systemd's spellings.
+fn is_set(unit: &str, key: &str) -> bool {
+    matches!(
+        values(unit, key).last(),
+        Some(&("yes" | "y" | "true" | "t" | "on" | "1"))
+    )
+}
+
+/// Whether a device list entry's device can be the TPM's: its path (or a prefix or pattern of
+/// it), the raw device, or a class that can hold either.
+fn names_the_tpm(device: &str) -> bool {
+    device.starts_with("/dev/tpm") || device.starts_with("char-tpm") || device == "char-misc"
+}
+
 /// Whether the unit's devices let it open the TPM: no private `/dev`, and no device list or one
 /// that names it.
 fn reaches_the_tpm(unit: &str) -> bool {
-    if lines(unit).contains(&"PrivateDevices=yes") {
+    if is_set(unit, "PrivateDevices") {
         return false;
     }
     let allowed = values(unit, "DeviceAllow");
@@ -179,14 +202,14 @@ fn reaches_the_tpm(unit: &str) -> bool {
     allowed
         .iter()
         .filter_map(|a| a.split_whitespace().next())
-        .any(|d| d == TPM || d.starts_with("char-tpm"))
+        .any(names_the_tpm)
 }
 
 /// Whether the unit's process can open the TPM's device once it reaches it: as the device's user,
 /// in its group, or as root with `CAP_DAC_OVERRIDE` in its bound.
 fn opens_the_tpm(unit: &str) -> bool {
     let user = values(unit, "User").last().copied().unwrap_or("root");
-    let dynamic = values(unit, "DynamicUser").last() == Some(&"yes");
+    let dynamic = is_set(unit, "DynamicUser");
     let in_group = values(unit, "Group")
         .into_iter()
         .chain(values(unit, "SupplementaryGroups"))
@@ -212,11 +235,17 @@ fn opens_the_tpm(unit: &str) -> bool {
 
 /// Every unit the image ships that can reach the TPM can also open it: the device is `tss:tss`
 /// 0660, so a unit run as root without `CAP_DAC_OVERRIDE` (the agent's, N7) needs the device's
-/// group. The agent's TPM helper, its child, opens it on every node with a TPM; the controller's
-/// units never reach it.
+/// group. The agent's TPM helper, its child, opens it read-write on every node with a TPM; the
+/// controller's units never reach it. systemd takes a `#` within a line as part of the value (a
+/// group named `#`), so no setting holds one.
 #[test]
 fn every_shipped_unit_that_reaches_the_tpm_can_open_it() {
     let units = shipped_units();
+    for (name, unit) in &units {
+        for l in lines(unit) {
+            assert!(!l.contains('#'), "{name}: a '#' in a setting: {l}");
+        }
+    }
     let reaching: Vec<_> = units.iter().filter(|(_, u)| reaches_the_tpm(u)).collect();
     let names: Vec<&str> = reaching.iter().map(|(n, _)| n.as_str()).collect();
     assert!(names.contains(&"torngatd.service"), "{names:?}");
@@ -230,6 +259,14 @@ fn every_shipped_unit_that_reaches_the_tpm_can_open_it() {
             "{name} reaches {TPM} ({TPM_USER}:{TPM_GROUP} 0660) but cannot open it"
         );
     }
+    let rights: Vec<&str> = values(SERVICE, "DeviceAllow")
+        .into_iter()
+        .filter_map(|a| a.strip_prefix(TPM)?.strip_prefix(' '))
+        .collect();
+    assert!(
+        matches!(rights.as_slice(), [r] if r.contains('r') && r.contains('w')),
+        "the agent's TPM entry: {rights:?}"
+    );
 }
 
 /// Q58 b: its socket is made by systemd as the agent made it (root's, the controller's group,

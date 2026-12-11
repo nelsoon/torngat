@@ -12,6 +12,9 @@
 #   kernel's debug and tracing mounts are masked in /usr (#144 step 1).
 # - No systemd-boot-update.service, systemd-sysupdate.timer or systemd-sysupdate-reboot.timer, under
 #   any path, except as a mask (a link to /dev/null: the root's template in /usr has the masks).
+# - The TPM's device is tss:tss 0660 (Debian's tpm-udev rule, lib/udev/rules.d/60-tpm-udev.rules) and
+#   group tss is in the root's template (lib/torngat/root/etc/group): torngatd.service opens the TPM
+#   only through that group and does not start without it (#144 step 1, S1-8).
 # - The switch that makes the boot check fail (torngat.test.boot-check=, see build.sh) is in a --dev
 #   image, and in no file at all of a release image's /usr.
 # Tested by scripts/test-image-keys.sh (the "usr check, ..." cases).
@@ -47,6 +50,13 @@ done
 for m in sys-kernel-debug.mount sys-kernel-tracing.mount; do
   [ "$(readlink "$dir/lib/systemd/system/$m")" = /dev/null ] || die "$m in /usr is not a mask (a link to /dev/null)"
 done
+# The TPM: torngatd.service is root without CAP_DAC_OVERRIDE and opens /dev/tpmrm0 through group tss
+# (SupplementaryGroups=tss). The rule that makes the device tss:tss 0660, and the group in the root's
+# template, from which a node's /etc is made: a unit whose group does not resolve does not start.
+grep -qE '^KERNEL=="tpmrm\[0-9\]\*".*MODE="0660".*GROUP="tss"' "$dir/lib/udev/rules.d/60-tpm-udev.rules" 2>/dev/null ||
+  die "no rule making /dev/tpmrm0 0660 of group tss in /usr/lib/udev/rules.d/60-tpm-udev.rules"
+grep -q '^tss:' "$dir/lib/torngat/root/etc/group" 2>/dev/null ||
+  die "no group tss in the root's template (/usr/lib/torngat/root/etc/group)"
 # Intel's and AMD's chipset watchdogs, the ACPI one of many servers, and QEMU's.
 # Not empty: a stand-in left by an archive entry without data is not a driver.
 for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do

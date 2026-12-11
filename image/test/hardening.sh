@@ -69,14 +69,12 @@ scenario_tpm() {
   owner=$(guest 'stat -c "%U:%G %a" /dev/tpmrm0 2>/dev/null || echo none')
   note "/dev/tpmrm0: $owner"
   [ "$owner" = none ] && { note "no TPM on this node"; return; }
-  [ "$owner" = "tss:tss 660" ] || note "/dev/tpmrm0 is not tss:tss 0660 as the unit test assumes"
   as_agent ': </dev/tpmrm0' || fail "/dev/tpmrm0 cannot be opened under the agent's bound ($owner)"
   ok "the TPM opens under the agent's bound and groups"
-  if as_groups='' as_agent ': </dev/tpmrm0' 2>/dev/null; then
-    note "/dev/tpmrm0 also opens under the bound without group tss ($owner)"
-  else
-    ok "without group tss, the TPM is refused under the agent's bound (the group is what opens it)"
-  fi
+  # Without the group: refused by the file's mode (the kernel's answer), not for another reason.
+  [ "$owner" = "tss:tss 660" ] || { note "/dev/tpmrm0 is not tss:tss 0660 as the unit test assumes"; return; }
+  as_groups='' refused "refuse /dev/tpmrm0 without group tss" "Permission denied" ': </dev/tpmrm0'
+  ok "without group tss, the TPM is refused under the agent's bound (the group is what opens it)"
 }
 
 # N7: the agent's unit as shipped, and its process.

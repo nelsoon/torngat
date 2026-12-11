@@ -140,7 +140,8 @@ protects the controller](install.md#what-protects-the-controller).
 - The metadata table's directory, `/run/torngat-meta`, is made by `torngatd.service` (mode 2750, group
   `torngat-meta`), not by `torngatd` itself.
 
-Install the new image on every node (the platform extension alone gives the bound without the kernel's settings).
+Install the new image on every node (the platform extension alone gives the bound without the kernel's settings, and
+`torngatd` does not start on a base image without the group `tss`).
 
 ## A node reports what it holds of the store's membership
 

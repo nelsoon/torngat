@@ -280,7 +280,8 @@ mounted (`sys-kernel-debug.mount` and `sys-kernel-tracing.mount` masked). The bo
 first two and for no swap (`boot-check`). `check-usr.sh` also refuses a second line setting the ptrace
 scope (in `/usr` or the initrd), an initrd without `systemd-sysctl`, and debug or tracing mounts that are
 not masks. The node daemon runs as root bounded to four capabilities, in group `tss` only (the TPM's: its
-helper opens `/dev/tpmrm0`, `tss:tss` 0660, through it), with
+helper opens `/dev/tpmrm0`, `tss:tss` 0660, through it; `check-usr.sh` refuses an image without that udev rule or
+without group `tss` in the root's template), with
 `SystemCallFilter=~@debug bpf process_vm_readv process_vm_writev fanotify_init open_tree move_mount fsopen
 fsconfig fsmount fspick mount_setattr` (a refused call fails with `EPERM`; native calls only) and
 `RestrictNamespaces=~user`, its local socket made by `torngatd.socket` and the ZFS, md and loop modules loaded before it starts
