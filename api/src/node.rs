@@ -605,8 +605,10 @@ pub struct NodeStatus {
 pub const CONTROLLER_REFUSAL_RECOVERY_CUT_SHORT: &str = "recovery_cut_short";
 
 /// What a node reports of its membership of the store (`status.membership`): at most one of the
-/// three parts. Unknown fields are skipped (here and in the parts), so that what a later release
-/// adds reads here too.
+/// three parts. Unknown fields are skipped in the parts, so that what a later release adds reads
+/// here too. An unknown part of the report itself is read too, but not dropped unseen: the report
+/// records that one was there ([`MembershipReport::has_unknown_parts`], owner's decision Q63 a),
+/// so that a reader never takes a report of a later release for one that holds nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MembershipReport {
     /// `node.json` has a member section: this membership.
@@ -620,6 +622,56 @@ pub struct MembershipReport {
     /// `node.json` has the mark, and no wipe exited 0 in the agent's run: why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearing: Option<ClearingMembership>,
+    /// Whether the report as read had a part this release does not know. Never written: a report
+    /// this release makes has none.
+    #[serde(flatten)]
+    pub unknown: UnknownParts,
+}
+
+/// Whether a [`MembershipReport`] as read had parts this release does not know (their content is
+/// not kept). Written as nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnknownParts(bool);
+
+impl UnknownParts {
+    /// Whether there was one.
+    pub fn present(self) -> bool {
+        self.0
+    }
+}
+
+impl Serialize for UnknownParts {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        s.serialize_map(Some(0))?.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for UnknownParts {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        /// Counts the entries left over, reading none of them into memory.
+        struct Left;
+        impl<'de> serde::de::Visitor<'de> for Left {
+            type Value = UnknownParts;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the report's other parts")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<UnknownParts, A::Error> {
+                let mut any = false;
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {
+                    any = true;
+                }
+                Ok(UnknownParts(any))
+            }
+        }
+        d.deserialize_map(Left)
+    }
 }
 
 /// `status.membership.held`.
@@ -670,6 +722,12 @@ pub const CLEARING_PENDING: &str = "pending";
 pub const CLEARING_NO_WIPE: &str = "no_wipe";
 
 impl MembershipReport {
+    /// Whether the report as read had a part this release does not know (a later release's): such
+    /// a report is not one that holds nothing, whatever its known parts say.
+    pub fn has_unknown_parts(&self) -> bool {
+        self.unknown.present()
+    }
+
     /// At most one part; each with a cluster uid of its form, an id above 0, and a kind or reason
     /// that is a lowercase token.
     pub fn validate(&self) -> Result<(), InventoryError> {
@@ -2160,7 +2218,7 @@ mod tests {
                 },
             ),
         ];
-        for (text, report) in known {
+        for (text, report) in known.clone() {
             assert_eq!(serde_json::from_str::<MembershipReport>(text)?, report);
             assert_eq!(serde_json::to_string(&report)?, text);
             assert_eq!(report.validate(), Ok(()), "{text}");
@@ -2186,11 +2244,27 @@ mod tests {
                 "no_wipe"
             ]
         );
-        // A later release's fields, in the report and in a part: skipped.
+        // A later release's field in a part: skipped. A part of the report this release does not
+        // know (Q63 a): read, and recorded as there (never written back), so that the report is
+        // not taken for one that holds nothing; none in a report of known parts only.
         let later = r#"{"held":{"cluster_uid":"00112233445566778899aabbccddeeff","id":7,"kind":"witness","since":3},"retired":{"id":2}}"#;
         let read: MembershipReport = serde_json::from_str(later)?;
         assert_eq!(read.held.as_ref().map(|h| h.kind.as_str()), Some("witness"));
         assert_eq!(read.validate(), Ok(()));
+        assert!(read.has_unknown_parts());
+        assert!(!serde_json::to_string(&read)?.contains("retired"));
+        let only_later: MembershipReport = serde_json::from_str(r#"{"retired":{"id":2}}"#)?;
+        assert!(only_later.has_unknown_parts());
+        assert_eq!(only_later.held, None);
+        let in_part: MembershipReport = serde_json::from_str(
+            r#"{"cleared":{"cluster_uid":"00112233445566778899aabbccddeeff","id":6,"since":3}}"#,
+        )?;
+        assert!(!in_part.has_unknown_parts());
+        for (text, _) in &known {
+            let r: MembershipReport = serde_json::from_str(text)?;
+            assert!(!r.has_unknown_parts(), "{text}");
+        }
+        assert!(!MembershipReport::default().has_unknown_parts());
         // A status with the field, as the previous release reads it (unknown fields skipped).
         let text = r#"{"agent_version":"2026.1.0","membership":{"cleared":{"cluster_uid":"00112233445566778899aabbccddeeff","id":6}}}"#;
         let with: NodeStatus = serde_json::from_str(text)?;
@@ -2254,16 +2328,19 @@ mod tests {
                 held: Some(held(uid, 7, "controller")),
                 cleared: Some(cleared(uid, 6)),
                 clearing: None,
+                unknown: UnknownParts::default(),
             },
             MembershipReport {
                 held: Some(held(uid, 7, "controller")),
                 cleared: None,
                 clearing: Some(clearing(uid, 6, "busy")),
+                unknown: UnknownParts::default(),
             },
             MembershipReport {
                 held: None,
                 cleared: Some(cleared(uid, 6)),
                 clearing: Some(clearing(uid, 6, "busy")),
+                unknown: UnknownParts::default(),
             },
         ];
         for (uid, id) in [

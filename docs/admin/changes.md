@@ -72,8 +72,10 @@ Going back to the previous release is a plain update back: it ignores the number
 - `torngatd controller-wipe` (the unit `torngat-controller-wipe.service`) syncs what it removed before it ends, and
   ends with its own exit status when it refuses: 77 without the controller program's evidence that the membership
   ended, 75 while another process holds `/var/lib/torngat-controller`, 78 while a recovery is cut short; 1 for any
-  other failure. Any `torngatd` command refused because another process holds its state directory now ends with 75
-  (it was 1).
+  other failure. Any `torngatd` command refused because another process holds the state directory it takes itself
+  (`torngatd run`, the controller program, `controller-wipe`, an offline command's node half) now ends with 75 (it
+  was 1). An offline command (`member reset`, `recover-store`, ...) whose work in `/var/lib/torngat-controller` is
+  refused so still ends with 1, with the message.
 
 ## The controller runs as a program of its own (breaking)
 

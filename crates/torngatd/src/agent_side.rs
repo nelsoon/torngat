@@ -287,28 +287,46 @@ async fn systemctl(verb: &str, unit: &str) -> Res<()> {
 /// failed; `None` when it cannot be read or the unit is in another state (its process running:
 /// a status read then would be its own, not yet ended).
 async fn exec_main_status(unit: &str) -> Option<i32> {
+    ended_status(&show(unit).await?)
+}
+
+/// `systemctl show` of `unit`'s invocation and last exit (`None` when it cannot be read).
+async fn show(unit: &str) -> Option<String> {
     let out = tokio::process::Command::new("/usr/bin/systemctl")
         .args([
             "show",
-            "--property=SubState,ExecMainCode,ExecMainStatus",
+            "--property=InvocationID,SubState,ExecMainCode,ExecMainStatus",
             unit,
         ])
         .output()
         .await
         .ok()?;
     out.status.success().then_some(())?;
-    ended_status(&String::from_utf8_lossy(&out.stdout))
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The value of property `name` in `systemctl show`'s `text`.
+fn property<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
+        .map(str::trim)
+}
+
+/// The exit status of a start of a unit that failed, from `systemctl show` read `before` the start
+/// and `after` it: only when the unit ran in this start (its `InvocationID`, not empty, is not the
+/// one before it), else `None` (the status of an earlier run, or one that cannot be told apart
+/// from it: the reason is then `unknown`). [`ended_status`] then.
+fn status_of_this_start(before: Option<&str>, after: &str) -> Option<i32> {
+    let ran = property(after, "InvocationID").filter(|id| !id.is_empty())?;
+    let was = property(before?, "InvocationID");
+    (was != Some(ran)).then(|| ended_status(after)).flatten()
 }
 
 /// [`exec_main_status`] from `systemctl show`'s `text`: the status only when the unit is in
 /// `auto-restart` (or `auto-restart-queued`) or `failed` and its main process exited (`ExecMainCode` 1, `CLD_EXITED`: not
 /// killed by a signal).
 fn ended_status(text: &str) -> Option<i32> {
-    let value = |name: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
-            .map(str::trim)
-    };
+    let value = |name: &str| property(text, name);
     // `auto-restart-queued`: systemd 254 and later, once the restart's timer ran out.
     let waiting = matches!(
         value("SubState"),
@@ -400,13 +418,20 @@ impl Supervisor {
     /// it is known ([`WipeFailed`]): the unit's once it failed, or the child's.
     pub(crate) async fn wipe(&self) -> Res<()> {
         match self {
-            Self::Systemd => match systemctl("start", WIPE_UNIT).await {
-                Ok(()) => Ok(()),
-                Err(e) => Err(Box::new(WipeFailed {
-                    status: exec_main_status(WIPE_UNIT).await,
-                    why: e.to_string(),
-                })),
-            },
+            Self::Systemd => {
+                // The unit's status counts only for a run of this start (a failed unit keeps the
+                // status of its last run when a start does not run it).
+                let before = show(WIPE_UNIT).await;
+                match systemctl("start", WIPE_UNIT).await {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(Box::new(WipeFailed {
+                        status: show(WIPE_UNIT)
+                            .await
+                            .and_then(|after| status_of_this_start(before.as_deref(), &after)),
+                        why: e.to_string(),
+                    })),
+                }
+            }
             Self::Child(c) | Self::External(c) => c.wipe().await,
             #[cfg(test)]
             Self::Test(p) => p.wipe().await,
@@ -715,10 +740,14 @@ pub(crate) struct Clearing {
     /// Whether the node runs the wipe (it has the controller's user).
     runs_wipe: bool,
     /// The mark `node.json` held at the agent's start when it had no section and no controller's
-    /// directory: no wipe is needed for it.
+    /// directory: no wipe is needed for it. Only that mark: a later end in this run writes a mark
+    /// of its own (marks only grow in a cluster, and an end needs a section first, which a join
+    /// writes after a wipe), so the same mark coming back after a join is not possible.
     no_directory: Option<Mark>,
     /// The last wipe that ended in this run: the mark under which it began, and its reason if it
-    /// failed.
+    /// failed. Only the last counts: a wipe that failed after one that exited 0 under the same mark
+    /// makes it `clearing` again (the directory may hold something again). While the program
+    /// cannot be stopped no wipe runs, and a mark stays `pending`.
     last: Mutex<Option<(Option<Mark>, Option<&'static str>)>>,
     /// What was reported last.
     reported: Mutex<Option<MembershipReport>>,
@@ -786,6 +815,7 @@ impl Clearing {
         let cfg = match crate::node_config(&self.data) {
             Ok(cfg) => cfg,
             Err(e) => {
+                // A read or parse error of `node.json`: it holds no key, code or token.
                 tracing::error!(error = %e, "cannot read node.json for the membership report");
                 return;
             }
@@ -945,6 +975,9 @@ pub(crate) async fn membership(
             } => {}
             ok = async { left.wait_for(|l| *l).await.is_ok() }, if listening => {
                 if ok {
+                    // Its leave (and mark) written by the socket's handler: reported before the
+                    // wipe, as an end acted on here is.
+                    clearing.report();
                     ended(supervisor, clearing).await?;
                     return Ok(Some("this controller's membership of the store ended: a \
                                     controller recovered alone replaced it"));
@@ -1823,5 +1856,58 @@ mod tests {
         assert!(why.is_some());
         assert_eq!(program.ran.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(clearing.reported(), report_of(6, None));
+    }
+
+    /// RR-2 fix round 1: a failed start of the wipe's unit counts its exit status only when the
+    /// unit ran in that start (a new `InvocationID`); a failed unit that the start did not run
+    /// again (refused, conflicting) still shows its last run's status, which is not this
+    /// attempt's: `None` then, and the reason `unknown`. So is a start whose earlier state could
+    /// not be read, or a unit with no invocation.
+    #[test]
+    fn a_wipe_s_status_counts_only_for_a_run_of_this_start() {
+        let show = |id: &str, status: i32| {
+            format!("InvocationID={id}\nSubState=failed\nExecMainCode=1\nExecMainStatus={status}\n")
+        };
+        let (a, b) = ("aaaa1111", "bbbb2222");
+        assert_eq!(
+            status_of_this_start(Some(&show(a, 77)), &show(b, 75)),
+            Some(75)
+        );
+        assert_eq!(status_of_this_start(Some(""), &show(b, 77)), Some(77));
+        assert_eq!(status_of_this_start(Some(&show(a, 77)), &show(a, 77)), None);
+        assert_eq!(status_of_this_start(None, &show(b, 77)), None);
+        assert_eq!(
+            status_of_this_start(Some(&show(a, 77)), &show("", 77)),
+            None
+        );
+        assert_eq!(
+            status_of_this_start(Some(&show(a, 77)), "SubState=failed\nExecMainCode=1\n"),
+            None
+        );
+        // A run of this start still killed by a signal, or still running: no status.
+        let killed = show(b, 9).replace("ExecMainCode=1", "ExecMainCode=2");
+        assert_eq!(status_of_this_start(Some(&show(a, 77)), &killed), None);
+    }
+
+    /// RR-2 fix round 1: only the last wipe counts. Under the same mark, a wipe that failed after
+    /// one that exited 0 makes the membership `clearing` again, and one that exits 0 after a
+    /// failure `cleared`.
+    #[test]
+    fn the_last_wipe_under_a_mark_decides() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let cfg = marked(None, Some(4));
+        write(d, &cfg);
+        let clearing = Clearing::new(d, &cfg, true, true);
+        let failed: Res<()> = Err(Box::new(WipeFailed {
+            status: Some(i32::from(crate::EXIT_BUSY)),
+            why: "busy".into(),
+        }));
+        clearing.ended(clearing.mark(), &Ok(()));
+        assert_eq!(clearing.reported(), report_of(4, None));
+        clearing.ended(clearing.mark(), &failed);
+        assert_eq!(clearing.reported(), report_of(4, Some("busy")));
+        clearing.ended(clearing.mark(), &Ok(()));
+        assert_eq!(clearing.reported(), report_of(4, None));
     }
 }

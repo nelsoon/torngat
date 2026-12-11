@@ -508,8 +508,11 @@ at most one of three parts:
     again from this release's host image;
   - `unknown`: any other failure; `journalctl -u torngatd -u torngat-controller-wipe` says which.
 
-The wipe is tried again every minute. `{}` (none of the three) means the node holds nothing and never ended a
-membership since it was set up or last reset. No `membership` at all means a node of an earlier release. What the
+The wipe is tried again every minute. Only the last wipe counts: one that fails after one that succeeded makes the
+membership `clearing` again. `{}` (none of the three) means the node never held a membership, or ended one under a
+release before this one: a node that ended a membership under an earlier release and still has its store and keys
+in `/var/lib/torngat-controller` also reports `{}` (no migration: run `torngatd member reset` there). A node that
+was reset with `torngatd member reset` reports `cleared` or `clearing`. No `membership` at all means a node of an earlier release. What the
 node reports is its word, not a proof that the keys are gone from its disk; this release shows it and decides nothing
 from it.
 

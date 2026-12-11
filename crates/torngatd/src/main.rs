@@ -911,10 +911,13 @@ const CONTROLLER_STATE: [&str; 3] = ["pki", "store", "keys"];
 /// (`the_exit_status_of_a_recovery_cut_short_is_pinned`). Not one of systemd's own (200 and above)
 /// nor 1 or 2 (any failure, a bad command line).
 pub(crate) const EXIT_RECOVERY_CUT_SHORT: u8 = 78;
-/// The exit status of `torngatd` refused because another process holds its state directory
-/// ([`Busy`]): the agent reads it from the wipe's unit (or its child) and reports the membership
-/// `clearing` with the reason `busy` (RR-2, #240, owner's decision Q50 a). Pinned as
-/// [`EXIT_RECOVERY_CUT_SHORT`] is (`the_wipe_s_exit_statuses_are_pinned`).
+/// The exit status of `torngatd` refused because another process holds the state directory it
+/// holds itself ([`Busy`], from [`hold_state`]): every command that takes it, `run`, the
+/// controller program and the offline commands' halves included (owner's decision Q62 a). An
+/// offline command whose controller half ends so still ends with 1: the node half reports the
+/// half's end as an error of its own. The agent reads it from the wipe's unit (or its child) and
+/// reports the membership `clearing` with the reason `busy` (RR-2, #240, owner's decision Q50 a).
+/// Pinned as [`EXIT_RECOVERY_CUT_SHORT`] is (`the_wipe_s_exit_statuses_are_pinned`).
 pub(crate) const EXIT_BUSY: u8 = 75;
 /// The exit status of `torngatd controller-wipe` refused for want of the controller program's
 /// evidence that its membership ended ([`kept::NoEvidence`]): reported `clearing` with the reason

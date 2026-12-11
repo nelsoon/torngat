@@ -234,6 +234,10 @@ On any node, with `torngatd` stopped, `torngatd set-controller <host>:7443` make
 dials and forgets its list of controllers: for a node that can reach no controller of its list any more (see
 [More controllers](nodes.md#more-controllers)).
 
+A `torngatd` command refused because another process holds the state directory it takes itself (for example
+`torngatd member reset` while `torngatd` runs) exits with 75; most other failures exit with 1. An offline command refused
+in `/var/lib/torngat-controller` (its controller half) still exits with 1.
+
 ## Boot proof
 
 ```sh

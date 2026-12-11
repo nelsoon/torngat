@@ -1208,14 +1208,29 @@ fn instruction(ctx: &Ctx, json: &[u8]) -> Res<MemberInstruction> {
 /// Ends member `id`'s membership on disk, on the instruction `i` of its cluster, if the leave guard
 /// allows it (else an error, tried again): its section is written away with the mark of the id `i`
 /// names ([`Cleared::told`]) in the same replace (the program is stopped and the controller's
-/// directory emptied then, by the agent).
+/// directory emptied then, by the agent). `node.json` is read again from disk under the section's
+/// lock, as [`act_as_controller`] does, and written back only while its section is still that
+/// membership (else nothing: it is not this node's to end any more), so that nothing written
+/// since the agent's start (the first leader's removal) is written over.
 fn end(ctx: &Ctx, id: NodeId, i: &MemberInstruction) -> Res<Outcome> {
     ctx.guard.allows(id, false)?;
-    let cfg = NodeConfig {
-        cleared_member: Some(Cleared::told(&i.cluster_uid, i.action, i.id)),
-        ..ctx.cfg.clone()
-    };
-    write_section(&ctx.data, &cfg, None)?;
+    let _held = SECTION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cfg = crate::node_config(&ctx.data)?;
+    if !cfg
+        .member
+        .as_ref()
+        .is_some_and(|m| m.id == id && m.cluster == i.cluster_uid)
+    {
+        return Ok(Outcome::Stay);
+    }
+    cfg.member = None;
+    cfg.cleared_member = Some(Cleared::told(&i.cluster_uid, i.action, i.id));
+    crate::replace_private(
+        &ctx.data.join("node.json"),
+        &serde_json::to_vec_pretty(&cfg)?,
+    )?;
     Ok(Outcome::Ended)
 }
 
@@ -2963,5 +2978,37 @@ pub(crate) mod tests {
             Some(&(d.to_path_buf(), [false, false, false])),
             "{synced:?}"
         );
+    }
+
+    /// RR-2 fix round 1: an end reads `node.json` again under the section's lock: what was written
+    /// since the agent read it at its start stays (here its controller address), and a section
+    /// that is no longer that membership is not ended again (nothing written).
+    #[tokio::test]
+    async fn an_end_reads_node_json_again_under_the_section_s_lock() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, false);
+        let c = ctx(d, &ca);
+        let mut now = crate::node_config(d).unwrap();
+        now.controller = Some("192.0.2.9:7443".into());
+        write_section(d, &now, now.member.clone()).unwrap();
+        assert_eq!(
+            act(&c, &told(2, MemberAction::Leave)).await.unwrap(),
+            Outcome::Ended
+        );
+        let after = crate::node_config(d).unwrap();
+        assert_eq!(after.controller.as_deref(), Some("192.0.2.9:7443"));
+        assert_eq!((after.member, after.cleared_member), (None, mark(2)));
+        // The section gone meanwhile (the agent's context still names it): nothing written.
+        member(d, 2, false);
+        let c = ctx(d, &ca);
+        plain(d);
+        let before = std::fs::read(d.join("node.json")).unwrap();
+        assert_eq!(
+            act(&c, &told(2, MemberAction::Leave)).await.unwrap(),
+            Outcome::Stay
+        );
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
     }
 }
