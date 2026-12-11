@@ -24,6 +24,8 @@ port=${SSH_PORT:-22}
 wait_boot=${BOOT_WAIT:-900}
 # The agent's bound (torngatd.service; lab-only default, the unit test holds the file to it).
 agent_caps="CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_IPC_LOCK"
+# Its groups: tss, the TPM's (/dev/tpmrm0 is tss:tss 0660), and no other.
+agent_groups=tss
 agent_filter="~@debug bpf process_vm_readv process_vm_writev fanotify_init open_tree move_mount fsopen fsconfig fsmount fspick mount_setattr"
 ctl_dir=/var/lib/torngat-controller
 ca_key=$ctl_dir/pki/ca.key
@@ -39,12 +41,14 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
 note() { echo "NOTE: $*"; }
 # A command run on the node under the agent's bound, as root (what the agent can do): its
-# capabilities, its system call filter and its namespaces, as torngatd.service sets them. ssh joins its arguments
+# capabilities, its groups (as_groups= before the call to run it in none), its system call filter
+# and its namespaces, as torngatd.service sets them. ssh joins its arguments
 # into one line for the node's shell: each is quoted once here, so that the bound and the command
 # reach systemd-run whole.
 as_agent() {
   guest "systemd-run --quiet --pipe --wait --collect -p $(printf %q "CapabilityBoundingSet=$agent_caps") \
-    -p NoNewPrivileges=yes -p $(printf %q "SystemCallFilter=$agent_filter") -p SystemCallErrorNumber=EPERM \
+    -p NoNewPrivileges=yes -p $(printf %q "SupplementaryGroups=${as_groups-$agent_groups}") \
+    -p $(printf %q "SystemCallFilter=$agent_filter") -p SystemCallErrorNumber=EPERM \
     -p SystemCallArchitectures=native -p 'RestrictNamespaces=~user' -- /bin/sh -c $(printf %q "$1")"
 }
 # WHAT must be refused under the agent's bound, with the kernel's own answer MESSAGE (not a
@@ -56,15 +60,23 @@ refused() {
 }
 ctl_pid() { guest systemctl show -P MainPID torngat-controller.service; }
 
-# Before anything: the TPM's device must stay open to root without CAP_DAC_OVERRIDE (lab-only
-# default: if udev gives it another owner, the agent's TPM helper fails on every node).
+# Before anything: the agent's TPM helper opens the TPM's device. Debian's tpm-udev makes it
+# tss:tss 0660 and the agent is root without CAP_DAC_OVERRIDE: it opens it through group tss
+# (SupplementaryGroups=tss), not as root. Without the group it is refused (the agent restarted in a
+# loop on every node with a TPM until the group was added).
 scenario_tpm() {
   local owner
   owner=$(guest 'stat -c "%U:%G %a" /dev/tpmrm0 2>/dev/null || echo none')
   note "/dev/tpmrm0: $owner"
   [ "$owner" = none ] && { note "no TPM on this node"; return; }
+  [ "$owner" = "tss:tss 660" ] || note "/dev/tpmrm0 is not tss:tss 0660 as the unit test assumes"
   as_agent ': </dev/tpmrm0' || fail "/dev/tpmrm0 cannot be opened under the agent's bound ($owner)"
-  ok "the TPM opens under the agent's bound"
+  ok "the TPM opens under the agent's bound and groups"
+  if as_groups='' as_agent ': </dev/tpmrm0' 2>/dev/null; then
+    note "/dev/tpmrm0 also opens under the bound without group tss ($owner)"
+  else
+    ok "without group tss, the TPM is refused under the agent's bound (the group is what opens it)"
+  fi
 }
 
 # N7: the agent's unit as shipped, and its process.
@@ -76,6 +88,8 @@ scenario_unit() {
   for p in NoNewPrivileges=yes DevicePolicy=closed ProtectProc=invisible LimitCORE=0; do
     [ "$(guest systemctl show -P "${p%%=*}" torngatd.service)" = "${p#*=}" ] || fail "torngatd: not $p"
   done
+  got=$(guest systemctl show -P SupplementaryGroups torngatd.service)
+  [ "$got" = "$agent_groups" ] || fail "torngatd's groups are '$got', not $agent_groups"
   pid=$(guest systemctl show -P MainPID torngatd.service)
   [ "$pid" != 0 ] || fail "torngatd is not running"
   guest "grep -q '^NoNewPrivs:[[:space:]]*1' /proc/$pid/status" || fail "torngatd has no NoNewPrivs"

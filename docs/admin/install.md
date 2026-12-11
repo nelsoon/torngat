@@ -172,9 +172,9 @@ user's alone (mode 0700). Every image also closes the ways other processes on th
   `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO`, `CAP_IPC_LOCK`), a list of devices, and none of the system calls that debug
   another process or read its memory (`ptrace`, `process_vm_readv`, BPF and the like: they fail with "Operation
   not permitted"), for itself and everything it starts: it cannot open or change files of other users, the
-  controller's included. Nor can it go around the files' modes another way: it cannot watch other users' files
-  (`fanotify`), use the new mount calls (`open_tree`, `fsopen` and the like) or make a user namespace, so it makes
-  no idmapped mount (`unshare -U` fails under it). `systemctl show torngatd -p CapabilityBoundingSet -p
+  controller's included. It is in one group, `tss`, which opens the TPM (`/dev/tpmrm0`). Nor can it go around the
+  files' modes another way: it cannot watch other users' files (`fanotify`), use the new mount calls (`open_tree`,
+  `fsopen` and the like) or make a user namespace, so it makes no idmapped mount (`unshare -U` fails under it). `systemctl show torngatd -p CapabilityBoundingSet -p
   SystemCallFilter -p RestrictNamespaces` shows the bound.
 
 A root login (SSH, console) still has every capability: it can read the controller's files, and it keeps another

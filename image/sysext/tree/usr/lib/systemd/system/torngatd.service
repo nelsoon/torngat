@@ -57,6 +57,10 @@ LimitNOFILE=65536
 # The set is the default the reading of the code gives; the lab confirms it (lab-only).
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_IPC_LOCK
 AmbientCapabilities=
+# The TPM's group, and no other (not torngat-controller's: Q58 b). Debian's tpm-udev makes
+# /dev/tpmrm0 tss:tss 0660; without CAP_DAC_OVERRIDE root opens it only through the group. The TPM
+# helper (`torngatd tpm-helper`, its child) needs it: without it the agent cannot load the node key.
+SupplementaryGroups=tss
 NoNewPrivileges=yes
 # No debugging calls (@debug: ptrace, perf_event_open, pidfd_getfd, ...), no BPF and no
 # process_vm_readv/writev (in @ipc, not @debug), for it and all it starts (owner's decision Q67 a):

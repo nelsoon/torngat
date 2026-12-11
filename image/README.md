@@ -279,7 +279,8 @@ checks both), so that it is set before the root is mounted and cannot be lowered
 mounted (`sys-kernel-debug.mount` and `sys-kernel-tracing.mount` masked). The boot check waits for the
 first two and for no swap (`boot-check`). `check-usr.sh` also refuses a second line setting the ptrace
 scope (in `/usr` or the initrd), an initrd without `systemd-sysctl`, and debug or tracing mounts that are
-not masks. The node daemon runs as root bounded to four capabilities, with
+not masks. The node daemon runs as root bounded to four capabilities, in group `tss` only (the TPM's: its
+helper opens `/dev/tpmrm0`, `tss:tss` 0660, through it), with
 `SystemCallFilter=~@debug bpf process_vm_readv process_vm_writev fanotify_init open_tree move_mount fsopen
 fsconfig fsmount fspick mount_setattr` (a refused call fails with `EPERM`; native calls only) and
 `RestrictNamespaces=~user`, its local socket made by `torngatd.socket` and the ZFS, md and loop modules loaded before it starts
@@ -297,7 +298,8 @@ its files, which long-running processes hold `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_S
 the system manager still gives the agent is open (N10). It never prints a key: a file of the
 controller's is only opened and the exit status read. `hardening.sh list` names the scenarios. Several
 of these settings are lab-only defaults until a lab run confirms them (the capability set, the device
-list, the modules unit, the system call filter, lockdown, the N8 list, the owner of `/dev/tpmrm0`, the
+list, the modules unit, the system call filter, lockdown, the N8 list, the owner of `/dev/tpmrm0` (`tss:tss` 0660,
+opened through the agent's group `tss`), the
 sysctl file in the initrd).
 
 ## Set up a node
