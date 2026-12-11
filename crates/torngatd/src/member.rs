@@ -1223,6 +1223,9 @@ fn end(ctx: &Ctx, id: NodeId, i: &MemberInstruction) -> Res<Outcome> {
         .as_ref()
         .is_some_and(|m| m.id == id && m.cluster == i.cluster_uid)
     {
+        // Ended meanwhile (another told end, or the controller program's): the mark written then
+        // stays, even when this instruction's id is higher; as `act_as_controller` does with no
+        // section. The next instruction of a higher id writes nothing either: there is no section.
         return Ok(Outcome::Stay);
     }
     cfg.member = None;
@@ -3010,5 +3013,27 @@ pub(crate) mod tests {
             Outcome::Stay
         );
         assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        // The section on disk another membership's (another id, another cluster) while the
+        // agent's context names member 2 of cluster 1: nothing written.
+        for other in [3, 0] {
+            member(d, 2, false);
+            let c = ctx(d, &ca);
+            let mut now = crate::node_config(d).unwrap();
+            let mut m = now.member.clone().unwrap();
+            if other == 0 {
+                m.cluster = uid(2).to_string();
+            } else {
+                m.id = other;
+            }
+            now.member = Some(m.clone());
+            write_section(d, &now, Some(m)).unwrap();
+            let before = std::fs::read(d.join("node.json")).unwrap();
+            assert_eq!(
+                act(&c, &told(2, MemberAction::Leave)).await.unwrap(),
+                Outcome::Stay,
+                "{other}"
+            );
+            assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        }
     }
 }

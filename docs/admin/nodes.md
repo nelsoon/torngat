@@ -509,7 +509,9 @@ at most one of three parts:
   - `unknown`: any other failure; `journalctl -u torngatd -u torngat-controller-wipe` says which.
 
 The wipe is tried again every minute. Only the last wipe counts: one that fails after one that succeeded makes the
-membership `clearing` again. `{}` (none of the three) means the node never held a membership, or ended one under a
+membership `clearing` again. `"unknown_parts": true` means the node is of a later release and reported something
+this release does not know: it is never read as a node that holds nothing, whatever else the report shows. `{}`
+(none of the three, and no `unknown_parts`) means the node never held a membership, or ended one under a
 release before this one: a node that ended a membership under an earlier release and still has its store and keys
 in `/var/lib/torngat-controller` also reports `{}` (no migration: run `torngatd member reset` there). A node that
 was reset with `torngatd member reset` reports `cleared` or `clearing`. No `membership` at all means a node of an earlier release. What the

@@ -127,3 +127,24 @@ async fn the_membership_is_sent_at_once_when_it_changes() {
     let _ = task.await;
     e.store.shutdown().await.unwrap();
 }
+
+/// RR-2 fix round 2 (#240, owner's decisions Q63 a and Q66 a): a report with a part this release
+/// does not know (a later release's agent) is stored, and the record that it had one is kept in
+/// the store: read back, the report is not one that holds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_with_an_unknown_part_is_stored_as_such() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    c.register(torngat_proto::v1::RegisterRequest {
+        api_version: torngat_proto::API_VERSION.into(),
+        node_status_json: br#"{"membership":{"retired":{}}}"#.to_vec(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let got = stored(&e, "n1").await.expect("a membership stored");
+    assert!(got.has_unknown_parts(), "{got:?}");
+    assert_eq!((got.held, got.cleared, got.clearing), (None, None, None));
+    e.store.shutdown().await.unwrap();
+}

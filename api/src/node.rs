@@ -608,7 +608,9 @@ pub const CONTROLLER_REFUSAL_RECOVERY_CUT_SHORT: &str = "recovery_cut_short";
 /// three parts. Unknown fields are skipped in the parts, so that what a later release adds reads
 /// here too. An unknown part of the report itself is read too, but not dropped unseen: the report
 /// records that one was there ([`MembershipReport::has_unknown_parts`], owner's decision Q63 a),
-/// so that a reader never takes a report of a later release for one that holds nothing.
+/// so that a reader never takes a report of a later release for one that holds nothing. The record
+/// is kept where the report is stored (owner's decision Q66 a): it is written as the reserved part
+/// [`UNKNOWN_PARTS`], which reads back as an unknown part.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MembershipReport {
     /// `node.json` has a member section: this membership.
@@ -622,14 +624,23 @@ pub struct MembershipReport {
     /// `node.json` has the mark, and no wipe exited 0 in the agent's run: why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearing: Option<ClearingMembership>,
-    /// Whether the report as read had a part this release does not know. Never written: a report
-    /// this release makes has none.
+    /// Whether the report as read had a part this release does not know. Written as
+    /// `"unknown_parts": true` ([`UNKNOWN_PARTS`]) when it had one, else as nothing: a report a
+    /// node of this release makes has none.
     #[serde(flatten)]
     pub unknown: UnknownParts,
 }
 
+/// The part a stored [`MembershipReport`] carries when the report as read had a part this release
+/// does not know (`"unknown_parts": true`). Reserved: no release names a part of the report so.
+/// Like any part this release does not know, it reads as one (whatever its value), so that the
+/// record is kept through a store and a read back, by this release and by the next.
+pub const UNKNOWN_PARTS: &str = "unknown_parts";
+
 /// Whether a [`MembershipReport`] as read had parts this release does not know (their content is
-/// not kept). Written as nothing.
+/// not kept). Written as [`UNKNOWN_PARTS`] when it had, else as nothing. Only the entries the
+/// report's own fields did not take reach it (`#[serde(flatten)]`): `held`, `cleared` and
+/// `clearing` are never counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UnknownParts(bool);
 
@@ -643,13 +654,17 @@ impl UnknownParts {
 impl Serialize for UnknownParts {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        s.serialize_map(Some(0))?.end()
+        let mut map = s.serialize_map(Some(usize::from(self.0)))?;
+        if self.0 {
+            map.serialize_entry(UNKNOWN_PARTS, &true)?;
+        }
+        map.end()
     }
 }
 
 impl<'de> Deserialize<'de> for UnknownParts {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        /// Counts the entries left over, reading none of them into memory.
+        /// Whether any entry is left over, keeping none of them.
         struct Left;
         impl<'de> serde::de::Visitor<'de> for Left {
             type Value = UnknownParts;
@@ -729,7 +744,9 @@ impl MembershipReport {
     }
 
     /// At most one part; each with a cluster uid of its form, an id above 0, and a kind or reason
-    /// that is a lowercase token.
+    /// that is a lowercase token. A part this release does not know is accepted on purpose (a
+    /// later release's report is stored, Q63 a): it is recorded, not checked
+    /// ([`Self::has_unknown_parts`]).
     pub fn validate(&self) -> Result<(), InventoryError> {
         let parts = [
             self.held
@@ -2253,6 +2270,26 @@ mod tests {
         assert_eq!(read.validate(), Ok(()));
         assert!(read.has_unknown_parts());
         assert!(!serde_json::to_string(&read)?.contains("retired"));
+        // Q66 a: the record is kept where the report is stored, as the reserved part, and reads
+        // back as itself (known answer of the stored form; only added to).
+        let stored = r#"{"held":{"cluster_uid":"00112233445566778899aabbccddeeff","id":7,"kind":"witness"},"unknown_parts":true}"#;
+        assert_eq!(serde_json::to_string(&read)?, stored);
+        let back: MembershipReport = serde_json::from_str(stored)?;
+        assert_eq!(back, read);
+        assert!(back.has_unknown_parts());
+        assert_eq!(
+            serde_json::to_string(&serde_json::from_str::<MembershipReport>(
+                r#"{"retired":{"id":2}}"#
+            )?)?,
+            r#"{"unknown_parts":true}"#
+        );
+        // In the node's status as a whole: the same.
+        let status: NodeStatus = serde_json::from_str(r#"{"membership":{"retired":{"id":2}}}"#)?;
+        assert_eq!(status.validate(), Ok(()));
+        let membership = status.membership.clone().ok_or("no membership")?;
+        assert!(membership.has_unknown_parts());
+        let again: NodeStatus = serde_json::from_str(&serde_json::to_string(&status)?)?;
+        assert!(again.membership.ok_or("no membership")?.has_unknown_parts());
         let only_later: MembershipReport = serde_json::from_str(r#"{"retired":{"id":2}}"#)?;
         assert!(only_later.has_unknown_parts());
         assert_eq!(only_later.held, None);
