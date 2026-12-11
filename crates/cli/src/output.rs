@@ -264,6 +264,14 @@ pub fn member_notes(v: &Value) -> Vec<String> {
             field(m, "/node")
         )]);
     }
+    for m in v
+        .pointer("/members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        notes.extend(removal_note(m));
+    }
     if let Some(n) = v.pointer("/raft_note").and_then(Value::as_str) {
         notes.extend([sanitize(n.as_bytes())]);
     }
@@ -277,6 +285,73 @@ pub fn member_notes(v: &Value) -> Vec<String> {
         )]);
     }
     notes
+}
+
+/// What goes with a member's row about the removal of its role: while the removal is not over, its
+/// state, since when, what the node reports and what its machine may still hold (and why the state
+/// cannot be told for sure); for a current member whose node reports that membership cleared, that
+/// it is cleared on the node. Cleaned for the terminal.
+fn removal_note(m: &Value) -> Option<String> {
+    use torngat_api::node as n;
+    let text = |p: &str| m.pointer(p).and_then(Value::as_str);
+    let (id, node) = (field(m, "/id"), field(m, "/node"));
+    let reports = text("/node_reports");
+    let Some(state) = text("/removal") else {
+        // A current member whose node reports it cleared (`torngatd member reset` run there).
+        let note = format!(
+            "member {id} ({node}): cleared on the node: renew it (`torngat member renew`) or take \
+             its role away"
+        );
+        return (reports == Some(n::NODE_REPORTS_CLEARED)).then(|| sanitize(note.as_bytes()));
+    };
+    let said = match reports {
+        None => "nothing known (its node record is gone or cannot be read)".into(),
+        Some(n::NODE_REPORTS_HELD) => "holds a membership".into(),
+        // The API does not compare the report's cluster with the store's: a membership of
+        // another cluster cleared at a higher number shows so too (the leader compares it before
+        // it writes a mark).
+        Some(n::NODE_REPORTS_CLEARED) => "reports cleared (cluster not checked)".into(),
+        Some(n::NODE_REPORTS_NOTHING) => {
+            "holds nothing, but has not reported this membership cleared".into()
+        }
+        Some(n::NODE_REPORTS_UNKNOWN_PARTS) => "reports a part this release does not know".into(),
+        Some(n::NODE_REPORTS_NONE) => "no report (earlier release, or see the node's log)".into(),
+        Some(t) => match t
+            .strip_prefix(n::NODE_REPORTS_CLEARING)
+            .and_then(|r| r.strip_prefix(':'))
+        {
+            Some(reason) => format!("still clearing it ({reason})"),
+            None => t.to_owned(),
+        },
+    };
+    let held: Vec<&str> = m
+        .pointer("/may_hold")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|h| match h {
+            n::MAY_HOLD_STORE => "a copy of the store",
+            n::MAY_HOLD_MEMBER_KEYS => "its member keys",
+            n::MAY_HOLD_CA_KEY => "the cluster CA's key",
+            n::MAY_HOLD_PLATFORM_KEY => "the platform key",
+            other => other,
+        })
+        .collect();
+    let mut parts = vec![
+        format!(
+            "member {id} ({node}), its role being removed: {} since {}",
+            state.replace('_', " "),
+            field(m, "/since")
+        ),
+        format!("its node: {said}"),
+    ];
+    if !held.is_empty() {
+        parts.extend([format!("its machine may still hold {}", held.join(", "))]);
+    }
+    parts.extend(text("/removal_error").map(str::to_owned));
+    let note = parts.join("; ");
+    Some(sanitize(note.as_bytes()))
 }
 
 /// A node's roles, `-` for none.
@@ -591,6 +666,83 @@ mod tests {
         assert!(notes[2].contains("waits for the keys a leader needs"));
         assert!(notes[3].contains("has not reported that it holds them"));
         assert!(notes[4].contains("waits to be made a voter: its node must run the controller's"));
+    }
+
+    /// The notes on removals of member roles that are not over: the state, since when, what the
+    /// node reports (each token in words, `clearing` with its reason) and what its machine may
+    /// still hold; a mark that cannot be read; a current member its node reports cleared. Cleaned
+    /// for the terminal.
+    #[test]
+    fn removals_that_are_not_over() {
+        let removed = |reports: Option<&str>| {
+            let mut m = json!({"id": 5, "node": "s5", "kind": "controller", "state": "removed",
+                "since": "2026-01-01T00:00:00Z", "removal": "in_progress",
+                "may_hold": ["store", "member_keys", "ca_key", "platform_key"]});
+            if let Some(r) = reports {
+                m["node_reports"] = json!(r);
+            }
+            m
+        };
+        for (reports, said) in [
+            (
+                Some("not_reported"),
+                "its node: no report (earlier release, or see the node's log)",
+            ),
+            (Some("held"), "its node: holds a membership"),
+            (Some("clearing:busy"), "its node: still clearing it (busy)"),
+            (
+                Some("cleared"),
+                "its node: reports cleared (cluster not checked)",
+            ),
+            (
+                Some("nothing"),
+                "its node: holds nothing, but has not reported this membership cleared",
+            ),
+            (
+                Some("unknown_parts"),
+                "its node: reports a part this release does not know",
+            ),
+            (None, "its node: nothing known"),
+        ] {
+            let notes = member_notes(&json!({"members": [removed(reports)]}));
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(
+                notes[0].starts_with(
+                    "member 5 (s5), its role being removed: in progress since \
+                     2026-01-01T00:00:00Z; "
+                ) && notes[0].contains(said)
+                    && notes[0].ends_with(
+                        "; its machine may still hold a copy of the store, its member keys, \
+                         the cluster CA's key, the platform key"
+                    ),
+                "{reports:?}: {notes:?}"
+            );
+        }
+        let mut unreadable = removed(Some("held\u{1b}[31m"));
+        unreadable["removal"] = json!("failed");
+        unreadable["removal_error"] = json!("mark 5 cannot be read: nothing is decided from it");
+        let notes = member_notes(&json!({"members": [unreadable]}));
+        assert!(
+            notes[0].contains("failed since")
+                && notes[0].contains("its node: held^[[31m")
+                && notes[0].ends_with("; mark 5 cannot be read: nothing is decided from it"),
+            "{notes:?}"
+        );
+        // A current member: a note only when its node reports it cleared.
+        let current = |reports: &str| {
+            json!({"members": [{"id": 6, "node": "s6", "kind": "non_voting", "state": "ready",
+                "since": "2026-01-01T00:00:00Z", "node_reports": reports}]})
+        };
+        assert_eq!(
+            member_notes(&current("cleared")),
+            [
+                "member 6 (s6): cleared on the node: renew it (`torngat member renew`) or take its \
+              role away"
+            ]
+        );
+        for other in ["held", "nothing", "not_reported"] {
+            assert!(member_notes(&current(other)).is_empty(), "{other}");
+        }
     }
 
     #[test]

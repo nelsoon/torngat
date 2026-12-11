@@ -23,8 +23,12 @@
 //!    node holds: a mark `forced` or `forgotten` is written while the node may still hold its
 //!    copy of the store and, for a controller, the cluster CA's key and the platform key.
 //!
-//! Nothing writes or reads a mark yet but this crate (the readers and the writers come with the
-//! next steps of role removal).
+//! Who writes one (role removal, RR-3): the leader's removal pass (`torngat_controller::removals`,
+//! `reported` and `never_joined`, from the stored facts and the node's own report) and `restore`
+//! (`restore`, for each record of the backup that has none). Who reads one: the member gate
+//! ([`crate::admit::gate`], [`crate::create`]), which makes no new member for a node while a
+//! removed record of it has none, and what the API shows of a removal
+//! ([`crate::removal::shown`]).
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;

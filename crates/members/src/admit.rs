@@ -73,16 +73,100 @@ async fn get<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// What a grant makes ([`admissible`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grant {
+    /// A new member record (a new Raft id): the node is held to the member gate too ([`gate`]).
+    NewMember,
+    /// No new record: a standby's record made a controller's under its id, or the pre-check of a
+    /// renewal (the node necessarily holds the membership it renews). Not gated.
+    SameMember,
+}
+
+/// The member gate (role removal): whether a node may be made a new member, beyond the checks of
+/// the role's grant. Two halves:
+///
+/// - **(a)** every removed record of the node has its cleared mark ([`crate::cleared`]): a mark
+///   that cannot be read, or a record that cannot be read (it could be that node's), decides
+///   nothing and refuses;
+/// - **(b)** the node reports its membership (`status.membership`), holding nothing and clearing
+///   nothing, with no part this release does not know. A report that holds nothing is never read
+///   as clearing a record: only a mark does that (half a).
+///
+/// Half (a) is checked again by [`crate::create`] in the view it creates from. Half (b) is not (the
+/// node's report is not in that view): a report goes from holding nothing to `held` only by a join,
+/// and a join needs a current record, which only `create` makes.
+pub fn gate(node: &Node, members: &Members) -> Result<(), Refusal> {
+    let name = &node.metadata.name;
+    if let Some(id) = members.unreadable().next() {
+        return Err(Refusal::Precondition(format!(
+            "member record {id} cannot be read: it could be node {name}'s, so no new member is \
+             made for it until it can"
+        )));
+    }
+    let report = node.status.membership.as_ref();
+    let waiting = members.uncleared(name).map_err(|e| {
+        Refusal::Precondition(format!(
+            "{e}: nothing is decided from it, so node {name} is not made a member"
+        ))
+    })?;
+    if let Some((id, r)) = waiting.first() {
+        return Err(Refusal::Precondition(format!(
+            "node {name} was member {id} of the store, removed since {since}, and has not \
+             reported that membership cleared (what it reports of it: {said}): it becomes a member \
+             again only once it has; wait for it, or run `torngatd member reset` on the node",
+            since = rfc3339(r.since),
+            said = torngat_api::node::MembershipReport::of_member(report, *id),
+        )));
+    }
+    let Some(report) = report else {
+        return Err(Refusal::Precondition(format!(
+            "node {name} does not report its membership of the store (a release that does not, \
+             or a node.json it cannot read: see its log): update it first"
+        )));
+    };
+    if report.has_unknown_parts() {
+        return Err(Refusal::Precondition(format!(
+            "node {name} reports its membership with a part this release does not know: it is \
+             not read as holding nothing (update the controllers first)"
+        )));
+    }
+    if let Some(h) = &report.held {
+        return Err(Refusal::Precondition(format!(
+            "node {name} reports that it holds member {} of cluster {} ({}): it is made a member \
+             only once it holds none (`torngatd member reset` on the node clears a copy of \
+             another cluster or of an ended membership)",
+            h.id, h.cluster_uid, h.kind
+        )));
+    }
+    if let Some(c) = &report.clearing {
+        return Err(Refusal::Precondition(format!(
+            "node {name} is still clearing member {} of cluster {} ({}): it is made a member only \
+             once it has cleared it (wait, or run `torngatd member reset` on the node)",
+            c.id, c.cluster_uid, c.reason
+        )));
+    }
+    Ok(())
+}
+
+/// `t` as RFC 3339, or as `time` writes it when that cannot be done.
+fn rfc3339(t: time::OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| t.to_string())
+}
+
 /// What `node` (with the spec it has, or would have) becomes a new member with: its peer address
 /// and its recorded key (its identity's). Refused for a store without the id counter, while a
 /// controller member has no peer address, and for a node not active, not enrolled, enrolled with
 /// a file key while TPMs are required, without a peer address, or whose roles make no member. For
 /// a controller, also when its key is not held in a TPM (whatever the cluster's TPM setting), and
-/// while the cluster's boot setting accepts nothing in its `boot` or `db` list.
+/// while the cluster's boot setting accepts nothing in its `boot` or `db` list. For a new member
+/// record ([`Grant::NewMember`]), also by the member gate ([`gate`]), after every other check.
 pub async fn admissible(
     store: &Store,
     node: &Node,
     members: &Members,
+    grant: Grant,
 ) -> Result<NewMember, Refusal> {
     let name = &node.metadata.name;
     members.counter()?;
@@ -132,6 +216,9 @@ pub async fn admissible(
              connection comes from is unknown or not one other members can reach"
         )));
     };
+    if grant == Grant::NewMember {
+        gate(node, members)?;
+    }
     Ok(NewMember {
         node: name.clone(),
         kind,

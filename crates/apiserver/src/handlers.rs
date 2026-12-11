@@ -718,8 +718,9 @@ pub async fn get_node(
 }
 
 /// Shows what the server keeps of a node apart from its record: its certificate, from its
-/// identity (the newest certificate issued to it), its member record of the store (from
-/// `members`), and the last check of its boot, whatever the stored status says.
+/// identity (the newest certificate issued to it), its member record of the store and the removals
+/// of its member roles that are not over (from `members` and the node's own report), and the last
+/// check of its boot, whatever the stored status says.
 async fn with_server_status(
     st: &AppState,
     node: &mut Node,
@@ -727,6 +728,12 @@ async fn with_server_status(
 ) -> Result<(), ApiError> {
     (node.status.member, node.status.member_error) =
         crate::members::status(members, &node.metadata.name);
+    node.status.role_removals = crate::members::removals(
+        members,
+        &node.metadata.name,
+        node.status.membership.as_ref(),
+        time::OffsetDateTime::now_utc(),
+    );
     node.status.boot = st
         .store
         .get(&boot_record_key(&node.metadata.name)?)
@@ -788,8 +795,10 @@ async fn on_node(st: &AppState, n: &Name) -> Result<Vec<&'static str>, ApiError>
     {
         found.push("images being imported");
     }
-    // A member of the store's Raft group leaves it first (its record removed, kept for good).
-    let hint = match crate::members::member_kind(st, n).await? {
+    // A member of the store's Raft group leaves it first (its record removed, kept for good), and
+    // the removal of its role is over (its records cleared: the node reported it, role removal).
+    let members = crate::members::read(st).await?;
+    let hint = match crate::members::member_kind(&members, n)? {
         Some(torngat_api::node::MemberKind::NonVoting) => {
             Some("a member record of the store (take its standby-controller role away)")
         }
@@ -800,6 +809,18 @@ async fn on_node(st: &AppState, n: &Name) -> Result<Vec<&'static str>, ApiError>
         None => None,
     };
     found.extend(hint);
+    let waits = match members.uncleared(n) {
+        Ok(waiting) if waiting.is_empty() => None,
+        Ok(_) => Some(
+            "a removal of a member role that is not over (its node has not reported the \
+             membership cleared, see `torngat member list`: wait for it, or run `torngatd member \
+             reset` on the node)",
+        ),
+        Err(_) => Some(
+            "a removal of a member role that cannot be told (a cleared mark that cannot be read)",
+        ),
+    };
+    found.extend(waits);
     Ok(found)
 }
 

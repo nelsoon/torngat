@@ -678,7 +678,7 @@ pub(crate) async fn expire_reports(local: Arc<Local>, supervisor: Arc<Supervisor
 /// Where the wipe of the controller's directory stands for the mark of an ended membership that
 /// `node.json` holds ([`membership_report`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Wiped {
+pub(crate) enum Wiped {
     /// A wipe begun under this mark exited 0 in this run, or the mark needs none (no section and
     /// no controller's directory at the agent's start).
     Done,
@@ -696,7 +696,7 @@ enum Wiped {
 /// `None` (the field absent, as a node of an earlier release) for a `node.json` whose section or
 /// mark is not of the form the status takes: a report the controller refuses would refuse the
 /// node's whole status.
-fn membership_report(cfg: &NodeConfig, wiped: Wiped) -> Option<MembershipReport> {
+pub(crate) fn membership_report(cfg: &NodeConfig, wiped: Wiped) -> Option<MembershipReport> {
     use torngat_api::node::{CLEARING_NO_WIPE, CLEARING_PENDING};
     let mut r = MembershipReport::default();
     if let Some(m) = &cfg.member {

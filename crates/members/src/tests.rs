@@ -290,7 +290,10 @@ async fn a_removed_record_is_never_changed_replaced_or_deleted() {
             Err(MemberError::Removed(i)) if i == id
         ));
     }
-    // The node is a member again only under a new id; the tombstone is as it was.
+    // The node is a member again only under a new id, once that removal is cleared (role
+    // removal's gate); the tombstone is as it was.
+    let cleared = crate::cleared::Mark::new(crate::cleared::How::Reported, at(7));
+    crate::cleared::mark(&s, id, &cleared).await.unwrap();
     let again = create(&s, &new("n2"), at(7)).await.unwrap();
     assert!(again > id);
     let after = s.get(&record_key(id).unwrap()).await.unwrap().unwrap();
@@ -782,8 +785,19 @@ async fn a_restore_makes_the_restored_node_a_new_member_and_ends_the_others() {
             kept: true,
         }]
     );
-    // One record more, the restored controller's, and the pin of its member key (#144 S1-3).
-    assert_eq!(after.len(), backup.len() + 2);
+    // One record more, the restored controller's, and the pin of its member key (#144 S1-3); and
+    // since role removal (RR-3), a cleared mark `restore` for each record of the backup (all four
+    // had none), none for the restored controller's new record.
+    let backup_ids = [FIRST_ID, gone, standby, leaving];
+    assert_eq!(after.len(), backup.len() + 2 + backup_ids.len());
+    for old_id in backup_ids {
+        let mark = m.cleared(old_id).unwrap().unwrap();
+        assert_eq!(
+            (mark.how, mark.time, mark.by),
+            (crate::cleared::How::Restore, at(10), None)
+        );
+    }
+    assert_eq!(m.cleared(id).unwrap(), None);
     assert_eq!(m.pin(id), Some("9a".repeat(32).as_str()));
     // The next member takes the id after the restored one, never one given before.
     assert_eq!(create(&s, &new("n4"), at(11)).await.unwrap(), id + 1);
@@ -1677,6 +1691,7 @@ mod level_tests {
     }
 }
 
+mod gate;
 mod role_removal;
 
 mod recovery_tests {
