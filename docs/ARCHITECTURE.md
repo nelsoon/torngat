@@ -126,7 +126,11 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   revision, and `Store::local_get`; both for the peer transport, the first for its authorization
   (its member list), the second for the stored level, which gives the peer protocol number and the
   standby's start-up check of its own numbers) may be behind by any amount; only the callers the
-  design allows use it, and a test pins them by file.
+  design allows use it, and a test pins them by file. `Store::local_list` (one page of it) and
+  `Store::wait_applied` (until a position is applied, by a deadline) are there for API reads served
+  from a member's copy, which come with R3; how each read is served (the leader, the copy, or the
+  copy behind a read index) is `routes::read_mode`, decided by the caller, `consistency=leader`
+  and the copy's follower half.
 - A stopped store can be read and forced offline, with no Raft core (`crates/store/src/recover.rs`),
   for the recovery of a controller whose cluster lost its majority (#234): `summary` shows its
   vote, its log's last, purged and committed entries, its applied entry and every membership it

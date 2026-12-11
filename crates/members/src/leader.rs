@@ -169,6 +169,12 @@ struct CurrentState {
     confirmed_for: Duration,
     grace: Duration,
     held: Mutex<Confirmation>,
+    /// Where a read index of the leader comes from, for the follower half; set once
+    /// ([`Current::read_from`]). None: this member cannot catch up, and is never fresh.
+    source: std::sync::OnceLock<Arc<dyn ReadIndexed>>,
+    /// One catch-up at a time ([`Current::catch_up`]): requests that find the copy behind wait for
+    /// the one in flight instead of each asking the leader.
+    catching: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug, Default)]
@@ -214,11 +220,22 @@ pub trait ReadIndexed: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<(), ReadIndexError>> + Send + '_>>;
 }
 
+/// Why a member could not catch up with the leader ([`Current::catch_up`]).
+#[derive(Debug, thiserror::Error)]
+pub enum CatchUpError {
+    /// No read index source was given ([`Current::read_from`]).
+    #[error("no way to ask the leader for a read index")]
+    NoSource,
+    #[error("no read index of the leader applied: {0}")]
+    ReadIndex(ReadIndexError),
+}
+
 /// Records the follower half of `current` while it runs: every `every`, unless this replica takes
 /// itself for the leader (whose half the leader's confirmations record), a read index of the
-/// leader from `source`, bounded by `current`'s `confirmed_for` (one that took longer could not
-/// make the copy fresh). Each change of [`Follow`] is logged once. Runs until dropped.
-pub async fn follow_leader(current: Current, source: Arc<dyn ReadIndexed>, every: Duration) {
+/// leader from the source given to `current` ([`Current::read_from`]), bounded by its
+/// `confirmed_for` (one that took longer could not make the copy fresh). Each change of
+/// [`Follow`] is logged once. Runs until dropped.
+pub async fn follow_leader(current: Current, every: Duration) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was = current.follow();
@@ -227,12 +244,7 @@ pub async fn follow_leader(current: Current, source: Arc<dyn ReadIndexed>, every
         if current.0.store.believes_leader() {
             continue;
         }
-        let at = Instant::now();
-        let deadline = tokio::time::Instant::now() + current.0.confirmed_for;
-        let outcome = source.apply_read_index(deadline).await;
-        if outcome.is_ok() {
-            current.record_read_index(at);
-        }
+        let outcome = current.apply_read_index().await;
         let now = current.follow();
         if now != was {
             if now == Follow::Fresh {
@@ -269,7 +281,43 @@ impl Current {
             confirmed_for,
             grace,
             held: Mutex::default(),
+            source: std::sync::OnceLock::new(),
+            catching: tokio::sync::Mutex::new(()),
         }))
+    }
+
+    /// Takes read indexes of the leader from `source` from now on, for the follower half
+    /// ([`follow_leader`], [`Current::catch_up`]). Set once: `false`, and nothing changed, when a
+    /// source was given already.
+    pub fn read_from(&self, source: Arc<dyn ReadIndexed>) -> bool {
+        self.0.source.set(source).is_ok()
+    }
+
+    /// Makes this member's copy fresh, if it is not ([`Follow::Fresh`]): one read index of the
+    /// leader, bounded by `confirmed_for`, recorded once applied. One at a time: a request that
+    /// finds another under way waits for it, then asks only if the copy is still not fresh. For
+    /// the API on a member that does not lead (Q102 a): a copy that cannot catch up answers
+    /// nothing.
+    pub async fn catch_up(&self) -> Result<(), CatchUpError> {
+        let _one = self.0.catching.lock().await;
+        if self.follow() == Follow::Fresh {
+            return Ok(());
+        }
+        self.apply_read_index().await
+    }
+
+    /// One read index of the leader from the source, bounded by `confirmed_for`, recorded with the
+    /// time it was asked once applied.
+    async fn apply_read_index(&self) -> Result<(), CatchUpError> {
+        let source = self.0.source.get().ok_or(CatchUpError::NoSource)?;
+        let at = Instant::now();
+        let deadline = tokio::time::Instant::now() + self.0.confirmed_for;
+        source
+            .apply_read_index(deadline)
+            .await
+            .map_err(CatchUpError::ReadIndex)?;
+        self.record_read_index(at);
+        Ok(())
     }
 
     /// What this controller may do as the leader now.
@@ -535,6 +583,8 @@ mod tests {
             self.asked.fetch_add(1, SeqCst);
             let fail = self.fail.load(SeqCst);
             Box::pin(async move {
+                // As a leader's answer: not at once.
+                tokio::time::sleep(Duration::from_millis(30)).await;
                 if fail {
                     Err("no leader".into())
                 } else {
@@ -586,11 +636,8 @@ mod tests {
             Duration::from_millis(600),
         );
         let source = Arc::new(Source::default());
-        let task = tokio::spawn(follow_leader(
-            current.clone(),
-            source.clone(),
-            Duration::from_millis(50),
-        ));
+        assert!(current.read_from(source.clone()));
+        let task = tokio::spawn(follow_leader(current.clone(), Duration::from_millis(50)));
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(current.follow(), Follow::Fresh, "kept fresh past the bound");
         assert!(
@@ -610,6 +657,61 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// Q102 a, `catch_up`: a fresh copy asks nothing; one behind asks one read index for any
+    /// number of requests at once, and is fresh after it; one whose read index fails stays
+    /// behind and says so; without a source it cannot catch up.
+    #[tokio::test]
+    async fn a_copy_behind_catches_up_once_for_many_requests() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let store = no_leader(dir.path()).await;
+        let current = Current::with_bounds(
+            store.clone(),
+            Duration::from_millis(300),
+            Duration::from_millis(600),
+        );
+        assert!(matches!(
+            current.catch_up().await,
+            Err(CatchUpError::NoSource)
+        ));
+        let source = Arc::new(Source::default());
+        assert!(current.read_from(source.clone()));
+        assert!(!current.read_from(source.clone()), "set once");
+        let all = catch_up_at_once(10, &current).await;
+        assert!(all.iter().all(Result::is_ok), "{all:?}");
+        assert_eq!(source.asked.load(SeqCst), 1, "one for all");
+        assert_eq!(current.follow(), Follow::Fresh);
+        current.catch_up().await.unwrap();
+        assert_eq!(source.asked.load(SeqCst), 1, "fresh: nothing asked");
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        source.fail.store(true, SeqCst);
+        assert!(matches!(
+            current.catch_up().await,
+            Err(CatchUpError::ReadIndex(_))
+        ));
+        assert_eq!(current.follow(), Follow::Behind);
+        source.fail.store(false, SeqCst);
+        current.catch_up().await.unwrap();
+        assert_eq!(current.follow(), Follow::Fresh);
+        assert_eq!(source.asked.load(SeqCst), 3);
+        store.shutdown().await.unwrap();
+    }
+
+    /// `n` catch-ups of `current` at once.
+    async fn catch_up_at_once(n: usize, current: &Current) -> Vec<Result<(), CatchUpError>> {
+        let tasks: Vec<_> = (0..n)
+            .map(|_| {
+                let c = current.clone();
+                tokio::spawn(async move { c.catch_up().await })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for t in tasks {
+            out.push(t.await.unwrap());
+        }
+        out
+    }
+
     /// A replica that takes itself for the leader asks no read index (its half is the leader's).
     #[tokio::test]
     async fn the_leader_asks_itself_no_read_index() {
@@ -618,11 +720,8 @@ mod tests {
         let store = single(dir.path()).await;
         let current = Current::new(store.clone());
         let source = Arc::new(Source::default());
-        let task = tokio::spawn(follow_leader(
-            current.clone(),
-            source.clone(),
-            Duration::from_millis(20),
-        ));
+        assert!(current.read_from(source.clone()));
+        let task = tokio::spawn(follow_leader(current.clone(), Duration::from_millis(20)));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(source.asked.load(SeqCst), 0);
         assert_eq!(current.follow(), Follow::Lost);

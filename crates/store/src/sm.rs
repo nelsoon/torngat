@@ -148,12 +148,26 @@ impl StateMachine {
         prefixes: &[Prefix],
     ) -> io::Result<(crate::Rows, Option<u64>)> {
         let view = self.db.snapshot();
-        let applied: Option<LogIdOf<TypeConfig>> = read(&view, &self.meta, LAST_APPLIED_LOG)?;
+        let applied = self.applied_in(&view)?;
         let mut out = Vec::new();
         for p in prefixes {
             out.extend(self.list_in(&view, p, None, usize::MAX)?);
         }
-        Ok((out, applied.map(|l| l.index())))
+        Ok((out, applied))
+    }
+
+    /// Up to `limit` keys under `prefix` after `start_after`, and the index of the last entry
+    /// applied, from one view of the local state ([`StateMachine::list_applied`], one page).
+    pub(crate) fn list_applied_page(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+    ) -> io::Result<(crate::Rows, Option<u64>)> {
+        let view = self.db.snapshot();
+        let applied = self.applied_in(&view)?;
+        let rows = self.list_in(&view, prefix, start_after, limit)?;
+        Ok((rows, applied))
     }
 
     fn list_in<R: Readable>(
@@ -221,11 +235,14 @@ impl StateMachine {
     /// `key` and the index of the last entry applied, from one view of the local state.
     pub(crate) fn get_applied(&self, key: &Key) -> io::Result<(Option<Versioned>, Option<u64>)> {
         let view = self.db.snapshot();
-        let applied: Option<LogIdOf<TypeConfig>> = read(&view, &self.meta, LAST_APPLIED_LOG)?;
-        Ok((
-            read(&view, &self.data, key.as_str())?,
-            applied.map(|l| l.index()),
-        ))
+        let applied = self.applied_in(&view)?;
+        Ok((read(&view, &self.data, key.as_str())?, applied))
+    }
+
+    /// The index of the last entry applied in `view` (`None` before the first).
+    fn applied_in<R: Readable>(&self, view: &R) -> io::Result<Option<u64>> {
+        let applied: Option<LogIdOf<TypeConfig>> = read(view, &self.meta, LAST_APPLIED_LOG)?;
+        Ok(applied.map(|l| l.index()))
     }
 
     fn read_applied<R: Readable>(&self, view: &R) -> io::Result<SnapshotMetaOf<TypeConfig>> {

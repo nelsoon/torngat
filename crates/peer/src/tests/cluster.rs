@@ -383,15 +383,11 @@ async fn a_follower_is_fresh_only_while_it_applies_the_leaders_read_index() {
     let follower = (1..=3).find(|i| *i != leader).unwrap();
     let bound = Duration::from_secs(1);
     let current = Current::with_bounds(c.store(follower).clone(), bound, 3 * bound);
-    let source = Arc::new(ReadIndexClient::new(
+    assert!(current.read_from(Arc::new(ReadIndexClient::new(
         c.nodes[&follower].dialer.clone(),
         c.store(follower).clone(),
-    ));
-    let task = tokio::spawn(follow_leader(
-        current.clone(),
-        source,
-        Duration::from_millis(200),
-    ));
+    ))));
+    let task = tokio::spawn(follow_leader(current.clone(), Duration::from_millis(200)));
     until("the follower's copy is fresh", || {
         current.follow() == Follow::Fresh
     })

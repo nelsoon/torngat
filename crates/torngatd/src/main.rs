@@ -2344,11 +2344,9 @@ pub(crate) fn follow_leader(
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let source =
         torngat_peer::read::ReadIndexClient::new(wired.dialer.clone(), wired.store.clone());
-    torngat_members::leader::follow_leader(
-        current,
-        Arc::new(source),
-        torngat_members::leader::FOLLOW_EVERY,
-    )
+    // Also where its API catches up before it checks a key (Q102 a).
+    current.read_from(Arc::new(source));
+    torngat_members::leader::follow_leader(current, torngat_members::leader::FOLLOW_EVERY)
 }
 
 /// Reads `key` on this replica behind the leader's read index ([`linearized`]).
@@ -4333,6 +4331,7 @@ mod tests {
         assert!(services.contains("current: ctl.current.clone(),"));
         let helper = item(code, "\npub(crate) fn follow_leader(");
         assert!(helper.contains("torngat_peer::read::ReadIndexClient::new("));
+        assert!(helper.contains("current.read_from(Arc::new(source));"));
         assert!(helper.contains("torngat_members::leader::FOLLOW_EVERY"));
         let text = std::fs::read_to_string(src.join("standby_api.rs")).unwrap();
         let standby = code_of(&text);

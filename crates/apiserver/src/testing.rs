@@ -213,6 +213,51 @@ async fn fronts() -> (
     );
 }
 
+/// Read indexes of the leader for the replica `me`, carried by the in-process Raft network `net`
+/// (under its cuts, [`TestNet::call`]): the leader among `all` that `me` knows gives one
+/// ([`Store::read_index`]) and `me` applies it ([`Store::linearized`]), as the peer transport's
+/// `ReadIndexClient` does between machines.
+pub fn reads_in_process(
+    net: TestNet,
+    me: Store,
+    all: BTreeMap<torngat_store::NodeId, Store>,
+) -> Arc<dyn torngat_members::leader::ReadIndexed> {
+    struct InProcess {
+        net: TestNet,
+        me: Store,
+        all: BTreeMap<torngat_store::NodeId, Store>,
+    }
+    impl torngat_members::leader::ReadIndexed for InProcess {
+        fn apply_read_index(
+            &self,
+            deadline: tokio::time::Instant,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<(), torngat_members::leader::ReadIndexError>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async move {
+                let (id, leader) = self
+                    .me
+                    .known_leader()
+                    .and_then(|id| Some((id, self.all.get(&id)?)))
+                    .ok_or("no leader known")?;
+                let index = self
+                    .net
+                    .call(self.me.id(), id, leader.read_index())
+                    .await
+                    .map_err(|e| e.to_string())??;
+                self.me.linearized(index, deadline).await.map(drop)?;
+                Ok(())
+            })
+        }
+    }
+    Arc::new(InProcess { net, me, all })
+}
+
 /// Three controllers `m1..m3` (Raft ids 1..3), all voters of one store on the in-process Raft
 /// network, each serving the API over TLS on its own loopback address at the same port
 /// (`127.0.0.<id>:port`), as `torngatd run` serves it: its member record's address is
@@ -301,6 +346,10 @@ impl Three {
             state.leader = Leader::new(store.clone(), records.clone()).with_ports(7443, port);
             state.consoles = consoles(*id);
             state.current = Current::with_bounds(store.clone(), confirmed_for, grace);
+            // A member that does not lead catches up before it checks a key (Q102 a).
+            state
+                .current
+                .read_from(reads_in_process(net.clone(), store.clone(), stores.clone()));
             currents.insert(*id, state.current.clone());
             let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
             let incoming = futures_util::stream::unfold((front, acceptor), |(l, a)| async move {
@@ -441,6 +490,11 @@ impl Three {
         state.uploads = None;
         state.runs = crate::Runs::NoServices;
         state.leader = Leader::new(store.clone(), self.records.clone()).with_ports(7443, self.port);
+        state.current.read_from(reads_in_process(
+            self.net.clone(),
+            store.clone(),
+            self.stores.clone(),
+        ));
         let acceptor = tokio_rustls::TlsAcceptor::from(self.config.clone());
         let incoming = futures_util::stream::unfold((front, acceptor), |(l, a)| async move {
             let (tcp, _) = l.accept().await.ok()?;

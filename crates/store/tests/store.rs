@@ -1867,3 +1867,149 @@ async fn callers_of_a_cached_value_share_a_failed_read() {
     );
     s.shutdown().await.unwrap();
 }
+
+/// #144 8d: `local_list` is one page of the local view: in key order after `start_after`, at most
+/// `limit` rows, with the applied index of its view, which no row's revision is above. On a
+/// follower cut off from the leader it is behind (it does not show a write made since) and says
+/// how far; once it has applied the write, it shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_list_is_one_page_of_this_replicas_copy() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let stores = three(&net, &dirs, Duration::from_secs(5)).await;
+    let prefix = Prefix::new("compute", ["orgs", "acme", "instances"]).unwrap();
+    let mut last = 0;
+    for n in ["a1", "a2", "a3", "a4", "a5"] {
+        last = put_on_leader(&stores, None, key(n), n.as_bytes()).await;
+    }
+    let (leader, others) = leader_and_others(&stores, None).await;
+    let follower = others[0];
+    applied(follower, last).await;
+    let names = |view: torngat_store::LocalView| {
+        let applied = view.applied_index().unwrap();
+        view.into_stale_rows()
+            .into_iter()
+            .map(|(_, v)| {
+                assert!(v.revision <= applied, "{} above {applied}", v.revision);
+                String::from_utf8(v.value).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let page = follower.local_list(&prefix, None, 2).unwrap();
+    assert!(page.applied_index() >= Some(last));
+    assert_eq!(names(page), ["a1", "a2"]);
+    let page = follower.local_list(&prefix, Some(&key("a2")), 2).unwrap();
+    assert_eq!(names(page), ["a3", "a4"]);
+    let page = follower.local_list(&prefix, Some(&key("a4")), 10).unwrap();
+    assert_eq!(names(page), ["a5"]);
+    assert!(
+        follower
+            .local_list(&prefix, None, 0)
+            .unwrap()
+            .into_stale_rows()
+            .is_empty()
+    );
+
+    net.isolate(follower.id());
+    let r = leader
+        .put(key("a0"), b"a0".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let page = follower.local_list(&prefix, None, 10).unwrap();
+    assert!(page.applied_index() < Some(r), "{page:?}");
+    assert_eq!(names(page), ["a1", "a2", "a3", "a4", "a5"]);
+    net.heal();
+    applied(follower, r).await;
+    let page = follower.local_list(&prefix, None, 1).unwrap();
+    assert_eq!(names(page), ["a0"]);
+
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+    assert!(matches!(
+        stores[0].local_list(&prefix, None, 1),
+        Err(StoreError::Closed)
+    ));
+}
+
+/// #144 8d: `wait_applied` returns once this replica has applied the position, and at its
+/// deadline at the latest: a follower cut off from the leader answers `Unavailable` then, not
+/// before; healed, it returns once it has applied the write; a position already applied returns at
+/// once; a stopped store answers `Closed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_applied_waits_for_the_position_until_its_deadline() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let stores = three(&net, &dirs, Duration::from_secs(5)).await;
+    let r1 = put_on_leader(&stores, None, key("w"), b"1").await;
+    let (leader, others) = leader_and_others(&stores, None).await;
+    let follower = others[0];
+    let soon = || tokio::time::Instant::now() + Duration::from_secs(5);
+    follower.wait_applied(r1, soon()).await.unwrap();
+    assert!(
+        follower.local_get(&key("w")).unwrap().applied_index() >= Some(r1),
+        "applied once it returns"
+    );
+
+    net.isolate(follower.id());
+    let r2 = leader
+        .put(key("w"), b"2".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let bound = Duration::from_millis(400);
+    let started = tokio::time::Instant::now();
+    let r = follower.wait_applied(r2, started + bound).await;
+    assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    assert!(started.elapsed() >= bound, "not before its deadline");
+    assert!(started.elapsed() < bound * 5, "{:?}", started.elapsed());
+    // An earlier position is there already.
+    follower.wait_applied(r1, started).await.unwrap();
+
+    net.heal();
+    follower.wait_applied(r2, soon()).await.unwrap();
+    let got = follower
+        .local_get(&key("w"))
+        .unwrap()
+        .into_stale_value()
+        .unwrap();
+    assert_eq!(got.revision, r2);
+
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+    assert!(matches!(
+        stores[0].wait_applied(r1, soon()).await,
+        Err(StoreError::Closed)
+    ));
+}
+
+/// `local_list` is not linearizable: as `local_view`, only the callers the design allows, by
+/// file. In this version only the store and its tests: API reads served from a member's copy
+/// add their file here by name in the change that wires them (R3).
+#[test]
+fn local_list_is_called_only_where_allowed() {
+    const ALLOWED: [&str; 2] = ["crates/store/src/lib.rs", "crates/store/tests/store.rs"];
+    let found = files_using("local_list");
+    assert!(
+        found.iter().all(|f| ALLOWED.contains(&f.as_str())),
+        "Store::local_list used where the design does not allow it: {found:?}"
+    );
+    assert!(found.iter().any(|f| f == ALLOWED[0]), "{found:?}");
+    assert!(uses("s.local_list(&p, None, 1)", "local_list"));
+    assert!(!uses("a_local_list_is", "local_list") && !uses("local_lister", "local_list"));
+}
+
+/// `wait_applied` makes a member's copy at least as new as a position a client names, after
+/// which only a local read follows: only the callers the design allows, by file, as `local_list`.
+#[test]
+fn wait_applied_is_called_only_where_allowed() {
+    const ALLOWED: [&str; 2] = ["crates/store/src/lib.rs", "crates/store/tests/store.rs"];
+    let found = files_using("wait_applied");
+    assert!(
+        found.iter().all(|f| ALLOWED.contains(&f.as_str())),
+        "Store::wait_applied used where the design does not allow it: {found:?}"
+    );
+    assert!(found.iter().any(|f| f == ALLOWED[0]), "{found:?}");
+    assert!(uses("s.wait_applied(r, d)", "wait_applied"));
+    assert!(!uses("wait_applied_waits", "wait_applied"));
+}
