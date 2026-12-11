@@ -430,7 +430,7 @@ fn snapshots(c: &Cluster) -> SnapshotClient<Channel> {
 }
 
 /// `r` grown by `grow` until its encoded form is exactly `size` bytes.
-fn sized<M: prost::Message>(mut r: M, size: usize, grow: impl Fn(&mut M, usize)) -> M {
+pub(super) fn sized<M: prost::Message>(mut r: M, size: usize, grow: impl Fn(&mut M, usize)) -> M {
     let base = r.encoded_len();
     grow(&mut r, size.saturating_sub(base + 8));
     while r.encoded_len() < size {

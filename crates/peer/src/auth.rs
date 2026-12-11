@@ -17,7 +17,8 @@
 //!    pre-vote, an append, a snapshot or a leader hand-over from a voter whose record says
 //!    controller (a standby is a learner by design: it never votes nor leads, even if Raft's
 //!    voters list it), and the meeting rule's `Recovered` from such a voter too; a read index
-//!    and the renewal of a peer certificate (`RenewPeer`) from any member (voter or learner); the
+//!    the renewal of a peer certificate (`RenewPeer`) and the API certificate's call
+//!    (`IssueApiCertificate`) from any member (voter or learner); the
 //!    keys a leader needs (`TakeControllerKeys`) only from a learner whose record is a
 //!    controller's (a voter already holds them; the leader checks its record again). A replica
 //!    that knows no voter yet (a learner before its first data) takes an append or a snapshot only from the
@@ -154,6 +155,8 @@ pub enum Call {
     RenewPeer,
     /// The keys a leader needs, for a controller member ([`crate::keys`]).
     ControllerKeys,
+    /// The certificate of the caller's API listeners ([`crate::api_cert`]).
+    ApiCertificate,
 }
 
 impl Call {
@@ -169,6 +172,7 @@ impl Call {
             "/torngat.peer.v1.Cluster/Recovered" => Self::Recovered,
             "/torngat.peer.v1.Cluster/RenewPeer" => Self::RenewPeer,
             "/torngat.peer.v1.Cluster/TakeControllerKeys" => Self::ControllerKeys,
+            "/torngat.peer.v1.Cluster/IssueApiCertificate" => Self::ApiCertificate,
             _ => return None,
         })
     }
@@ -267,7 +271,7 @@ pub(crate) fn may_call(
             | Call::Snapshot
             | Call::TransferLeader
             | Call::Recovered => standing.voter && member.kind == Kind::Controller,
-            Call::ReadIndex | Call::RenewPeer => true,
+            Call::ReadIndex | Call::RenewPeer | Call::ApiCertificate => true,
             // `learner` is never a voter.
             Call::ControllerKeys => standing.learner && member.kind == Kind::Controller,
         }

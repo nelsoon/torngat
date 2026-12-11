@@ -39,6 +39,10 @@ pub struct Member {
     pub kind: Kind,
     /// Gone for good: the record stays (ids are never reused), and every call is refused.
     pub removed: bool,
+    /// Its record is `learner` or `ready`: a member that receives the store and does not vote
+    /// (#144 8c, Q69 b: a member asks the leader for its API certificate only once its own record
+    /// says so, as the leader issues one only then).
+    pub learns: bool,
 }
 
 /// This replica's records of the members, removed ones included.

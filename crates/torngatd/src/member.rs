@@ -393,6 +393,7 @@ pub(crate) fn bootstrap(l: &MemberLeader) -> torngat_peer::Bootstrap {
             spki_sha256: l.spki_sha256.clone(),
             kind: torngat_peer::Kind::Controller,
             removed: false,
+            learns: false,
         },
     }
 }
@@ -542,6 +543,9 @@ pub(crate) struct StandbyCtx {
     pub reports: crate::program::Reports,
     /// How many times its store could not start (each is logged, then tried again).
     pub failed_starts: Arc<std::sync::atomic::AtomicUsize>,
+    /// Its API ([`crate::standby_api`], #144 8c): the node's name and where it listens. `None`:
+    /// it serves none (the agent's own tests of a member).
+    pub api: Option<(Name, crate::standby_api::At)>,
 }
 
 /// How often a member reads the cluster level from its own replica.
@@ -595,6 +599,8 @@ pub(crate) struct Standby {
     level: tokio::task::JoinHandle<()>,
     /// A controller member's: its certificate and the keys ([`crate::promotion`]).
     promotion: Option<tokio::task::JoinHandle<()>>,
+    /// Its API ([`crate::standby_api`]).
+    api: Option<crate::standby_api::StandbyApi>,
 }
 
 impl Standby {
@@ -715,17 +721,38 @@ impl Standby {
             ))),
             _ => None,
         };
+        // Its API, served with a certificate the leader issues it (#144 8c): a failure to start it
+        // leaves the store running. Its start fails only when the administrator keys' store key
+        // (a constant, `admin_keys_key`) cannot be built, which no input changes, so it is not
+        // tried again: the member serves no API until its program starts again (logged).
+        let api = ctx.api.as_ref().and_then(|(node, at)| {
+            crate::standby_api::StandbyApi::start(
+                data,
+                node.clone(),
+                &ctx.ca_der,
+                *at,
+                wired.clone(),
+            )
+            .inspect_err(|e| {
+                tracing::error!(error = %e, "this member's API cannot start: it serves none");
+            })
+            .ok()
+        });
         Ok(Self {
             wired,
             stop,
             listener,
             level,
             promotion,
+            api,
         })
     }
 
-    /// Stops its listener, then its store.
+    /// Stops its API, then its listener, then its store.
     pub(crate) async fn stop(self) -> Res<()> {
+        if let Some(api) = self.api {
+            api.stop().await;
+        }
         let _ = self.stop.send(true);
         self.level.abort();
         let _ = self.level.await;
@@ -1460,6 +1487,7 @@ pub(crate) mod tests {
                 promotion: None,
                 reports: crate::program::Reports::default(),
                 failed_starts: Arc::default(),
+                api: None,
             }),
             replica,
         }

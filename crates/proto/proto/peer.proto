@@ -168,10 +168,31 @@ message ControllerKeysReply {
   bytes platform_key = 3;
 }
 
+// A member asks the leader for the certificate of its API listeners (`api.torngat`, #144 8c), on
+// its own peer connection, authenticated by its current peer certificate for the key pinned for it.
+// Any member of the leader's membership (a voter or a learner) may make the call; only the
+// confirmed leader that holds the cluster CA answers, only to a member whose record is `learner`
+// or `ready`, at most once a minute per member (RESOURCE_EXHAUSTED). Added after protocol 1's first
+// release, in the same number: a member that does not know it refuses it as an unknown call
+// (`UNIMPLEMENTED`).
+message ApiCertificateRequest {
+  Envelope envelope = 1;
+  // PKCS#10 CSR (DER) signed by a key the member made for its API listeners; only its public key
+  // is used. Never the member's peer key or its node key. Bounded by the service (4 KiB).
+  bytes csr_der = 2;
+}
+message ApiCertificateReply {
+  Envelope envelope = 1;
+  // The certificate for `api.torngat` and that key, then the cluster CA's certificate (PEM),
+  // valid 30 days from the leader's clock.
+  string chain_pem = 2;
+}
+
 // What members ask of each other beside Raft.
 service Cluster {
   rpc ReadIndex(ReadIndexRequest) returns (ReadIndexReply);
   rpc Recovered(RecoveredRequest) returns (RecoveredReply);
   rpc RenewPeer(RenewPeerRequest) returns (RenewPeerReply);
   rpc TakeControllerKeys(ControllerKeysRequest) returns (ControllerKeysReply);
+  rpc IssueApiCertificate(ApiCertificateRequest) returns (ApiCertificateReply);
 }

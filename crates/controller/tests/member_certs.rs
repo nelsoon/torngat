@@ -898,3 +898,276 @@ async fn a_peer_certificate_is_not_renewed_for_a_node_decommissioned_or_not_enro
         assert_eq!(pinned(&e, *id).await, Some(k.hash.clone()), "the pin stays");
     }
 }
+
+/// The CSR of the node key of `cfg` (a key file).
+fn node_key_csr(cfg: &AgentConfig) -> Vec<u8> {
+    let torngat_agent::NodeKey::File(pem) = &cfg.key else {
+        panic!("not a key file");
+    };
+    let key = torngat_pki::ca::parse_node_key(std::str::from_utf8(pem).unwrap()).unwrap();
+    torngat_pki::ca::node_csr(&key).unwrap()
+}
+
+/// A member `node` of `kind` (adding), its node enrolled and active, its peer key pinned: its id,
+/// the caller as the peer gate admits it (its pinned key), its node's configuration and its peer
+/// key.
+async fn pinned_member(
+    e: &common::Env,
+    node: &str,
+    kind: MemberKind,
+) -> (u64, torngat_peer::auth::Caller, AgentConfig, MemberKey) {
+    let cfg = node_cfg(e, node, "active").await;
+    let cert = leaf(&cfg);
+    let id = torngat_members::create(
+        &e.store,
+        &NewMember {
+            node: n(node),
+            kind,
+            address: Some("10.0.0.9:7445".parse().unwrap()),
+            spki_sha256: torngat_pki::spki_sha256(&cert).unwrap(),
+        },
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let k = member_key();
+    torngat_controller::member_certs::issue(
+        &e.store,
+        &e.ca,
+        &n(node),
+        &cert,
+        &k.csr,
+        &[],
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let caller = torngat_peer::auth::Caller {
+        id,
+        spki_sha256: k.hash.clone(),
+    };
+    (id, caller, cfg, k)
+}
+
+/// The names and extended key usages of a certificate: (DNS names, server auth, client auth, any
+/// other usage).
+fn profile(der: &[u8]) -> (Vec<String>, bool, bool, bool) {
+    let (_, c) = x509_parser::parse_x509_certificate(der).unwrap();
+    let names = c
+        .subject_alternative_name()
+        .unwrap()
+        .unwrap()
+        .value
+        .general_names
+        .iter()
+        .map(|g| match g {
+            x509_parser::extensions::GeneralName::DNSName(d) => (*d).to_owned(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    let eku = c.extended_key_usage().unwrap().unwrap().value;
+    let other = eku.any
+        || eku.code_signing
+        || eku.email_protection
+        || eku.time_stamping
+        || eku.ocsp_signing
+        || !eku.other.is_empty();
+    (names, eku.server_auth, eku.client_auth, other)
+}
+
+/// #144 8c, case 22 (`issue_api`, the leader's side of `Cluster.IssueApiCertificate`): an API
+/// certificate goes only to a member whose record is `learner` or `ready`, of either kind, for the
+/// key the gate admitted it with when that is the key pinned for it, for a CSR whose signature
+/// holds, of a P-256 key that is neither that pinned peer key nor its node key. The leaf is
+/// `api.torngat`, server authentication only, 30 days from the leader's clock, for the CSR's key,
+/// from the cluster CA. `adding`, `voter`, `removing`, `removed` and no record are refused, and
+/// nothing is written to the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_api_certificate_goes_only_to_a_member_for_its_own_key() {
+    use torngat_controller::member_certs::issue_api;
+    let e = env(Vec::new(), false).await;
+    first(&e).await;
+    let now = OffsetDateTime::now_utc();
+    let api = member_key();
+    let set = |id, from, to| {
+        let store = e.store.clone();
+        async move {
+            torngat_members::set_state(&store, id, &[from], to, OffsetDateTime::now_utc())
+                .await
+                .unwrap();
+        }
+    };
+    for (node, kind) in [
+        ("n1", MemberKind::NonVoting),
+        ("n2", MemberKind::Controller),
+    ] {
+        let (id, caller, cfg, peer) = pinned_member(&e, node, kind).await;
+        let call = async |caller: &torngat_peer::auth::Caller, csr: &[u8]| {
+            issue_api(&e.store, &e.ca, caller, csr, now).await
+        };
+        let denied = |r: Result<torngat_pki::Issued, tonic::Status>, why: &str| {
+            let s = r.unwrap_err();
+            assert_eq!(s.code(), tonic::Code::PermissionDenied, "{node} {why}: {s}");
+        };
+        denied(call(&caller, &api.csr).await, "adding");
+        set(id, MemberState::Adding, MemberState::Learner).await;
+        let writes = e.store.op_counts().1;
+        for state in [MemberState::Learner, MemberState::Ready] {
+            let got = call(&caller, &api.csr).await.unwrap();
+            assert_eq!(torngat_pki::spki_der(&got.cert_der).unwrap(), api.spki);
+            assert_eq!(
+                profile(&got.cert_der),
+                (vec![torngat_pki::API_NAME.to_owned()], true, false, false),
+                "{node} {state:?}"
+            );
+            assert!(torngat_pki::issued_by(&got.cert_der, e.ca.cert_der()));
+            let v = Validity::of(&got.cert_der).unwrap();
+            assert!(v.not_after <= now + torngat_pki::MEMBER_LIFETIME + time::Duration::seconds(1));
+            assert!(v.not_after >= now + torngat_pki::MEMBER_LIFETIME - time::Duration::seconds(1));
+            let chain = torngat_pki::pem_certs(got.chain_pem.as_bytes()).unwrap();
+            assert_eq!(chain, [got.cert_der.clone(), e.ca.cert_der().to_vec()]);
+            if state == MemberState::Learner {
+                set(id, MemberState::Learner, MemberState::Ready).await;
+            }
+        }
+        // Only the state change between the two was written.
+        assert_eq!(
+            e.store.op_counts().1,
+            writes + 1,
+            "{node}: the store was written"
+        );
+        // Another key than the pinned one: refused, whatever the CSR.
+        let stranger = torngat_peer::auth::Caller {
+            id,
+            spki_sha256: member_key().hash,
+        };
+        denied(call(&stranger, &api.csr).await, "a key that is not the pin");
+        // The CSR: its signature, its key's kind, a key the member uses already.
+        let mut bad = api.csr.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        invalid(call(&caller, &bad).await, "a signature that does not hold");
+        invalid(call(&caller, &p384_csr()).await, "a key that is not P-256");
+        invalid(call(&caller, &peer.csr).await, "the pinned peer key");
+        invalid(call(&caller, &node_key_csr(&cfg)).await, "the node key");
+        // A voter signs its own; a member being removed, and removed, gets none.
+        set(id, MemberState::Ready, MemberState::Voter).await;
+        denied(call(&caller, &api.csr).await, "voter");
+        set(id, MemberState::Voter, MemberState::Removing).await;
+        denied(call(&caller, &api.csr).await, "removing");
+        set(id, MemberState::Removing, MemberState::Removed).await;
+        denied(call(&caller, &api.csr).await, "removed");
+    }
+    let nobody = torngat_peer::auth::Caller {
+        id: 99,
+        spki_sha256: api.hash.clone(),
+    };
+    let s = issue_api(&e.store, &e.ca, &nobody, &api.csr, now)
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), tonic::Code::PermissionDenied, "{s}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// #144 8c: as a peer renewal, an API certificate needs a node still enrolled, with the key its
+/// member record names, and not decommissioned: its record and pin alone do not get it one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_api_certificate_is_not_issued_for_a_node_decommissioned_or_not_enrolled() {
+    use torngat_controller::member_certs::issue_api;
+    let e = env(Vec::new(), false).await;
+    first(&e).await;
+    let now = OffsetDateTime::now_utc();
+    let api = member_key();
+    let mut callers = Vec::new();
+    for node in ["n1", "n2", "n3"] {
+        let (id, caller, _, _) = pinned_member(&e, node, MemberKind::NonVoting).await;
+        torngat_members::set_state(
+            &e.store,
+            id,
+            &[MemberState::Adding],
+            MemberState::Learner,
+            now,
+        )
+        .await
+        .unwrap();
+        issue_api(&e.store, &e.ca, &caller, &api.csr, now)
+            .await
+            .unwrap();
+        callers.push(caller);
+    }
+    common::set_phase(&e, "n1", "decommissioned").await;
+    e.store
+        .delete(
+            torngat_controller::keys::node_identity(&n("n2")).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    // n3 enrolled again with another key: its member record names the key it had.
+    let ident = torngat_controller::keys::node_identity(&n("n3")).unwrap();
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&e.store.get(&ident).await.unwrap().unwrap().value).unwrap();
+    v["spki_sha256"] = "0f".repeat(32).into();
+    e.store
+        .put(
+            ident,
+            serde_json::to_vec(&v).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    for caller in &callers {
+        let s = issue_api(&e.store, &e.ca, caller, &api.csr, now)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            s.code(),
+            tonic::Code::PermissionDenied,
+            "{}: {s}",
+            caller.id
+        );
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// #144 8c: the leader's signer takes one API certificate request a minute per member, refused or
+/// not, in a count of its own: a peer renewal in the same minute is not held back by it. A
+/// request the store did not answer is given back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_api_certificate_is_asked_once_a_minute_apart_from_the_peer_renewal() {
+    use torngat_controller::member_certs::{api_signer, renewal_signer};
+    let e = env(Vec::new(), false).await;
+    first(&e).await;
+    let api = member_key();
+    let (id, caller, _, peer) = pinned_member(&e, "n1", MemberKind::NonVoting).await;
+    torngat_members::set_state(
+        &e.store,
+        id,
+        &[MemberState::Adding],
+        MemberState::Learner,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let signer = api_signer(e.store.clone(), e.ca.clone());
+    let renewal = renewal_signer(e.store.clone(), e.ca.clone());
+    // The store does not confirm the leadership: unavailable, and given back.
+    e.store.refuse_confirmations(true);
+    let s = signer(caller.clone(), api.csr.clone()).await.unwrap_err();
+    assert_eq!(s.code(), tonic::Code::Unavailable, "{s}");
+    e.store.refuse_confirmations(false);
+    let chain = signer(caller.clone(), api.csr.clone()).await.unwrap();
+    assert_eq!(peer_hash(&chain), api.hash);
+    let s = signer(caller.clone(), api.csr.clone()).await.unwrap_err();
+    assert_eq!(s.code(), tonic::Code::ResourceExhausted, "{s}");
+    // A refusal counts too: another member's attempt refused (still adding), then held back.
+    let (_, other, _, _) = pinned_member(&e, "n2", MemberKind::NonVoting).await;
+    let s = signer(other.clone(), api.csr.clone()).await.unwrap_err();
+    assert_eq!(s.code(), tonic::Code::PermissionDenied, "{s}");
+    let s = signer(other, api.csr.clone()).await.unwrap_err();
+    assert_eq!(s.code(), tonic::Code::ResourceExhausted, "{s}");
+    // The peer renewal of the same member, in the same minute.
+    let renewed = renewal(id, peer.csr.clone()).await.unwrap();
+    assert_eq!(peer_hash(&renewed), peer.hash);
+    e.store.shutdown().await.unwrap();
+}

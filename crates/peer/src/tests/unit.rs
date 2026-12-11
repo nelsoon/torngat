@@ -122,6 +122,7 @@ fn member(id: NodeId, kind: Kind) -> Member {
         spki_sha256: "00".repeat(32),
         kind,
         removed: false,
+        learns: false,
     }
 }
 
@@ -232,6 +233,10 @@ fn every_path_of_both_services_is_a_call_and_no_other_is() {
             "/torngat.peer.v1.Cluster/TakeControllerKeys",
             Call::ControllerKeys,
         ),
+        (
+            "/torngat.peer.v1.Cluster/IssueApiCertificate",
+            Call::ApiCertificate,
+        ),
     ] {
         assert_eq!(Call::from_path(path), Some(call));
     }
@@ -250,7 +255,29 @@ fn every_path_of_both_services_is_a_call_and_no_other_is() {
         .lines()
         .filter(|l| l.trim_start().starts_with("rpc "))
         .count();
-    assert_eq!(rpcs, 9);
+    assert_eq!(rpcs, 10);
+}
+
+/// #144 8c: the API certificate is asked by any member of this replica's membership, voter or
+/// learner, of either kind (the leader checks its record's state); no one outside the membership,
+/// and not the bootstrap leader (it sends only appends and snapshots).
+#[test]
+fn an_api_certificate_is_asked_by_any_member_and_no_one_else() {
+    use Call::ApiCertificate;
+    for kind in [Kind::Controller, Kind::Standby] {
+        for standing in [VOTER, LEARNER] {
+            may_call(&member(3, kind), standing, None, ApiCertificate).unwrap();
+        }
+        assert_eq!(
+            may_call(&member(5, kind), OUTSIDE, None, ApiCertificate),
+            Err(Refusal::NotInMembership)
+        );
+    }
+    let leader = member(1, Kind::Controller);
+    assert_eq!(
+        may_call(&leader, OUTSIDE, Some(&leader), ApiCertificate),
+        Err(Refusal::NotAllowed)
+    );
 }
 
 /// The keys a leader needs are asked only by a member whose record is a controller's and that is

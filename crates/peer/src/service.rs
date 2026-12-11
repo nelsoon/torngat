@@ -20,9 +20,9 @@ use torngat_proto::peer::v1::election_server::Election;
 use torngat_proto::peer::v1::replication_server::Replication;
 use torngat_proto::peer::v1::snapshot_server::Snapshot;
 use torngat_proto::peer::v1::{
-    ControllerKeysReply, ControllerKeysRequest, RaftReply, RaftRequest, ReadIndexReply,
-    ReadIndexRequest, RecoveredReply, RecoveredRequest, RenewPeerReply, RenewPeerRequest,
-    SnapshotChunk,
+    ApiCertificateReply, ApiCertificateRequest, ControllerKeysReply, ControllerKeysRequest,
+    RaftReply, RaftRequest, ReadIndexReply, ReadIndexRequest, RecoveredReply, RecoveredRequest,
+    RenewPeerReply, RenewPeerRequest, SnapshotChunk,
 };
 use torngat_store::{NodeId, Raft, StoreError, TypeConfig};
 
@@ -507,16 +507,27 @@ pub(crate) struct ClusterService {
     meeting: Option<crate::recovered::Meeting>,
     renewal: Option<crate::renew::Signer>,
     keys: Option<crate::keys::Giver>,
+    api: Option<crate::api_cert::Signer>,
+}
+
+/// What a [`ClusterService`] answers with, beside the read index: each call without its own is
+/// refused as unknown.
+#[derive(Default)]
+pub(crate) struct Answers {
+    pub meeting: Option<crate::recovered::Meeting>,
+    pub renewal: Option<crate::renew::Signer>,
+    pub keys: Option<crate::keys::Giver>,
+    pub api: Option<crate::api_cert::Signer>,
 }
 
 impl ClusterService {
-    pub(crate) fn new(
-        authority: Arc<Authority>,
-        stats: Arc<Stats>,
-        meeting: Option<crate::recovered::Meeting>,
-        renewal: Option<crate::renew::Signer>,
-        keys: Option<crate::keys::Giver>,
-    ) -> Self {
+    pub(crate) fn new(authority: Arc<Authority>, stats: Arc<Stats>, answers: Answers) -> Self {
+        let Answers {
+            meeting,
+            renewal,
+            keys,
+            api,
+        } = answers;
         Self {
             authority,
             stats,
@@ -524,6 +535,7 @@ impl ClusterService {
             meeting,
             renewal,
             keys,
+            api,
         }
     }
 }
@@ -577,6 +589,18 @@ impl Cluster for ClusterService {
         }
         r
     }
+
+    async fn issue_api_certificate(
+        &self,
+        req: Request<ApiCertificateRequest>,
+    ) -> Result<Response<ApiCertificateReply>, Status> {
+        let member = caller(&req)?.id;
+        let r = self.answer_api_certificate(req).await;
+        if let Err(s) = &r {
+            refused(&self.log, &self.stats, member, s);
+        }
+        r
+    }
 }
 
 impl ClusterService {
@@ -624,6 +648,31 @@ impl ClusterService {
         let chain_pem = signer(caller.id, msg.csr_der).await?;
         Ok(Response::new(RenewPeerReply {
             envelope: Some(self.authority.answer(&caller, protocol)),
+            chain_pem,
+        }))
+    }
+
+    /// The certificate of the caller's API listeners (any member the gate admitted): its envelope
+    /// checked, then the signer's answer ([`crate::api_cert`]), which hears the caller as the gate
+    /// admitted it. Without a [`crate::api_cert::Signer`] it is refused as unknown, as a member of
+    /// an earlier release refuses it.
+    async fn answer_api_certificate(
+        &self,
+        req: Request<ApiCertificateRequest>,
+    ) -> Result<Response<ApiCertificateReply>, Status> {
+        let caller = caller(&req)?;
+        let Some(signer) = &self.api else {
+            return Err(Refusal::UnknownCall.status());
+        };
+        let msg = req.into_inner();
+        let protocol = self
+            .authority
+            .check_envelope(&caller, msg.envelope.as_ref())
+            .map_err(|r| r.status())?;
+        let envelope = self.authority.answer(&caller, protocol);
+        let chain_pem = signer(caller, msg.csr_der).await?;
+        Ok(Response::new(ApiCertificateReply {
+            envelope: Some(envelope),
             chain_pem,
         }))
     }

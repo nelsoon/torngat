@@ -207,6 +207,18 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - An SSH tunnel to a controller's loopback listener works to the controller that leads only; `torngat` run on
   another controller follows the redirect to the leader's port 8443 if that machine reaches it.
 
+## Standbys answer the API
+
+- A standby controller now answers the API on ports 8443 and 8080 (on the node itself), as a controller that does
+  not lead: it answers the version and sends every other request to the controller that leads (`307`). Open port
+  8443 of each standby to the machine you administer from if you want to list it in `torngat --api`; nothing
+  else needs it.
+- Its certificate for the API comes from the controller that leads. Update the controllers before the standbys:
+  under a controller of the previous release, a standby of this release answers no API and its log says so once
+  a minute; it keeps its copy of the store as before, and answers the API once the controllers are updated.
+- A controller member that is not yet a voter answers the API the same way until it runs the controller's
+  services; once it does, it uses its own certificate and deletes the one the leader gave it.
+
 ## Joins and consoles through any controller
 
 - `torngatd join` works at any voting controller: one that does not lead passes the connection on, unread, to the
