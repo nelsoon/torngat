@@ -166,6 +166,63 @@ async fn instances_are_units_of_their_own() {
     }
     assert_eq!(users.len(), 2, "two instances share a user");
 
+    // Q57 a (#144 step 1, S1-8): the state directory is 0711 and the console log 0606, so that the
+    // agent, root without CAP_DAC_OVERRIDE, reads it as "other"; but no other user reaches it:
+    // `/var/lib/private` is root's alone. Opened, never printed (`: <file`).
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let opens = |who: &[&str], path: &str| {
+            Command::new(who[0])
+                .args(&who[1..])
+                .args(["/bin/sh", "-c", ": <\"$0\"", path])
+                .status()
+                .unwrap()
+                .success()
+        };
+        let private = std::fs::metadata("/var/lib/private").unwrap();
+        assert_eq!(
+            (private.uid(), private.permissions().mode() & 0o777),
+            (0, 0o700)
+        );
+        let pids: Vec<String> = [ua, ub].iter().map(|u| show(*u, "MainPID")).collect();
+        let ids = |pid: &str| {
+            status(pid, "Uid")
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        for (i, u) in [ua, ub].into_iter().enumerate() {
+            let dir = format!("/var/lib/private/torngat-vm/{u}");
+            let m = std::fs::metadata(&dir).unwrap();
+            assert_eq!(
+                m.permissions().mode() & 0o7777,
+                0o711,
+                "the state directory"
+            );
+            let log = format!("{dir}/console.log");
+            let m = std::fs::metadata(&log).unwrap();
+            assert_eq!(m.permissions().mode() & 0o7777, 0o606, "the console log");
+            // The other instance's user, and nobody, cannot open it, by either path.
+            let other = ids(&pids[1 - i]);
+            for path in [log.as_str(), &console_log(u)] {
+                for who in [other.as_str(), "65534"] {
+                    let setpriv = ["setpriv", "--reuid", who, "--regid", who, "--clear-groups"];
+                    assert!(!opens(&setpriv, path), "another user opens a console log");
+                }
+                // Root under the agent's bounding set does (no CAP_DAC_OVERRIDE there).
+                let agent = [
+                    "setpriv",
+                    "--bounding-set",
+                    "-all,+net_admin,+sys_admin,+sys_rawio,+ipc_lock",
+                    "--inh-caps",
+                    "-all",
+                ];
+                assert!(opens(&agent, path), "the agent cannot open a console log");
+            }
+        }
+    }
+
     // Found again by a new agent.
     let found: BTreeSet<_> = rt().running().await.into_iter().collect();
     assert!(found.contains(&ua) && found.contains(&ub), "{found:?}");

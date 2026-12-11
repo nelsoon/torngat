@@ -6,13 +6,23 @@ Documentation=https://github.com/nelsoon/torngat
 # Set up by `torngatd init` or `torngatd join` (node.json is written last).
 ConditionPathExists=/var/lib/torngat/node.json
 Wants=network-online.target
-After=network-online.target systemd-sysext.service
+# Its local socket (torngatd.socket, stopped and restarted with it) and the ZFS module, loaded
+# before the device list below is set (torngat-zfs-load.service).
+Requires=torngatd.socket
+Wants=torngat-zfs-load.service
+After=network-online.target systemd-sysext.service torngatd.socket torngat-zfs-load.service
 
 [Service]
 # The node's agent. On a member of the store it starts the controller program
 # (torngat-controller.service), which asks it over /run/torngat/agent.sock: a restart of the agent
 # does not restart the program.
 ExecStart=/usr/bin/torngatd run
+# The socket, made by torngatd.socket (root:torngat-controller, 0660: the agent has no CAP_CHOWN to
+# give it its group), comes as standard input; the agent takes it and puts /dev/null there, so that
+# nothing it starts inherits it. Its output goes to the journal, never to the socket.
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
 # /run/torngat: the agent's socket and its ready marker (the initrd writes root-unlock there too).
 # Kept when the agent stops: it is not the agent's alone.
 RuntimeDirectory=torngat
@@ -34,19 +44,56 @@ LimitCORE=0
 # two listeners) and on open API connections (1024 on each), so that silent connections cannot use up
 # the descriptors that joins, the API, the store and renewals need.
 LimitNOFILE=65536
+# Root, but not full root (#144 step 1, docs/SECURITY-NOTES.md "the controller program", N7): no
+# capability but these four, for it and everything it starts. Not CAP_DAC_OVERRIDE or
+# CAP_DAC_READ_SEARCH (it cannot read another user's files, the controller's included),
+# CAP_SYS_PTRACE (no other process's memory), CAP_CHOWN or CAP_FOWNER (it cannot give itself a file
+# or change another user's mode), CAP_SYS_MODULE or CAP_KILL. What each kept one is for:
+#   CAP_NET_ADMIN  taps, links, namespaces, nft, the network sysctls
+#   CAP_SYS_ADMIN  device-mapper (LUKS, LVM), ZFS, `ip netns`, NVMe health, loop devices
+#   CAP_SYS_RAWIO  SMART through ATA pass-through
+#   CAP_IPC_LOCK   lvm and cryptsetup lock their memory (lab-only default: dropped if the second
+#                  lab sitting shows nothing needs it)
+# The set is the default the reading of the code gives; the lab confirms it (lab-only).
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_RAWIO CAP_IPC_LOCK
+AmbientCapabilities=
+NoNewPrivileges=yes
+# Other users' processes are hidden from it (it has no CAP_SYS_PTRACE).
+ProtectProc=invisible
+# Devices: the standard pseudo devices and these only (lab-only default). Disks (SATA/SAS, virtio,
+# NVMe and partitions past 15), device-mapper, md, loop (--fake-storage), zvols; the tap device,
+# device-mapper's, loop's and ZFS's control devices, the TPM for its helper. Not char-misc as a
+# class: that would add /dev/kvm, /dev/fuse and /dev/vhost-*. A class or path that does not exist
+# when the unit starts is skipped, so ZFS is loaded before (torngat-zfs-load.service).
+DevicePolicy=closed
+DeviceAllow=block-sd rw
+DeviceAllow=block-virtblk rw
+DeviceAllow=block-blkext rw
+DeviceAllow=block-device-mapper rw
+DeviceAllow=block-md rw
+DeviceAllow=block-mdp rw
+DeviceAllow=block-loop rw
+DeviceAllow=block-zvol rw
+DeviceAllow=/dev/net/tun rw
+DeviceAllow=/dev/mapper/control rw
+DeviceAllow=/dev/loop-control rw
+DeviceAllow=/dev/zfs rw
+DeviceAllow=/dev/tpmrm0 rw
 ProtectSystem=full
 # LVM keeps copies of the volume groups' metadata there; the rest of /etc/lvm (its configuration
 # and devices file, which root tools outside this sandbox follow) stays read-only.
 ExecStartPre=+/usr/bin/install -d -m 0700 /etc/lvm/backup /etc/lvm/archive
 # "-": they may not exist yet when the line above runs.
 ReadWritePaths=-/etc/lvm/backup -/etc/lvm/archive
-# ZFS, if the image has it: the sandbox below cannot load modules. Nothing is imported by this.
-ExecStartPre=+-/usr/sbin/modprobe -q zfs
+# The metadata table's directory: root's, group torngat-meta, set-group-id, so that the table the
+# agent writes there gets that group without CAP_CHOWN.
+ExecStartPre=+/usr/bin/install -d -m 2750 -o root -g torngat-meta /run/torngat-meta
 ProtectHome=yes
 # The boot partition (on /efi when used) holds the boot loader, the UKIs and, on a node without a TPM,
 # the root's key: torngatd needs none of it. (An update of the host writes there through a command an
-# administrator runs, not from this service.)
-InaccessiblePaths=-/efi -/boot
+# administrator runs, not from this service.) The controller's directory: not the agent's (a second
+# line of defence only, which CAP_SYS_ADMIN can undo; it hides only a directory there at the start).
+InaccessiblePaths=-/efi -/boot -/var/lib/torngat-controller
 PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
@@ -56,4 +103,3 @@ ProtectHostname=yes
 RestrictRealtime=yes
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-

@@ -890,3 +890,170 @@ async fn a_controller_certificate_without_the_member_key_s_request_is_refused() 
     assert_eq!(fake.calls(), vec!["hello"]);
     Ok(())
 }
+
+/// A socket as `torngatd.socket` makes it on a node: bound at the path, given mode `mode` (and,
+/// on a node, the group), listening; then passed to the agent, which has no `CAP_CHOWN` to give it
+/// the group itself.
+fn made_by_systemd(dir: &Path, mode: u32) -> std::io::Result<std::os::unix::net::UnixListener> {
+    let path = dir.join("agent.sock");
+    let l = std::os::unix::net::UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+    Ok(l)
+}
+
+/// Q58 b: the socket systemd made is served, once it is checked to be the one at the path, of the
+/// agent's user, of the group given and mode 0660; the user admitted is still only the one given.
+#[tokio::test]
+async fn a_socket_made_by_systemd_is_served_once_checked() -> Res {
+    let fake = Fake::with(Some(membership(2, CA_A, false)));
+    let dir = private_tempdir()?;
+    let meta = std::fs::metadata(dir.path())?;
+    let path = dir.path().join("agent.sock");
+    let l = made_by_systemd(dir.path(), 0o660)?;
+    let server = Server::inherited(
+        l.into(),
+        &Config {
+            path: path.clone(),
+            group: meta.gid(),
+            peer_uid: meta.uid(),
+        },
+    )?;
+    tokio::spawn(server.serve(fake.clone(), std::future::pending()));
+    let mut c = Client::connect(&path, None).await?;
+    assert_eq!(c.hello("2026.1.0").await?, Some(membership(2, CA_A, false)));
+    Ok(())
+}
+
+/// Q58 b: a socket passed that is not exactly the one the agent would have made is refused:
+/// another mode, another group, another path, root admitted, a socket that does not listen, a
+/// file.
+#[tokio::test]
+async fn a_passed_socket_is_refused_unless_it_is_the_one_the_agent_would_make() -> Res {
+    let dir = private_tempdir()?;
+    let meta = std::fs::metadata(dir.path())?;
+    let cfg = Config {
+        path: dir.path().join("agent.sock"),
+        group: meta.gid(),
+        peer_uid: meta.uid(),
+    };
+    let refused = |fd: std::os::fd::OwnedFd, cfg: &Config, what: &str| {
+        assert!(Server::inherited(fd, cfg).is_err(), "{what}");
+    };
+    for mode in [0o666, 0o600, 0o670] {
+        let l = made_by_systemd(dir.path(), mode)?;
+        refused(l.into(), &cfg, &format!("mode {mode:o}"));
+        std::fs::remove_file(&cfg.path)?;
+    }
+    let other_group = Config {
+        group: meta.gid().wrapping_add(1),
+        ..cfg.clone()
+    };
+    let l = made_by_systemd(dir.path(), 0o660)?;
+    refused(l.into(), &other_group, "another group");
+    // Bound elsewhere, while a socket of the right mode is at the path.
+    let elsewhere = std::os::unix::net::UnixListener::bind(dir.path().join("other.sock"))?;
+    refused(elsewhere.into(), &cfg, "bound at another path");
+    // The right socket at the path, but root to be admitted.
+    let root = Config {
+        peer_uid: 0,
+        ..cfg.clone()
+    };
+    std::fs::remove_file(&cfg.path)?;
+    let l = made_by_systemd(dir.path(), 0o660)?;
+    refused(l.into(), &root, "root admitted");
+    let (a, _b) = std::os::unix::net::UnixStream::pair()?;
+    refused(a.into(), &cfg, "a connected socket");
+    // Bound at the path with its mode and group, but not listening, or not a stream (a
+    // sequenced-packet socket listens too).
+    for (kind, listen, what) in [
+        (rustix::net::SocketType::STREAM, false, "not listening"),
+        (rustix::net::SocketType::SEQPACKET, true, "not a stream"),
+    ] {
+        std::fs::remove_file(&cfg.path)?;
+        let s = rustix::net::socket(rustix::net::AddressFamily::UNIX, kind, None)?;
+        rustix::net::bind(&s, &rustix::net::SocketAddrUnix::new(&cfg.path)?)?;
+        if listen {
+            rustix::net::listen(&s, 1)?;
+        }
+        std::fs::set_permissions(&cfg.path, std::fs::Permissions::from_mode(0o660))?;
+        refused(s, &cfg, what);
+    }
+    refused(
+        std::fs::File::open(dir.path())?.into(),
+        &cfg,
+        "not a socket",
+    );
+    // In a directory others can write to.
+    std::fs::remove_file(&cfg.path)?;
+    let l = made_by_systemd(dir.path(), 0o660)?;
+    let dir_mode = std::fs::metadata(dir.path())?.permissions().mode();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777))?;
+    let open = Server::inherited(l.into(), &cfg);
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(dir_mode))?;
+    assert!(open.is_err(), "a directory others write to");
+    // And the right one, the same path: served.
+    std::fs::remove_file(&cfg.path)?;
+    let l = made_by_systemd(dir.path(), 0o660)?;
+    assert!(Server::inherited(l.into(), &cfg).is_ok());
+    Ok(())
+}
+
+/// Q58 b: the socket systemd passes as standard input is taken, and standard input becomes
+/// `/dev/null`, so that no program the agent starts inherits it; the descriptor taken is
+/// close-on-exec. Standard input that is not a listening socket is left alone. Run in a child
+/// process of this test (standard input is the process's).
+#[test]
+fn the_socket_passed_as_standard_input_is_taken_and_not_inherited() -> Res {
+    const CHILD: &str = "TORNGAT_TEST_STDIN_SOCKET";
+    const NAME: &str = "the_socket_passed_as_standard_input_is_taken_and_not_inherited";
+    if let Some(want) = std::env::var_os(CHILD) {
+        let taken = torngat_local::server::take_stdin_socket()?;
+        if want == "none" || want == "connected" {
+            assert!(taken.is_none());
+            // Left as it was: a connected socket (SSH gives one) stays standard input.
+            let stdin = rustix::net::sockopt::socket_type(std::io::stdin());
+            assert_eq!(stdin.is_ok(), want == "connected");
+            return Ok(());
+        }
+        let taken = taken.ok_or("no socket taken")?;
+        let flags = rustix::io::fcntl_getfd(&taken)?;
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+        assert!(rustix::net::sockopt::socket_acceptconn(&taken)?);
+        let stdin = std::fs::metadata("/proc/self/fd/0")?;
+        assert!(
+            stdin.file_type().is_char_device()
+                && stdin.rdev() == std::fs::metadata("/dev/null")?.rdev(),
+            "standard input is not /dev/null"
+        );
+        return Ok(());
+    }
+    let dir = private_tempdir()?;
+    let l = made_by_systemd(dir.path(), 0o660)?;
+    for (stdin, want) in [
+        (
+            std::process::Stdio::from(std::os::fd::OwnedFd::from(l)),
+            "socket",
+        ),
+        (std::process::Stdio::null(), "none"),
+        (
+            std::process::Stdio::from(std::os::fd::OwnedFd::from(
+                std::os::unix::net::UnixStream::pair()?.0,
+            )),
+            "connected",
+        ),
+    ] {
+        let out = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, want)
+            .stdin(stdin)
+            .output()?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{want}: {said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(said.contains("1 passed"), "{want}: {said}");
+    }
+    Ok(())
+}

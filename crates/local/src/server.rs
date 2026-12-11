@@ -4,7 +4,12 @@
 //!   effective user, writable by no group and no other user. The socket is made there under a
 //!   temporary name, given its mode (0660) and group, then renamed into place: it is never
 //!   reachable at its path with another mode. A socket someone still listens on, or a file that
-//!   is not a socket, is refused, not replaced.
+//!   is not a socket, is refused, not replaced. That is [`Server::bind`], for the child form and
+//!   tests. On a node systemd makes the socket (`torngatd.socket`, with the same owner, group and
+//!   mode: the agent has no `CAP_CHOWN`) and passes it as standard input; the agent takes it
+//!   ([`take_stdin_socket`]) and serves it only once it is a listening socket bound at the path,
+//!   and the path a socket of its own user, of the group and mode it would have given it
+//!   ([`Server::inherited`]).
 //! - Each connection's peer is read from the kernel (`SO_PEERCRED`, through tokio's
 //!   `UnixStream::peer_cred`) before anything is read from it: every user but the one admitted
 //!   (never root) is closed at once. The mode is the first refusal, this the second.
@@ -15,6 +20,7 @@
 //! - `hello` first, with [`crate::PROTOCOL`]; a peer certificate only for the member section's
 //!   id, and one a minute for the whole socket.
 
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -146,6 +152,21 @@ fn replaceable(p: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Takes the listening socket systemd passes as standard input (`StandardInput=socket` in
+/// `torngatd.service`, the socket of `torngatd.socket`): `None`, and standard input left as it
+/// is, when it is not a listening socket (the agent started by hand, over SSH, or in tests).
+/// Standard input is `/dev/null` afterwards, so that no program the agent starts inherits the
+/// socket; the descriptor returned is close-on-exec. Give it to [`Server::inherited`].
+pub fn take_stdin_socket() -> std::io::Result<Option<OwnedFd>> {
+    let stdin = std::io::stdin();
+    if !rustix::net::sockopt::socket_acceptconn(stdin.as_fd()).unwrap_or(false) {
+        return Ok(None);
+    }
+    let socket = stdin.as_fd().try_clone_to_owned()?;
+    rustix::stdio::dup2_stdin(std::fs::File::open("/dev/null")?)?;
+    Ok(Some(socket))
+}
+
 /// An error accepting a connection that may pass: logged, waited out, and accepting goes on.
 fn transient(e: &std::io::Error) -> bool {
     use rustix::io::Errno;
@@ -200,6 +221,50 @@ impl Server {
                 Err(e)
             }
         }
+    }
+
+    /// Takes the socket systemd made (`torngatd.socket` on a node: the agent has no
+    /// `CAP_CHOWN` to give one its group) and passed as `listener` ([`take_stdin_socket`]), after
+    /// the checks [`Server::bind`] makes true by itself: a listening stream socket bound at
+    /// `cfg.path`, which is a socket of the effective user, of group `cfg.group` and mode 0660, in
+    /// a directory of that user's alone. Must be called within a tokio runtime.
+    pub fn inherited(listener: OwnedFd, cfg: &Config) -> std::io::Result<Self> {
+        use rustix::net::{SocketType, sockopt};
+        if cfg.peer_uid == 0 {
+            return Err(io_other("the admitted user may not be root".into()));
+        }
+        let at = cfg.path.display();
+        let listening = sockopt::socket_type(&listener).is_ok_and(|t| t == SocketType::STREAM)
+            && sockopt::socket_acceptconn(&listener).unwrap_or(false);
+        let std_listener = std::os::unix::net::UnixListener::from(listener);
+        let bound = std_listener
+            .local_addr()
+            .is_ok_and(|a| a.as_pathname() == Some(cfg.path.as_path()));
+        if !listening || !bound {
+            return Err(io_other(format!(
+                "{at}: the socket passed is not a listening stream socket bound there"
+            )));
+        }
+        let dir = cfg
+            .path
+            .parent()
+            .ok_or_else(|| io_other(format!("{at}: no directory")))?;
+        private_dir(dir)?;
+        let m = std::fs::symlink_metadata(&cfg.path)?;
+        let made = m.file_type().is_socket()
+            && m.uid() == rustix::process::geteuid().as_raw()
+            && m.gid() == cfg.group
+            && m.permissions().mode() & 0o7777 == 0o660;
+        if !made {
+            return Err(io_other(format!(
+                "{at}: not a socket of this user, of the group given and mode 0660"
+            )));
+        }
+        std_listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener: UnixListener::from_std(std_listener)?,
+            peer_uid: cfg.peer_uid,
+        })
     }
 
     /// Serves connections with `handler` until `stop` completes (then every connection is

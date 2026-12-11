@@ -81,8 +81,14 @@ impl std::fmt::Display for CutShort {
 
 impl std::error::Error for CutShort {}
 
-/// Refused as root: the controller program runs as its own user (N1).
+/// The first thing of each entry that runs as the controller's user (`controller`,
+/// `controller-wipe`, `controller-half`; source tests below keep it so). First, the process is
+/// made not dumpable (#144 step 1, S1-8): no core dump, and its memory is not readable through
+/// `/proc/<pid>/mem` or `ptrace` by its own user either. `execve` sets that back, so each entry
+/// does it. Then, refused as root: the controller program runs as its own user (N1).
 pub(crate) fn refuse_root() -> Res<()> {
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .map_err(|e| format!("cannot make the controller program not dumpable: {e}"))?;
     refuse_root_as(rustix::process::geteuid())
 }
 
@@ -739,6 +745,34 @@ pub(crate) mod tests {
             let body = code[at..].trim_start().strip_prefix('\u{7b}').expect(start);
             assert!(body.trim_start().starts_with("refuse_root()?;"), "{start}");
         }
+    }
+
+    /// N7 (#144 step 1, S1-8): the first call of each entry, [`refuse_root`], makes the process
+    /// not dumpable. In a child process of this test: the flag is the whole process's.
+    #[test]
+    fn the_controller_program_makes_itself_not_dumpable() {
+        use rustix::process::{DumpableBehavior, dumpable_behavior};
+        const CHILD: &str = "TORNGAT_TEST_NOT_DUMPABLE";
+        const NAME: &str = "program::tests::the_controller_program_makes_itself_not_dumpable";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(dumpable_behavior().unwrap(), DumpableBehavior::Dumpable);
+            // Refused or not (a test run as root), the flag is set first.
+            let _ = refuse_root();
+            assert_eq!(dumpable_behavior().unwrap(), DumpableBehavior::NotDumpable);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(said.contains("1 passed"), "{said}");
     }
 
     /// An agent that answers `hello` with `membership` and refuses everything else, counting

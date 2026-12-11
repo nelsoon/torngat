@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Checks the /usr of a built image, extracted in DIR, and the UKI's initrd, extracted in INITRD (build.sh
-# runs it once the image is built; it extracts only the initrd's system.conf.d and watchdog drivers).
+# runs it once the image is built; it extracts only the initrd's system.conf.d, sysctl.d and watchdog drivers).
 #
 #   image/check-usr.sh dev|release DIR INITRD
 #
 # - The runtime watchdog is set (lib/systemd/system.conf.d/80-torngat.conf), in /usr and in the
 #   initrd, and the initrd has the drivers of the usual watchdogs: a hung initrd resets the machine.
+# - Yama's ptrace scope 3 (lib/sysctl.d/99-torngat-hardening.conf), the same file in /usr and in
+#   the initrd (#144 step 1).
 # - No systemd-boot-update.service, systemd-sysupdate.timer or systemd-sysupdate-reboot.timer, under
 #   any path, except as a mask (a link to /dev/null: the root's template in /usr has the masks).
 # - The switch that makes the boot check fail (torngat.test.boot-check=, see build.sh) is in a --dev
@@ -19,6 +21,13 @@ mode=$1 dir=$2 initrd=$3
 watchdog() { grep -qx 'RuntimeWatchdogSec=[1-9][0-9]*[a-z]*' "$1/lib/systemd/system.conf.d/80-torngat.conf"; }
 watchdog "$dir" || die "no runtime watchdog in /usr/lib/systemd/system.conf.d/80-torngat.conf"
 watchdog "$initrd/usr" || die "no runtime watchdog in the initrd's /usr/lib/systemd/system.conf.d/80-torngat.conf"
+# The node's hardening (#144 step 1): Yama's ptrace scope 3, the same file in /usr and in the
+# initrd, so that it is set before the root is mounted (and cannot be lowered after).
+hardening=lib/sysctl.d/99-torngat-hardening.conf
+grep -qx 'kernel.yama.ptrace_scope = 3' "$dir/$hardening" ||
+  die "no kernel.yama.ptrace_scope = 3 in /usr/$hardening"
+cmp -s "$dir/$hardening" "$initrd/usr/$hardening" ||
+  die "the initrd's /usr/$hardening is missing or not the same as /usr's"
 # Intel's and AMD's chipset watchdogs, the ACPI one of many servers, and QEMU's.
 # Not empty: a stand-in left by an archive entry without data is not a driver.
 for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do

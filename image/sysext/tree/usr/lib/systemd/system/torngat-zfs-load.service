@@ -1,0 +1,14 @@
+[Unit]
+# The ZFS module, if the image has it, loaded before torngatd.service starts (Wants= and After= there):
+# /dev/zfs and the zvol devices exist only once it is loaded, and systemd sets torngatd's device list
+# when that unit starts, skipping what does not exist yet (lab-only: to be seen on a node with a ZFS
+# pool). torngatd cannot load modules itself. Nothing is imported by this. No [Install] section.
+Description=Torngat: load the ZFS module for the node daemon
+Documentation=https://github.com/nelsoon/torngat
+Before=torngatd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# "-": an image without ZFS has no module, and that is not a failure.
+ExecStart=-/usr/sbin/modprobe -q zfs

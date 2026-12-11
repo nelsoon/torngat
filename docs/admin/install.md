@@ -155,3 +155,25 @@ There is no limit per source on connections or on pending handshakes. One addres
 other client off it, you included. The refusal limit above does not help, because nothing is refused. A flood from many
 addresses (cheap with IPv6) can do the same. In both cases the way in is the controller itself: `torngat` on the
 controller, or an SSH tunnel to `127.0.0.1:8080`, which has its own budget. A limit per source is planned.
+
+## What protects the controller
+
+On a node that is a controller, the controller program (`torngat-controller.service`) holds the cluster's keys. It runs
+as its own user, `torngat-controller`, with no capabilities, and its directory `/var/lib/torngat-controller` is that
+user's alone (mode 0700). Every image also closes the ways other processes on the node could read its memory:
+
+- No process may attach to another or read its memory, root included (`kernel.yama.ptrace_scope = 3`). It is set
+  before the root file system is mounted and cannot be lowered until the next boot: a debugger (`gdb`, `strace -p`)
+  does not work on the node, for any process.
+- The kernel is locked down in confidentiality mode (`lockdown=confidentiality` on the signed command line): root
+  cannot read the kernel's memory (`/dev/mem`, `/proc/kcore`).
+- No core dumps, no swap: the boot check fails on a node with swap.
+- The node daemon, `torngatd.service`, runs as root but bounded to four capabilities (`CAP_NET_ADMIN`,
+  `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO`, `CAP_IPC_LOCK`) and a list of devices, for itself and everything it starts: it
+  cannot read or change files of other users, the controller's included. `systemctl show torngatd -p
+  CapabilityBoundingSet` shows the bound.
+
+A root login (SSH, console) still has every capability: it can read the controller's files, though not its memory.
+Keep root logins to the people who may hold the cluster's keys. Not covered either: the system manager and what it
+is asked to run (the node daemon can still ask it to run a command as any user, the controller's included, until a
+later release), a kernel flaw, and whoever holds the machine itself.

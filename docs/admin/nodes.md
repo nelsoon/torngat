@@ -741,8 +741,11 @@ Each instance is a systemd unit of its own, `torngat-vm-<uid>.service`, in `torn
   them, then what is still running is stopped. After the boot, `torngatd` starts the instances again.
 - `systemctl status torngat-vm-<uid>` and `journalctl -u torngat-vm-<uid>` show QEMU's state and messages. The
   serial console is written to `/var/lib/torngat-vm/<uid>/console.log`, which stays after the instance stops: what
-  the guest writes there is the tenant's. The directory (console log, UEFI variables) is removed once the instance is
-  no longer on the node (deleted) and not running. Users read its end through the API. `torngatd` keeps its last 1 MiB: what
+  the guest writes there is the tenant's. The directory is mode 0711 and the log 0606 (the UEFI variables 0600), so
+  that `torngatd`, which runs without the capability to read other users' files, reaches the log; no other user gets
+  that far, since `/var/lib/private` is root's alone. The directory (console log, UEFI variables) is removed once the
+  instance is no longer on the node (deleted) and not running: a short unit `torngat-vm-forget-<uid>.service`, as the
+  instance's own user, empties it, then `torngatd` removes it. Users read its end through the API. `torngatd` keeps its last 1 MiB: what
   is before is cut out every few seconds, so the file stays between 1 and 1.25 MiB (on a file system that cannot cut
   files, it starts over instead). The
   serial port is the socket `/run/torngat-vm-control/<uid>/console.sock` (still logged to `console.log`), next to its

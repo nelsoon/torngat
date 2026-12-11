@@ -296,9 +296,32 @@ fn tmp_of(path: &std::path::Path) -> PathBuf {
     path.with_extension("tmp")
 }
 
-/// Writes `bytes` to `path` atomically, in its own directory (one level, made with `dir_mode`),
-/// as a file with `file_mode`; both owned by root and group `gid` when given. The file is made
-/// private before anything is in it.
+/// `dir` is as the agent's unit makes the metadata table's: a directory of the agent's user, of
+/// group `gid`, set-group-id, with `mode` (its other bits).
+fn group_dir(dir: &std::path::Path, gid: u32, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let m = std::fs::symlink_metadata(dir)?;
+    let ok = m.file_type().is_dir()
+        && m.uid() == rustix::process::geteuid().as_raw()
+        && m.gid() == gid
+        && m.permissions().mode() & 0o7777 == mode | 0o2000;
+    ok.then_some(()).ok_or_else(|| {
+        std::io::Error::other(format!(
+            "{}: not a set-group-id directory of this user, of group {gid} and mode {:o} (torngatd.service makes it)",
+            dir.display(),
+            mode | 0o2000
+        ))
+    })
+}
+
+/// Writes `bytes` to `path` atomically, as a file with `file_mode`, in its own directory. The file
+/// is made private before anything is in it.
+///
+/// Without `gid`, the agent makes the directory (one level) and gives it `dir_mode`. With `gid`,
+/// the directory is its unit's (`torngatd.service`, `ExecStartPre=+install -d -m 2750 -g
+/// torngat-meta`): checked, never made or changed here, to be the agent's user's, of group `gid`,
+/// set-group-id and of `dir_mode`. The file gets its group from it: the agent has no `CAP_CHOWN`
+/// to give it one (#144 step 1).
 fn write_atomic(
     path: &std::path::Path,
     bytes: &[u8],
@@ -309,17 +332,19 @@ fn write_atomic(
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let dir = path.parent().unwrap_or(std::path::Path::new("/"));
-    // One level: everything above it must already let the reader through.
-    if let Err(e) = std::fs::create_dir(dir)
-        && e.kind() != std::io::ErrorKind::AlreadyExists
-    {
-        return Err(e);
+    match gid {
+        Some(gid) => group_dir(dir, gid, dir_mode)?,
+        None => {
+            // One level: everything above it must already let the reader through.
+            if let Err(e) = std::fs::create_dir(dir)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(e);
+            }
+            // Whatever the agent's umask.
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode))?;
+        }
     }
-    if gid.is_some() {
-        std::os::unix::fs::chown(dir, Some(0), gid)?;
-    }
-    // Whatever the agent's umask.
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode))?;
     let tmp = tmp_of(path);
     let _ = std::fs::remove_file(&tmp);
     {
@@ -328,9 +353,6 @@ fn write_atomic(
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
-        if gid.is_some() {
-            std::os::unix::fs::fchown(&f, Some(0), gid)?;
-        }
         f.set_permissions(std::fs::Permissions::from_mode(file_mode))?;
         f.write_all(bytes)?;
     }
@@ -1459,5 +1481,35 @@ mod tests {
             b"[]"
         );
         assert_eq!(std::fs::read(dir.path().join("table.json")).unwrap(), b"{}");
+    }
+
+    /// Q58 b: the metadata table gets its group from its directory (set-group-id, made by the
+    /// agent's unit), never from a chown: the agent has no `CAP_CHOWN`. A directory that is not as
+    /// the unit makes it (missing, not set-group-id, of another group) is refused, and neither made
+    /// nor changed.
+    #[test]
+    fn the_metadata_table_gets_its_group_from_its_directory() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("meta");
+        let path = dir.join("table.json");
+        let gid = rustix::process::getegid().as_raw();
+        let write = |gid| write_atomic(&path, b"{}", 0o750, 0o640, Some(gid));
+        let mode =
+            |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert!(write(gid).is_err(), "missing");
+        assert!(!dir.exists(), "made");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(write(gid).is_err(), "not set-group-id");
+        assert_eq!(mode(&dir), 0o750, "changed");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2750)).unwrap();
+        assert!(write(gid.wrapping_add(1)).is_err(), "of another group");
+        assert!(!path.exists() && !tmp_of(&path).exists());
+        write(gid).unwrap();
+        let m = std::fs::metadata(&path).unwrap();
+        assert_eq!((m.gid(), mode(&path)), (gid, 0o640));
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        assert_eq!(mode(&dir), 0o2750);
     }
 }

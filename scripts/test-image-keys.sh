@@ -382,6 +382,10 @@ usr_tree() {
   printf '[Manager]\nRuntimeWatchdogSec=1min\n' >"$usr/lib/systemd/system.conf.d/80-torngat.conf"
   cp "$usr/lib/systemd/system.conf.d/80-torngat.conf" "$initrd/usr/lib/systemd/system.conf.d/"
   for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do echo driver >"$wdt/$m.ko.xz"; done
+  # The image's own hardening file, in both.
+  mkdir -p "$usr/lib/sysctl.d" "$initrd/usr/lib/sysctl.d"
+  cp image/mkosi.extra/usr/lib/sysctl.d/99-torngat-hardening.conf "$usr/lib/sysctl.d/"
+  cp image/mkosi.extra/usr/lib/sysctl.d/99-torngat-hardening.conf "$initrd/usr/lib/sysctl.d/"
 }
 dev_dropin() {
   sed -n '/^  cat >"$extra\/usr\/$dev_hook" <<.EOF.$/,/^EOF$/p' image/build.sh | sed '1d;$d' \
@@ -406,6 +410,15 @@ usr_tree; rm "$usr/lib/systemd/system.conf.d/80-torngat.conf"
 usr_check fail 'usr check, no runtime watchdog: refused' release
 usr_tree; rm "$initrd/usr/lib/systemd/system.conf.d/80-torngat.conf"
 usr_check fail 'usr check, no runtime watchdog in the initrd: refused' release
+hard=lib/sysctl.d/99-torngat-hardening.conf
+usr_tree; rm "$usr/$hard"
+usr_check fail 'usr check, no hardening sysctl file in /usr: refused' release
+usr_tree; rm "$initrd/usr/$hard"
+usr_check fail 'usr check, no hardening sysctl file in the initrd: refused' release
+usr_tree; sed -i 's/^kernel.yama.ptrace_scope = 3$/kernel.yama.ptrace_scope = 1/' "$usr/$hard" "$initrd/usr/$hard"
+usr_check fail 'usr check, ptrace scope 1 in both: refused' release
+usr_tree; sed -i '/^kernel.kexec_load_disabled/d' "$initrd/usr/$hard"
+usr_check fail 'usr check, the initrd'"'"'s hardening file not the same: refused' release
 for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do
   usr_tree; rm "$wdt/$m.ko.xz"
   usr_check fail "usr check, no $m driver in the initrd: refused" release
@@ -498,6 +511,23 @@ for w in sysctl.kernel.panic=0 sysctl.kernel/panic=0 sysctl/kernel.panic=0 sysct
 done
 cmdline_check fail 'command line, dev, sysctl.kernel/panic=0: refused' dev "$base sysctl.kernel/panic=0"
 cmdline_check fail 'command line, any sysctl. option (sysctl.kernel.panic_on_oops=1): refused' release "$base sysctl.kernel.panic_on_oops=1"
+# check-lockdown.sh: the kernel's lockdown, confidentiality, once (#144 step 1).
+lockdown_check() { # WANT LABEL CMDLINE (as the section has it: a NUL at the end)
+  local got=fail
+  ! printf '%s\0' "$3" | image/check-lockdown.sh test.efi >/dev/null 2>&1 || got=pass
+  report "$1" "$got" "$2"
+}
+lockdown_check pass 'lockdown, confidentiality' "$base lockdown=confidentiality"
+lockdown_check pass 'lockdown, confidentiality, first' "lockdown=confidentiality $base"
+lockdown_check pass 'lockdown, the command line of mkosi.conf' \
+  "$(sed -n 's/^KernelCommandLine=//p' image/mkosi.conf)"
+lockdown_check fail 'lockdown, none: refused' "$base"
+lockdown_check fail 'lockdown, integrity: refused' "$base lockdown=integrity"
+lockdown_check fail 'lockdown, none as its value: refused' "$base lockdown=none"
+lockdown_check fail 'lockdown, rd.lockdown= only: refused' "$base rd.lockdown=confidentiality"
+lockdown_check fail 'lockdown, twice: refused' "$base lockdown=confidentiality lockdown=integrity"
+lockdown_check fail 'lockdown, a word alone: refused' "$base lockdown=confidentiality lockdown"
+lockdown_check fail 'lockdown, a part of another word only: refused' "$base xlockdown=confidentiality"
 # The section as build.sh passes it: a NUL only as its last byte (as the UKI has it).
 cmdline_nul() { # WANT LABEL PRINTF-FORMAT (%s is $base)
   local got=fail

@@ -594,7 +594,7 @@ One executable, two programs:
 
 | Program | Command | Runs as | Holds |
 |---|---|---|---|
-| Agent | `torngatd run` | root. The goal, once the post-lab parts land: a bounded set of capabilities and an access policy | the node's identity, the connection to the leader, host status and update, storage, instances |
+| Agent | `torngatd run` | root, bounded to `CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO` and `CAP_IPC_LOCK`, no new privileges, a device list. An access policy comes later (below) | the node's identity, the connection to the leader, host status and update, storage, instances |
 | Controller | `torngatd controller` | the user `torngat-controller`, no capability | the store, the cluster CA key, the platform key, the member key, the API and the services |
 
 - The controller program has its own user and its own state directory,
@@ -604,7 +604,8 @@ One executable, two programs:
   wipes its data only on its own evidence that its membership ended, or when an operator runs
   `member reset`.
 - The agent serves a local socket, `/run/torngat/agent.sock`, for the group of the controller
-  user. The kernel tells the agent who connected. The protocol is versioned; the controller
+  user. systemd makes it (`torngatd.socket`) and passes it to the agent, which checks its owner,
+  group and mode before it serves. The kernel tells the agent who connected. The protocol is versioned; the controller
   program asks, the agent answers. It carries the membership the node was given, the
   controller's reports, the relays of the peer and controller certificate requests, and the
   node's certificate request and the certificate that answers it. It carries no key and no
@@ -695,8 +696,9 @@ Binding the keys to the controller program through the TPM is issue 223.
 
 ### The requirement and the threats
 
-The rows closed by the capability bound, Yama, lockdown or the access policy apply only once
-the parts after the first lab run (below) land.
+The rows closed by the capability bound, Yama and lockdown apply from the first of the parts
+after the first lab run (below); the rows closed by the access policy, only once the second
+lands.
 
 The requirement: no other process on the node, the root agent included, can read the
 controller's data or memory.
@@ -740,9 +742,15 @@ it. Step 3 removes the need for storage. Network namespaces keep it until step 4
 Two parts of step 1 wait for the first long lab run of the cluster release, because their only
 real test is an image booted on a machine:
 
-- **Capabilities and kernel locks:** the agent's capability bound, no new privileges, the device
-  list, Yama in the initrd, the sysctls, `lockdown=confidentiality`, and the inventory test of
-  root services.
+- **Capabilities and kernel locks** (built; its defaults are confirmed by the lab run before it
+  merges): the agent's capability bound (`torngatd.service`), no new privileges, the device
+  list, Yama and the other sysctls set in the initrd (`99-torngat-hardening.conf`),
+  `lockdown=confidentiality`, the controller program not dumpable, and the inventory test of
+  root services (`image/test/hardening.sh`). Without `CAP_CHOWN` or `CAP_DAC_OVERRIDE`, the agent's
+  local socket is made by systemd (`torngatd.socket`), the metadata table gets its group from a
+  set-group-id directory, and an instance's state directory is 0711 with its console log 0606, so
+  that the agent reaches the log as "other" and a short unit as the instance's own user empties a
+  deleted instance's state.
 - **AppArmor:** profiles for the agent and what it starts, loaded from the read-only `/usr`
   before any Torngat unit, tried in complain mode first, then enforced. The boot check refuses
   a boot where the agent is not confined. SELinux can state the requirement for every
