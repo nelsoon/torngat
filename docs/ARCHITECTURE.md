@@ -276,13 +276,18 @@ that does not decode is a bad request.
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes
   and members, security settings and tokens, backup, version), and the group says where it is
   served. In this version every route but `GET /v1/version` is served by the leader. On a
-  controller that does not lead, `require_admin` checks the caller's key against its own copy of
-  the keys (`KeyCache::held_here`, `Store::local_get`, refusals from a copy read at most 1 s ago)
-  only for a request it sends on or the version (`auth::key_check`; anything else served off the
-  leader needs the current check), refuses any other caller `401`, then answers the administrator
-  `307` to the same path and query at the leader's API (the IP address of its member record at
-  port 8443, `torngat_members::leader::Leader`), before the request's body is read, or `503` with
-  `Retry-After: 1` when it knows no leader (or has not applied the keys yet); then it reads and
+  controller that does not lead, `require_admin` first makes sure its copy follows the leader
+  closely (`Current::catch_up`: a read index of the leader asked less than 3 s ago and applied,
+  or one asked now, each request answered within 3 s); a member that cannot catch up (cut off
+  from the leader, no leader known) answers every request `503` with `Retry-After: 1`, the version
+  and callers without a certificate included, and counts no refusal. Then it checks the caller's
+  key against its own copy of the keys (`KeyCache::held_here`, `Store::local_get`, refusals from
+  a copy read at most 1 s ago) only for a request it sends on or the version
+  (`auth::key_check`; anything else served off the leader needs the current check), refuses any
+  other caller `401`, then answers the administrator `307` to the same path and query at the
+  leader's API (the IP address of its member record at port 8443,
+  `torngat_members::leader::Leader`), before the request's body is read, or `503` with
+  `Retry-After: 1` when it has not applied the keys yet; then it reads and
   drops the body within bounds, so that a client still sending it gets the answer. The client
   proves its key to the leader again; no controller acts or writes for another. The CLI takes
   several API addresses and goes on to the next one only when nothing was done at one (nothing

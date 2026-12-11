@@ -538,6 +538,8 @@ async fn a_key_removed_is_not_passed_by_a_member_cut_off_from_the_leader() {
     assert_eq!(a.status, 401, "{}", a.text());
     // Applied there: refused there.
     three.net.heal();
+    // Its last failure answers for a second after it ended (FOLLOW_EVERY): then it asks again.
+    tokio::time::sleep(torngat_members::leader::FOLLOW_EVERY).await;
     three.applied_everywhere(revision).await;
     let a = three
         .call(three.api(behind), admin(), "GET", TOKENS, None)
@@ -650,7 +652,8 @@ async fn a_copy_behind_asks_its_store_one_read_index_to_send_on() {
 
 /// #144 8d, Q113 a: a member that cannot catch up with the leader looks at no key, and gives the
 /// caller's place in its refusal count back: past the limit of refusals it still answers `503`,
-/// never `429`, and once it follows the leader again the administrator is sent on at once.
+/// never `429`, to the administrator and to callers without a certificate, and once it follows
+/// the leader again the administrator is sent on at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_that_cannot_catch_up_counts_no_refusal() {
     let three = Three::form(Listener::Network).await;
@@ -660,14 +663,17 @@ async fn a_member_that_cannot_catch_up_counts_no_refusal() {
     three.store(cut).raft().runtime_config().elect(false);
     three.net.isolate(cut);
     let limit = torngat_apiserver::auth::MAX_REFUSALS as usize;
-    for i in 0..limit + 5 {
-        let a = three
-            .call(three.api(cut), admin(), "GET", TOKENS, None)
-            .await;
-        assert_eq!(a.status, 503, "call {i}: {}", a.text());
-        assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
+    // The administrator, and callers without a certificate from the same address.
+    for key in [admin(), None] {
+        for i in 0..limit + 5 {
+            let a = three.call(three.api(cut), key, "GET", TOKENS, None).await;
+            assert_eq!(a.status, 503, "{key:?} call {i}: {}", a.text());
+            assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
+        }
     }
     three.net.heal();
+    // Its last failure answers for a second after it ended (FOLLOW_EVERY): then it asks again.
+    tokio::time::sleep(torngat_members::leader::FOLLOW_EVERY).await;
     three.current(cut).catch_up().await.unwrap();
     let a = three
         .call(three.api(cut), admin(), "GET", TOKENS, None)
@@ -704,6 +710,8 @@ async fn a_standby_cut_off_from_the_leader_answers_503() {
         assert!(a.header("location").is_none(), "{}", a.text());
     }
     three.net.heal();
+    // Its last failure answers for a second after it ended (FOLLOW_EVERY): then it asks again.
+    tokio::time::sleep(torngat_members::leader::FOLLOW_EVERY).await;
     current.catch_up().await.unwrap();
     let a = three.call(at, admin(), "GET", TOKENS, None).await;
     assert_eq!(a.status, 307, "{}", a.text());
