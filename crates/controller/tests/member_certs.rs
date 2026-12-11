@@ -898,6 +898,7 @@ async fn a_peer_certificate_is_not_renewed_for_a_node_decommissioned_or_not_enro
         assert_eq!(pinned(&e, *id).await, Some(k.hash.clone()), "the pin stays");
     }
 }
+
 /// The CSR of the node key of `cfg` (a key file).
 fn node_key_csr(cfg: &AgentConfig) -> Vec<u8> {
     let torngat_agent::NodeKey::File(pem) = &cfg.key else {

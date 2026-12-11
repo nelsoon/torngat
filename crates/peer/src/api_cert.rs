@@ -20,15 +20,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use openraft::async_runtime::WatchReceiver;
-use tonic::Request;
 use torngat_proto::peer::v1::ApiCertificateRequest;
-use torngat_proto::peer::v1::cluster_client::ClusterClient;
 use torngat_store::Store;
 
-use crate::MAX_REPLY_BYTES;
 use crate::auth::Caller;
-use crate::dial::{CallError, Dialer};
+use crate::dial::Dialer;
+use crate::renew::call_leader;
 
 /// The leader's side: the API certificate chain (PEM) for `caller` (authorized by the gate: its id
 /// and the key of the peer certificate it presented) from the CSR (DER), or the refusal the caller
@@ -36,30 +33,9 @@ use crate::dial::{CallError, Dialer};
 pub type Signer =
     Arc<dyn Fn(Caller, Vec<u8>) -> BoxFuture<'static, Result<String, tonic::Status>> + Send + Sync>;
 
-/// Why [`ask`] got no certificate.
-#[derive(Debug, thiserror::Error)]
-pub enum AskError {
-    #[error("no leader known")]
-    NoLeader,
-    /// This member leads: it holds the CA and signs its own.
-    #[error("this member is the leader")]
-    Leading,
-    #[error(transparent)]
-    Call(#[from] CallError),
-}
-
-impl AskError {
-    /// Whether the member taken for the leader does not know the call (a release before it).
-    pub fn unknown_call(&self) -> bool {
-        matches!(
-            self,
-            Self::Call(CallError::Status {
-                code: tonic::Code::Unimplemented,
-                ..
-            })
-        )
-    }
-}
+/// Why [`ask`] got no certificate: the errors of a call to the leader, the renewal's
+/// ([`crate::renew::RenewError::unknown_call`]: a leader of a release before the call).
+pub type AskError = crate::renew::RenewError;
 
 /// Asks the member this replica takes for the leader for an API certificate for the key of
 /// `csr_der`, within `wait`: the chain (PEM) it answers, not checked yet (its owner checks the key
@@ -70,32 +46,17 @@ pub async fn ask(
     csr_der: Vec<u8>,
     wait: Duration,
 ) -> Result<String, AskError> {
-    let leader = store
-        .raft()
-        .metrics()
-        .borrow_watched()
-        .current_leader
-        .ok_or(AskError::NoLeader)?;
-    if leader == store.id() {
-        return Err(AskError::Leading);
-    }
-    let mut client =
-        ClusterClient::new(dialer.channel(leader)?).max_decoding_message_size(MAX_REPLY_BYTES);
-    let envelope = dialer.envelope(leader);
-    let sent = envelope.protocol;
-    let mut req = Request::new(ApiCertificateRequest {
-        envelope: Some(envelope),
-        csr_der,
-    });
-    req.set_timeout(wait);
-    let answer = tokio::time::timeout(wait, client.issue_api_certificate(req))
-        .await
-        .map_err(|_| CallError::Timeout(leader))?
-        .map_err(|s| CallError::status(leader, &s));
-    if let Err(e) = &answer {
-        dialer.report(e);
-    }
-    let reply = answer?.into_inner();
-    dialer.check_answer(leader, sent, reply.envelope.as_ref())?;
+    let reply = call_leader(
+        dialer,
+        store,
+        wait,
+        |envelope| ApiCertificateRequest {
+            envelope: Some(envelope),
+            csr_der,
+        },
+        |mut c, req| async move { c.issue_api_certificate(req).await },
+        |r| r.envelope.as_ref(),
+    )
+    .await?;
     Ok(reply.chain_pem)
 }

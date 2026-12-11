@@ -393,6 +393,7 @@ pub(crate) fn bootstrap(l: &MemberLeader) -> torngat_peer::Bootstrap {
             spki_sha256: l.spki_sha256.clone(),
             kind: torngat_peer::Kind::Controller,
             removed: false,
+            learns: false,
         },
     }
 }
@@ -721,7 +722,9 @@ impl Standby {
             _ => None,
         };
         // Its API, served with a certificate the leader issues it (#144 8c): a failure to start it
-        // leaves the store running.
+        // leaves the store running. Its start fails only when the administrator keys' store key
+        // (a constant, `admin_keys_key`) cannot be built, which no input changes, so it is not
+        // tried again: the member serves no API until its program starts again (logged).
         let api = ctx.api.as_ref().and_then(|(node, at)| {
             crate::standby_api::StandbyApi::start(
                 data,

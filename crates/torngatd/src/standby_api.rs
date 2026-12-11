@@ -14,7 +14,9 @@
 //!   server authentication only), is for that key, is the cluster CA's and is valid now. A kept
 //!   chain is served at start without asking anyone.
 //! - Asked when there is none valid, and again once two thirds of its life have passed, looked at
-//!   at start and each hour, only once the store knows a voter (looked at every 5 s until then).
+//!   at start and each hour, only once its own record learns (`learner` or `ready`, as this
+//!   replica's roster has it, Q69 b: the leader issues one only then; looked at every 5 s until
+//!   then, so no request leaves while the record is `adding`).
 //!   A renewed chain is written before it is presented. A failure waits one minute, doubling up
 //!   to 16, each new reason logged once.
 //! - A leader of an earlier release refuses the call as unknown: no certificate (or the one held,
@@ -46,9 +48,9 @@ pub(crate) const KEY: &str = "api.key";
 pub(crate) const CHAIN: &str = "api.pem";
 /// How often the certificate held is looked at for renewal.
 const LOOK_EVERY: Duration = Duration::from_secs(3600);
-/// How often a member whose store knows no voter yet (just joined) looks again: a read of its own
+/// How often a member whose own record does not learn yet (just joined) looks again: a read of its
 /// replica's state, nothing asked of anyone.
-const VOTER_LOOK: Duration = Duration::from_secs(5);
+const LEARNS_LOOK: Duration = Duration::from_secs(5);
 /// How often a member whose leader does not know the call asks again, and says so.
 const OLDER_LEADER_EVERY: Duration = Duration::from_secs(60);
 /// How long the leader may take to answer.
@@ -85,9 +87,19 @@ async fn ask_leader(wired: &torngat_peer::Wired, csr: Vec<u8>) -> Result<String,
         })
 }
 
-/// Whether the store knows a voter yet.
-pub(crate) type Knows =
-    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Res<bool>> + Send>> + Send + Sync>;
+/// Whether this member's own record learns (`learner` or `ready`), as its replica's roster has it.
+pub(crate) type Learns = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Whether member `id`'s record learns (`learner` or `ready`, not removed) in `roster`: this
+/// replica's records, read from its own copy by the roster's task (no read of the store here).
+pub(crate) fn own_record_learns(
+    roster: &dyn torngat_peer::Roster,
+    id: torngat_store::NodeId,
+) -> bool {
+    roster
+        .members()
+        .is_some_and(|m| m.iter().any(|m| m.id == id && m.learns && !m.removed))
+}
 
 /// The certificate's files and what checks a chain: the member directory and the cluster CA's
 /// certificate (DER).
@@ -159,8 +171,8 @@ impl Files {
 pub(crate) enum Step {
     /// A valid certificate is presented, not due for renewal.
     Held,
-    /// None is due to be asked yet: the store knows no voter.
-    NoVoter,
+    /// None is to be asked yet: this member's own record does not learn (yet).
+    NotLearning,
 }
 
 /// Why an attempt failed.
@@ -209,7 +221,7 @@ impl Waits {
                 *self = Self::default();
                 (LOOK_EVERY, Say::Nothing)
             }
-            Ok(Step::NoVoter) => (VOTER_LOOK, Say::Nothing),
+            Ok(Step::NotLearning) => (LEARNS_LOOK, Say::Nothing),
             Err(Failure::OlderLeader) => {
                 let due = self
                     .older_said
@@ -242,14 +254,14 @@ impl Waits {
 pub(crate) struct Certs {
     pub files: Files,
     pub ask: Ask,
-    pub knows: Knows,
+    pub learns: Learns,
     pub slot: watch::Sender<Option<Arc<CertSlot>>>,
 }
 
 impl Certs {
     /// One attempt: the key (made once, before any request), the chain presented if there is one
-    /// not due for renewal (the one kept, at the first attempt), else, once the store knows a
-    /// voter, a new one asked of the leader, written, then presented.
+    /// not due for renewal (the one kept, at the first attempt), else, once its own record
+    /// learns, a new one asked of the leader, written, then presented.
     pub(crate) async fn attempt(&self) -> Result<Step, Failure> {
         let other = |e: Box<dyn std::error::Error + Send + Sync>| Failure::Other(e.to_string());
         let key = self.files.key().map_err(other)?;
@@ -263,8 +275,8 @@ impl Certs {
         if held.is_some_and(|v| !torngat_pki::renew_due(&v, now)) {
             return Ok(Step::Held);
         }
-        if !(self.knows)().await.map_err(other)? {
-            return Ok(Step::NoVoter);
+        if !(self.learns)() {
+            return Ok(Step::NotLearning);
         }
         let csr = crate::promotion::csr(&key).map_err(other)?;
         let chain = (self.ask)(csr).await?;
@@ -397,10 +409,10 @@ impl StandbyApi {
                 let w = asking.clone();
                 Box::pin(async move { ask_leader(&w, csr).await })
             }),
-            knows: Arc::new(move || {
-                let store = store.clone();
-                Box::pin(async move { Ok(torngat_peer::knows_voters(&store).await?) })
-            }),
+            learns: {
+                let (roster, id) = (wired.roster.clone(), wired.store.id());
+                Arc::new(move || own_record_learns(&*roster, id))
+            },
             slot: tx,
         };
         let task = tokio::spawn(async move {
@@ -409,7 +421,11 @@ impl StandbyApi {
         Ok(Self { task })
     }
 
-    /// Stops it: its listeners close and its certificate is no longer looked at.
+    /// Stops it: its listeners close (no connection is taken from then on) and its certificate
+    /// is no longer looked at. A connection already open runs in a task of its own and ends on
+    /// its own (the client's close or the read timeout); after the store stops, it can only be
+    /// answered that nothing is known. Harmless: this stop comes only when the member's program
+    /// stops or its membership ends, and the process exits or the connection ends with it.
     pub(crate) async fn stop(self) {
         self.task.abort();
         let _ = self.task.await;

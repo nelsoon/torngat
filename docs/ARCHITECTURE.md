@@ -289,7 +289,8 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   so it answers the version and sends on or answers `503`, whatever its replica takes itself for;
   its consoles and backup refuse, it has no uploads, and its `current` is never recorded. Its
   certificate (`api.torngat`) is the leader's, for a key it makes (`member/api.key`), asked on its
-  peer connection once its store knows a voter (`Cluster.IssueApiCertificate`,
+  peer connection once its own record learns (`learner` or `ready`, `Member::learns` on its
+  replica's roster: no request while `adding`) (`Cluster.IssueApiCertificate`,
   `crates/peer/src/api_cert.rs`; the leader's checks in `member_certs::issue_api`), written to
   `member/api.pem`, renewed at two thirds of its life. Its listeners open once it holds one and are
   opened again every 30 s after a failure: they never stop the store. It never reports that it runs

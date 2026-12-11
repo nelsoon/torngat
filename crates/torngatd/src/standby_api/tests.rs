@@ -26,8 +26,8 @@ fn leader(
     (ask, asked)
 }
 
-fn knows(yes: bool) -> Knows {
-    Arc::new(move || Box::pin(async move { Ok(yes) }))
+fn learns(yes: bool) -> Learns {
+    Arc::new(move || yes)
 }
 
 /// Its certificate side in `data`, of the cluster CA `ca`, asking `ask`.
@@ -35,14 +35,14 @@ fn certs(
     data: &Path,
     ca: &Ca,
     ask: Ask,
-    knows_voter: bool,
+    learning: bool,
 ) -> (Certs, watch::Receiver<Option<Arc<CertSlot>>>) {
     let (slot, rx) = watch::channel(None);
     (
         Certs {
             files: Files::of(data, ca.cert_der()),
             ask,
-            knows: knows(knows_voter),
+            learns: learns(learning),
             slot,
         },
         rx,
@@ -172,8 +172,8 @@ async fn a_certificate_for_another_key_or_name_is_not_kept() {
 }
 
 /// Case 3: a valid chain kept on disk is presented at start without asking anyone, also while the
-/// store knows no voter; one due for renewal is presented too, and renewed once the store knows a
-/// voter: written, then presented in the same slot.
+/// member's own record does not learn yet; one due for renewal is presented too, and renewed once
+/// its record learns: written, then presented in the same slot.
 #[tokio::test]
 async fn a_kept_certificate_is_served_without_asking() {
     let data = tempfile::tempdir().unwrap();
@@ -189,7 +189,7 @@ async fn a_kept_certificate_is_served_without_asking() {
     assert!(rx.borrow().is_some(), "not presented");
     assert!(asked.lock().unwrap().is_empty());
 
-    // Due (25 of its 30 days gone): presented, then renewed once the store knows a voter.
+    // Due (25 of its 30 days gone): presented, then renewed once its own record learns.
     let old = now - time::Duration::days(25);
     std::fs::write(files.dir.join(CHAIN), signed(&ca, &csr, old)).unwrap();
     let ca2 = Ca::from_pem(ca.cert_pem(), &ca.key_pem()).unwrap();
@@ -197,7 +197,7 @@ async fn a_kept_certificate_is_served_without_asking() {
         Ok(signed(&ca2, csr, OffsetDateTime::now_utc()))
     });
     let (c, rx) = certs(data.path(), &ca, ask.clone(), false);
-    assert_eq!(c.attempt().await.unwrap(), Step::NoVoter);
+    assert_eq!(c.attempt().await.unwrap(), Step::NotLearning);
     let slot = rx.borrow().clone().unwrap();
     assert!(
         slot.validity().not_after < now + time::Duration::days(6),
@@ -205,7 +205,7 @@ async fn a_kept_certificate_is_served_without_asking() {
     );
     assert!(asked.lock().unwrap().is_empty());
     let c = Certs {
-        knows: knows(true),
+        learns: learns(true),
         ..c
     };
     assert_eq!(c.attempt().await.unwrap(), Step::Held);
@@ -325,21 +325,46 @@ fn a_member_that_leaves_removes_its_api_key() {
     }
 }
 
-/// Nothing of the API certificate crosses the local protocol (#144 8c): its protocol number is
-/// unchanged, and the agent's side names neither the API certificate's files nor its call.
+/// Nothing of the API certificate crosses the local protocol (#144 8c): neither its messages and
+/// frames (`crates/local`) nor the agent's side name the API certificate, its files, its key or
+/// its call (a scan of their source, as `the_agent_side_names_nothing_of_the_controller` is).
 #[test]
 fn nothing_of_the_api_certificate_crosses_the_local_protocol() {
-    assert_eq!(torngat_local::PROTOCOL, 2);
-    let agent_side = include_str!("../agent_side.rs");
-    for word in [
-        "api.key",
-        "api.pem",
-        "standby_api",
-        "api_cert",
-        "IssueApiCertificate",
-        "api_certificate",
-    ] {
-        assert!(!agent_side.contains(word), "agent_side.rs names {word}");
+    let sources = [
+        ("agent_side.rs", include_str!("../agent_side.rs")),
+        (
+            "local/message.rs",
+            include_str!("../../../local/src/message.rs"),
+        ),
+        (
+            "local/frame.rs",
+            include_str!("../../../local/src/frame.rs"),
+        ),
+        ("local/lib.rs", include_str!("../../../local/src/lib.rs")),
+        (
+            "local/client.rs",
+            include_str!("../../../local/src/client.rs"),
+        ),
+        (
+            "local/server.rs",
+            include_str!("../../../local/src/server.rs"),
+        ),
+    ];
+    for (file, text) in sources {
+        let text = text.to_lowercase();
+        for word in [
+            "api.key",
+            "api.pem",
+            "api.torngat",
+            "standby_api",
+            "api_cert",
+            "apicert",
+            "issueapicertificate",
+            "api_certificate",
+            "api certificate",
+        ] {
+            assert!(!text.contains(word), "{file} names {word}");
+        }
     }
 }
 
@@ -402,4 +427,51 @@ async fn a_listener_that_cannot_open_is_tried_again() {
     }
     serving.abort();
     store.shutdown().await.unwrap();
+}
+/// #144 8c, Q69 b: no request leaves while this member's own record does not learn (`adding`, as
+/// right after its join), and one goes out once it does. The record is read from the replica's
+/// roster: its own id, `learner` or `ready`, not removed; another member's record counts for
+/// nothing.
+#[tokio::test]
+async fn no_request_leaves_until_the_own_record_learns() {
+    let member = |id, learns, removed| torngat_peer::Member {
+        id,
+        node: Name::new("s2").unwrap(),
+        address: "127.0.0.2:7445".parse().unwrap(),
+        spki_sha256: String::new(),
+        kind: torngat_peer::Kind::Standby,
+        removed,
+        learns,
+    };
+    let roster =
+        torngat_peer::StaticRoster::new(vec![member(5, false, false), member(6, true, false)]);
+    assert!(!own_record_learns(&*roster, 5), "adding");
+    assert!(own_record_learns(&*roster, 6), "learner or ready");
+    assert!(!own_record_learns(&*roster, 7), "no record");
+    roster.update(|m| m[0] = member(5, true, true));
+    assert!(!own_record_learns(&*roster, 5), "removed");
+
+    let data = tempfile::tempdir().unwrap();
+    let ca = Ca::generate().unwrap();
+    let dir = data.path().join(crate::member::MEMBER_DIR);
+    let issuer = Ca::from_pem(ca.cert_pem(), &ca.key_pem()).unwrap();
+    let (ask, asked) = leader(&dir, move |csr| {
+        Ok(signed(&issuer, csr, OffsetDateTime::now_utc()))
+    });
+    roster.update(|m| m[0] = member(5, false, false));
+    let (c, rx) = certs(data.path(), &ca, ask, false);
+    let own = roster.clone();
+    let c = Certs {
+        learns: Arc::new(move || own_record_learns(&*own, 5)),
+        ..c
+    };
+    for _ in 0..3 {
+        assert_eq!(c.attempt().await.unwrap(), Step::NotLearning);
+    }
+    assert!(asked.lock().unwrap().is_empty(), "asked while adding");
+    assert!(rx.borrow().is_none());
+    roster.update(|m| m[0] = member(5, true, false));
+    assert_eq!(c.attempt().await.unwrap(), Step::Held);
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    assert!(rx.borrow().is_some(), "not presented");
 }

@@ -249,7 +249,8 @@ fn remove_pair(data: &Path, role: torngat_pki::ServerRole, files: [&str; 2]) -> 
 }
 
 /// A member certificate's key at `path` (PEM: the controller certificate's, the API's): read, or
-/// made and written (0600, new) once.
+/// made and written (0600) once, through a temp file synced and renamed, so that a crash leaves
+/// either no key or a whole one, never a part that no later start could read.
 pub(crate) fn key(path: &Path) -> Res<Zeroizing<String>> {
     match std::fs::read_to_string(path) {
         Ok(pem) => {
@@ -259,7 +260,7 @@ pub(crate) fn key(path: &Path) -> Res<Zeroizing<String>> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let pem = Zeroizing::new(torngat_pki::ca::node_key()?.serialize_pem());
-            crate::write_private(path, pem.as_bytes())?;
+            crate::replace_private(path, pem.as_bytes())?;
             Ok(pem)
         }
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
@@ -419,9 +420,12 @@ mod tests {
         );
         assert!(
             controller.iter().all(|p| !p.exists()),
-            "the controller pair stays"
+            "the leader-issued controller pair was not removed (its own pair is there)"
         );
-        assert!(api.iter().all(|p| p.exists()), "the API pair went");
+        assert!(
+            api.iter().all(|p| p.exists()),
+            "the leader-issued API pair was removed while pki/api.key is missing"
+        );
         // Its own API pair in place, the controller's gone: the API pair goes.
         std::fs::remove_file(d.join("pki/api.pem")).unwrap();
         crate::certs::issue(&d.join("pki"), &ca, Api).unwrap();
@@ -429,8 +433,14 @@ mod tests {
         std::fs::write(&controller[0], "leader-issued").unwrap();
         let e = remove_leader_issued(d).unwrap_err().to_string();
         assert!(e.contains("pki/controller.pem"), "{e}");
-        assert!(api.iter().all(|p| !p.exists()), "the API pair stays");
-        assert!(controller[0].exists());
+        assert!(
+            api.iter().all(|p| !p.exists()),
+            "the leader-issued API pair was not removed (its own pair is there)"
+        );
+        assert!(
+            controller[0].exists(),
+            "the leader-issued controller chain was removed while pki/controller.pem is missing"
+        );
         for kept in ["pki/api.pem", "pki/api.key", "member/controller.pem"] {
             assert!(d.join(kept).exists(), "{kept}");
         }

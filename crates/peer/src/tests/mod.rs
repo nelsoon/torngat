@@ -257,6 +257,7 @@ impl Cluster {
             spki_sha256: cred.spki(),
             kind,
             removed: false,
+            learns: false,
         };
         self.roster.update(|m| m.push(member.clone()));
         self.creds.insert(id, cred);

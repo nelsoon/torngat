@@ -1808,6 +1808,7 @@ async fn a_member_renews_on_its_peer_connection_while_its_certificate_is_valid()
     standby.stop().await.unwrap();
     leader.stop().await;
 }
+
 /// The client of [`api_get`]: it trusts the cluster CA `ca` alone and verifies the server as
 /// `api.torngat` (as the CLI does), presenting the administrator key file `key` if given, and
 /// resumes no session.
@@ -1882,22 +1883,6 @@ async fn standby_with_api(
     member::tests::join_as(&ctx(data, &leader.ca, &key), &i)
         .await
         .unwrap();
-    // Started once without its API until its record is a learner's: the leader refuses one
-    // `adding` (and then takes no request of that member for a minute).
-    let c = ctx(data, &leader.ca, &key);
-    let m = c.cfg.member.clone().unwrap();
-    let first = member::Standby::start(&c.standby, &m).await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let m = torngat_members::read(leader.store()).await.unwrap();
-        let state = m.records().find(|(i, _)| *i == id).map(|(_, r)| r.state);
-        if matches!(state, Some(MemberState::Learner | MemberState::Ready)) {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "{state:?}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    first.stop().await.unwrap();
     before(data);
     let mut c = ctx(data, &leader.ca, &key);
     Arc::get_mut(&mut c.standby).unwrap().api = Some((name("s2"), at));

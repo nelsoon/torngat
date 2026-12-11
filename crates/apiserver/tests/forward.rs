@@ -578,7 +578,6 @@ async fn a_cut_off_follower_answers_503_or_its_last_leader() {
     three.shutdown().await;
 }
 
-/// A path for `route`, its segments filled in.
 /// `standby` added to the store's group as a learner, as the leader makes a standby one, and its
 /// copy caught up with what the leader had applied (the administrator's key with it).
 async fn joined(three: &Three, standby: &torngat_store::Store) {
@@ -680,6 +679,7 @@ async fn a_standby_sends_the_administrator_to_the_leader() {
     three.shutdown().await;
 }
 
+/// A path for `route`, its segments filled in.
 fn sample(path: &str) -> String {
     path.split('/')
         .map(|s| if s.starts_with('{') { "x1" } else { s })

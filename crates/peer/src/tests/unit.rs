@@ -122,6 +122,7 @@ fn member(id: NodeId, kind: Kind) -> Member {
         spki_sha256: "00".repeat(32),
         kind,
         removed: false,
+        learns: false,
     }
 }
 

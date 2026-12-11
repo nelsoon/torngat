@@ -117,6 +117,7 @@ async fn a_member_certificate_is_signed_only_by_the_confirmed_leader() {
     assert_eq!(issued.id, 1);
     e.store.shutdown().await.unwrap();
 }
+
 /// #144 8c: a member's API certificate (`issue_api`, the leader's side of
 /// `Cluster.IssueApiCertificate`) is signed only once the leadership is confirmed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
