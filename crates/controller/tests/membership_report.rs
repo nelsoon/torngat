@@ -163,11 +163,13 @@ async fn register(cfg: &AgentConfig, status: serde_json::Value) {
 }
 
 /// `status.membership_time` (#240, owner's decision Q116 b) is server-set: `Register` stamps the
-/// time it stores a report, whatever the agent sends in its place, and again at each registration
-/// that carries one, unchanged or not (that registration writes); a registration without a report
-/// leaves no time.
+/// time a report arrives, whatever the agent sends in its place; a registration without a report
+/// leaves no time. The same report again keeps its time and writes nothing, until an
+/// administrator ends a wait of the node (a mark `forced` or `forgotten` at or after that time):
+/// then it is stamped again (one write), and kept again after that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn register_stamps_when_it_stores_the_report() {
+    use torngat_api::node::MemberState::{Adding, Removed, Removing};
     let e = env(Vec::new(), false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let time_of = async || {
@@ -182,23 +184,65 @@ async fn register_stamps_when_it_stores_the_report() {
             .status
             .membership_time
     };
+    let writes = async |status: &serde_json::Value| {
+        let (_, before) = e.store.op_counts();
+        register(&cfg, status.clone()).await;
+        e.store.op_counts().1 - before
+    };
     register(&cfg, serde_json::json!({"agent_version": "x"})).await;
     assert_eq!(time_of().await, None, "no report, no time");
+    // What the controller writes once at its start (the store's history) is done by now.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let before = time::OffsetDateTime::now_utc();
     let sent = serde_json::json!({
         "membership": {},
         "membership_time": "2099-01-01T00:00:00Z"
     });
-    register(&cfg, sent.clone()).await;
+    assert_eq!(writes(&sent).await, 1, "a new report");
     let first = time_of().await.expect("a time");
     assert!(
         first >= before && first <= time::OffsetDateTime::now_utc(),
         "the controller's time, not the agent's: {first}"
     );
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    register(&cfg, sent).await;
+    // The same report again: nothing written, its time kept.
+    assert_eq!(writes(&sent).await, 0, "unchanged, no mark");
+    assert_eq!(time_of().await, Some(first));
+    // An administrator forces a removed membership of n1: the same report is stamped again.
+    let now = time::OffsetDateTime::now_utc();
+    let member = |node: &str| torngat_members::NewMember {
+        node: n(node),
+        kind: torngat_api::node::MemberKind::NonVoting,
+        address: Some("192.0.2.7:7445".parse().unwrap()),
+        spki_sha256: "cd".repeat(32),
+    };
+    torngat_members::init_first(&e.store, member("c0"), now)
+        .await
+        .unwrap();
+    let id = torngat_members::create(&e.store, &member("n1"), now)
+        .await
+        .unwrap();
+    for (from, to) in [(Adding, Removing), (Removing, Removed)] {
+        torngat_members::set_state(&e.store, id, &[from], to, now)
+            .await
+            .unwrap();
+    }
+    let (_, mark) = torngat_members::cleared::end_wait(
+        &e.store,
+        &n("n1"),
+        id,
+        torngat_members::cleared::How::Forced,
+        Some(torngat_api::node::MemberKind::NonVoting),
+        None,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert!(mark.time > first);
+    assert_eq!(writes(&sent).await, 1, "a mark since the stored time");
     let second = time_of().await.expect("a time");
-    assert!(second > first, "stamped again: {first} then {second}");
+    assert!(second > mark.time, "stamped again: {second}");
+    assert_eq!(writes(&sent).await, 0, "the mark is older now");
+    assert_eq!(time_of().await, Some(second));
     register(&cfg, serde_json::json!({"agent_version": "x"})).await;
     assert_eq!(time_of().await, None, "the report gone, its time too");
     e.store.shutdown().await.unwrap();

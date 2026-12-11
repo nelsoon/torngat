@@ -214,8 +214,8 @@ fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
 /// token (one spent after the backup must not work again, as join tokens are left out), a node
 /// record without what its node reported of its membership ([`without_membership_report`]),
 /// anything else as it is. A node identity or a node record that does not decode is refused
-/// ([`check`] refuses it before anything is written); one with nothing to drop is kept byte for
-/// byte.
+/// ([`check`] decodes every one of the backup and refuses the restore before anything is written,
+/// so it is not met here); one with nothing to drop is kept byte for byte.
 pub(crate) fn restored_value(key: &Key, value: Vec<u8>) -> Res<Vec<u8>> {
     if key.has_prefix(&keys::nodes()?) {
         return without_membership_report(key, value);
@@ -228,7 +228,8 @@ pub(crate) fn restored_value(key: &Key, value: Vec<u8>) -> Res<Vec<u8>> {
 /// restore, a report is believed only if it was stored after the restore, as the node may have
 /// joined the old cluster since the backup. Until the node registers again, the member gate
 /// refuses it as a node that does not report its membership, and the removal pass ends nothing of
-/// it. Refused, naming the class of error only, for a record that does not decode.
+/// it. A record that does not decode is refused, naming the class of error only (not met in a
+/// restore: [`check`] refused it first).
 fn without_membership_report(key: &Key, value: Vec<u8>) -> Res<Vec<u8>> {
     let mut node: serde_json::Value = serde_json::from_slice(&value).map_err(|e| {
         format!(
@@ -1907,6 +1908,18 @@ mod tests {
             [torngat_api::node::Role::Compute].into_iter().collect()
         );
         assert_eq!(got("n7").await, plain.1, "kept byte for byte");
+        // Until it reports again, the member gate refuses it, saying why.
+        let members = torngat_members::read(&store).await.unwrap();
+        let m = match torngat_members::admit::gate(&n6, &members) {
+            Err(torngat_members::admit::Refusal::Precondition(m)) => m,
+            other => format!("not refused as a precondition: {other:?}"),
+        };
+        assert!(
+            m.contains("node n6 does not report its membership of the store")
+                && m.contains("no report since a restore")
+                && m.contains("after a restore, let it connect to the controller"),
+            "{m}"
+        );
         store.shutdown().await.unwrap();
     }
 

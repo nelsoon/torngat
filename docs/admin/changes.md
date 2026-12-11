@@ -30,12 +30,16 @@ node; without them no update can be made.
 
 - After `torngat member forget` or `torngat node force-remove`, a node is given a member role again only on a report
   of its membership the controller received after that command: one received before may come from before the node
-  joined. The node reports again when it next connects to the controller; restart `torngatd` on it to have it now
-  (`systemctl restart torngatd`). Until then `torngat node set-roles` says "... was stored ..., not after the wait for
-  member N was ended". See [Troubleshooting](troubleshooting.md).
+  joined. A node that stays connected does not report again by itself while nothing changes on it: restart
+  `torngatd` on it (`systemctl restart torngatd`), or wait for it to connect again (for example to a new leading
+  controller). Until then `torngat node set-roles` says "... was stored ..., not after the wait for member N was
+  ended". See [Troubleshooting](troubleshooting.md).
 - The controller keeps when it received each node's report: `status.membership_time`, set by the controller, never by
   the node. Nodes need no update. Reports received by a controller of an earlier release have no time, and count as
   received before any force or forget.
+- During the update of the controllers, a controller of the earlier release that records a node's status drops that
+  time: after a force or a forget, that node is refused a member role the same way until it reports again to an
+  updated controller.
 - After a [restore](backup.md#restore), the nodes' reports from the backup are dropped: a node is given a member role
   only once it has reported again to the restored controller (it does when it connects).
 

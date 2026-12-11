@@ -442,7 +442,8 @@ CA's key and the platform key are not revoked: anyone who holds that machine's d
 - the node can be given a member role again only once it reports that it holds no membership, in a report the
   controller received after the forget or the force (an earlier one may come from before the node joined): run
   [`torngatd member reset`](#clear-a-standbys-copy) on it first, or wipe it and join it again. A node that already
-  holds nothing reports again when it next connects; `systemctl restart torngatd` on it makes it report at once.
+  holds nothing and stays connected does not report again by itself while nothing changes on it: run
+  `systemctl restart torngatd` on it, or wait until it connects again (for example to a new leading controller).
 
 It is refused while the controller still takes the member out of the store's group (`requested`: wait for it; a
 controller whose removal waits for a majority of the voters that answer needs

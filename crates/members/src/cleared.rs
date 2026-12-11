@@ -206,14 +206,16 @@ pub async fn mark(store: &Store, id: NodeId, m: &Mark) -> Result<(Mark, bool), M
 }
 
 /// The time of an administrator's mark (owner's decision Q119 c): `now`, or just after `reported`
-/// (when the node's report was stored, [`report_time`]) if `now` is not after it. The member gate
-/// believes a report that holds nothing only if it was stored after such a mark
-/// ([`crate::admit::gate`]); with this, a report stored before the mark never looks later than it,
-/// whatever the clocks of the leaders that stamped them. A guard behind keeping the controllers'
-/// clocks right (#380): it should change nothing on a cluster whose clocks agree.
+/// (when the node's report was stored, [`report_time`], read by [`end_wait`] before it writes the
+/// mark) if `now` is not after it. The member gate believes a report that holds nothing only if it
+/// was stored after such a mark ([`crate::admit::gate`]); with this, a report stored before
+/// [`end_wait`] read it never looks later than the mark, whatever the clocks of the leaders that
+/// stamped them. A report the leader stores while the mark is being written may count as after
+/// it: a live report of about the time of the force, which is safe. A guard behind keeping the
+/// controllers' clocks right (#380): it should change nothing on a cluster whose clocks agree.
 pub fn after_report(now: OffsetDateTime, reported: Option<OffsetDateTime>) -> OffsetDateTime {
     match reported {
-        Some(r) if r >= now => r + time::Duration::MICROSECOND,
+        Some(r) if r >= now => r.saturating_add(time::Duration::MICROSECOND),
         _ => now,
     }
 }

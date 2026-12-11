@@ -207,7 +207,7 @@ fn members_marked(marks: &[(NodeId, How, i64)]) -> Members {
     ];
     for (id, how, t) in marks {
         let value = cleared::encode_mark(&Mark::new(*how, at(*t))).unwrap();
-        rows.extend([row(cleared::mark_key(*id).unwrap(), value)]);
+        rows.push(row(cleared::mark_key(*id).unwrap(), value));
     }
     Members::from_rows(rows)
 }
@@ -268,7 +268,26 @@ fn after_a_force_or_a_forget_only_a_later_report_is_believed() {
         ),
     ];
     assert!(admit::gate(&stamped(None), &Members::from_rows(rows)).is_ok());
+    // The refusal of a node without a report names a restore too (Q120 b).
+    let m = refusal(admit::gate(&node("n7", None), &members_of(&[])));
+    assert!(
+        m.contains("no report since a restore")
+            && m.contains("update it, repair its node.json, or, after a restore, let it connect"),
+        "{m}"
+    );
 }
+
+/// A `never_joined` mark asks for no later report (owner's decision Q118 b): the removal pass
+/// writes it from the node's stored report that holds nothing, so that report is always older
+/// than the mark, and the same report lets the node be a member again.
+#[test]
+fn a_never_joined_mark_asks_for_no_later_report() {
+    let members = members_marked(&[(2, How::NeverJoined, 200), (3, How::NeverJoined, 300)]);
+    let mut n = node("n2", Some(MembershipReport::default()));
+    n.status.membership_time = Some(at(150));
+    assert!(admit::gate(&n, &members).is_ok());
+}
+
 /// The gate is part of the grant's checks for a new member only (`Grant::NewMember`): a standby
 /// made a controller under its id and a renewal's pre-check (`Grant::SameMember`) are not gated.
 /// It comes after every other check, so a node that fails one is told that one first.
