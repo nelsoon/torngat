@@ -266,7 +266,7 @@ pub async fn require_admin(
     if let (Some(l), Some(r)) = (limited, reserved) {
         l.limit.release(r);
     }
-    if let Err(e) = read_params(req.uri()) {
+    if let Err(e) = read_params(req.uri(), state.cluster) {
         drain(req.into_body());
         return Err(e);
     }
@@ -286,12 +286,21 @@ pub async fn require_admin(
 
 /// The read parameters of `uri`'s query ([`torngat_api::read`]), checked on every route once
 /// the caller is authenticated, wherever the request is served: a value that is not one of
-/// them, an empty one or one given twice is `400` (#144 8d). `consistency=leader` changes
-/// nothing yet: every read is served by the leader until a call is served from a copy.
-fn read_params(uri: &Uri) -> Result<torngat_api::read::ReadParams, ApiError> {
-    axum::extract::Query::try_from_uri(uri)
-        .map(|axum::extract::Query(p)| p)
-        .map_err(|e| ApiError::InvalidArgument(format!("invalid query: {}", e.body_text())))
+/// them, an empty one, a `min_revision` that is not a token of this `cluster`
+/// ([`crate::revision::min_position`]) or one given twice is `400` (#144 8d). Neither changes
+/// anything yet: every read is served by the leader until a call is served from a copy, and the
+/// leader meets any `min_revision` ([`crate::routes::applied_first`]).
+fn read_params(
+    uri: &Uri,
+    cluster: torngat_store::ClusterUid,
+) -> Result<torngat_api::read::ReadParams, ApiError> {
+    let axum::extract::Query(p): axum::extract::Query<torngat_api::read::ReadParams> =
+        axum::extract::Query::try_from_uri(uri)
+            .map_err(|e| ApiError::InvalidArgument(format!("invalid query: {}", e.body_text())))?;
+    if let Some(text) = &p.min_revision {
+        crate::revision::min_position(cluster, text)?;
+    }
+    Ok(p)
 }
 
 /// A key check that the store, or this replica's copy, could not answer now is said with

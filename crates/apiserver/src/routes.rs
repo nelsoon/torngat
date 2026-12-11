@@ -196,6 +196,18 @@ pub enum Place {
     NoLeader,
 }
 
+/// The position a member must have applied before it serves a read asked with a `min_revision`
+/// at `position` ([`crate::revision::min_position`]; #144 8d): none on the leader, whose reads
+/// are behind its own read index, so hold every write acknowledged and every position given
+/// out; elsewhere `position` itself (`Store::wait_applied`, then the copy), whatever the read's
+/// [`ReadMode`]. Pure.
+pub fn applied_first(leading: &Leading, position: Option<u64>) -> Option<u64> {
+    match leading {
+        Leading::Me => None,
+        Leading::Other(_) | Leading::Nobody => position,
+    }
+}
+
 /// Who presented a request's credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
@@ -695,6 +707,24 @@ mod tests {
                     "{route:?} {leading:?}"
                 );
             }
+        }
+    }
+
+    /// #144 8d: a `min_revision` is always met on the leader; any other member applies its
+    /// position first.
+    #[test]
+    fn a_min_revision_is_met_on_the_leader_and_waited_for_elsewhere() {
+        let other = Leading::Other(Known {
+            id: 2,
+            node: None,
+            control: None,
+            api: None,
+            join: None,
+        });
+        for position in [None, Some(0), Some(7), Some(u64::MAX)] {
+            assert_eq!(applied_first(&Leading::Me, position), None, "{position:?}");
+            assert_eq!(applied_first(&other, position), position);
+            assert_eq!(applied_first(&Leading::Nobody, position), position);
         }
     }
 

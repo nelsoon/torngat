@@ -7,15 +7,24 @@
 //! leader whatever its mode. Expected to be rarely used: the other modes already answer data no
 //! more than a few seconds behind, or current.
 //!
-//! The parameter is accepted on every route; any other value, an empty one, or the parameter
-//! given twice is refused `400` (after the caller is authenticated). A server of an earlier
-//! release ignores it, as it ignores any query parameter it does not know, and serves every call
-//! by the leader anyway.
+//! A client that has written something and must read it back, or at least as new, gives the
+//! revision token the server gave it with [`MIN_REVISION`]: the text of an etag without its
+//! quotes. The call is then answered from a state that holds every write up to that point. The
+//! token is opaque: the server decodes it, a client never does.
+//!
+//! The parameters are accepted on every route; any other value of [`CONSISTENCY`], an empty
+//! one, a [`MIN_REVISION`] that is not a token of this cluster, or a parameter given twice is
+//! refused `400` (after the caller is authenticated). A server of an earlier release ignores
+//! them, as it ignores any query parameter it does not know, and serves every call by the leader
+//! anyway, which holds every write it acknowledged.
 
 use serde::{Deserialize, Serialize};
 
 /// The query parameter's name.
 pub const CONSISTENCY: &str = "consistency";
+
+/// The name of the query parameter that asks for a state at least as new as a revision token.
+pub const MIN_REVISION: &str = "min_revision";
 
 /// What a client may ask of a read with [`CONSISTENCY`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,11 +34,15 @@ pub enum Consistency {
     Leader,
 }
 
-/// The parameters of [`CONSISTENCY`] in a query string: what a server reads of it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The parameters [`CONSISTENCY`] and [`MIN_REVISION`] in a query string: what a server reads of
+/// it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consistency: Option<Consistency>,
+    /// A revision token, as the server gave it (opaque; checked by the server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_revision: Option<String>,
 }
 
 #[cfg(test)]
@@ -51,6 +64,22 @@ mod tests {
         assert_eq!(p.consistency, Some(Consistency::Leader));
         let none: ReadParams = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(none, ReadParams::default());
+        assert_eq!(MIN_REVISION, "min_revision");
+        let p: ReadParams = serde_json::from_value(
+            serde_json::json!({"min_revision": "AREREREREREREREREREREREAAAAAAAAABw"}),
+        )
+        .unwrap();
+        assert_eq!(
+            p.min_revision.as_deref(),
+            Some("AREREREREREREREREREREREAAAAAAAAABw")
+        );
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            serde_json::json!({"min_revision": "AREREREREREREREREREREREAAAAAAAAABw"})
+        );
+        assert!(
+            serde_json::from_value::<ReadParams>(serde_json::json!({"min_revision": 7})).is_err()
+        );
         for bad in ["local", "Leader", "", "current"] {
             assert!(
                 serde_json::from_value::<ReadParams>(serde_json::json!({"consistency": bad}))

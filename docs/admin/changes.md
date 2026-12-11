@@ -90,6 +90,9 @@ Going back to the previous release is a plain update back: it ignores the number
 - Any request may carry `consistency=leader` in its query, to be answered by the leader, current. Any other value of
   `consistency`, an empty one or the parameter twice is refused `400` once your key is checked. A controller of the
   previous version ignores the parameter (and answers every read from the leader anyway).
+- A read may also carry `min_revision`, the `etag` of a change without its quotes, to be answered with a state that
+  holds that change. Anything else in it (a number, an `etag` from before a restore into a new cluster, the parameter
+  twice) is refused `400`. Every read is answered by the leader, which always meets it.
 
 ## A node is made a member again only once it cleared its old membership
 

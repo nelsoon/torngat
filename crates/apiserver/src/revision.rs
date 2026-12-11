@@ -115,6 +115,20 @@ pub(crate) fn etag_position(cluster: ClusterUid, e: &Etag) -> Result<u64, ApiErr
     Ok(token.position)
 }
 
+/// The position a read's `min_revision` names (#144 8d): its token decoded, of `cluster`. A
+/// token that does not decode, or of another cluster (a restore into a new cluster, another
+/// cluster's API), is `400`: the client reads again without it.
+pub(crate) fn min_position(cluster: ClusterUid, text: &str) -> Result<u64, ApiError> {
+    let token = RevisionToken::decode(text)
+        .map_err(|_| ApiError::InvalidArgument("malformed min_revision".into()))?;
+    if token.cluster != cluster {
+        return Err(ApiError::InvalidArgument(
+            "min_revision is not a revision of this cluster: read again without it".into(),
+        ));
+    }
+    Ok(token.position)
+}
+
 /// `409`: the etag names another write than the one stored now.
 fn mismatch() -> ApiError {
     ApiError::Aborted("etag mismatch; re-read and retry".into())
