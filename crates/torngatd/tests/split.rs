@@ -369,3 +369,82 @@ fn a_leave_cut_before_the_program_is_told_is_finished_at_the_next_start() {
         std::thread::sleep(Duration::from_millis(200));
     }
 }
+
+/// `text` without its terminal colour sequences (`ESC [ ... m`, which the log puts around field
+/// names and values).
+fn plain(text: &str) -> String {
+    text.split('\u{1b}')
+        .enumerate()
+        .map(|(i, part)| match part.find('m') {
+            Some(m) if i > 0 => &part[m + 1..],
+            _ => part,
+        })
+        .collect()
+}
+
+/// Waits up to a minute for `agent` to have said `what` (its colours left out).
+fn until_said(agent: &mut Running, what: &str) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !plain(&agent.stderr()).contains(what) {
+        assert!(agent.running(), "{}", agent.stderr());
+        assert!(
+            Instant::now() < end,
+            "never said {what}: {}",
+            agent.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// RR-2 (#240, spec row 4, M3): a leave cut after its mark was written (`node.json` with no
+/// section and the mark of the id it ended), before the program was stopped and its directory
+/// emptied. At the agent's next start the wipe runs first and its exit status decides what the
+/// node reports: without the program's evidence it refuses with its own status, read from the
+/// wipe's process, and the membership is `clearing` with the reason `no_evidence`; with it the
+/// directory is emptied and the membership is `cleared`.
+#[test]
+fn a_leave_cut_after_the_mark_wipes_then_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let mut program = n.program();
+    n.wait_api(&mut program);
+    program.kill();
+    agent.kill();
+    // The leave, as an end writes it: the agent's role, no section, the mark of its id.
+    let path = n.a.join("node.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let section = cfg.as_object_mut().unwrap().remove("member").unwrap();
+    cfg["cleared_member"] = serde_json::json!({
+        "version": 1,
+        "cluster": section["cluster"],
+        "id": section["id"],
+    });
+    std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    n.set_role("agent");
+    let ctl = common::ctl(&n.a);
+
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    until_said(&mut agent, "reason=no_evidence");
+    assert!(
+        !plain(&agent.stderr()).contains("membership is cleared"),
+        "{}",
+        agent.stderr()
+    );
+    assert!(ctl.join("store").exists(), "wiped without evidence");
+    agent.kill();
+
+    let mut copy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copy_of(&n)).unwrap()).unwrap();
+    copy["ended"] = "left".into();
+    std::fs::write(copy_of(&n), serde_json::to_vec(&copy).unwrap()).unwrap();
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    until_said(&mut agent, "membership is cleared");
+    for gone in ["store", "member", "keys/platform.key"] {
+        assert!(!ctl.join(gone).exists(), "{gone}");
+    }
+}

@@ -153,6 +153,8 @@ struct Report {
     runs_controller: Option<bool>,
     #[serde(default)]
     controller_refusal: Option<String>,
+    #[serde(default)]
+    membership: Option<torngat_api::node::MembershipReport>,
     // decides-nothing: begin
     #[serde(default)]
     host: Option<Box<serde_json::value::RawValue>>,
@@ -184,6 +186,8 @@ impl Report {
             runs_controller: self.runs_controller,
             // Untrusted too, validated with the rest: shown, acted on by nothing.
             controller_refusal: self.controller_refusal,
+            // Untrusted, validated with the rest: read by nothing yet (role removal).
+            membership: self.membership,
             // decides-nothing: begin
             host: None,
         };
