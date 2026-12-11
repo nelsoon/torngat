@@ -1962,6 +1962,61 @@ async fn admissible(c: &Cluster, s: &Store, id: NodeId) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// The removal pass's early return (S4): when every removed record has its mark, a pass reads the
+/// member records once and stops there. Every node record here cannot be read, so a pass that
+/// went on would read them (a second read); it writes nothing. Once a removed record lacks its
+/// mark, the pass reads the records again with the node records (two reads), and still writes
+/// nothing for a node record it cannot read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_removal_pass_stops_at_the_records_when_every_removal_is_marked() {
+    use torngat_members::cleared::{How, Mark};
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store().clone();
+    let now = OffsetDateTime::now_utc();
+    let removed = async |node: &str| {
+        let new = NewMember {
+            node: Name::new(node).unwrap(),
+            kind: MemberKind::NonVoting,
+            address: Some("192.0.2.7:7445".parse().unwrap()),
+            spki_sha256: "cd".repeat(32),
+        };
+        let id = torngat_members::create(&s, &new, now).await.unwrap();
+        for (from, to) in [
+            (MemberState::Adding, MemberState::Removing),
+            (MemberState::Removing, MemberState::Removed),
+        ] {
+            torngat_members::set_state(&s, id, &[from], to, now)
+                .await
+                .unwrap();
+        }
+        s.put(
+            torngat_controller::keys::node(&new.node).unwrap(),
+            b"{".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+        id
+    };
+    let marked = removed("x1").await;
+    torngat_members::cleared::mark(&s, marked, &Mark::new(How::NeverJoined, now))
+        .await
+        .unwrap();
+    let pass = async || {
+        let (reads, writes) = s.op_counts();
+        let written = torngat_controller::removals::members_once(&s, Some(&c.uid), now)
+            .await
+            .unwrap();
+        let (r, w) = s.op_counts();
+        (written, r - reads, w - writes)
+    };
+    assert_eq!(pass().await, (Vec::new(), 1, 0));
+    removed("x2").await;
+    assert_eq!(pass().await, (Vec::new(), 2, 0));
+    leader.stop().await;
+}
+
 /// Node `m<id>` passes a controller's own checks on `s` (its key in its TPM, the boot lists set),
 /// so that only the member gate can refuse it.
 async fn passes_a_controller_s_checks(c: &Cluster, s: &Store, id: NodeId) {

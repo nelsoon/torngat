@@ -122,6 +122,34 @@ fn fields_named(code: &str) -> Vec<String> {
     found
 }
 
+/// Whether `parent` (a module's source) declares its file module `name` only under a
+/// `#[cfg(...)]` that names `test`: `mod name;` is in its text, and not in what [`code`] keeps.
+fn declared_for_tests(parent: &str, name: &str) -> bool {
+    let declares = |text: &str| {
+        text.lines()
+            .any(|l| l.trim_end().ends_with(&format!("mod {name};")))
+    };
+    declares(parent) && !declares(&code(parent))
+}
+
+/// Whether the file `f` is a test module's own file: its parent module (`mod.rs`, `lib.rs` or
+/// `main.rs` beside it, or the file named as its directory) declares it for tests only.
+fn test_module_file(f: &Path) -> bool {
+    let (Some(dir), Some(name)) = (f.parent(), f.file_stem()) else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    [
+        dir.join("mod.rs"),
+        dir.join("lib.rs"),
+        dir.join("main.rs"),
+        dir.with_extension("rs"),
+    ]
+    .iter()
+    .filter_map(|p| std::fs::read_to_string(p).ok())
+    .any(|text| declared_for_tests(&text, &name))
+}
+
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
@@ -192,6 +220,22 @@ fn the_scan_finds_fields_not_paths() {
     let src = "fn decide() { node.status.controller_keys }\n\
                #[cfg(test)]\npub(crate) mod tests { fn t() { s.controller_keys } }";
     assert_eq!(fields_named(&code(src)), ["decide"]);
+    // A file module is test code only when its parent declares it for tests: a `tests.rs`
+    // declared plainly is scanned.
+    assert!(declared_for_tests(
+        "fn a() {}\n#[cfg(test)]\nmod tests;\n",
+        "tests"
+    ));
+    assert!(declared_for_tests(
+        "#[cfg(test)]\npub(crate) mod tests;",
+        "tests"
+    ));
+    assert!(!declared_for_tests("pub mod tests;\nfn a() {}", "tests"));
+    assert!(!declared_for_tests(
+        "#[cfg(test)]\nfn helper() {}\nmod tests;",
+        "tests"
+    ));
+    assert!(!declared_for_tests("#[cfg(test)]\nmod tests;", "other"));
 }
 
 /// The items where the membership report's field (`NodeStatus.membership`, RR-2, #240) is named
@@ -243,10 +287,11 @@ fn fields_read(code: &str, name: &str) -> Vec<String> {
 /// pass, besides its decoding and what the API shows (spec row 3, M13). Skipped: the node's agent
 /// (`crates/agent`, which sends the report), the report's builder in the daemon
 /// (`crates/torngatd/src/agent_side.rs`), the CLI (it prints answers), `api/` (where the field is
-/// defined, outside `crates/`), and test code (test modules, and the files of a test module:
-/// `tests.rs`, or under a `tests/` directory of `src/`, as `crates/torngatd/src/reset/tests.rs`,
-/// whose harness stands in for the agent). The rest of `crates/torngatd` is scanned. A scan of
-/// the source for the field after a dot, not a proof, as the one above.
+/// defined, outside `crates/`), and test code: test modules, `tests/` directories, and a file
+/// whose parent declares it only for tests (as `crates/torngatd/src/reset/tests.rs`, whose
+/// harness stands in for the agent; a `tests.rs` declared plainly is scanned). The rest of
+/// `crates/torngatd` is scanned. A scan of the source for the field after a dot, not a proof, as
+/// the one above.
 #[test]
 fn the_membership_report_is_read_only_by_the_removal_pass_and_the_gate() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -260,12 +305,12 @@ fn the_membership_report_is_read_only_by_the_removal_pass_and_the_gate() {
             .to_string_lossy()
             .into_owned();
         let skipped = [
-            "crates/agent",
-            "crates/cli",
+            "crates/agent/",
+            "crates/cli/",
             "crates/torngatd/src/agent_side.rs",
         ];
         // `rust_files` already leaves out every `tests/` directory.
-        if rel.ends_with("/tests.rs") || skipped.iter().any(|s| rel.starts_with(s)) {
+        if skipped.iter().any(|s| rel.starts_with(s)) || test_module_file(&f) {
             continue;
         }
         for item in fields_read(&code(&std::fs::read_to_string(&f).unwrap()), "membership") {

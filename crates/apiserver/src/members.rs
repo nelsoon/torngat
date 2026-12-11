@@ -301,17 +301,18 @@ pub(crate) async fn renew(
     {
         return Err(member_err(MemberError::Controller(id)));
     }
-    // A node that does not report its membership (or reports a part this release does not know)
-    // could never pass the gate of the new member: refused now (owner's decision Q78 a).
-    if found
-        .status
-        .membership
-        .as_ref()
-        .is_none_or(MembershipReport::has_unknown_parts)
-    {
-        return Err(ApiError::FailedPrecondition(format!(
-            "node {n} runs a release that does not report its membership: update it first"
-        )));
+    // A node that does not report its membership (an earlier release), or reports a part this
+    // release does not know (a later one), could never pass the gate of the new member: refused
+    // now (owner's decision Q78 a), each with what to update.
+    let refused = match &found.status.membership {
+        None => Some("runs a release that does not report its membership: update it first"),
+        Some(m) if m.has_unknown_parts() => {
+            Some("runs a newer release than the controllers: update the controllers first")
+        }
+        Some(_) => None,
+    };
+    if let Some(why) = refused {
+        return Err(ApiError::FailedPrecondition(format!("node {n} {why}")));
     }
     // Otherwise not gated: the node necessarily holds the membership it renews. The new member
     // the reconciler makes after it is (`follow_roles`).

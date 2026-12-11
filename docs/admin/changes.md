@@ -68,19 +68,23 @@ Going back to the previous release is a plain update back: it ignores the number
   membership. See [A removal waits for its node](nodes.md#a-removal-waits-for-its-node).
 - **Update the nodes before you take away or give back a controller's or standby's role.** A node of an earlier
   release sends no report, so it is not made a member until it is updated.
+- Which of the next two applies to you: only a node whose role `controller` or `standby-controller` was taken away
+  before this release; the first if that membership was made after your update to
+  [Members of the store use a key of their own](#members-of-the-store-use-a-key-of-their-own-breaking), the second if
+  it was made before.
 - **Memberships that ended before this release** (removed under an earlier release, after members had keys of their
-  own: the node joined) can never be reported cleared: their node wrote no mark when it left, and `torngatd member reset` writes none
-  afterwards, so it reports holding nothing. Each shows in `torngat member list` as waiting, then `failed`, and its
-  node can neither be given the role `controller` or `standby-controller` again nor be removed, until a later release
-  adds a way to end the wait from the controller. Nothing is lost meanwhile: its other roles, instances and volumes
-  work as before. A restore records every membership of the backup as over.
-- A membership made before members had keys of their own (see
-  [Members of the store use a key of their own](#members-of-the-store-use-a-key-of-their-own-breaking)) looks like one
-  whose node never joined: the controller records it as over as soon as its node reports holding nothing, though the
-  node did join. Such a node is still made a member again only while it reports holding nothing, and its join empties
-  what is left first.
+  own: the node joined) can never be reported cleared: their node wrote no mark when it left, and
+  `torngatd member reset` writes none afterwards, so it reports holding nothing. Each shows in `torngat member list`
+  as waiting, then `failed`, and its node can neither be given the role `controller` or `standby-controller` again
+  nor be removed, until a later release adds a way to end the wait from the controller. Nothing is lost meanwhile:
+  its other roles, instances and volumes work as before. A restore records every membership of the backup as over.
+- A membership made before members had keys of their own looks like one whose node never joined: the controller
+  records it as over as soon as its node reports holding nothing, though the node did join. Such a node is still made
+  a member again only while it reports holding nothing, and its join empties what is left first. But it can then be
+  removed while it may still hold the cluster's keys, and it is not told to leave: run `torngatd member reset` on it
+  (or wipe it) before you remove it.
 - `torngat member renew` is refused for a node that does not report its membership (an earlier release): update it
-  first.
+  first; and for a node of a newer release than the controllers: update the controllers first.
 - The member list shows a node's report of a cleared membership without checking its cluster (`reports cleared
   (cluster not checked)`); the controller checks it before it records the removal as over.
 - `torngat member list` now lists removed memberships that wait for their node, with a line saying where each

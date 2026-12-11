@@ -3796,21 +3796,27 @@ async fn renewing_a_member_is_for_a_standby_and_marks_its_record_removing() {
     })
     .await;
     // A node that does not report its membership (an earlier release), or reports a part this
-    // release does not know, could never be made a member again: refused, nothing written
-    // (owner's decision Q78 a).
+    // release does not know (a later one), could never be made a member again: refused, nothing
+    // written, the message naming what to update (owner's decision Q78 a).
     let uid = "00112233445566778899aabbccddeeff";
-    for report in [
-        None,
-        Some(
-            json!({"held": {"cluster_uid": uid, "id": id, "kind": "non_voting"},
-            "unknown_parts": true}),
+    for (report, message) in [
+        (
+            None,
+            "node n1 runs a release that does not report its membership: update it first",
+        ),
+        (
+            Some(
+                json!({"held": {"cluster_uid": uid, "id": id, "kind": "non_voting"},
+                "unknown_parts": true}),
+            ),
+            "node n1 runs a newer release than the controllers: update the controllers first",
         ),
     ] {
         reports(&e, "n1", report.clone()).await;
         refused(
             call(&e.app, "POST", &renew("n1"), None, true).await,
             "FAILED_PRECONDITION",
-            "node n1 runs a release that does not report its membership: update it first",
+            message,
         );
         assert_eq!(
             record_of(&e.store, "n1").await.unwrap().1.state,

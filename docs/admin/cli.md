@@ -231,8 +231,8 @@ whose node reports it cleared gets a line too (`cleared on the node: renew it or
 runs: its membership ends and it becomes a member again under a new number (see
 [Give a standby a fresh copy](nodes.md#give-a-standby-a-fresh-copy)). It is refused for a node without the role
 `standby-controller`, for a controller, while the membership is already being removed, and for a node that does not
-report its membership (`runs a release that does not report its membership: update it first`), since it could not be
-made a member again.
+report its membership (`runs a release that does not report its membership: update it first`) or runs a newer release
+than the controllers (`update the controllers first`), since it could not be made a member again.
 
 On a standby controller itself, with `torngatd` stopped, `torngatd member reset` clears a copy of another cluster
 (after a restore) or of a cluster that is gone; on a former controller it asks for `yes` and makes it a plain node
