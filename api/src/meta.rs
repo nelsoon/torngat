@@ -9,7 +9,10 @@ use uuid::Uuid;
 use crate::name::{Name, Scope};
 
 /// Opaque concurrency token. Changes on every write; an update carrying a stale etag is rejected
-/// (AIP-154). Clients must treat it as opaque.
+/// (AIP-154). Clients must treat it as opaque: send it back as it was read, quotes included, and
+/// never build, parse or compare one. The server alone makes and reads it: a versioned revision
+/// token of the cluster, in quotes. An etag of another cluster (one restored since), and the
+/// plain number etags were before the token, are refused as stale.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Etag(pub String);

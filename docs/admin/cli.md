@@ -396,8 +396,8 @@ any other answer as text, hidden characters shown as `^X` or `\u{...}`.
 A `PATCH` replaces the whole spec, so read the object first and send back all of its spec with the change, and its etag:
 
 ```sh
-torngat pool get n1-data        # note metadata.etag (quotes included, e.g. "\"7\"") and the whole spec
-echo '{"etag": "\"7\"", "spec": {"node": "n1", "driver": "lvm", "source": "data", "unschedulable": true}}' \
+torngat pool get n1-data        # note metadata.etag (quotes included, e.g. "\"AREREREREREREREREREREREAAAAAAAAABw\"") and the whole spec
+echo '{"etag": "\"AREREREREREREREREREREREAAAAAAAAABw\"", "spec": {"node": "n1", "driver": "lvm", "source": "data", "unschedulable": true}}' \
   | torngat api PATCH /v1/platform/storagePools/n1-data --data -
 ```
 

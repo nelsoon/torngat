@@ -26,6 +26,16 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Etags are opaque tokens
+
+- An etag is now a token the API makes (in quotes, for example `"AREREREREREREREREREREREAAAAAAAAABw"`), no longer a
+  number. Send it back as it was read; never build one.
+- Etags read before the update are refused once, with `409` ("etag mismatch; re-read and retry"), as when the object
+  changed: read the object again and retry. `torngat` reads the object before each change, so its commands are not
+  affected; a script that keeps an etag across the update gets the `409` once.
+- An etag read before a [restore](backup.md#restore) is refused the same way after it, never taken for a change of
+  the restored cluster.
+
 ## Controllers and nodes of two releases work together
 
 The protocol between a node and the controllers (the control protocol) now has a number, and each release speaks two:

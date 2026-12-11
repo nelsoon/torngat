@@ -185,7 +185,7 @@ pub(crate) async fn renew(
         .get(&node_key(&n)?)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("platform/nodes/{n}")))?;
-    let found: Node = decode(v)?;
+    let found: Node = decode(&st, v)?;
     if found.status.phase == NodePhase::Decommissioned {
         return Err(ApiError::FailedPrecondition(format!(
             "node {n} is being removed"

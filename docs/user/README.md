@@ -52,6 +52,9 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
   most 63 characters.
 - `spec` is replaced as a whole by a `PATCH`. Read the object again if the `etag` is refused: someone
   else changed it.
+- An `etag` is text to send back as it was read, quotes included: do not build or change one. One that is not an
+  etag the API gave is refused with `400 INVALID_ARGUMENT`; one that no longer names the object as it is now (it
+  changed, or the platform was restored from a backup since) with `409 ABORTED`.
 - Memory is 64 MiB or more.
 
 ### Deleting an instance

@@ -1434,6 +1434,7 @@ async fn api_of(three: &Three, id: NodeId) -> SocketAddr {
         store: m.store.clone(),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new().unwrap(),
         ca_hash: three.ca.hash(),
+        cluster: torngat_store::ClusterUid::from_bytes([7; 16]),
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: None,
         consoles,

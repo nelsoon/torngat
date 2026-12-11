@@ -2637,6 +2637,7 @@ async fn start_services(
         store: store.clone(),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
         ca_hash: ca.hash(),
+        cluster: *uid,
         backup: torngat_apiserver::Backup::new(move || {
             let backups = backups.clone();
             async move {

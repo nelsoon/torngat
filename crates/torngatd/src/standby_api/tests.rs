@@ -388,6 +388,7 @@ async fn a_listener_that_cannot_open_is_tried_again() {
         store: store.clone(),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new().unwrap(),
         ca_hash: torngat_pki::CaHash([0; 32]),
+        cluster: torngat_store::ClusterUid::from_bytes([7; 16]),
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: None,
         consoles: torngat_apiserver::Consoles::new(

@@ -17,6 +17,7 @@ use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::crud::{CAS_RETRIES, Kind, Update};
+use crate::revision::{check_etag, etag};
 use crate::{ApiError, AppState};
 
 const DEFAULT_PAGE: usize = 100;
@@ -52,30 +53,14 @@ pub(crate) fn instances_prefix(scope: &Scope) -> Result<Prefix, ApiError> {
     Prefix::new("compute", segs).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-/// Etags are the store revision, opaque to clients.
-pub(crate) fn etag(rev: u64) -> Etag {
-    Etag(format!("\"{rev}\""))
-}
-
-pub(crate) fn parse_etag(e: &Etag) -> Result<u64, ApiError> {
-    let bad = || ApiError::InvalidArgument("malformed etag".into());
-    let inner =
-        e.0.strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .ok_or_else(bad)?;
-    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(bad());
-    }
-    inner.parse().map_err(|_| bad())
-}
-
-pub(crate) fn decode<S, St>(v: Versioned) -> Result<Object<S, St>, ApiError>
+/// An object read from the store, its etag the token of its revision ([`crate::revision`]).
+pub(crate) fn decode<S, St>(st: &AppState, v: Versioned) -> Result<Object<S, St>, ApiError>
 where
     S: serde::de::DeserializeOwned,
     St: serde::de::DeserializeOwned + Default,
 {
     let mut o: Object<S, St> = serde_json::from_slice(&v.value)?;
-    o.metadata.etag = Some(etag(v.revision));
+    o.metadata.etag = Some(etag(st.cluster, v.revision));
     Ok(o)
 }
 
@@ -302,7 +287,7 @@ pub(crate) async fn load_instance(
         .get(&instance_key(&scope, &n)?)
         .await?
         .ok_or_else(|| ApiError::NotFound(resource_path(&scope, "instances", &n)))?;
-    decode(v)
+    decode(st, v)
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,7 +345,7 @@ where
         .flatten();
     let items = rows
         .into_iter()
-        .map(|(_, v)| decode(v))
+        .map(|(_, v)| decode(st, v))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(ListResponse {
         items,
@@ -391,12 +376,8 @@ pub async fn update_instance(
         .await?
         .ok_or_else(|| ApiError::NotFound(resource_path(&scope, "instances", &n)))?;
     let rev = cur.revision;
-    if let Some(e) = &upd.etag
-        && parse_etag(e)? != rev
-    {
-        return Err(ApiError::Aborted("etag mismatch; re-read and retry".into()));
-    }
-    let mut obj: Instance = decode(cur)?;
+    check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
+    let mut obj: Instance = decode(&st, cur)?;
     // As for every kind deleted in steps: nothing changes it once its delete started.
     if obj.metadata.delete_time.is_some() {
         return Err(ApiError::FailedPrecondition("being deleted".into()));
@@ -421,7 +402,7 @@ pub async fn update_instance(
         .store
         .put(key, serde_json::to_vec(&obj)?, Precondition::Revision(rev))
         .await?;
-    obj.metadata.etag = Some(etag(new_rev));
+    obj.metadata.etag = Some(etag(st.cluster, new_rev));
     Ok(Json(obj))
 }
 
@@ -455,9 +436,9 @@ pub async fn delete_instance(
             .await?
             .ok_or_else(|| ApiError::NotFound(target.clone()))?;
         let rev = cur.revision;
-        let etag = crate::crud::check_etag(sent.as_ref(), &cur);
+        let etag = check_etag(st.cluster, sent.as_ref(), &cur);
         // One that does not decode may run somewhere: it is not removed blindly.
-        let mut inst: Instance = decode(cur)?;
+        let mut inst: Instance = decode(&st, cur)?;
         // Already being deleted: whatever etag, nothing changes.
         if inst.metadata.delete_time.is_some() {
             return deleting(&st, &inst, target).await.map(Json);
@@ -731,7 +712,7 @@ pub async fn get_node(
         .get(&node_key(&n)?)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("platform/nodes/{n}")))?;
-    let mut node: Node = decode(v)?;
+    let mut node: Node = decode(&st, v)?;
     with_server_status(&st, &mut node, &crate::members::read(&st).await?).await?;
     Ok(Json(node))
 }
@@ -872,7 +853,7 @@ pub(crate) async fn require_node(st: &AppState, n: &Name) -> Result<(), ApiError
         .get(&node_key(n)?)
         .await?
         .ok_or_else(|| ApiError::InvalidArgument(format!("there is no node {n}")))?;
-    let node: Node = decode(v)?;
+    let node: Node = decode(st, v)?;
     if node.status.phase == NodePhase::Decommissioned {
         return Err(ApiError::FailedPrecondition(format!(
             "node {n} is being removed"
@@ -900,7 +881,7 @@ async fn remove_node(
 ) -> Result<(), ApiError> {
     // Nothing is placed on a decommissioned node; the check is done again after.
     if let Some(c) = &cur {
-        let mut node: Node = decode(c.clone())?;
+        let mut node: Node = decode(&st, c.clone())?;
         let before = (node.status.phase, node.spec.unschedulable);
         node.status.phase = NodePhase::Decommissioned;
         node.spec.unschedulable = true;
@@ -965,7 +946,7 @@ pub async fn delete_node(
         return Err(missing());
     }
     match &cur {
-        Some(c) => crate::crud::check_etag(q.etag.clone().map(Etag).as_ref(), c)?,
+        Some(c) => check_etag(st.cluster, q.etag.clone().map(Etag).as_ref(), c)?,
         // Only its identity is left: there is nothing an etag could name.
         None if q.etag.is_some() => return Err(missing()),
         None => {}

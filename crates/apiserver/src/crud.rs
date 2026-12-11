@@ -14,9 +14,9 @@ use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, decode, etag, list, now, parse_etag, query,
-    resource_path, store_key,
+    DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
 };
+use crate::revision::{check_etag, etag};
 use crate::{ApiError, AppState};
 
 pub(crate) const CAS_RETRIES: usize = 8;
@@ -158,7 +158,7 @@ impl Kind {
         S: DeserializeOwned,
         So: DeserializeOwned + Default,
     {
-        decode(self.find(st, scope, n).await?).map(Json)
+        decode(st, self.find(st, scope, n).await?).map(Json)
     }
 
     pub(crate) async fn list<S, So>(
@@ -213,7 +213,7 @@ impl Kind {
                 StoreError::PreconditionFailed { .. } => ApiError::AlreadyExists(full_name),
                 e => e.into(),
             })?;
-        obj.metadata.etag = Some(etag(rev));
+        obj.metadata.etag = Some(etag(st.cluster, rev));
         Ok(Json(obj))
     }
 
@@ -238,9 +238,9 @@ impl Kind {
         loop {
             attempts -= 1;
             let cur = self.find(st, scope, n).await?;
-            check_etag(upd.etag.as_ref(), &cur)?;
+            check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
             let rev = cur.revision;
-            let old: Object<S, So> = decode(cur)?;
+            let old: Object<S, So> = decode(st, cur)?;
             let seen = first.get_or_insert_with(|| (old.spec.clone(), old.metadata.labels.clone()));
             if (&seen.0, &seen.1) != (&old.spec, &old.metadata.labels) {
                 return Err(ApiError::Aborted("the object changed; retry".into()));
@@ -276,7 +276,7 @@ impl Kind {
                 .await;
             match put {
                 Ok(rev) => {
-                    new.metadata.etag = Some(etag(rev));
+                    new.metadata.etag = Some(etag(st.cluster, rev));
                     return Ok(Json(new));
                 }
                 Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {}
@@ -294,7 +294,7 @@ impl Kind {
         q: DeleteQuery,
     ) -> Result<Versioned, ApiError> {
         let cur = self.find(st, scope, n).await?;
-        check_etag(q.etag.map(Etag).as_ref(), &cur)?;
+        check_etag(st.cluster, q.etag.map(Etag).as_ref(), &cur)?;
         Ok(cur)
     }
 
@@ -346,15 +346,6 @@ impl Kind {
     }
 }
 
-pub(crate) fn check_etag(sent: Option<&Etag>, cur: &Versioned) -> Result<(), ApiError> {
-    if let Some(e) = sent
-        && parse_etag(e)? != cur.revision
-    {
-        return Err(ApiError::Aborted("etag mismatch; re-read and retry".into()));
-    }
-    Ok(())
-}
-
 /// Whether any object under `prefix` satisfies `f`.
 pub(crate) async fn any<S, So>(
     st: &AppState,
@@ -371,7 +362,7 @@ where
         let full = rows.len() == SCAN_PAGE;
         after = rows.last().map(|(k, _)| k.clone());
         for (_, v) in rows {
-            if f(&decode(v)?) {
+            if f(&decode(st, v)?) {
                 return Ok(true);
             }
         }

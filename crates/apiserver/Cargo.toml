@@ -13,6 +13,7 @@ publish = false
 test-util = ["torngat-store/test-util"]
 
 [dependencies]
+base64 = "0.23"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }
 serde.workspace = true
 serde_json.workspace = true

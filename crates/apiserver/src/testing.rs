@@ -128,6 +128,11 @@ pub fn server_config(chain_pem: &str, key_pem: &str) -> Arc<rustls::ServerConfig
     )
 }
 
+/// The cluster uid of [`state`]: the etags it gives carry it.
+pub fn cluster() -> torngat_store::ClusterUid {
+    torngat_store::ClusterUid::from_bytes([7; 16])
+}
+
 /// A state on `store` (its administrator keys written by [`open_store`]), no backup, uploads in
 /// `dir/uploads` and consoles that are unreachable.
 pub fn state(store: &Store, dir: &Path) -> AppState {
@@ -135,6 +140,7 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
         store: store.clone(),
         admin_keys: crate::admin_keys::KeyCache::new().unwrap(),
         ca_hash: torngat_pki::CaHash([7; 32]),
+        cluster: cluster(),
         backup: Backup::new(|| async { Ok(None) }),
         uploads: Some(torngat_uploads::Uploads::new(dir.join("uploads"))),
         consoles: Consoles::new(
