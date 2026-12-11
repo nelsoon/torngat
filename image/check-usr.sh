@@ -53,6 +53,8 @@ done
 # The TPM: torngatd.service is root without CAP_DAC_OVERRIDE and opens /dev/tpmrm0 through group tss
 # (SupplementaryGroups=tss). The rule that makes the device tss:tss 0660, and the group in the root's
 # template, from which a node's /etc is made: a unit whose group does not resolve does not start.
+# A tripwire on one file's text and one group line, not proof of the device's mode on a node:
+# image/test/hardening.sh scenario tpm is the real check.
 grep -qE '^KERNEL=="tpmrm\[0-9\]\*".*MODE="0660".*GROUP="tss"' "$dir/lib/udev/rules.d/60-tpm-udev.rules" 2>/dev/null ||
   die "no rule making /dev/tpmrm0 0660 of group tss in /usr/lib/udev/rules.d/60-tpm-udev.rules"
 grep -q '^tss:' "$dir/lib/torngat/root/etc/group" 2>/dev/null ||

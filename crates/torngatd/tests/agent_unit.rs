@@ -243,7 +243,10 @@ fn every_shipped_unit_that_reaches_the_tpm_can_open_it() {
     let units = shipped_units();
     for (name, unit) in &units {
         for l in lines(unit) {
-            assert!(!l.contains('#'), "{name}: a '#' in a setting: {l}");
+            assert!(
+                !l.contains('#'),
+                "{name}: a '#' in a setting is part of its value, not a comment: {l}"
+            );
         }
     }
     let reaching: Vec<_> = units.iter().filter(|(_, u)| reaches_the_tpm(u)).collect();

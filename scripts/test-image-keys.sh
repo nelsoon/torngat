@@ -459,6 +459,8 @@ usr_tree; rm "$usr/lib/udev/rules.d/60-tpm-udev.rules"
 usr_check fail 'usr check, no TPM udev rule: refused' release
 usr_tree; sed -i '/tpmrm/s/GROUP="tss"/GROUP="root"/' "$usr/lib/udev/rules.d/60-tpm-udev.rules"
 usr_check fail 'usr check, /dev/tpmrm0 of another group: refused' release
+usr_tree; sed -i '/tpmrm/s/MODE="0660"/MODE="0600"/' "$usr/lib/udev/rules.d/60-tpm-udev.rules"
+usr_check fail 'usr check, /dev/tpmrm0 mode 0600 (no group access): refused' release
 usr_tree; sed -i '/^tss:/d' "$usr/lib/torngat/root/etc/group"
 usr_check fail 'usr check, no group tss in the root'"'"'s template: refused' release
 for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do
