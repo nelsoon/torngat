@@ -120,6 +120,7 @@ async fn env() -> Env {
         store: store.clone(),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new().unwrap(),
         ca_hash: pki.ca.hash(),
+        cluster: torngat_store::ClusterUid::from_bytes([7; 16]),
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: None,
         consoles: consoles(links),

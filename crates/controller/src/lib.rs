@@ -29,6 +29,7 @@ pub mod member_certs;
 pub mod membership;
 mod node_index;
 mod ops;
+pub mod removals;
 mod scheduler;
 mod service;
 pub mod storage;
@@ -200,6 +201,15 @@ impl Controller {
         // First, so that this round's disks and interface passes release what it held.
         if let Err(e) = finish_deletes_once(self).await {
             tracing::warn!(error = %e, "instance delete pass failed");
+        }
+        if !leads() {
+            return;
+        }
+        // At every round, not with the housekeeping: a renewal or a role given back waits for it.
+        let now = time::OffsetDateTime::now_utc();
+        match removals::members_once(&self.store, self.cluster.as_ref(), now).await {
+            Ok(_) | Err(membership::ReconcileError::NotLeader) => {}
+            Err(e) => tracing::warn!(error = %e, "member removal pass failed"),
         }
         if !leads() {
             return;

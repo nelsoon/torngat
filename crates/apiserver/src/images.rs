@@ -81,7 +81,7 @@ async fn delete(
     let n = name("image", image)?;
     let cur = IMAGES.find_for_delete(st, &scope, &n, query(q)?).await?;
     let rev = cur.revision;
-    let mut i: Image = decode(cur)?;
+    let mut i: Image = decode(st, cur)?;
     let uid = i.metadata.uid;
     // A boot disk of an instance, not yet filled.
     let filling = |v: &Volume| {
@@ -205,7 +205,7 @@ async fn uploading(st: &AppState, scope: &Scope, image: &str) -> Result<(Image, 
     let n = name("image", image)?;
     let cur = IMAGES.find(st, scope, &n).await?;
     let rev = cur.revision;
-    let i: Image = decode(cur)?;
+    let i: Image = decode(st, cur)?;
     if i.spec.source.url.is_some() {
         return Err(ApiError::FailedPrecondition(format!(
             "{n} is downloaded from its URL"
@@ -285,7 +285,7 @@ async fn finish(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>,
     for _ in 0..8 {
         let cur = IMAGES.find(st, &scope, &n).await?;
         let rev = cur.revision;
-        let mut img: Image = decode(cur)?;
+        let mut img: Image = decode(st, cur)?;
         if img.metadata.uid != uid || img.metadata.delete_time.is_some() {
             return Err(ApiError::NotFound(IMAGES.full_name(&scope, &n)));
         }
@@ -303,7 +303,7 @@ async fn finish(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>,
             .await
         {
             Ok(rev) => {
-                img.metadata.etag = Some(crate::handlers::etag(rev));
+                img.metadata.etag = Some(crate::revision::etag(st.cluster, rev));
                 return Ok(Json(img));
             }
             Err(torngat_store::StoreError::PreconditionFailed { .. }) => continue,

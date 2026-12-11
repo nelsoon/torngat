@@ -387,6 +387,7 @@ impl StandbyApi {
             store: store.clone(),
             admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
             ca_hash: torngat_pki::CaHash::of(ca_der),
+            cluster: wired.cluster(),
             backup: torngat_apiserver::Backup::new(|| async {
                 Err(torngat_apiserver::ApiError::Unavailable)
             }),

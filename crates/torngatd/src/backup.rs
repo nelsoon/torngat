@@ -779,7 +779,8 @@ fn standby_lines(
     for s in standbys {
         let what = if s.kept {
             "kept: once this controller runs, it makes the node a member again under a new number, \
-             when the node passes the role's checks; on the node, stop torngatd, run `torngatd \
+             when the node passes the role's checks, and only once the node reports that it holds \
+             no membership (its old copy cleared); on the node, stop torngatd, run `torngatd \
              member reset`, then start it"
         } else {
             "not kept (--keep-standby): its role standby-controller taken away; on the node, run \

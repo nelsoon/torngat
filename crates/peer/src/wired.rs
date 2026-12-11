@@ -122,6 +122,11 @@ impl Wired {
         authority
     }
 
+    /// The uid of the cluster this replica's store belongs to.
+    pub fn cluster(&self) -> ClusterUid {
+        self.cluster
+    }
+
     /// This member's own record as this replica applied it, if it has one that is not removed.
     pub fn own(&self) -> Option<Member> {
         let id = self.store.id();

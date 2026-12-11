@@ -1111,6 +1111,8 @@ async fn recover_copy(
     let probed = probe_all(&cert, source, &others).await;
     refuse_probed(&others, &probed)?;
 
+    // A guard against a slip (the operator confirms the cluster the prompt shows), not a secret:
+    // the uid is in every etag the API gives, tenants' included.
     let uid = m.uid()?.to_string();
     let typed = uid.get(..8).ok_or("a cluster uid shorter than 8 digits")?;
     let given = prompt(&cfg.name, m, s, &others, &probed, asked, talk)?;

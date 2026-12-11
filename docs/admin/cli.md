@@ -213,20 +213,29 @@ torngat member list -o json
 torngat member renew n2
 ```
 
-`member list` shows every member of the controllers' store that is not removed: its number, node, kind, state and
-peer address, and, from the controller that leads the store, its place there (`RAFT`), how many changes it is behind
+`member list` shows every member of the controllers' store that is not removed, then each removed one whose removal
+still waits for its node (see [A removal waits for its node](nodes.md#a-removal-waits-for-its-node)): its number,
+node, kind, state and peer address, and, from the controller that leads the store, its place there (`RAFT`), how many changes it is behind
 (`BEHIND`) and when it last answered (`LAST CONTACT`): whichever controller you give the client, the command is
 answered by the one that leads. Member certificates' expiry is not shown. Under the table, a line says how many
 voters there are and how many of them may be down (two voters tolerate none, three or four tolerate one; with
 exactly two, a warning that losing one for good means a [restore](backup.md#restore)), and a line
 for each controller member that does not vote yet says what it waits for: to be added, the keys a leader needs, or
-(once it holds them) to be made a voter. See [See the members](nodes.md#see-the-members) and
+(once it holds them) to be made a voter. A line for each removal that waits says its state (`in progress`, or
+`failed` past its time limit), since when, what the node reports (`no report (earlier release, or see the node's
+log)`, a membership held, still clearing and why, `reports cleared (cluster not checked)`: the list does not compare
+the cluster the node names with this one, the controller does before it records the removal as over) and what its
+machine may still hold; a current member
+whose node reports it cleared gets a line too (`cleared on the node: renew it or take its role away`). See
+[See the members](nodes.md#see-the-members) and
 [More controllers](nodes.md#more-controllers).
 
 `member renew <node>` gives a standby controller a fresh copy of the store, from the controller, while everything
 runs: its membership ends and it becomes a member again under a new number (see
 [Give a standby a fresh copy](nodes.md#give-a-standby-a-fresh-copy)). It is refused for a node without the role
-`standby-controller`, for a controller, and while the membership is already being removed.
+`standby-controller`, for a controller, while the membership is already being removed, and for a node that does not
+report its membership (`runs a release that does not report its membership: update it first`) or runs a newer release
+than the controllers (`update the controllers first`), since it could not be made a member again.
 
 On a standby controller itself, with `torngatd` stopped, `torngatd member reset` clears a copy of another cluster
 (after a restore) or of a cluster that is gone; on a former controller it asks for `yes` and makes it a plain node
@@ -397,8 +406,8 @@ any other answer as text, hidden characters shown as `^X` or `\u{...}`.
 A `PATCH` replaces the whole spec, so read the object first and send back all of its spec with the change, and its etag:
 
 ```sh
-torngat pool get n1-data        # note metadata.etag (quotes included, e.g. "\"7\"") and the whole spec
-echo '{"etag": "\"7\"", "spec": {"node": "n1", "driver": "lvm", "source": "data", "unschedulable": true}}' \
+torngat pool get n1-data        # note metadata.etag (quotes included, e.g. "\"AREREREREREREREREREREREAAAAAAAAABw\"") and the whole spec
+echo '{"etag": "\"AREREREREREREREREREREREAAAAAAAAABw\"", "spec": {"node": "n1", "driver": "lvm", "source": "data", "unschedulable": true}}' \
   | torngat api PATCH /v1/platform/storagePools/n1-data --data -
 ```
 

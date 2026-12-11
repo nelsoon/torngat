@@ -48,7 +48,7 @@ pub async fn post_node(
         .get(&node_key(&n)?)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("platform/nodes/{n}")))?;
-    let record: Node = decode(cur)?;
+    let record: Node = decode(&st, cur)?;
     if record.status.phase == NodePhase::Decommissioned {
         return Err(ApiError::FailedPrecondition(format!(
             "node {n} is being removed"

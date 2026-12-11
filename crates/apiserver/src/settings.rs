@@ -9,7 +9,8 @@ use torngat_members::level::{self, LevelError, Stored};
 use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_KEY, TpmPolicy};
 use torngat_store::{Key, Precondition, StoreError};
 
-use crate::handlers::{body, etag, parse_etag};
+use crate::handlers::body;
+use crate::revision::{etag, etag_position};
 use crate::{ApiError, AppState};
 
 fn tpm_key() -> Result<Key, ApiError> {
@@ -53,15 +54,18 @@ fn boot_key() -> Result<Key, ApiError> {
     Key::new(BOOT_POLICY_KEY.0, BOOT_POLICY_KEY.1).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-/// The cluster's boot policy and the etag of its record (`"0"`: no record yet). A missing record
-/// means as required as TPMs are, nothing accepted (`BootPolicy::missing`).
+/// The cluster's boot policy and the etag of its record (that of revision 0: no record yet). A
+/// missing record means as required as TPMs are, nothing accepted (`BootPolicy::missing`).
 async fn boot_policy(st: &AppState) -> Result<(BootPolicy, Etag), ApiError> {
     match st.store.get(&boot_key()?).await? {
         Some(v) => Ok((
             BootPolicy::decode(&v.value).map_err(ApiError::Internal)?,
-            etag(v.revision),
+            etag(st.cluster, v.revision),
         )),
-        None => Ok((BootPolicy::missing(&tpm_policy(st).await?), etag(0))),
+        None => Ok((
+            BootPolicy::missing(&tpm_policy(st).await?),
+            etag(st.cluster, 0),
+        )),
     }
 }
 
@@ -82,8 +86,9 @@ pub async fn get_boot(State(st): State<AppState>) -> Result<Json<BootSettings>, 
 }
 
 /// Replaces the setting. With an `etag` (as `GET` gives it), only if the setting has not changed
-/// since (`"0"`: only if there is no record yet), otherwise `409`: a read, change and write (`torngat
-/// boot add-signer`) loses no change made meanwhile. Without one, unconditionally.
+/// since (that of revision 0: only if there is no record yet), otherwise `409`: a read, change
+/// and write (`torngat boot add-signer`) loses no change made meanwhile. Without one,
+/// unconditionally.
 pub async fn put_boot(
     State(st): State<AppState>,
     b: Result<Json<BootSettings>, JsonRejection>,
@@ -92,7 +97,7 @@ pub async fn put_boot(
     req.validate().map_err(ApiError::InvalidArgument)?;
     let precondition = match &req.etag {
         None => Precondition::None,
-        Some(e) => match parse_etag(e)? {
+        Some(e) => match etag_position(st.cluster, e)? {
             0 => Precondition::Absent,
             rev => Precondition::Revision(rev),
         },
@@ -123,7 +128,7 @@ pub async fn put_boot(
         boot = policy.boot.len(),
         "boot policy changed"
     );
-    Ok(Json(boot_settings(policy, etag(rev))))
+    Ok(Json(boot_settings(policy, etag(st.cluster, rev))))
 }
 
 fn images_key() -> Result<Key, ApiError> {

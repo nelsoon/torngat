@@ -172,6 +172,130 @@ pub struct MemberHealth {
         with = "time::serde::rfc3339::option"
     )]
     pub keys_sent: Option<time::OffsetDateTime>,
+    /// The state of its removal, for a record being removed, or removed while its removal is not
+    /// over ([`RoleRemoval::state`]): `requested`, `in_progress` or `failed`. Absent otherwise. A
+    /// removed record is listed only while its removal is not over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<RemovalState>,
+    /// While its removal is not over: what its machine may still hold ([`RoleRemoval::may_hold`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub may_hold: Vec<String>,
+    /// Why its removal's state cannot be told for sure ([`RoleRemoval::error`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_error: Option<String>,
+    /// What its node reports of this membership ([`RoleRemoval::node_reports`]); absent when its
+    /// node record is gone or cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_reports: Option<String>,
+}
+
+/// Where the removal of a role from a node is (`status.role_removals`, the member list). Computed
+/// from stored facts at each read: `failed` is not an end (still waiting, past the role's time
+/// limit), and only `done` and `forced` end a removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalState {
+    /// The role was taken away; the controller's own part is not over (a member record still
+    /// `removing`).
+    Requested,
+    /// The controller's part is over; the removal waits for the node to report the role's objects
+    /// gone (a member record `removed` without its cleared mark).
+    InProgress,
+    /// In progress for longer than the role's time limit: still waiting, and still ends by itself
+    /// once the node reports.
+    Failed,
+    /// The role's objects are gone.
+    Done,
+    /// An administrator ended the wait.
+    Forced,
+}
+
+/// A removal of a role from a node that is not over (`status.role_removals`). Server-set: computed
+/// at each read from the member records, their cleared marks and the node's own report, never
+/// taken from the agent nor stored with the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleRemoval {
+    /// The role being removed (`controller` or `standby-controller`: its member record's kind).
+    pub role: Role,
+    pub state: RemovalState,
+    /// When it entered its state: for a member role, when its record entered its state.
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: time::OffsetDateTime,
+    /// When it is shown failed if it still waits then; absent while it has no time limit (a
+    /// member record still `removing`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub limit: Option<time::OffsetDateTime>,
+    /// For a member role: its member record's Raft id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<u64>,
+    /// What the node reports of that membership, as a token: [`NODE_REPORTS_HELD`],
+    /// `clearing:<reason>` ([`NODE_REPORTS_CLEARING`]), [`NODE_REPORTS_CLEARED`],
+    /// [`NODE_REPORTS_NOTHING`], [`NODE_REPORTS_UNKNOWN_PARTS`] or [`NODE_REPORTS_NONE`]. The
+    /// node's word, shown: what ends a removal is the leader's cleared mark.
+    pub node_reports: String,
+    /// What the node's machine may still hold of the role: [`MAY_HOLD_STORE`],
+    /// [`MAY_HOLD_MEMBER_KEYS`], and for a controller [`MAY_HOLD_CA_KEY`] and
+    /// [`MAY_HOLD_PLATFORM_KEY`]. A lowercase token each, so that one added later reads here too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub may_hold: Vec<String>,
+    /// Why its state cannot be told for sure: a cleared mark that cannot be read, which decides
+    /// nothing (the state shown is computed without it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `node_reports`: the node reports that it holds a membership (this one or another).
+pub const NODE_REPORTS_HELD: &str = "held";
+/// `node_reports`, the prefix of `clearing:<reason>`: the node ended a membership and has not
+/// cleared it yet ([`ClearingMembership::reason`]).
+pub const NODE_REPORTS_CLEARING: &str = "clearing";
+/// `node_reports`: the node reports that it cleared a membership at this member's id or above,
+/// of some cluster: the API does not compare the cluster; the leader's removal pass does, before
+/// it writes a mark.
+pub const NODE_REPORTS_CLEARED: &str = "cleared";
+/// `node_reports`: the node reports that it holds nothing, and has not reported this membership
+/// cleared (for example one that ended under an earlier release, which wrote no mark on the node).
+pub const NODE_REPORTS_NOTHING: &str = "nothing";
+/// `node_reports`: the node's report has a part this release does not know: it is read neither as
+/// cleared nor as holding nothing.
+pub const NODE_REPORTS_UNKNOWN_PARTS: &str = "unknown_parts";
+/// `node_reports`: no report (a node of an earlier release, or a `node.json` the node could not
+/// read: see the node's log).
+pub const NODE_REPORTS_NONE: &str = "not_reported";
+
+/// `may_hold`: a copy of the store.
+pub const MAY_HOLD_STORE: &str = "store";
+/// `may_hold`: every key of its member directory (its member key, and the API key of a controller
+/// member).
+pub const MAY_HOLD_MEMBER_KEYS: &str = "member_keys";
+/// `may_hold`: the cluster CA's key (`pki/ca.key`).
+pub const MAY_HOLD_CA_KEY: &str = "ca_key";
+/// `may_hold`: the platform key (`keys/platform.key`).
+pub const MAY_HOLD_PLATFORM_KEY: &str = "platform_key";
+
+impl MemberKind {
+    /// The role that makes a node a member of this kind.
+    pub fn role(self) -> Role {
+        match self {
+            Self::Controller => Role::Controller,
+            Self::NonVoting => Role::StandbyController,
+        }
+    }
+
+    /// What a node may still hold of a membership of this kind until it cleared it
+    /// ([`RoleRemoval::may_hold`]): a copy of the store and its member keys, and for a controller
+    /// the cluster CA's key and the platform key.
+    pub fn may_hold(self) -> Vec<String> {
+        let mut held = vec![MAY_HOLD_STORE, MAY_HOLD_MEMBER_KEYS];
+        if self == Self::Controller {
+            held.extend([MAY_HOLD_CA_KEY, MAY_HOLD_PLATFORM_KEY]);
+        }
+        held.into_iter().map(str::to_owned).collect()
+    }
 }
 
 /// A member's place in Raft's membership.
@@ -598,6 +722,11 @@ pub struct NodeStatus {
     /// node holds nothing and never cleared anything. Absent: a node of an earlier release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership: Option<MembershipReport>,
+    /// The removals of the node's roles that are not over. Server-set: computed at each read from
+    /// the member records, their cleared marks and [`NodeStatus::membership`], never taken from
+    /// the agent nor stored with the node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_removals: Vec<RoleRemoval>,
 }
 
 /// `status.controller_refusal`: a recovery of the store (`torngatd recover-store`) was cut short
@@ -741,6 +870,26 @@ impl MembershipReport {
     /// a report is not one that holds nothing, whatever its known parts say.
     pub fn has_unknown_parts(&self) -> bool {
         self.unknown.present()
+    }
+
+    /// What `report` (`None`: none) says of member `id`, as a `node_reports` token
+    /// ([`RoleRemoval::node_reports`]), for display. A report with a part this release does not
+    /// know is that, whatever its known parts say; `cleared` only at `id` or above. The API does
+    /// not compare the cluster here; the leader's removal pass does, before it writes a cleared
+    /// mark.
+    pub fn of_member(report: Option<&Self>, id: u64) -> String {
+        let Some(r) = report else {
+            return NODE_REPORTS_NONE.into();
+        };
+        if r.has_unknown_parts() {
+            return NODE_REPORTS_UNKNOWN_PARTS.into();
+        }
+        match (&r.held, &r.clearing, &r.cleared) {
+            (Some(_), _, _) => NODE_REPORTS_HELD.into(),
+            (None, Some(c), _) => format!("{NODE_REPORTS_CLEARING}:{}", c.reason),
+            (None, None, Some(c)) if c.id >= id => NODE_REPORTS_CLEARED.into(),
+            _ => NODE_REPORTS_NOTHING.into(),
+        }
     }
 
     /// At most one part; each with a cluster uid of its form, an id above 0, and a kind or reason
@@ -1803,6 +1952,10 @@ mod tests {
                 behind: None,
                 last_contact_ms: None,
                 keys_sent: None,
+                removal: None,
+                may_hold: Vec::new(),
+                removal_error: None,
+                node_reports: None,
             }],
             ..Default::default()
         };
@@ -1823,6 +1976,126 @@ mod tests {
         );
         let back: MemberList = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(back, given);
+        // A removed record whose removal is not over (role removal): its removal, what its machine
+        // may still hold, why its state cannot be told, what its node reports.
+        let mut removing = bare.clone();
+        let m = &mut removing.members[0];
+        m.state = MemberState::Removed;
+        m.removal = Some(RemovalState::InProgress);
+        m.may_hold = MemberKind::NonVoting.may_hold();
+        m.removal_error = Some("cannot be read".into());
+        m.node_reports = Some(NODE_REPORTS_NONE.into());
+        let text = serde_json::to_string(&removing).unwrap_or_default();
+        assert_eq!(
+            text,
+            r#"{"members":[{"id":2,"node":"n2","kind":"non_voting","state":"removed","since":"1970-01-01T00:00:00Z","removal":"in_progress","may_hold":["store","member_keys"],"removal_error":"cannot be read","node_reports":"not_reported"}]}"#
+        );
+        let back: MemberList = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back, removing);
+    }
+
+    /// `status.role_removals` (role removal) on the wire: its states' tokens, an entry's known
+    /// form, what a controller's machine may still hold; absent when there is none, so a status
+    /// without it reads and writes as before; a reader of the previous release (which knows no such
+    /// field) reads a status that has one.
+    #[test]
+    fn role_removals_on_the_wire() {
+        use RemovalState::*;
+        let states = [Requested, InProgress, Failed, Done, Forced]
+            .map(|s| serde_json::to_value(s).unwrap_or_default());
+        assert_eq!(
+            states,
+            ["requested", "in_progress", "failed", "done", "forced"].map(serde_json::Value::from)
+        );
+        assert_eq!(
+            MemberKind::Controller.may_hold(),
+            ["store", "member_keys", "ca_key", "platform_key"]
+        );
+        assert_eq!(MemberKind::Controller.role(), Role::Controller);
+        assert_eq!(MemberKind::NonVoting.role(), Role::StandbyController);
+        let r = RoleRemoval {
+            role: Role::Controller,
+            state: Failed,
+            since: time::OffsetDateTime::UNIX_EPOCH,
+            limit: Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1)),
+            member: Some(3),
+            node_reports: "clearing:busy".into(),
+            may_hold: MemberKind::Controller.may_hold(),
+            error: None,
+        };
+        let status = NodeStatus {
+            role_removals: vec![r],
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&status).unwrap_or_default();
+        assert!(
+            text.contains(
+                r#""role_removals":[{"role":"controller","state":"failed","since":"1970-01-01T00:00:00Z","limit":"1970-01-01T01:00:00Z","member":3,"node_reports":"clearing:busy","may_hold":["store","member_keys","ca_key","platform_key"]}]"#
+            ),
+            "{text}"
+        );
+        let back: NodeStatus = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back, status);
+        let none = serde_json::to_string(&NodeStatus::default()).unwrap_or_default();
+        assert!(!none.contains("role_removals"), "{none}");
+        // The previous release's status (no such field) reads it.
+        #[derive(Deserialize)]
+        struct Previous {
+            #[allow(dead_code)]
+            phase: NodePhase,
+        }
+        let read: Result<Previous, _> = serde_json::from_str(&text);
+        assert!(read.is_ok(), "{read:?}", read = read.err());
+    }
+
+    /// What a node reports of a member, as a `node_reports` token: none, a later release's part,
+    /// held, clearing (with why), cleared at the id or above, else nothing.
+    #[test]
+    fn what_a_node_reports_of_a_member_as_a_token() {
+        let uid = "00112233445566778899aabbccddeeff";
+        let held = MembershipReport {
+            held: Some(HeldMembership {
+                cluster_uid: uid.into(),
+                id: 9,
+                kind: "non_voting".into(),
+            }),
+            ..Default::default()
+        };
+        let clearing = MembershipReport {
+            clearing: Some(ClearingMembership {
+                cluster_uid: uid.into(),
+                id: 4,
+                reason: "busy".into(),
+            }),
+            ..Default::default()
+        };
+        let cleared = MembershipReport {
+            cleared: Some(ClearedMembership {
+                cluster_uid: uid.into(),
+                id: 4,
+            }),
+            ..Default::default()
+        };
+        let later: MembershipReport = serde_json::from_str(&format!(
+            r#"{{"cleared":{{"cluster_uid":"{uid}","id":4}},"retired":{{}}}}"#
+        ))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        for (report, id, want) in [
+            (None, 4, NODE_REPORTS_NONE),
+            (Some(&later), 4, NODE_REPORTS_UNKNOWN_PARTS),
+            (Some(&held), 4, NODE_REPORTS_HELD),
+            (Some(&clearing), 4, "clearing:busy"),
+            (Some(&cleared), 4, NODE_REPORTS_CLEARED),
+            (Some(&cleared), 3, NODE_REPORTS_CLEARED),
+            (Some(&cleared), 5, NODE_REPORTS_NOTHING),
+            (Some(&MembershipReport::default()), 4, NODE_REPORTS_NOTHING),
+        ] {
+            assert_eq!(
+                MembershipReport::of_member(report, id),
+                want,
+                "{report:?} {id}"
+            );
+        }
     }
 
     /// A peer address is one other members can reach: unicast, not loopback nor unspecified, a

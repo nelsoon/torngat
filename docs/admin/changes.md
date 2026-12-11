@@ -26,6 +26,25 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Etags are opaque tokens
+
+- An etag is now a token the API makes (in quotes, for example `"AREREREREREREREREREREREAAAAAAAAABw"`), no longer a
+  number. Send it back as it was read; never build one.
+- Etags read before the update are refused once, with `409` ("etag mismatch; re-read and retry"), as when the object
+  changed: read the object again and retry. `torngat` reads the object before each change, so its commands are not
+  affected; a script that keeps an etag across the update gets the `409` once.
+- An etag read before a [restore](backup.md#restore) is refused the same way after it, never taken for a change of
+  the restored cluster.
+- During the update of a cluster with several controllers, a change sent with an etag read from an updated controller
+  can reach a leader not updated yet, which refuses it with `400` ("malformed etag"); `torngat` does not retry a
+  `400`. Read the object again and retry (run the command again); once every controller is updated this stops.
+- Going back to the previous release: etags read since the update are refused with `400` ("malformed etag") until the
+  object is read again. Read it again and retry.
+- The etag is opaque by contract, not secret: it carries the cluster's identity and the position of the write, which
+  anyone holding it can decode. It grants nothing: the API only compares it with the object as stored now. The
+  position counts every write of the cluster, so a tenant can tell from its own etags how fast the cluster as a whole
+  is written to, other tenants' writes included (as with the numeric etags before). Hiding it is planned (#155).
+
 ## Controllers and nodes of two releases work together
 
 The protocol between a node and the controllers (the control protocol) now has a number, and each release speaks two:
@@ -72,6 +91,40 @@ Going back to the previous release is a plain update back: it ignores the number
   `consistency`, an empty one or the parameter twice is refused `400` once your key is checked. A controller of the
   previous version ignores the parameter (and answers every read from the leader anyway).
 
+## A node is made a member again only once it cleared its old membership
+
+- The controller that leads records a removed membership as over once its node reports it cleared (or, for one whose
+  node never joined, reports holding nothing). Until then the node is not made a member again: giving the role
+  `controller` or `standby-controller` back is refused, a renewal (`torngat member renew`) and a standby kept at a
+  restore wait, and the node cannot be removed. A node is also made a member only while it reports that it holds no
+  membership. See [A removal waits for its node](nodes.md#a-removal-waits-for-its-node).
+- **Update the nodes before you take away or give back a controller's or standby's role.** A node of an earlier
+  release sends no report, so it is not made a member until it is updated.
+- Which of the next two applies to you: only a node whose role `controller` or `standby-controller` was taken away
+  before this release; the first if that membership was made after your update to
+  [Members of the store use a key of their own](#members-of-the-store-use-a-key-of-their-own-breaking), the second if
+  it was made before.
+- **Memberships that ended before this release** (removed under an earlier release, after members had keys of their
+  own: the node joined) can never be reported cleared: their node wrote no mark when it left, and
+  `torngatd member reset` writes none afterwards, so it reports holding nothing. Each shows in `torngat member list`
+  as waiting, then `failed`, and its node can neither be given the role `controller` or `standby-controller` again
+  nor be removed, until a later release adds a way to end the wait from the controller. Nothing is lost meanwhile:
+  its other roles, instances and volumes work as before. A restore records every membership of the backup as over.
+- A membership made before members had keys of their own looks like one whose node never joined: the controller
+  records it as over as soon as its node reports holding nothing, though the node did join. Such a node is still made
+  a member again only while it reports holding nothing, and its join empties what is left first. But it can then be
+  removed while it may still hold the cluster's keys, and it is not told to leave: run `torngatd member reset` on it
+  (or wipe it) before you remove it.
+- `torngat member renew` is refused for a node that does not report its membership (an earlier release): update it
+  first; and for a node of a newer release than the controllers: update the controllers first.
+- The member list shows a node's report of a cleared membership without checking its cluster (`reports cleared
+  (cluster not checked)`); the controller checks it before it records the removal as over.
+- `torngat member list` now lists removed memberships that wait for their node, with a line saying where each
+  stands; `torngat node get` shows them in `status.role_removals` (worked out at each read, not stored). Read by an
+  earlier client, they are extra rows in the table.
+- If a node never reports its removal cleared, the only way to end the wait in this release is `torngatd member reset`
+  on the node; a later release adds a way from the controller.
+
 ## No process debugs another or opens its memory; the node daemon is bounded (breaking)
 
 Every image, development builds included, now keeps processes on a node from reading each other's memory with
@@ -105,7 +158,7 @@ Install the new image on every node (the platform extension alone gives the boun
 - The node's status has `status.membership`: the membership it holds (`held`), or one that ended and whose
   controller's directory was emptied (`cleared`), or not yet (`clearing`, with a reason): see
   [Clear a standby's copy](nodes.md#clear-a-standbys-copy). A controller of the previous release ignores the field; a
-  node of the previous release sends none. Nothing decides from it in this release.
+  node of the previous release sends none. From the next release on, the controller decides from it (below).
 - Every end of a node's membership (told to leave, told to join under a later number, or a controller's `left` after a
   recovery) now writes in `/var/lib/torngat/node.json` the mark that `torngatd member reset` already wrote
   (`cleared_member`). A node then no longer joins again under the number it left, or a lower one: it is given a new

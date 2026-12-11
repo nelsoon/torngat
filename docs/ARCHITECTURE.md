@@ -26,7 +26,13 @@ Infrastructure: Region ─ Zone ─ Cell ─ Node
 Every object has metadata (validated name, scope, uid, cell, generation, etag, timestamps), a
 `spec` (desired state) and a `status` (observed state). API conventions follow Google's API
 Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time return an
-`Operation`. Creates accept a `request_id` for idempotency; updates carry an `etag`.
+`Operation`. Creates accept a `request_id` for idempotency; updates carry an `etag`. An etag is a
+revision token (`crates/apiserver/src/revision.rs`): a format version, the cluster uid and the store
+revision, base64url in quotes. It is opaque by contract, not hidden: anyone can decode it, and
+it carries no authority (the server only compares it with what it stores). No raw store
+revision is part of the API contract, so the token's format can change behind a new version. A
+token of another cluster (one from before a restore) or of an older write is refused (`409`), one
+that does not decode is a bad request.
 
 ## Components
 
@@ -409,14 +415,27 @@ of the model from day one.
   key recorded for its node, since when). Ids are never given twice, a node has at most one record
   that is not removed, and a removed record is kept for good, unchanged; the store has single-key
   compare-and-swap writes only, and the crate's documentation says how these hold under concurrent
-  writers. For removing a role, two more versioned values are defined, which nothing writes yet:
+  writers. For removing a role, two more versioned values are defined:
   a cleared mark per member record that ended, written once (`platform/raft/cleared/<id>`, how
   and when the cluster stopped waiting for its node, and for an administrator's act the
   fingerprint of the administrator's key; `crates/members/src/cleared.rs`), and a removal record
   per node for `compute`, the one role without a member record
   (`platform/roleremovals/<node>/compute`, its number, changed by compare-and-swap;
   `crates/members/src/removal.rs`, with the time limits and the state of a removal computed from
-  them). `torngatd init` records its node as member 1, a controller voter, at the peer address
+  them; nothing writes it yet). The leader writes the cleared marks (role removal, RR-3): each
+  scheduler round, after the deletes, its removal pass (`crates/controller/src/removals.rs`)
+  marks a removed record `reported` once its node's own stored report says that membership is
+  cleared in this cluster at its id or above (with no other part held, clearing or unknown), or
+  `never_joined` when no peer key was ever pinned for it and the node reports holding nothing; a
+  mark, pin or node record it cannot read decides nothing (logged once). The member gate
+  (`torngat_members::admit::gate`, in the grant's checks for a new member and again in `create`)
+  makes no new member for a node while a removed record of it has no mark, or while the node
+  does not report holding nothing (no report, held, clearing, a part this release does not
+  know); a renewal's pre-check and a standby made a controller under its id are not gated. A node
+  is not deleted while a removal of its member role is not over. The API computes, at each read,
+  `status.role_removals` (the removals not over: state, since, limit, what the node reports,
+  what its machine may still hold) and lists the removed records whose removal is not over in
+  the member list; neither is stored. `torngatd init` records its node as member 1, a controller voter, at the peer address
   given with `--peer-address` (without one, no other member can be added until it is set, once,
   through the API), and records it as the first controller (`platform/raft/first`, versioned: the
   first controller is read there, never inferred from id 1; since nodes follow the leader nothing
@@ -428,7 +447,8 @@ of the model from day one.
   its node had). It runs on an empty state directory or in place on a stopped node of the backup's
   cluster (same CA; not a file key where TPMs are required), which keeps its name, key and
   volumes (`--admin-key` is required either way: the restored store holds that key alone, never
-  the backup's keys); the node's old `store/` and `member/` move to
+  the backup's keys; every record of the backup without a cleared mark gets one, `restore`);
+  the node's old `store/` and `member/` move to
   `replaced/<old cluster uid>-<UTC time>/` (`-2`, `-3`, ... within the same second) with its old member section (`section.json`,
   versioned, `crates/torngatd/src/replaced.rs`), never deleted but by `torngatd member reset
   --replaced`; once confirmed, and before that move, it names the other controllers the old store
@@ -436,8 +456,9 @@ of the model from day one.
   reset. Backups record their cluster uid (contents version 2; version 1 still opens), and
   nodes' renewal tokens are dropped at restore. It makes no standby member: the role stays only
   on the nodes the operator names (`--keep-standby`), every other node loses it, and the running
-  leader's reconciler makes a kept one a member again under a new id with the grant's checks; it
-  joins once it cleared its old copy (`torngatd member reset`, which on a node whose role is the
+  leader's reconciler makes a kept one a member again under a new id with the grant's checks,
+  which wait for the node to report holding no membership, so once it cleared its old copy
+  (`torngatd member reset`, which on a node whose role is the
   controller's asks a typed confirmation, writes the role `agent` with the controller address it
   has or is given with `--controller`, and removes the keys and admin token files). A member's address can be corrected while its record is
   `adding`; a correction that reaches the record too late refuses, and undoes, the whole update. An administrator makes
@@ -696,7 +717,8 @@ One executable, two programs:
   own run (`agent_side::Clearing`): `held`, `cleared` only after a wipe begun under the mark exited
   0, else `clearing` with the reason its exit status gives, `pending` before one ended, or
   `no_wipe` without the controller's user; the agent's status loop sends a change at once. The
-  controller stores the report with the node, validated, and decides nothing from it yet (RR-3).
+  controller stores the report with the node, validated; the leader's removal pass and the member
+  gate read it from there (RR-3, above).
 - Where S1-7 stands (S1-7a and S1-7b, `crates/torngatd/src/offline.rs`): `init`, `restore`,
   `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` run in two halves. The node half, the
   process the operator starts as root, holds the node's directory, `node.json` and the terminal,
