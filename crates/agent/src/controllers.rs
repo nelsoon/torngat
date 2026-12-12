@@ -335,6 +335,25 @@ impl OutOfReach {
     }
 }
 
+/// When the node last opened a session at once, for a moved leader or for a new comparison the
+/// controller asked for: at most once per [`crate::COMPARE_AGAIN_SPACING`].
+#[derive(Debug, Default)]
+pub struct QuickWait {
+    moved: Option<Instant>,
+    compare_again: Option<Instant>,
+}
+
+impl QuickWait {
+    /// Whether the next session opens at once, after a session that ended with a moved leader
+    /// (`moved`) and/or a request for a new comparison (`compare_again`); otherwise it waits as
+    /// usual.
+    pub fn at_once(&mut self, moved: bool, compare_again: bool, now: Instant) -> bool {
+        let every = crate::COMPARE_AGAIN_SPACING;
+        moved && spaced(&mut self.moved, now, every)
+            || compare_again && spaced(&mut self.compare_again, now, every)
+    }
+}
+
 /// Whether something done at most once per `every` may be done at `now`: not within `every` of
 /// `last`, the last time it was, which then becomes `now`.
 pub fn spaced(last: &mut Option<Instant>, now: Instant, every: Duration) -> bool {

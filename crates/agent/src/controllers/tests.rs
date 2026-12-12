@@ -544,6 +544,37 @@ fn a_move_is_followed_at_once_at_most_once_per_spacing() {
     assert_eq!(last, Some(t0 + every));
 }
 
+/// A node whose sessions end with both a moved leader and a request for a new comparison, twice
+/// in a row, opens the next session at once only once per 15 s
+/// ([`crate::COMPARE_AGAIN_SPACING`]): a spent move does not fall through to the comparison's
+/// turn (#250, PR 7a round-3 review). Whatever the reason, one session at once per spacing.
+#[test]
+fn a_move_with_a_comparison_asked_is_followed_at_once_at_most_once_per_spacing() {
+    let every = crate::COMPARE_AGAIN_SPACING;
+    let t0 = Instant::now();
+    let mut quick = QuickWait::default();
+    assert!(quick.at_once(true, true, t0), "the first: at once");
+    assert!(
+        !quick.at_once(true, true, t0 + Duration::from_secs(1)),
+        "the second within 15 s waits as usual"
+    );
+    assert!(!quick.at_once(false, true, t0 + Duration::from_secs(2)));
+    assert!(!quick.at_once(true, false, t0 + every - Duration::from_millis(1)));
+    assert!(
+        quick.at_once(true, true, t0 + every),
+        "15 s on: at once again"
+    );
+    assert!(
+        !quick.at_once(false, false, t0 + every * 3),
+        "neither: as usual"
+    );
+
+    // One reason after the other is still one session at once per spacing.
+    let mut quick = QuickWait::default();
+    assert!(quick.at_once(true, false, t0));
+    assert!(!quick.at_once(false, true, t0 + Duration::from_secs(1)));
+}
+
 /// The hint of a refused heartbeat is cleared by one that succeeds (the controller serves: the
 /// hint is stale), and kept by one that fails without a hint (round 3, item 2).
 #[test]

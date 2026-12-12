@@ -627,11 +627,10 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     // at most once per [`COMPARE_AGAIN_SPACING`] (a flapping leader does not make every node
     // dial again at once, again and again); otherwise after the usual wait.
     let mut moved: Option<std::net::SocketAddr> = None;
-    let mut quick_move: Option<std::time::Instant> = None;
     // How long the last session lasted after its first comparison.
     let mut held = None;
-    // When the controller last asked for a new comparison that was opened at once.
-    let mut quick: Option<std::time::Instant> = None;
+    // When a session was last opened at once (a moved leader, a new comparison).
+    let mut quick = controllers::QuickWait::default();
     let mut compare_again = false;
     // The certificate file as it was before the last attempt.
     let mut before = cert_stamp(&cfg);
@@ -642,11 +641,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
         // The controller asked for a new comparison: at once, at most once per
         // [`COMPARE_AGAIN_SPACING`]; otherwise after the usual wait. A round refused for the
         // control protocol waits [`backoff::Policy::refused`] more.
-        let now = std::time::Instant::now();
-        let wait = if moved.is_some()
-            && controllers::spaced(&mut quick_move, now, COMPARE_AGAIN_SPACING)
-            || compare_again && controllers::spaced(&mut quick, now, COMPARE_AGAIN_SPACING)
-        {
+        let wait = if quick.at_once(moved.is_some(), compare_again, std::time::Instant::now()) {
             Duration::ZERO
         } else {
             waits.next(held, backoff::spread_seed())
