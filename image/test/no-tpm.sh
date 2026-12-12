@@ -27,9 +27,11 @@ expect_up "first boot"
 [ "$(slots)" = password ] || fail "slots: $(slots)"
 guest "test -e /var/lib/torngat-seal/unprotected && test ! -e $prov" || fail "markers"
 no_failed_units
-if guest torngatd init --name n1 --tpm optional >"$work/out" 2>&1; then fail "init on an unprotected root"; fi
+fp=$(admin_key "$work/admin.pem") || fail "making the administrator's key"
+# Every argument init requires given, so that each refusal below is its own.
+if guest torngatd init --name n1 --tpm optional --peer-address "$peer_address" --admin-key "$fp" >"$work/out" 2>&1; then fail "init on an unprotected root"; fi
 grep -q 'key on the boot partition' "$work/out" || { cat "$work/out" >&2; fail "unexpected init refusal"; }
-if guest torngatd init --name n1 --allow-unsealed-root >"$work/out" 2>&1; then fail "init without a TPM"; fi
+if guest torngatd init --name n1 --allow-unsealed-root --peer-address "$peer_address" --admin-key "$fp" >"$work/out" 2>&1; then fail "init without a TPM"; fi
 grep -q 'no TPM answers' "$work/out" || { cat "$work/out" >&2; fail "unexpected init refusal"; }
 shut_down
 
@@ -40,8 +42,7 @@ expect_up "second boot, Secure Boot on"
 expect_enforced
 if guest torngat-seal-root >"$work/out" 2>&1; then fail "sealed without a TPM"; fi
 grep -q 'made without a TPM' "$work/out" || { cat "$work/out" >&2; fail "unexpected seal refusal"; }
-fp=$(admin_key "$work/admin.pem") || fail "making the administrator's key"
-guest torngatd init --name n1 --tpm optional --allow-unsealed-root --admin-key "$fp" >"$work/out" 2>&1 || { tail -3 "$work/out" >&2; fail "init"; }
+guest torngatd init --name n1 --tpm optional --allow-unsealed-root --peer-address "$peer_address" --admin-key "$fp" >"$work/out" 2>&1 || { tail -3 "$work/out" >&2; fail "init"; }
 guest systemctl start torngatd
 # The API is TLS only, checked as api.torngat against the cluster CA. The request is made from the
 # guest, with a copy of the test's administrator key (a test key, in a file only root reads).

@@ -525,6 +525,11 @@ pub(crate) fn members(rows: torngat_store::Rows) -> (Vec<Member>, LeftOut) {
             // judge by it.
             let Some(address) = r.address else {
                 left_out.unreadable = true;
+                tracing::warn!(
+                    id,
+                    "a member record has no peer address (an earlier release made it): its \
+                     member is refused every peer call, and a new member takes no named leader"
+                );
                 return None;
             };
             Some(Member {

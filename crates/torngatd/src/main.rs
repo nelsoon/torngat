@@ -4413,7 +4413,16 @@ mod tests {
         let (file, _) = torngat_pki::admin::new_admin_key("t").unwrap();
         for text in [file.as_str(), "-----BEGIN PRIVATE KEY-----"] {
             for argv in [
-                vec!["torngatd", "init", "--name", "n1", "--admin-key", text],
+                vec![
+                    "torngatd",
+                    "init",
+                    "--name",
+                    "n1",
+                    "--peer-address",
+                    "192.0.2.10",
+                    "--admin-key",
+                    text,
+                ],
                 vec!["torngatd", "restore", "--backup", "b", "--admin-key", text],
                 vec!["torngatd", "set-admin-key", text],
                 vec![

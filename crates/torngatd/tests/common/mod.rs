@@ -110,7 +110,7 @@ pub fn ctl(data: &Path) -> PathBuf {
 /// (#144 step 1, S1-7a; `init` and `restore` since S1-7b): their controller half then runs as a
 /// child process of the test's user,
 /// on the directory beside `--data` ([`ctl`]), where a node runs it as a unit of the controller's
-/// user.
+/// user. An `init` that names no peer address also gets [`PEER_ADDRESS`] (`init` requires one).
 #[allow(dead_code)]
 pub fn halves<'a>(args: &[&'a str]) -> Vec<&'a str> {
     let two = matches!(

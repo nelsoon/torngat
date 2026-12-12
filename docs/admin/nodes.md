@@ -12,8 +12,6 @@ otherwise.
 will reach this one, [standby controllers](#standby-controllers) included. It is required, and cannot be changed
 later: give one of this machine's own addresses that the other controllers can reach.
 
-Once set, it cannot change.
-
 ## Names
 
 Every node needs its own name: lowercase letters, digits and `-`, starting with a letter. A name can be used again once
@@ -262,8 +260,7 @@ Its files are in `/var/lib/torngat-controller`; the agent never opens them.
 
 The controllers keep the cluster's state in a store that their members copy. `torngatd init` makes the first node
 its first member: a controller, member 1, at the address given with `--peer-address`. `torngat node get <first
-node>` shows it in `status.member`; without an `address` there, no other member can be added until you set it, once
-(see above). The role `standby-controller` makes another node a member that never votes nor leads:
+node>` shows it in `status.member`, with its `address`. The role `standby-controller` makes another node a member that never votes nor leads:
 
 ```sh
 torngat node set-roles n2 compute,standby-controller                       # address: see below

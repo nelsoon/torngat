@@ -1,6 +1,10 @@
 # Checks on a guest's console log, for every test that boots the image (sourced by lib.sh and api.sh),
 # and the administrator's key of the tests that use the API.
 
+# The guest's own address on QEMU's user network (boot.sh: `-nic user`, the default 10.0.2.0/24),
+# for `torngatd init --peer-address`, which it requires: other members could reach it there.
+peer_address=10.0.2.15
+
 # Makes an administrator key (ECDSA P-256) and a self-signed certificate for it in FILE (certificate,
 # then key, PEM; 0600), on this machine, as `torngat admin-key new` does; prints its fingerprint, for
 # `torngatd init --admin-key`. curl presents it with --cert FILE.

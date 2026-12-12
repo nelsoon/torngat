@@ -481,6 +481,8 @@ fn a_restore_at_another_address_sets_the_node_s_own_peer_address() {
         "--tpm-device",
         "none",
         "--allow-unsealed-root",
+        "--peer-address",
+        "192.0.2.10",
     ];
     let first = code(&ok(torngatd(&init, &a, "")));
     // The node's settings with `edit` applied to its spec, sent back with its etag; read again
@@ -508,7 +510,8 @@ fn a_restore_at_another_address_sets_the_node_s_own_peer_address() {
     };
     let r = run(&a);
     r.wait_node();
-    // Member 1's address, set once through the API: its node's settings hold it too.
+    // Member 1's address, the one init was given, put in its node's settings too (the same
+    // address: its record does not change).
     let (status, b) = set(&r, &|s| s["peer_address"] = json("192.0.2.10:7445"));
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
     let file = dir.path().join("backup");

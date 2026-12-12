@@ -161,7 +161,8 @@ echo "ok: a node not set up: the new UKI is marked good"
 REUSE=1 start node "$work/setup.fd"
 expect_up "sealed"
 guest test ! -e /var/lib/torngat/node.json || fail "the node was set up already"
-guest torngatd init --name n1 >"$work/init.log" 2>&1 || { tail -5 "$work/init.log" >&2; fail "init"; }
+fp=$(admin_key "$work/admin.pem") || fail "making the administrator's key"
+guest torngatd init --name n1 --peer-address "$peer_address" --admin-key "$fp" >"$work/init.log" 2>&1 || { tail -5 "$work/init.log" >&2; fail "init"; }
 guest systemctl start torngatd || fail "starting torngatd"
 # The root is made at first boot, after both slots.
 [ "$(guest "cat /sys/class/block/\$(basename $dev)/partition")" = 8 ] ||
