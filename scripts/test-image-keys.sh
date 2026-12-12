@@ -991,6 +991,20 @@ installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge 2026.1.0,load 2026.1.0 bad,r
   eval 'in_place 2026.1.0 bad; ext "$inst/new" 2026.2.0 bad'
 ok 'installer, the previous profiles do not load again either: the command to finish by hand' \
   grep -q '^  systemctl reload-or-restart torngat-apparmor && systemctl try-restart torngatd' "$inst/err"
+# The recovery of a run cut short: .prev put back and merged, its profiles do not load: it stops
+# there, before the install, with the command to finish by hand.
+installer 1 'merge 2026.1.0,load 2026.1.0 bad,restart torngatd,restart torngat-controller' \
+  'installer, an install cut short, .prev put back whose profiles do not load: stops before the install' \
+  eval 'left_as_prev 2026.1.0 bad; ext "$inst/new" 2026.2.0 good'
+ok 'installer, an install cut short, .prev put back whose profiles do not load: the command to finish by hand' \
+  eval 'grep -q "loading the AppArmor profiles of .* again failed" "$inst/err" && grep -q "^  systemctl reload-or-restart torngat-apparmor && systemctl try-restart torngatd" "$inst/err"'
+# No previous extension: the new one's profiles do not load, it is removed, nothing is merged and
+# no load is asked for nothing.
+installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge nothing,restart torngatd,restart torngat-controller' \
+  'installer, the new profiles do not load and there was no previous extension: removed, exit 1' \
+  ext "$inst/new" 2026.2.0 bad
+ok 'installer, the new profiles do not load and there was no previous extension: nothing in place, no .prev' \
+  eval '[ -z "$(ls -A "$inst/var/lib/extensions" | grep -vx .torngat-install-extension.lock)" ]'
 
 # apparmor-root (#144 step 1, S1-9b, owner's decision Q73 a): the rule that denies the agent the
 # root's device, from the device of / (a stand-in mountpoint), with /sys/dev/block and its output
@@ -1031,8 +1045,22 @@ root_rule refused 'root rule, no such device: refused, no file' 253:99
 root_rule refused 'root rule, mountpoint fails: refused, no file' ''
 root_rule refused 'root rule, not a device number: refused, no file' '../../devices/virtual/block/dm-3'
 root_rule refused 'root rule, two lines: refused, no file' $'253:3\n253:3'
-ok 'root rule, written under another name, then renamed' \
-  grep -qxF 'mv -f -- "$new" "$out/root-device"' image/mkosi.extra/usr/lib/torngat/apparmor-root
+# The file appears only by a rename: a stand-in mv, on the script's PATH, records whether the final
+# name existed and what the file it renames holds, then renames it with the real mv (or fails, with
+# MV_FAIL set: the final name never appears).
+printf '#!/bin/sh\nfor a; do :; done\n[ "${a##*/}" != root-device ] || { [ -e "$a" ] && echo exists >>"$MV_LOG" || cat -- "$(dirname "$a")/.root-device.new" >>"$MV_LOG"; }\n[ -z "${MV_FAIL:-}" ] || exit 1\nexec %s "$@"\n' \
+  "$(command -v mv)" >"$rr/bin/mv"
+chmod +x "$rr/bin/mv"
+rm -rf "$rr/run" "$rr/mv.log"
+ROOT_DEV=253:3 MV_LOG=$rr/mv.log PATH=$rr/bin:$PATH sh "$tmp/apparmor-root" 2>/dev/null || true
+report 'deny /dev/dm-3 rwklmx,  # 253:3|deny /dev/dm-3 rwklmx,  # 253:3' \
+  "$(cat "$rr/mv.log" 2>/dev/null)|$(cat "$rr/run/torngat-apparmor/root-device" 2>/dev/null)" \
+  'root rule, the file appears by renaming a whole one onto a name that did not exist'
+rm -rf "$rr/run" "$rr/mv.log"
+got=exit-0
+ROOT_DEV=253:3 MV_LOG=$rr/mv.log MV_FAIL=1 PATH=$rr/bin:$PATH sh "$tmp/apparmor-root" 2>/dev/null || got=refused
+[ ! -e "$rr/run/torngat-apparmor/root-device" ] || got="$got, but root-device written"
+report refused "$got" 'root rule, the rename fails: refused, no root-device'
 
 # apparmor-load (#144 step 1, S1-9b): compiles every profile, then loads them, the second step only
 # when the first passed. A stand-in apparmor_parser records each call's arguments and fails at the
