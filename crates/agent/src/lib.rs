@@ -629,7 +629,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut moved: Option<std::net::SocketAddr> = None;
     // How long the last session lasted after its first comparison.
     let mut held = None;
-    // When a session was last opened at once (a moved leader, a new comparison).
+    // When a session was last opened at once, for either reason.
     let mut quick = controllers::QuickWait::default();
     let mut compare_again = false;
     // The certificate file as it was before the last attempt.
@@ -638,9 +638,9 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut protocol_refused = false;
     let mut said_refused: Option<std::time::Instant> = None;
     loop {
-        // The controller asked for a new comparison: at once, at most once per
-        // [`COMPARE_AGAIN_SPACING`]; otherwise after the usual wait. A round refused for the
-        // control protocol waits [`backoff::Policy::refused`] more.
+        // A moved leader or a new comparison the controller asked for: at once, at most once per
+        // [`COMPARE_AGAIN_SPACING`] for both together; otherwise after the usual wait. A round
+        // refused for the control protocol waits [`backoff::Policy::refused`] more.
         let wait = if quick.at_once(moved.is_some(), compare_again, std::time::Instant::now()) {
             Duration::ZERO
         } else {
@@ -1716,8 +1716,8 @@ pub struct Ended {
     pub roles_changed: bool,
 }
 
-/// Least time between two streams opened at once because the controller asked for a new
-/// comparison; a closer one waits as after any other end.
+/// Least time between two streams opened at once, because a leader moved or the controller asked
+/// for a new comparison ([`controllers::QuickWait`]); a closer one waits as after any other end.
 pub const COMPARE_AGAIN_SPACING: Duration = Duration::from_secs(15);
 
 /// One connected session: register, heartbeat, open the `Sync` stream and follow it.
