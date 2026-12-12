@@ -817,6 +817,15 @@ The agent keeps `CAP_SYS_ADMIN` in step 1 because it drives LVM, LUKS, ZFS and n
 namespaces. With it a unit's read-only views can be undone. The access policy is what holds
 it. Step 3 removes the need for storage. Network namespaces keep it until step 4.
 
+The agent enters a router's, the egress's or the metadata service's network namespace itself to
+load its rules (`nft`) and write its sysctls: a thread of its own joins `/run/netns/<name>`
+(`setns`, network only), starts `nft` or writes `/proc/sys/net`, and ends
+(`crates/agent/src/netns.rs`). It does not use `ip netns exec`, which unshares a mount namespace
+and mounts a new, writable sysfs (Q72 a): these steps need no mount at all. `ip -n <name>`,
+still used for links, addresses and routes in those namespaces, makes the same mounts as
+`ip netns exec`, so the access policy can be left with only the mount rules of `ip netns add`
+and `del` once those calls move too.
+
 ### What comes after the first lab run
 
 Two parts of step 1 wait for the first long lab run of the cluster release, because their only

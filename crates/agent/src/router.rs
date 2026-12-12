@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::net::Host;
 
 const IP: &str = "/usr/sbin/ip";
+const NFT: &str = "/usr/sbin/nft";
 pub const EGRESS_NS: &str = "tg-egress";
 /// The egress namespace's leg on the bridge (host side).
 pub const EGRESS_PORT: &str = "tgegress";
@@ -200,49 +201,30 @@ async fn has_link_in(host: &impl Host, ns: &str, link: &str) -> bool {
         .is_ok()
 }
 
+/// Loads `rules` in namespace `ns` (entered by the agent, not through `ip netns exec`).
 pub(crate) async fn nft(host: &impl Host, ns: &str, rules: &str) -> Result<(), String> {
-    host.run(
-        IP,
-        &["netns", "exec", ns, "nft", "-f", "-"],
-        Some(rules.as_bytes()),
-    )
-    .await
-    .map(|_| ())
+    host.run_in(ns, NFT, &["-f", "-"], Some(rules.as_bytes()))
+        .await
+        .map(|_| ())
 }
 
-/// IPv4 forwarding on, IPv6 off (best effort: a host without IPv6 has no such keys).
-async fn forwarding(host: &impl Host, ns: &str) -> Result<(), String> {
+/// IPv6 off in namespace `ns` (best effort: a host without IPv6 has no such keys).
+pub(crate) async fn no_ipv6(host: &impl Host, ns: &str) {
     let _ = host
-        .run(
-            IP,
+        .sysctl_in(
+            ns,
             &[
-                "netns",
-                "exec",
-                ns,
-                "sysctl",
-                "-q",
-                "-w",
-                "net.ipv6.conf.all.disable_ipv6=1",
-                "net.ipv6.conf.default.disable_ipv6=1",
+                ("ipv6/conf/all/disable_ipv6", "1"),
+                ("ipv6/conf/default/disable_ipv6", "1"),
             ],
-            None,
         )
         .await;
-    host.run(
-        IP,
-        &[
-            "netns",
-            "exec",
-            ns,
-            "sysctl",
-            "-q",
-            "-w",
-            "net.ipv4.ip_forward=1",
-        ],
-        None,
-    )
-    .await
-    .map(|_| ())
+}
+
+/// IPv4 forwarding on, IPv6 off.
+async fn forwarding(host: &impl Host, ns: &str) -> Result<(), String> {
+    no_ipv6(host, ns).await;
+    host.sysctl_in(ns, &[("ipv4/ip_forward", "1")]).await
 }
 
 /// A private network's router.
@@ -502,5 +484,148 @@ mod tests {
         assert!(rules.contains("meta nfproto ipv6 drop"));
         assert!(router_rules().contains("oifname \"up0\" masquerade"));
         assert_eq!(egress_mac(ns), [2, 0x74, 203, 0, 113, 53]);
+    }
+
+    /// A host that runs nothing and records what it is asked to run.
+    #[derive(Default)]
+    struct Recorder {
+        runs: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+        /// Run in a namespace: the namespace, the program and its arguments.
+        runs_in: std::sync::Mutex<Vec<(String, String, Vec<String>)>>,
+        /// Written in a namespace: the namespace, the sysctl, the value.
+        sysctls: std::sync::Mutex<Vec<(String, String, String)>>,
+    }
+
+    fn owned(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    impl Host for Recorder {
+        async fn run(&self, prog: &str, args: &[&str], _: Option<&[u8]>) -> Result<String, String> {
+            self.runs
+                .lock()
+                .unwrap()
+                .push((prog.to_owned(), owned(args)));
+            // `ip -j`'s answer when there is nothing.
+            Ok("[]".into())
+        }
+        async fn run_in(
+            &self,
+            ns: &str,
+            prog: &str,
+            args: &[&str],
+            _: Option<&[u8]>,
+        ) -> Result<String, String> {
+            self.runs_in
+                .lock()
+                .unwrap()
+                .push((ns.to_owned(), prog.to_owned(), owned(args)));
+            Ok(String::new())
+        }
+        async fn sysctl_in(&self, ns: &str, settings: &[(&str, &str)]) -> Result<(), String> {
+            self.sysctls.lock().unwrap().extend(
+                settings
+                    .iter()
+                    .map(|(k, v)| (ns.to_owned(), (*k).to_owned(), (*v).to_owned())),
+            );
+            Ok(())
+        }
+        fn has_link(&self, _: &str) -> bool {
+            false
+        }
+        fn write_leases(&self, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn leases_path(&self) -> &std::path::Path {
+            std::path::Path::new("/nonexistent")
+        }
+        fn write_metadata(&self, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn metadata_path(&self) -> &std::path::Path {
+            std::path::Path::new("/nonexistent")
+        }
+    }
+
+    fn a_router_and_an_egress() -> (Router, Egress) {
+        let router = Router {
+            network: "0190a1b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b".parse().unwrap(),
+            cidr: Cidr::parse("10.9.0.0/24").unwrap(),
+            tag: 7,
+        };
+        let egress = Egress {
+            ip: Ipv4Addr::new(203, 0, 113, 5),
+            cidr: Cidr::parse("203.0.113.0/24").unwrap(),
+            gateway: Ipv4Addr::new(203, 0, 113, 1),
+            dns: vec![Ipv4Addr::new(203, 0, 113, 53)],
+            mtu: 1500,
+        };
+        (router, egress)
+    }
+
+    /// Q72 a: `nft` and the sysctls of a router, the egress and the metadata namespace are not run
+    /// through `ip netns exec` (it unshares a mount namespace and mounts a new, writable sysfs),
+    /// and no `sysctl` or `nft` is run in the agent's own namespace.
+    #[tokio::test]
+    async fn nothing_runs_through_ip_netns_exec() {
+        let host = Recorder::default();
+        let (router, egress) = a_router_and_an_egress();
+        reconcile(&host, &[router], Some(&egress)).await.unwrap();
+        crate::metadata::reconcile_ns(&host).await.unwrap();
+        let runs = host.runs.lock().unwrap().clone();
+        assert!(!runs.is_empty());
+        for (prog, args) in &runs {
+            assert!(
+                !args.windows(2).any(|w| w[0] == "netns" && w[1] == "exec"),
+                "{prog} {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a == "nft" || a == "sysctl"),
+                "{prog} {args:?}"
+            );
+            assert!(
+                !prog.ends_with("/nft") && !prog.ends_with("/sysctl"),
+                "{prog} {args:?}"
+            );
+        }
+    }
+
+    /// Q72 a: `nft` runs in each namespace that gets rules, entered by the agent, as itself (no
+    /// runner in front of it); the sysctls are written in their namespace.
+    #[tokio::test]
+    async fn nft_and_sysctls_go_to_their_namespace() {
+        let host = Recorder::default();
+        let (router, egress) = a_router_and_an_egress();
+        let rns = router_ns(router.network);
+        reconcile(&host, &[router], Some(&egress)).await.unwrap();
+        crate::metadata::reconcile_ns(&host).await.unwrap();
+        let nft = |ns: &str| {
+            (
+                ns.to_owned(),
+                "/usr/sbin/nft".to_owned(),
+                owned(&["-f", "-"]),
+            )
+        };
+        assert_eq!(
+            *host.runs_in.lock().unwrap(),
+            [nft(EGRESS_NS), nft(&rns), nft(crate::metadata::META_NS)]
+        );
+        let set = |ns: &str, k: &str, v: &str| (ns.to_owned(), k.to_owned(), v.to_owned());
+        let mut want = Vec::new();
+        for ns in [EGRESS_NS, &rns] {
+            want.extend([
+                set(ns, "ipv6/conf/all/disable_ipv6", "1"),
+                set(ns, "ipv6/conf/default/disable_ipv6", "1"),
+                set(ns, "ipv4/ip_forward", "1"),
+            ]);
+        }
+        let meta = crate::metadata::META_NS;
+        want.extend([
+            set(meta, "ipv6/conf/all/disable_ipv6", "1"),
+            set(meta, "ipv6/conf/default/disable_ipv6", "1"),
+            set(meta, "ipv4/ip_unprivileged_port_start", "80"),
+            set(meta, "ipv4/ip_forward", "0"),
+        ]);
+        assert_eq!(*host.sysctls.lock().unwrap(), want);
     }
 }

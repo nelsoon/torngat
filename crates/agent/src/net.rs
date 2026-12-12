@@ -247,6 +247,23 @@ pub trait Host: Send + Sync {
         args: &[&str],
         stdin: Option<&[u8]>,
     ) -> impl Future<Output = Result<String, String>> + Send;
+    /// Runs `prog` as [`Host::run`] does, in the network namespace `ns` of `ip netns`: started
+    /// from a thread of the agent that entered it, never through `ip netns exec` (Q72 a).
+    fn run_in(
+        &self,
+        ns: &str,
+        prog: &str,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+    ) -> impl Future<Output = Result<String, String>> + Send;
+    /// Writes `settings` (a file under `/proc/sys/net`, as `ipv4/ip_forward`, and its value) in
+    /// the network namespace `ns` of `ip netns`, in order, from a thread of the agent that entered
+    /// it; stops at the first that fails.
+    fn sysctl_in(
+        &self,
+        ns: &str,
+        settings: &[(&str, &str)],
+    ) -> impl Future<Output = Result<(), String>> + Send;
     /// Whether the network interface `name` exists.
     fn has_link(&self, name: &str) -> bool;
     /// Writes the DHCP leases for the DHCP process (atomically).
@@ -359,44 +376,84 @@ fn write_atomic(
     std::fs::rename(tmp, path)
 }
 
+/// A command of the datapath: `stdin` piped when there is one, its output kept, killed on drop.
+fn command(prog: &str, args: &[&str], stdin: bool) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(prog);
+    cmd.args(args)
+        .stdin(if stdin {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+/// The output of a started command: feeds it `stdin`, waits for it at most [`COMMAND_TIMEOUT`].
+async fn output(
+    prog: &str,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    mut child: tokio::process::Child,
+) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt;
+    // A stuck command (a hung ovsdb) must not hold up the agent's session: killed on drop.
+    let done = async {
+        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            pipe.write_all(input)
+                .await
+                .map_err(|e| format!("{prog}: {e}"))?;
+        }
+        child
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("{prog}: {e}"))
+    };
+    let out = tokio::time::timeout(COMMAND_TIMEOUT, done)
+        .await
+        .map_err(|_| format!("{prog}: no answer in {COMMAND_TIMEOUT:?}"))??;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!(
+            "{prog} {}: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
 impl Host for System {
     async fn run(&self, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
-        use tokio::io::AsyncWriteExt;
-        let mut cmd = tokio::process::Command::new(prog);
-        cmd.args(args)
-            .stdin(if stdin.is_some() {
-                std::process::Stdio::piped()
-            } else {
-                std::process::Stdio::null()
-            })
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| format!("{prog}: {e}"))?;
-        // A stuck command (a hung ovsdb) must not hold up the agent's session: killed on drop.
-        let done = async {
-            if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-                pipe.write_all(input)
-                    .await
-                    .map_err(|e| format!("{prog}: {e}"))?;
-            }
-            child
-                .wait_with_output()
+        let child = command(prog, args, stdin.is_some())
+            .spawn()
+            .map_err(|e| format!("{prog}: {e}"))?;
+        output(prog, args, stdin, child).await
+    }
+
+    async fn run_in(
+        &self,
+        ns: &str,
+        prog: &str,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+    ) -> Result<String, String> {
+        async {
+            let child = crate::netns::spawn(ns, command(prog, args, stdin.is_some()))
                 .await
-                .map_err(|e| format!("{prog}: {e}"))
-        };
-        let out = tokio::time::timeout(COMMAND_TIMEOUT, done)
-            .await
-            .map_err(|_| format!("{prog}: no answer in {COMMAND_TIMEOUT:?}"))??;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-        } else {
-            Err(format!(
-                "{prog} {}: {}",
-                args.first().copied().unwrap_or_default(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
+                .map_err(|e| format!("{prog}: {e}"))?;
+            output(prog, args, stdin, child).await
         }
+        .await
+        .map_err(|e| format!("in {ns}: {e}"))
+    }
+
+    async fn sysctl_in(&self, ns: &str, settings: &[(&str, &str)]) -> Result<(), String> {
+        crate::netns::sysctl(ns, settings)
+            .await
+            .map_err(|e| format!("in {ns}: {e}"))
     }
 
     fn has_link(&self, name: &str) -> bool {
@@ -1418,6 +1475,20 @@ mod tests {
 
     impl Host for Files {
         async fn run(&self, _: &str, _: &[&str], _: Option<&[u8]>) -> Result<String, String> {
+            Err("runs nothing".into())
+        }
+
+        async fn run_in(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[&str],
+            _: Option<&[u8]>,
+        ) -> Result<String, String> {
+            Err("runs nothing".into())
+        }
+
+        async fn sysctl_in(&self, _: &str, _: &[(&str, &str)]) -> Result<(), String> {
             Err("runs nothing".into())
         }
 

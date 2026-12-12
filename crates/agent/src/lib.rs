@@ -22,6 +22,7 @@ pub mod inventory;
 pub mod join;
 pub mod metadata;
 pub mod net;
+mod netns;
 pub mod qemu;
 pub mod qmp;
 pub mod ready;
