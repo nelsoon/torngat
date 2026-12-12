@@ -91,6 +91,24 @@ fn the_agent_is_root_bounded_to_four_capabilities() {
     }
 }
 
+/// Q160 a: kernel tunables stay read-only to the agent but for the network's, which it writes for
+/// routers, the egress, the metadata namespace and the host (`/proc/sys/net` only; nothing else
+/// of `/proc` or `/sys` writable).
+#[test]
+fn the_agent_writes_network_sysctls_only() {
+    assert_eq!(values(SERVICE, "ProtectKernelTunables"), ["yes"]);
+    let writable: Vec<&str> = values(SERVICE, "ReadWritePaths")
+        .iter()
+        .flat_map(|v| v.split_whitespace())
+        .collect();
+    assert!(writable.contains(&"/proc/sys/net"), "{writable:?}");
+    for p in &writable {
+        let p = p.trim_start_matches(['-', '+']);
+        let kernel = p.starts_with("/proc") || p.starts_with("/sys");
+        assert!(!kernel || p == "/proc/sys/net", "{p}");
+    }
+}
+
 /// Its devices: block classes and the control devices it uses, never `/dev/kvm`, `/dev/mem` or a
 /// class as wide as char-misc (lab-only default).
 #[test]

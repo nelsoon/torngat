@@ -50,7 +50,8 @@ LimitNOFILE=65536
 # CAP_SYS_PTRACE (no other process's memory), CAP_CHOWN or CAP_FOWNER (it cannot give itself a file
 # or change another user's mode), CAP_SYS_MODULE or CAP_KILL. What each kept one is for:
 #   CAP_NET_ADMIN  taps, links, namespaces, nft, the network sysctls
-#   CAP_SYS_ADMIN  device-mapper (LUKS, LVM), ZFS, `ip netns`, NVMe health, loop devices
+#   CAP_SYS_ADMIN  device-mapper (LUKS, LVM), ZFS, `ip netns`, the agent's own `setns` into a
+#                  router's, the egress's or the metadata namespace, NVMe health, loop devices
 #   CAP_SYS_RAWIO  SMART through ATA pass-through
 #   CAP_IPC_LOCK   lvm and cryptsetup lock their memory (lab-only default: dropped if the second
 #                  lab sitting shows nothing needs it)
@@ -118,6 +119,14 @@ ProtectHome=yes
 InaccessiblePaths=-/efi -/boot -/var/lib/torngat-controller
 PrivateTmp=yes
 ProtectKernelTunables=yes
+# Except the network's (owner's decision Q160 a, a widening of ProtectKernelTunables): the agent
+# writes the sysctls of routers, the egress and the metadata namespace (from a thread that entered
+# the namespace) and, on the host, only ipv6/conf/<tap>/disable_ipv6 (its taps, the DHCP port).
+# This line lets it write ANY key under /proc/sys/net in the host's namespace (route_localnet,
+# rp_filter, accept_*, ip_forward, bridge/*, netfilter/*, core/bpf_*, ...): the agent's own path
+# checks do not bind a compromised agent. S1-9b's access policy must narrow host writes to the
+# keys really written.
+ReadWritePaths=/proc/sys/net
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 ProtectClock=yes
