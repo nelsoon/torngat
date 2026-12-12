@@ -33,6 +33,8 @@ node; without them no update can be made.
   served by the leader as before. A later release adds the setting and the node's side.
 - The list of controllers sent to nodes can mark a controller that serves streams; nodes of earlier releases
   ignore the mark, and it is not sent while the feature is off. Nothing to do on update.
+- Controllers that do not lead now keep their own copy of what nodes are sent, in memory, even while the feature
+  is off: expect some more memory on those controllers.
 
 ## After a force or a forget, the node reports again first
 

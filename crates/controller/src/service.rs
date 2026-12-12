@@ -1239,8 +1239,8 @@ pub(crate) const STREAM_SYNC: Duration = Duration::from_secs(5);
 /// `identity::authenticate` against the store, as every control call; on a member that does not
 /// lead (which the gate let through only while it serves), the same checks and a node record
 /// against the node index as of a read index of the leader asked after the call (a heartbeat's
-/// checks, `NodeIndex::heartbeat`), and a refusal as not current when the index cannot tell: never
-/// a pass, never a store read.
+/// checks, `NodeIndex::heartbeat`), and a refusal when the index cannot tell ([`not_served`]):
+/// never a pass, never a store read.
 pub(crate) async fn stream_caller<T>(
     index: &NodeIndex,
     store: &torngat_store::Store,
@@ -1252,7 +1252,18 @@ pub(crate) async fn stream_caller<T>(
     let (me, der) = identity::presented(req)?;
     match index.heartbeat(&me, &der).await {
         Some(checked) => checked.map(|()| me),
-        None => Err(crate::leader::not_current()),
+        None => Err(not_served(index)),
+    }
+}
+
+/// The refusal of a member that does not lead and cannot answer a node's call from its index: as
+/// not current while the setting is `voters` (7d); with it `leader`, as before 7d (the refusal of a
+/// store read on a controller that does not lead, [`store_err`]), never marked not current.
+fn not_served(index: &NodeIndex) -> Status {
+    if index.off_leader() == crate::leader::OffLeader::Off {
+        store_err(StoreError::NotLeader { leader: None })
+    } else {
+        crate::leader::not_current()
     }
 }
 
@@ -1263,8 +1274,8 @@ pub(crate) async fn stream_caller<T>(
 /// lead every write the leader acknowledged before a read index asked after the call); otherwise,
 /// on the leader, against the store, through `identity::check_enrolled` and a linearizable read
 /// of the node record, refused (`UNAVAILABLE`) if the store does not answer within
-/// [`HEARTBEAT_STORE`]; on a member that does not lead, refused as not current (7d: it never reads
-/// the store for a node). Its answer says under whose rule it was checked: only the leader's
+/// [`HEARTBEAT_STORE`]; on a member that does not lead, refused ([`not_served`]; 7d: it never
+/// reads the store for a node). Its answer says under whose rule it was checked: only the leader's
 /// counts for liveness.
 pub(crate) async fn heartbeat_check(
     index: &NodeIndex,
@@ -1276,7 +1287,7 @@ pub(crate) async fn heartbeat_check(
         return checked;
     }
     if !index.believes_leader() {
-        return Err(crate::leader::not_current());
+        return Err(not_served(index));
     }
     // Bounded: the store answers a read within its own bound (`READ_TIMEOUT`, 5 s; a leader cut
     // off from its quorum answers `Unavailable` after openraft's lease), and the heartbeat keeps
@@ -1828,7 +1839,7 @@ mod tests {
                 "if let Some(checked) = index.heartbeat_served(me, der).await {",
                 "return checked;",
                 "if !index.believes_leader()",
-                "return Err(crate::leader::not_current());",
+                "return Err(not_served(index));",
                 "identity::check_enrolled(store, me, der).await?;",
                 "Ok(As::Leader)",
             ],
@@ -1841,7 +1852,7 @@ mod tests {
                 "let (me, der) = identity::presented(req)?;",
                 "match index.heartbeat(&me, &der).await",
                 "Some(checked) => checked.map(|()| me),",
-                "None => Err(crate::leader::not_current()),",
+                "None => Err(not_served(index)),",
             ],
         );
         // Off the leader (after the leader's return), nothing of the store but the read index

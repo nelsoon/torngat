@@ -554,12 +554,14 @@ pub(crate) async fn run<S>(
         )
     };
     // Under whose rule the stream is served (until the index says otherwise): how it ends when
-    // this replica cannot serve it.
-    let mut served = if cx.index.believes_leader() {
-        As::Leader
-    } else {
-        As::Follower
-    };
+    // this replica cannot serve it. With the setting `leader` it is only ever the leader's:
+    // refused as before 7d, never as not current.
+    let mut served =
+        if cx.index.believes_leader() || cx.index.off_leader() == crate::leader::OffLeader::Off {
+            As::Leader
+        } else {
+            As::Follower
+        };
     let not_serving = |served: As| match served {
         As::Leader => unavailable(),
         As::Follower => crate::leader::not_current(),
@@ -734,6 +736,11 @@ pub(crate) async fn run<S>(
             wake.seen();
             // The node's identity, and its certificate's validity on this controller's clock.
             match cx.index.view(&me, &cert) {
+                // A stream served as the leader never goes on as a follower's ([`end_lost`]).
+                View::Ready(As::Follower) if served == As::Leader => {
+                    stopped = Some(Stopped::Lost);
+                    break 'answer;
+                }
                 View::Ready(now) => {
                     served = now;
                     break;
@@ -820,7 +827,10 @@ enum Stopped {
 /// Ends a stream because this controller no longer serves: one last served as the leader with
 /// [`NodeIndex::lost`], which may wait for a leader to name; one last served as a member that does
 /// not lead at once, as not current (its node holds a session with the leader already, 7d).
-/// Nothing is sent if the node goes first.
+/// A stream served as the leader ends so too when this controller, deposed, would serve it as a
+/// member that does not lead (spec case 20): its node takes its stream again from the leader,
+/// where its heartbeats count for liveness; one served as a follower goes on as the leader's
+/// when it takes over (case 2). Nothing is sent if the node goes first.
 async fn end_lost(cx: &SyncCtx, out: &Tx<'_>, served: As) {
     if served == As::Follower {
         return out.finish(crate::leader::not_current()).await;
@@ -861,6 +871,10 @@ async fn follow(
             View::Wait => {}
             View::Unavailable => return end_lost(cx, out, open.served).await,
             View::Refused(e) => return out.finish(e).await,
+            // A stream served as the leader never goes on as a follower's ([`end_lost`]).
+            View::Ready(As::Follower) if open.served == As::Leader => {
+                return end_lost(cx, out, As::Leader).await;
+            }
             View::Ready(now) => loop {
                 open.served = now;
                 match cx.index.take(me, stream) {

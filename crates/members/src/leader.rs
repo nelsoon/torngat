@@ -461,8 +461,11 @@ impl Current {
                 held.at = Some(held.at.map_or(at, |t| t.max(at)));
                 held.lost = false;
                 // Confirmed as the leader: what it applied as a follower before no longer counts
-                // (deposed soon after, it is not fresh as a follower on that strength, 7d).
-                held.followed = None;
+                // (deposed soon after, it is not fresh as a follower on that strength, 7d). A
+                // read index asked after this confirmation (a slow one) is kept.
+                if held.followed.is_some_and(|f| f <= at) {
+                    held.followed = None;
+                }
             }
             Err(e) if e.is_definite() => held.lost = true,
             // Late: the last confirmation ages.

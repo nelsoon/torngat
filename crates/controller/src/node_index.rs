@@ -248,10 +248,7 @@ impl Layout {
                 (Kind::History, keys::sync_history_prefix()?),
                 (Kind::Member, torngat_members::records_prefix()?),
                 (Kind::PeerKey, torngat_members::pins_prefix()?),
-                (
-                    Kind::Streams,
-                    Prefix::new("platform", ["settings", "nodestreams"])?,
-                ),
+                (Kind::Streams, Prefix::from(&streams)),
             ],
             settings,
             history: keys::sync_history()?,

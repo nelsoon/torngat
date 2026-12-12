@@ -438,8 +438,19 @@ impl<S: tonic::server::NamedService> tonic::server::NamedService for Gated<S> {
     const NAME: &'static str = S::NAME;
 }
 
+/// The call made at `path` to `service`, only from its exact form `/<service>/<method>`: any other
+/// path names no call (and so passes the gate only on the leader).
+fn gated_method<'a>(service: &str, path: &'a str) -> &'a str {
+    path.strip_prefix('/')
+        .and_then(|p| p.strip_prefix(service))
+        .and_then(|p| p.strip_prefix('/'))
+        .filter(|m| !m.contains('/'))
+        .unwrap_or_default()
+}
+
 impl<S> tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for Gated<S>
 where
+    S: tonic::server::NamedService,
     S: tower::Service<
             tonic::codegen::http::Request<tonic::body::Body>,
             Response = tonic::codegen::http::Response<tonic::body::Body>,
@@ -462,7 +473,7 @@ where
 
     fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
         let leading = self.leader.leading();
-        let method = req.uri().path().rsplit('/').next().unwrap_or_default();
+        let method = gated_method(S::NAME, req.uri().path());
         // The index is asked only for a call it may serve, on a replica that does not take
         // itself for the leader.
         let off =
@@ -530,6 +541,26 @@ mod pointing_tests {
 
     use super::*;
     use torngat_proto::leader::{LEADER, LEADER_ADDRESS, NOT_LEADER};
+
+    /// #144 7d, review round 3 (N2): the gate takes a call's method from its exact path only; a
+    /// path of another service, or with more segments, names no call it may serve off the leader.
+    #[test]
+    fn the_gate_reads_the_method_from_the_exact_path() {
+        let service = torngat_proto::v1::control_server::SERVICE_NAME;
+        let path = |m: &str| format!("/{service}/{m}");
+        assert_eq!(gated_method(service, &path("Sync")), "Sync");
+        assert_eq!(gated_method(service, &path("Heartbeat")), "Heartbeat");
+        for other in [
+            "/other.Service/Sync".to_owned(),
+            format!("/{service}/x/Sync"),
+            format!("/{service}x/Sync"),
+            format!("{service}/Sync"),
+            "/Sync".to_owned(),
+            path(""),
+        ] {
+            assert_eq!(gated_method(service, &other), "", "{other}");
+        }
+    }
 
     /// The control service of a controller with no store (one that stood down after its store's
     /// recovery was refused, #234) refuses every call, whatever its path and before its body is
