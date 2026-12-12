@@ -209,8 +209,9 @@ pub struct Record {
     pub node: Name,
     pub kind: MemberKind,
     pub state: MemberState,
-    /// Its peer listener. `None` only for a member made without one (`torngatd init` without an
-    /// address): such a member takes no part in the peer transport until it has one.
+    /// Its peer listener. `None` only in a record of an earlier release (`torngatd init` without
+    /// an address; this release requires one, Q159): such a member takes no part in the peer
+    /// transport.
     pub address: Option<SocketAddr>,
     /// SHA-256 (lowercase hex) of the public key recorded for the node when the record was made
     /// (its identity's `spki_sha256`): the key of the node's identity, which the control
@@ -232,13 +233,9 @@ impl Record {
         self.state != MemberState::Removed
     }
 
-    /// Whether its peer address may be set now ([`set_address`]): while it is `adding`, or once
-    /// on a controller voter that has none (member 1 made without one).
+    /// Whether its peer address may be set now ([`set_address`]): only while it is `adding`.
     pub fn address_may_change(&self) -> bool {
         self.state == MemberState::Adding
-            || (self.kind == MemberKind::Controller
-                && self.address.is_none()
-                && self.state == MemberState::Voter)
     }
 
     /// What node status shows of it.
@@ -399,12 +396,20 @@ pub enum MemberError {
     /// The member's peer address cannot change in its state ([`Record::address_may_change`]).
     #[error(
         "the peer address of member {id} cannot change: it is {state:?}, and an address is \
-         corrected only while the member is adding (or set once on a controller that has none)"
+         corrected only while the member is adding"
     )]
     AddressFixed { id: NodeId, state: MemberState },
     /// An address other members cannot reach ([`torngat_api::node::peer_address`]).
     #[error("a peer address must be one that other members can reach")]
     BadAddress,
+    /// A restore that would make the restored controller without a peer address
+    /// ([`Restorable::peer_address`]).
+    #[error(
+        "the restored controller needs a peer address, and the backup has none for it: give \
+         one with --peer-address (one of this machine's own addresses, which other members can \
+         reach)"
+    )]
+    NoPeerAddress,
     /// A backup whose members a restore cannot take.
     #[error("the backup's members cannot be restored by this version: {0}")]
     Restore(String),
@@ -463,6 +468,27 @@ pub enum MemberError {
          not ended while it holds one (it ends when that one does)"
     )]
     StillMember { node: Name, id: NodeId },
+    /// An administrator's end of a wait ([`cleared::end_wait`]) while the node's last report is
+    /// stamped more than [`cleared::REPORT_AHEAD_LIMIT`] ahead of this controller's clock (owner's
+    /// decision Q127 b): a mark dated after it would be far in the future. Nothing is written,
+    /// unless `drop_report_time` cleared the time before a registration stamped one far ahead
+    /// again: the node is then refused until it reports again, and a retry works.
+    #[error(
+        "node {node}'s last membership report is stamped {reported}, more than 5 minutes ahead of \
+         this controller's clock ({now}): the controllers' clocks disagree. Retry with \
+         `--drop-report-time` (API: `drop_report_time`), which clears that time (the node is then \
+         made a member only once it has reported again). Correct the clock of the controller that \
+         is wrong (NTP) as well; without the flag, restart `torngatd` on the node so that it \
+         reports again and retry, or wait until this controller's clock is within 5 minutes of \
+         {reported}",
+        reported = cleared::rfc3339(*reported),
+        now = cleared::rfc3339(*now)
+    )]
+    ReportAhead {
+        node: Name,
+        reported: OffsetDateTime,
+        now: OffsetDateTime,
+    },
     /// The wait for member `id` already ended ([`cleared::end_wait`]): its cleared mark is there,
     /// written by whoever ended it.
     #[error(
@@ -559,6 +585,28 @@ impl Members {
             }
         }
         Ok(waiting)
+    }
+
+    /// The latest administrator's end of a wait for a removed record of `node` (a mark `forced` or
+    /// `forgotten`), with its id; an error for a mark that cannot be read. The member gate believes
+    /// a report of that node only if it was stored after it ([`admit::gate`], owner's decisions
+    /// Q116 b, Q118 b).
+    pub fn ended_by_administrator(
+        &self,
+        node: &Name,
+    ) -> Result<Option<(NodeId, &cleared::Mark)>, MemberError> {
+        let mut latest: Option<(NodeId, &cleared::Mark)> = None;
+        for (id, r) in self.records() {
+            if &r.node != node || r.is_current() {
+                continue;
+            }
+            if let Some(m) = self.cleared(id)?.filter(|m| m.how.by_administrator())
+                && latest.is_none_or(|(_, l)| m.time > l.time)
+            {
+                latest = Some((id, m));
+            }
+        }
+        Ok(latest)
     }
 
     /// The cleared mark of member `id` ([`cleared`]): `None` when it has none; an error when the
@@ -1037,13 +1085,22 @@ pub struct Restorable {
     pub has_members: bool,
 }
 
+impl Restorable {
+    /// The restored controller's peer address: `given` (`restore --peer-address`), else the
+    /// backup's. Refused when neither has one ([`MemberError::NoPeerAddress`]): no member could
+    /// join a controller without one (Q159).
+    pub fn peer_address(&self, given: Option<SocketAddr>) -> Result<SocketAddr, MemberError> {
+        given.or(self.address).ok_or(MemberError::NoPeerAddress)
+    }
+}
+
 /// What [`restore`] made of the backup's members.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restored {
     /// The restored controller's new Raft id.
     pub id: NodeId,
-    /// Its peer address, if it has one.
-    pub address: Option<SocketAddr>,
+    /// Its peer address.
+    pub address: SocketAddr,
     /// The backup's standbys other than the restored node, in id order: each was ended
     /// (`removed`).
     pub standbys: Vec<RestoredStandby>,
@@ -1082,14 +1139,14 @@ pub struct RestoredStandby {
 /// key. The backup's pins stay, as records of ids that are all ended.
 ///
 /// - A backup without a counter (made before member records existed) and without records: the
-///   counter and member 1 are made as `init` makes them, at `address` if one is given.
+///   counter and member 1 are made as `init` makes them, at `address`.
 /// - Otherwise every current record that is not being removed is ended (`removed`, by
 ///   compare-and-swap), voters included, whatever their node: the restored cluster has a new
 ///   cluster uid and a Raft group of the restored controller alone, and those nodes hold Raft state
 ///   of the old one. So is the restored node's own record, whatever its state. Then the restored
 ///   controller gets a record under a new id ([`Members::restorable`]: past every id the backup
 ///   gave), a voter, at `address` if one is given, else at the address of its node's record in the
-///   backup; the counter is raised past it, and it is named the first controller ([`first_key`]).
+///   backup ([`Restorable::peer_address`]); the counter is raised past it, and it is named the first controller ([`first_key`]).
 ///   Restore makes no standby: the caller keeps the role `standby-controller` only on the nodes
 ///   named in `keep` and takes it away from every other node, and the running leader's reconciler
 ///   makes a kept one a member again (a new id) under the role's checks, once it passes them,
@@ -1104,7 +1161,9 @@ pub struct RestoredStandby {
 ///   reconciler ends it). Removed records stay as the backup has them: no id is taken again, no
 ///   record deleted.
 /// - Anything else (records without a counter, a record, a cleared mark or the first controller's
-///   id that cannot be read, two current records of one node) is refused, and nothing is written.
+///   id that cannot be read, two current records of one node), and a restored controller that
+///   would have no peer address (none given, none in the backup), is refused, and nothing is
+///   written.
 ///
 /// The store is to be opened as the Raft id [`Members::restorable`] gives for these members: the
 /// record is written at that id, which [`Restored::id`] returns.
@@ -1120,12 +1179,12 @@ pub async fn restore(
     let members = read(store).await?;
     let restorable = members.restorable(node)?;
     members.keepable(keep, node)?;
-    let address = address.or(restorable.address);
+    let address = restorable.peer_address(address)?;
     if !restorable.has_members {
         let first = NewMember {
             node: node.clone(),
             kind: MemberKind::Controller,
-            address,
+            address: Some(address),
             spki_sha256: spki_sha256.into(),
         };
         init_first(store, first, now).await?;
@@ -1183,7 +1242,7 @@ pub async fn restore(
         node: node.clone(),
         kind: MemberKind::Controller,
         state: MemberState::Voter,
-        address,
+        address: Some(address),
         spki_sha256: spki_sha256.into(),
         since: now,
         keys_sent: None,
@@ -1244,8 +1303,7 @@ pub async fn renew(
 }
 
 /// Sets member `id`'s peer address to `address`, by compare-and-swap on the record read: while
-/// the record is `adding` (a correction before the member is in Raft's group), or once on a
-/// controller record that has none (the first member made without one). Refused otherwise
+/// the record is `adding` (a correction before the member is in Raft's group). Refused otherwise
 /// ([`MemberError::AddressFixed`]), and for an address other members cannot reach. The record as
 /// written.
 pub async fn set_address(

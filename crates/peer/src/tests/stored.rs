@@ -108,6 +108,7 @@ async fn the_gate_takes_its_members_from_the_stored_records() {
             kind: Kind::Controller,
             removed: false,
             learns: false,
+            removing: false,
         }
     );
     for call in [Call::Append, Call::Vote, Call::ReadIndex] {
@@ -234,6 +235,9 @@ async fn the_gate_takes_its_members_from_the_stored_records() {
     shows(&roster, "the marker", |m| m.by_id(id4 + 2).is_some()).await;
     let members = roster.members().unwrap();
     assert!(members.by_id(id4).is_none() && members.by_id(id4 + 1).is_none());
+    // What it left out, of the same view: a record that could not be read (or had no address).
+    let (_, left_out) = roster.members_with_left_out().unwrap();
+    assert_eq!(*left_out, crate::LeftOut { unreadable: true });
     assert_eq!(
         gate.admit(Some(&certs(&c, &n4)), Call::ReadIndex),
         Err(Refusal::NotMember)
@@ -804,6 +808,7 @@ async fn the_bootstrap_latch_is_one_per_replica() {
         kind: Kind::Controller,
         removed: false,
         learns: false,
+        removing: false,
     };
     let bootstrap = || crate::Bootstrap {
         leader: leader.clone(),
@@ -813,7 +818,14 @@ async fn the_bootstrap_latch_is_one_per_replica() {
         first.admit(Some(&certs(&c, &c1)), Call::Append).unwrap().id,
         1
     );
-    // The latch closes (as when this replica has applied its own addition).
+    // Its owner ends it (as when it sees this replica's addition applied): also for a listener
+    // made before.
+    wired.end_bootstrap();
+    assert_eq!(
+        first.admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::NotMember)
+    );
+    // The latch is closed (as when this replica has applied its own addition).
     assert!(wired.latch().ends(true));
     let again = wired.authority(Some(bootstrap()));
     assert_eq!(
@@ -864,6 +876,7 @@ async fn named_leader_replica(
         kind: Kind::Controller,
         removed: false,
         learns: false,
+        removing: false,
     };
     (wired, Bootstrap { leader })
 }
@@ -939,13 +952,17 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
     );
     assert!(gate.admits_source(ip(1)));
     assert!(!gate.admits_source(ip(3)));
+    // A gate whose only record is `record`, the leader named as `b`.
+    let with_record = |record: Member| {
+        Authority::new(
+            wired.store.clone(),
+            c.uid,
+            crate::members::StaticRoster::new(vec![record]),
+        )
+        .with_bootstrap(b.clone())
+    };
     // Its record here, pinned: taken by the records, not by the rule.
-    let recorded = Authority::new(
-        wired.store.clone(),
-        c.uid,
-        crate::members::StaticRoster::new(vec![b.leader.clone()]),
-    )
-    .with_bootstrap(b.clone());
+    let recorded = with_record(b.leader.clone());
     assert_eq!(
         recorded
             .admit(Some(&certs(&c, &c1)), Call::ReadIndex)
@@ -955,15 +972,10 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
     );
     // Its record here without a pin yet (the pin is a later entry): the rule, by the key it was
     // named with; an append or a snapshot only, and another key refused as another key.
-    let unpinned = Authority::new(
-        wired.store.clone(),
-        c.uid,
-        crate::members::StaticRoster::new(vec![Member {
-            spki_sha256: String::new(),
-            ..b.leader.clone()
-        }]),
-    )
-    .with_bootstrap(b);
+    let unpinned = with_record(Member {
+        spki_sha256: String::new(),
+        ..b.leader.clone()
+    });
     for call in [Call::Append, Call::Snapshot] {
         assert_eq!(
             unpinned.admit(Some(&certs(&c, &c1)), call).unwrap().id,
@@ -982,19 +994,116 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
         unpinned.admit(Some(&certs(&c, &other_key)), Call::Append),
         Err(Refusal::KeyChanged)
     );
+    // Q153 a. A voter in this replica's effective membership whose applied record is still a
+    // standby's (a standby made a controller: the promotion appended before the change of kind is
+    // applied here), pinned with the named key: the records refuse its appends for its kind, so
+    // the rule takes it (an append or a snapshot only). Pinned with another key: by the records.
+    let as_standby = |spki_sha256: String| {
+        with_record(Member {
+            kind: Kind::Standby,
+            learns: true,
+            spki_sha256,
+            ..b.leader.clone()
+        })
+    };
+    let standby_record = as_standby(c1.spki());
+    for call in [Call::Append, Call::Snapshot] {
+        assert_eq!(
+            standby_record
+                .admit(Some(&certs(&c, &c1)), call)
+                .unwrap()
+                .id,
+            1,
+            "{call:?}"
+        );
+    }
+    for call in [Call::Vote, Call::PreVote, Call::ReadIndex] {
+        assert_eq!(
+            standby_record.admit(Some(&certs(&c, &c1)), call),
+            Err(Refusal::NotAllowed),
+            "{call:?}"
+        );
+    }
+    assert_eq!(
+        as_standby(other_key.spki()).admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::KeyChanged)
+    );
+    // Q159 (B1). Its own record a controller's without an address, pinned with the named key, a
+    // voter here: what a standby saw of a first controller made without `--peer-address`, its
+    // first batch ending between the pin and the address. The roster counts the record as one it
+    // cannot read: the rule stops, the records do not hold it, the leader is refused. Nothing
+    // here closes that; `init` and `restore` refusing a controller without an address do
+    // (`init_without_a_peer_address_is_refused`, `a_restore_without_a_peer_address_is_refused`).
+    let unaddressed = torngat_members::Record {
+        node: c1.node.clone(),
+        kind: MemberKind::Controller,
+        state: MemberState::Voter,
+        address: None,
+        spki_sha256: c1.spki(),
+        since: at(0),
+        keys_sent: None,
+    };
+    let v = |value| torngat_store::Versioned { revision: 1, value };
+    let (records, left_out) = crate::stored::members(vec![
+        (
+            torngat_members::record_key(1).unwrap(),
+            v(torngat_members::encode(&unaddressed).unwrap()),
+        ),
+        (
+            torngat_members::peerkeys::pin_key(1).unwrap(),
+            v(torngat_members::peerkeys::encode_pin(&c1.spki()).unwrap()),
+        ),
+    ]);
+    assert!(records.is_empty() && left_out.unreadable);
+    let gate = Authority::new(
+        wired.store.clone(),
+        c.uid,
+        crate::members::StaticRoster::with_left_out(records, left_out),
+    )
+    .with_bootstrap(b.clone());
+    for call in [Call::Append, Call::Snapshot] {
+        assert_eq!(
+            gate.admit(Some(&certs(&c, &c1)), call),
+            Err(Refusal::NotMember),
+            "{call:?}"
+        );
+    }
     wired.store.shutdown().await.unwrap();
 
     // Q128 a. Its record here pinned, but not a voter in this replica's membership (promoted in
     // a later entry than its record and pin: here the membership names voters 2 and 3, which
-    // this replica alone cannot commit): the rule, as for a record not pinned.
+    // this replica alone cannot commit), its record on its way in (`adding`, `learner` or
+    // `ready`): the rule, as for a record not pinned.
     let dir = TempDir::new().unwrap();
     let (wired, b) = named_leader_replica(&c, &dir, &n2, &c1, &[2, 3], false).await;
-    let not_voter = Authority::new(
-        wired.store.clone(),
-        c.uid,
-        crate::members::StaticRoster::new(vec![b.leader.clone()]),
-    )
-    .with_bootstrap(b);
+    let gate_of = |records: Vec<Member>, left_out: crate::LeftOut| {
+        Authority::new(
+            wired.store.clone(),
+            c.uid,
+            crate::members::StaticRoster::with_left_out(records, left_out),
+        )
+        .with_bootstrap(b.clone())
+    };
+    let coming = Member {
+        learns: true,
+        removing: false,
+        ..b.leader.clone()
+    };
+    let not_voter = gate_of(vec![coming.clone()], Default::default());
+    // `adding` (on its way in, not yet a learner) as well.
+    assert_eq!(
+        gate_of(
+            vec![Member {
+                learns: false,
+                ..coming.clone()
+            }],
+            Default::default()
+        )
+        .admit(Some(&certs(&c, &c1)), Call::Append)
+        .unwrap()
+        .id,
+        1
+    );
     for call in [Call::Append, Call::Snapshot] {
         assert_eq!(
             not_voter.admit(Some(&certs(&c, &c1)), call).unwrap().id,
@@ -1012,6 +1121,222 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
     assert_eq!(
         not_voter.admit(Some(&certs(&c, &other_key)), Call::Append),
         Err(Refusal::KeyChanged)
+    );
+    // Q141 a. Judged by its own id: its own record pinned with the named key, not a voter here,
+    // is taken whatever its kind and its state but `removed` or `removing`: one not yet a
+    // learner's (no `learns`), a standby's (a standby made a controller under the same id: NB1
+    // case 1).
+    for record in [
+        b.leader.clone(),
+        Member {
+            kind: Kind::Standby,
+            ..coming.clone()
+        },
+    ] {
+        assert_eq!(
+            gate_of(vec![record.clone()], Default::default())
+                .admit(Some(&certs(&c, &c1)), Call::Append)
+                .unwrap()
+                .id,
+            1,
+            "{record:?}"
+        );
+    }
+    // Its own record `removing` (on its way out), pinned or not, or `removed` and not pinned:
+    // never taken by the rule; by the records, refused.
+    for (record, refusal) in [
+        (
+            Member {
+                removing: true,
+                ..coming.clone()
+            },
+            Refusal::NotInMembership,
+        ),
+        (
+            Member {
+                removing: true,
+                spki_sha256: String::new(),
+                ..coming.clone()
+            },
+            Refusal::KeyChanged,
+        ),
+        (
+            Member {
+                removed: true,
+                spki_sha256: String::new(),
+                ..coming.clone()
+            },
+            Refusal::KeyChanged,
+        ),
+    ] {
+        assert_eq!(
+            gate_of(vec![record.clone()], Default::default())
+                .admit(Some(&certs(&c, &c1)), Call::Append),
+            Err(refusal),
+            "{record:?}"
+        );
+    }
+    // A record of the named id that is another node's (no store writes one): not its own record,
+    // and the rule does not take it.
+    assert_eq!(
+        gate_of(
+            vec![Member {
+                node: n3.node.clone(),
+                ..coming.clone()
+            }],
+            Default::default()
+        )
+        .admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::NotMember)
+    );
+    // A record of its node under a higher id (a later membership: ids only go up), not pinned
+    // yet: not its record, and the rule does not take it.
+    assert_eq!(
+        gate_of(
+            vec![Member {
+                id: 7,
+                spki_sha256: String::new(),
+                ..coming.clone()
+            }],
+            Default::default()
+        )
+        .admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::KeyChanged)
+    );
+    // Two current records of its node, its own and a later one (which holds cannot be told): a
+    // later membership, not taken.
+    assert_eq!(
+        gate_of(
+            vec![
+                coming.clone(),
+                Member {
+                    id: 6,
+                    ..coming.clone()
+                },
+            ],
+            Default::default()
+        )
+        .admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::NotMember)
+    );
+    // A record that cannot be read, or has no address: not taken.
+    assert_eq!(
+        gate_of(vec![], crate::LeftOut { unreadable: true })
+            .admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::NotMember)
+    );
+    // Its node renewed since it was named: the old record removed (pinned with the named key),
+    // a new one (member 4, not in this replica's membership) pinned with another key. The named
+    // key is superseded and refused as removed; the new key is not taken by the rule, only by
+    // the records (where member 4 is not in the membership).
+    let old = Member {
+        removed: true,
+        ..b.leader.clone()
+    };
+    let renewed = Member {
+        id: 4,
+        spki_sha256: other_key.spki(),
+        ..b.leader.clone()
+    };
+    let gate = gate_of(vec![old.clone(), renewed.clone()], Default::default());
+    for call in [Call::Append, Call::Snapshot] {
+        assert_eq!(
+            gate.admit(Some(&certs(&c, &c1)), call),
+            Err(Refusal::Removed),
+            "{call:?}"
+        );
+        assert_eq!(
+            gate.admit(Some(&certs(&c, &other_key)), call),
+            Err(Refusal::NotInMembership),
+            "{call:?}"
+        );
+    }
+    // The new record not pinned yet: never the superseded key.
+    let gate = gate_of(
+        vec![
+            old.clone(),
+            Member {
+                spki_sha256: String::new(),
+                ..renewed
+            },
+        ],
+        Default::default(),
+    );
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::Removed)
+    );
+    // Its own record not pinned yet, and another record of its node, removed, pinned with the
+    // named key: the rule never takes a key pinned for a removed record.
+    let gate = gate_of(
+        vec![
+            Member {
+                id: 5,
+                ..old.clone()
+            },
+            Member {
+                spki_sha256: String::new(),
+                ..coming.clone()
+            },
+        ],
+        Default::default(),
+    );
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::Removed)
+    );
+    // NB1 case 2: its node a member before under a lower id (5, removed, its old key pinned), the
+    // leader named under a new id (9) with a new key, and no record of id 9 here yet: taken by the
+    // rule with its new key, its old key refused as removed; even the named key is refused as
+    // removed when it is pinned for a removed record of its node.
+    let earlier = Member {
+        id: 5,
+        ..old.clone()
+    };
+    let named_as = |id, spki_sha256: String| Bootstrap {
+        leader: Member {
+            id,
+            spki_sha256,
+            ..b.leader.clone()
+        },
+    };
+    let gate_named = |named: Bootstrap| {
+        Authority::new(
+            wired.store.clone(),
+            c.uid,
+            crate::members::StaticRoster::new(vec![earlier.clone()]),
+        )
+        .with_bootstrap(named)
+    };
+    let rejoined = gate_named(named_as(9, other_key.spki()));
+    for call in [Call::Append, Call::Snapshot] {
+        assert_eq!(
+            rejoined
+                .admit(Some(&certs(&c, &other_key)), call)
+                .unwrap()
+                .id,
+            9,
+            "{call:?}"
+        );
+        assert_eq!(
+            rejoined.admit(Some(&certs(&c, &c1)), call),
+            Err(Refusal::Removed),
+            "{call:?}"
+        );
+    }
+    assert_eq!(
+        rejoined.admit(Some(&certs(&c, &other_key)), Call::ReadIndex),
+        Err(Refusal::NotAllowed)
+    );
+    assert_eq!(
+        gate_named(named_as(9, c1.spki())).admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::Removed)
+    );
+    // Its only record here removed: refused as removed, before the rule.
+    let gate = gate_of(vec![old], Default::default());
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::Removed)
     );
     wired.store.shutdown().await.unwrap();
 

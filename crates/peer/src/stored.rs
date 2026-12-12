@@ -40,7 +40,7 @@
 //! [`MemberState::Removed`] record. A record without a pin, or whose pin cannot be read, is kept
 //! with no key ([`Member::spki_sha256`] empty), which no certificate's key matches: its member is
 //! refused every call as one that presents another key, never as a removed one. A record without an
-//! address (the first member made without one) and a record this version cannot read are left
+//! address (only an earlier release made one, Q159) and a record this version cannot read are left
 //! out: their member is refused everything, as one that has no record, until it has one that can
 //! be used. Left out, an unreadable record cannot make a removed member pass for a current one: the
 //! gate takes a member by its node's record that is not removed, and the record left out is either
@@ -53,7 +53,7 @@ use torngat_api::node::{MemberKind, MemberState};
 use torngat_members::recovery::{OldVoterState, RecoveryState};
 use torngat_store::{Store, StoreError};
 
-use crate::members::{Kind, Member, Roster};
+use crate::members::{Kind, LeftOut, Member, Roster};
 
 /// The member records as this replica applied them, kept up to date by a task, and read again on
 /// a miss ([`Roster::refresh`]).
@@ -106,6 +106,8 @@ impl Default for StoredRoster {
 struct Held {
     /// `None`: refuse everything.
     members: Option<Arc<Vec<Member>>>,
+    /// The records of the view `members` was read from that it leaves out.
+    left_out: Arc<LeftOut>,
     /// Whether the view `members` was read from lets former addresses be taken ([`formers`]).
     formers: bool,
     /// The applied index of the view the copy was read from: a read never replaces a copy read
@@ -133,6 +135,11 @@ impl Roster for StoredRoster {
     fn with_formers(&self) -> Option<Arc<Vec<Member>>> {
         let g = self.held.read().unwrap_or_else(PoisonError::into_inner);
         g.members.clone().filter(|_| g.formers)
+    }
+
+    fn members_with_left_out(&self) -> Option<(Arc<Vec<Member>>, Arc<LeftOut>)> {
+        let g = self.held.read().unwrap_or_else(PoisonError::into_inner);
+        Some((g.members.clone()?, g.left_out.clone()))
     }
 
     /// Reads the records again now, unless a refresh started less than `every` ago (by a
@@ -372,10 +379,11 @@ impl StoredRoster {
     /// ended.
     fn set_view(&self, rows: torngat_store::Rows, index: Option<u64>) {
         let formers = formers(&rows);
-        let members = members(rows);
+        let (members, left_out) = members(rows);
         let mut g = self.held.write().unwrap_or_else(PoisonError::into_inner);
         if !g.ended && index >= g.index {
             g.members = Some(Arc::new(members));
+            g.left_out = Arc::new(left_out);
             g.formers = formers;
             g.index = index;
         }
@@ -388,6 +396,7 @@ impl StoredRoster {
         let mut g = self.held.write().unwrap_or_else(PoisonError::into_inner);
         if !g.ended {
             g.members = members.map(Arc::new);
+            g.left_out = Arc::default();
             g.formers = false;
         }
     }
@@ -491,30 +500,52 @@ fn formers(rows: &torngat_store::Rows) -> bool {
     })
 }
 
-/// What the transport knows of the records in `rows`.
-fn members(rows: torngat_store::Rows) -> Vec<Member> {
+/// What the transport knows of the records in `rows`, and the records it leaves out.
+pub(crate) fn members(rows: torngat_store::Rows) -> (Vec<Member>, LeftOut) {
     let found = torngat_members::Members::from_rows(rows);
+    let mut left_out = LeftOut::default();
     for id in found.unreadable() {
+        left_out.unreadable = true;
         tracing::warn!(
             id,
             "a member record cannot be read: its member is refused every peer call"
         );
     }
-    found
+    let members = found
         .records()
         .filter_map(|(id, r)| {
+            let spki_sha256 = found.pin(id).unwrap_or_default().to_owned();
+            // A pin that does not decode reads as none for the records (no key matches it); the
+            // bootstrap rule takes it as a record it cannot read.
+            if found.pinned(id).is_err() {
+                left_out.unreadable = true;
+            }
+            // No record of this release lacks an address (`init` and `restore` require one,
+            // Q159): one that does is of an earlier release, and the bootstrap rule does not
+            // judge by it.
+            let Some(address) = r.address else {
+                left_out.unreadable = true;
+                tracing::warn!(
+                    id,
+                    "a member record has no peer address (an earlier release made it): its \
+                     member is refused every peer call, and a new member takes no named leader"
+                );
+                return None;
+            };
             Some(Member {
                 id,
                 node: r.node.clone(),
-                address: r.address?,
-                spki_sha256: found.pin(id).unwrap_or_default().to_owned(),
+                address,
+                spki_sha256,
                 kind: match r.kind {
                     MemberKind::Controller => Kind::Controller,
                     MemberKind::NonVoting => Kind::Standby,
                 },
                 removed: r.state == MemberState::Removed,
                 learns: matches!(r.state, MemberState::Learner | MemberState::Ready),
+                removing: r.state == MemberState::Removing,
             })
         })
-        .collect()
+        .collect();
+    (members, left_out)
 }

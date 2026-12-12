@@ -275,8 +275,11 @@ Every image, dev or release, is built so that no process on the node reads anoth
 agent keep another way, through the system manager, see `docs/SECURITY-NOTES.md` N10): Yama's ptrace scope 3 and the other settings of
 `usr/lib/sysctl.d/99-torngat-hardening.conf`, the same file in `/usr` and in the initrd (`check-usr.sh`
 checks both), so that it is set before the root is mounted and cannot be lowered after;
-`lockdown=confidentiality` on the signed command line (`check-lockdown.sh`); debugfs and tracefs not
-mounted (`sys-kernel-debug.mount` and `sys-kernel-tracing.mount` masked). The boot check waits for the
+`lockdown=confidentiality` on the signed command line, and no `apparmor=` or `apparmor.` option,
+`security=` or `lsm=` word, no `bootconfig` word and no `initcall_blacklist=` entry starting with
+`apparmor` or `aa_`, or `securityfs_init`, there, which could turn AppArmor off or change the LSM
+set or order (`check-lockdown.sh`); debugfs and tracefs not mounted (`sys-kernel-debug.mount` and
+`sys-kernel-tracing.mount` masked). The boot check waits for the
 first two and for no swap (`boot-check`). `check-usr.sh` also refuses a second line setting the ptrace
 scope (in `/usr` or the initrd), an initrd without `systemd-sysctl`, and debug or tracing mounts that are
 not masks. The node daemon runs as root bounded to four capabilities, in group `tss` only (the TPM's: its
@@ -310,7 +313,7 @@ The image boots with the platform installed but idle. On the first node:
 ```sh
 torngat-enroll-secure-boot    # see above; then reboot
 torngat-seal-root             # shows the recovery key
-torngatd init --name n1 --admin-key torngatk1-sha256:...   # creates the cluster; node key in the TPM
+torngatd init --name n1 --peer-address <its address> --admin-key torngatk1-sha256:...   # creates the cluster; node key in the TPM
 systemctl start torngatd
 ```
 

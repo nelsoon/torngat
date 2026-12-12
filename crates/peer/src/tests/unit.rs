@@ -123,6 +123,7 @@ fn member(id: NodeId, kind: Kind) -> Member {
         kind,
         removed: false,
         learns: false,
+        removing: false,
     }
 }
 
@@ -565,6 +566,54 @@ async fn a_read_index_answer_serves_the_request_it_answers_only() {
     store.shutdown().await.unwrap();
 }
 
+/// Q121: a read behind a read index on a replica that knows no leader fails at once, with
+/// `NoLeader`, also while the member's copy is fresh (the follower half of `Current`): a read of
+/// the current state is never served from a copy without a leader.
+#[tokio::test]
+async fn a_read_behind_a_read_index_fails_at_once_with_no_leader_known() {
+    use torngat_members::leader::{Current, Follow, ReadIndexError, ReadIndexed};
+    /// A read index that applies at once.
+    struct Applied;
+    impl ReadIndexed for Applied {
+        fn apply_read_index(
+            &self,
+            _deadline: tokio::time::Instant,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ReadIndexError>> + Send + '_>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    // Not initialized: it knows no leader.
+    let store = Store::open(
+        dir.path(),
+        1,
+        torngat_store::default_config(),
+        torngat_store::nonet::NoNetwork,
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.known_leader(), None);
+    let current = Current::with_bounds(
+        store.clone(),
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+    );
+    assert!(current.read_from(Arc::new(Applied)));
+    current.catch_up().await.unwrap();
+    assert_eq!(current.follow(), Follow::Fresh);
+    let read = crate::read::ReadIndexClient::new(
+        Arc::new(dialer(ClusterUid::from_bytes([1; 16]))),
+        store.clone(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let asked = tokio::time::Instant::now();
+    let e = read.read(deadline).await.unwrap_err();
+    assert!(matches!(e, crate::read::ReadError::NoLeader), "{e}");
+    assert!(asked.elapsed() < Duration::from_secs(1), "not at once");
+    store.shutdown().await.unwrap();
+}
+
 /// A handler reached without the gate (a server built without it) refuses.
 #[tokio::test]
 async fn a_handler_without_its_authorization_refuses() {
@@ -751,6 +800,78 @@ fn bootstrap_ends_for_good_once_its_addition_is_applied() {
     assert!(!ended.ends(false));
     assert!(ended.ends(true), "its addition applied: ended");
     assert!(ended.ends(false), "and it stays ended");
+    // Ended by its owner (`Wired::end_bootstrap`): for good as well.
+    let ended = crate::auth::BootstrapEnded::default();
+    ended.end();
+    assert!(ended.ends(false));
+}
+
+/// Q141 a. A pinned key that cannot be read is no pin for the records (no key matches it), and
+/// the bootstrap rule takes it as a record it cannot read; one that can be read is neither.
+#[test]
+fn a_pin_that_cannot_be_read_counts_as_unreadable() {
+    use torngat_api::node::{MemberKind, MemberState};
+    let record = torngat_members::Record {
+        node: torngat_api::Name::new("c1").unwrap(),
+        kind: MemberKind::Controller,
+        state: MemberState::Voter,
+        address: Some("127.0.0.1:7445".parse().unwrap()),
+        spki_sha256: "ab".repeat(32),
+        since: time::OffsetDateTime::UNIX_EPOCH,
+        keys_sent: None,
+    };
+    let rows = |pin: Vec<u8>| {
+        let v = |value| torngat_store::Versioned { revision: 1, value };
+        vec![
+            (
+                torngat_members::record_key(1).unwrap(),
+                v(torngat_members::encode(&record).unwrap()),
+            ),
+            (torngat_members::peerkeys::pin_key(1).unwrap(), v(pin)),
+        ]
+    };
+    let (members, left_out) = crate::stored::members(rows(b"junk".to_vec()));
+    assert_eq!(members[0].spki_sha256, "");
+    assert!(left_out.unreadable);
+    let pin = "cd".repeat(32);
+    let (members, left_out) =
+        crate::stored::members(rows(torngat_members::peerkeys::encode_pin(&pin).unwrap()));
+    assert_eq!(members[0].spki_sha256, pin);
+    assert!(!left_out.unreadable);
+}
+
+/// Q132 a. The addition counts as applied when the effective or the committed membership names
+/// this replica (2) and its entry is applied: a later change appended and not applied yet (here
+/// its removal) does not hide it.
+#[test]
+fn an_addition_applied_is_seen_under_a_later_change_not_applied() {
+    let config = |learners: Vec<u64>, index| {
+        std::sync::Arc::new(openraft::StoredMembership::new(
+            Some(log_id(1, 1, index)),
+            openraft::alias::MembershipOf::<TypeConfig>::new_with_defaults(
+                vec![[1u64].into()],
+                learners,
+            ),
+        ))
+    };
+    let mut m = openraft::RaftMetrics::<TypeConfig>::new_initial(2);
+    // Added at 5 (committed), removed at 9 (effective, not applied).
+    m.committed_membership_config = config(vec![2], 5);
+    m.membership_config = config(vec![], 9);
+    m.last_applied = Some(log_id(1, 1, 4));
+    assert!(!crate::wired::applied_own_addition(&m), "5 not applied");
+    m.last_applied = Some(log_id(1, 1, 5));
+    assert!(crate::wired::applied_own_addition(&m), "5 applied");
+    // The effective membership alone names it.
+    m.committed_membership_config = config(vec![], 3);
+    m.membership_config = config(vec![2], 5);
+    assert!(crate::wired::applied_own_addition(&m));
+    m.last_applied = Some(log_id(1, 1, 4));
+    assert!(!crate::wired::applied_own_addition(&m));
+    // Neither names it.
+    m.membership_config = config(vec![], 5);
+    m.last_applied = Some(log_id(1, 1, 9));
+    assert!(!crate::wired::applied_own_addition(&m));
 }
 
 /// The limiter's map is bounded: past its keys, a new key whose cause has many shares one key of

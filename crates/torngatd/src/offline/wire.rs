@@ -96,8 +96,7 @@ pub(crate) struct Init {
     pub tpm_required: bool,
     pub boot_policy: torngat_pki::BootPolicy,
     pub roles: std::collections::BTreeSet<torngat_api::node::Role>,
-    #[serde(default)]
-    pub peer_address: Option<SocketAddr>,
+    pub peer_address: SocketAddr,
     /// The record of the join token the node half made and keeps (a hash of its secret).
     pub join_token: torngat_pki::JoinTokenRecord,
     // Not here: the `--tpm-ca` certificates, which follow `start` in [`BLOB`] frames (they can be

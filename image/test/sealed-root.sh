@@ -37,7 +37,9 @@ expect_up "first boot"
 [ "$(guest "stat -c %a / /etc /mnt /var/lib/torngat-seal" | xargs)" = "755 755 755 700" ] || fail "directory modes"
 [ "$(slots)" = "password tpm2" ] || fail "provisional slots: $(slots)"
 no_failed_units
-if guest torngatd init --name n1 >"$work/out" 2>&1; then fail "init on an unsealed root"; fi
+fp=$(admin_key "$work/admin.pem") || fail "making the administrator's key"
+# Every argument init requires given, so that the refusal is the unsealed root's.
+if guest torngatd init --name n1 --peer-address "$peer_address" --admin-key "$fp" >"$work/out" 2>&1; then fail "init on an unsealed root"; fi
 grep -q 'not sealed' "$work/out" || { cat "$work/out" >&2; fail "unexpected init refusal"; }
 if guest torngat-seal-root >"$work/out" 2>&1; then fail "sealed without Secure Boot"; fi
 grep -q 'Secure Boot is not on' "$work/out" || { cat "$work/out" >&2; fail "unexpected seal refusal"; }
@@ -63,7 +65,7 @@ recovery=$(grep -oE '[a-z]{8}(-[a-z]{8}){7}' <<<"$recovery") || fail "no recover
 if guest test -e "$prov"; then fail "the provisional key is still there"; fi
 if guest torngat-seal-root >"$work/out" 2>&1; then fail "sealed twice"; fi
 guest "echo 'tmpfs /probe tmpfs x-initrd.mount,nofail 0 0' >>/etc/fstab" || fail "fstab"
-guest torngatd init --name n1 >"$work/init.log" 2>&1 || { tail -5 "$work/init.log" >&2; fail "init after sealing"; }
+guest torngatd init --name n1 --peer-address "$peer_address" --admin-key "$fp" >"$work/init.log" 2>&1 || { tail -5 "$work/init.log" >&2; fail "init after sealing"; }
 echo "ok: sealed, node set up"
 
 shut_down

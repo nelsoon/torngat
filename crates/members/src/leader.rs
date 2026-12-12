@@ -44,7 +44,7 @@ pub enum Leading {
 pub struct Known {
     pub id: NodeId,
     /// Its node; `None` when this replica has no current record of that id with an address (not
-    /// applied yet, or a member made without a peer address).
+    /// applied yet, or a member of an earlier release made without a peer address).
     pub node: Option<Name>,
     /// Its control endpoint, which nodes dial; `None` as `node`.
     pub control: Option<SocketAddr>,
@@ -202,6 +202,32 @@ pub enum Follow {
     Behind,
     /// None for `grace`, or never: what it holds from the leader (a stream, 7d) ends.
     Lost,
+}
+
+/// What a caller of [`Follow::under`] accepts from this member's copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wants {
+    /// A slightly-old answer: the copy as it is while fresh, a leader known or not (a semi-stale
+    /// read, and the API gate's key check on a route built for one).
+    SlightlyOld,
+    /// The current state: a fresh copy only while this replica knows a leader (the API gate's
+    /// key check on every other route; 7d's streams).
+    Current,
+}
+
+impl Follow {
+    /// This state of the copy ([`Current::follow`]) as it serves a caller that `wants`, while this
+    /// replica sees `leading` (Q121, owner 2026-12-12): a replica that knows no leader
+    /// ([`Leading::Nobody`], as in an election) serves nothing current from its copy, however
+    /// fresh, so [`Follow::Fresh`] is [`Follow::Behind`] there for [`Wants::Current`]; anything
+    /// else is as it is. Pure. Callers: the API gate (what the route accepts), 7d's streams
+    /// ([`Wants::Current`]).
+    pub fn under(self, leading: &Leading, wants: Wants) -> Follow {
+        match (self, leading, wants) {
+            (Follow::Fresh, Leading::Nobody, Wants::Current) => Follow::Behind,
+            _ => self,
+        }
+    }
 }
 
 /// How often [`follow_leader`] asks the leader for a read index.
@@ -585,6 +611,44 @@ mod tests {
         current.record(old, &Ok(()));
         assert_eq!(current.lead(), Lead::Serving, "still the newer start");
         store.shutdown().await.unwrap();
+    }
+
+    /// Q121: every state of the copy, every leading state (another leader with and without its
+    /// API address) and both wants: only a fresh copy, no leader known and the current state
+    /// wanted changes (to behind); everything else is served as it is.
+    #[test]
+    fn a_member_that_knows_no_leader_serves_nothing_current_from_its_copy() {
+        let other = |api: Option<SocketAddr>| {
+            Leading::Other(Known {
+                id: 2,
+                node: None,
+                control: None,
+                api,
+                join: None,
+            })
+        };
+        let api: SocketAddr = "192.0.2.7:8443".parse().unwrap();
+        let mut cases = 0;
+        for follow in [Follow::Fresh, Follow::Behind, Follow::Lost] {
+            for leading in [Leading::Me, Leading::Nobody, other(None), other(Some(api))] {
+                for wants in [Wants::SlightlyOld, Wants::Current] {
+                    cases += 1;
+                    let want = if (follow, &leading, wants)
+                        == (Follow::Fresh, &Leading::Nobody, Wants::Current)
+                    {
+                        Follow::Behind
+                    } else {
+                        follow
+                    };
+                    assert_eq!(
+                        follow.under(&leading, wants),
+                        want,
+                        "{follow:?} {leading:?} {wants:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(cases, 24);
     }
 
     /// A store of one replica that knows no leader (not initialized): a member that does not lead.

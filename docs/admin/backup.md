@@ -128,8 +128,9 @@ The cluster is then as it was at the backup:
   the backup ends (`removed`), and the restored controller becomes a new member, under a number no member of the
   backup had; it is the store's only voter and the cluster's first controller. It keeps the peer address its node had
   in the backup, unless you give `torngatd restore --peer-address <ip>[:<port>]` (a machine with another address),
-  which also becomes the node's own `spec.peer_address`; restore prints which address it has. A node that had none
-  gets none unless you give one; set it once later otherwise.
+  which also becomes the node's own `spec.peer_address`; restore prints which address it has. When the backup has
+  none for the node (it was not a member then, or the backup was made before memberships existed), `--peer-address`
+  is required: without it the restore is refused before anything is written.
 - Standby controllers of then: you choose which ones the restored cluster keeps, by name, with
   `--keep-standby <node>` (once per standby). A standby removed since the backup was made is then not let back in by
   the restore. Restore prints every standby the backup has, kept or not. Before it writes anything, it refuses a name
@@ -153,8 +154,9 @@ The cluster is then as it was at the backup:
   systemctl start torngatd
   ```
 
-  The restored controller makes a kept one a member only once its node reports that it holds no membership, so
-  only after this reset; it then joins the restored cluster and receives a whole new copy. Every membership of the
+  The restored controller makes a kept one a member only once its node reports that it holds no membership, in a
+  report sent to the restored controller (the restore drops what the backup holds of the nodes' reports: a node may
+  have joined the old cluster since the backup), so only after this reset; it then joins the restored cluster and receives a whole new copy. Every membership of the
   backup is recorded as over at the restore: none of them waits for its node in the restored cluster. A kept
   standby that does not pass those checks gets no new membership until it does: the controller's log says why (`a node holds the role
   standby-controller but cannot become a member now`); fix the cause, or take its role away. Memberships that were

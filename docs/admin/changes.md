@@ -26,6 +26,44 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A controller's peer address is required (breaking)
+
+- `torngatd init` requires `--peer-address`: the first controller always has a peer address, fixed from then on.
+  Before, it could be left out and set once later through the API; that step is gone (`torngat node set-roles
+  --peer-address` now corrects only a membership that is `adding`).
+- `torngatd restore` is refused, before anything is written, when neither `--peer-address` nor the backup gives the
+  restored controller a peer address (a node that was not a member in the backup, or a backup made before
+  memberships existed). With an address in the backup, it is kept as before.
+- A cluster whose first controller was set up without a peer address by an earlier version is not converted: set it
+  up again, as for any change before the first release.
+- A standby whose membership was made under the previous version and that stays stuck (it does not catch up with
+  the controllers' store) is made a member again with `torngat member renew <node>`.
+
+## After a force or a forget, the node reports again first
+
+- After `torngat member forget` or `torngat node force-remove`, a node is given a member role again only on a report
+  of its membership the controller received after that command: one received before may come from before the node
+  joined. A node that stays connected does not report again by itself while nothing changes on it: restart
+  `torngatd` on it (`systemctl restart torngatd`), or wait for it to connect again (for example to a new leading
+  controller). Until then `torngat node set-roles` says "... was stored ..., not after the wait for member N was
+  ended". See [Troubleshooting](troubleshooting.md).
+- The controller keeps when it received each node's report: `status.membership_time`, set by the controller, never by
+  the node. Nodes need no update. Reports received by a controller of an earlier release have no time, and count as
+  received before any force or forget.
+- `torngat member forget` and `torngat node force-remove` are refused while the node's last report was stamped more
+  than 5 minutes ahead of the clock of the controller you ask (the controllers' clocks disagree): correct that clock,
+  restart `torngatd` on the node, then run the command again; for a node that cannot report (it is off), run it again
+  with `--drop-report-time` (API: `"drop_report_time": true`), which clears that time first (only a time more than
+  5 minutes ahead; if the command is still refused after that, or fails, the time stays cleared: the node is made a
+  member only once it has reported again, and running the command again works). Or wait until the
+  controller's clock is within 5 minutes of the time the error shows. A controller of an earlier release refuses the
+  new field. See [Troubleshooting](troubleshooting.md).
+- During the update of the controllers, a controller of the earlier release that records a node's status drops that
+  time: after a force or a forget, that node is refused a member role the same way until it reports again to an
+  updated controller.
+- After a [restore](backup.md#restore), the nodes' reports from the backup are dropped: a node is given a member role
+  only once it has reported again to the restored controller (it does when it connects).
+
 ## Etags are opaque tokens
 
 - An etag is now a token the API makes (in quotes, for example `"AREREREREREREREREREREREAAAAAAAAABw"`), no longer a
@@ -91,6 +129,10 @@ Going back to the previous release is a plain update back: it ignores the number
   every request `503` with `Retry-After`, `torngat version`, the redirect to the leader and a request without a key
   included: its copy may be behind, so it no longer checks your key against it. The client tries its next address. These answers do not
   count towards the limit of refused requests.
+- During an election, a controller or standby that knows no leader answers every request `503` with `Retry-After`
+  at once, `torngat version` and a request without a valid key included, where it answered the version or `401`
+  for up to 3 s: it checks no key while no leader is known. The client tries its next address; these answers do
+  not count towards the limit of refused requests.
 - Any request may carry `consistency=leader` in its query, to be answered by the leader, current. Any other value of
   `consistency`, an empty one or the parameter twice is refused `400` once your key is checked. A controller of the
   previous version ignores the parameter (and answers every read from the leader anyway).
@@ -546,7 +588,7 @@ becomes a member of the controllers' store, shown in `status.member`, and holds 
 controller's; taking the role away removes the member and its copy. Members speak to each other on port 7445 (allow it
 between their peer addresses). `torngatd init` records its node as the first member, at the address given with
 `--peer-address`; without it, set it once later (`torngat node set-roles <first node> <its roles> --peer-address
-<ip>`) before adding members. A standby's address is by default the node's address as the controller sees its
+<ip>`) before adding members (gone: see [A controller's peer address is required](#a-controllers-peer-address-is-required-breaking)). A standby's address is by default the node's address as the controller sees its
 connection; behind address translation or a proxy give the node's own address, since a member listens on it. It can
 be corrected while the membership is `adding`. A node that becomes a standby, or stops being one, restarts `torngatd`
 once (its instances keep running).
@@ -564,14 +606,15 @@ once (its instances keep running).
 - `torngatd restore` brings back the memberships of the backup, with the restored controller as member 1 for its new
   identity (at `--peer-address` if given); the standbys' memberships end, and only the nodes named with
   `--keep-standby` keep the role (the restored controller makes them members again); a backup made before
-  memberships existed gets member 1 without a peer address, unless given (see [Restore](backup.md#restore)).
+  memberships existed gets member 1 without a peer address, unless given (see [Restore](backup.md#restore))
+  (gone: see [A controller's peer address is required](#a-controllers-peer-address-is-required-breaking)).
 - **Before updating to this version** a cluster that was restored from a backup by an earlier version: that restore
   left the role `standby-controller` on the old standbys while it ended their memberships, and this version makes
   every node that holds the role a member again by itself. First take the role away from every node that holds it and
   has no membership, or one that is `removing` (`torngat node list`, and `status.member` in
   `torngat node get <node>`).
 - A controller membership being removed (`removing`) that has no peer address keeps new members from being added until
-  a later version finishes its removal.
+  a later version finishes its removal (gone: see [A controller's peer address is required](#a-controllers-peer-address-is-required-breaking)).
 - A backup taken by this version and restored by the previous one: member 1 keeps the dead controller's key (the
   previous version does not rewrite it), and once rolled forward to this version it fails closed (no member
   certificate for the restored node): restore it again with this version.

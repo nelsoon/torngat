@@ -43,6 +43,9 @@ pub struct Member {
     /// (#144 8c, Q69 b: a member asks the leader for its API certificate only once its own record
     /// says so, as the leader issues one only then).
     pub learns: bool,
+    /// Its record is `removing`: on its way out (the bootstrap rule never takes a named leader
+    /// by such a record, Q141 a).
+    pub removing: bool,
 }
 
 /// This replica's records of the members, removed ones included.
@@ -72,6 +75,23 @@ pub trait Roster: Send + Sync + std::fmt::Debug + 'static {
     fn with_formers(&self) -> Option<Arc<Vec<Member>>> {
         None
     }
+
+    /// [`Roster::members`] and what the roster left out of them, of one view (`None` as for
+    /// [`Roster::members`]). By default nothing is left out.
+    fn members_with_left_out(&self) -> Option<(Arc<Vec<Member>>, Arc<LeftOut>)> {
+        self.members().map(|m| (m, Arc::default()))
+    }
+}
+
+/// What a roster leaves out of its members (none of it is ever taken by the records): a record
+/// or a pin that cannot be read, and a record without an address. What the bootstrap rule needs
+/// to judge a named leader by its own id (Q141 a).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// A record, or a pinned key, could not be read, or a record has no address (none of this
+    /// release lacks one: `init` and `restore` require it, Q159): whose it is, or what it says,
+    /// cannot be told.
+    pub unreadable: bool,
 }
 
 /// Lookups in a set of records.
@@ -136,12 +156,19 @@ pub(crate) fn same_ip(a: IpAddr, b: IpAddr) -> bool {
 #[derive(Debug, Default)]
 pub struct StaticRoster {
     members: RwLock<Arc<Vec<Member>>>,
+    left_out: Arc<LeftOut>,
 }
 
 impl StaticRoster {
     pub fn new(members: Vec<Member>) -> Arc<Self> {
+        Self::with_left_out(members, LeftOut::default())
+    }
+
+    /// Records, and records left out of them (as a stored roster leaves some out).
+    pub fn with_left_out(members: Vec<Member>, left_out: LeftOut) -> Arc<Self> {
         Arc::new(Self {
             members: RwLock::new(Arc::new(members)),
+            left_out: Arc::new(left_out),
         })
     }
 
@@ -167,5 +194,9 @@ impl Roster for StaticRoster {
     /// Records held in memory hold no recovery: former addresses may be taken.
     fn with_formers(&self) -> Option<Arc<Vec<Member>>> {
         self.members()
+    }
+
+    fn members_with_left_out(&self) -> Option<(Arc<Vec<Member>>, Arc<LeftOut>)> {
+        Some((self.members()?, self.left_out.clone()))
     }
 }

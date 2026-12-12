@@ -282,7 +282,11 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   closely (`Current::catch_up`: a read index of the leader asked less than 3 s ago and applied,
   or one asked now, each request answered within 3 s); a member that cannot catch up (cut off
   from the leader, no leader known) answers every request `503` with `Retry-After: 1`, the version
-  and callers without a certificate included, and counts no refusal. Then it checks the caller's
+  and callers without a certificate included, and counts no refusal. A member that knows no
+  leader answers so at once, however fresh its copy, on every route that does not accept a
+  slightly-old read: every route in this version (Q121; the gate follows the route's read rule,
+  `Route::copy_read` and `routes::wants_on`, through `Follow::under` in
+  `crates/members/src/leader.rs`, which 7d's streams will use). Then it checks the caller's
   key against its own copy of the keys (`KeyCache::held_here`, `Store::local_get`, refusals from
   a copy read at most 1 s ago) only for a request it sends on or the version
   (`auth::key_check`; anything else served off the leader needs the current check), refuses any
@@ -438,7 +442,14 @@ of the model from day one.
   (`torngat_members::admit::gate`, in the grant's checks for a new member and again in `create`)
   makes no new member for a node while a removed record of it has no mark, or while the node
   does not report holding nothing (no report, held, clearing, a part this release does not
-  know); a renewal's pre-check and a standby made a controller under its id are not gated. A node
+  know); once an administrator ended a wait of the node (`forced`, `forgotten`), only a report
+  stored after the latest such mark is believed (`status.membership_time`, #240 Q116 b, Q118 b);
+  a renewal's pre-check and a standby made a controller under its id are not gated. Force and
+  forget date their mark just after the node's stored report if the leader's clock is behind it
+  (Q119 c), and are refused while that report is stamped more than 5 minutes ahead of the
+  leader's clock (Q127 b), unless the administrator asks for that time to be cleared first
+  (`drop_report_time`, Q140 c: only a time that far ahead is cleared; the node is then refused
+  until it reports again, also when a later refusal or a failed mark follows the clear). A node
   is not deleted while a removal of its member role is not over. The API computes, at each read,
   `status.role_removals` (the removals not over: state, since, limit, what the node reports,
   what its machine may still hold) and lists the removed records whose removal is not over in
@@ -447,15 +458,15 @@ of the model from day one.
   (RR-4, `crates/apiserver/src/removals.rs`): `:forget` on a member, `:forceRemoveRole` on a node, one removed record
   per call, which writes its mark (`forgotten`, `forced`, with the proved client key's fingerprint,
   `torngat_members::cleared::end_wait`) and nothing else: nothing reaches the node. `torngatd init` records its node as member 1, a controller voter, at the peer address
-  given with `--peer-address` (without one, no other member can be added until it is set, once,
-  through the API), and records it as the first controller (`platform/raft/first`, versioned: the
+  given with `--peer-address` (required: a controller without one could get no other member), and
+  records it as the first controller (`platform/raft/first`, versioned: the
   first controller is read there, never inferred from id 1; since nodes follow the leader nothing
   decides from it). `torngatd restore`
   (`crates/torngatd/src/backup.rs`) keeps the backup's records, ends every current one, of any node
   and any kind, voters included (`removed`, or left `removing`), and makes the restored node a new
   member under an id above every id of the backup: the only voter, the first controller, for its
   key (at `--peer-address` if given, also as the node's `spec.peer_address`, else at the address
-  its node had). It runs on an empty state directory or in place on a stopped node of the backup's
+  its node had; refused before anything is written when neither gives one). It runs on an empty state directory or in place on a stopped node of the backup's
   cluster (same CA; not a file key where TPMs are required), which keeps its name, key and
   volumes (`--admin-key` is required either way: the restored store holds that key alone, never
   the backup's keys; every record of the backup without a cleared mark gets one, `restore`);
@@ -590,7 +601,7 @@ of the model from day one.
   change of them, so a change of kind or a removal counts there only once this replica has applied
   it. In `torngatd` (`crates/torngatd/src/member.rs`, `torngat_peer::Wired`) a member opens its
   store with this transport as its Raft network and its own records as the dialer's and the
-  listener's member list, and listens on its recorded peer address (the controller's once it has one). Its
+  listener's member list, and listens on its recorded peer address. Its
   peer certificate is its member key's (`member/peer-<id>.key`, one per member id, removed with the member directory by every wipe and by `member reset`): a
   controller (the first, or a voter) signs its own with the CA it holds, a member that does not vote asks the
   controller for its first one (`IssueMemberCertificates`); both renew it after two thirds of its life, the one
@@ -730,8 +741,12 @@ One executable, two programs:
   own run (`agent_side::Clearing`): `held`, `cleared` only after a wipe begun under the mark exited
   0, else `clearing` with the reason its exit status gives, `pending` before one ended, or
   `no_wipe` without the controller's user; the agent's status loop sends a change at once. The
-  controller stores the report with the node, validated; the leader's removal pass and the member
-  gate read it from there (RR-3, above).
+  controller stores the report with the node, validated, with the time the registration that
+  carried it arrived (`status.membership_time`: the leader's clock, set by the server, never by
+  the agent; kept while the same report comes again, unless a `forced` or `forgotten` mark of
+  the node is at or after it, or it is ahead of the leader's clock); the leader's removal pass
+  and the member gate read it from there (RR-3, above). A restore drops every report and its
+  time: a node reports again to the restored controller before it can be made a member.
 - Where S1-7 stands (S1-7a and S1-7b, `crates/torngatd/src/offline.rs`): `init`, `restore`,
   `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` run in two halves. The node half, the
   process the operator starts as root, holds the node's directory, `node.json` and the terminal,

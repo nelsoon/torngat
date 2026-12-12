@@ -91,7 +91,12 @@ pub enum Grant {
 ///   nothing and refuses;
 /// - **(b)** the node reports its membership (`status.membership`), holding nothing and clearing
 ///   nothing, with no part this release does not know. A report that holds nothing is never read
-///   as clearing a record: only a mark does that (half a).
+///   as clearing a record: only a mark does that (half a). Once an administrator ended the wait
+///   for a removed record of the node (a mark `forced` or `forgotten`), only a report the
+///   controller stored after the latest such mark (`status.membership_time`) is believed: an
+///   earlier one may come from before the node joined (owner's decisions Q116 b, Q118 b; a mark
+///   `never_joined` asks for none, as its record never had a peer key, and a restore drops the
+///   backup's reports instead, Q120 b).
 ///
 /// Half (a) is checked again by [`crate::create`] in the view it creates from. Half (b) is not (the
 /// node's report is not in that view): a report goes from holding nothing to `held` only by a join,
@@ -105,11 +110,13 @@ pub fn gate(node: &Node, members: &Members) -> Result<(), Refusal> {
         )));
     }
     let report = node.status.membership.as_ref();
-    let waiting = members.uncleared(name).map_err(|e| {
+    // A mark that cannot be read.
+    let undecided = |e: crate::MemberError| {
         Refusal::Precondition(format!(
             "{e}: nothing is decided from it, so node {name} is not made a member"
         ))
-    })?;
+    };
+    let waiting = members.uncleared(name).map_err(undecided)?;
     if let Some((id, r)) = waiting.first() {
         return Err(Refusal::Precondition(format!(
             "node {name} was member {id} of the store, removed since {since}, and has not \
@@ -124,7 +131,8 @@ pub fn gate(node: &Node, members: &Members) -> Result<(), Refusal> {
     let Some(report) = report else {
         return Err(Refusal::Precondition(format!(
             "node {name} does not report its membership of the store (a release that does not, \
-             or a node.json it cannot read: see its log): update it first"
+             a node.json it cannot read: see its log, or no report since a restore): update it, \
+             repair its node.json, or, after a restore, let it connect to the controller"
         )));
     };
     if report.has_unknown_parts() {
@@ -148,15 +156,31 @@ pub fn gate(node: &Node, members: &Members) -> Result<(), Refusal> {
             c.id, c.cluster_uid, c.reason
         )));
     }
+    if let Some((id, mark)) = members.ended_by_administrator(name).map_err(undecided)?
+        && node.status.membership_time.is_none_or(|t| t <= mark.time)
+    {
+        let stored = node.status.membership_time.map_or_else(
+            || "without a time (by an earlier release)".to_owned(),
+            |t| format!("at {}", crate::cleared::rfc3339(t)),
+        );
+        return Err(Refusal::Precondition(format!(
+            "node {name}'s report that it holds nothing was stored {stored}, not after the wait \
+             for member {id} was ended ({how} at {at}): a report from before then may come from \
+             before the node joined, so it is not believed; the node reports again when it next \
+             registers with the controller (`systemctl restart torngatd` on the node)",
+            how = mark.how.token(),
+            at = crate::cleared::rfc3339(mark.time),
+        )));
+    }
     Ok(())
 }
 
 /// What `node` (with the spec it has, or would have) becomes a new member with: its peer address
-/// and its recorded key (its identity's). Refused for a store without the id counter, while a
-/// controller member has no peer address, and for a node not active, not enrolled, enrolled with
-/// a file key while TPMs are required, without a peer address, or whose roles make no member. For
-/// a controller, also when its key is not held in a TPM (whatever the cluster's TPM setting), and
-/// while the cluster's boot setting accepts nothing in its `boot` or `db` list. For a new member
+/// and its recorded key (its identity's). Refused for a store without the id counter, and for a
+/// node not active, not enrolled, enrolled with a file key while TPMs are required, without a
+/// peer address, or whose roles make no member. For a controller, also when its key is not held
+/// in a TPM (whatever the cluster's TPM setting), and while the cluster's boot setting accepts
+/// nothing in its `boot` or `db` list. For a new member
 /// record ([`Grant::NewMember`]), also by the member gate ([`gate`]), after every other check.
 pub async fn admissible(
     store: &Store,
@@ -166,17 +190,6 @@ pub async fn admissible(
 ) -> Result<NewMember, Refusal> {
     let name = &node.metadata.name;
     members.counter()?;
-    // A member that the others cannot reach: nothing could join it.
-    if let Some((id, _)) = members
-        .records()
-        .find(|(_, r)| r.is_current() && r.kind == MemberKind::Controller && r.address.is_none())
-    {
-        return Err(Refusal::Precondition(format!(
-            "member {id} of the store, a controller, has no peer address: no other member can be \
-             added until it has one (set it once on its node: `torngat node set-roles <node> \
-             <its roles> --peer-address <ip>`)"
-        )));
-    }
     if node.status.phase != NodePhase::Active {
         return Err(Refusal::Precondition(format!(
             "node {name} is not active: only an active node can become a member of the store"

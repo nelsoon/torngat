@@ -102,7 +102,7 @@ torngat node set-roles n2 compute,standby-controller [--peer-address 10.0.0.2[:7
 torngat node set-roles n3 compute,controller [--peer-address 10.0.0.3[:7445]]
 torngat node set-host-version n2 2026.2.0   # none clears it
 torngat node removals [n2] [--ended]
-torngat node force-remove n2 standby-controller [--confirm n2]   # or controller
+torngat node force-remove n2 standby-controller [--confirm n2] [--drop-report-time]   # or controller
 ```
 
 `node get` (or `node show`) prints the node's record as JSON. Its `status.controller_refusal`, when there, says why
@@ -149,7 +149,8 @@ its machine may still hold, until the node reports that membership cleared (`sin
 `node force-remove <node> <role>` stops the cluster's wait for the node to clear a `controller` or
 `standby-controller` membership that was taken away (see
 [End a removal's wait from the controller](nodes.md#end-a-removals-wait-from-the-controller)): it does exactly what
-`member forget` does (below), for that role only. `compute` has no removal to force in this release.
+`member forget` does (below), for that role only, `--drop-report-time` included. `compute` has no removal to force
+in this release.
 
 ## Administrator keys
 
@@ -227,7 +228,7 @@ torngat member list
 torngat member list -o json
 torngat member list --removed
 torngat member renew n2
-torngat member forget n2 [--confirm n2]
+torngat member forget n2 [--confirm n2] [--drop-report-time]
 ```
 
 `member list` shows every member of the controllers' store that is not removed, then each removed one whose removal
@@ -255,6 +256,14 @@ report its membership (`runs a release that does not report its membership: upda
 than the controllers (`update the controllers first`), since it could not be made a member again.
 
 `member list --removed` lists the memberships whose removal ended, as `node removals --ended` does.
+
+`--drop-report-time` is for one case only: the command was refused because the node's last report "is stamped ...,
+more than 5 minutes ahead of this controller's clock" (a controller's clock was wrong when it received that report),
+and the node cannot report again (it is off). Correct the clock first. The flag clears that time, then ends the wait;
+the node is made a member again only once it has reported again. If the command is still refused after the clear, or
+fails, the time stays cleared, with the same effect; run the command again. A time not more than 5 minutes ahead is
+kept: the flag then changes nothing. The API refuses it with `compute` in a `forceRemoveRole` body. Without the flag, wait until the controller's clock
+is within 5 minutes of the time the error shows, or restart `torngatd` on the node so that it reports again.
 
 `member forget <node>` stops the cluster's wait for a node whose `controller` or `standby-controller` role was taken
 away and that never reported that membership cleared (see
@@ -433,7 +442,8 @@ torngat -o json version    # {"client": {...}, "server": {...} or null}
 `torngat version` works without a key file and when the server cannot be reached: it then prints the client's version
 only, with a note on standard error (and `"server": null` with `-o json`). With several addresses, the server's
 version is that of the first controller that answers (every controller answers it itself, without sending the client
-to the leader, unless it cannot reach the leader: it then answers `503` and the client tries the next address): give one address to see the version of a given controller. The server's version comes from
+to the leader, unless it cannot reach the leader or knows no leader, as during an election: it then answers `503`
+and the client tries the next address): give one address to see the version of a given controller. The server's version comes from
 `GET /v1/version` (`{"version": "...", "name": "..."}`), which needs an administrator's key like every other route: to
 see the server's version, `torngat version` needs a key file (`--key-file`, or the default one) that the cluster
 takes.

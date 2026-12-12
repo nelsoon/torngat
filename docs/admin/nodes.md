@@ -9,14 +9,8 @@ instances at once. `--roles controller` (or any comma-separated list of the [rol
 otherwise.
 
 `torngatd init --peer-address <ip>[:<port>]` (port 7445 by default) records where the cluster's other controllers
-will reach this one. Without it, no [standby controller](#standby-controllers) or other controller can be added until
-you set it once, later (`init` says so when it ends):
-
-```sh
-torngat node set-roles n1 controller,compute --peer-address 10.0.0.1   # the first node's roles, kept
-```
-
-Once set, it cannot change.
+will reach this one, [standby controllers](#standby-controllers) included. It is required, and cannot be changed
+later: give one of this machine's own addresses that the other controllers can reach.
 
 ## Names
 
@@ -266,8 +260,7 @@ Its files are in `/var/lib/torngat-controller`; the agent never opens them.
 
 The controllers keep the cluster's state in a store that their members copy. `torngatd init` makes the first node
 its first member: a controller, member 1, at the address given with `--peer-address`. `torngat node get <first
-node>` shows it in `status.member`; without an `address` there, no other member can be added until you set it, once
-(see above). The role `standby-controller` makes another node a member that never votes nor leads:
+node>` shows it in `status.member`, with its `address`. The role `standby-controller` makes another node a member that never votes nor leads:
 
 ```sh
 torngat node set-roles n2 compute,standby-controller                       # address: see below
@@ -439,13 +432,23 @@ CA's key and the platform key are not revoked: anyone who holds that machine's d
 
 - the node can be [removed](#remove-a-node), and its removal is listed by `torngat node removals --ended`, with what
   its machine may still hold, until the node reports that membership cleared;
-- the node can be given a member role again only once it reports that it holds no membership: run
-  [`torngatd member reset`](#clear-a-standbys-copy) on it first, or wipe it and join it again.
+- the node can be given a member role again only once it reports that it holds no membership, in a report the
+  controller received after the forget or the force (an earlier one may come from before the node joined): run
+  [`torngatd member reset`](#clear-a-standbys-copy) on it first, or wipe it and join it again. A node that already
+  holds nothing and stays connected does not report again by itself while nothing changes on it: run
+  `systemctl restart torngatd` on it, or wait until it connects again (for example to a new leading controller).
 
 It is refused while the controller still takes the member out of the store's group (`requested`: wait for it; a
 controller whose removal waits for a majority of the voters that answer needs
 [a recovery](backup.md#a-cluster-that-lost-most-of-its-controllers)), while the node holds a current membership (it
-waits until that one ends), and when nothing waits. `compute` has no removal to force in this release.
+waits until that one ends), when nothing waits, and while the node's last report of its membership was stamped
+more than 5 minutes ahead of the clock of the controller you ask (`status.membership_time` in `torngat node get`):
+the controllers' clocks disagree. Correct the clock of the controller that is wrong (see that it runs NTP), then
+either restart `torngatd` on the node so that it reports again and run the command again, or, for a node that cannot
+report (it is off), run the command again with `--drop-report-time`, which clears that time first: the node is then
+made a member again only once it has reported again (also if the command is still refused after the clear, or fails:
+run it again). The flag clears only a time more than 5 minutes ahead; otherwise it changes nothing. Waiting until the controller's clock is within 5 minutes of the
+time the error shows works too. `compute` has no removal to force in this release.
 
 ### Give a standby a fresh copy
 
@@ -554,9 +557,7 @@ Giving the role is refused, and nothing changes, for a node that:
   (loopback, link-local, broadcast, the unspecified address);
 - also has the role `controller`, or is a voter (the first controller: member 1, or a restored controller's new number);
 - is still being removed (`state` `removing`): give the role again once it is removed;
-- is in a cluster made by a version without memberships (no member can be added there);
-- is in a cluster whose first member has no peer address (`torngatd init` without `--peer-address`): set it first
-  (see above).
+- is in a cluster made by a version without memberships (no member can be added there).
 
 A node that is a member (whatever its state but `removed`) cannot be [removed](#remove-a-node): take its role away
 first. A member that is taken away stays `removing` until a later version removes it.
@@ -599,7 +600,9 @@ this release does not know: it is never read as a node that holds nothing, whate
 (none of the three, and no `unknown_parts`) means the node never held a membership, or ended one under a
 release before this one: a node that ended a membership under an earlier release and still has its store and keys
 in `/var/lib/torngat-controller` also reports `{}` (no migration: run `torngatd member reset` there). A node that
-was reset with `torngatd member reset` reports `cleared` or `clearing`. No `membership` at all means a node of an earlier release. What the
+was reset with `torngatd member reset` reports `cleared` or `clearing`. No `membership` at all means a node of an earlier release,
+or a node that has not reported since a [restore](backup.md#restore) (the restore drops the backup's reports).
+`status.membership_time` is when the controller received that report (set by the controller, never by the node). What the
 node reports is its word, not a proof that the keys are gone from its disk; this release shows it and decides nothing
 from it.
 

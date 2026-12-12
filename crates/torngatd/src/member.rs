@@ -396,6 +396,7 @@ pub(crate) fn bootstrap(l: &MemberLeader) -> torngat_peer::Bootstrap {
             kind: torngat_peer::Kind::Controller,
             removed: false,
             learns: false,
+            removing: false,
         },
     }
 }
@@ -410,7 +411,7 @@ pub(crate) async fn listen(
         let _ = s.wait_for(|v| *v).await;
     };
     loop {
-        // The address its record gives (the first controller's once it is set).
+        // The address its record gives.
         let wait = match address() {
             None => Duration::from_secs(1),
             Some(addr) => {
@@ -699,11 +700,13 @@ impl Standby {
         };
         if bootstrap.is_some() {
             // The latch: once the store has applied its own addition, the leader named is never
-            // taken again.
-            let (store, reports, id, data) =
-                (wired.store.clone(), ctx.reports.clone(), m.id, data.clone());
+            // taken again, by this replica's listeners (closed here as well, so a later change
+            // that hides the addition from them cannot leave them taking it) and, once reported,
+            // by the next start.
+            let (w, reports, id, data) = (wired.clone(), ctx.reports.clone(), m.id, data.clone());
             tokio::spawn(async move {
-                let added = store
+                let added = w
+                    .store
                     .raft()
                     .wait(None)
                     .metrics(
@@ -712,6 +715,7 @@ impl Standby {
                     )
                     .await;
                 if added.is_ok() {
+                    w.end_bootstrap();
                     reports.voters_known(&data, id);
                 }
             });
@@ -2138,6 +2142,140 @@ pub(crate) mod tests {
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(c.standby.reports.now().voters_known, None);
+        standby.stop().await.unwrap();
+    }
+
+    /// Log id `index` of member 1 leading in term 1.
+    fn log_of_1(index: u64) -> openraft::alias::LogIdOf<torngat_store::TypeConfig> {
+        openraft::alias::LogIdOf::<torngat_store::TypeConfig>::new(
+            openraft::impls::leader_id_adv::LeaderId {
+                term: 1,
+                node_id: 1,
+            },
+            index,
+        )
+    }
+
+    /// A membership entry at `index`: member 1 the voter, `learners` the learners.
+    fn membership_at(
+        index: u64,
+        learners: Vec<NodeId>,
+    ) -> openraft::alias::EntryOf<torngat_store::TypeConfig> {
+        openraft::alias::EntryOf::<torngat_store::TypeConfig> {
+            log_id: log_of_1(index),
+            payload: openraft::EntryPayload::Membership(openraft::alias::MembershipOf::<
+                torngat_store::TypeConfig,
+            >::new_with_defaults(
+                vec![std::collections::BTreeSet::from([1])],
+                learners,
+            )),
+        }
+    }
+
+    /// Appends `entries` after `prev` to `store`, as member 1 leading in term 1 sends them, with
+    /// `commit` the last entry it has committed.
+    async fn append_from_1(
+        store: &torngat_store::Store,
+        prev: Option<u64>,
+        entries: Vec<openraft::alias::EntryOf<torngat_store::TypeConfig>>,
+        commit: Option<u64>,
+    ) {
+        let r = store
+            .raft()
+            .append_entries(openraft::raft::AppendEntriesRequest {
+                vote: openraft::alias::VoteOf::<torngat_store::TypeConfig>::new_committed(1, 1),
+                prev_log_id: prev.map(log_of_1),
+                entries,
+                leader_commit: commit.map(log_of_1),
+            })
+            .await
+            .unwrap();
+        assert!(r.is_ok(), "{r:?}");
+        if let Some(c) = commit {
+            store
+                .raft()
+                .wait(Some(Duration::from_secs(20)))
+                .applied_index_at_least(Some(c), "applied")
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Q132 a, Q137. A member that starts with data whose addition is applied and committed, and
+    /// a later change (its removal) appended but not committed: the effective membership Raft
+    /// loads no longer names it, the committed one does, so the start sees the addition applied
+    /// (`applied_own_addition_at_open` reads both): its listener does not take the leader, and it
+    /// reports at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_sees_its_addition_applied_under_a_later_change_not_committed() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, true);
+        let s = torngat_store::Store::open(
+            store_dir(d),
+            2,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        // Its addition (a learner) at 0, committed and applied; its removal at 1, not committed.
+        append_from_1(
+            &s,
+            None,
+            vec![membership_at(0, vec![2]), membership_at(1, vec![])],
+            Some(0),
+        )
+        .await;
+        s.shutdown().await.unwrap();
+        let c = ctx(d, &ca);
+        let m = c.cfg.member.clone().unwrap();
+        let standby = Standby::start(&c.standby, &m).await.unwrap();
+        assert!(
+            !standby.named,
+            "the leader named is taken after the addition"
+        );
+        assert_eq!(c.standby.reports.now().voters_known, Some(2));
+        standby.stop().await.unwrap();
+    }
+
+    /// Q132 a, Q137. A member that starts named (its addition appended, not committed): once its
+    /// leader commits the addition, the program's watcher sees it applied and ends the bootstrap
+    /// rule on the replica's listeners itself (no call reaches them here, so nothing else would).
+    /// The latch is one-way (`bootstrap_ends_for_good_once_its_addition_is_applied` in
+    /// `crates/peer`), so a later change cannot reopen it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_watcher_ends_the_bootstrap_rule_once_the_addition_is_applied() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, true);
+        let s = torngat_store::Store::open(
+            store_dir(d),
+            2,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        append_from_1(&s, None, vec![membership_at(0, vec![2])], None).await;
+        s.shutdown().await.unwrap();
+        let c = ctx(d, &ca);
+        let m = c.cfg.member.clone().unwrap();
+        let standby = Standby::start(&c.standby, &m).await.unwrap();
+        assert!(standby.named);
+        assert!(!standby.wired.bootstrap_ended());
+        append_from_1(&standby.wired.store, Some(0), vec![], Some(0)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while c.standby.reports.now().voters_known.is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "never reported");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            standby.wired.bootstrap_ended(),
+            "the watcher saw the addition applied and left the rule open"
+        );
         standby.stop().await.unwrap();
     }
 
