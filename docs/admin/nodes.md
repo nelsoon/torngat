@@ -448,7 +448,11 @@ CA's key and the platform key are not revoked: anyone who holds that machine's d
 It is refused while the controller still takes the member out of the store's group (`requested`: wait for it; a
 controller whose removal waits for a majority of the voters that answer needs
 [a recovery](backup.md#a-cluster-that-lost-most-of-its-controllers)), while the node holds a current membership (it
-waits until that one ends), and when nothing waits. `compute` has no removal to force in this release.
+waits until that one ends), when nothing waits, and while the node's last report of its membership was stamped
+more than 5 minutes ahead of the clock of the controller you ask (`status.membership_time` in `torngat node get`):
+the controllers' clocks disagree. Correct the clock of the controller that is wrong (see that it runs NTP), restart
+`torngatd` on the node so that it reports again, then run the command again. `compute` has no removal to force in
+this release.
 
 ### Give a standby a fresh copy
 

@@ -166,33 +166,30 @@ async fn register(cfg: &AgentConfig, status: serde_json::Value) {
 /// time a report arrives, whatever the agent sends in its place; a registration without a report
 /// leaves no time. The same report again keeps its time and writes nothing, until an
 /// administrator ends a wait of the node (a mark `forced` or `forgotten` at or after that time):
-/// then it is stamped again (one write), and kept again after that.
+/// then it is stamped again (one write), and kept again after that. A stored time ahead of the
+/// registration's arrival is stamped again too (owner's decision Q127 b).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn register_stamps_when_it_stores_the_report() {
     use torngat_api::node::MemberState::{Adding, Removed, Removing};
     let e = env(Vec::new(), false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
+    let key = torngat_controller::keys::node(&n("n1")).unwrap();
+    let revision = async || e.store.get(&key).await.unwrap().unwrap().revision;
     let time_of = async || {
-        let v = e
-            .store
-            .get(&torngat_controller::keys::node(&n("n1")).unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+        let v = e.store.get(&key).await.unwrap().unwrap();
         serde_json::from_slice::<Node>(&v.value)
             .unwrap()
             .status
             .membership_time
     };
+    // Whether registering `status` wrote n1's node record (its revision moved).
     let writes = async |status: &serde_json::Value| {
-        let (_, before) = e.store.op_counts();
+        let before = revision().await;
         register(&cfg, status.clone()).await;
-        e.store.op_counts().1 - before
+        u64::from(revision().await != before)
     };
     register(&cfg, serde_json::json!({"agent_version": "x"})).await;
     assert_eq!(time_of().await, None, "no report, no time");
-    // What the controller writes once at its start (the store's history) is done by now.
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let before = time::OffsetDateTime::now_utc();
     let sent = serde_json::json!({
         "membership": {},
@@ -243,6 +240,23 @@ async fn register_stamps_when_it_stores_the_report() {
     assert!(second > mark.time, "stamped again: {second}");
     assert_eq!(writes(&sent).await, 0, "the mark is older now");
     assert_eq!(time_of().await, Some(second));
+    // A time a leader's clock put ahead (owner's decision Q127 b) is replaced by the next
+    // registration, whatever the marks.
+    let ahead = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let cur = e.store.get(&key).await.unwrap().unwrap();
+    let mut node: Node = serde_json::from_slice(&cur.value).unwrap();
+    node.status.membership_time = Some(ahead);
+    e.store
+        .put(
+            key.clone(),
+            serde_json::to_vec(&node).unwrap(),
+            torngat_store::Precondition::Revision(cur.revision),
+        )
+        .await
+        .unwrap();
+    assert_eq!(writes(&sent).await, 1, "a time ahead");
+    let third = time_of().await.expect("a time");
+    assert!(third < ahead && third > second, "stamped again: {third}");
     register(&cfg, serde_json::json!({"agent_version": "x"})).await;
     assert_eq!(time_of().await, None, "the report gone, its time too");
     e.store.shutdown().await.unwrap();

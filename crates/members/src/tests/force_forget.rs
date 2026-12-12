@@ -178,6 +178,59 @@ async fn an_administrator_s_mark_is_never_before_the_node_s_report() {
     s.shutdown().await.unwrap();
 }
 
+/// Force and forget are refused, writing nothing, while the node's last report is stamped more
+/// than 5 minutes ahead of the controller's clock (owner's decision Q127 b): a mark dated after it
+/// would be in the future. The error names both times and the fix. At the limit, the wait ends
+/// with the mark just after the report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_and_forget_refuse_a_report_stamped_far_ahead() {
+    assert_eq!(cleared::REPORT_AHEAD_LIMIT, time::Duration::minutes(5));
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let stamped = |t: OffsetDateTime| {
+        serde_json::to_vec(&serde_json::json!({
+            "status": {"membership": {}, "membership_time": cleared::rfc3339(t)}
+        }))
+        .unwrap()
+    };
+    let now = at(1000);
+    let far = now + cleared::REPORT_AHEAD_LIMIT + time::Duration::SECOND;
+    let id = ended_as(&s, "n2", MemberKind::NonVoting, MemberState::Removed).await;
+    let key = Key::new("platform", ["nodes", "n2"]).unwrap();
+    s.put(key.clone(), stamped(far), Precondition::Absent)
+        .await
+        .unwrap();
+    for (how, kind) in [
+        (How::Forced, Some(MemberKind::NonVoting)),
+        (How::Forgotten, None),
+    ] {
+        match cleared::end_wait(&s, &name("n2"), id, how, kind, None, now).await {
+            Err(e @ MemberError::ReportAhead { .. }) => {
+                let m = e.to_string();
+                assert!(
+                    m.contains("more than 5 minutes ahead of this controller's clock")
+                        && m.contains(&cleared::rfc3339(far))
+                        && m.contains("Correct the clock"),
+                    "{m}"
+                );
+            }
+            other => panic!("not refused as ahead: {other:?}"),
+        }
+        assert_eq!(mark_value(&s, id).await, None, "nothing written");
+    }
+    // At the limit: ended, the mark just after the report.
+    let limit = now + cleared::REPORT_AHEAD_LIMIT;
+    let cur = s.get(&key).await.unwrap().unwrap();
+    s.put(key, stamped(limit), Precondition::Revision(cur.revision))
+        .await
+        .unwrap();
+    let (_, m) = cleared::end_wait(&s, &name("n2"), id, How::Forgotten, None, None, now)
+        .await
+        .unwrap();
+    assert_eq!(m.time, limit + time::Duration::MICROSECOND);
+    s.shutdown().await.unwrap();
+}
+
 /// Force and forget are refused, writing nothing, for what does not wait for that node: an id
 /// without a record, another node's record, a force of another role, a node that holds a current
 /// record (owner's decision Q82 a), a record still `removing`, a wait already ended (whoever ended

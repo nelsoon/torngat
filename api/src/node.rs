@@ -837,12 +837,12 @@ pub struct NodeStatus {
     pub membership: Option<MembershipReport>,
     /// When the controller received [`NodeStatus::membership`]: the leader's clock when the
     /// registration that carried it arrived (the same report again keeps the time, unless an
-    /// administrator ended a removal's wait for the node since). Server-set: never taken from the
-    /// agent. Absent
-    /// when there is no report, when it was stored by an earlier release, and after a restore
-    /// (which drops the backup's reports). The member gate believes a report that holds nothing
-    /// only if it was stored after an administrator ended a removal's wait (`forced`,
-    /// `forgotten`): an earlier one may come from before the node joined.
+    /// administrator ended a removal's wait for the node since, or the time is ahead of the
+    /// leader's clock). Server-set: never taken from the agent. Absent when there is no report,
+    /// when it was stored by an earlier release, and after a restore (which drops the backup's
+    /// reports). The member gate believes a report that holds nothing only if it was stored after
+    /// an administrator ended a removal's wait (`forced`, `forgotten`): an earlier one may come
+    /// from before the node joined.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

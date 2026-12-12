@@ -562,12 +562,19 @@ pub async fn create_first_node(
 
 impl ControlService {
     /// Whether `status`, as `register` would store it, differs from the `stored` status only by
-    /// the report's time, and the stored time may stay: no `forced` or `forgotten` mark of node
-    /// `me` at or after it (#240, Q116 b). Then the registration writes nothing; otherwise the
-    /// report is stamped again, so that the member gate can believe it after such a mark. A view
-    /// of the members that cannot be read stamps it again.
+    /// the report's time, and the stored time may stay: not after this registration's arrival
+    /// (a time a leader's clock put ahead is replaced, so that force and forget, which refuse a
+    /// report far ahead of their clock, work again once the clocks are right: owner's decision
+    /// Q127 b), and no `forced` or `forgotten` mark of node `me` at or after it (#240, Q116 b).
+    /// Then the registration writes nothing; otherwise the report is stamped again, so that the
+    /// member gate can believe it after such a mark. A view of the members that cannot be read
+    /// stamps it again.
     async fn keeps_report_time(&self, me: &Name, status: &NodeStatus, stored: &NodeStatus) -> bool {
-        let Some(kept) = stored.membership_time else {
+        let arrived = status.membership_time;
+        let Some(kept) = stored
+            .membership_time
+            .filter(|k| arrived.is_some_and(|a| *k <= a))
+        else {
             return false;
         };
         let same = NodeStatus {

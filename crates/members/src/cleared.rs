@@ -205,6 +205,11 @@ pub async fn mark(store: &Store, id: NodeId, m: &Mark) -> Result<(Mark, bool), M
     Err(MemberError::Contended)
 }
 
+/// How far ahead of the controller's clock a node's stored report may be stamped for an
+/// administrator to end a wait of it ([`end_wait`], owner's decision Q127 b): 5 minutes, the clock
+/// skew the PKI tolerates between nodes when a certificate starts being valid.
+pub const REPORT_AHEAD_LIMIT: time::Duration = time::Duration::minutes(5);
+
 /// The time of an administrator's mark (owner's decision Q119 c): `now`, or just after `reported`
 /// (when the node's report was stored, [`report_time`], read by [`end_wait`] before it writes the
 /// mark) if `now` is not after it. The member gate believes a report that holds nothing only if it
@@ -265,7 +270,9 @@ pub async fn report_time(
 /// there that cannot be read is an error, and nothing is written over it. What was read still
 /// holds when the mark is written: a removed record never changes, and no current record of the
 /// node can be made while that one has no mark ([`crate::create`]). The mark's time is `now`, or
-/// just after the node's report if the clock is behind it ([`after_report`]). Returns the record
+/// just after the node's report if the clock is behind it ([`after_report`]); refused
+/// ([`MemberError::ReportAhead`]) while that report is stamped more than [`REPORT_AHEAD_LIMIT`]
+/// ahead of `now`. Returns the record
 /// and the mark written.
 pub async fn end_wait(
     store: &Store,
@@ -323,7 +330,15 @@ pub async fn end_wait(
         });
     }
     let record = record.clone();
-    let time = after_report(now, report_time(store, node).await?);
+    let reported = report_time(store, node).await?;
+    if let Some(r) = reported.filter(|r| *r > now.saturating_add(REPORT_AHEAD_LIMIT)) {
+        return Err(MemberError::ReportAhead {
+            node: node.clone(),
+            reported: r,
+            now,
+        });
+    }
+    let time = after_report(now, reported);
     match mark(store, id, &Mark { how, time, by }).await? {
         (stored, true) => Ok((record, stored)),
         (stored, false) => Err(ended(&stored)),

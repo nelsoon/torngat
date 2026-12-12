@@ -37,6 +37,9 @@ node; without them no update can be made.
 - The controller keeps when it received each node's report: `status.membership_time`, set by the controller, never by
   the node. Nodes need no update. Reports received by a controller of an earlier release have no time, and count as
   received before any force or forget.
+- `torngat member forget` and `torngat node force-remove` are refused while the node's last report was stamped more
+  than 5 minutes ahead of the clock of the controller you ask (the controllers' clocks disagree): correct that clock,
+  restart `torngatd` on the node, then run the command again. See [Troubleshooting](troubleshooting.md).
 - During the update of the controllers, a controller of the earlier release that records a node's status drops that
   time: after a force or a forget, that node is refused a member role the same way until it reports again to an
   updated controller.

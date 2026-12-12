@@ -463,6 +463,22 @@ pub enum MemberError {
          not ended while it holds one (it ends when that one does)"
     )]
     StillMember { node: Name, id: NodeId },
+    /// An administrator's end of a wait ([`cleared::end_wait`]) while the node's last report is
+    /// stamped more than [`cleared::REPORT_AHEAD_LIMIT`] ahead of this controller's clock (owner's
+    /// decision Q127 b): a mark dated after it would be far in the future.
+    #[error(
+        "node {node}'s last membership report is stamped {reported}, more than 5 minutes ahead of \
+         this controller's clock ({now}): the controllers' clocks disagree. Correct the clock of \
+         the controller that is wrong (NTP), restart `torngatd` on the node so that it reports \
+         again, then retry",
+        reported = cleared::rfc3339(*reported),
+        now = cleared::rfc3339(*now)
+    )]
+    ReportAhead {
+        node: Name,
+        reported: OffsetDateTime,
+        now: OffsetDateTime,
+    },
     /// The wait for member `id` already ended ([`cleared::end_wait`]): its cleared mark is there,
     /// written by whoever ended it.
     #[error(
