@@ -989,7 +989,7 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
             ..b.leader.clone()
         }]),
     )
-    .with_bootstrap(b);
+    .with_bootstrap(b.clone());
     for call in [Call::Append, Call::Snapshot] {
         assert_eq!(
             unpinned.admit(Some(&certs(&c, &c1)), call).unwrap().id,
@@ -1006,6 +1006,42 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
     }
     assert_eq!(
         unpinned.admit(Some(&certs(&c, &other_key)), Call::Append),
+        Err(Refusal::KeyChanged)
+    );
+    // Q153 a. A voter in this replica's effective membership whose applied record is still a
+    // standby's (a standby made a controller: the promotion appended before the change of kind is
+    // applied here), pinned with the named key: the records refuse its appends for its kind, so
+    // the rule takes it (an append or a snapshot only). Pinned with another key: by the records.
+    let as_standby = |spki_sha256: String| {
+        Authority::new(
+            wired.store.clone(),
+            c.uid,
+            crate::members::StaticRoster::new(vec![Member {
+                kind: Kind::Standby,
+                learns: true,
+                spki_sha256,
+                ..b.leader.clone()
+            }]),
+        )
+        .with_bootstrap(b.clone())
+    };
+    let standby_record = as_standby(c1.spki());
+    for call in [Call::Append, Call::Snapshot] {
+        assert_eq!(
+            standby_record
+                .admit(Some(&certs(&c, &c1)), call)
+                .unwrap()
+                .id,
+            1,
+            "{call:?}"
+        );
+    }
+    assert_eq!(
+        standby_record.admit(Some(&certs(&c, &c1)), Call::Vote),
+        Err(Refusal::NotAllowed)
+    );
+    assert_eq!(
+        as_standby(other_key.spki()).admit(Some(&certs(&c, &c1)), Call::Append),
         Err(Refusal::KeyChanged)
     );
     wired.store.shutdown().await.unwrap();
