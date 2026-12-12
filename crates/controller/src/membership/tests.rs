@@ -699,7 +699,6 @@ fn a_member_that_matched_nothing_is_not_in_reach_even_on_a_short_log() {
     let m = members(&[(3, controller("c3", Ready))]);
     let mut short = raft(&[3]);
     short.last_log = 37;
-    short.matched.insert(1, 37);
     short.matched.remove(&3);
     assert!(short.heard(3));
     assert_eq!(promotion(&m, &short, 1, soon, yes), None);
@@ -719,9 +718,6 @@ fn a_member_that_matched_nothing_is_not_in_reach_even_on_a_short_log() {
     );
     let mut r = voters(&[1, 2, 3], &[]);
     r.last_log = 37;
-    for v in [2, 3] {
-        r.matched.insert(v, 37);
-    }
     r.matched.remove(&1);
     assert!(r.heard(1));
     assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(3))));
