@@ -966,13 +966,17 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
     );
     assert!(gate.admits_source(ip(1)));
     assert!(!gate.admits_source(ip(3)));
+    // A gate whose only record is `record`, the leader named as `b`.
+    let with_record = |record: Member| {
+        Authority::new(
+            wired.store.clone(),
+            c.uid,
+            crate::members::StaticRoster::new(vec![record]),
+        )
+        .with_bootstrap(b.clone())
+    };
     // Its record here, pinned: taken by the records, not by the rule.
-    let recorded = Authority::new(
-        wired.store.clone(),
-        c.uid,
-        crate::members::StaticRoster::new(vec![b.leader.clone()]),
-    )
-    .with_bootstrap(b.clone());
+    let recorded = with_record(b.leader.clone());
     assert_eq!(
         recorded
             .admit(Some(&certs(&c, &c1)), Call::ReadIndex)
@@ -982,15 +986,10 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
     );
     // Its record here without a pin yet (the pin is a later entry): the rule, by the key it was
     // named with; an append or a snapshot only, and another key refused as another key.
-    let unpinned = Authority::new(
-        wired.store.clone(),
-        c.uid,
-        crate::members::StaticRoster::new(vec![Member {
-            spki_sha256: String::new(),
-            ..b.leader.clone()
-        }]),
-    )
-    .with_bootstrap(b.clone());
+    let unpinned = with_record(Member {
+        spki_sha256: String::new(),
+        ..b.leader.clone()
+    });
     for call in [Call::Append, Call::Snapshot] {
         assert_eq!(
             unpinned.admit(Some(&certs(&c, &c1)), call).unwrap().id,
@@ -1014,17 +1013,12 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
     // applied here), pinned with the named key: the records refuse its appends for its kind, so
     // the rule takes it (an append or a snapshot only). Pinned with another key: by the records.
     let as_standby = |spki_sha256: String| {
-        Authority::new(
-            wired.store.clone(),
-            c.uid,
-            crate::members::StaticRoster::new(vec![Member {
-                kind: Kind::Standby,
-                learns: true,
-                spki_sha256,
-                ..b.leader.clone()
-            }]),
-        )
-        .with_bootstrap(b.clone())
+        with_record(Member {
+            kind: Kind::Standby,
+            learns: true,
+            spki_sha256,
+            ..b.leader.clone()
+        })
     };
     let standby_record = as_standby(c1.spki());
     for call in [Call::Append, Call::Snapshot] {
