@@ -551,7 +551,8 @@ of the model from day one.
   reports `status.runs_controller`.
   The leader's reconciler (`membership::promotion`) then makes it a voter, one voter per change, once its node
   passes the add's checks and the level gate, reports that it runs the services, is caught up (it matched an
-  entry of the leader's log and is at most `READY_LAG` behind) and heard from within 5 s, and every voter has its record's `ready` write (or, 10 s after it, a majority of them); the record
+  entry of the leader's log and is at most `READY_LAG`, 64, entries behind) and heard from within 5 s, and
+  every voter has its record's `ready` write (or, 10 s after it, a majority of them); the record
   becomes `voter` once the committed membership has it. Agents follow the leader; the API answers on every
   voter and sends the administrator to the leader (above); joins are passed on to the leader (below). Any number of voters is allowed; the quorum is a majority (two voters tolerate no
   loss, three or four tolerate one). A node whose role is the controller's acts only on the instructions that
