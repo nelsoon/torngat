@@ -211,11 +211,44 @@ fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
 }
 
 /// A backup's value of `key` as the restored store gets it: a node identity without its renewal
-/// token (one spent after the backup must not work again, as join tokens are left out), anything
-/// else as it is. A node identity that does not decode is refused ([`check`] refuses it before
-/// anything is written); one without a token is kept byte for byte.
+/// token (one spent after the backup must not work again, as join tokens are left out), a node
+/// record without what its node reported of its membership ([`without_membership_report`]),
+/// anything else as it is. A node identity or a node record that does not decode is refused
+/// ([`check`] decodes every one of the backup and refuses the restore before anything is written,
+/// so it is not met here); one with nothing to drop is kept byte for byte.
 pub(crate) fn restored_value(key: &Key, value: Vec<u8>) -> Res<Vec<u8>> {
+    if key.has_prefix(&keys::nodes()?) {
+        return without_membership_report(key, value);
+    }
     without_renewal_token(key, value, ("the backup", "the restore"))
+}
+
+/// A backup's node record (`value`, at `key`) without its node's membership report and the time
+/// it was stored (`status.membership`, `status.membership_time`; owner's decision Q120 b): after a
+/// restore, a report is believed only if it was stored after the restore, as the node may have
+/// joined the old cluster since the backup. Until the node registers again, the member gate
+/// refuses it as a node that does not report its membership, and the removal pass ends nothing of
+/// it. A record that does not decode is refused, naming the class of error only (not met in a
+/// restore: [`check`] refused it first).
+fn without_membership_report(key: &Key, value: Vec<u8>) -> Res<Vec<u8>> {
+    let mut node: serde_json::Value = serde_json::from_slice(&value).map_err(|e| {
+        format!(
+            "{}: a node record of the backup cannot be read ({:?}): the restore is refused",
+            key.as_str(),
+            e.classify()
+        )
+    })?;
+    let Some(status) = node.get_mut("status").and_then(|s| s.as_object_mut()) else {
+        return Ok(value);
+    };
+    let dropped = [
+        status.remove("membership"),
+        status.remove("membership_time"),
+    ];
+    if dropped.iter().all(Option::is_none) {
+        return Ok(value);
+    }
+    Ok(serde_json::to_vec(&node)?)
 }
 
 /// `value` at `key` without its renewal token, if it is a node identity that has one; an identity
@@ -1804,6 +1837,89 @@ mod tests {
         assert_eq!(got("n7").await, without, "kept byte for byte");
         let n6: torngat_pki::NodeIdentity = serde_json::from_slice(&got("n6").await).unwrap();
         assert_eq!(n6, ident(false), "the token dropped, the rest kept");
+        store.shutdown().await.unwrap();
+    }
+
+    /// A restore drops what each node reported of its membership and when it was stored (#240,
+    /// owner's decision Q120 b): after a restore a report is believed only if it was stored after
+    /// it (a node may have joined the old cluster since the backup). The rest of the record is
+    /// kept, and a record without a report byte for byte.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restore_drops_the_nodes_membership_reports() {
+        let reported = |n: &str| {
+            let v = serde_json::json!({
+                "metadata": {"name": n, "scope": {"kind": "platform"}},
+                "spec": {"roles": ["compute"]},
+                "status": {
+                    "phase": "active",
+                    "agent_version": "2026.12.0",
+                    "membership": {},
+                    "membership_time": "2026-12-11T10:00:00Z"
+                },
+            });
+            (
+                keys::node(&name(n)).unwrap(),
+                serde_json::to_vec(&v).unwrap(),
+            )
+        };
+        let plain = node_row("n7", &["compute"]);
+        let rows = backup(vec![reported("n6"), plain.clone()]);
+        let keep = Default::default();
+        let checked = check(&rows, &name("c1"), &keep).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store = crate::open_store(data.path(), Cluster::New, checked.restorable.id)
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let identity = torngat_pki::NodeIdentity {
+            spki_sha256: "cd".repeat(32),
+            key_storage: torngat_pki::KeyStorage::File,
+            issue_time: now,
+            not_after: now + time::Duration::days(365),
+            ek_sha256: None,
+            ak_sha256: None,
+            renewal_token: None,
+        };
+        fill(
+            &store,
+            rows,
+            &name("c1"),
+            &identity,
+            (None, &"9a".repeat(32)),
+            &keep,
+            checked,
+        )
+        .await
+        .unwrap();
+        let got = async |n: &str| {
+            store
+                .get(&keys::node(&name(n)).unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+        };
+        let n6: torngat_api::node::Node = serde_json::from_slice(&got("n6").await).unwrap();
+        assert_eq!(n6.status.membership, None);
+        assert_eq!(n6.status.membership_time, None);
+        assert_eq!(n6.status.agent_version.as_deref(), Some("2026.12.0"));
+        assert_eq!(
+            n6.spec.roles,
+            [torngat_api::node::Role::Compute].into_iter().collect()
+        );
+        assert_eq!(got("n7").await, plain.1, "kept byte for byte");
+        // Until it reports again, the member gate refuses it, saying why.
+        let members = torngat_members::read(&store).await.unwrap();
+        let m = match torngat_members::admit::gate(&n6, &members) {
+            Err(torngat_members::admit::Refusal::Precondition(m)) => m,
+            other => format!("not refused as a precondition: {other:?}"),
+        };
+        assert!(
+            m.contains("node n6 does not report its membership of the store")
+                && m.contains("no report since a restore")
+                && m.contains("after a restore, let it connect to the controller"),
+            "{m}"
+        );
         store.shutdown().await.unwrap();
     }
 

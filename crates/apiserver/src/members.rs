@@ -53,6 +53,7 @@ pub(crate) fn member_err(e: MemberError) -> ApiError {
         | MemberError::OtherNode { .. }
         | MemberError::OtherRole { .. }
         | MemberError::StillMember { .. }
+        | MemberError::ReportAhead { .. }
         | MemberError::AlreadyEnded { .. }) => ApiError::FailedPrecondition(e.to_string()),
         e @ MemberError::BadAddress => ApiError::InvalidArgument(e.to_string()),
         e => ApiError::Internal(e.to_string()),

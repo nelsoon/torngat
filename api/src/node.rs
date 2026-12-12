@@ -319,13 +319,28 @@ pub struct ForceRemoveRole {
     pub member: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number: Option<u64>,
+    /// Clear the node's stored report time (`status.membership_time`) before the wait is ended
+    /// (`--drop-report-time`; #240, owner's decision Q140 c): for a node whose report was stamped
+    /// by a leader with a clock far ahead, which the controller otherwise refuses to end until it
+    /// reports again. The node is then made a member only once it has reported again. Absent:
+    /// false, and not written, so the body is the same as before for an earlier server (which
+    /// refuses the field, as any unknown one).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_report_time: bool,
 }
 
 impl ForceRemoveRole {
     /// `member` (above 0) for a member role, and only for one; `number` (above 0) for `compute`,
-    /// and only for it; no other role has a removal to force.
+    /// and only for it; no other role has a removal to force. `drop_report_time` only for a member
+    /// role: a compute removal does not wait for a membership report.
     pub fn validate(&self) -> Result<(), String> {
         let role = self.role.name();
+        if self.drop_report_time && self.role.member_kind().is_none() {
+            return Err(format!(
+                "`drop_report_time` is for a member role (controller, standby-controller): the \
+                 removal of {role} does not wait for a membership report"
+            ));
+        }
         match (self.role.member_kind(), self.member, self.number) {
             (Some(_), Some(m), None) if m > 0 => Ok(()),
             (Some(_), _, _) => Err(format!(
@@ -349,6 +364,14 @@ impl ForceRemoveRole {
 #[serde(deny_unknown_fields)]
 pub struct ForgetMember {
     pub member: u64,
+    /// Clear the node's stored report time (`status.membership_time`) before the wait is ended
+    /// (`--drop-report-time`; #240, owner's decision Q140 c): for a node whose report was stamped
+    /// by a leader with a clock far ahead, which the controller otherwise refuses to end until it
+    /// reports again. The node is then made a member only once it has reported again. Absent:
+    /// false, and not written, so the body is the same as before for an earlier server (which
+    /// refuses the field, as any unknown one).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_report_time: bool,
 }
 
 impl ForgetMember {
@@ -835,6 +858,20 @@ pub struct NodeStatus {
     /// node holds nothing and never cleared anything. Absent: a node of an earlier release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership: Option<MembershipReport>,
+    /// When the controller received [`NodeStatus::membership`]: the leader's clock when the
+    /// registration that carried it arrived (the same report again keeps the time, unless an
+    /// administrator ended a removal's wait for the node since, or the time is ahead of the
+    /// leader's clock). Server-set: never taken from the agent. Absent when there is no report,
+    /// when it was stored by an earlier release, and after a restore (which drops the backup's
+    /// reports). The member gate believes a report that holds nothing only if it was stored after
+    /// an administrator ended a removal's wait (`forced`, `forgotten`): an earlier one may come
+    /// from before the node joined.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub membership_time: Option<time::OffsetDateTime>,
     /// The removals of the node's roles that are not over. Server-set: computed at each read from
     /// the member records, their cleared marks and [`NodeStatus::membership`], never taken from
     /// the agent nor stored with the node.
@@ -2280,6 +2317,15 @@ mod tests {
             (serde_json::json!({"role": "compute", "member": 4}), false),
             (serde_json::json!({"role": "storage", "number": 1}), false),
             (serde_json::json!({"role": "gateway", "member": 1}), false),
+            // A compute removal waits for no membership report: the flag has nothing to drop.
+            (
+                serde_json::json!({"role": "compute", "number": 3, "drop_report_time": true}),
+                false,
+            ),
+            (
+                serde_json::json!({"role": "standby-controller", "member": 5, "drop_report_time": true}),
+                true,
+            ),
         ] {
             let r = force(body.clone()).unwrap_or_else(|e| unreachable!("{body}: {e}"));
             assert_eq!(r.validate().is_ok(), valid, "{body}: {:?}", r.validate());
@@ -2290,12 +2336,37 @@ mod tests {
         // Forget: one member id, above 0.
         let forget = |v: serde_json::Value| serde_json::from_value::<ForgetMember>(v);
         let f = forget(serde_json::json!({"member": 5})).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(f, ForgetMember { member: 5 });
+        assert_eq!(
+            f,
+            ForgetMember {
+                member: 5,
+                drop_report_time: false
+            }
+        );
         assert!(f.validate().is_ok());
         let zero = forget(serde_json::json!({"member": 0})).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(zero.validate().is_err());
         assert!(forget(serde_json::json!({})).is_err());
         assert!(forget(serde_json::json!({"member": 5, "members": [5]})).is_err());
+        // Q140 c: `drop_report_time`, false when absent and then not written (the body an earlier
+        // server reads), true when given.
+        assert_eq!(
+            serde_json::to_string(&f).unwrap_or_default(),
+            r#"{"member":5}"#
+        );
+        let drop = forget(serde_json::json!({"member": 5, "drop_report_time": true}))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(drop.drop_report_time);
+        assert_eq!(
+            serde_json::to_string(&drop).unwrap_or_default(),
+            r#"{"member":5,"drop_report_time":true}"#
+        );
+        let force_drop = force(serde_json::json!({
+            "role": "controller", "member": 4, "drop_report_time": true
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(force_drop.drop_report_time && force_drop.validate().is_ok());
+        assert!(!ok.drop_report_time);
     }
 
     /// What a node reports of a member, as a `node_reports` token: none, a later release's part,
@@ -2837,6 +2908,40 @@ mod tests {
         }
         let old: Previous = serde_json::from_str(text)?;
         assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
+        Ok(())
+    }
+
+    /// `status.membership_time` (#240, Q116 b) on the wire: RFC 3339, absent when not set, and
+    /// skipped by the previous release (it reads the rest of the status as before). Known answer
+    /// of the stored form; only added to.
+    #[test]
+    fn the_membership_time_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let none = NodeStatus {
+            membership: Some(MembershipReport::default()),
+            ..Default::default()
+        };
+        assert!(!serde_json::to_string(&none)?.contains("membership_time"));
+        let at = time::OffsetDateTime::from_unix_timestamp_nanos(1_796_983_200_000_001_000)?;
+        let with = NodeStatus {
+            membership: Some(MembershipReport::default()),
+            membership_time: Some(at),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&with)?;
+        assert!(
+            text.contains(r#""membership":{},"membership_time":"2026-12-11T10:00:00.000001Z""#),
+            "{text}"
+        );
+        let read: NodeStatus = serde_json::from_str(&text)?;
+        assert_eq!(read, with);
+        #[derive(Deserialize)]
+        struct Previous {
+            #[serde(default)]
+            membership: Option<MembershipReport>,
+        }
+        let old: Previous = serde_json::from_str(&text)?;
+        assert_eq!(old.membership, Some(MembershipReport::default()));
+        assert!(serde_json::from_str::<NodeStatus>(r#"{"membership_time":"yesterday"}"#).is_err());
         Ok(())
     }
 
