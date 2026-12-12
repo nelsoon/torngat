@@ -4240,12 +4240,21 @@ async fn removed_standby(e: &Env, n: &str) -> u64 {
     id
 }
 
-/// Node `n`'s report of its membership, as `Register` stores it (`None`: no report).
+/// Node `n`'s report of its membership, as `Register` stores it (`None`: no report): with the
+/// time it was stored, now (#240, Q116 b).
 async fn reports(e: &Env, n: &str, membership: Option<Value>) {
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
     edit(&e.store, &["nodes", n], "platform", |v| match &membership {
-        Some(m) => v["status"]["membership"] = m.clone(),
+        Some(m) => {
+            v["status"]["membership"] = m.clone();
+            v["status"]["membership_time"] = json!(now);
+        }
         None => {
-            v["status"].as_object_mut().unwrap().remove("membership");
+            let status = v["status"].as_object_mut().unwrap();
+            status.remove("membership");
+            status.remove("membership_time");
         }
     })
     .await;
@@ -4780,6 +4789,105 @@ async fn force_and_forget_are_for_administrators_and_only_for_a_removal_that_wai
     let (s, _) = call(&e.app, "POST", "/v1/platform/members/n1:other", None, true).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     e.store.shutdown().await.unwrap();
+}
+
+/// After a force or a forget (#240, owner's decisions Q116 b, Q118 b), the member gate believes
+/// a report that holds nothing only if the controller stored it after the mark: one stored before
+/// (it may come from before the node joined) is refused, naming the mark and how the node reports
+/// again, and writes nothing; the same report stored again afterwards lets the role back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_force_only_a_report_stored_later_is_believed() {
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+    let gone = removed_standby(&e, "n1").await;
+    // Stored before the force: the stale `{}` of a node that joined and stopped.
+    reports(&e, "n1", Some(json!({}))).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        "/v1/platform/nodes/n1:forceRemoveRole",
+        Some(json!({"role": "standby-controller", "member": gone})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let back = json!({"roles": ["compute", "standby-controller"]});
+    refused(
+        set_spec(&e, "n1", back.clone()).await,
+        "FAILED_PRECONDITION",
+        &format!("not after the wait for member {gone} was ended (forced at "),
+    );
+    refused(
+        set_spec(&e, "n1", back.clone()).await,
+        "FAILED_PRECONDITION",
+        "`systemctl restart torngatd` on the node",
+    );
+    assert_eq!(record_of(&e.store, "n1").await, None);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    reports(&e, "n1", Some(json!({}))).await;
+    let (s, v) = set_spec(&e, "n1", back).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(record_of(&e.store, "n1").await.unwrap().0 > gone);
+}
+
+/// Force and forget answer `FAILED_PRECONDITION`, writing nothing, while the node's last report is
+/// stamped more than 5 minutes ahead of the controller's clock (owner's decision Q127 b), naming
+/// the clocks and `drop_report_time`. With `drop_report_time` (Q140 c), on force and on forget, the
+/// wait ends, the time is cleared, and the node is refused a member role until it reports again,
+/// then given it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_and_forget_refuse_a_report_stamped_far_ahead() {
+    for drop_by in ["force", "forget"] {
+        let e = env().await;
+        first_member(&e.store).await;
+        tpm_required(&e.store, false).await;
+        member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+        let gone = removed_standby(&e, "n1").await;
+        let ahead = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        edit(&e.store, &["nodes", "n1"], "platform", |v| {
+            v["status"]["membership"] = json!({});
+            v["status"]["membership_time"] = json!(ahead);
+        })
+        .await;
+        let force = (
+            "/v1/platform/nodes/n1:forceRemoveRole",
+            json!({"role": "standby-controller", "member": gone}),
+        );
+        let forget = ("/v1/platform/members/n1:forget", json!({"member": gone}));
+        for (uri, body) in [&force, &forget] {
+            let (s, v) = call(&e.app, "POST", uri, Some(body.clone()), true).await;
+            for part in [
+                "more than 5 minutes ahead of this controller's clock",
+                "`drop_report_time`",
+            ] {
+                refused((s, v.clone()), "FAILED_PRECONDITION", part);
+            }
+        }
+        let m = torngat_members::read(&e.store).await.unwrap();
+        assert_eq!(m.cleared(gone).unwrap(), None, "nothing written");
+        let (uri, mut body) = if drop_by == "force" { force } else { forget };
+        body["drop_report_time"] = json!(true);
+        let (s, v) = call(&e.app, "POST", uri, Some(body), true).await;
+        assert_eq!(s, StatusCode::OK, "{drop_by}: {v}");
+        let (_, node) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+        assert!(node["status"].get("membership_time").is_none(), "{node}");
+        let back = json!({"roles": ["compute", "standby-controller"]});
+        refused(
+            set_spec(&e, "n1", back.clone()).await,
+            "FAILED_PRECONDITION",
+            "was stored without a time",
+        );
+        assert_eq!(record_of(&e.store, "n1").await, None);
+        // Its next registration.
+        reports(&e, "n1", Some(json!({}))).await;
+        let (s, v) = set_spec(&e, "n1", back).await;
+        assert_eq!(s, StatusCode::OK, "{drop_by}: {v}");
+    }
 }
 
 /// After force or forget (spec 3.4, "The gate after it"; D5 a): the mark satisfies the gate's first

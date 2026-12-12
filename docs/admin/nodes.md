@@ -439,13 +439,23 @@ CA's key and the platform key are not revoked: anyone who holds that machine's d
 
 - the node can be [removed](#remove-a-node), and its removal is listed by `torngat node removals --ended`, with what
   its machine may still hold, until the node reports that membership cleared;
-- the node can be given a member role again only once it reports that it holds no membership: run
-  [`torngatd member reset`](#clear-a-standbys-copy) on it first, or wipe it and join it again.
+- the node can be given a member role again only once it reports that it holds no membership, in a report the
+  controller received after the forget or the force (an earlier one may come from before the node joined): run
+  [`torngatd member reset`](#clear-a-standbys-copy) on it first, or wipe it and join it again. A node that already
+  holds nothing and stays connected does not report again by itself while nothing changes on it: run
+  `systemctl restart torngatd` on it, or wait until it connects again (for example to a new leading controller).
 
 It is refused while the controller still takes the member out of the store's group (`requested`: wait for it; a
 controller whose removal waits for a majority of the voters that answer needs
 [a recovery](backup.md#a-cluster-that-lost-most-of-its-controllers)), while the node holds a current membership (it
-waits until that one ends), and when nothing waits. `compute` has no removal to force in this release.
+waits until that one ends), when nothing waits, and while the node's last report of its membership was stamped
+more than 5 minutes ahead of the clock of the controller you ask (`status.membership_time` in `torngat node get`):
+the controllers' clocks disagree. Correct the clock of the controller that is wrong (see that it runs NTP), then
+either restart `torngatd` on the node so that it reports again and run the command again, or, for a node that cannot
+report (it is off), run the command again with `--drop-report-time`, which clears that time first: the node is then
+made a member again only once it has reported again (also if the command is still refused after the clear, or fails:
+run it again). The flag clears only a time more than 5 minutes ahead; otherwise it changes nothing. Waiting until the controller's clock is within 5 minutes of the
+time the error shows works too. `compute` has no removal to force in this release.
 
 ### Give a standby a fresh copy
 
@@ -599,7 +609,9 @@ this release does not know: it is never read as a node that holds nothing, whate
 (none of the three, and no `unknown_parts`) means the node never held a membership, or ended one under a
 release before this one: a node that ended a membership under an earlier release and still has its store and keys
 in `/var/lib/torngat-controller` also reports `{}` (no migration: run `torngatd member reset` there). A node that
-was reset with `torngatd member reset` reports `cleared` or `clearing`. No `membership` at all means a node of an earlier release. What the
+was reset with `torngatd member reset` reports `cleared` or `clearing`. No `membership` at all means a node of an earlier release,
+or a node that has not reported since a [restore](backup.md#restore) (the restore drops the backup's reports).
+`status.membership_time` is when the controller received that report (set by the controller, never by the node). What the
 node reports is its word, not a proof that the keys are gone from its disk; this release shows it and decides nothing
 from it.
 

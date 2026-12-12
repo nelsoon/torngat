@@ -26,6 +26,31 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## After a force or a forget, the node reports again first
+
+- After `torngat member forget` or `torngat node force-remove`, a node is given a member role again only on a report
+  of its membership the controller received after that command: one received before may come from before the node
+  joined. A node that stays connected does not report again by itself while nothing changes on it: restart
+  `torngatd` on it (`systemctl restart torngatd`), or wait for it to connect again (for example to a new leading
+  controller). Until then `torngat node set-roles` says "... was stored ..., not after the wait for member N was
+  ended". See [Troubleshooting](troubleshooting.md).
+- The controller keeps when it received each node's report: `status.membership_time`, set by the controller, never by
+  the node. Nodes need no update. Reports received by a controller of an earlier release have no time, and count as
+  received before any force or forget.
+- `torngat member forget` and `torngat node force-remove` are refused while the node's last report was stamped more
+  than 5 minutes ahead of the clock of the controller you ask (the controllers' clocks disagree): correct that clock,
+  restart `torngatd` on the node, then run the command again; for a node that cannot report (it is off), run it again
+  with `--drop-report-time` (API: `"drop_report_time": true`), which clears that time first (only a time more than
+  5 minutes ahead; if the command is still refused after that, or fails, the time stays cleared: the node is made a
+  member only once it has reported again, and running the command again works). Or wait until the
+  controller's clock is within 5 minutes of the time the error shows. A controller of an earlier release refuses the
+  new field. See [Troubleshooting](troubleshooting.md).
+- During the update of the controllers, a controller of the earlier release that records a node's status drops that
+  time: after a force or a forget, that node is refused a member role the same way until it reports again to an
+  updated controller.
+- After a [restore](backup.md#restore), the nodes' reports from the backup are dropped: a node is given a member role
+  only once it has reported again to the restored controller (it does when it connects).
+
 ## Etags are opaque tokens
 
 - An etag is now a token the API makes (in quotes, for example `"AREREREREREREREREREREREAAAAAAAAABw"`), no longer a

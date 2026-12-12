@@ -463,6 +463,27 @@ pub enum MemberError {
          not ended while it holds one (it ends when that one does)"
     )]
     StillMember { node: Name, id: NodeId },
+    /// An administrator's end of a wait ([`cleared::end_wait`]) while the node's last report is
+    /// stamped more than [`cleared::REPORT_AHEAD_LIMIT`] ahead of this controller's clock (owner's
+    /// decision Q127 b): a mark dated after it would be far in the future. Nothing is written,
+    /// unless `drop_report_time` cleared the time before a registration stamped one far ahead
+    /// again: the node is then refused until it reports again, and a retry works.
+    #[error(
+        "node {node}'s last membership report is stamped {reported}, more than 5 minutes ahead of \
+         this controller's clock ({now}): the controllers' clocks disagree. Retry with \
+         `--drop-report-time` (API: `drop_report_time`), which clears that time (the node is then \
+         made a member only once it has reported again). Correct the clock of the controller that \
+         is wrong (NTP) as well; without the flag, restart `torngatd` on the node so that it \
+         reports again and retry, or wait until this controller's clock is within 5 minutes of \
+         {reported}",
+        reported = cleared::rfc3339(*reported),
+        now = cleared::rfc3339(*now)
+    )]
+    ReportAhead {
+        node: Name,
+        reported: OffsetDateTime,
+        now: OffsetDateTime,
+    },
     /// The wait for member `id` already ended ([`cleared::end_wait`]): its cleared mark is there,
     /// written by whoever ended it.
     #[error(
@@ -559,6 +580,28 @@ impl Members {
             }
         }
         Ok(waiting)
+    }
+
+    /// The latest administrator's end of a wait for a removed record of `node` (a mark `forced` or
+    /// `forgotten`), with its id; an error for a mark that cannot be read. The member gate believes
+    /// a report of that node only if it was stored after it ([`admit::gate`], owner's decisions
+    /// Q116 b, Q118 b).
+    pub fn ended_by_administrator(
+        &self,
+        node: &Name,
+    ) -> Result<Option<(NodeId, &cleared::Mark)>, MemberError> {
+        let mut latest: Option<(NodeId, &cleared::Mark)> = None;
+        for (id, r) in self.records() {
+            if &r.node != node || r.is_current() {
+                continue;
+            }
+            if let Some(m) = self.cleared(id)?.filter(|m| m.how.by_administrator())
+                && latest.is_none_or(|(_, l)| m.time > l.time)
+            {
+                latest = Some((id, m));
+            }
+        }
+        Ok(latest)
     }
 
     /// The cleared mark of member `id` ([`cleared`]): `None` when it has none; an error when the

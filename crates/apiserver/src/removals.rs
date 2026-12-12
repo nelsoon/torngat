@@ -103,7 +103,18 @@ async fn force_remove_role(
         return Err(ApiError::NotFound(format!("platform/nodes/{n}")));
     }
     match (req.role.member_kind(), req.member) {
-        (Some(kind), Some(id)) => end(st, &n, id, How::Forced, Some(kind), by).await,
+        (Some(kind), Some(id)) => {
+            end(
+                st,
+                &n,
+                id,
+                How::Forced,
+                Some(kind),
+                by,
+                req.drop_report_time,
+            )
+            .await
+        }
         _ => Err(compute_waits(st, &n, req.number.unwrap_or_default()).await?),
     }
 }
@@ -144,13 +155,22 @@ async fn forget(
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
-    end(st, &n, req.member, How::Forgotten, None, by).await
+    end(
+        st,
+        &n,
+        req.member,
+        How::Forgotten,
+        None,
+        by,
+        req.drop_report_time,
+    )
+    .await
 }
 
 /// Ends the wait for member `id` of node `n` by the administrator whose key the connection proved
-/// (`by`): `how` and `kind` as `torngat_members::cleared::end_wait` takes them. The answer is the
-/// removal as it ended ([`removal::ended`]), with what the machine may still hold; the node's
-/// report is not read.
+/// (`by`): `how`, `kind` and `drop_report_time` as `torngat_members::cleared::end_wait_as` takes
+/// them. The answer is the removal as it ended ([`removal::ended`]), with what the machine may
+/// still hold; the node's report is not read (only its stored time, by `end_wait_as`).
 async fn end(
     st: &AppState,
     n: &Name,
@@ -158,9 +178,16 @@ async fn end(
     how: How,
     kind: Option<MemberKind>,
     by: ClientKey,
+    drop_report_time: bool,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let now = OffsetDateTime::now_utc();
-    let (record, mark) = torngat_members::cleared::end_wait(&st.store, n, id, how, kind, by.0, now)
+    let ending = torngat_members::cleared::Ending {
+        how,
+        kind,
+        by: by.0,
+        now: OffsetDateTime::now_utc(),
+        drop_report_time,
+    };
+    let (record, mark) = torngat_members::cleared::end_wait_as(&st.store, n, id, ending)
         .await
         .map_err(|e| match e {
             MemberError::NoRecord(id) => ApiError::NotFound(format!("member {id}")),
@@ -185,7 +212,7 @@ async fn end(
             e => member_err(e),
         })?;
     let by = by.0.map_or_else(|| "none".to_owned(), |f| f.to_string());
-    tracing::info!(node = %n, member = id, how = how.token(), %by,
+    tracing::info!(node = %n, member = id, how = how.token(), %by, drop_report_time,
         "the wait for a removed member was ended by an administrator: nothing was erased on its node");
     removal::ended(id, &record, &mark, None)
         .map(Json)
