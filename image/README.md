@@ -291,7 +291,7 @@ and puts the previous extension back when they do not load. Nothing loads a prof
 extension ships one, and nothing starts the two units. `check-usr.sh` refuses an image without the
 masks, the library, the parser, the units or their scripts, with a condition in either unit, or
 with the agent's profile in the base. The boot check waits for the
-first two and for no swap (`boot-check`). `check-usr.sh` also refuses a second line setting the ptrace
+ptrace scope and lockdown and for no swap (`boot-check`). `check-usr.sh` also refuses a second line setting the ptrace
 scope (in `/usr` or the initrd), an initrd without `systemd-sysctl`, and debug or tracing mounts that are
 not masks. The node daemon runs as root bounded to four capabilities, in group `tss` only (the TPM's: its
 helper opens `/dev/tpmrm0`, `tss:tss` 0660, through it; `check-usr.sh` refuses an image without that udev rule or
