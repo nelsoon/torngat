@@ -915,6 +915,33 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// #144 7d, review round 3: a confirmation as the leader that was asked before the read index
+    /// recorded last (a slow one, started before it was deposed) leaves the follower half as it
+    /// is: only a later one ends it.
+    #[tokio::test]
+    async fn an_older_confirmation_leaves_a_later_read_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = no_leader(dir.path()).await;
+        let current = Current::with_bounds(
+            store.clone(),
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        );
+        assert!(current.read_from(Arc::new(Source::default())));
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        current.read_index().await.unwrap();
+        current.record(started, &Ok(()));
+        assert_eq!(
+            current.follow(),
+            Follow::Fresh,
+            "asked before the read index"
+        );
+        current.record(Instant::now(), &Ok(()));
+        assert_eq!(current.follow(), Follow::Lost, "asked after it");
+        store.shutdown().await.unwrap();
+    }
+
     /// The bound of the tests below: wide margins, for a loaded machine.
     const BOUND: Duration = Duration::from_secs(1);
     const MARGIN: Duration = Duration::from_millis(500);

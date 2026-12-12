@@ -1367,6 +1367,116 @@ async fn a_follower_deposed_soon_after_it_took_over_ends_its_streams() {
     store.shutdown().await.unwrap();
 }
 
+/// Case 20, review round 3 (S1): a leader deposed whose confirmations only come late (it waits)
+/// and whose identity read, due long since, makes its follower half fresh before its stream looks
+/// again: the stream it served as the leader does not go on as a follower's, it ends naming the
+/// leader (its node takes its stream again, and its heartbeats count for liveness at the leader).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leaders_stream_does_not_go_on_as_a_followers() {
+    use crate::leader::{Known, Leading};
+    let (_dir, store) = store().await;
+    set_streams(&store, true).await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let faults = Arc::new(Faults {
+        timing: Some(Timing {
+            identities_every: Duration::from_millis(200),
+            ..Timing::default()
+        }),
+        ..Default::default()
+    });
+    let index = NodeIndex::start_reading(store.clone(), faults.clone(), Reads::new(&store));
+    assert!(index.sync().await);
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        cert.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    rx.recv().await.unwrap().unwrap();
+    assert!(matches!(
+        index.view(&n("n1"), &cert),
+        View::Ready(As::Leader)
+    ));
+    // The identity read is due long since when it is deposed.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    *faults.leading.lock().unwrap() = Some(Leading::Other(Known {
+        id: 2,
+        node: Some(n("m2")),
+        control: Some("192.0.2.2:7443".parse().unwrap()),
+        api: None,
+        join: None,
+    }));
+    faults.late.store(true, SeqCst);
+    faults.follower.store(true, SeqCst);
+    until("fresh as a follower", Duration::from_secs(5), || {
+        matches!(index.view(&n("n1"), &cert), View::Ready(As::Follower))
+    })
+    .await;
+    let end = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("ends")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(end.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        end.metadata()
+            .get(torngat_proto::leader::NOT_LEADER)
+            .map(|v| v.to_str().unwrap()),
+        Some("1"),
+        "{end:?}"
+    );
+    assert!(
+        end.metadata()
+            .get(torngat_proto::leader::NOT_CURRENT)
+            .is_none()
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// Review round 3 (N1): with the setting `leader`, a member that does not lead and is reached
+/// anyway (the gate let the call through as the leader's, then it lost the lead) refuses a
+/// heartbeat and a stream as before 7d: `UNAVAILABLE`, never marked not current.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_the_setting_off_nothing_is_refused_as_not_current() {
+    let (_dir, store) = store().await;
+    set_streams(&store, false).await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let faults = Arc::new(Faults::default());
+    faults.follower.store(true, SeqCst);
+    faults.not_leader.store(true, SeqCst);
+    let index = NodeIndex::start_reading(store.clone(), faults.clone(), Reads::new(&store));
+    assert!(index.sync().await, "built");
+    assert_eq!(index.off_leader(), crate::leader::OffLeader::Off);
+    let not_current = |s: &tonic::Status| {
+        s.metadata()
+            .get(torngat_proto::leader::NOT_CURRENT)
+            .is_some()
+    };
+    let refused = crate::service::heartbeat_check(&index, &store, &n("n1"), &cert)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert!(!not_current(&refused), "{refused:?}");
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        cert.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    let end = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("ends")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(end.code(), tonic::Code::Unavailable);
+    assert!(!not_current(&end), "{end:?}");
+    store.shutdown().await.unwrap();
+}
+
 /// Case 20: a leader deposed while the setting is `voters` ends the streams it served as the
 /// leader with the refusal of a controller that does not lead (naming the leader), as before 7d:
 /// never as not current.
