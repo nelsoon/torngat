@@ -237,8 +237,21 @@ scenario_inventory() {
   local state
   state=$(guest systemctl show -P ActiveState torngat-boot-check.service)
   [ "$state" != activating ] || fail "the boot check is still running: wait for it"
-  # Passed (it stays active once it has): a failed or never-run check is not a node to count on.
-  [ "$state" = active ] || fail "the boot check is $state, not active (passed)"
+  # The check only runs in a trial boot (boot-complete.target, which requires it, is only started
+  # then): trial-boot (image/mkosi.extra/usr/lib/torngat/trial-boot) exits 0 in one. There it must
+  # have passed (it stays active once it has): a failed or never-run check is not a node to count on.
+  # Outside one it must be inactive and never started (no start, so no failed or timed out run).
+  # Exit 1 is "not a trial boot"; any other failure (ssh's 255, trial-boot's 2) is not an answer.
+  local rc
+  guest /usr/lib/torngat/trial-boot && rc=0 || rc=$?
+  case $rc in 0 | 1) ;; *) fail "cannot tell whether this is a trial boot (exit $rc)" ;; esac
+  if [ "$rc" = 0 ]; then
+    [ "$state" = active ] || fail "the boot check is $state, not active (passed), in a trial boot"
+  else
+    [ "$state" = inactive ] || fail "the boot check is $state, not inactive, outside a trial boot"
+    [ "$(guest systemctl show -P InactiveExitTimestampMonotonic torngat-boot-check.service)" = 0 ] ||
+      fail "the boot check ran outside a trial boot, which only a trial boot starts"
+  fi
   # CAP_DAC_OVERRIDE 1, CAP_DAC_READ_SEARCH 2, CAP_SYS_MODULE 16, CAP_SYS_PTRACE 19.
   out=$(guest 'for s in /proc/[0-9]*/status; do
       p=${s%/status}; p=${p#/proc/}
