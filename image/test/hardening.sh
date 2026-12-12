@@ -241,7 +241,11 @@ scenario_inventory() {
   # then): trial-boot (image/mkosi.extra/usr/lib/torngat/trial-boot) exits 0 in one. There it must
   # have passed (it stays active once it has): a failed or never-run check is not a node to count on.
   # Outside one it must be inactive and never started (no start, so no failed or timed out run).
-  if guest /usr/lib/torngat/trial-boot; then
+  # Exit 1 is "not a trial boot"; any other failure (ssh's 255, trial-boot's 2) is not an answer.
+  local rc
+  guest /usr/lib/torngat/trial-boot && rc=0 || rc=$?
+  case $rc in 0 | 1) ;; *) fail "cannot tell whether this is a trial boot (exit $rc)" ;; esac
+  if [ "$rc" = 0 ]; then
     [ "$state" = active ] || fail "the boot check is $state, not active (passed), in a trial boot"
   else
     [ "$state" = inactive ] || fail "the boot check is $state, not inactive, outside a trial boot"
