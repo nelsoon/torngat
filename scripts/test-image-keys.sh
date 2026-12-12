@@ -6,7 +6,8 @@
 # test switch only in a --dev image), image/check-cmdline.sh, which it runs on each UKI's command
 # line, image/extract-initrd.py, which it runs on the UKI's initrd, and
 # image/mkosi.extra/usr/lib/torngat/trial-boot (which boots are trial boots) and loader-var, on made-up
-# inputs.
+# inputs; and, with stand-ins for the tools they run, torngat-install-extension (the AppArmor
+# profiles' step), apparmor-root and apparmor-load.
 # Usage: scripts/test-image-keys.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."

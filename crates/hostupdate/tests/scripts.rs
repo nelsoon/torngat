@@ -5,6 +5,8 @@
 //! - `Version::parse` and its order and `valid_version` and `older` in the image's
 //!   `check-extensions` (the platform extension's version rule of `torngat-install-extension`).
 //!
+//! It also holds `torngat-install-extension`'s text to the order of its AppArmor profiles' step.
+//!
 //! Each case runs the script with bash, on a fixed list and on seeded random combinations.
 
 #![allow(clippy::unwrap_used)]
