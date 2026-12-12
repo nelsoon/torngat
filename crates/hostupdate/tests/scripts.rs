@@ -426,6 +426,63 @@ fn the_extension_version_rule_orders_as_version() {
     assert!(older > 100 && not > 100, "{older} {not}");
 }
 
+/// `torngat-install-extension` and the agent's AppArmor profiles (#144 step 1, S1-9b, owner's
+/// decision Q142 a): after each merge the script makes (the install, the rollback, the recovery
+/// of a run cut short) the merged extension's profiles are loaded before anything else, a load
+/// that fails at the install puts the previous extension back as a merge that fails does, and the
+/// agent is restarted only by the exit trap, after every load. The text of the commands printed
+/// for the operator (`*_cmd=`) is not code the script runs. What the steps do is in
+/// `scripts/test-image-keys.sh` (the `installer, …` cases).
+#[test]
+fn the_installer_loads_the_profiles_before_it_restarts_the_agent() {
+    let script =
+        std::fs::read_to_string(repo("image/mkosi.extra/usr/sbin/torngat-install-extension"))
+            .unwrap();
+    let code: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert_eq!(
+        code.iter()
+            .filter(|l| l.starts_with("load_profile() {"))
+            .count(),
+        1,
+        "one load_profile"
+    );
+    let mut install = 0;
+    let mut then_load = 0;
+    for (i, l) in code.iter().enumerate() {
+        if !l.split_whitespace().any(|w| w == "refresh") {
+            continue;
+        }
+        if l.starts_with("if ! refresh || ") && l.ends_with(" || ! load_profile; then") {
+            install += 1;
+        } else if l.starts_with("refresh || stuck ") {
+            assert!(
+                code.get(i + 1)
+                    .is_some_and(|n| n.starts_with("load_profile || stuck ")),
+                "the merge is not followed by the profiles' load: {l}"
+            );
+            then_load += 1;
+        } else {
+            panic!("a merge without a load of the profiles: {l}");
+        }
+    }
+    assert_eq!((install, then_load), (1, 2), "the three merges");
+    let restarts: Vec<&&str> = code
+        .iter()
+        .filter(|l| {
+            let printed = l
+                .split_once('=')
+                .is_some_and(|(k, _)| k.ends_with("_cmd") && !k.contains(' '));
+            !printed && l.contains("restart") && l.contains("torngatd")
+        })
+        .collect();
+    assert_eq!(restarts.len(), 1, "{restarts:?}");
+    assert!(restarts[0].starts_with("trap "), "{restarts:?}");
+}
+
 /// The os-release the image build writes (`image/mkosi.postinst.chroot`, plus the two lines mkosi
 /// adds) states the layout `check` requires, in the form it accepts: if the build stops writing
 /// `TORNGAT_LAYOUT=1` (or writes it quoted, twice, or with another value), no real image can be

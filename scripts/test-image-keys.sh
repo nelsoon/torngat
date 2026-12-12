@@ -399,6 +399,21 @@ usr_tree() {
     'KERNEL=="tpmrm[0-9]*", TAG+="systemd", MODE="0660", OWNER="tss", GROUP="tss"' \
     >"$usr/lib/udev/rules.d/60-tpm-udev.rules"
   printf 'root:x:0:\ntss:x:101:\n' >"$usr/lib/torngat/root/etc/group"
+  # AppArmor (#144 step 1, S1-9b): the image's masks of Debian's unit, in /usr and in the root's
+  # template; the library and the parser (stand-ins, where Debian puts them); the image's own
+  # loader and root device units, their scripts and the parser's configuration.
+  mkdir -p "$usr/lib/torngat/root/etc/systemd/system" "$usr/lib/x86_64-linux-gnu" "$usr/sbin"
+  cp -P image/mkosi.extra/usr/lib/systemd/system/apparmor.service "$usr/lib/systemd/system/"
+  cp -P image/mkosi.extra/etc/systemd/system/apparmor.service "$usr/lib/torngat/root/etc/systemd/system/"
+  echo library >"$usr/lib/x86_64-linux-gnu/libapparmor.so.1.12.0"
+  ln -s libapparmor.so.1.12.0 "$usr/lib/x86_64-linux-gnu/libapparmor.so.1"
+  echo program >"$usr/sbin/apparmor_parser"
+  for m in torngat-apparmor.service torngat-apparmor-root.service; do
+    cp "image/mkosi.extra/usr/lib/systemd/system/$m" "$usr/lib/systemd/system/"
+  done
+  for m in apparmor-load apparmor-root apparmor-parser.conf; do
+    cp "image/mkosi.extra/usr/lib/torngat/$m" "$usr/lib/torngat/"
+  done
 }
 dev_dropin() {
   sed -n '/^  cat >"$extra\/usr\/$dev_hook" <<.EOF.$/,/^EOF$/p' image/build.sh | sed '1d;$d' \
@@ -480,6 +495,34 @@ for u in systemd-boot-update.service systemd-sysupdate.timer systemd-sysupdate-r
   usr_tree; mkdir "$usr/lib/systemd/system/timers.target.wants"; ln -s "../$u" "$usr/lib/systemd/system/timers.target.wants/$u"
   usr_check fail "usr check, a link named $u in /usr: refused" release
 done
+# AppArmor (#144 step 1, S1-9b): Debian's unit (it would load /etc/apparmor.d) a mask in /usr and in
+# the root's template; the library (without it systemd ignores AppArmorProfile=) and the parser; the
+# loader and the root device's unit, never skipped by a condition; no profile of the agent in the
+# base (it comes with the extension).
+for where in lib/systemd/system lib/torngat/root/etc/systemd/system; do
+  usr_tree; rm "$usr/$where/apparmor.service"
+  usr_check fail "usr check, no apparmor.service mask in /usr/$where: refused" release
+  usr_tree; rm "$usr/$where/apparmor.service"; echo "[Service]" >"$usr/$where/apparmor.service"
+  usr_check fail "usr check, apparmor.service in /usr/$where a unit, not a mask: refused" release
+done
+usr_tree; rm "$usr"/lib/x86_64-linux-gnu/libapparmor.so.1*
+usr_check fail 'usr check, no libapparmor.so.1: refused' release
+usr_tree; rm "$usr/lib/x86_64-linux-gnu/libapparmor.so.1.12.0"
+usr_check fail 'usr check, libapparmor.so.1 a link to nothing: refused' release
+usr_tree; rm "$usr/sbin/apparmor_parser"
+usr_check fail 'usr check, no apparmor_parser: refused' release
+for f in systemd/system/torngat-apparmor.service systemd/system/torngat-apparmor-root.service \
+  torngat/apparmor-load torngat/apparmor-root torngat/apparmor-parser.conf; do
+  usr_tree; rm "$usr/lib/$f"
+  usr_check fail "usr check, no /usr/lib/$f: refused" release
+done
+usr_tree; sed -i 's/^\[Unit\]$/&\nConditionPathExists=\/usr\/lib\/torngat\/apparmor.d\/torngat-agent/' \
+  "$usr/lib/systemd/system/torngat-apparmor.service"
+usr_check fail 'usr check, a Condition line in the loader: refused' release
+usr_tree; sed -i 's/^\[Unit\]$/&\n  AssertPathExists=\/run/' "$usr/lib/systemd/system/torngat-apparmor-root.service"
+usr_check fail 'usr check, an Assert line in the root device'"'"'s unit: refused' release
+usr_tree; mkdir "$usr/lib/torngat/apparmor.d"; echo 'profile torngat-agent {}' >"$usr/lib/torngat/apparmor.d/torngat-agent"
+usr_check fail 'usr check, the agent'"'"'s profile in the base: refused' release
 rm -rf "$usr" "$initrd"
 
 # check-cmdline.sh on made-up command lines, the first one shaped like the image's own.
@@ -863,6 +906,152 @@ done
 efivar LoaderInfo '\x06\0\0\0'
 loader_var value 'loader-var, no LoaderInfo (no systemd-boot), default mode: read' '\x06\0\0\0' 'a999621d-2ba0-4853-aad5-8123c0bd01be'
 efivar LoaderBootCountPath '\x06\0\0\0'
+
+# stray SCRIPT TREE: the absolute paths SCRIPT names outside TREE (comments left out): none, once
+# every path it looks at is moved under the test tree.
+stray() {
+  grep -vE '^[[:space:]]*#' "$1" | grep -oE '(^|[ "(<=])/(run|var|usr|etc|proc|sys)/[^ ")]*' | grep -vF "$2" || true
+}
+
+# torngat-install-extension (#144 step 1, S1-9b, owner's decision Q142 a): after each merge it makes,
+# the merged extension's AppArmor profiles are loaded, and a load that fails at the install puts the
+# previous extension back. Run with its paths moved under a tree of its own and stand-ins for
+# systemctl, flock and check-extensions: no root, no real extension. An extension here is a text
+# file: its version, its profiles (good: they load, bad: they do not) and whether it merges. The
+# systemctl stand-in merges the file in place (its release file and profile file appear under the
+# tree) and logs each merge, load and restart.
+inst=$tmp/inst
+mkdir -p "$inst/bin" "$inst/usr/lib/torngat"
+sed -e "s|/var/lib/extensions|$inst/var/lib/extensions|g" \
+  -e "s|/usr/lib/extension-release.d|$inst/usr/lib/extension-release.d|g" \
+  -e "s|/usr/lib/torngat/|$inst/usr/lib/torngat/|g" \
+  image/mkosi.extra/usr/sbin/torngat-install-extension >"$tmp/install-extension"
+report "" "$(stray "$tmp/install-extension" "$inst")" 'installer, every path it looks at is moved under the test tree'
+cat >"$inst/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+x=$INST/usr/lib/extension-release.d/extension-release.torngat-platform p=$INST/usr/lib/torngat/apparmor.d
+case "$*" in
+  "reset-failed systemd-sysext.service") ;;
+  "restart systemd-sysext.service")
+    rm -rf "$x" "$p"
+    f=$INST/var/lib/extensions/torngat-platform.raw
+    if [ -f "$f" ] && ! grep -qx merges=no "$f"; then
+      v=$(sed -n 's/^version=//p' "$f")
+      echo "SYSEXT_VERSION_ID=$v" >"$x"
+      mkdir "$p" && sed -n "s/^profiles=/$v /p" "$f" >"$p/torngat-agent"
+      echo "merge $v" >>"$INST/calls"
+    else
+      echo "merge nothing" >>"$INST/calls"
+    fi ;;
+  "reload-or-restart torngat-apparmor.service")
+    echo "load $(cat "$p/torngat-agent" 2>&1)" >>"$INST/calls"
+    [[ $(cat "$p/torngat-agent") == *' good' ]] ;;
+  "try-restart torngatd.service" | "try-restart torngat-controller.service") echo "restart ${2%.service}" >>"$INST/calls" ;;
+  *) echo "unexpected: systemctl $*" >>"$INST/calls"; exit 2 ;;
+esac
+EOF
+printf '#!/bin/sh\nexit 0\n' >"$inst/bin/flock"
+printf '#!/bin/sh\n[ "$1" = --update ] && sed -n "s/^version=//p" "$2"\n' >"$inst/usr/lib/torngat/check-extensions"
+chmod +x "$inst/bin/systemctl" "$inst/bin/flock" "$inst/usr/lib/torngat/check-extensions"
+ext() { # FILE VERSION PROFILES [merges=no]
+  printf 'version=%s\nprofiles=%s\n%s\n' "$2" "$3" "${4:-}" >"$1"
+}
+in_place() { ext "$inst/var/lib/extensions/torngat-platform.raw" "$@"; }
+left_as_prev() { ext "$inst/var/lib/extensions/torngat-platform.prev" "$@"; }
+# installer WANT-EXIT WANT-CALLS LABEL SETUP...: SETUP (in a fresh tree) writes $inst/new and what is
+# in place, then the install of $inst/new; its exit status and the stand-in's log, one line a step.
+installer() {
+  local want=$1 calls=$2 label=$3 rc=0
+  shift 3
+  rm -rf "$inst/var" "$inst/usr/lib/extension-release.d" "$inst/usr/lib/torngat/apparmor.d" "$inst/calls"
+  mkdir -p "$inst/var/lib/extensions" "$inst/usr/lib/extension-release.d"
+  touch "$inst/calls"
+  "$@"
+  INST=$inst PATH=$inst/bin:$PATH sh "$tmp/install-extension" "$inst/new" >/dev/null 2>"$inst/err" || rc=$?
+  report "exit $want: $calls" "exit $rc: $(paste -sd, "$inst/calls")" "$label"
+}
+installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge 2026.1.0,load 2026.1.0 good,restart torngatd,restart torngat-controller' \
+  'installer, the new profiles do not load: the previous extension put back, merged, its profiles loaded, exit 1' \
+  eval 'in_place 2026.1.0 good; ext "$inst/new" 2026.2.0 bad'
+ok 'installer, the new profiles do not load: the previous file in place, no .prev left' \
+  eval 'grep -qx version=2026.1.0 "$inst/var/lib/extensions/torngat-platform.raw" && [ ! -e "$inst/var/lib/extensions/torngat-platform.prev" ]'
+ok 'installer, the new profiles do not load: said so' grep -q 'its AppArmor profiles do not load' "$inst/err"
+installer 0 'merge 2026.2.0,load 2026.2.0 good,restart torngatd,restart torngat-controller' \
+  'installer, the new profiles load: then the agent is restarted' \
+  eval 'in_place 2026.1.0 good; ext "$inst/new" 2026.2.0 good'
+installer 1 'merge nothing,merge nothing,restart torngatd,restart torngat-controller' \
+  'installer, nothing merged after the rollback: no load asked' \
+  ext "$inst/new" 2026.2.0 good merges=no
+installer 0 'merge 2026.1.0,load 2026.1.0 good,merge 2026.2.0,load 2026.2.0 good,restart torngatd,restart torngat-controller' \
+  'installer, an install cut short with no file in place: .prev put back, merged, its profiles loaded' \
+  eval 'left_as_prev 2026.1.0 good; ext "$inst/new" 2026.2.0 good'
+installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge 2026.1.0,load 2026.1.0 bad,restart torngatd,restart torngat-controller' \
+  'installer, the previous profiles do not load again either: stops' \
+  eval 'in_place 2026.1.0 bad; ext "$inst/new" 2026.2.0 bad'
+ok 'installer, the previous profiles do not load again either: the command to finish by hand' \
+  grep -q '^  systemctl reload-or-restart torngat-apparmor && systemctl try-restart torngatd' "$inst/err"
+
+# apparmor-root (#144 step 1, S1-9b, owner's decision Q73 a): the rule that denies the agent the
+# root's device, from the device of / (a stand-in mountpoint), with /sys/dev/block and its output
+# directory moved under a tree of its own, laid out as sysfs (/sys/dev/block/MAJ:MIN a link to the
+# device's directory, which has dm/name for a device-mapper node).
+rr=$tmp/rootrule
+mkdir -p "$rr/bin" "$rr/sys/dev/block"
+sed -e "s|/sys/dev/block|$rr/sys/dev/block|g" -e "s|/run/torngat-apparmor|$rr/run/torngat-apparmor|g" \
+  image/mkosi.extra/usr/lib/torngat/apparmor-root >"$tmp/apparmor-root"
+report "" "$(stray "$tmp/apparmor-root" "$rr")" 'root rule, every path it looks at is moved under the test tree'
+printf '#!/bin/sh\n[ "$*" = "-d /" ] && [ -n "$ROOT_DEV" ] && echo "$ROOT_DEV"\n' >"$rr/bin/mountpoint"
+chmod +x "$rr/bin/mountpoint"
+blockdev() { # MAJ:MIN NAME [DM-NAME]: a block device; with DM-NAME, a device-mapper one
+  mkdir -p "$rr/sys/devices/virtual/block/$2"
+  [ $# = 2 ] || { mkdir "$rr/sys/devices/virtual/block/$2/dm"; echo "$3" >"$rr/sys/devices/virtual/block/$2/dm/name"; }
+  ln -s "../../devices/virtual/block/$2" "$rr/sys/dev/block/$1"
+}
+blockdev 253:3 dm-3 root; blockdev 253:10 dm-10 root; blockdev 253:4 dm-4 usr; blockdev 8:2 sda2
+# root_rule WANT(the file's text, or refused) LABEL DEVICE-OF-/ (empty: mountpoint fails)
+root_rule() {
+  local got d=$rr/run/torngat-apparmor
+  rm -rf "$rr/run"
+  if ROOT_DEV=$3 PATH=$rr/bin:$PATH sh "$tmp/apparmor-root" 2>/dev/null; then
+    got=$(cat "$d/root-device")
+    [ "$(ls -A "$d")" = root-device ] && [ "$(stat -c %a "$d" "$d/root-device" | paste -sd' ')" = '755 644' ] ||
+      got="$got, but: $(ls -lA "$d" | paste -sd' ')"
+  else
+    got=refused
+    [ -z "$(ls -A "$d" 2>/dev/null)" ] || got="refused, but left $(ls -A "$d" | paste -sd' ')"
+  fi
+  report "$1" "$got" "$2"
+}
+root_rule 'deny /dev/dm-3 rwklmx,  # 253:3' 'root rule, the root on dm-3: its one rule' 253:3
+root_rule 'deny /dev/dm-10 rwklmx,  # 253:10' 'root rule, the root on dm-10: dm-10, not dm-1' 253:10
+root_rule refused 'root rule, a device-mapper node not named root: refused, no file' 253:4
+root_rule refused 'root rule, not a device-mapper node: refused, no file' 8:2
+root_rule refused 'root rule, no such device: refused, no file' 253:99
+root_rule refused 'root rule, mountpoint fails: refused, no file' ''
+root_rule refused 'root rule, not a device number: refused, no file' '../../devices/virtual/block/dm-3'
+root_rule refused 'root rule, two lines: refused, no file' $'253:3\n253:3'
+ok 'root rule, written under another name, then renamed' \
+  grep -qxF 'mv -f -- "$new" "$out/root-device"' image/mkosi.extra/usr/lib/torngat/apparmor-root
+
+# apparmor-load (#144 step 1, S1-9b): compiles every profile, then loads them, the second step only
+# when the first passed. A stand-in apparmor_parser records each call's arguments and fails at the
+# call FAIL_AT names, with status 3 at the first, 4 at the second.
+ld=$tmp/loader
+mkdir -p "$ld/bin"
+printf '#!/bin/sh\necho "$*" >>"$LD/calls"\nn=$(wc -l <"$LD/calls")\n[ "$n" != "$FAIL_AT" ] || exit $((n + 2))\n' \
+  >"$ld/bin/apparmor_parser"
+chmod +x "$ld/bin/apparmor_parser"
+parse='--config-file /usr/lib/torngat/apparmor-parser.conf --skip-cache'
+profiles='--base /usr/lib/torngat/apparmor.d /usr/lib/torngat/apparmor.d/torngat-agent'
+loader() { # WANT-EXIT WANT-CALLS LABEL FAIL_AT
+  local rc=0
+  : >"$ld/calls"
+  LD=$ld FAIL_AT=$4 PATH=$ld/bin:$PATH sh image/mkosi.extra/usr/lib/torngat/apparmor-load 2>/dev/null || rc=$?
+  report "exit $1: $2" "exit $rc: $(paste -sd'|' "$ld/calls")" "$3"
+}
+loader 0 "$parse --skip-kernel-load $profiles|$parse --replace $profiles" 'loader, compiles, then loads' 0
+loader 3 "$parse --skip-kernel-load $profiles" 'loader, the compile fails: nothing loaded, its status' 1
+loader 4 "$parse --skip-kernel-load $profiles|$parse --replace $profiles" 'loader, the load fails: its status' 2
 
 # image/tools/check-initrd, which build.sh runs on the initrd of each UKI: initrds made here as mkosi
 # makes them (a zstd-compressed cpio archive), with the masks image/initrd/mkosi.extra ships.
