@@ -116,6 +116,10 @@ Going back to the previous release is a plain update back: it ignores the number
   every request `503` with `Retry-After`, `torngat version`, the redirect to the leader and a request without a key
   included: its copy may be behind, so it no longer checks your key against it. The client tries its next address. These answers do not
   count towards the limit of refused requests.
+- During an election, a controller or standby that knows no leader answers every request `503` with `Retry-After`
+  at once, `torngat version` and a request without a valid key included, where it answered the version or `401`
+  for up to 3 s: it checks no key while no leader is known. The client tries its next address; these answers do
+  not count towards the limit of refused requests.
 - Any request may carry `consistency=leader` in its query, to be answered by the leader, current. Any other value of
   `consistency`, an empty one or the parameter twice is refused `400` once your key is checked. A controller of the
   previous version ignores the parameter (and answers every read from the leader anyway).

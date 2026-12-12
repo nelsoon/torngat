@@ -462,6 +462,183 @@ async fn no_leader_is_a_503_and_the_cli_moves_on() {
     three.shutdown().await;
 }
 
+/// Bounds of `Current` under which a copy made fresh stays fresh for the whole test.
+const LASTING: (Duration, Duration) = (Duration::from_secs(60), Duration::from_secs(120));
+
+impl Three {
+    /// [`Three::form`], whether each controller's copy is fresh kept with [`LASTING`]'s bounds.
+    async fn form_lasting(listener: Listener) -> Self {
+        let dir = TempDir::new().unwrap();
+        let unreachable = |_| {
+            use torngat_apiserver::{ConsoleError, Consoles};
+            Consoles::new(
+                |_, _, _| async { Err(ConsoleError::Unreachable) },
+                |_, _, _| async { Err(ConsoleError::Unreachable) },
+            )
+        };
+        Self {
+            cluster: testing::Three::form_with(dir.path(), listener, unreachable, LASTING).await,
+            _dir: dir,
+        }
+    }
+}
+
+/// Makes the copy of `cut` (a follower) fresh, then cuts it off and makes it know no leader: it
+/// starts an election it cannot win, and no other after it. Its copy is still fresh then.
+async fn fresh_and_no_leader(three: &Three, cut: torngat_store::NodeId) {
+    three.current(cut).catch_up().await.unwrap();
+    three.net.isolate(cut);
+    three
+        .store(cut)
+        .raft()
+        .trigger()
+        .elect(false)
+        .await
+        .unwrap();
+    three.store(cut).raft().runtime_config().elect(false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while three.store(cut).known_leader().is_some() {
+        assert!(Instant::now() < deadline, "still names a leader");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        three.current(cut).follow(),
+        torngat_members::leader::Follow::Fresh
+    );
+}
+
+/// Q121 (owner, 2026-12-12): a controller that knows no leader looks at no key on a route that
+/// does not accept a slightly-old read (every route of this version, and an unknown path), however
+/// fresh its copy: the administrator, another key and a caller without a certificate are all
+/// answered `503` with `Retry-After: 1` at once (`KeyUnchecked`), its version included; no
+/// `Location`, no controller named. Before, its fresh copy checked the key: `200` for the
+/// version, `401` for the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_knows_no_leader_checks_no_key_however_fresh_its_copy() {
+    // The loopback listener: no refusal limit, so that no answer is a `429`.
+    let three = Three::form_lasting(Listener::Loopback).await;
+    let leader = three.leader_id().await;
+    let cut = three.others(leader)[0];
+    fresh_and_no_leader(&three, cut).await;
+    let names = three.names();
+    let table = torngat_apiserver::routes::table();
+    let mut requests: Vec<(String, String)> = [
+        Group::Version,
+        Group::Writes,
+        Group::Reads,
+        Group::Operations,
+        Group::Console,
+        Group::Upload,
+        Group::Nodes,
+        Group::Security,
+        Group::Backup,
+    ]
+    .into_iter()
+    .map(|g| {
+        let r = table.routes().iter().find(|r| r.group == g).unwrap();
+        (r.verb.method().to_string(), sample(r.path))
+    })
+    .collect();
+    requests.push(("GET".into(), "/v1/nope".into()));
+    requests.push(("PUT".into(), "/v1/version".into()));
+    for (method, path) in &requests {
+        for key in [admin(), other(), None] {
+            let a = three.call(three.api(cut), key, method, path, None).await;
+            let case = format!("{method} {path} {}: {}", key.is_some(), a.text());
+            assert_eq!(a.status, 503, "{case}");
+            assert_eq!(a.header("retry-after"), Some("1"), "{case}");
+            assert_eq!(a.json()["error"]["status"], "UNAVAILABLE", "{case}");
+            assert!(
+                a.json()["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("key cannot be checked"),
+                "{case}"
+            );
+            assert!(a.header("location").is_none(), "{case}");
+            for name in &names {
+                assert!(!a.text().contains(name.as_str()), "{name}: {case}");
+            }
+        }
+    }
+    assert_eq!(
+        three.current(cut).follow(),
+        torngat_members::leader::Follow::Fresh,
+        "the answers were not those of a copy behind"
+    );
+    three.shutdown().await;
+}
+
+/// Q121: a controller that knows no leader counts no refusal (it looked at no key): past the
+/// refusal limit, another key and a caller without a certificate are still `503`, never `429`,
+/// and it asks its store no read index and no write (the store's op counts, which do not count
+/// reads of the copy: that no key was checked is what the `503`s, never a `401` or `429`, prove).
+/// Before, its fresh copy refused them `401`, then `429`. Once a
+/// leader is known again, the administrator is sent on at once, without a new read index: the
+/// rule is the leader's absence, not a state that sticks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_knows_no_leader_counts_no_refusal() {
+    let three = Three::form_lasting(Listener::Network).await;
+    let leader = three.leader_id().await;
+    let cut = three.others(leader)[0];
+    fresh_and_no_leader(&three, cut).await;
+    let before = three.store(cut).op_counts();
+    let limit = torngat_apiserver::auth::MAX_REFUSALS as usize;
+    for key in [other(), None, admin()] {
+        for i in 0..limit + 5 {
+            let a = three.call(three.api(cut), key, "GET", TOKENS, None).await;
+            assert_eq!(a.status, 503, "{} call {i}: {}", key.is_some(), a.text());
+            assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
+        }
+    }
+    assert_eq!(
+        three.store(cut).op_counts(),
+        before,
+        "no read index asked, no write"
+    );
+    // A leader again (not the member cut off: it starts no election).
+    three.net.heal();
+    let leader = three.leader_id().await;
+    assert_ne!(leader, cut);
+    let before = three.store(cut).op_counts();
+    let a = three
+        .call(three.api(cut), admin(), "GET", TOKENS, None)
+        .await;
+    assert_eq!(a.status, 307, "{}", a.text());
+    assert_eq!(location(&a, TOKENS), three.api(leader));
+    assert_eq!(
+        three.store(cut).op_counts(),
+        before,
+        "its copy fresh: no read index asked"
+    );
+    three.shutdown().await;
+}
+
+/// Q121: a full refusal count is still `429` on a controller that knows no leader: it is checked
+/// first, before anything else (the same before and after the rule).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_refusal_count_is_429_also_with_no_leader_known() {
+    let three = Three::form_lasting(Listener::Network).await;
+    let leader = three.leader_id().await;
+    let cut = three.others(leader)[0];
+    three.current(cut).catch_up().await.unwrap();
+    let limit = torngat_apiserver::auth::MAX_REFUSALS as usize;
+    for i in 0..limit {
+        let a = three
+            .call(three.api(cut), other(), "GET", TOKENS, None)
+            .await;
+        assert_eq!(a.status, 401, "call {i}: {}", a.text());
+    }
+    fresh_and_no_leader(&three, cut).await;
+    for key in [other(), None, admin()] {
+        for path in [TOKENS, "/v1/version"] {
+            let a = three.call(three.api(cut), key, "GET", path, None).await;
+            assert_eq!(a.status, 429, "{} {path}: {}", key.is_some(), a.text());
+        }
+    }
+    three.shutdown().await;
+}
+
 /// Case 8: at a controller that does not lead, a caller without a certificate, or with one that is
 /// not an administrator key, gets `401`: no `Location`, no controller named; past the refusal limit
 /// `429`, the same.
