@@ -21,8 +21,10 @@
 # (crates/hostupdate) does not refuse them either, as for lockdown= (Q65 a); extending that gap to
 # these words is for the owner's approval in the PR (SECURITY-NOTES).
 # Also no bootconfig word (it can load kernel parameters from the initrd, outside the line), and no
-# initcall_blacklist= with an entry that starts with apparmor or aa_ (it would skip AppArmor's own
-# initcalls); other initcall_blacklist= uses (device passthrough) stay allowed (Q156 b).
+# initcall_blacklist= with an entry that starts with apparmor or aa_, or is securityfs_init (it
+# would skip AppArmor's set-up or the securityfs its profiles load through). Not every AppArmor
+# initcall is named (init_profile_hash, harmless, passes); other initcall_blacklist= uses (device
+# passthrough) stay allowed (Q156 b).
 # A word -- (after which the kernel reads no option, so a lockdown= there would not count) is
 # refused by check-cmdline.sh, which build.sh runs first; not checked again here.
 # NAME is only for the messages. Tested by scripts/test-image-keys.sh (the "lockdown, ..." cases).
@@ -45,10 +47,11 @@ for w in "${words[@]}"; do
     die "the command line of $name must have no bootconfig word (it has: $w)"
     ;;
   initcall_blacklist=*)
-    # Only a list that names an AppArmor initcall (apparmor_* or aa_*); other uses stay allowed.
+    # Only an entry apparmor*, aa_* or securityfs_init; other uses stay allowed.
     IFS=, read -r -a entries <<<"${w#*=}"
     for e in "${entries[@]}"; do
-      [[ $e != apparmor* && $e != aa_* ]] || die "the command line of $name must not blacklist an AppArmor initcall (it has: $w)"
+      [[ $e != apparmor* && $e != aa_* && $e != securityfs_init ]] ||
+        die "the command line of $name must not blacklist AppArmor's or securityfs' initcalls (it has: $w)"
     done
     ;;
   esac
