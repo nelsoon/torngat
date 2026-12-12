@@ -813,13 +813,122 @@ async fn the_bootstrap_latch_is_one_per_replica() {
         first.admit(Some(&certs(&c, &c1)), Call::Append).unwrap().id,
         1
     );
-    // The latch closes (as when this replica first knows a voter).
-    assert!(wired.latch().knows(true));
+    // The latch closes (as when this replica has applied its own addition).
+    assert!(wired.latch().ends(true));
     let again = wired.authority(Some(bootstrap()));
     assert_eq!(
         again.admit(Some(&certs(&c, &c1)), Call::Append),
         Err(Refusal::NotMember)
     );
+    wired.store.shutdown().await.unwrap();
+}
+
+/// A replica of member 2 with no record of anyone, its store initialized with `voters` and, when
+/// `applied`, waited for until it has applied its own addition; and the leader named for it (c1).
+async fn named_leader_replica(
+    c: &Cluster,
+    dir: &TempDir,
+    n2: &Cred,
+    c1: &Cred,
+    voters: &[NodeId],
+    applied: bool,
+) -> (crate::Wired, Bootstrap) {
+    let wired = crate::Wired::open(
+        dir.path(),
+        2,
+        c.uid,
+        c.ca.cert_der(),
+        n2.cert(&c.ca),
+        torngat_store::default_config(),
+    )
+    .await
+    .unwrap();
+    init_voters(&wired.store, voters).await;
+    if applied {
+        wired
+            .store
+            .raft()
+            .wait(Some(Duration::from_secs(20)))
+            .metrics(crate::wired::applied_own_addition, "own addition applied")
+            .await
+            .unwrap();
+    }
+    shows(&wired.roster, "no record", |m| m.is_empty()).await;
+    let leader = Member {
+        id: 1,
+        node: c1.node.clone(),
+        address: address(1),
+        spki_sha256: c1.spki(),
+        kind: Kind::Controller,
+        removed: false,
+        learns: false,
+    };
+    (wired, Bootstrap { leader })
+}
+
+/// Q125 a. A replica that knows a voter but has not applied its own addition (its first data
+/// stopped before the leader's record: here a membership of two voters that it alone cannot
+/// commit) still takes the leader it was named, by its pinned key, for an append or a snapshot,
+/// and for nothing else; no other caller is taken by that rule, nor the leader's name with another
+/// key. Once it has applied its addition (here: its own only voter), the bootstrap rule has ended:
+/// the same leader, with no record here, is refused, by the gate and before TLS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n2, n3) = (
+        Cred::new(&c.ca, "c1", now),
+        Cred::new(&c.ca, "n2", now),
+        Cred::new(&c.ca, "n3", now),
+    );
+    let other_key = Cred::new(&c.ca, "c1", now);
+
+    let dir = TempDir::new().unwrap();
+    let (wired, b) = named_leader_replica(&c, &dir, &n2, &c1, &[1, 2], false).await;
+    assert!(crate::knows_voters(&wired.store).await.unwrap());
+    let gate = wired.authority(Some(b));
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &c1)), Call::Append).unwrap().id,
+        1
+    );
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &c1)), Call::Snapshot)
+            .unwrap()
+            .id,
+        1
+    );
+    for call in [
+        Call::Vote,
+        Call::ReadIndex,
+        Call::RenewPeer,
+        Call::ControllerKeys,
+    ] {
+        assert_eq!(
+            gate.admit(Some(&certs(&c, &c1)), call),
+            Err(Refusal::NotAllowed),
+            "{call:?}"
+        );
+    }
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &n3)), Call::Append),
+        Err(Refusal::NotMember)
+    );
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &other_key)), Call::Append),
+        Err(Refusal::KeyChanged)
+    );
+    assert!(gate.admits_source(ip(1)));
+    assert!(!gate.admits_source(ip(3)));
+    wired.store.shutdown().await.unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let (wired, b) = named_leader_replica(&c, &dir, &n2, &c1, &[2], true).await;
+    let gate = wired.authority(Some(b));
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::NotMember)
+    );
+    assert!(!gate.admits_source(ip(1)));
     wired.store.shutdown().await.unwrap();
 }
 

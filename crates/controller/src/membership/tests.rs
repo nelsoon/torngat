@@ -88,6 +88,20 @@ fn each_member_moves_one_step_from_what_the_records_and_raft_say() {
     assert_eq!(plan(&m, &raft(&[]), yes), vec![]);
 }
 
+/// A learner that has matched nothing has received no data: it is not `ready`, however short the
+/// leader's log (Q126 a; the lab saw a standby `ready` within 4 s and 37 entries behind, never
+/// caught up). Once it has matched an entry within [`READY_LAG`] of the last, it is.
+#[test]
+fn a_learner_that_matched_nothing_is_not_ready_even_on_a_short_log() {
+    let m = members(&[(2, standby("s2", MemberState::Learner))]);
+    let mut short = raft(&[2]);
+    short.last_log = 37;
+    short.matched.remove(&2);
+    assert_eq!(plan(&m, &short, yes), vec![]);
+    short.matched.insert(2, 0);
+    assert_eq!(plan(&m, &short, yes), vec![Step::Ready(2)]);
+}
+
 /// A member a restore marked `removing` (it never was in this cluster's Raft group) goes to
 /// `removed` and is never added, whatever its node.
 #[test]

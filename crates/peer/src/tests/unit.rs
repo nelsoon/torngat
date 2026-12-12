@@ -737,15 +737,19 @@ async fn the_dialer_drops_connections_of_members_removed_or_gone() {
     assert_eq!(d.dialed(), Vec::<NodeId>::new(), "a member removed");
 }
 
-/// Bootstrap is a one-way latch: once this replica has known a voter, its bootstrap leader is not
-/// taken again, even if its membership comes to show no voter.
+/// Bootstrap is a one-way latch: once this replica has applied its own addition, its bootstrap
+/// leader is not taken again, whatever its membership comes to show. (Its name is older than
+/// Q125 a: the latch used to close on the first voter known.)
 #[test]
 fn bootstrap_ends_for_good_once_a_voter_is_known() {
     let ended = crate::auth::BootstrapEnded::default();
-    assert!(!ended.knows(false), "no voter known yet: bootstrap");
-    assert!(!ended.knows(false));
-    assert!(ended.knows(true), "a voter known: ended");
-    assert!(ended.knows(false), "and it stays ended");
+    assert!(
+        !ended.ends(false),
+        "its addition not applied yet: bootstrap"
+    );
+    assert!(!ended.ends(false));
+    assert!(ended.ends(true), "its addition applied: ended");
+    assert!(ended.ends(false), "and it stays ended");
 }
 
 /// The limiter's map is bounded: past its keys, a new key whose cause has many shares one key of

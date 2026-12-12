@@ -567,7 +567,7 @@ impl Local {
     }
 
     /// Acts on what a report says for `node.json`: the first leader named is removed once the
-    /// program's store knows a voter; a `left` is written as the node's leave (once: a report
+    /// program's store has applied its own addition; a `left` is written as the node's leave (once: a report
     /// that names it again after the section went changes nothing).
     fn take(&self, r: &Report) -> Res<()> {
         let held = crate::node_config(&self.data)?.member.map(|m| m.id);
@@ -1546,7 +1546,7 @@ mod tests {
     }
 
     /// What the program reports is acted on in `node.json` for the membership it names only:
-    /// the first leader goes once its store knows a voter, and a `left` writes the controller's
+    /// the first leader goes once its store has applied its own addition, and a `left` writes the controller's
     /// leave and tells the membership loop; another id changes nothing.
     #[tokio::test]
     async fn a_report_is_acted_on_for_the_section_s_membership_only() {

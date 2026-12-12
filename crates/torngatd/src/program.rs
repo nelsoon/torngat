@@ -460,7 +460,7 @@ impl Reports {
         });
     }
 
-    /// Member `id`'s store knows a voter: its first leader removed from the copy in `data` (never
+    /// Member `id`'s store has applied its own addition: its first leader removed from the copy in `data` (never
     /// taken again, the agent away or not), and reported for the agent to do the same in
     /// `node.json`.
     pub(crate) fn voters_known(&self, data: &Path, id: NodeId) {

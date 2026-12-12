@@ -543,6 +543,24 @@ async fn a_standby_takes_the_log_by_appends_when_the_leader_s_record_is_past_its
     assert_eq!(refused, (0, 0, 0));
 }
 
+/// Q126 a. A standby added to a leader whose log is far shorter than `READY_LAG`, whose copy
+/// never answers (its store and listener not started), is a learner in Raft and stays `learner`:
+/// the leader's own metrics show it matched nothing, so it received no data and is not `ready`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_learner_that_received_nothing_is_not_made_ready() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    reconcile_until(leader.store(), 2, MemberState::Learner).await;
+    let (raft, _) = RaftView::of(leader.store());
+    assert!(raft.last_log < membership::READY_LAG, "{}", raft.last_log);
+    assert_eq!(raft.matched.get(&2), None);
+    assert!(!passes(leader.store()).await.contains(&Step::Ready(2)));
+    let m = torngat_members::read(leader.store()).await.unwrap();
+    assert_eq!(state(&m, 2), Some(MemberState::Learner));
+    leader.stop().await;
+}
+
 /// A learner is added only for a node that is active and is enrolled with the key its record
 /// holds: before that, a pass makes no step and Raft's membership stays as it is. (A node that
 /// does not exist: its record ends, `a_record_whose_node_is_gone_ends`.)

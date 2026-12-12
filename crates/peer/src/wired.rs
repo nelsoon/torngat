@@ -138,8 +138,8 @@ impl Wired {
     }
 }
 
-/// Whether `store`'s Raft knows a voter: a replica that does has had its first data, and its
-/// bootstrap leader is never taken again. Read from the state Raft loaded from the store (its
+/// Whether `store`'s Raft knows a voter: a replica that does has had its first data (which does
+/// not end its bootstrap leader by itself: [`applied_own_addition`]). Read from the state Raft loaded from the store (its
 /// core's), not from its metrics, which show no membership until the core first reports: right
 /// after the store opened they would take a replica with data for an empty one.
 pub async fn knows_voters(store: &Store) -> Result<bool, StoreError> {
@@ -157,11 +157,15 @@ pub async fn knows_voters(store: &Store) -> Result<bool, StoreError> {
         .map_err(|e| StoreError::Raft(e.to_string()))
 }
 
-/// Whether Raft's metrics `m` show a voter (for a wait on the metrics, once the core reports).
-pub fn has_voters(m: &openraft::RaftMetrics<torngat_store::TypeConfig>) -> bool {
-    m.membership_config
-        .membership()
-        .get_joint_config()
-        .iter()
-        .any(|c| !c.is_empty())
+/// Whether Raft's metrics `m` show that this replica has applied its own addition: its effective
+/// membership names it (a voter or a learner) and its state machine has applied that membership's
+/// entry. What ends the bootstrap rule (Q125 a): the leader writes its own record and pin before
+/// it adds a learner, so a replica that has applied its addition holds them. Knowing a voter is
+/// not enough: Raft's first membership (the first log entry) names one, and a learner's first
+/// append can stop there, before the leader's record. Never true while the core has not
+/// reported (no membership yet).
+pub fn applied_own_addition(m: &openraft::RaftMetrics<torngat_store::TypeConfig>) -> bool {
+    let c = &m.membership_config;
+    c.membership().get_node(&m.id).is_some()
+        && c.log_id().as_ref().map(|l| l.index) <= m.last_applied.as_ref().map(|l| l.index)
 }

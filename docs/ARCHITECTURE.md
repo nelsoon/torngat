@@ -487,7 +487,7 @@ of the model from day one.
   progress and only from the membership planned from: `change_membership_if`), at most one change of
   Raft's membership at a time, so a crash or a leader change anywhere is resumed by the next leader:
   a record `adding` whose node is active, holds the role of the record's kind and is enrolled with the record's key is
-  added as a learner, then marked `learner`; a non-voting record then `ready` once caught up, a controller's once
+  added as a learner, then marked `learner`; a non-voting record then `ready` once caught up (it has matched an entry of the leader's log, and is at most `READY_LAG`, 64, entries behind: a learner that matched nothing is never `ready`, however short the log), a controller's once
   it holds the keys (below); a controller record `ready` is made a voter (below), then marked `voter`; a voter
   whose record is `removing` is taken out of the voters (below) and stays a learner; a record
   `removing` is taken out of Raft (no answer of the member needed), then marked `removed`. Learners that no current record names
@@ -593,7 +593,8 @@ of the model from day one.
   controller for its first one (`IssueMemberCertificates`); both renew it after two thirds of its life, the one
   that does not vote on its peer connection to the leader (`Cluster.RenewPeer`).
   `node.json` holds a member section (version, Raft id, cluster uid, kind, a non-voting member's
-  address and, until its store knows a voter, the leader named in its instruction); `run` refuses a
+  address and, until its store has applied its own addition to the membership, the leader named
+  in its instruction); `run` refuses a
   store whose cluster uid is not the section's, and a non-voting member whose store knows no voter
   and whose section names no leader (it lost its store: it is renewed, `torngat member renew`, or made a member again through the role).
   A member whose store cannot start runs on as a plain node, still acting on what it is told, and
