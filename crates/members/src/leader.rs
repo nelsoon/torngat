@@ -878,6 +878,36 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// #144 7d, review round 2: a confirmation as the leader ends the follower half (a member
+    /// that took over and is deposed soon after is not fresh as a follower on the strength of a
+    /// read index it applied before it led), and a read index asked before that confirmation,
+    /// applied after it, does not make it fresh again.
+    #[tokio::test]
+    async fn a_confirmation_as_the_leader_ends_the_follower_half() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = no_leader(dir.path()).await;
+        let current = Current::with_bounds(
+            store.clone(),
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        );
+        assert!(current.read_from(Arc::new(Source::default())));
+        let before = Instant::now();
+        current.read_index().await.unwrap();
+        assert_eq!(current.follow(), Follow::Fresh);
+        current.record(Instant::now(), &Ok(()));
+        assert_eq!(
+            current.follow(),
+            Follow::Lost,
+            "cleared by the leader's half"
+        );
+        current.record_read_index(before);
+        assert_eq!(current.follow(), Follow::Lost, "asked before it led");
+        current.read_index().await.unwrap();
+        assert_eq!(current.follow(), Follow::Fresh, "asked after: fresh again");
+        store.shutdown().await.unwrap();
+    }
+
     /// The bound of the tests below: wide margins, for a loaded machine.
     const BOUND: Duration = Duration::from_secs(1);
     const MARGIN: Duration = Duration::from_millis(500);

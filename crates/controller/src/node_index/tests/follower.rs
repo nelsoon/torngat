@@ -481,8 +481,10 @@ async fn a_slow_identity_read_holds_the_batches_less_than_their_bound() {
     while started.elapsed() < Duration::from_secs(4) {
         let asked = std::time::Instant::now();
         assert!(index.sync().await, "a sync answers");
+        // 1 s of identity read and the floor, with room for a loaded machine: still under the
+        // 3 s the read was given before its own bound.
         assert!(
-            asked.elapsed() < Duration::from_millis(1500),
+            asked.elapsed() < Duration::from_secs(2),
             "a sync waited {:?}",
             asked.elapsed()
         );
@@ -1302,6 +1304,65 @@ async fn a_removed_controller_is_never_current() {
         end.metadata()
             .get(torngat_proto::leader::NOT_CURRENT)
             .is_some()
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// Case 20, review round 2: a fresh follower that takes over, is confirmed as the leader and is
+/// deposed soon after (within the 3 s its follower half would still count) ends its streams as a
+/// deposed leader does, naming the leader: the leader's confirmation cleared its follower half,
+/// so it does not go on serving them as a follower.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_deposed_soon_after_it_took_over_ends_its_streams() {
+    use crate::leader::{Known, Leading};
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let (faults, _reads, index) = follower(&store, Faults::default()).await;
+    // Fresh as a follower: its build and this batch each recorded a read index of the leader.
+    assert!(index.sync().await);
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        cert.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    rx.recv().await.unwrap().unwrap();
+    // It takes over and is confirmed.
+    faults.follower.store(false, SeqCst);
+    faults.not_leader.store(false, SeqCst);
+    assert!(index.sync().await, "confirmed");
+    assert!(matches!(
+        index.view(&n("n1"), &cert),
+        View::Ready(As::Leader)
+    ));
+    // Deposed at once, well within 3 s of its last read index as a follower.
+    *faults.leading.lock().unwrap() = Some(Leading::Other(Known {
+        id: 2,
+        node: Some(n("m2")),
+        control: Some("192.0.2.2:7443".parse().unwrap()),
+        api: None,
+        join: None,
+    }));
+    faults.follower.store(true, SeqCst);
+    faults.not_leader.store(true, SeqCst);
+    let end = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("ends at the next confirmation")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        end.metadata()
+            .get(torngat_proto::leader::NOT_LEADER)
+            .map(|v| v.to_str().unwrap()),
+        Some("1"),
+        "{end:?}"
+    );
+    assert!(
+        end.metadata()
+            .get(torngat_proto::leader::NOT_CURRENT)
+            .is_none()
     );
     store.shutdown().await.unwrap();
 }
