@@ -823,7 +823,9 @@ sysctls: a thread of its own joins `/run/netns/<name>` (`setns`, network only), 
 program or writes `/proc/sys/net`, and ends (`crates/agent/src/netns.rs`). It uses neither
 `ip netns exec` nor `ip -n`, which both unshare a mount namespace and mount a new, writable
 sysfs (Q72 a, Q157 a). The access policy is left with only the mount rules of `ip netns add`
-and `del`.
+and `del`. Whether the sysctl writes succeed under the unit's `ProtectKernelTunables=yes`
+(which may leave `/proc/sys` read-only) is not verified yet: a lab check. It is not a
+regression: `sysctl` under `ip netns exec` wrote through the same `/proc/sys`.
 
 ### What comes after the first lab run
 

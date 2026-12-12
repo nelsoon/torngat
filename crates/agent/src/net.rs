@@ -258,7 +258,8 @@ pub trait Host: Send + Sync {
     ) -> impl Future<Output = Result<String, String>> + Send;
     /// Writes `settings` (a file under `/proc/sys/net`, as `ipv4/ip_forward`, and its value) in
     /// the network namespace `ns` of `ip netns`, in order, from a thread of the agent that entered
-    /// it; stops at the first that fails.
+    /// it; stops at the first that fails. Bounded by the same timeout as a command: a write to
+    /// procfs does not block, but the thread's start, open and `setns` are bounded all the same.
     fn sysctl_in(
         &self,
         ns: &str,
@@ -452,8 +453,9 @@ impl Host for System {
     }
 
     async fn sysctl_in(&self, ns: &str, settings: &[(&str, &str)]) -> Result<(), String> {
-        crate::netns::sysctl(ns, settings)
+        tokio::time::timeout(COMMAND_TIMEOUT, crate::netns::sysctl(ns, settings))
             .await
+            .unwrap_or_else(|_| Err(format!("no answer in {COMMAND_TIMEOUT:?}")))
             .map_err(|e| format!("in {ns}: {e}"))
     }
 
@@ -1469,6 +1471,46 @@ mod tests {
         assert_eq!(
             e,
             format!("/usr/sbin/nft: no answer in {COMMAND_TIMEOUT:?}")
+        );
+    }
+
+    /// A child that a hung start makes only after the timeout fired (as `netns::spawn`'s
+    /// thread would) goes to a receiver that is gone: it is dropped, so killed, and reaped.
+    #[tokio::test(start_paused = true)]
+    async fn a_child_made_after_the_timeout_is_killed_and_reaped() {
+        let runtime = tokio::runtime::Handle::current();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (pid_tx, pid_rx) = std::sync::mpsc::channel::<u32>();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            released.recv().unwrap();
+            let _in_runtime = runtime.enter();
+            let mut cmd = command("/bin/sleep", &["60"], false);
+            let child = cmd.spawn().unwrap();
+            pid_tx.send(child.id().unwrap()).unwrap();
+            // The receiver is gone: the child comes back and is dropped here.
+            assert!(tx.send(child).is_err());
+        });
+        let start = async { rx.await.map_err(|e| e.to_string()) };
+        let e = output("/bin/sleep", &["60"], None, start)
+            .await
+            .unwrap_err();
+        assert!(e.contains("no answer in"), "{e}");
+        release.send(()).unwrap();
+        let pid = pid_rx.recv().unwrap();
+        thread.join().unwrap();
+        // Real time from here: the runtime's driver reaps it.
+        tokio::time::resume();
+        let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+        for _ in 0..500 {
+            if !proc.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !proc.exists(),
+            "pid {pid} still there (killed but not reaped, or not killed)"
         );
     }
 

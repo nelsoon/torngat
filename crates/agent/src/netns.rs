@@ -169,9 +169,11 @@ mod tests {
         assert!(e.contains(&absent.display().to_string()), "{e}");
         assert!(!absent.exists());
         let there = dir.path().join("there");
-        std::fs::write(&there, "0").unwrap();
+        std::fs::write(&there, "10").unwrap();
         write_sysctl(&there, "1").unwrap();
-        assert_eq!(std::fs::read_to_string(&there).unwrap(), "1");
+        // Not truncated: a plain file keeps the old value's tail. A sysctl file takes the one
+        // write whole, so "1" is what the kernel reads there.
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), "10");
     }
 
     /// A bad name or sysctl is refused before any thread enters anything.

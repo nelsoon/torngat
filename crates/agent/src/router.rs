@@ -208,7 +208,8 @@ pub(crate) async fn nft(host: &impl Host, ns: &str, rules: &str) -> Result<(), S
         .map(|_| ())
 }
 
-/// IPv6 off in namespace `ns` (best effort: a host without IPv6 has no such keys).
+/// IPv6 off in namespace `ns` (best effort: a host without IPv6 has no such keys). The writes
+/// stop at the first that fails, so `default` is not tried when `all` failed.
 pub(crate) async fn no_ipv6(host: &impl Host, ns: &str) {
     let _ = host
         .sysctl_in(

@@ -126,7 +126,7 @@ async fn nft_and_sysctls_act_in_the_namespace_only() {
 }
 
 /// The threads of this process not in the network namespace `ns`. A thread that ends while it
-/// is read is skipped.
+/// is read is skipped (`ENOENT`, `ESRCH`, or `EACCES` once its directory is gone).
 fn threads_elsewhere(ns: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     for task in std::fs::read_dir("/proc/self/task").unwrap() {
@@ -135,6 +135,9 @@ fn threads_elsewhere(ns: &std::path::Path) -> Vec<std::path::PathBuf> {
             Ok(link) if link != ns => out.push(task.path()),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !task.path().exists() => {
+            }
             Err(e) => panic!("{}: {e}", task.path().display()),
         }
     }
