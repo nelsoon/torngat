@@ -154,8 +154,9 @@ The cluster is then as it was at the backup:
   systemctl start torngatd
   ```
 
-  The restored controller makes a kept one a member only once its node reports that it holds no membership, so
-  only after this reset; it then joins the restored cluster and receives a whole new copy. Every membership of the
+  The restored controller makes a kept one a member only once its node reports that it holds no membership, in a
+  report sent to the restored controller (the restore drops what the backup holds of the nodes' reports: a node may
+  have joined the old cluster since the backup), so only after this reset; it then joins the restored cluster and receives a whole new copy. Every membership of the
   backup is recorded as over at the restore: none of them waits for its node in the restored cluster. A kept
   standby that does not pass those checks gets no new membership until it does: the controller's log says why (`a node holds the role
   standby-controller but cannot become a member now`); fix the cause, or take its role away. Memberships that were

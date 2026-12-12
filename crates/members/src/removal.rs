@@ -365,7 +365,7 @@ pub fn ended(
         _ => RemovalState::Done,
     };
     let node_reports = report.map(|r| MembershipReport::of_member(r, id));
-    let by_admin = matches!(mark.how, How::Forced | How::Forgotten);
+    let by_admin = mark.how.by_administrator();
     let cleared = node_reports.as_deref() == Some(NODE_REPORTS_CLEARED);
     Some(torngat_api::node::RoleRemoval {
         node: Some(record.node.clone()),

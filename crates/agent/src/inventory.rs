@@ -283,6 +283,8 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         runs_controller: runs_controller(),
         controller_refusal: controller_refusal().map(str::to_owned),
         membership: membership(),
+        // Server-set: when the controller stored the report.
+        membership_time: None,
         role_removals: Vec::new(),
     }
 }

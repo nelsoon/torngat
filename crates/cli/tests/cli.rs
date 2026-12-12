@@ -2533,6 +2533,81 @@ async fn removed_member(e: &Env, node: &str, kind: torngat_api::node::MemberKind
     id
 }
 
+/// `--drop-report-time` (#240, owner's decision Q140 c): while the node's last report is stamped
+/// far ahead of the controller's clock, `torngat member forget` and `torngat node force-remove` are
+/// refused, naming the flag, and nothing is written; with the flag each ends the wait and the
+/// node's report time is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn drop_report_time_ends_a_wait_refused_for_a_report_stamped_ahead() {
+    use torngat_api::node::MemberKind;
+    for (command, how) in [
+        (
+            &["member", "forget", "n1", "--confirm", "n1"][..],
+            "forgotten",
+        ),
+        (
+            &[
+                "node",
+                "force-remove",
+                "n1",
+                "standby-controller",
+                "--confirm",
+                "n1",
+            ][..],
+            "forced",
+        ),
+    ] {
+        let e = Env::new().await;
+        let id = removed_member(&e, "n1", MemberKind::NonVoting).await;
+        let key = Key::new("platform", ["nodes", "n1"]).unwrap();
+        let cur = e.store.get(&key).await.unwrap().unwrap();
+        let mut node: Value = serde_json::from_slice(&cur.value).unwrap();
+        let ahead = (time::OffsetDateTime::now_utc() + time::Duration::days(365))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        node["status"] = json!({"membership": {}, "membership_time": ahead});
+        e.store
+            .put(
+                key.clone(),
+                serde_json::to_vec(&node).unwrap(),
+                Precondition::Revision(cur.revision),
+            )
+            .await
+            .unwrap();
+        let marked = async || {
+            torngat_members::read(&e.store)
+                .await
+                .unwrap()
+                .cleared(id)
+                .unwrap()
+                .cloned()
+        };
+        let o = e.run(command).await;
+        assert_eq!(o.code, 1, "{command:?}: {}", o.stdout);
+        assert!(
+            o.stderr.contains("ahead of this controller's clock")
+                && o.stderr.contains("--drop-report-time"),
+            "{command:?}: {}",
+            o.stderr
+        );
+        assert_eq!(marked().await, None, "{command:?}: nothing written");
+        let with_flag = [command, &["--drop-report-time"]].concat();
+        let o = e.ok(&with_flag).await;
+        assert!(
+            o.stdout.contains(&format!("the wait ended ({how})")),
+            "{command:?}: {}",
+            o.stdout
+        );
+        assert!(marked().await.is_some(), "{command:?}");
+        let v = e.store.get(&key).await.unwrap().unwrap();
+        let node: Value = serde_json::from_slice(&v.value).unwrap();
+        assert!(
+            node["status"].get("membership_time").is_none(),
+            "{command:?}: {node}"
+        );
+    }
+}
+
 /// `torngat member forget` and `torngat node force-remove` (spec row 6, owner's decisions Q81 a,
 /// Q85 a): before anything is sent they show the removal, what its node reports and what ending
 /// its wait leaves (fixed texts: a standby's, a controller's keys not revoked); without a terminal

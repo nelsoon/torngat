@@ -228,6 +228,11 @@ enum MemberCmd {
         /// Confirm without a terminal: the node's name again
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
+        /// Clear the node's stored report time first, once the controllers' clocks are right:
+        /// for a node whose report a leader with a clock far ahead stamped (refused otherwise).
+        /// The node is then made a member only once it has reported again
+        #[arg(long)]
+        drop_report_time: bool,
     },
 }
 
@@ -303,6 +308,11 @@ enum NodeCmd {
         /// Confirm without a terminal: the node's name again
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
+        /// Clear the node's stored report time first, once the controllers' clocks are right:
+        /// for a node whose report a leader with a clock far ahead stamped (refused otherwise).
+        /// The node is then made a member only once it has reported again
+        #[arg(long)]
+        drop_report_time: bool,
     },
     /// Set the host OS image version a node is meant to run (`year.release.revision`), or `none`
     /// to clear it. The target is recorded and shown; it does not install anything: the node's
@@ -1533,14 +1543,20 @@ async fn run(cli: &Cli) -> Result<(), String> {
         Command::Node(NodeCmd::Removals { node, ended }) => {
             show_removals(c, cli, node.as_ref(), *ended, |_| true).await
         }
-        Command::Member(MemberCmd::Forget { node, confirm }) => {
-            end_waits(c, cli, node, None, confirm.as_ref()).await
-        }
+        Command::Member(MemberCmd::Forget {
+            node,
+            confirm,
+            drop_report_time,
+        }) => end_waits(c, cli, node, None, (confirm.as_ref(), *drop_report_time)).await,
         Command::Node(NodeCmd::ForceRemove {
             node,
             role,
             confirm,
-        }) => end_waits(c, cli, node, Some(*role), confirm.as_ref()).await,
+            drop_report_time,
+        }) => {
+            let asked = (confirm.as_ref(), *drop_report_time);
+            end_waits(c, cli, node, Some(*role), asked).await
+        }
         Command::Member(MemberCmd::List { removed: false }) => {
             let v = parse(&c.request("GET", "/v1/platform/members", None).await?)?;
             if cli.output == Some(Format::Json) {
@@ -1863,13 +1879,15 @@ fn confirm_name(
 /// controller's to move on). Refused before anything is asked: nothing waits, the node holds a
 /// current membership, or (force) the node does not exist. A wait that ended meanwhile is said and
 /// the others go on (in `-o json`, listed as `already_ended`); after any other refusal, the
-/// answers received are still shown (`-o json` too), with what is left.
+/// answers received are still shown (`-o json` too), with what is left. With `--drop-report-time`
+/// each call asks the controller to clear the node's stored report time first (owner's decision
+/// Q140 c).
 async fn end_waits(
     c: &Client,
     cli: &Cli,
     node: &Name,
     role: Option<torngat_api::node::Role>,
-    confirm: Option<&Name>,
+    (confirm, drop_report_time): (Option<&Name>, bool),
 ) -> Result<(), String> {
     let what = role.map_or("a member role", |r| r.name());
     let mine: Vec<Value> = removals(c, false)
@@ -1951,7 +1969,7 @@ async fn end_waits(
     let mut failed = None;
     for r in &waiting {
         let id = r["member"].as_u64().unwrap_or_default();
-        let (path, body) = match role {
+        let (path, mut body) = match role {
             Some(ro) => (
                 format!("/v1/platform/nodes/{node}:forceRemoveRole"),
                 json!({"role": ro, "member": id}),
@@ -1961,6 +1979,10 @@ async fn end_waits(
                 json!({ "member": id }),
             ),
         };
+        // Sent only when asked: an earlier server refuses the field.
+        if drop_report_time {
+            body["drop_report_time"] = json!(true);
+        }
         let a = match c
             .request("POST", &path, Some(body.to_string().into_bytes()))
             .await

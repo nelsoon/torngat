@@ -162,9 +162,10 @@ struct Report {
 }
 
 impl Report {
-    /// The status without the host status, and the host status as sent. Every field is named: a
-    /// field added to [`NodeStatus`] does not compile here until it is decoded.
-    fn split(self) -> (NodeStatus, Option<Box<serde_json::value::RawValue>>) {
+    /// The status without the host status, and the host status as sent, a report of the
+    /// membership stamped `now` (the registration's arrival). Every field is named: a field added
+    /// to [`NodeStatus`] does not compile here until it is decoded.
+    fn split(self, now: OffsetDateTime) -> (NodeStatus, Option<Box<serde_json::value::RawValue>>) {
         let status = NodeStatus {
             phase: self.phase,
             agent_version: self.agent_version,
@@ -186,6 +187,12 @@ impl Report {
             runs_controller: self.runs_controller,
             // Untrusted too, validated with the rest: shown, acted on by nothing.
             controller_refusal: self.controller_refusal,
+            // Server-set, never from the agent: when this report was received (#240, Q116 b), on
+            // the leader's clock (only a leader writes). The member gate believes a report that
+            // holds nothing only if it was stored after an administrator ended a removal's wait;
+            // `register` keeps the stored time of an unchanged report unless such an end came
+            // since ([`ControlService::keeps_report_time`]).
+            membership_time: self.membership.is_some().then_some(now),
             // Untrusted, validated with the rest: stored in the caller's own node record and read
             // from there only, by the leader's removal pass and the member gate (role removal).
             membership: self.membership,
@@ -553,6 +560,37 @@ pub async fn create_first_node(
     Ok(())
 }
 
+impl ControlService {
+    /// Whether `status`, as `register` would store it, differs from the `stored` status only by
+    /// the report's time, and the stored time may stay: not after this registration's arrival
+    /// (a time a leader's clock put ahead is replaced, so that force and forget, which refuse a
+    /// report far ahead of their clock, work again once the clocks are right: owner's decision
+    /// Q127 b), and no `forced` or `forgotten` mark of node `me` at or after it (#240, Q116 b).
+    /// Then the registration writes nothing; otherwise the report is stamped again, so that the
+    /// member gate can believe it after such a mark. A view of the members that cannot be read
+    /// stamps it again.
+    async fn keeps_report_time(&self, me: &Name, status: &NodeStatus, stored: &NodeStatus) -> bool {
+        let arrived = status.membership_time;
+        let Some(kept) = stored
+            .membership_time
+            .filter(|k| arrived.is_some_and(|a| *k <= a))
+        else {
+            return false;
+        };
+        let same = NodeStatus {
+            membership_time: Some(kept),
+            ..status.clone()
+        };
+        if same != *stored {
+            return false;
+        }
+        torngat_members::read(&self.ctl.store)
+            .await
+            .and_then(|m| Ok(m.ended_by_administrator(me)?.map(|(_, mark)| mark.time)))
+            .is_ok_and(|latest| latest.is_none_or(|t| t < kept))
+    }
+}
+
 #[tonic::async_trait]
 impl Control for ControlService {
     async fn register(
@@ -560,6 +598,8 @@ impl Control for ControlService {
         req: Request<RegisterRequest>,
     ) -> Result<Response<RegisterResponse>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
+        // When it arrived (once its caller is known): the time a report it carries is stamped with.
+        let now = OffsetDateTime::now_utc();
         // Where the node's control connection comes from (the default of its peer address, if it
         // becomes a member): the controller's view of the connection, never the node's report.
         let control_address = req.remote_addr().map(|a| a.ip().to_canonical());
@@ -570,7 +610,7 @@ impl Control for ControlService {
         check_version(&req.api_version)?;
         let (mut reported, sent_host) = serde_json::from_slice::<Report>(&req.node_status_json)
             .map_err(|_| Status::invalid_argument("malformed node status"))?
-            .split();
+            .split(now);
         reported.control_address = control_address;
         // Server-set: from the registration's own field, never from the report ("none": absent).
         reported.control_protocol = (speaks.own != 0).then_some(speaks.own);
@@ -620,8 +660,11 @@ impl Control for ControlService {
                         phase,
                         ..reported.clone()
                     };
-                    // Nothing new: nothing is written (nor its update time moved).
-                    if status == node.status {
+                    // Nothing new: nothing is written (nor its update time moved). The same
+                    // report keeps its stored time while no administrator ended a wait since.
+                    if status == node.status
+                        || self.keeps_report_time(&me, &status, &node.status).await
+                    {
                         self.ctl.live.touch(&me);
                         return Ok(self.registered());
                     }
