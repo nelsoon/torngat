@@ -191,8 +191,9 @@ pub struct Caller {
     pub spki_sha256: String,
 }
 
-/// The leader that the promotion of this replica named: until this replica knows a membership
-/// (it has received its first data), an append or a snapshot is taken from it alone.
+/// The leader that the promotion of this replica named: until this replica has applied its own
+/// addition to the membership, it may make an append or a snapshot by the bootstrap rule (check 5
+/// of the module's documentation).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bootstrap {
     pub leader: Member,
@@ -262,7 +263,9 @@ pub(crate) struct Standing {
 
 /// Whether `member` (its record found, not removed, its key checked) may make `call`, given its
 /// standing: check 5 of the module's documentation. `bootstrap` is the leader named by this
-/// replica's promotion while it knows no voter; it is recognized by its id and pinned key.
+/// replica's promotion when the bootstrap rule decides the call (until this replica has applied
+/// its own addition, and then only as [`Authority::admit`] says); it is recognized by its id and
+/// pinned key.
 pub(crate) fn may_call(
     member: &Member,
     standing: Standing,

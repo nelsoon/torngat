@@ -738,10 +738,11 @@ async fn the_dialer_drops_connections_of_members_removed_or_gone() {
 }
 
 /// Bootstrap is a one-way latch: once this replica has applied its own addition, its bootstrap
-/// leader is not taken again, whatever its membership comes to show. (Its name is older than
-/// Q125 a: the latch used to close on the first voter known.)
+/// leader is not taken again, whatever its membership comes to show (Q125 a; until then the latch
+/// closed on the first voter known, and this test was named
+/// `bootstrap_ends_for_good_once_a_voter_is_known`).
 #[test]
-fn bootstrap_ends_for_good_once_a_voter_is_known() {
+fn bootstrap_ends_for_good_once_its_addition_is_applied() {
     let ended = crate::auth::BootstrapEnded::default();
     assert!(
         !ended.ends(false),

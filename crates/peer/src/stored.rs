@@ -303,15 +303,11 @@ impl StoredRoster {
         Arc::new(move || {
             let store = store.clone();
             Box::pin(async move {
-                let applied = |m: &openraft::RaftMetrics<torngat_store::TypeConfig>| {
-                    let want = m.membership_config.log_id().as_ref().map(|l| l.index);
-                    want <= m.last_applied.as_ref().map(|l| l.index)
-                };
                 // Past the bound (or once Raft stopped), the read is made as it is.
                 let _ = store
                     .raft()
                     .wait(Some(CATCH_UP))
-                    .metrics(applied, "the membership applied")
+                    .metrics(crate::wired::membership_applied, "the membership applied")
                     .await;
             })
         })

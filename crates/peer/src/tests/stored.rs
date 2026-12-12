@@ -872,7 +872,9 @@ async fn named_leader_replica(
 /// stopped before the leader's record: here a membership of two voters that it alone cannot
 /// commit) still takes the leader it was named, by its pinned key, for an append or a snapshot,
 /// and for nothing else; no other caller is taken by that rule, nor the leader's name with another
-/// key; with its record here, pinned, it is taken by the records (a read index too). Before any
+/// key; with its record here, pinned, it is taken by the records (a read index too); with its
+/// record here not pinned yet, by the rule (an append or a snapshot, by the key it was named
+/// with). Before any
 /// voter is known, the named leader is the only caller taken. Once the replica has applied its
 /// addition (here: its own only voter), the bootstrap rule has ended: the same leader, with no
 /// record here, is refused, by the gate and before TLS.
@@ -943,13 +945,42 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
         c.uid,
         crate::members::StaticRoster::new(vec![b.leader.clone()]),
     )
-    .with_bootstrap(b);
+    .with_bootstrap(b.clone());
     assert_eq!(
         recorded
             .admit(Some(&certs(&c, &c1)), Call::ReadIndex)
             .unwrap()
             .id,
         1
+    );
+    // Its record here without a pin yet (the pin is a later entry): the rule, by the key it was
+    // named with; an append or a snapshot only, and another key refused as another key.
+    let unpinned = Authority::new(
+        wired.store.clone(),
+        c.uid,
+        crate::members::StaticRoster::new(vec![Member {
+            spki_sha256: String::new(),
+            ..b.leader.clone()
+        }]),
+    )
+    .with_bootstrap(b);
+    for call in [Call::Append, Call::Snapshot] {
+        assert_eq!(
+            unpinned.admit(Some(&certs(&c, &c1)), call).unwrap().id,
+            1,
+            "{call:?}"
+        );
+    }
+    for call in [Call::Vote, Call::ReadIndex, Call::RenewPeer] {
+        assert_eq!(
+            unpinned.admit(Some(&certs(&c, &c1)), call),
+            Err(Refusal::NotAllowed),
+            "{call:?}"
+        );
+    }
+    assert_eq!(
+        unpinned.admit(Some(&certs(&c, &other_key)), Call::Append),
+        Err(Refusal::KeyChanged)
     );
     wired.store.shutdown().await.unwrap();
 
