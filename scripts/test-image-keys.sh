@@ -573,11 +573,13 @@ lockdown_check fail 'lockdown, twice: refused' "$base lockdown=confidentiality l
 lockdown_check fail 'lockdown, a word alone: refused' "$base lockdown=confidentiality lockdown"
 lockdown_check fail 'lockdown, a part of another word only: refused' "$base xlockdown=confidentiality"
 # The LSM words: the signed line cannot turn AppArmor off or change the LSM order (S1-9a).
-lockdown_check pass 'lockdown, words that only contain an LSM word pass' "$base lockdown=confidentiality myapparmor=0 xsecurity=selinux lsm_x=1 xapparmor.enabled=0"
+lockdown_check pass 'lockdown, words that only contain an LSM word pass' "$base lockdown=confidentiality myapparmor=0 xsecurity=selinux lsm_x=1 xapparmor.enabled=0 mybootconfig=1 initcall_blacklist=sysfb_init initcall_blacklist=foo,bar initcall-blacklist=foo"
 # (apparmor. options are the module's parameters, read from the boot line: - and _ are the same in them.)
 for w in apparmor=0 apparmor=1 apparmor security=selinux security=apparmor security lsm=landlock \
   lsm=lockdown,yama lsm apparmor.enabled=0 apparmor.enabled=N apparmor.enabled=off apparmor.mode=complain \
-  apparmor.lock-policy=1 apparmor.lock_policy=1; do
+  apparmor.lock-policy=1 apparmor.lock_policy=1 bootconfig bootconfig=1 \
+  initcall_blacklist=aa_create_aafs initcall_blacklist=foo,apparmor_nf_ip_init initcall-blacklist=aa_create_aafs \
+  initcall_blacklist=apparmor_init,foo; do
   lockdown_check fail "lockdown, $w: refused" "$base lockdown=confidentiality $w"
 done
 lockdown_check fail 'lockdown, first word apparmor=0: refused' "apparmor=0 $base lockdown=confidentiality"
