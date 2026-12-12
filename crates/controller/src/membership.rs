@@ -149,7 +149,7 @@ impl RaftView {
         self.voters.contains(&id) || self.learners.contains(&id)
     }
 
-    /// Whether member `id` is caught up ([`caught_up`]: it matched an entry, within [`READY_LAG`]
+    /// Whether member `id` is caught up (`caught_up`: it matched an entry, within [`READY_LAG`]
     /// entries of the leader's last log; one that matched nothing is not, however short the log,
     /// Q129) and acknowledged the leader within [`CONTACT`]: one that can vote at once.
     pub fn in_reach(&self, id: NodeId) -> bool {
