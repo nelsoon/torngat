@@ -50,7 +50,8 @@ LimitNOFILE=65536
 # CAP_SYS_PTRACE (no other process's memory), CAP_CHOWN or CAP_FOWNER (it cannot give itself a file
 # or change another user's mode), CAP_SYS_MODULE or CAP_KILL. What each kept one is for:
 #   CAP_NET_ADMIN  taps, links, namespaces, nft, the network sysctls
-#   CAP_SYS_ADMIN  device-mapper (LUKS, LVM), ZFS, `ip netns`, NVMe health, loop devices
+#   CAP_SYS_ADMIN  device-mapper (LUKS, LVM), ZFS, `ip netns`, the agent's own `setns` into a
+#                  router's, the egress's or the metadata namespace, NVMe health, loop devices
 #   CAP_SYS_RAWIO  SMART through ATA pass-through
 #   CAP_IPC_LOCK   lvm and cryptsetup lock their memory (lab-only default: dropped if the second
 #                  lab sitting shows nothing needs it)
@@ -118,6 +119,11 @@ ProtectHome=yes
 InaccessiblePaths=-/efi -/boot -/var/lib/torngat-controller
 PrivateTmp=yes
 ProtectKernelTunables=yes
+# Except the network's (owner's decision Q160 a): the agent writes the sysctls of routers, the
+# egress and the metadata namespace (from a thread that entered the namespace) and, best effort,
+# a few of the host's (IPv6 off on its taps and the DHCP port). The access policy of S1-9b is to
+# bound it further (/proc/sys/net/** rw, nothing else of /proc/sys).
+ReadWritePaths=/proc/sys/net
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 ProtectClock=yes

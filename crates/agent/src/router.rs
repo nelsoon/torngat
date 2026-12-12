@@ -208,18 +208,21 @@ pub(crate) async fn nft(host: &impl Host, ns: &str, rules: &str) -> Result<(), S
         .map(|_| ())
 }
 
-/// IPv6 off in namespace `ns` (best effort: a host without IPv6 has no such keys). The writes
-/// stop at the first that fails, so `default` is not tried when `all` failed.
-pub(crate) async fn no_ipv6(host: &impl Host, ns: &str) {
-    let _ = host
-        .sysctl_in(
-            ns,
-            &[
-                ("ipv6/conf/all/disable_ipv6", "1"),
-                ("ipv6/conf/default/disable_ipv6", "1"),
-            ],
-        )
-        .await;
+/// IPv6 off in namespace `ns`, `all` and `default` each tried on its own. Best effort: a host
+/// without IPv6 has no such keys, and the nft rules drop IPv6 whatever these say (defence in
+/// depth). What failed is logged (the key and the error) and returned.
+pub(crate) async fn no_ipv6(host: &impl Host, ns: &str) -> Vec<String> {
+    let mut failed = Vec::new();
+    for key in [
+        "ipv6/conf/all/disable_ipv6",
+        "ipv6/conf/default/disable_ipv6",
+    ] {
+        if let Err(error) = host.sysctl_in(ns, &[(key, "1")]).await {
+            tracing::warn!(namespace = ns, key, %error, "IPv6 not turned off");
+            failed.push(error);
+        }
+    }
+    failed
 }
 
 /// IPv4 forwarding on, IPv6 off.
@@ -486,6 +489,8 @@ mod tests {
         runs_in: std::sync::Mutex<Vec<(String, String, Vec<String>)>>,
         /// Written in a namespace: the namespace, the sysctl, the value.
         sysctls: std::sync::Mutex<Vec<(String, String, String)>>,
+        /// A sysctl the host does not have: tried, recorded, and an error.
+        missing: Option<&'static str>,
     }
 
     fn owned(args: &[&str]) -> Vec<String> {
@@ -529,11 +534,17 @@ mod tests {
             answer(args)
         }
         async fn sysctl_in(&self, ns: &str, settings: &[(&str, &str)]) -> Result<(), String> {
-            self.sysctls.lock().unwrap().extend(
-                settings
-                    .iter()
-                    .map(|(k, v)| (ns.to_owned(), (*k).to_owned(), (*v).to_owned())),
-            );
+            // As the real one: in order, up to the first that fails.
+            for (k, v) in settings {
+                self.sysctls.lock().unwrap().push((
+                    ns.to_owned(),
+                    (*k).to_owned(),
+                    (*v).to_owned(),
+                ));
+                if self.missing == Some(*k) {
+                    return Err(format!("/proc/sys/net/{k}: No such file or directory"));
+                }
+            }
             Ok(())
         }
         fn has_link(&self, _: &str) -> bool {
@@ -722,6 +733,39 @@ mod tests {
             nft(meta),
         ];
         assert_eq!(*host.runs_in.lock().unwrap(), want);
+    }
+
+    /// Q160 a: IPv6 off tries `all` and `default` each on its own, and what failed is reported
+    /// (and logged), not dropped.
+    #[tokio::test]
+    async fn ipv6_off_tries_each_key_and_reports_what_failed() {
+        let host = Recorder {
+            missing: Some("ipv6/conf/all/disable_ipv6"),
+            ..Recorder::default()
+        };
+        let failed = no_ipv6(&host, EGRESS_NS).await;
+        let tried: Vec<String> = host
+            .sysctls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, k, _)| k.clone())
+            .collect();
+        assert_eq!(
+            tried,
+            [
+                "ipv6/conf/all/disable_ipv6",
+                "ipv6/conf/default/disable_ipv6"
+            ]
+        );
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(
+            failed[0].contains("ipv6/conf/all/disable_ipv6")
+                && failed[0].contains("No such file or directory"),
+            "{failed:?}"
+        );
+        // Nothing failed, nothing reported.
+        assert!(no_ipv6(&Recorder::default(), EGRESS_NS).await.is_empty());
     }
 
     /// Q72 a: `nft` runs in each namespace that gets rules, entered by the agent, as itself (no

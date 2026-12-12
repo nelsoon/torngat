@@ -258,8 +258,9 @@ pub trait Host: Send + Sync {
     ) -> impl Future<Output = Result<String, String>> + Send;
     /// Writes `settings` (a file under `/proc/sys/net`, as `ipv4/ip_forward`, and its value) in
     /// the network namespace `ns` of `ip netns`, in order, from a thread of the agent that entered
-    /// it; stops at the first that fails. Bounded by the same timeout as a command: a write to
-    /// procfs does not block, but the thread's start, open and `setns` are bounded all the same.
+    /// it; stops at the first that fails. The wait for it is bounded by the same timeout as a
+    /// command (a write to procfs does not block, but the thread's start, open and `setns` are
+    /// waited for too); the timeout ends the wait, not the thread, which finishes its writes.
     fn sysctl_in(
         &self,
         ns: &str,
@@ -1501,6 +1502,8 @@ mod tests {
         thread.join().unwrap();
         // Real time from here: the runtime's driver reaps it.
         tokio::time::resume();
+        // A zombie (state Z in its `stat`: killed, not reaped) keeps its `/proc` entry, so the
+        // wait goes on through it: only an entry gone is reaped.
         let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
         for _ in 0..500 {
             if !proc.exists() {
