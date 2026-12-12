@@ -994,7 +994,7 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
         c.uid,
         crate::members::StaticRoster::new(vec![b.leader.clone()]),
     )
-    .with_bootstrap(b);
+    .with_bootstrap(b.clone());
     for call in [Call::Append, Call::Snapshot] {
         assert_eq!(
             not_voter.admit(Some(&certs(&c, &c1)), call).unwrap().id,
@@ -1012,6 +1012,58 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
     assert_eq!(
         not_voter.admit(Some(&certs(&c, &other_key)), Call::Append),
         Err(Refusal::KeyChanged)
+    );
+    // Its node renewed since it was named: the old record removed (pinned with the named key),
+    // a new one (member 4, not in this replica's membership) pinned with another key. The named
+    // key is superseded and refused as removed; the new key is not taken by the rule, only by
+    // the records (where member 4 is not in the membership).
+    let old = Member {
+        removed: true,
+        ..b.leader.clone()
+    };
+    let renewed = Member {
+        id: 4,
+        spki_sha256: other_key.spki(),
+        ..b.leader.clone()
+    };
+    let gate_of = |records: Vec<Member>| {
+        Authority::new(
+            wired.store.clone(),
+            c.uid,
+            crate::members::StaticRoster::new(records),
+        )
+        .with_bootstrap(b.clone())
+    };
+    let gate = gate_of(vec![old.clone(), renewed.clone()]);
+    for call in [Call::Append, Call::Snapshot] {
+        assert_eq!(
+            gate.admit(Some(&certs(&c, &c1)), call),
+            Err(Refusal::Removed),
+            "{call:?}"
+        );
+        assert_eq!(
+            gate.admit(Some(&certs(&c, &other_key)), call),
+            Err(Refusal::NotInMembership),
+            "{call:?}"
+        );
+    }
+    // The new record not pinned yet: the rule may apply, but never to the superseded key.
+    let gate = gate_of(vec![
+        old.clone(),
+        Member {
+            spki_sha256: String::new(),
+            ..renewed
+        },
+    ]);
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::Removed)
+    );
+    // Its only record here removed: refused as removed, before the rule.
+    let gate = gate_of(vec![old]);
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::Removed)
     );
     wired.store.shutdown().await.unwrap();
 

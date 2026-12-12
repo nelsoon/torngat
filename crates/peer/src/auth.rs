@@ -25,8 +25,9 @@
 //!    named ([`Bootstrap`]: its id, node and pinned key) may make an append or a snapshot, and no
 //!    other call: while it knows no voter, it is the only caller taken; once it knows one, the
 //!    named leader is taken by that rule only when its record here is missing or has no pin yet,
-//!    or when it is not a voter in this replica's membership yet (its first data stopped before
-//!    them; Q128 a), and every other caller as above;
+//!    or when it is pinned with the key it was named with and is not a voter in this replica's
+//!    membership yet (its first data stopped before them; Q128 a), never by a key pinned for one
+//!    of its node's removed records, and every other caller as above;
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
 //!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
 //! 7. a unary call's request arrives whole within [`crate::Limits::request_timeout`].
@@ -487,17 +488,29 @@ impl Authority {
             .view(record.map(|m| m.id))
             .ok_or(Refusal::Unavailable)?;
         // The bootstrap rule: every caller while no voter is known; once one is, only the named
-        // leader whose record here is missing or not yet pinned, or who is not a voter here yet
-        // (its first data stopped before them: Q125 a, Q128 a), its key checked against the pin
-        // it was named with.
+        // leader whose record here is missing or not yet pinned, or pinned with the key it was
+        // named with while it is not a voter here yet (its first data stopped before them: Q125 a,
+        // Q128 a), its key checked against the pin it was named with. A record pinned with
+        // another key (a renewal) goes by the records.
         let rule = self.bootstrapping(view.added).filter(|b| {
             !view.knows_voters
                 || (b.node == node
-                    && (!view.standing.voter || record.is_none_or(|m| m.spki_sha256.is_empty())))
+                    && record.is_none_or(|m| {
+                        m.spki_sha256.is_empty()
+                            || (!view.standing.voter
+                                && torngat_pki::digest_eq(&m.spki_sha256, &b.spki_sha256))
+                    }))
         });
         let member = match (record, rule) {
             (Some(m), _) if !view.knows_voters => m,
-            (_, Some(b)) if b.node == node => b,
+            // A key pinned for one of the node's removed records is never taken by the rule: the
+            // named key of a leader whose node was renewed since is superseded.
+            (_, Some(b)) if b.node == node => {
+                if records.removed_with_key(&node, &spki) {
+                    return Err(Refusal::Removed);
+                }
+                b
+            }
             (Some(m), _) => m,
             (None, _) => return Err(Refusal::NotMember),
         };
