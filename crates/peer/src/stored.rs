@@ -524,6 +524,10 @@ pub(crate) fn members(rows: torngat_store::Rows) -> (Vec<Member>, LeftOut) {
                 r.state == MemberState::Removed,
                 r.state == MemberState::Removing,
             );
+            let kind = match r.kind {
+                MemberKind::Controller => Kind::Controller,
+                MemberKind::NonVoting => Kind::Standby,
+            };
             let Some(address) = r.address else {
                 left_out.unaddressed.push(Unaddressed {
                     id,
@@ -531,6 +535,7 @@ pub(crate) fn members(rows: torngat_store::Rows) -> (Vec<Member>, LeftOut) {
                     spki_sha256,
                     removed,
                     removing,
+                    kind,
                 });
                 return None;
             };
@@ -539,10 +544,7 @@ pub(crate) fn members(rows: torngat_store::Rows) -> (Vec<Member>, LeftOut) {
                 node: r.node.clone(),
                 address,
                 spki_sha256,
-                kind: match r.kind {
-                    MemberKind::Controller => Kind::Controller,
-                    MemberKind::NonVoting => Kind::Standby,
-                },
+                kind,
                 removed,
                 learns: matches!(r.state, MemberState::Learner | MemberState::Ready),
                 removing,

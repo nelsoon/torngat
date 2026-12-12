@@ -247,6 +247,7 @@ async fn the_gate_takes_its_members_from_the_stored_records() {
                 spki_sha256: String::new(),
                 removed: false,
                 removing: false,
+                kind: Kind::Standby,
             }],
             unreadable: true
         }
@@ -1206,6 +1207,7 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
             spki_sha256,
             removed,
             removing,
+            kind: Kind::Controller,
         };
     let left = |unaddressed, unreadable| crate::LeftOut {
         unaddressed,

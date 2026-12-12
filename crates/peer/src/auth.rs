@@ -28,8 +28,9 @@
 //!    history of its records): taken by that rule when no record here is unreadable and its node
 //!    has none of a higher id, and either this replica holds no record of that id, or that record
 //!    (left out for want of an address or not, of any kind) is neither `removed` nor `removing`
-//!    and has no pin yet, or the pin it was named with while that id is not a voter here; never
-//!    by a key pinned for one of its node's removed records; every other caller as above;
+//!    and has no pin yet, or the pin it was named with while that id is not a voter here or that
+//!    record is not a controller's (Q153 a); never by a key pinned for one of its node's removed
+//!    records; every other caller as above;
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
 //!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
 //! 7. a unary call's request arrives whole within [`crate::Limits::request_timeout`].
@@ -269,9 +270,10 @@ struct View {
 /// up). Otherwise: with no record of id `b.id` here (every record of its node is then an earlier
 /// membership's); or with its own record (one left out for want of an address included), while
 /// that record, of any kind, is not `removed` nor `removing` and has no pin yet, or has the pin
-/// it was named with while `b.id` is not a voter here (`voter_here`). Each batch of its first
-/// data can stop anywhere in the history of its records: a standby made a controller under the
-/// same id, a node that was a member before, a first controller recorded without an address.
+/// it was named with while `b.id` is not a voter here (`voter_here`) or the record is not a
+/// controller's (Q153 a). Each batch of its first data can stop anywhere in the history of its
+/// records: a standby made a controller under the same id, a node that was a member before, a
+/// first controller recorded without an address.
 fn takes_named(b: &Member, records: &[Member], left_out: &LeftOut, voter_here: bool) -> bool {
     let later = records
         .iter()
@@ -283,22 +285,39 @@ fn takes_named(b: &Member, records: &[Member], left_out: &LeftOut, voter_here: b
     }
     let own = records
         .by_id(b.id)
-        .map(|m| (&m.node, m.spki_sha256.as_str(), m.removed, m.removing))
+        .map(|m| {
+            (
+                &m.node,
+                m.spki_sha256.as_str(),
+                m.removed,
+                m.removing,
+                m.kind,
+            )
+        })
         .or_else(|| {
-            left_out
-                .unaddressed
-                .iter()
-                .find(|u| u.id == b.id)
-                .map(|u| (&u.node, u.spki_sha256.as_str(), u.removed, u.removing))
+            left_out.unaddressed.iter().find(|u| u.id == b.id).map(|u| {
+                (
+                    &u.node,
+                    u.spki_sha256.as_str(),
+                    u.removed,
+                    u.removing,
+                    u.kind,
+                )
+            })
         });
     // Not pinned yet, the records cannot take it, a voter here or not (a first controller is one
     // from the first entry, its pin a later entry than its record); pinned with the named key, the
-    // records take it once it votes here, with every call a voter makes.
-    own.is_none_or(|(node, pin, removed, removing)| {
+    // records take it once it votes here and its record is a controller's, with every call a
+    // voter makes. Until then the rule does (Q153 a: Raft's membership here is the appended one,
+    // the records the applied ones, so a standby made a controller can be a voter here while its
+    // record is still a standby's).
+    own.is_none_or(|(node, pin, removed, removing, kind)| {
         node == &b.node
             && !removed
             && !removing
-            && (pin.is_empty() || (!voter_here && torngat_pki::digest_eq(pin, &b.spki_sha256)))
+            && (pin.is_empty()
+                || ((!voter_here || kind != Kind::Controller)
+                    && torngat_pki::digest_eq(pin, &b.spki_sha256)))
     })
 }
 

@@ -105,6 +105,7 @@ pub struct Unaddressed {
     pub removed: bool,
     /// As [`Member::removing`].
     pub removing: bool,
+    pub kind: Kind,
 }
 
 /// Lookups in a set of records.
