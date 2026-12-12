@@ -16,8 +16,10 @@
 # Also no apparmor=, security= or lsm= word, and no apparmor. option (the module's parameters:
 # apparmor.enabled=0, apparmor.mode=complain; S1-9a, #144), with or without a value: the line must
 # not turn AppArmor off or make it log only (systemd ignores AppArmorProfile= when it is off, so the
-# agent would run unconfined with no error) or change the order of the LSMs; the image's kernel default stays. The node's own
-# update check (crates/hostupdate) does not refuse them either, as for lockdown= (SECURITY-NOTES).
+# agent would run unconfined with no error) or change the set or order of the LSMs (lsm= can drop
+# yama, landlock or apparmor); the image's kernel default stays. The node's own update check
+# (crates/hostupdate) does not refuse them either, as for lockdown= (Q65 a); extending that gap to
+# these words is for the owner's approval in the PR (SECURITY-NOTES).
 # A word -- (after which the kernel reads no option, so a lockdown= there would not count) is
 # refused by check-cmdline.sh, which build.sh runs first; not checked again here.
 # NAME is only for the messages. Tested by scripts/test-image-keys.sh (the "lockdown, ..." cases).
@@ -34,7 +36,7 @@ for w in "${words[@]}"; do
   [[ $n != lockdown=* && $n != lockdown ]] || found+=("$w")
   case $n in
   apparmor | apparmor=* | apparmor.* | security | security=* | lsm | lsm=*)
-    die "the command line of $name must have no apparmor=, apparmor., security= or lsm= word (it has: $w)"
+    die "the command line of $name must have no apparmor, apparmor= or apparmor. option, security or lsm word (it has: $w)"
     ;;
   esac
 done
