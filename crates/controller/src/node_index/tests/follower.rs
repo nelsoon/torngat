@@ -1203,6 +1203,40 @@ async fn a_node_revoked_during_a_batch_is_refused_or_ended() {
     store.shutdown().await.unwrap();
 }
 
+/// Case 21, review round 1: a heartbeat's path is decided once, by its check. A replica that
+/// takes itself for the leader while the check's batch is under way still gets the follower's
+/// answer (`As::Follower`), so the handler counts nothing for liveness, though it now believes it
+/// leads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_heartbeat_decides_its_path_once() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let (faults, reads, index) = follower(&store, Faults::default()).await;
+    assert!(index.sync().await);
+    assert_eq!(
+        crate::service::heartbeat_check(&index, &store, &n("n1"), &cert)
+            .await
+            .unwrap(),
+        As::Follower
+    );
+    let (held, hold) = oneshot::channel();
+    *reads.hold.lock().unwrap() = Some(held);
+    let check = {
+        let (index, store, cert) = (index.clone(), store.clone(), cert.clone());
+        tokio::spawn(async move {
+            crate::service::heartbeat_check(&index, &store, &n("n1"), &cert).await
+        })
+    };
+    let release = hold.await.unwrap();
+    // It takes itself for the leader now (not confirmed yet).
+    faults.follower.store(false, SeqCst);
+    assert!(index.believes_leader());
+    release.send(()).unwrap();
+    assert_eq!(check.await.unwrap().unwrap(), As::Follower);
+    store.shutdown().await.unwrap();
+}
+
 /// Case 16: an election in the middle of a batch (the read index does not come within its
 /// bound): every call of the batch is refused as not current within the heartbeat's bound, none
 /// answered from the copy, and nothing is read from the store.

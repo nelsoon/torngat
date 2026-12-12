@@ -62,7 +62,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   index of the leader after its calls were queued (at least 100 ms apart), the index is built by a
   read behind one, the caller is checked against the index (`service::stream_caller`), and every
   node identity is read again every 5 s behind a read index and compared with the index, a
-  difference rebuilding it; a heartbeat there is not liveness. The list sent to nodes marks the
+  difference rebuilding it (that read goes before the syncs queued when it is due, and is given
+  up after 1 s); a heartbeat there is not liveness. The list sent to nodes marks the
   voters that serve streams (`ListedController.streams`). The node side, and the API route that
   sets the setting, are 7d-2; a `Sync` stream it ends because it no longer leads
   ends with the same refusal, after waiting at most the store's longest election timeout (1.2 s)

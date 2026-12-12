@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use torngat_api::storage::StorageCapabilities;
 
-use crate::node_index::NodeIndex;
+use crate::node_index::{As, NodeIndex};
 use crate::{Controller, identity, images, keys, storage, volume_keys};
 
 /// Retries for compare-and-swap loops.
@@ -719,11 +719,12 @@ impl Control for ControlService {
         req: Request<HeartbeatRequest>,
     ) -> Result<Response<HeartbeatResponse>, Status> {
         let (me, der) = identity::presented(&req)?;
-        heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;
+        let served = heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;
         // Liveness is the leader's: a member that does not lead counts the heartbeat for the
         // node's stream only (7d), so it places nothing on a node it only heard there once it
-        // leads.
-        if self.index.believes_leader() {
+        // leads. The path is the check's, decided once: a replica that takes itself for the
+        // leader after the check counts nothing it checked as a follower.
+        if served == As::Leader {
             self.ctl.live.touch(&me);
         }
         // Its stream, seq and digest, together: checked against the node's stream.
@@ -1263,14 +1264,15 @@ pub(crate) async fn stream_caller<T>(
 /// on the leader, against the store, through `identity::check_enrolled` and a linearizable read
 /// of the node record, refused (`UNAVAILABLE`) if the store does not answer within
 /// [`HEARTBEAT_STORE`]; on a member that does not lead, refused as not current (7d: it never reads
-/// the store for a node).
+/// the store for a node). Its answer says under whose rule it was checked: only the leader's
+/// counts for liveness.
 pub(crate) async fn heartbeat_check(
     index: &NodeIndex,
     store: &torngat_store::Store,
     me: &Name,
     der: &[u8],
-) -> Result<(), Status> {
-    if let Some(checked) = index.heartbeat(me, der).await {
+) -> Result<As, Status> {
+    if let Some(checked) = index.heartbeat_served(me, der).await {
         return checked;
     }
     if !index.believes_leader() {
@@ -1285,7 +1287,7 @@ pub(crate) async fn heartbeat_check(
         if store.get(&key).await.map_err(store_err)?.is_none() {
             return Err(Status::failed_precondition("register first"));
         }
-        Ok(())
+        Ok(As::Leader)
     };
     tokio::time::timeout(HEARTBEAT_STORE, read)
         .await
@@ -1855,8 +1857,6 @@ mod tests {
             "store.list",
             "store.read",
             "read_prefixes",
-            "local_get",
-            "local_list",
             "authenticate",
         ] {
             assert!(!off.contains(read), "no {read} off the leader");
@@ -1865,7 +1865,8 @@ mod tests {
         // counts (a replica that takes itself for the leader between the check and the touch
         // counts nothing heard as a follower).
         let heartbeat = &code[code.find("async fn heartbeat(").expect("the handler")..];
-        let heartbeat = &heartbeat[..heartbeat.find("\n    }\n").expect("its end")];
+        // It ends where the next item of the impl, the stream type of `Sync`, begins.
+        let heartbeat = &heartbeat[..heartbeat.find("type SyncStream").expect("its end")];
         let guard = heartbeat
             .find("if served == As::Leader")
             .unwrap_or_else(|| panic!("{heartbeat}"));

@@ -1415,6 +1415,13 @@ const IDENTITIES_EVERY: Duration = crate::sync_service::ENROLLMENT_CHECK;
 /// (or its build) is this old (7d, Q158 b): two periods, the bound of `Follow::Lost`.
 const IDENTITIES_FOR: Duration = CONFIRM_GRACE;
 
+/// How long a member that does not lead gives its read of the identities, its read index
+/// included (7d, review round 1): the index's task waits for it, and the batches queued meanwhile
+/// with it, so it is kept well under the 3 s a copy stays fresh. A read that does not complete is
+/// tried again a second later ([`RETRY`]); a link on which none completes ends the member's
+/// streams after [`IDENTITIES_FOR`] (a lab limit, `docs/SECURITY-NOTES.md`).
+const IDENTITIES_READ: Duration = Duration::from_secs(1);
+
 /// How long the build's read on a member that does not lead may take, its read index included.
 const BUILD_READ: Duration = Duration::from_secs(5);
 
@@ -1981,6 +1988,16 @@ impl NodeIndex {
         node: &Name,
         cert: &[u8],
     ) -> Option<Result<(), tonic::Status>> {
+        self.heartbeat_served(node, cert).await.map(|r| r.map(drop))
+    }
+
+    /// [`NodeIndex::heartbeat`], and under whose rule the index answered it ([`As`]): only the
+    /// leader's counts for liveness (7d), decided once, by this check.
+    pub(crate) async fn heartbeat_served(
+        &self,
+        node: &Name,
+        cert: &[u8],
+    ) -> Option<Result<As, tonic::Status>> {
         self.checked(node, cert, true).await
     }
 
@@ -1990,17 +2007,20 @@ impl NodeIndex {
     /// (the batch failed, or this replica serves no stream now) is no refusal: `Ok`, and the rule
     /// of [`decide`] stops and ends the stream if this replica stays unable to serve.
     pub(crate) async fn recheck(&self, node: &Name, cert: &[u8]) -> Result<(), tonic::Status> {
-        self.checked(node, cert, false).await.unwrap_or(Ok(()))
+        self.checked(node, cert, false)
+            .await
+            .map_or(Ok(()), |r| r.map(drop))
     }
 
     /// `node`'s certificate `cert` checked against the index after a sync made for it (and its
-    /// node record when `registered`); `None` if it cannot tell.
+    /// node record when `registered`), and under whose rule it was served; `None` if it cannot
+    /// tell.
     async fn checked(
         &self,
         node: &Name,
         cert: &[u8],
         registered: bool,
-    ) -> Option<Result<(), tonic::Status>> {
+    ) -> Option<Result<As, tonic::Status>> {
         if !tokio::time::timeout(HEARTBEAT_SYNC, self.sync())
             .await
             .unwrap_or(false)
@@ -2008,12 +2028,12 @@ impl NodeIndex {
             return None;
         }
         let st = self.shared.read();
-        if st.status != Status::Ready || !matches!(self.shared.serves(&st), Serves::Serve(_)) {
+        let Serves::Serve(served) = self.shared.serves(&st) else {
             return None;
-        }
+        };
         Some(st.world.admits(node, cert).and_then(|()| {
             if !registered || st.world.registered(node) {
-                Ok(())
+                Ok(served)
             } else {
                 Err(tonic::Status::failed_precondition("register first"))
             }
@@ -2238,7 +2258,7 @@ async fn read_identities(
         return Err(None);
     };
     let at = Instant::now();
-    let deadline = tokio::time::Instant::now() + shared.timing.confirmed_for;
+    let deadline = tokio::time::Instant::now() + IDENTITIES_READ;
     shared.hooks.counted_identity_read();
     let read = feed
         .during(shared.current.read_prefixes(vec![prefix.clone()], deadline))
@@ -2284,6 +2304,15 @@ fn asking(shared: &Shared) -> tokio::time::Instant {
     let now = tokio::time::Instant::now();
     shared.hooks.asked(now);
     now
+}
+
+/// Waits, taking the watch's changes meanwhile, until the floor between two read indexes of the
+/// leader has passed since the task last asked one (`last`; 7d, Q148 b).
+async fn floor(shared: &Shared, feed: &mut Feed, last: Option<tokio::time::Instant>) {
+    if let Some(last) = last {
+        feed.during(tokio::time::sleep_until(last + shared.timing.floor))
+            .await;
+    }
 }
 
 /// Runs the task, and starts it again after it panicked (waiting [`RESTART_MIN`], doubling up to
@@ -2335,7 +2364,11 @@ async fn run(
     let mut asked: Option<tokio::time::Instant> = None;
     use openraft::async_runtime::WatchReceiver as _;
     loop {
-        shared.set_status(Status::Building);
+        // While reads keep failing it stays unavailable (streams end) between its attempts,
+        // never "being built" (streams would wait).
+        if failed_reads == 0 {
+            shared.set_status(Status::Building);
+        }
         shared
             .builds
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2346,10 +2379,14 @@ async fn run(
             shared.hooks.clone(),
         );
         feed.during(shared.hooks.at(Point::Subscribed)).await;
-        let read_at = Instant::now();
         // The leader reads linearizably; a member that does not lead reads behind a read index
-        // of the leader asked now (7d, Q123 a), never from its copy as it is.
+        // of the leader asked now (7d, Q123 a), never from its copy as it is, and at least the
+        // floor after the last one its task asked (a rebuild that follows an identity read).
         let as_leader = shared.believes_leader();
+        if !as_leader {
+            floor(&shared, &mut feed, asked).await;
+        }
+        let read_at = Instant::now();
         let read = if as_leader {
             feed.during(shared.store.read_prefixes(&prefixes))
                 .await
@@ -2465,15 +2502,27 @@ async fn run(
         let next = loop {
             tokio::select! {
                 biased;
+                // First when it is due: syncs that keep coming never hold it back (it would end
+                // every stream of a member that does not lead once 10 s old, Q158 b).
+                () = tokio::time::sleep_until(identities_due), if shared.reads_identities() => {
+                    // 7d, Q147 b: every identity, behind a read index of its own, compared
+                    // with the index at that read's index.
+                    floor(&shared, &mut feed, asked).await;
+                    asked = Some(asking(&shared));
+                    match read_identities(&shared, &mut feed, &layout, applied).await {
+                        Ok(()) => identities_due = tokio::time::Instant::now() + shared.timing.identities_every,
+                        Err(None) => identities_due = tokio::time::Instant::now() + RETRY,
+                        Err(Some(next)) => break next,
+                    }
+                    shared.announce();
+                }
                 w = sync_rx.recv() => {
                     let Some(w) = w else { break Next::Stop };
                     let as_leader = shared.believes_leader();
                     if !as_leader {
                         // 7d, Q148 b: at least the floor after the last read index asked; the
                         // syncs that come meanwhile join this batch.
-                        if let Some(last) = asked {
-                            feed.during(tokio::time::sleep_until(last + shared.timing.floor)).await;
-                        }
+                        floor(&shared, &mut feed, asked).await;
                     }
                     // One confirmation, or one read index of the leader, asked after every sync
                     // queued by now, answers them all.
@@ -2519,20 +2568,6 @@ async fn run(
                         }
                     }
                     // What a member that does not lead may do changes with time alone (7d).
-                    shared.announce();
-                }
-                () = tokio::time::sleep_until(identities_due), if shared.reads_identities() => {
-                    // 7d, Q147 b: every identity, behind a read index of its own, compared
-                    // with the index at that read's index.
-                    if let Some(last) = asked {
-                        feed.during(tokio::time::sleep_until(last + shared.timing.floor)).await;
-                    }
-                    asked = Some(asking(&shared));
-                    match read_identities(&shared, &mut feed, &layout, applied).await {
-                        Ok(()) => identities_due = tokio::time::Instant::now() + shared.timing.identities_every,
-                        Err(None) => identities_due = tokio::time::Instant::now() + RETRY,
-                        Err(Some(next)) => break next,
-                    }
                     shared.announce();
                 }
                 e = feed.next(), if !shared.hooks.hold_pump() => match e {

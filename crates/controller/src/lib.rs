@@ -462,12 +462,15 @@ where
 
     fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
         let leading = self.leader.leading();
-        // Only asked of a replica that does not take itself for the leader.
-        let off = match leading {
-            leader::Leading::Me => leader::OffLeader::Off,
-            _ => self.index.off_leader(),
-        };
         let method = req.uri().path().rsplit('/').next().unwrap_or_default();
+        // The index is asked only for a call it may serve, on a replica that does not take
+        // itself for the leader.
+        let off =
+            if leading != leader::Leading::Me && leader::SERVED_OFF_THE_LEADER.contains(&method) {
+                self.index.off_leader()
+            } else {
+                leader::OffLeader::Off
+            };
         match leader::admit(&leading, method, off) {
             Ok(()) => Box::pin(self.inner.call(req)),
             Err(refused) => Box::pin(std::future::ready(Ok(refused.into_http()))),
