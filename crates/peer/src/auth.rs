@@ -27,9 +27,9 @@
 //!    named leader is taken by that rule only when this replica holds no record of its node at
 //!    all (none removed, none left out of the roster), or its own record (the id it was named
 //!    with) has no pin yet, or is pinned with the key it was named with, on its way in (`adding`,
-//!    `learner` or `ready`, a controller's) and not a voter in this replica's membership yet (its first
-//!    data stopped before them; Q128 a, Q132 a); never by a key pinned for one of its node's
-//!    removed records; every other caller as above;
+//!    `learner` or `ready`, a controller's) and not a voter in this replica's membership yet
+//!    (its first data stopped before them; Q128 a, Q132 a); never by a key pinned for one of its
+//!    node's removed records; every other caller as above;
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
 //!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
 //! 7. a unary call's request arrives whole within [`crate::Limits::request_timeout`].

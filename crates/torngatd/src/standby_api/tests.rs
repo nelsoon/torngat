@@ -446,6 +446,7 @@ async fn no_request_leaves_until_the_own_record_learns() {
         kind: torngat_peer::Kind::Standby,
         removed,
         learns,
+        joins: learns,
     };
     let roster =
         torngat_peer::StaticRoster::new(vec![member(5, false, false), member(6, true, false)]);

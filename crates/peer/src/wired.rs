@@ -168,13 +168,13 @@ pub async fn knows_voters(store: &Store) -> Result<bool, StoreError> {
 /// Whether Raft's metrics `m` show that this replica has applied its own addition: its effective
 /// or its committed membership names it (a voter or a learner) and its state machine has applied
 /// that membership's entry (the committed one as well: a later change appended and not applied
-/// yet, a removal included, does not hide an addition applied, Q132 a). What ends the bootstrap rule (Q125 a): a leader's own record and pin are written before
-/// the instruction that names it, and the member is added after, so a replica that has applied
-/// its addition by that leader holds them (a leader that changes meanwhile: a stated limitation,
-/// see docs/SECURITY-NOTES.md). Knowing a voter is not enough: Raft's first membership (the first
-/// log entry) names one, and a learner's first append can stop there, before the leader's record.
-/// Never true while the core has not reported (no membership yet): at a start,
-/// [`applied_own_addition_at_open`].
+/// yet, a removal included, does not hide an addition applied, Q132 a). What ends the bootstrap
+/// rule (Q125 a): a leader's own record and pin are written before the instruction that names it,
+/// and the member is added after, so a replica that has applied its addition by that leader holds
+/// them (a leader that changes meanwhile: a stated limitation, see docs/SECURITY-NOTES.md).
+/// Knowing a voter is not enough: Raft's first membership (the first log entry) names one, and a
+/// learner's first append can stop there, before the leader's record. Never true while the core
+/// has not reported (no membership yet): at a start, [`applied_own_addition_at_open`].
 pub fn applied_own_addition(m: &openraft::RaftMetrics<torngat_store::TypeConfig>) -> bool {
     let applied = m.last_applied.as_ref().map(|l| l.index);
     [&m.membership_config, &m.committed_membership_config]
@@ -200,9 +200,8 @@ pub(crate) fn membership_applied(m: &openraft::RaftMetrics<torngat_store::TypeCo
 
 /// [`applied_own_addition`] as `store` was loaded: the effective and committed memberships Raft
 /// loaded from the store, and the index its state machine has applied, read from the store
-/// itself. Not from the
-/// metrics, which show no membership until the core first reports: a start after the addition
-/// would take its named leader until then.
+/// itself. Not from the metrics, which show no membership until the core first reports: a start
+/// after the addition would take its named leader until then.
 pub async fn applied_own_addition_at_open(store: &Store) -> Result<bool, StoreError> {
     let id = store.id();
     let configs = store
