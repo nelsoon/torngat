@@ -565,6 +565,54 @@ async fn a_read_index_answer_serves_the_request_it_answers_only() {
     store.shutdown().await.unwrap();
 }
 
+/// Q121: a read behind a read index on a replica that knows no leader fails at once, with
+/// `NoLeader`, also while the member's copy is fresh (the follower half of `Current`): a read of
+/// the current state is never served from a copy without a leader.
+#[tokio::test]
+async fn a_read_behind_a_read_index_fails_at_once_with_no_leader_known() {
+    use torngat_members::leader::{Current, Follow, ReadIndexError, ReadIndexed};
+    /// A read index that applies at once.
+    struct Applied;
+    impl ReadIndexed for Applied {
+        fn apply_read_index(
+            &self,
+            _deadline: tokio::time::Instant,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ReadIndexError>> + Send + '_>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    // Not initialized: it knows no leader.
+    let store = Store::open(
+        dir.path(),
+        1,
+        torngat_store::default_config(),
+        torngat_store::nonet::NoNetwork,
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.known_leader(), None);
+    let current = Current::with_bounds(
+        store.clone(),
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+    );
+    assert!(current.read_from(Arc::new(Applied)));
+    current.catch_up().await.unwrap();
+    assert_eq!(current.follow(), Follow::Fresh);
+    let read = crate::read::ReadIndexClient::new(
+        Arc::new(dialer(ClusterUid::from_bytes([1; 16]))),
+        store.clone(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let asked = tokio::time::Instant::now();
+    let e = read.read(deadline).await.unwrap_err();
+    assert!(matches!(e, crate::read::ReadError::NoLeader), "{e}");
+    assert!(asked.elapsed() < Duration::from_secs(1), "not at once");
+    store.shutdown().await.unwrap();
+}
+
 /// A handler reached without the gate (a server built without it) refuses.
 #[tokio::test]
 async fn a_handler_without_its_authorization_refuses() {
