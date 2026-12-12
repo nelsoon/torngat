@@ -79,9 +79,9 @@ impl Wired {
         })
     }
 
-    /// This member's listener. `bootstrap`: the leader its instruction named, from which alone it
-    /// takes its first data, until this replica knows a voter (then never again, for every
-    /// listener made for this replica: they share one latch).
+    /// This member's listener. `bootstrap`: the leader its instruction named, from which it takes
+    /// its first data until this replica has applied its own addition ([`applied_own_addition`];
+    /// then never again, for every listener made for this replica: they share one latch).
     pub fn listener(&self, bootstrap: Option<Bootstrap>) -> PeerListener {
         PeerListener::new(
             Arc::new(self.authority(bootstrap)),
@@ -111,6 +111,20 @@ impl Wired {
         &self.latch
     }
 
+    /// Ends the bootstrap rule for good on every listener of this replica, made or to be made:
+    /// for its owner, once it has seen the replica's own addition applied (a later change, a
+    /// removal included, cannot reopen it).
+    pub fn end_bootstrap(&self) {
+        self.latch.end();
+    }
+
+    /// Whether the bootstrap rule has ended for good on this replica's listeners (read only: it
+    /// ends nothing). For the program's tests.
+    #[doc(hidden)]
+    pub fn bootstrap_ended(&self) -> bool {
+        self.latch.ends(false)
+    }
+
     /// The authorization of this member's listener ([`Wired::listener`]).
     pub(crate) fn authority(&self, bootstrap: Option<Bootstrap>) -> Authority {
         let mut authority = Authority::new(self.store.clone(), self.cluster, self.roster.clone())
@@ -138,10 +152,11 @@ impl Wired {
     }
 }
 
-/// Whether `store`'s Raft knows a voter: a replica that does has had its first data, and its
-/// bootstrap leader is never taken again. Read from the state Raft loaded from the store (its
-/// core's), not from its metrics, which show no membership until the core first reports: right
-/// after the store opened they would take a replica with data for an empty one.
+/// Whether `store`'s Raft knows a voter: a replica that does has had its first data (which does
+/// not end its bootstrap leader by itself: [`applied_own_addition`]). Read from the state Raft
+/// loaded from the store (its core's), not from its metrics, which show no membership until the
+/// core first reports: right after the store opened they would take a replica with data for an
+/// empty one.
 pub async fn knows_voters(store: &Store) -> Result<bool, StoreError> {
     store
         .raft()
@@ -157,11 +172,63 @@ pub async fn knows_voters(store: &Store) -> Result<bool, StoreError> {
         .map_err(|e| StoreError::Raft(e.to_string()))
 }
 
-/// Whether Raft's metrics `m` show a voter (for a wait on the metrics, once the core reports).
-pub fn has_voters(m: &openraft::RaftMetrics<torngat_store::TypeConfig>) -> bool {
-    m.membership_config
-        .membership()
-        .get_joint_config()
+/// Whether Raft's metrics `m` show that this replica has applied its own addition: its effective
+/// or its committed membership names it (a voter or a learner) and its state machine has applied
+/// that membership's entry (the committed one as well: a later change appended and not applied
+/// yet, a removal included, does not hide an addition applied, Q132 a). What ends the bootstrap
+/// rule (Q125 a): a leader's own record and pin are written before the instruction that names it,
+/// and the member is added after, so a replica that has applied its addition by that leader holds
+/// them (a leader that changes meanwhile: a stated limitation, see docs/SECURITY-NOTES.md).
+/// Knowing a voter is not enough: Raft's first membership (the first log entry) names one, and a
+/// learner's first append can stop there, before the leader's record. Never true while the core
+/// has not reported (no membership yet): at a start, [`applied_own_addition_at_open`].
+pub fn applied_own_addition(m: &openraft::RaftMetrics<torngat_store::TypeConfig>) -> bool {
+    let applied = m.last_applied.as_ref().map(|l| l.index);
+    [&m.membership_config, &m.committed_membership_config]
+        .into_iter()
+        .any(|c| names_applied(c, m.id, applied))
+}
+
+/// Whether the membership `c` names `id` and its entry is at or below `applied`.
+fn names_applied(
+    c: &openraft::alias::StoredMembershipOf<torngat_store::TypeConfig>,
+    id: torngat_store::NodeId,
+    applied: Option<u64>,
+) -> bool {
+    c.membership().get_node(&id).is_some() && c.log_id().as_ref().map(|l| l.index) <= applied
+}
+
+/// Whether Raft's metrics `m` show the entry of the effective membership applied by this
+/// replica's state machine.
+pub(crate) fn membership_applied(m: &openraft::RaftMetrics<torngat_store::TypeConfig>) -> bool {
+    m.membership_config.log_id().as_ref().map(|l| l.index)
+        <= m.last_applied.as_ref().map(|l| l.index)
+}
+
+/// [`applied_own_addition`] as `store` was loaded: the effective and committed memberships Raft
+/// loaded from the store, and the index its state machine has applied, read from the store
+/// itself. Not from the metrics, which show no membership until the core first reports: a start
+/// after the addition would take its named leader until then.
+pub async fn applied_own_addition_at_open(store: &Store) -> Result<bool, StoreError> {
+    let id = store.id();
+    let configs = store
+        .raft()
+        .with_raft_state(|st| {
+            let s = &st.membership_state;
+            [s.effective().clone(), s.committed().clone()]
+        })
+        .await
+        .map_err(|e| StoreError::Raft(e.to_string()))?;
+    if !configs
         .iter()
-        .any(|c| !c.is_empty())
+        .any(|c| c.membership().get_node(&id).is_some())
+    {
+        return Ok(false);
+    }
+    let read = StoredRoster::local_read(store.clone());
+    let (_, applied) = tokio::task::spawn_blocking(move || read())
+        .await
+        .map_err(|e| StoreError::Raft(e.to_string()))?
+        .map_err(StoreError::Raft)?;
+    Ok(configs.iter().any(|c| names_applied(c, id, applied)))
 }

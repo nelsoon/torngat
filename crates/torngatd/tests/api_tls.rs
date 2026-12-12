@@ -77,6 +77,7 @@ fn init(dir: &Path) -> std::path::PathBuf {
             "--tpm-device",
             "none",
         ])
+        .args(common::PEER_ADDRESS)
         .args(["--allow-unsealed-root", "--data"])
         .arg(&a)
         .output()
@@ -107,6 +108,8 @@ fn init_takes_a_key_fingerprint_and_writes_no_secret() {
         "--tpm-device",
         "none",
         "--allow-unsealed-root",
+        common::PEER_ADDRESS[0],
+        common::PEER_ADDRESS[1],
     ];
     let init = |extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_torngatd"))

@@ -477,15 +477,15 @@ of the model from day one.
   (RR-4, `crates/apiserver/src/removals.rs`): `:forget` on a member, `:forceRemoveRole` on a node, one removed record
   per call, which writes its mark (`forgotten`, `forced`, with the proved client key's fingerprint,
   `torngat_members::cleared::end_wait`) and nothing else: nothing reaches the node. `torngatd init` records its node as member 1, a controller voter, at the peer address
-  given with `--peer-address` (without one, no other member can be added until it is set, once,
-  through the API), and records it as the first controller (`platform/raft/first`, versioned: the
+  given with `--peer-address` (required: a controller without one could get no other member), and
+  records it as the first controller (`platform/raft/first`, versioned: the
   first controller is read there, never inferred from id 1; since nodes follow the leader nothing
   decides from it). `torngatd restore`
   (`crates/torngatd/src/backup.rs`) keeps the backup's records, ends every current one, of any node
   and any kind, voters included (`removed`, or left `removing`), and makes the restored node a new
   member under an id above every id of the backup: the only voter, the first controller, for its
   key (at `--peer-address` if given, also as the node's `spec.peer_address`, else at the address
-  its node had). It runs on an empty state directory or in place on a stopped node of the backup's
+  its node had; refused before anything is written when neither gives one). It runs on an empty state directory or in place on a stopped node of the backup's
   cluster (same CA; not a file key where TPMs are required), which keeps its name, key and
   volumes (`--admin-key` is required either way: the restored store holds that key alone, never
   the backup's keys; every record of the backup without a cleared mark gets one, `restore`);
@@ -519,7 +519,7 @@ of the model from day one.
   progress and only from the membership planned from: `change_membership_if`), at most one change of
   Raft's membership at a time, so a crash or a leader change anywhere is resumed by the next leader:
   a record `adding` whose node is active, holds the role of the record's kind and is enrolled with the record's key is
-  added as a learner, then marked `learner`; a non-voting record then `ready` once caught up, a controller's once
+  added as a learner, then marked `learner`; a non-voting record then `ready` once caught up (it has matched an entry of the leader's log, and is at most `READY_LAG`, 64, entries behind: a learner that matched nothing is never `ready`, however short the log), a controller's once
   it holds the keys (below); a controller record `ready` is made a voter (below), then marked `voter`; a voter
   whose record is `removing` is taken out of the voters (below) and stays a learner; a record
   `removing` is taken out of Raft (no answer of the member needed), then marked `removed`. Learners that no current record names
@@ -580,8 +580,9 @@ of the model from day one.
   the leader's read index, signs its own certificates with the CA it holds (removing the controller certificate a leader issued it), and
   reports `status.runs_controller`.
   The leader's reconciler (`membership::promotion`) then makes it a voter, one voter per change, once its node
-  passes the add's checks and the level gate, reports that it runs the services, is caught up and heard from
-  within 5 s, and every voter has its record's `ready` write (or, 10 s after it, a majority of them); the record
+  passes the add's checks and the level gate, reports that it runs the services, is caught up (it matched an
+  entry of the leader's log and is at most `READY_LAG`, 64, entries behind) and heard from within 5 s, and
+  every voter has its record's `ready` write (or, 10 s after it, a majority of them); the record
   becomes `voter` once the committed membership has it. Agents follow the leader; the API answers on every
   voter and sends the administrator to the leader (above); joins are passed on to the leader (below). Any number of voters is allowed; the quorum is a majority (two voters tolerate no
   loss, three or four tolerate one). A node whose role is the controller's acts only on the instructions that
@@ -594,7 +595,7 @@ of the model from day one.
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a
   majority heard from within 5 s. The leader being removed hands leadership over first (to the voter of the
-  lowest id in reach and caught up, bounded by 10 s); of several voters
+  lowest id in reach and caught up, as for a promotion, bounded by 10 s); of several voters
   `removing`, the first in id order that passes is taken out; one refused stays `removing` with no time limit; then the voter is taken out of the voters, kept a
   learner, in one entry; then it is removed as any learner and its record marked `removed`; its node then gets the
   leave of its membership. Each step starts from what the store and Raft say, so a crash between two is resumed
@@ -619,13 +620,14 @@ of the model from day one.
   change of them, so a change of kind or a removal counts there only once this replica has applied
   it. In `torngatd` (`crates/torngatd/src/member.rs`, `torngat_peer::Wired`) a member opens its
   store with this transport as its Raft network and its own records as the dialer's and the
-  listener's member list, and listens on its recorded peer address (the controller's once it has one). Its
+  listener's member list, and listens on its recorded peer address. Its
   peer certificate is its member key's (`member/peer-<id>.key`, one per member id, removed with the member directory by every wipe and by `member reset`): a
   controller (the first, or a voter) signs its own with the CA it holds, a member that does not vote asks the
   controller for its first one (`IssueMemberCertificates`); both renew it after two thirds of its life, the one
   that does not vote on its peer connection to the leader (`Cluster.RenewPeer`).
   `node.json` holds a member section (version, Raft id, cluster uid, kind, a non-voting member's
-  address and, until its store knows a voter, the leader named in its instruction); `run` refuses a
+  address and, until its store has applied its own addition to the membership, the leader named
+  in its instruction); `run` refuses a
   store whose cluster uid is not the section's, and a non-voting member whose store knows no voter
   and whose section names no leader (it lost its store: it is renewed, `torngat member renew`, or made a member again through the role).
   A member whose store cannot start runs on as a plain node, still acting on what it is told, and
@@ -846,6 +848,20 @@ What step 1 does not guarantee:
 The agent keeps `CAP_SYS_ADMIN` in step 1 because it drives LVM, LUKS, ZFS and network
 namespaces. With it a unit's read-only views can be undone. The access policy is what holds
 it. Step 3 removes the need for storage. Network namespaces keep it until step 4.
+
+The agent enters a router's, the egress's or the metadata service's network namespace itself to
+load its rules (`nft`), set its links, addresses and routes (`ip` without `-n`) and write its
+sysctls: a thread of its own joins `/run/netns/<name>` (`setns`, network only), starts the
+program or writes `/proc/sys/net`, and ends (`crates/agent/src/netns.rs`). It uses neither
+`ip netns exec` nor `ip -n`, which both unshare a mount namespace and mount a new, writable
+sysfs (Q72 a, Q157 a). The access policy is left with only the mount rules of `ip netns add`
+and `del`. The unit keeps kernel tunables read-only (`ProtectKernelTunables=yes`) but for
+`/proc/sys/net` (`ReadWritePaths=/proc/sys/net`, Q160 a), where these writes go; that they
+succeed in a router's namespace under the real unit is a lab check. That exception is wide: the
+agent can write any key under `/proc/sys/net` in the host's namespace too (`route_localnet`,
+`rp_filter`, `ip_forward`, `bridge/*`, `netfilter/*`, ...), while its code writes there only
+`ipv6/conf/<tap>/disable_ipv6`. Its own path checks do not bind a compromised agent; the access
+policy of S1-9b must narrow the host's writes to the keys really written.
 
 ### What comes after the first lab run
 

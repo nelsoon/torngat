@@ -136,6 +136,8 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
         "--tpm-device",
         "none",
         unsealed,
+        common::PEER_ADDRESS[0],
+        common::PEER_ADDRESS[1],
     ]));
     // The API's network listener cannot be turned off: on a free port, not 8443.
     let api_tls = free();

@@ -242,8 +242,8 @@ pub(crate) fn record_end(data: &Path, id: NodeId, why: Evidence) -> Res<()> {
     })
 }
 
-/// Removes the first leader from the copy in `data`, once member `id`'s store knows a voter (as
-/// the agent does in `node.json`): never taken again, the agent away or not.
+/// Removes the first leader from the copy in `data`, once member `id`'s store has applied its own
+/// addition (as the agent does in `node.json`): never taken again, the agent away or not.
 pub(crate) fn clear_bootstrap(data: &Path, id: NodeId) -> Res<()> {
     update(data, |kept| {
         Ok((kept.member.id == id).then(|| {

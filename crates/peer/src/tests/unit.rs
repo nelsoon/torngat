@@ -123,6 +123,7 @@ fn member(id: NodeId, kind: Kind) -> Member {
         kind,
         removed: false,
         learns: false,
+        removing: false,
     }
 }
 
@@ -785,15 +786,92 @@ async fn the_dialer_drops_connections_of_members_removed_or_gone() {
     assert_eq!(d.dialed(), Vec::<NodeId>::new(), "a member removed");
 }
 
-/// Bootstrap is a one-way latch: once this replica has known a voter, its bootstrap leader is not
-/// taken again, even if its membership comes to show no voter.
+/// Bootstrap is a one-way latch: once this replica has applied its own addition, its bootstrap
+/// leader is not taken again, whatever its membership comes to show (Q125 a; until then the latch
+/// closed on the first voter known, and this test was named
+/// `bootstrap_ends_for_good_once_a_voter_is_known`).
 #[test]
-fn bootstrap_ends_for_good_once_a_voter_is_known() {
+fn bootstrap_ends_for_good_once_its_addition_is_applied() {
     let ended = crate::auth::BootstrapEnded::default();
-    assert!(!ended.knows(false), "no voter known yet: bootstrap");
-    assert!(!ended.knows(false));
-    assert!(ended.knows(true), "a voter known: ended");
-    assert!(ended.knows(false), "and it stays ended");
+    assert!(
+        !ended.ends(false),
+        "its addition not applied yet: bootstrap"
+    );
+    assert!(!ended.ends(false));
+    assert!(ended.ends(true), "its addition applied: ended");
+    assert!(ended.ends(false), "and it stays ended");
+    // Ended by its owner (`Wired::end_bootstrap`): for good as well.
+    let ended = crate::auth::BootstrapEnded::default();
+    ended.end();
+    assert!(ended.ends(false));
+}
+
+/// Q141 a. A pinned key that cannot be read is no pin for the records (no key matches it), and
+/// the bootstrap rule takes it as a record it cannot read; one that can be read is neither.
+#[test]
+fn a_pin_that_cannot_be_read_counts_as_unreadable() {
+    use torngat_api::node::{MemberKind, MemberState};
+    let record = torngat_members::Record {
+        node: torngat_api::Name::new("c1").unwrap(),
+        kind: MemberKind::Controller,
+        state: MemberState::Voter,
+        address: Some("127.0.0.1:7445".parse().unwrap()),
+        spki_sha256: "ab".repeat(32),
+        since: time::OffsetDateTime::UNIX_EPOCH,
+        keys_sent: None,
+    };
+    let rows = |pin: Vec<u8>| {
+        let v = |value| torngat_store::Versioned { revision: 1, value };
+        vec![
+            (
+                torngat_members::record_key(1).unwrap(),
+                v(torngat_members::encode(&record).unwrap()),
+            ),
+            (torngat_members::peerkeys::pin_key(1).unwrap(), v(pin)),
+        ]
+    };
+    let (members, left_out) = crate::stored::members(rows(b"junk".to_vec()));
+    assert_eq!(members[0].spki_sha256, "");
+    assert!(left_out.unreadable);
+    let pin = "cd".repeat(32);
+    let (members, left_out) =
+        crate::stored::members(rows(torngat_members::peerkeys::encode_pin(&pin).unwrap()));
+    assert_eq!(members[0].spki_sha256, pin);
+    assert!(!left_out.unreadable);
+}
+
+/// Q132 a. The addition counts as applied when the effective or the committed membership names
+/// this replica (2) and its entry is applied: a later change appended and not applied yet (here
+/// its removal) does not hide it.
+#[test]
+fn an_addition_applied_is_seen_under_a_later_change_not_applied() {
+    let config = |learners: Vec<u64>, index| {
+        std::sync::Arc::new(openraft::StoredMembership::new(
+            Some(log_id(1, 1, index)),
+            openraft::alias::MembershipOf::<TypeConfig>::new_with_defaults(
+                vec![[1u64].into()],
+                learners,
+            ),
+        ))
+    };
+    let mut m = openraft::RaftMetrics::<TypeConfig>::new_initial(2);
+    // Added at 5 (committed), removed at 9 (effective, not applied).
+    m.committed_membership_config = config(vec![2], 5);
+    m.membership_config = config(vec![], 9);
+    m.last_applied = Some(log_id(1, 1, 4));
+    assert!(!crate::wired::applied_own_addition(&m), "5 not applied");
+    m.last_applied = Some(log_id(1, 1, 5));
+    assert!(crate::wired::applied_own_addition(&m), "5 applied");
+    // The effective membership alone names it.
+    m.committed_membership_config = config(vec![], 3);
+    m.membership_config = config(vec![2], 5);
+    assert!(crate::wired::applied_own_addition(&m));
+    m.last_applied = Some(log_id(1, 1, 4));
+    assert!(!crate::wired::applied_own_addition(&m));
+    // Neither names it.
+    m.membership_config = config(vec![], 5);
+    m.last_applied = Some(log_id(1, 1, 9));
+    assert!(!crate::wired::applied_own_addition(&m));
 }
 
 /// The limiter's map is bounded: past its keys, a new key whose cause has many shares one key of

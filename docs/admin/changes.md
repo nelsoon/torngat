@@ -36,6 +36,19 @@ node; without them no update can be made.
 - Controllers that do not lead now keep their own copy of what nodes are sent, in memory, even while the feature
   is off: expect some more memory on those controllers.
 
+## A controller's peer address is required (breaking)
+
+- `torngatd init` requires `--peer-address`: the first controller always has a peer address, fixed from then on.
+  Before, it could be left out and set once later through the API; that step is gone (`torngat node set-roles
+  --peer-address` now corrects only a membership that is `adding`).
+- `torngatd restore` is refused, before anything is written, when neither `--peer-address` nor the backup gives the
+  restored controller a peer address (a node that was not a member in the backup, or a backup made before
+  memberships existed). With an address in the backup, it is kept as before.
+- A cluster whose first controller was set up without a peer address by an earlier version is not converted: set it
+  up again, as for any change before the first release.
+- A standby whose membership was made under the previous version and that stays stuck (it does not catch up with
+  the controllers' store) is made a member again with `torngat member renew <node>`.
+
 ## After a force or a forget, the node reports again first
 
 - After `torngat member forget` or `torngat node force-remove`, a node is given a member role again only on a report
@@ -585,7 +598,7 @@ becomes a member of the controllers' store, shown in `status.member`, and holds 
 controller's; taking the role away removes the member and its copy. Members speak to each other on port 7445 (allow it
 between their peer addresses). `torngatd init` records its node as the first member, at the address given with
 `--peer-address`; without it, set it once later (`torngat node set-roles <first node> <its roles> --peer-address
-<ip>`) before adding members. A standby's address is by default the node's address as the controller sees its
+<ip>`) before adding members (gone: see [A controller's peer address is required](#a-controllers-peer-address-is-required-breaking)). A standby's address is by default the node's address as the controller sees its
 connection; behind address translation or a proxy give the node's own address, since a member listens on it. It can
 be corrected while the membership is `adding`. A node that becomes a standby, or stops being one, restarts `torngatd`
 once (its instances keep running).
@@ -603,14 +616,15 @@ once (its instances keep running).
 - `torngatd restore` brings back the memberships of the backup, with the restored controller as member 1 for its new
   identity (at `--peer-address` if given); the standbys' memberships end, and only the nodes named with
   `--keep-standby` keep the role (the restored controller makes them members again); a backup made before
-  memberships existed gets member 1 without a peer address, unless given (see [Restore](backup.md#restore)).
+  memberships existed gets member 1 without a peer address, unless given (see [Restore](backup.md#restore))
+  (gone: see [A controller's peer address is required](#a-controllers-peer-address-is-required-breaking)).
 - **Before updating to this version** a cluster that was restored from a backup by an earlier version: that restore
   left the role `standby-controller` on the old standbys while it ended their memberships, and this version makes
   every node that holds the role a member again by itself. First take the role away from every node that holds it and
   has no membership, or one that is `removing` (`torngat node list`, and `status.member` in
   `torngat node get <node>`).
 - A controller membership being removed (`removing`) that has no peer address keeps new members from being added until
-  a later version finishes its removal.
+  a later version finishes its removal (gone: see [A controller's peer address is required](#a-controllers-peer-address-is-required-breaking)).
 - A backup taken by this version and restored by the previous one: member 1 keeps the dead controller's key (the
   previous version does not rewrite it), and once rolled forward to this version it fails closed (no member
   certificate for the restored node): restore it again with this version.

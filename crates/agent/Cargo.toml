@@ -26,7 +26,7 @@ hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server"] }
 tower = { version = "0.5", features = ["util"] }
 rcgen = "0.14"
-rustix = { version = "1.1", features = ["fs", "net", "process", "std"] }
+rustix = { version = "1.1", features = ["fs", "net", "process", "std", "thread"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-native-certs = "0.8"
 serde.workspace = true

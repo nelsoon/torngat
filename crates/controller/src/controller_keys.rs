@@ -281,7 +281,7 @@ pub async fn clear(ctl: &Controller, caller: &Caller) -> Result<Cleared, NotGive
         return Err(Refusal::NotLeader.into());
     }
     let matched = group.followers.get(&id).and_then(|(m, _)| *m);
-    if matched.is_none_or(|m| group.last_log.saturating_sub(m) > CAUGHT_UP) {
+    if !crate::membership::caught_up(matched, group.last_log) {
         return Err(Refusal::Behind.into());
     }
     eligible(ctl, node).await?;

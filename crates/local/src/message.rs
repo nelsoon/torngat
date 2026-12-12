@@ -276,8 +276,9 @@ pub struct Report {
     /// the controller's role only while a fresh report says so. Absent: false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keys_held: bool,
-    /// The member id whose copy of the store knows a voter: the agent removes the first leader
-    /// named (`bootstrap`) from that member's section.
+    /// The member id whose copy of the store has applied its own addition to the membership
+    /// (its name is older: it used to be sent at the first voter known): the agent removes the
+    /// first leader named (`bootstrap`) from that member's section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voters_known: Option<u64>,
     /// The member id whose end the program's leave guard allows now (its copy confirms it, or has

@@ -94,9 +94,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub use auth::{Authority, Bootstrap, Clock, Refusal};
-pub use members::{Kind, Member, Roster, StaticRoster};
+pub use members::{Kind, LeftOut, Member, Roster, StaticRoster};
 pub use stored::{StoredRoster, stored_level};
-pub use wired::{Wired, knows_voters};
+pub use wired::{Wired, applied_own_addition_at_open, knows_voters};
 
 /// The peer protocol number of this release: the encoding of openraft 0.10.1's messages in
 /// MessagePack (named fields) inside `peer.proto`'s envelopes. A change of either, an openraft

@@ -88,14 +88,23 @@ scenario_unit() {
   got=$(guest systemctl show -P CapabilityBoundingSet torngatd.service)
   [ "$(tr ' ' '\n' <<<"${got^^}" | sort | xargs)" = "$(tr ' ' '\n' <<<"$agent_caps" | sort | xargs)" ] ||
     fail "torngatd's bounding set is $got"
-  for p in NoNewPrivileges=yes DevicePolicy=closed ProtectProc=invisible LimitCORE=0; do
+  for p in NoNewPrivileges=yes DevicePolicy=closed ProtectProc=invisible LimitCORE=0 ProtectKernelTunables=yes; do
     [ "$(guest systemctl show -P "${p%%=*}" torngatd.service)" = "${p#*=}" ] || fail "torngatd: not $p"
   done
+  # Q160 a: kernel tunables read-only to it but the network's.
+  got=$(guest systemctl show -P ReadWritePaths torngatd.service)
+  [[ " $got " == *" /proc/sys/net "* ]] || fail "torngatd's writable paths are '$got', without /proc/sys/net"
   got=$(guest systemctl show -P SupplementaryGroups torngatd.service)
   [ "$got" = "$agent_groups" ] || fail "torngatd's groups are '$got', not $agent_groups"
   pid=$(guest systemctl show -P MainPID torngatd.service)
   [ "$pid" != 0 ] || fail "torngatd is not running"
   guest "grep -q '^NoNewPrivs:[[:space:]]*1' /proc/$pid/status" || fail "torngatd has no NoNewPrivs"
+  # In its view (the last mount of each path is the one seen), /proc/sys is read-only and
+  # /proc/sys/net read-write.
+  [[ $(guest "awk '\$5 == \"/proc/sys\" { v = \$6 } END { print v }' /proc/$pid/mountinfo") == ro* ]] ||
+    fail "/proc/sys is not read-only for torngatd"
+  [[ $(guest "awk '\$5 == \"/proc/sys/net\" { v = \$6 } END { print v }' /proc/$pid/mountinfo") == rw* ]] ||
+    fail "/proc/sys/net is not writable for torngatd"
   # Its standard input is /dev/null, and it holds its socket once, listening.
   [ "$(guest readlink "/proc/$pid/fd/0")" = /dev/null ] || fail "torngatd's standard input is not /dev/null"
   # StandardInput=socket: the socket comes as standard input only, not also as LISTEN_FDS.

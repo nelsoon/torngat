@@ -176,11 +176,11 @@ pub fn gate(node: &Node, members: &Members) -> Result<(), Refusal> {
 }
 
 /// What `node` (with the spec it has, or would have) becomes a new member with: its peer address
-/// and its recorded key (its identity's). Refused for a store without the id counter, while a
-/// controller member has no peer address, and for a node not active, not enrolled, enrolled with
-/// a file key while TPMs are required, without a peer address, or whose roles make no member. For
-/// a controller, also when its key is not held in a TPM (whatever the cluster's TPM setting), and
-/// while the cluster's boot setting accepts nothing in its `boot` or `db` list. For a new member
+/// and its recorded key (its identity's). Refused for a store without the id counter, and for a
+/// node not active, not enrolled, enrolled with a file key while TPMs are required, without a
+/// peer address, or whose roles make no member. For a controller, also when its key is not held
+/// in a TPM (whatever the cluster's TPM setting), and while the cluster's boot setting accepts
+/// nothing in its `boot` or `db` list. For a new member
 /// record ([`Grant::NewMember`]), also by the member gate ([`gate`]), after every other check.
 pub async fn admissible(
     store: &Store,
@@ -190,17 +190,6 @@ pub async fn admissible(
 ) -> Result<NewMember, Refusal> {
     let name = &node.metadata.name;
     members.counter()?;
-    // A member that the others cannot reach: nothing could join it.
-    if let Some((id, _)) = members
-        .records()
-        .find(|(_, r)| r.is_current() && r.kind == MemberKind::Controller && r.address.is_none())
-    {
-        return Err(Refusal::Precondition(format!(
-            "member {id} of the store, a controller, has no peer address: no other member can be \
-             added until it has one (set it once on its node: `torngat node set-roles <node> \
-             <its roles> --peer-address <ip>`)"
-        )));
-    }
     if node.status.phase != NodePhase::Active {
         return Err(Refusal::Precondition(format!(
             "node {name} is not active: only an active node can become a member of the store"
