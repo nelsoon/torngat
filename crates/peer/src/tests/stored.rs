@@ -1116,6 +1116,19 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
             "{record:?}"
         );
     }
+    // A record of the named id that is another node's (no store writes one): not its own record,
+    // and the rule does not take it.
+    assert_eq!(
+        gate_of(
+            vec![Member {
+                node: n3.node.clone(),
+                ..coming.clone()
+            }],
+            Default::default()
+        )
+        .admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::NotMember)
+    );
     // A record of its node under a higher id (a later membership: ids only go up), not pinned
     // yet: not its record, and the rule does not take it.
     assert_eq!(
