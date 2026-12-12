@@ -210,16 +210,27 @@ pub(crate) async fn nft(host: &impl Host, ns: &str, rules: &str) -> Result<(), S
 
 /// IPv6 off in namespace `ns`, `all` and `default` each tried on its own. Best effort: a host
 /// without IPv6 has no such keys, and the nft rules drop IPv6 whatever these say (defence in
-/// depth). What failed is logged (the key and the error) and returned.
+/// depth). A key the host does not have is no failure (logged at debug); any other error is
+/// logged as a warning (the key and the error) and returned.
 pub(crate) async fn no_ipv6(host: &impl Host, ns: &str) -> Vec<String> {
+    // How the host's error for a missing file ends (the file, then the system's error).
+    let not_found =
+        std::io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error()).to_string();
     let mut failed = Vec::new();
     for key in [
         "ipv6/conf/all/disable_ipv6",
         "ipv6/conf/default/disable_ipv6",
     ] {
-        if let Err(error) = host.sysctl_in(ns, &[(key, "1")]).await {
-            tracing::warn!(namespace = ns, key, %error, "IPv6 not turned off");
-            failed.push(error);
+        match host.sysctl_in(ns, &[(key, "1")]).await {
+            Ok(()) => {}
+            // No such key: a host without IPv6, nothing to turn off.
+            Err(error) if error.ends_with(&not_found) => {
+                tracing::debug!(namespace = ns, key, %error, "no IPv6 to turn off");
+            }
+            Err(error) => {
+                tracing::warn!(namespace = ns, key, %error, "IPv6 not turned off");
+                failed.push(error);
+            }
         }
     }
     failed
@@ -489,8 +500,16 @@ mod tests {
         runs_in: std::sync::Mutex<Vec<(String, String, Vec<String>)>>,
         /// Written in a namespace: the namespace, the sysctl, the value.
         sysctls: std::sync::Mutex<Vec<(String, String, String)>>,
-        /// A sysctl the host does not have: tried, recorded, and an error.
+        /// A sysctl the host does not have: tried, recorded, and an error (`ENOENT`).
         missing: Option<&'static str>,
+        /// A sysctl that cannot be written: tried, recorded, and an error (`EROFS`).
+        read_only: Option<&'static str>,
+    }
+
+    /// The error the real host gives for writing `key`: the file, then the system's error.
+    fn sysctl_error(key: &str, errno: rustix::io::Errno) -> String {
+        let e = std::io::Error::from_raw_os_error(errno.raw_os_error());
+        format!("in tg-egress: /proc/sys/net/{key}: {e}")
     }
 
     fn owned(args: &[&str]) -> Vec<String> {
@@ -542,7 +561,10 @@ mod tests {
                     (*v).to_owned(),
                 ));
                 if self.missing == Some(*k) {
-                    return Err(format!("/proc/sys/net/{k}: No such file or directory"));
+                    return Err(sysctl_error(k, rustix::io::Errno::NOENT));
+                }
+                if self.read_only == Some(*k) {
+                    return Err(sysctl_error(k, rustix::io::Errno::ROFS));
                 }
             }
             Ok(())
@@ -741,6 +763,7 @@ mod tests {
     async fn ipv6_off_tries_each_key_and_reports_what_failed() {
         let host = Recorder {
             missing: Some("ipv6/conf/all/disable_ipv6"),
+            read_only: Some("ipv6/conf/default/disable_ipv6"),
             ..Recorder::default()
         };
         let failed = no_ipv6(&host, EGRESS_NS).await;
@@ -758,10 +781,11 @@ mod tests {
                 "ipv6/conf/default/disable_ipv6"
             ]
         );
+        // A key the host does not have (no IPv6) is not a failure; any other error is.
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert!(
-            failed[0].contains("ipv6/conf/all/disable_ipv6")
-                && failed[0].contains("No such file or directory"),
+            failed[0].contains("ipv6/conf/default/disable_ipv6")
+                && failed[0].contains("Read-only file system"),
             "{failed:?}"
         );
         // Nothing failed, nothing reported.

@@ -825,7 +825,11 @@ program or writes `/proc/sys/net`, and ends (`crates/agent/src/netns.rs`). It us
 sysfs (Q72 a, Q157 a). The access policy is left with only the mount rules of `ip netns add`
 and `del`. The unit keeps kernel tunables read-only (`ProtectKernelTunables=yes`) but for
 `/proc/sys/net` (`ReadWritePaths=/proc/sys/net`, Q160 a), where these writes go; that they
-succeed in a router's namespace under the real unit is a lab check.
+succeed in a router's namespace under the real unit is a lab check. That exception is wide: the
+agent can write any key under `/proc/sys/net` in the host's namespace too (`route_localnet`,
+`rp_filter`, `ip_forward`, `bridge/*`, `netfilter/*`, ...), while its code writes there only
+`ipv6/conf/<tap>/disable_ipv6`. Its own path checks do not bind a compromised agent; the access
+policy of S1-9b must narrow the host's writes to the keys really written.
 
 ### What comes after the first lab run
 
