@@ -286,7 +286,7 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   leader answers so at once, however fresh its copy, on every route that does not accept a
   slightly-old read: every route in this version (Q121; the gate follows the route's read rule,
   `Route::copy_read` and `routes::wants_on`, through `Follow::under` in
-  `crates/members/src/leader.rs`, which 7d's streams use too). Then it checks the caller's
+  `crates/members/src/leader.rs`, which 7d's streams will use). Then it checks the caller's
   key against its own copy of the keys (`KeyCache::held_here`, `Store::local_get`, refusals from
   a copy read at most 1 s ago) only for a request it sends on or the version
   (`auth::key_check`; anything else served off the leader needs the current check), refuses any

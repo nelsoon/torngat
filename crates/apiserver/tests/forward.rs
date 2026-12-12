@@ -571,7 +571,9 @@ async fn a_member_that_knows_no_leader_checks_no_key_however_fresh_its_copy() {
 
 /// Q121: a controller that knows no leader counts no refusal (it looked at no key): past the
 /// refusal limit, another key and a caller without a certificate are still `503`, never `429`,
-/// and it asks its store nothing. Before, its fresh copy refused them `401`, then `429`. Once a
+/// and it asks its store no read index and no write (the store's op counts, which do not count
+/// reads of the copy: that no key was checked is what the `503`s, never a `401` or `429`, prove).
+/// Before, its fresh copy refused them `401`, then `429`. Once a
 /// leader is known again, the administrator is sent on at once, without a new read index: the
 /// rule is the leader's absence, not a state that sticks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -589,7 +591,11 @@ async fn a_member_that_knows_no_leader_counts_no_refusal() {
             assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
         }
     }
-    assert_eq!(three.store(cut).op_counts(), before, "nothing asked");
+    assert_eq!(
+        three.store(cut).op_counts(),
+        before,
+        "no read index asked, no write"
+    );
     // A leader again (not the member cut off: it starts no election).
     three.net.heal();
     let leader = three.leader_id().await;

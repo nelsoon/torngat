@@ -233,7 +233,9 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 ///    ([`key_check`]): on the controller that leads, and for anything served off the leader but
 ///    the version, against [`crate::admin_keys::KeyCache::holds`] (a key removed is refused from
 ///    the commit of its removal); on any other controller, when the request is only sent on, told
-///    that no leader is known, or answered its version, against this replica's own copy
+///    that the leader's address is not known or that there is none (a leader known whose address
+///    this replica does not hold, or a member without the services that takes itself for the
+///    leader), or answered its version, against this replica's own copy
 ///    ([`crate::admin_keys::KeyCache::held_here`]). A member without the controller's services
 ///    ([`crate::Runs::NoServices`]) serves nothing but its version and checks every key from its
 ///    own copy, whatever it takes itself for ([`routes::place_on`], [`key_check_on`]). A copy
@@ -280,9 +282,8 @@ pub async fn require_admin(
     // With no leader known, even a fresh copy answers so at once on a route that does not accept
     // a slightly-old read (Q121): there is no leader to catch up with.
     if check == KeyCheck::ThisCopy {
-        let wants = routes::wants_on(state.runs, route.map(routes::Route::copy_read));
-        if Follow::Fresh.under(&leading, wants) != Follow::Fresh {
-            log_behind(&"no leader known");
+        if no_copy_will_do(state.runs, route, &leading) {
+            log_no_leader();
             return Err(ApiError::KeyUnchecked);
         }
         if let Err(e) = state.current.catch_up().await {
@@ -363,20 +364,47 @@ impl Drop for Held<'_> {
     }
 }
 
-/// Logs that this member's copy cannot catch up with the leader (`e`: why, a failed catch-up or no
-/// leader known), at most once every [`BEHIND_LOG_EVERY`]: every request finds it so while it
-/// lasts.
-fn log_behind(e: &dyn std::fmt::Display) {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    if last.is_none_or(|t| t.elapsed() >= BEHIND_LOG_EVERY) {
+/// Whether even a fresh copy would not do for the key check of a request for `route` on a member
+/// that `runs` and sees `leading` (Q121): no leader known, on a route that does not accept a
+/// slightly-old read ([`routes::wants_on`], [`Follow::under`]). Pure.
+fn no_copy_will_do(runs: crate::Runs, route: Option<&routes::Route>, leading: &Leading) -> bool {
+    let wants = routes::wants_on(runs, route.map(routes::Route::copy_read));
+    Follow::Fresh.under(leading, wants) != Follow::Fresh
+}
+
+/// Whether a log kept to once every [`BEHIND_LOG_EVERY`], last written at `last`, is due now.
+fn due(last: &Mutex<Option<Instant>>) -> bool {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    let due = last.is_none_or(|t| t.elapsed() >= BEHIND_LOG_EVERY);
+    if due {
         *last = Some(Instant::now());
+    }
+    due
+}
+
+/// Logs that this member's copy cannot catch up with the leader, at most once every
+/// [`BEHIND_LOG_EVERY`]: every request finds it so while it lasts.
+fn log_behind(e: &torngat_members::leader::CatchUpError) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if due(&LAST) {
         tracing::info!(error = %e,
             "this member's copy cannot catch up with the leader: every request is answered 503");
     }
 }
 
-/// How often at most [`log_behind`] logs.
+/// Logs that this member knows no leader, so checks no key on its copy (Q121), at most once every
+/// [`BEHIND_LOG_EVERY`], apart from [`log_behind`]: neither hides the other.
+fn log_no_leader() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if due(&LAST) {
+        tracing::info!(
+            "this member knows no leader (an election): it checks no key, every request is \
+             answered 503"
+        );
+    }
+}
+
+/// How often at most [`log_behind`] and [`log_no_leader`] log, each.
 const BEHIND_LOG_EVERY: Duration = Duration::from_secs(10);
 
 /// The read parameters of `uri`'s query ([`torngat_api::read`]), checked on every route once
@@ -448,7 +476,10 @@ enum KeyCheck {
 
 /// How the key of a request for `route`, placed at `place`, is checked on a controller that sees
 /// `leading`: from this replica's copy only off the leader, and only when the request is sent on
-/// ([`Place::Redirect`]), told that no leader is known ([`Place::NoLeader`]), or is the version
+/// ([`Place::Redirect`]), told that the leader's address is not known or that there is none
+/// ([`Place::NoLeader`]: since Q121 a copy check reaches it only for a leader known whose API
+/// address this replica does not hold, or on a member without the services that takes itself
+/// for the leader, [`key_check_on`]), or is the version
 /// (this server's own, which the keys guard nothing of). Anything else served off the leader
 /// (reads from a controller's own copy, 8d) needs the current check. With no leader known, the
 /// gate makes no copy check on a route that does not accept a slightly-old read
@@ -583,6 +614,56 @@ mod tests {
             key_check_on(Runs::NoServices, None, Place::NoLeader, &Leading::Me),
             KeyCheck::ThisCopy
         );
+    }
+
+    /// Q121: the gate checks no key on a copy, however fresh, only when no leader is known
+    /// ([`Leading::Nobody`]): on every route of this version and a request that matched no
+    /// route, with the services or without. A member without the services whose replica takes
+    /// itself for the leader ([`Leading::Me`]) is not such a member: it checks the key on its
+    /// copy, as before, then answers `503` ([`Place::NoLeader`]) on every route but its version.
+    /// Another leader known, with its address or without, the copy check is made as before.
+    #[test]
+    fn only_a_replica_that_knows_no_leader_skips_the_copy_check() {
+        use crate::Runs;
+        let table = routes::table();
+        let other = |api| {
+            Leading::Other(Known {
+                id: 2,
+                node: None,
+                control: None,
+                api,
+                join: None,
+            })
+        };
+        let api: SocketAddr = "192.0.2.7:8443".parse().unwrap_or_else(|_| unreachable!());
+        let all: Vec<Option<&Route>> = table.routes().iter().map(Some).chain([None]).collect();
+        for route in all {
+            for runs in [Runs::Services, Runs::NoServices] {
+                assert!(no_copy_will_do(runs, route, &Leading::Nobody), "{route:?}");
+                for leading in [other(None), other(Some(api))] {
+                    assert!(!no_copy_will_do(runs, route, &leading), "{route:?}");
+                }
+            }
+            let version = route.is_some_and(|r| r.group == Group::Version);
+            let place = routes::place_on(Runs::NoServices, route, &Leading::Me);
+            assert_eq!(
+                place,
+                if version {
+                    Place::Here
+                } else {
+                    Place::NoLeader
+                },
+                "{route:?}"
+            );
+            assert_eq!(
+                key_check_on(Runs::NoServices, route, place, &Leading::Me),
+                KeyCheck::ThisCopy
+            );
+            assert!(
+                !no_copy_will_do(Runs::NoServices, route, &Leading::Me),
+                "{route:?}"
+            );
+        }
     }
 
     fn ip(s: &str) -> Source {

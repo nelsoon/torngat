@@ -239,8 +239,10 @@ pub enum Caller {
 /// ([`Route::copy_read`]). In this version no route is built for either (every read is the
 /// leader's); R3 sets it group by group. The API gate follows it too ([`wants_on`]): on a route
 /// built for a semi-stale read the key may be checked on a fresh copy while no leader is known,
-/// on any other it may not (Q121). The gate follows the route's rule, not the request's
-/// [`ReadMode`]: the caller and the read parameters are known only after the check.
+/// on any other it may not (Q121). Today the gate uses the route's static rule, not the request's
+/// [`ReadMode`]: the caller and the read parameters are known only after the check. Whether a
+/// request with `consistency=leader` on a route built for a semi-stale read is held to the strict
+/// rule while no leader is known is decided at R3, with the first such route (Q138 c).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyRead {
     /// The leader's current state only (writes, security, every route until R3).
@@ -259,7 +261,8 @@ pub enum ReadMode {
     /// This member's copy as it is: it follows the leader closely.
     Copy,
     /// A bounded read index of the leader applied here, then this member's copy; `503` with
-    /// `Retry-After` when it cannot be applied in time.
+    /// `Retry-After` when it cannot be applied in time, at once when no leader is known (the read
+    /// index fails then, also with a fresh copy: Q130 a), never the copy instead.
     ReadIndexThenCopy,
 }
 
@@ -278,7 +281,12 @@ pub enum ReadMode {
 /// A write never comes here: its route is built for the leader only. Pure: nothing is read. The
 /// semi-stale row is the rule of [`torngat_members::leader::Follow::under`] for
 /// [`torngat_members::leader::Wants::SlightlyOld`]: a fresh copy serves also when no leader is
-/// known. The API gate's key check follows the route's [`CopyRead`] ([`wants_on`]), not this.
+/// known. Every other answer needs a leader (Q130 a): with no leader known a
+/// [`ReadMode::Leader`] read is `503` ([`place`]), and a [`ReadMode::ReadIndexThenCopy`] read is
+/// `503` because its read index fails at once, however fresh the copy
+/// (`a_read_behind_a_read_index_fails_at_once_with_no_leader_known`, `crates/peer`). R3, which
+/// wires routes to this, keeps that: no shortcut that serves the copy instead of the read index.
+/// The API gate's key check follows the route's [`CopyRead`] ([`wants_on`]), not this.
 pub fn read_mode(
     runs: crate::Runs,
     caller: Caller,
