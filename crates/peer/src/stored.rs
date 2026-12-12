@@ -53,7 +53,7 @@ use torngat_api::node::{MemberKind, MemberState};
 use torngat_members::recovery::{OldVoterState, RecoveryState};
 use torngat_store::{Store, StoreError};
 
-use crate::members::{Kind, Member, Roster};
+use crate::members::{Kind, LeftOut, Member, Roster};
 
 /// The member records as this replica applied them, kept up to date by a task, and read again on
 /// a miss ([`Roster::refresh`]).
@@ -106,6 +106,8 @@ impl Default for StoredRoster {
 struct Held {
     /// `None`: refuse everything.
     members: Option<Arc<Vec<Member>>>,
+    /// The records of the view `members` was read from that it leaves out.
+    left_out: Arc<LeftOut>,
     /// Whether the view `members` was read from lets former addresses be taken ([`formers`]).
     formers: bool,
     /// The applied index of the view the copy was read from: a read never replaces a copy read
@@ -133,6 +135,11 @@ impl Roster for StoredRoster {
     fn with_formers(&self) -> Option<Arc<Vec<Member>>> {
         let g = self.held.read().unwrap_or_else(PoisonError::into_inner);
         g.members.clone().filter(|_| g.formers)
+    }
+
+    fn members_with_left_out(&self) -> Option<(Arc<Vec<Member>>, Arc<LeftOut>)> {
+        let g = self.held.read().unwrap_or_else(PoisonError::into_inner);
+        Some((g.members.clone()?, g.left_out.clone()))
     }
 
     /// Reads the records again now, unless a refresh started less than `every` ago (by a
@@ -372,10 +379,11 @@ impl StoredRoster {
     /// ended.
     fn set_view(&self, rows: torngat_store::Rows, index: Option<u64>) {
         let formers = formers(&rows);
-        let members = members(rows);
+        let (members, left_out) = members(rows);
         let mut g = self.held.write().unwrap_or_else(PoisonError::into_inner);
         if !g.ended && index >= g.index {
             g.members = Some(Arc::new(members));
+            g.left_out = Arc::new(left_out);
             g.formers = formers;
             g.index = index;
         }
@@ -388,6 +396,7 @@ impl StoredRoster {
         let mut g = self.held.write().unwrap_or_else(PoisonError::into_inner);
         if !g.ended {
             g.members = members.map(Arc::new);
+            g.left_out = Arc::default();
             g.formers = false;
         }
     }
@@ -491,18 +500,23 @@ fn formers(rows: &torngat_store::Rows) -> bool {
     })
 }
 
-/// What the transport knows of the records in `rows`.
-fn members(rows: torngat_store::Rows) -> Vec<Member> {
+/// What the transport knows of the records in `rows`, and the records it leaves out.
+fn members(rows: torngat_store::Rows) -> (Vec<Member>, LeftOut) {
     let found = torngat_members::Members::from_rows(rows);
+    let mut left_out = LeftOut::default();
     for id in found.unreadable() {
+        left_out.unreadable = true;
         tracing::warn!(
             id,
             "a member record cannot be read: its member is refused every peer call"
         );
     }
-    found
+    let members = found
         .records()
         .filter_map(|(id, r)| {
+            if r.address.is_none() {
+                left_out.nodes.push(r.node.clone());
+            }
             Some(Member {
                 id,
                 node: r.node.clone(),
@@ -514,7 +528,12 @@ fn members(rows: torngat_store::Rows) -> Vec<Member> {
                 },
                 removed: r.state == MemberState::Removed,
                 learns: matches!(r.state, MemberState::Learner | MemberState::Ready),
+                joins: matches!(
+                    r.state,
+                    MemberState::Adding | MemberState::Learner | MemberState::Ready
+                ),
             })
         })
-        .collect()
+        .collect();
+    (members, left_out)
 }

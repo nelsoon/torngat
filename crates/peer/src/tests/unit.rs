@@ -123,6 +123,7 @@ fn member(id: NodeId, kind: Kind) -> Member {
         kind,
         removed: false,
         learns: false,
+        joins: false,
     }
 }
 
@@ -751,6 +752,44 @@ fn bootstrap_ends_for_good_once_its_addition_is_applied() {
     assert!(!ended.ends(false));
     assert!(ended.ends(true), "its addition applied: ended");
     assert!(ended.ends(false), "and it stays ended");
+    // Ended by its owner (`Wired::end_bootstrap`): for good as well.
+    let ended = crate::auth::BootstrapEnded::default();
+    ended.end();
+    assert!(ended.ends(false));
+}
+
+/// Q132 a. The addition counts as applied when the effective or the committed membership names
+/// this replica (2) and its entry is applied: a later change appended and not applied yet (here
+/// its removal) does not hide it.
+#[test]
+fn an_addition_applied_is_seen_under_a_later_change_not_applied() {
+    let config = |learners: Vec<u64>, index| {
+        std::sync::Arc::new(openraft::StoredMembership::new(
+            Some(log_id(1, 1, index)),
+            openraft::alias::MembershipOf::<TypeConfig>::new_with_defaults(
+                vec![[1u64].into()],
+                learners,
+            ),
+        ))
+    };
+    let mut m = openraft::RaftMetrics::<TypeConfig>::new_initial(2);
+    // Added at 5 (committed), removed at 9 (effective, not applied).
+    m.committed_membership_config = config(vec![2], 5);
+    m.membership_config = config(vec![], 9);
+    m.last_applied = Some(log_id(1, 1, 4));
+    assert!(!crate::wired::applied_own_addition(&m), "5 not applied");
+    m.last_applied = Some(log_id(1, 1, 5));
+    assert!(crate::wired::applied_own_addition(&m), "5 applied");
+    // The effective membership alone names it.
+    m.committed_membership_config = config(vec![], 3);
+    m.membership_config = config(vec![2], 5);
+    assert!(crate::wired::applied_own_addition(&m));
+    m.last_applied = Some(log_id(1, 1, 4));
+    assert!(!crate::wired::applied_own_addition(&m));
+    // Neither names it.
+    m.membership_config = config(vec![], 5);
+    m.last_applied = Some(log_id(1, 1, 9));
+    assert!(!crate::wired::applied_own_addition(&m));
 }
 
 /// The limiter's map is bounded: past its keys, a new key whose cause has many shares one key of

@@ -62,6 +62,7 @@ impl Recorded {
             kind: Kind::Controller,
             removed: false,
             learns: false,
+            joins: false,
         }
     }
 }

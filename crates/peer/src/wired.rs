@@ -111,6 +111,13 @@ impl Wired {
         &self.latch
     }
 
+    /// Ends the bootstrap rule for good on every listener of this replica, made or to be made:
+    /// for its owner, once it has seen the replica's own addition applied (a later change, a
+    /// removal included, cannot reopen it).
+    pub fn end_bootstrap(&self) {
+        self.latch.end();
+    }
+
     /// The authorization of this member's listener ([`Wired::listener`]).
     pub(crate) fn authority(&self, bootstrap: Option<Bootstrap>) -> Authority {
         let mut authority = Authority::new(self.store.clone(), self.cluster, self.roster.clone())
@@ -159,8 +166,9 @@ pub async fn knows_voters(store: &Store) -> Result<bool, StoreError> {
 }
 
 /// Whether Raft's metrics `m` show that this replica has applied its own addition: its effective
-/// membership names it (a voter or a learner) and its state machine has applied that membership's
-/// entry. What ends the bootstrap rule (Q125 a): a leader's own record and pin are written before
+/// or its committed membership names it (a voter or a learner) and its state machine has applied
+/// that membership's entry (the committed one as well: a later change appended and not applied
+/// yet, a removal included, does not hide an addition applied, Q132 a). What ends the bootstrap rule (Q125 a): a leader's own record and pin are written before
 /// the instruction that names it, and the member is added after, so a replica that has applied
 /// its addition by that leader holds them (a leader that changes meanwhile: a stated limitation,
 /// see docs/SECURITY-NOTES.md). Knowing a voter is not enough: Raft's first membership (the first
@@ -168,7 +176,19 @@ pub async fn knows_voters(store: &Store) -> Result<bool, StoreError> {
 /// Never true while the core has not reported (no membership yet): at a start,
 /// [`applied_own_addition_at_open`].
 pub fn applied_own_addition(m: &openraft::RaftMetrics<torngat_store::TypeConfig>) -> bool {
-    m.membership_config.membership().get_node(&m.id).is_some() && membership_applied(m)
+    let applied = m.last_applied.as_ref().map(|l| l.index);
+    [&m.membership_config, &m.committed_membership_config]
+        .into_iter()
+        .any(|c| names_applied(c, m.id, applied))
+}
+
+/// Whether the membership `c` names `id` and its entry is at or below `applied`.
+fn names_applied(
+    c: &openraft::alias::StoredMembershipOf<torngat_store::TypeConfig>,
+    id: torngat_store::NodeId,
+    applied: Option<u64>,
+) -> bool {
+    c.membership().get_node(&id).is_some() && c.log_id().as_ref().map(|l| l.index) <= applied
 }
 
 /// Whether Raft's metrics `m` show the entry of the effective membership applied by this
@@ -178,30 +198,31 @@ pub(crate) fn membership_applied(m: &openraft::RaftMetrics<torngat_store::TypeCo
         <= m.last_applied.as_ref().map(|l| l.index)
 }
 
-/// [`applied_own_addition`] as `store` was loaded: the effective membership Raft loaded from the
-/// store, and the index its state machine has applied, read from the store itself. Not from the
+/// [`applied_own_addition`] as `store` was loaded: the effective and committed memberships Raft
+/// loaded from the store, and the index its state machine has applied, read from the store
+/// itself. Not from the
 /// metrics, which show no membership until the core first reports: a start after the addition
 /// would take its named leader until then.
 pub async fn applied_own_addition_at_open(store: &Store) -> Result<bool, StoreError> {
     let id = store.id();
-    let entry = store
+    let configs = store
         .raft()
-        .with_raft_state(move |st| {
-            let e = st.membership_state.effective();
-            e.membership()
-                .get_node(&id)
-                .is_some()
-                .then(|| e.log_id().as_ref().map(|l| l.index))
+        .with_raft_state(|st| {
+            let s = &st.membership_state;
+            [s.effective().clone(), s.committed().clone()]
         })
         .await
         .map_err(|e| StoreError::Raft(e.to_string()))?;
-    let Some(entry) = entry else {
+    if !configs
+        .iter()
+        .any(|c| c.membership().get_node(&id).is_some())
+    {
         return Ok(false);
-    };
+    }
     let read = StoredRoster::local_read(store.clone());
     let (_, applied) = tokio::task::spawn_blocking(move || read())
         .await
         .map_err(|e| StoreError::Raft(e.to_string()))?
         .map_err(StoreError::Raft)?;
-    Ok(entry <= applied)
+    Ok(configs.iter().any(|c| names_applied(c, id, applied)))
 }

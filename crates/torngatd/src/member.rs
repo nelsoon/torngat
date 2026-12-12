@@ -396,6 +396,7 @@ pub(crate) fn bootstrap(l: &MemberLeader) -> torngat_peer::Bootstrap {
             kind: torngat_peer::Kind::Controller,
             removed: false,
             learns: false,
+            joins: false,
         },
     }
 }
@@ -699,11 +700,13 @@ impl Standby {
         };
         if bootstrap.is_some() {
             // The latch: once the store has applied its own addition, the leader named is never
-            // taken again.
-            let (store, reports, id, data) =
-                (wired.store.clone(), ctx.reports.clone(), m.id, data.clone());
+            // taken again, by this replica's listeners (closed here as well, so a later change
+            // that hides the addition from them cannot leave them taking it) and, once reported,
+            // by the next start.
+            let (w, reports, id, data) = (wired.clone(), ctx.reports.clone(), m.id, data.clone());
             tokio::spawn(async move {
-                let added = store
+                let added = w
+                    .store
                     .raft()
                     .wait(None)
                     .metrics(
@@ -712,6 +715,7 @@ impl Standby {
                     )
                     .await;
                 if added.is_ok() {
+                    w.end_bootstrap();
                     reports.voters_known(&data, id);
                 }
             });
