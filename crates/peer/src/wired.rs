@@ -118,6 +118,12 @@ impl Wired {
         self.latch.end();
     }
 
+    /// Whether the bootstrap rule has ended for good on this replica's listeners (read only: it
+    /// ends nothing).
+    pub fn bootstrap_ended(&self) -> bool {
+        self.latch.ends(false)
+    }
+
     /// The authorization of this member's listener ([`Wired::listener`]).
     pub(crate) fn authority(&self, bootstrap: Option<Bootstrap>) -> Authority {
         let mut authority = Authority::new(self.store.clone(), self.cluster, self.roster.clone())
