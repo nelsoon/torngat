@@ -1,0 +1,14 @@
+[Unit]
+Description=Write the AppArmor Rule That Denies the Agent the Root's Device
+Documentation=https://github.com/nelsoon/torngat/blob/main/docs/SECURITY-NOTES.md
+# The agent's profiles include the rule this writes (/run/torngat-apparmor/root-device), without
+# "if exists": if this fails, the file is missing, the profiles do not load and the agent does not
+# start (#144 step 1, S1-9b, owner's decision Q73 a). So no condition, and no "-" on ExecStart.
+# Started only as torngat-apparmor.service's requirement; that unit is wanted by nothing until the
+# platform extension ships the agent's profiles.
+Before=torngat-apparmor.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/torngat/apparmor-root
