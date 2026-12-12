@@ -830,6 +830,20 @@ The agent keeps `CAP_SYS_ADMIN` in step 1 because it drives LVM, LUKS, ZFS and n
 namespaces. With it a unit's read-only views can be undone. The access policy is what holds
 it. Step 3 removes the need for storage. Network namespaces keep it until step 4.
 
+The agent enters a router's, the egress's or the metadata service's network namespace itself to
+load its rules (`nft`), set its links, addresses and routes (`ip` without `-n`) and write its
+sysctls: a thread of its own joins `/run/netns/<name>` (`setns`, network only), starts the
+program or writes `/proc/sys/net`, and ends (`crates/agent/src/netns.rs`). It uses neither
+`ip netns exec` nor `ip -n`, which both unshare a mount namespace and mount a new, writable
+sysfs (Q72 a, Q157 a). The access policy is left with only the mount rules of `ip netns add`
+and `del`. The unit keeps kernel tunables read-only (`ProtectKernelTunables=yes`) but for
+`/proc/sys/net` (`ReadWritePaths=/proc/sys/net`, Q160 a), where these writes go; that they
+succeed in a router's namespace under the real unit is a lab check. That exception is wide: the
+agent can write any key under `/proc/sys/net` in the host's namespace too (`route_localnet`,
+`rp_filter`, `ip_forward`, `bridge/*`, `netfilter/*`, ...), while its code writes there only
+`ipv6/conf/<tap>/disable_ipv6`. Its own path checks do not bind a compromised agent; the access
+policy of S1-9b must narrow the host's writes to the keys really written.
+
 ### What comes after the first lab run
 
 Two parts of step 1 wait for the first long lab run of the cluster release, because their only
