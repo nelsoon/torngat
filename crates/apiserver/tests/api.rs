@@ -2245,6 +2245,78 @@ async fn updates_survive_status_changes() {
     e.store.shutdown().await.unwrap();
 }
 
+/// An instance update without an etag is read-modify-write: a status the controller writes in
+/// between is read again, not a `409` (#139). With an etag, a status written since the client
+/// read is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn instance_updates_survive_status_changes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let e = env().await;
+    let uri = format!("{BASE}?instance_id=vm-s");
+    let (s, v) = call(&e.app, "POST", &uri, Some(json!({"spec": spec()})), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let segs = ["orgs", "acme", "projects", "web", "instances", "vm-s"];
+    let key = torngat_store::Key::new("compute", segs).unwrap();
+    // The controller's status writes while the updates run: a write lost to an update is made
+    // again at once, one that lands is followed by a pause of a few milliseconds (so the updates'
+    // retries are not starved). Answers the message of the last one written.
+    let stop = Arc::new(AtomicBool::new(false));
+    let platform = tokio::spawn({
+        let (store, stop) = (e.store.clone(), stop.clone());
+        async move {
+            let mut last = None;
+            let mut i = 0;
+            while !stop.load(Ordering::SeqCst) {
+                i += 1;
+                let cur = store.get(&key).await.unwrap().unwrap();
+                let mut v: Value = serde_json::from_slice(&cur.value).unwrap();
+                v["status"]["message"] = json!(format!("{i}"));
+                let put = store
+                    .put(
+                        key.clone(),
+                        serde_json::to_vec(&v).unwrap(),
+                        torngat_store::Precondition::Revision(cur.revision),
+                    )
+                    .await;
+                if put.is_ok() {
+                    last = Some(v["status"]["message"].clone());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            last
+        }
+    });
+    let one = format!("{BASE}/vm-s");
+    let mut seen = std::collections::BTreeSet::new();
+    for mib in 1..40 {
+        let b = json!({"spec": {"vcpus": 2, "memory_mib": 1024 + mib * 64}});
+        let (s, v) = call(&e.app, "PATCH", &one, Some(b), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["spec"]["memory_mib"], 1024 + mib * 64);
+        seen.insert(v["status"]["message"].to_string());
+    }
+    stop.store(true, Ordering::SeqCst);
+    let last = platform.await.unwrap();
+    // Status writes came in between the updates, and the updates lost none of them.
+    assert!(
+        seen.len() > 1,
+        "no status written while the updates ran: {seen:?}"
+    );
+    let (_, cur) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(Some(cur["status"]["message"].clone()), last);
+
+    edit(&e.store, &segs, "compute", |v| {
+        v["status"]["message"] = json!("after")
+    })
+    .await;
+    let b = json!({"etag": cur["metadata"]["etag"], "labels": {"a": "b"}});
+    let (s, v) = call(&e.app, "PATCH", &one, Some(b), true).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn instance_disks() {
     let e = storage_env().await;

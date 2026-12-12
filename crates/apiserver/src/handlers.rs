@@ -370,40 +370,62 @@ pub async fn update_instance(
     let n = name("instance", &instance)?;
     let upd = body(b)?;
     let key = instance_key(&scope, &n)?;
-    let cur = st
-        .store
-        .get(&key)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(resource_path(&scope, "instances", &n)))?;
-    let rev = cur.revision;
-    check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
-    let mut obj: Instance = decode(&st, cur)?;
-    // As for every kind deleted in steps: nothing changes it once its delete started.
-    if obj.metadata.delete_time.is_some() {
-        return Err(ApiError::FailedPrecondition("being deleted".into()));
-    }
-    if let Some(labels) = upd.labels {
-        obj.metadata.labels = labels;
-    }
-    if let Some(spec) = upd.spec {
-        obj.spec.validate_update(&obj.status, &spec)?;
-        if spec != obj.spec {
-            obj.spec = spec;
-            obj.metadata.generation += 1;
+    // Without an etag the update is read-modify-write: a status the controller writes in between
+    // is read again and the update made on it, as `crud::Kind::update` does. A change of spec or
+    // labels in between (another client's) is refused. With an etag, one attempt.
+    let mut first: Option<(InstanceSpec, BTreeMap<String, String>)> = None;
+    let mut attempts = if upd.etag.is_some() { 1 } else { CAS_RETRIES };
+    loop {
+        attempts -= 1;
+        let cur = st
+            .store
+            .get(&key)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(resource_path(&scope, "instances", &n)))?;
+        let rev = cur.revision;
+        check_etag(st.cluster, upd.etag.as_ref(), &cur)?;
+        let mut obj: Instance = decode(&st, cur)?;
+        let seen = first.get_or_insert_with(|| (obj.spec.clone(), obj.metadata.labels.clone()));
+        if (&seen.0, &seen.1) != (&obj.spec, &obj.metadata.labels) {
+            return Err(ApiError::Aborted("the object changed; retry".into()));
+        }
+        // As for every kind deleted in steps: nothing changes it once its delete started.
+        if obj.metadata.delete_time.is_some() {
+            return Err(ApiError::FailedPrecondition("being deleted".into()));
+        }
+        if let Some(labels) = &upd.labels {
+            obj.metadata.labels.clone_from(labels);
+        }
+        if let Some(spec) = &upd.spec {
+            obj.spec.validate_update(&obj.status, spec)?;
+            if *spec != obj.spec {
+                obj.spec = spec.clone();
+                obj.metadata.generation += 1;
+            }
+        }
+        obj.metadata
+            .validate()
+            .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
+        obj.metadata.update_time = Some(now());
+        obj.metadata.etag = None;
+        // Compare-and-swap on the revision we read: concurrent writers cannot be lost.
+        let put = st
+            .store
+            .put(
+                key.clone(),
+                serde_json::to_vec(&obj)?,
+                Precondition::Revision(rev),
+            )
+            .await;
+        match put {
+            Ok(new_rev) => {
+                obj.metadata.etag = Some(etag(st.cluster, new_rev));
+                return Ok(Json(obj));
+            }
+            Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => {}
+            Err(e) => return Err(e.into()),
         }
     }
-    obj.metadata
-        .validate()
-        .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
-    obj.metadata.update_time = Some(now());
-    obj.metadata.etag = None;
-    // Compare-and-swap on the revision we read: concurrent writers cannot be lost.
-    let new_rev = st
-        .store
-        .put(key, serde_json::to_vec(&obj)?, Precondition::Revision(rev))
-        .await?;
-    obj.metadata.etag = Some(etag(st.cluster, new_rev));
-    Ok(Json(obj))
 }
 
 #[derive(Debug, Deserialize)]
