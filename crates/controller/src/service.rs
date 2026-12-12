@@ -1793,7 +1793,7 @@ mod tests {
             let want: &[&str] = match name.as_str() {
                 "heartbeat" => &[
                     "let (me, der) = identity::presented(&req)?;",
-                    "heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;",
+                    "let served = heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;",
                 ],
                 "sync" => &["let me = stream_caller(&self.index, &self.ctl.store, &req).await?;"],
                 _ => &["let me = identity::authenticate(&self.ctl.store, &req).await?;"],
@@ -1823,11 +1823,12 @@ mod tests {
         in_order(
             "pub(crate) async fn heartbeat_check(",
             &[
-                "if let Some(checked) = index.heartbeat(me, der).await {",
+                "if let Some(checked) = index.heartbeat_served(me, der).await {",
                 "return checked;",
                 "if !index.believes_leader()",
                 "return Err(crate::leader::not_current());",
                 "identity::check_enrolled(store, me, der).await?;",
+                "Ok(As::Leader)",
             ],
         );
         in_order(
@@ -1841,10 +1842,42 @@ mod tests {
                 "None => Err(crate::leader::not_current()),",
             ],
         );
+        // Off the leader (after the leader's return), nothing of the store but the read index
+        // behind the index's batch: no key read, list or enrollment check.
+        let caller = body("pub(crate) async fn stream_caller<T>(");
+        let off = &caller[caller
+            .find("return identity::authenticate(store, req).await;")
+            .expect("the leader's path")..];
+        let off = &off[off.find('\n').expect("its line")..];
+        for read in [
+            "check_enrolled",
+            "store.get",
+            "store.list",
+            "store.read",
+            "read_prefixes",
+            "local_get",
+            "local_list",
+            "authenticate",
+        ] {
+            assert!(!off.contains(read), "no {read} off the leader");
+        }
+        // Liveness: the heartbeat's path is decided once, by its check, and only the leader's
+        // counts (a replica that takes itself for the leader between the check and the touch
+        // counts nothing heard as a follower).
+        let heartbeat = &code[code.find("async fn heartbeat(").expect("the handler")..];
+        let heartbeat = &heartbeat[..heartbeat.find("\n    }\n").expect("its end")];
+        let guard = heartbeat
+            .find("if served == As::Leader")
+            .unwrap_or_else(|| panic!("{heartbeat}"));
+        assert_eq!(heartbeat.matches("live.touch(").count(), 1, "{heartbeat}");
+        let touch = heartbeat
+            .find("self.ctl.live.touch(&me);")
+            .expect("the touch");
         assert!(
-            !body("pub(crate) async fn stream_caller<T>(").contains("store.get"),
-            "no store read off the leader"
+            guard < touch && !heartbeat[guard..touch].contains(';'),
+            "the touch is the guard's: {heartbeat}"
         );
+        assert!(!heartbeat.contains("believes_leader"), "{heartbeat}");
     }
 
     /// The cluster keys reach a controller member on its own peer connection, never through the

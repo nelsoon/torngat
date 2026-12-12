@@ -9,31 +9,33 @@ use torngat_members::leader::{Answer, Read};
 
 use super::*;
 
-/// Read indexes of `store`'s own leader (one replica: itself), counted and timed, failing when
-/// told: as a member that does not lead takes them from its leader.
+/// Read indexes of `store`'s own leader (one replica: itself), counted, failing, slowed or held
+/// when told: as a member that does not lead takes them from its leader.
+#[derive(Default)]
 pub(crate) struct Reads {
-    store: Store,
+    store: Option<Store>,
     /// Read indexes asked for a batch ([`ReadIndexed::apply_read_index`]).
     pub asked: AtomicUsize,
     /// Reads of prefixes behind a read index (a build, an identity read).
     pub reads: AtomicUsize,
-    /// When each read index (of either kind) was asked.
-    pub times: Mutex<Vec<tokio::time::Instant>>,
     /// Every read index fails (no leader, the leader does not answer).
     pub fail: AtomicBool,
     /// Reads of prefixes fail (but batches answer).
     pub fail_reads: AtomicBool,
+    /// Each read of prefixes takes this long before it asks (a slow link to the leader).
+    pub slow_reads: Mutex<Option<Duration>>,
+    /// Each batch's read index takes this long before it asks (an election under way).
+    pub slow_batches: Mutex<Option<Duration>>,
+    /// The next batch's read index is held, before it is asked, until the test answers the
+    /// sender it is sent.
+    pub hold: Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
 }
 
 impl Reads {
     pub(crate) fn new(store: &Store) -> Arc<Self> {
         Arc::new(Self {
-            store: store.clone(),
-            asked: AtomicUsize::new(0),
-            reads: AtomicUsize::new(0),
-            times: Mutex::default(),
-            fail: AtomicBool::new(false),
-            fail_reads: AtomicBool::new(false),
+            store: Some(store.clone()),
+            ..Self::default()
         })
     }
 
@@ -41,20 +43,37 @@ impl Reads {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<(torngat_store::Linearized, u64), torngat_members::leader::ReadIndexError> {
-        self.times.lock().unwrap().push(tokio::time::Instant::now());
         if self.fail.load(SeqCst) {
             return Err("no leader known".into());
         }
-        let index = self.store.read_index().await?;
+        let store = self.store.as_ref().ok_or("no store")?;
+        let index = store.read_index().await?;
         let at = index.index();
-        Ok((self.store.linearized(index, deadline).await?, at))
+        Ok((store.linearized(index, deadline).await?, at))
+    }
+}
+
+/// Sleeps the duration in `slow`, if any.
+async fn slowed(slow: &Mutex<Option<Duration>>) {
+    let wait = *slow.lock().unwrap();
+    if let Some(wait) = wait {
+        tokio::time::sleep(wait).await;
     }
 }
 
 impl torngat_members::leader::ReadIndexed for Reads {
     fn apply_read_index(&self, deadline: tokio::time::Instant) -> Answer<'_, u64> {
         self.asked.fetch_add(1, SeqCst);
-        Box::pin(async move { Ok(self.linearized(deadline).await?.1) })
+        let hold = self.hold.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(hold) = hold {
+                let (release, released) = oneshot::channel();
+                let _ = hold.send(release);
+                let _ = released.await;
+            }
+            slowed(&self.slow_batches).await;
+            Ok(self.linearized(deadline).await?.1)
+        })
     }
 
     fn read_prefixes(
@@ -64,6 +83,7 @@ impl torngat_members::leader::ReadIndexed for Reads {
     ) -> Answer<'_, Read> {
         self.reads.fetch_add(1, SeqCst);
         Box::pin(async move {
+            slowed(&self.slow_reads).await;
             if self.fail_reads.load(SeqCst) {
                 return Err("a read that fails".into());
             }
@@ -299,9 +319,20 @@ async fn a_fresh_copy_does_not_answer_a_comparison() {
     store.shutdown().await.unwrap();
 }
 
+/// The gaps between the read indexes the task asked (`faults.asked`, by its own clock), each at
+/// least the floor; how many were asked.
+fn assert_floor(faults: &Faults, floor: Duration) -> usize {
+    let asked = faults.asked.lock().unwrap().clone();
+    for w in asked.windows(2) {
+        let gap = w[1] - w[0];
+        assert!(gap >= floor, "{gap:?} between two read indexes: {asked:?}");
+    }
+    asked.len()
+}
+
 /// Case 33 (Q148 b): syncs back to back on a member that does not lead: two read indexes of the
-/// leader are never asked less than 100 ms apart (its batches and its identity reads together),
-/// and every sync is answered.
+/// leader are never asked less than 100 ms apart (its build, its batches and its identity reads
+/// together, as its task asks them), and every sync is answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_leaves_a_floor_between_read_indexes() {
     let (_dir, store) = store().await;
@@ -309,7 +340,7 @@ async fn a_follower_leaves_a_floor_between_read_indexes() {
         identities_every: Duration::from_millis(150),
         ..Timing::default()
     };
-    let (_faults, reads, index) = follower(
+    let (faults, reads, index) = follower(
         &store,
         Faults {
             timing: Some(timing),
@@ -323,21 +354,178 @@ async fn a_follower_leaves_a_floor_between_read_indexes() {
         assert!(index.sync().await);
         answered += 1;
     }
-    let times = reads.times.lock().unwrap().clone();
-    assert!(times.len() > 10, "{} read indexes", times.len());
     assert!(
-        answered <= times.len(),
+        faults.identity_reads.load(SeqCst) > 2,
+        "identity reads among them"
+    );
+    let asked = assert_floor(&faults, timing.floor);
+    assert!(asked > 10, "{asked} read indexes");
+    assert!(
+        answered <= reads.asked.load(SeqCst),
         "one read index answers each sync here"
     );
-    // Asked by the task (its build's included): its own clock's floor, less the moment between
-    // the task's mark and the source's.
-    for w in times.windows(2) {
-        let gap = w[1] - w[0];
+    store.shutdown().await.unwrap();
+}
+
+/// Review round 1: the build that follows an identity read which differed (a rebuild) also keeps
+/// the floor after that read's read index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebuild_after_an_identity_read_keeps_the_floor() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    enrolled(&store, &ca, "n1").await;
+    let timing = Timing {
+        identities_every: Duration::from_millis(200),
+        ..Timing::default()
+    };
+    let (faults, _reads, index) = follower(
+        &store,
+        Faults {
+            timing: Some(timing),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(index.sync().await);
+    let builds = index.builds();
+    let identity = keys::node_identity(&n("n1")).unwrap();
+    *faults.drop_once.lock().unwrap() = Some(identity.clone());
+    store.delete(identity, Precondition::None).await.unwrap();
+    until("rebuilt", Duration::from_secs(5), || {
+        index.builds() > builds
+    })
+    .await;
+    assert!(index.sync().await, "built again");
+    assert_floor(&faults, timing.floor);
+    store.shutdown().await.unwrap();
+}
+
+/// Review round 1, starvation: syncs that keep coming (several callers in a loop, each answered
+/// at the floor) never hold back the identity read that is due, so a member that does not lead
+/// does not stop serving once its last identity read is `identities_for` old.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn syncs_that_keep_coming_do_not_starve_the_identity_read() {
+    let (_dir, store) = store().await;
+    let timing = Timing {
+        identities_every: Duration::from_millis(300),
+        identities_for: Duration::from_millis(1200),
+        ..Timing::default()
+    };
+    let (faults, reads, index) = follower(
+        &store,
+        Faults {
+            timing: Some(timing),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(index.sync().await);
+    let before = faults.identity_reads.load(SeqCst);
+    // A new sync every 2 ms, none waiting for the one before, and batches that take 30 ms: one
+    // is always queued when the task looks.
+    *reads.slow_batches.lock().unwrap() = Some(Duration::from_millis(30));
+    let stop = Arc::new(AtomicBool::new(false));
+    let caller = {
+        let (index, stop) = (index.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(SeqCst) {
+                let index = index.clone();
+                tokio::spawn(async move { index.sync().await });
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+    };
+    let started = std::time::Instant::now();
+    while started.elapsed() < timing.identities_for * 3 {
+        assert_eq!(
+            index.off_leader(),
+            crate::leader::OffLeader::Serves,
+            "after {:?}",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.store(true, SeqCst);
+    caller.await.unwrap();
+    assert!(
+        faults.identity_reads.load(SeqCst) >= before + 5,
+        "{} identity reads",
+        faults.identity_reads.load(SeqCst) - before
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// Review round 1, slow link (spec 4.6.1): an identity read that the leader does not answer is
+/// given up within `IDENTITIES_READ` (1 s), so the batches it holds up wait at most that long
+/// (plus the floor) and still answer; it rebuilds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_identity_read_holds_the_batches_less_than_their_bound() {
+    let (_dir, store) = store().await;
+    let timing = Timing {
+        identities_every: Duration::from_millis(200),
+        ..Timing::default()
+    };
+    let (faults, reads, index) = follower(
+        &store,
+        Faults {
+            timing: Some(timing),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(index.sync().await);
+    let builds = index.builds();
+    *reads.slow_reads.lock().unwrap() = Some(Duration::from_secs(10));
+    let before = faults.identity_reads.load(SeqCst);
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(4) {
+        let asked = std::time::Instant::now();
+        assert!(index.sync().await, "a sync answers");
         assert!(
-            gap >= Duration::from_millis(95),
-            "{gap:?} between two read indexes"
+            asked.elapsed() < Duration::from_millis(1500),
+            "a sync waited {:?}",
+            asked.elapsed()
         );
     }
+    assert!(faults.identity_reads.load(SeqCst) > before, "tried");
+    assert_eq!(index.builds(), builds);
+    store.shutdown().await.unwrap();
+}
+
+/// Review round 1: a build whose reads keep failing leaves the index unavailable between its
+/// attempts, never "being built" (where streams would wait instead of ending): from the first
+/// failure on, its status stays `Unavailable` until a read succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_that_keeps_failing_stays_unavailable() {
+    let (_dir, store) = store().await;
+    set_streams(&store, true).await;
+    let faults = Arc::new(Faults::default());
+    faults.follower.store(true, SeqCst);
+    faults.not_leader.store(true, SeqCst);
+    let reads = Reads::new(&store);
+    reads.fail.store(true, SeqCst);
+    let index = NodeIndex::start_reading(store.clone(), faults, reads.clone());
+    let status = || index.shared.read().status;
+    until("the first read failed", Duration::from_secs(3), || {
+        status() == Status::Unavailable
+    })
+    .await;
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        assert_eq!(
+            status(),
+            Status::Unavailable,
+            "after {:?}",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(reads.reads.load(SeqCst) >= 3, "tried again");
+    reads.fail.store(false, SeqCst);
+    until("built", Duration::from_secs(5), || {
+        status() == Status::Ready
+    })
+    .await;
     store.shutdown().await.unwrap();
 }
 
@@ -491,21 +679,22 @@ async fn a_stream_on_a_follower_passes_its_recheck() {
     while !synced.state().compared() {
         synced.apply(down.recv().await.unwrap().unwrap()).unwrap();
     }
-    let asked = reads.asked.load(SeqCst);
     let (store_reads, _) = store.op_counts();
+    let (asked, prefix_reads) = (reads.asked.load(SeqCst), reads.reads.load(SeqCst));
     let r = tokio::time::timeout(Duration::from_secs(2), down.recv()).await;
     assert!(r.is_err(), "the stream stays: {r:?}");
-    assert!(
-        reads.asked.load(SeqCst) >= asked + 5,
-        "about one read index per re-check"
-    );
-    // Its own reads behind the read indexes only, never a store `get`: each read index applied
-    // by this source is one `linearized`, which the store counts.
-    let batches = reads.asked.load(SeqCst) - asked;
+    // The store counts a read at each `linearized`: one per read index this source applied, for
+    // a batch or for a read of prefixes (an identity read), and nothing else (no `get`, no
+    // `list`). The source counts a read index when it is asked and the store when it applies it:
+    // the one under way when the window opened (the task asks one at a time) may be in the
+    // store's count and not in the source's, hence the one more.
     let read_now = store.op_counts().0 - store_reads;
+    let batches = reads.asked.load(SeqCst) - asked;
+    let prefix_reads = reads.reads.load(SeqCst) - prefix_reads;
+    assert!(batches >= 5, "about one read index per re-check: {batches}");
     assert!(
-        read_now <= batches as u64 + 1,
-        "{read_now} reads for {batches} read indexes"
+        read_now <= (batches + prefix_reads) as u64 + 1,
+        "{read_now} store reads for {batches} batches and {prefix_reads} reads of prefixes"
     );
     store
         .put(
@@ -945,4 +1134,194 @@ fn the_batch_path_asks_a_read_index_and_never_the_copy() {
         .expect("read_identities")..];
     let reads = &reads[..reads.find("\n}\n").expect("its end")];
     assert!(!reads.contains("catch_up(") && !reads.contains(".follow()"));
+}
+
+/// §6: the 5 s check of a stream served by the leader still reads the store
+/// (`identity::check_enrolled`); only a member that does not lead checks its index instead.
+#[test]
+fn the_leaders_recheck_still_reads_the_store() {
+    let src = include_str!("../../sync_service.rs");
+    let at = src.find("_ = recheck.tick() =>").expect("the 5 s branch");
+    let end = src[at..]
+        .find("return out.finish(e).await;")
+        .expect("its end");
+    let branch = &src[at..at + end];
+    let steps = [
+        "if cx.index.believes_leader()",
+        "identity::check_enrolled(&cx.store, me, cert).await",
+        "} else",
+        "cx.index.recheck(me, cert).await",
+    ];
+    let mut from = 0;
+    for step in steps {
+        from += branch[from..]
+            .find(step)
+            .unwrap_or_else(|| panic!("the 5 s branch lacks {step:?} in its place: {branch}"));
+    }
+}
+
+/// Case 15: a node revoked while a batch is under way (after its call, before the read index is
+/// asked) is refused by the batch: the removal is committed before the index, so the index holds
+/// it when it answers. Its open stream ends at the wake that applies the removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_revoked_during_a_batch_is_refused_or_ended() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let (_faults, reads, index) = follower(&store, Faults::default()).await;
+    assert!(index.sync().await);
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        cert.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    rx.recv().await.unwrap().unwrap();
+    let (held, hold) = oneshot::channel();
+    *reads.hold.lock().unwrap() = Some(held);
+    let check = {
+        let (index, store, cert) = (index.clone(), store.clone(), cert.clone());
+        tokio::spawn(async move {
+            crate::service::heartbeat_check(&index, &store, &n("n1"), &cert).await
+        })
+    };
+    // The batch is under way: its read index is not asked yet.
+    let release = hold.await.unwrap();
+    store
+        .delete(keys::node_identity(&n("n1")).unwrap(), Precondition::None)
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    let r = check.await.unwrap();
+    assert_eq!(r.map_err(|s| s.code()), Err(tonic::Code::PermissionDenied));
+    let end = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("ends")
+        .unwrap();
+    assert_eq!(end.unwrap_err().code(), tonic::Code::PermissionDenied);
+    store.shutdown().await.unwrap();
+}
+
+/// Case 16: an election in the middle of a batch (the read index does not come within its
+/// bound): every call of the batch is refused as not current within the heartbeat's bound, none
+/// answered from the copy, and nothing is read from the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_election_during_a_batch_refuses_the_batch() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let (_faults, reads, index) = follower(&store, Faults::default()).await;
+    assert!(index.sync().await);
+    *reads.slow_batches.lock().unwrap() = Some(Duration::from_secs(30));
+    let (store_reads, _) = store.op_counts();
+    let node = n("n1");
+    let started = std::time::Instant::now();
+    let calls = futures::future::join_all(
+        (0..10).map(|_| crate::service::heartbeat_check(&index, &store, &node, &cert)),
+    )
+    .await;
+    for r in calls {
+        let s = r.unwrap_err();
+        assert!(
+            s.metadata()
+                .get(torngat_proto::leader::NOT_CURRENT)
+                .is_some(),
+            "{s:?}"
+        );
+    }
+    assert!(
+        started.elapsed() < HEARTBEAT_SYNC + Duration::from_secs(1),
+        "within the bound: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(store.op_counts().0, store_reads, "no store read");
+    store.shutdown().await.unwrap();
+}
+
+/// Case 10: a removed controller still running gets no read index (the peer gate refuses it:
+/// `a_removed_member_is_refused_on_new_and_resumed_sessions`, `crates/peer`) and is no voter of
+/// the membership: it is never current, serves nothing, and refuses as not current.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_controller_is_never_current() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let (faults, reads, index) = follower(&store, Faults::default()).await;
+    assert!(index.sync().await);
+    faults.not_voter.store(true, SeqCst);
+    reads.fail.store(true, SeqCst);
+    assert!(!index.sync().await);
+    assert_eq!(index.off_leader(), crate::leader::OffLeader::NotCurrent);
+    assert!(matches!(index.view(&n("n1"), &cert), View::Unavailable));
+    let s = crate::service::heartbeat_check(&index, &store, &n("n1"), &cert)
+        .await
+        .unwrap_err();
+    assert!(
+        s.metadata()
+            .get(torngat_proto::leader::NOT_CURRENT)
+            .is_some()
+    );
+    let mut rx = stream(&index, &store, "n1", cert, crate::service::STREAM_SYNC);
+    let end = rx.recv().await.unwrap().unwrap_err();
+    assert!(
+        end.metadata()
+            .get(torngat_proto::leader::NOT_CURRENT)
+            .is_some()
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// Case 20: a leader deposed while the setting is `voters` ends the streams it served as the
+/// leader with the refusal of a controller that does not lead (naming the leader), as before 7d:
+/// never as not current.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposed_leader_ends_its_streams() {
+    use crate::leader::{Known, Leading};
+    let (_dir, store) = store().await;
+    set_streams(&store, true).await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let faults = Arc::new(Faults::default());
+    let index = NodeIndex::start_reading(store.clone(), faults.clone(), Reads::new(&store));
+    assert!(index.sync().await);
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        cert.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    rx.recv().await.unwrap().unwrap();
+    assert!(matches!(
+        index.view(&n("n1"), &cert),
+        View::Ready(As::Leader)
+    ));
+    *faults.leading.lock().unwrap() = Some(Leading::Other(Known {
+        id: 2,
+        node: Some(n("m2")),
+        control: Some("192.0.2.2:7443".parse().unwrap()),
+        api: None,
+        join: None,
+    }));
+    faults.follower.store(true, SeqCst);
+    faults.not_leader.store(true, SeqCst);
+    let end = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("ends")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(end.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        end.metadata()
+            .get(torngat_proto::leader::NOT_LEADER)
+            .map(|v| v.to_str().unwrap()),
+        Some("1")
+    );
+    assert!(
+        end.metadata()
+            .get(torngat_proto::leader::NOT_CURRENT)
+            .is_none()
+    );
+    store.shutdown().await.unwrap();
 }

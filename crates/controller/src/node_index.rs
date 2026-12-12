@@ -2278,6 +2278,14 @@ async fn read_identities(
     Ok(())
 }
 
+/// Now, as the time the index's task asks the leader for a read index (7d: the floor between two
+/// is kept from it).
+fn asking(shared: &Shared) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    shared.hooks.asked(now);
+    now
+}
+
 /// Runs the task, and starts it again after it panicked (waiting [`RESTART_MIN`], doubling up to
 /// [`RESTART_MAX`] while it keeps failing within a minute). Meanwhile the index is unavailable:
 /// streams end, heartbeats read the store. A task that ends without a panic (its store closed)
@@ -2350,7 +2358,7 @@ async fn run(
                     e => Some(e.to_string()),
                 })
         } else {
-            asked = Some(tokio::time::Instant::now());
+            asked = Some(asking(&shared));
             let deadline = tokio::time::Instant::now() + BUILD_READ;
             feed.during(shared.current.read_prefixes(prefixes.clone(), deadline))
                 .await
@@ -2480,7 +2488,7 @@ async fn run(
                         shared.confirmed(at, outcome.clone().map(drop));
                         outcome.ok()
                     } else {
-                        asked = Some(tokio::time::Instant::now());
+                        asked = Some(asking(&shared));
                         let outcome = feed.during(shared.current.read_index()).await;
                         tracing::debug!(took = ?at.elapsed(), error = ?outcome.as_ref().err(), syncs = batch.len(), "read index of the leader for syncs");
                         shared.announce();
@@ -2519,7 +2527,7 @@ async fn run(
                     if let Some(last) = asked {
                         feed.during(tokio::time::sleep_until(last + shared.timing.floor)).await;
                     }
-                    asked = Some(tokio::time::Instant::now());
+                    asked = Some(asking(&shared));
                     match read_identities(&shared, &mut feed, &layout, applied).await {
                         Ok(()) => identities_due = tokio::time::Instant::now() + shared.timing.identities_every,
                         Err(None) => identities_due = tokio::time::Instant::now() + RETRY,
@@ -2609,6 +2617,9 @@ pub(crate) struct Faults {
     pub drop_once: Mutex<Option<Key>>,
     /// How many reads of the identities were asked.
     pub identity_reads: std::sync::atomic::AtomicUsize,
+    /// When the task asked the leader for each read index (its build's, its batches', its
+    /// identity reads'), by its own clock.
+    pub asked: Mutex<Vec<tokio::time::Instant>>,
 }
 
 #[cfg(test)]
@@ -2687,6 +2698,17 @@ impl Hooks {
             if let Some(wait) = wait {
                 tokio::time::sleep(wait).await;
             }
+        }
+    }
+
+    /// The index's task asks the leader for a read index at `_at` (a test records the times).
+    fn asked(&self, _at: tokio::time::Instant) {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            f.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(_at);
         }
     }
 
