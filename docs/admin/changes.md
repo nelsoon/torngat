@@ -587,8 +587,7 @@ A node can be given the role `standby-controller` (see [Standby controllers](nod
 becomes a member of the controllers' store, shown in `status.member`, and holds a copy of the store that follows the
 controller's; taking the role away removes the member and its copy. Members speak to each other on port 7445 (allow it
 between their peer addresses). `torngatd init` records its node as the first member, at the address given with
-`--peer-address`; without it, set it once later (`torngat node set-roles <first node> <its roles> --peer-address
-<ip>`) before adding members (gone: see [A controller's peer address is required](#a-controllers-peer-address-is-required-breaking)). A standby's address is by default the node's address as the controller sees its
+`--peer-address`, which `init` now requires (see [A controller's peer address is required](#a-controllers-peer-address-is-required-breaking); in this version it could be left out and set once later). A standby's address is by default the node's address as the controller sees its
 connection; behind address translation or a proxy give the node's own address, since a member listens on it. It can
 be corrected while the membership is `adding`. A node that becomes a standby, or stops being one, restarts `torngatd`
 once (its instances keep running).
@@ -606,8 +605,8 @@ once (its instances keep running).
 - `torngatd restore` brings back the memberships of the backup, with the restored controller as member 1 for its new
   identity (at `--peer-address` if given); the standbys' memberships end, and only the nodes named with
   `--keep-standby` keep the role (the restored controller makes them members again); a backup made before
-  memberships existed gets member 1 without a peer address, unless given (see [Restore](backup.md#restore))
-  (gone: see [A controller's peer address is required](#a-controllers-peer-address-is-required-breaking)).
+  memberships existed had member 1 without a peer address unless one was given; now it must be given (see
+  [Restore](backup.md#restore) and [A controller's peer address is required](#a-controllers-peer-address-is-required-breaking)).
 - **Before updating to this version** a cluster that was restored from a backup by an earlier version: that restore
   left the role `standby-controller` on the old standbys while it ended their memberships, and this version makes
   every node that holds the role a member again by itself. First take the role away from every node that holds it and

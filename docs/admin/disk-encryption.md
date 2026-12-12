@@ -86,7 +86,7 @@ its key is a file on the boot partition, `torngat/root.key`:
 
 - The node boots by itself, and **anyone with the disk can read it**, including the node's identity and, on
   a controller, everything.
-- It must be accepted: `torngatd init --tpm optional --allow-unsealed-root` (first node), or on a cluster that
+- It must be accepted: `torngatd init --tpm optional --allow-unsealed-root --peer-address <address> --admin-key <fingerprint>` (first node), or on a cluster that
   allows nodes without a TPM, `torngatd join --tpm off --allow-unsealed-root`. The node shows the
   trait `disk-not-protected` in the API.
 - The file is the **only** key and there is no recovery key. Back it up; without it the node's data is gone. On
