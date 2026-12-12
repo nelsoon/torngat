@@ -139,9 +139,10 @@ impl Wired {
 }
 
 /// Whether `store`'s Raft knows a voter: a replica that does has had its first data (which does
-/// not end its bootstrap leader by itself: [`applied_own_addition`]). Read from the state Raft loaded from the store (its
-/// core's), not from its metrics, which show no membership until the core first reports: right
-/// after the store opened they would take a replica with data for an empty one.
+/// not end its bootstrap leader by itself: [`applied_own_addition`]). Read from the state Raft
+/// loaded from the store (its core's), not from its metrics, which show no membership until the
+/// core first reports: right after the store opened they would take a replica with data for an
+/// empty one.
 pub async fn knows_voters(store: &Store) -> Result<bool, StoreError> {
     store
         .raft()
