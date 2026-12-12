@@ -234,59 +234,108 @@ async fn force_and_forget_refuse_a_report_stamped_far_ahead() {
 
 /// `drop_report_time` (owner's decision Q140 c): a node whose report a leader with a clock far
 /// ahead stamped, and that cannot report again (it is off), is let go by an administrator who
-/// asks for its report time to be cleared. Without it the refusal stays; with it the time is
-/// cleared, the mark written at `now`, and the member gate refuses the node until a report is
-/// stored after the mark, then admits it. The rest of the node record is kept.
+/// asks for its report time to be cleared, by force or by forget. Without it the refusal stays;
+/// with it the time is cleared, the mark written at `now`, and the member gate refuses the node
+/// until a report is stored after the mark, then admits it. The rest of the node record is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropping_the_report_time_ends_the_wait_and_the_gate_waits_for_a_report() {
     let dir = TempDir::new().unwrap();
     let s = one(dir.path()).await;
     let now = at(1000);
     let far = now + time::Duration::days(365);
-    let id = ended_as(&s, "n3", MemberKind::NonVoting, MemberState::Removed).await;
-    let key = Key::new("platform", ["nodes", "n3"]).unwrap();
-    let record = serde_json::json!({
-        "metadata": {"name": "n3", "scope": {"kind": "platform"}},
-        "spec": {"roles": ["standby-controller"], "peer_address": "10.0.0.2:7445"},
-        "status": {"phase": "active", "membership": {}, "membership_time": cleared::rfc3339(far)}
-    });
-    s.put(
-        key.clone(),
-        serde_json::to_vec(&record).unwrap(),
-        Precondition::Absent,
-    )
-    .await
-    .unwrap();
-    let ending = |drop_report_time| cleared::Ending {
-        how: How::Forgotten,
-        kind: None,
-        by: None,
-        now,
-        drop_report_time,
-    };
-    let r = cleared::end_wait_as(&s, &name("n3"), id, ending(false)).await;
-    assert!(matches!(r, Err(MemberError::ReportAhead { .. })), "{r:?}");
-    assert_eq!(mark_value(&s, id).await, None, "nothing written");
-    assert_eq!(
-        cleared::report_time(&s, &name("n3")).await.unwrap(),
-        Some(far)
-    );
-    // With the flag: the time cleared, the mark at `now`.
-    let (_, m) = cleared::end_wait_as(&s, &name("n3"), id, ending(true))
+    for (n, how, kind) in [
+        ("n3", How::Forgotten, None),
+        ("n4", How::Forced, Some(MemberKind::NonVoting)),
+    ] {
+        let id = ended_as(&s, n, MemberKind::NonVoting, MemberState::Removed).await;
+        let key = Key::new("platform", ["nodes", n]).unwrap();
+        let record = serde_json::json!({
+            "metadata": {"name": n, "scope": {"kind": "platform"}},
+            "spec": {"roles": ["standby-controller"], "peer_address": "10.0.0.2:7445"},
+            "status": {"phase": "active", "membership": {}, "membership_time": cleared::rfc3339(far)}
+        });
+        s.put(
+            key.clone(),
+            serde_json::to_vec(&record).unwrap(),
+            Precondition::Absent,
+        )
         .await
         .unwrap();
-    assert_eq!((m.how, m.time), (How::Forgotten, now));
-    assert_eq!(cleared::report_time(&s, &name("n3")).await.unwrap(), None);
-    let stored = s.get(&key).await.unwrap().unwrap();
-    let mut node: torngat_api::node::Node = serde_json::from_slice(&stored.value).unwrap();
-    assert_eq!(node.status.membership, Some(MembershipReport::default()));
-    assert_eq!(node.metadata.update_time, Some(now));
-    // The gate refuses it until a report is stored after the mark, then admits it.
-    let members = read(&s).await.unwrap();
-    let refused = crate::admit::gate(&node, &members).unwrap_err().to_string();
-    assert!(refused.contains("without a time"), "{refused}");
-    node.status.membership_time = Some(now + time::Duration::SECOND);
-    assert!(crate::admit::gate(&node, &members).is_ok());
+        let ending = |drop_report_time| cleared::Ending {
+            how,
+            kind,
+            by: Some(admin("ab")),
+            now,
+            drop_report_time,
+        };
+        let r = cleared::end_wait_as(&s, &name(n), id, ending(false)).await;
+        assert!(
+            matches!(r, Err(MemberError::ReportAhead { .. })),
+            "{n}: {r:?}"
+        );
+        assert_eq!(mark_value(&s, id).await, None, "{n}: nothing written");
+        assert_eq!(cleared::report_time(&s, &name(n)).await.unwrap(), Some(far));
+        // With the flag: the time cleared, the mark at `now`.
+        let (_, m) = cleared::end_wait_as(&s, &name(n), id, ending(true))
+            .await
+            .unwrap();
+        assert_eq!((m.how, m.time, m.by), (how, now, Some(admin("ab"))));
+        assert_eq!(cleared::report_time(&s, &name(n)).await.unwrap(), None);
+        let stored = s.get(&key).await.unwrap().unwrap();
+        let mut node: torngat_api::node::Node = serde_json::from_slice(&stored.value).unwrap();
+        assert_eq!(node.status.membership, Some(MembershipReport::default()));
+        assert_eq!(node.metadata.update_time, Some(now));
+        // The gate refuses it until a report is stored after the mark, then admits it.
+        let members = read(&s).await.unwrap();
+        let refused = crate::admit::gate(&node, &members).unwrap_err().to_string();
+        assert!(refused.contains("without a time"), "{n}: {refused}");
+        node.status.membership_time = Some(now + time::Duration::SECOND);
+        assert!(crate::admit::gate(&node, &members).is_ok(), "{n}");
+    }
+    s.shutdown().await.unwrap();
+}
+
+/// `drop_report_time` clears only a report time stamped more than 5 minutes ahead (Q140 c): with a
+/// time behind `now`, or ahead but within the limit, the flag changes nothing. The node record is
+/// kept byte for byte, and the mark is dated as without the flag ([`cleared::after_report`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_the_report_time_keeps_a_time_not_far_ahead() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let now = at(1000);
+    let limit = now + cleared::REPORT_AHEAD_LIMIT;
+    for (n, reported, time) in [
+        ("n5", at(990), now),
+        ("n6", limit, limit + time::Duration::MICROSECOND),
+    ] {
+        let id = ended_as(&s, n, MemberKind::NonVoting, MemberState::Removed).await;
+        let key = Key::new("platform", ["nodes", n]).unwrap();
+        s.put(key.clone(), reported_at(reported), Precondition::Absent)
+            .await
+            .unwrap();
+        let before = s.get(&key).await.unwrap().unwrap();
+        let ending = cleared::Ending {
+            how: How::Forgotten,
+            kind: None,
+            by: None,
+            now,
+            drop_report_time: true,
+        };
+        let (_, m) = cleared::end_wait_as(&s, &name(n), id, ending)
+            .await
+            .unwrap();
+        assert_eq!(m.time, time, "{n}");
+        let after = s.get(&key).await.unwrap().unwrap();
+        assert_eq!(
+            (after.revision, after.value),
+            (before.revision, before.value),
+            "{n}: the node record is kept"
+        );
+        assert_eq!(
+            cleared::report_time(&s, &name(n)).await.unwrap(),
+            Some(reported)
+        );
+    }
     s.shutdown().await.unwrap();
 }
 

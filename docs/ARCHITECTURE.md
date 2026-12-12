@@ -444,7 +444,8 @@ of the model from day one.
   forget date their mark just after the node's stored report if the leader's clock is behind it
   (Q119 c), and are refused while that report is stamped more than 5 minutes ahead of the
   leader's clock (Q127 b), unless the administrator asks for that time to be cleared first
-  (`drop_report_time`, Q140 c: the node is then refused until it reports again). A node
+  (`drop_report_time`, Q140 c: only a time that far ahead is cleared; the node is then refused
+  until it reports again, also when a later refusal or a failed mark follows the clear). A node
   is not deleted while a removal of its member role is not over. The API computes, at each read,
   `status.role_removals` (the removals not over: state, since, limit, what the node reports,
   what its machine may still hold) and lists the removed records whose removal is not over in

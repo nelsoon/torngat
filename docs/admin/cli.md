@@ -260,7 +260,9 @@ than the controllers (`update the controllers first`), since it could not be mad
 `--drop-report-time` is for one case only: the command was refused because the node's last report "is stamped ...,
 more than 5 minutes ahead of this controller's clock" (a controller's clock was wrong when it received that report),
 and the node cannot report again (it is off). Correct the clock first. The flag clears that time, then ends the wait;
-the node is made a member again only once it has reported again. Without the flag, wait until the controller's clock
+the node is made a member again only once it has reported again. If the command is still refused after the clear, or
+fails, the time stays cleared, with the same effect; run the command again. A time not more than 5 minutes ahead is
+kept: the flag then changes nothing. The API refuses it with `compute` in a `forceRemoveRole` body. Without the flag, wait until the controller's clock
 is within 5 minutes of the time the error shows, or restart `torngatd` on the node so that it reports again.
 
 `member forget <node>` stops the cluster's wait for a node whose `controller` or `standby-controller` role was taken

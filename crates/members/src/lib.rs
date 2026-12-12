@@ -465,14 +465,17 @@ pub enum MemberError {
     StillMember { node: Name, id: NodeId },
     /// An administrator's end of a wait ([`cleared::end_wait`]) while the node's last report is
     /// stamped more than [`cleared::REPORT_AHEAD_LIMIT`] ahead of this controller's clock (owner's
-    /// decision Q127 b): a mark dated after it would be far in the future.
+    /// decision Q127 b): a mark dated after it would be far in the future. Nothing is written,
+    /// unless `drop_report_time` cleared the time before a registration stamped one far ahead
+    /// again: the node is then refused until it reports again, and a retry works.
     #[error(
         "node {node}'s last membership report is stamped {reported}, more than 5 minutes ahead of \
-         this controller's clock ({now}): the controllers' clocks disagree. Correct the clock of \
-         the controller that is wrong (NTP), then restart `torngatd` on the node so that it \
-         reports again and retry; or retry with `--drop-report-time` (API: `drop_report_time`), \
-         which clears that time (the node is then made a member only once it has reported \
-         again); or wait until this controller's clock is within 5 minutes of {reported}",
+         this controller's clock ({now}): the controllers' clocks disagree. Retry with \
+         `--drop-report-time` (API: `drop_report_time`), which clears that time (the node is then \
+         made a member only once it has reported again). Correct the clock of the controller that \
+         is wrong (NTP) as well; without the flag, restart `torngatd` on the node so that it \
+         reports again and retry, or wait until this controller's clock is within 5 minutes of \
+         {reported}",
         reported = cleared::rfc3339(*reported),
         now = cleared::rfc3339(*now)
     )]

@@ -331,9 +331,16 @@ pub struct ForceRemoveRole {
 
 impl ForceRemoveRole {
     /// `member` (above 0) for a member role, and only for one; `number` (above 0) for `compute`,
-    /// and only for it; no other role has a removal to force.
+    /// and only for it; no other role has a removal to force. `drop_report_time` only for a member
+    /// role: a compute removal does not wait for a membership report.
     pub fn validate(&self) -> Result<(), String> {
         let role = self.role.name();
+        if self.drop_report_time && self.role.member_kind().is_none() {
+            return Err(format!(
+                "`drop_report_time` is for a member role (controller, standby-controller): the \
+                 removal of {role} does not wait for a membership report"
+            ));
+        }
         match (self.role.member_kind(), self.member, self.number) {
             (Some(_), Some(m), None) if m > 0 => Ok(()),
             (Some(_), _, _) => Err(format!(
@@ -2310,6 +2317,15 @@ mod tests {
             (serde_json::json!({"role": "compute", "member": 4}), false),
             (serde_json::json!({"role": "storage", "number": 1}), false),
             (serde_json::json!({"role": "gateway", "member": 1}), false),
+            // A compute removal waits for no membership report: the flag has nothing to drop.
+            (
+                serde_json::json!({"role": "compute", "number": 3, "drop_report_time": true}),
+                false,
+            ),
+            (
+                serde_json::json!({"role": "standby-controller", "member": 5, "drop_report_time": true}),
+                true,
+            ),
         ] {
             let r = force(body.clone()).unwrap_or_else(|e| unreachable!("{body}: {e}"));
             assert_eq!(r.validate().is_ok(), valid, "{body}: {:?}", r.validate());

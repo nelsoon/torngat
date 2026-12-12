@@ -40,7 +40,9 @@ node; without them no update can be made.
 - `torngat member forget` and `torngat node force-remove` are refused while the node's last report was stamped more
   than 5 minutes ahead of the clock of the controller you ask (the controllers' clocks disagree): correct that clock,
   restart `torngatd` on the node, then run the command again; for a node that cannot report (it is off), run it again
-  with `--drop-report-time` (API: `"drop_report_time": true`), which clears that time first. Or wait until the
+  with `--drop-report-time` (API: `"drop_report_time": true`), which clears that time first (only a time more than
+  5 minutes ahead; if the command is still refused after that, or fails, the time stays cleared: the node is made a
+  member only once it has reported again, and running the command again works). Or wait until the
   controller's clock is within 5 minutes of the time the error shows. A controller of an earlier release refuses the
   new field. See [Troubleshooting](troubleshooting.md).
 - During the update of the controllers, a controller of the earlier release that records a node's status drops that

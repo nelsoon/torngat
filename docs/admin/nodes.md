@@ -453,7 +453,8 @@ more than 5 minutes ahead of the clock of the controller you ask (`status.member
 the controllers' clocks disagree. Correct the clock of the controller that is wrong (see that it runs NTP), then
 either restart `torngatd` on the node so that it reports again and run the command again, or, for a node that cannot
 report (it is off), run the command again with `--drop-report-time`, which clears that time first: the node is then
-made a member again only once it has reported again. Waiting until the controller's clock is within 5 minutes of the
+made a member again only once it has reported again (also if the command is still refused after the clear, or fails:
+run it again). The flag clears only a time more than 5 minutes ahead; otherwise it changes nothing. Waiting until the controller's clock is within 5 minutes of the
 time the error shows works too. `compute` has no removal to force in this release.
 
 ### Give a standby a fresh copy

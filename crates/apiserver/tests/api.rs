@@ -4835,72 +4835,59 @@ async fn after_a_force_only_a_report_stored_later_is_believed() {
 
 /// Force and forget answer `FAILED_PRECONDITION`, writing nothing, while the node's last report is
 /// stamped more than 5 minutes ahead of the controller's clock (owner's decision Q127 b), naming
-/// the clocks and `drop_report_time`. With `drop_report_time` (Q140 c) the wait ends, the time is
-/// cleared, and the node is refused a member role until it reports again, then given it.
+/// the clocks and `drop_report_time`. With `drop_report_time` (Q140 c), on force and on forget, the
+/// wait ends, the time is cleared, and the node is refused a member role until it reports again,
+/// then given it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn force_and_forget_refuse_a_report_stamped_far_ahead() {
-    let e = env().await;
-    first_member(&e.store).await;
-    tpm_required(&e.store, false).await;
-    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
-    let gone = removed_standby(&e, "n1").await;
-    let ahead = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
-    edit(&e.store, &["nodes", "n1"], "platform", |v| {
-        v["status"]["membership"] = json!({});
-        v["status"]["membership_time"] = json!(ahead);
-    })
-    .await;
-    for (uri, body) in [
-        (
+    for drop_by in ["force", "forget"] {
+        let e = env().await;
+        first_member(&e.store).await;
+        tpm_required(&e.store, false).await;
+        member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+        let gone = removed_standby(&e, "n1").await;
+        let ahead = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        edit(&e.store, &["nodes", "n1"], "platform", |v| {
+            v["status"]["membership"] = json!({});
+            v["status"]["membership_time"] = json!(ahead);
+        })
+        .await;
+        let force = (
             "/v1/platform/nodes/n1:forceRemoveRole",
             json!({"role": "standby-controller", "member": gone}),
-        ),
-        ("/v1/platform/members/n1:forget", json!({"member": gone})),
-    ] {
-        refused(
-            call(&e.app, "POST", uri, Some(body), true).await,
-            "FAILED_PRECONDITION",
-            "more than 5 minutes ahead of this controller's clock",
         );
+        let forget = ("/v1/platform/members/n1:forget", json!({"member": gone}));
+        for (uri, body) in [&force, &forget] {
+            let (s, v) = call(&e.app, "POST", uri, Some(body.clone()), true).await;
+            for part in [
+                "more than 5 minutes ahead of this controller's clock",
+                "`drop_report_time`",
+            ] {
+                refused((s, v.clone()), "FAILED_PRECONDITION", part);
+            }
+        }
+        let m = torngat_members::read(&e.store).await.unwrap();
+        assert_eq!(m.cleared(gone).unwrap(), None, "nothing written");
+        let (uri, mut body) = if drop_by == "force" { force } else { forget };
+        body["drop_report_time"] = json!(true);
+        let (s, v) = call(&e.app, "POST", uri, Some(body), true).await;
+        assert_eq!(s, StatusCode::OK, "{drop_by}: {v}");
+        let (_, node) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+        assert!(node["status"].get("membership_time").is_none(), "{node}");
+        let back = json!({"roles": ["compute", "standby-controller"]});
+        refused(
+            set_spec(&e, "n1", back.clone()).await,
+            "FAILED_PRECONDITION",
+            "was stored without a time",
+        );
+        assert_eq!(record_of(&e.store, "n1").await, None);
+        // Its next registration.
+        reports(&e, "n1", Some(json!({}))).await;
+        let (s, v) = set_spec(&e, "n1", back).await;
+        assert_eq!(s, StatusCode::OK, "{drop_by}: {v}");
     }
-    let m = torngat_members::read(&e.store).await.unwrap();
-    assert_eq!(m.cleared(gone).unwrap(), None, "nothing written");
-    refused(
-        call(
-            &e.app,
-            "POST",
-            "/v1/platform/members/n1:forget",
-            Some(json!({"member": gone})),
-            true,
-        )
-        .await,
-        "FAILED_PRECONDITION",
-        "`drop_report_time`",
-    );
-    let (s, v) = call(
-        &e.app,
-        "POST",
-        "/v1/platform/members/n1:forget",
-        Some(json!({"member": gone, "drop_report_time": true})),
-        true,
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    let (_, node) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
-    assert!(node["status"].get("membership_time").is_none(), "{node}");
-    let back = json!({"roles": ["compute", "standby-controller"]});
-    refused(
-        set_spec(&e, "n1", back.clone()).await,
-        "FAILED_PRECONDITION",
-        "was stored without a time",
-    );
-    assert_eq!(record_of(&e.store, "n1").await, None);
-    // Its next registration.
-    reports(&e, "n1", Some(json!({}))).await;
-    let (s, v) = set_spec(&e, "n1", back).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
 }
 
 /// After force or forget (spec 3.4, "The gate after it"; D5 a): the mark satisfies the gate's first
