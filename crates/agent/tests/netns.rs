@@ -111,10 +111,32 @@ async fn nft_and_sysctls_act_in_the_namespace_only() {
         .unwrap_err();
     assert!(e.contains(ns.0) && e.contains("/usr/sbin/nft"), "{e}");
 
-    // No thread of the test, this one included, was left in the namespace.
+    // No thread of the test, this one included, was left in the namespace. A `tg-netns` thread
+    // that sent its answer may not have ended yet: a few tries before failing.
     assert_eq!(own_net_ns(), before);
-    for task in std::fs::read_dir("/proc/self/task").unwrap() {
-        let task = task.unwrap().path();
-        assert_eq!(std::fs::read_link(task.join("ns/net")).unwrap(), before);
+    let mut elsewhere = threads_elsewhere(&before);
+    for _ in 0..50 {
+        if elsewhere.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        elsewhere = threads_elsewhere(&before);
     }
+    assert!(elsewhere.is_empty(), "{elsewhere:?}");
+}
+
+/// The threads of this process not in the network namespace `ns`. A thread that ends while it
+/// is read is skipped.
+fn threads_elsewhere(ns: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for task in std::fs::read_dir("/proc/self/task").unwrap() {
+        let Ok(task) = task else { continue };
+        match std::fs::read_link(task.path().join("ns/net")) {
+            Ok(link) if link != ns => out.push(task.path()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("{}: {e}", task.path().display()),
+        }
+    }
+    out
 }

@@ -391,16 +391,19 @@ fn command(prog: &str, args: &[&str], stdin: bool) -> tokio::process::Command {
     cmd
 }
 
-/// The output of a started command: feeds it `stdin`, waits for it at most [`COMMAND_TIMEOUT`].
+/// The output of a command `start` starts: feeds it `stdin`, waits at most [`COMMAND_TIMEOUT`]
+/// for its start and its end together.
 async fn output(
     prog: &str,
     args: &[&str],
     stdin: Option<&[u8]>,
-    mut child: tokio::process::Child,
+    start: impl Future<Output = Result<tokio::process::Child, String>>,
 ) -> Result<String, String> {
     use tokio::io::AsyncWriteExt;
-    // A stuck command (a hung ovsdb) must not hold up the agent's session: killed on drop.
+    // A stuck command (a hung ovsdb) must not hold up the agent's session: killed on drop. A
+    // start that hangs is given up too; a child it makes later is dropped, so killed.
     let done = async {
+        let mut child = start.await.map_err(|e| format!("{prog}: {e}"))?;
         if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
             pipe.write_all(input)
                 .await
@@ -427,10 +430,12 @@ async fn output(
 
 impl Host for System {
     async fn run(&self, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
-        let child = command(prog, args, stdin.is_some())
-            .spawn()
-            .map_err(|e| format!("{prog}: {e}"))?;
-        output(prog, args, stdin, child).await
+        let start = async {
+            command(prog, args, stdin.is_some())
+                .spawn()
+                .map_err(|e| e.to_string())
+        };
+        output(prog, args, stdin, start).await
     }
 
     async fn run_in(
@@ -440,14 +445,10 @@ impl Host for System {
         args: &[&str],
         stdin: Option<&[u8]>,
     ) -> Result<String, String> {
-        async {
-            let child = crate::netns::spawn(ns, command(prog, args, stdin.is_some()))
-                .await
-                .map_err(|e| format!("{prog}: {e}"))?;
-            output(prog, args, stdin, child).await
-        }
-        .await
-        .map_err(|e| format!("in {ns}: {e}"))
+        let start = crate::netns::spawn(ns, command(prog, args, stdin.is_some()));
+        output(prog, args, stdin, start)
+            .await
+            .map_err(|e| format!("in {ns}: {e}"))
     }
 
     async fn sysctl_in(&self, ns: &str, settings: &[(&str, &str)]) -> Result<(), String> {
@@ -1454,6 +1455,20 @@ mod tests {
         assert_eq!(
             (p[3].network.is_none(), p[3].uplink.is_none()),
             (true, true)
+        );
+    }
+
+    /// A command whose start hangs (a namespace's thread that never answers) is given up within
+    /// the same bound as one that hangs once started.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_that_hangs_is_given_up() {
+        let start = std::future::pending::<Result<tokio::process::Child, String>>();
+        let e = output("/usr/sbin/nft", &["-f", "-"], None, start)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e,
+            format!("/usr/sbin/nft: no answer in {COMMAND_TIMEOUT:?}")
         );
     }
 

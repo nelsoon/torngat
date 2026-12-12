@@ -62,7 +62,7 @@ pub(crate) async fn spawn(
     mut cmd: tokio::process::Command,
 ) -> Result<tokio::process::Child, String> {
     // The child is the runtime's to reap, also when started from another thread.
-    let runtime = tokio::runtime::Handle::current();
+    let runtime = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
     on_thread_in(path(name)?, move || {
         let _in_runtime = runtime.enter();
         cmd.spawn().map_err(|e| e.to_string())
@@ -78,11 +78,21 @@ pub(crate) async fn sysctl(name: &str, settings: &[(&str, &str)]) -> Result<(), 
         .map(|(key, value)| Ok((sysctl_file(key)?, (*value).to_owned())))
         .collect::<Result<Vec<_>, String>>()?;
     on_thread_in(path(name)?, move || {
-        files.iter().try_for_each(|(file, value)| {
-            std::fs::write(file, value).map_err(|e| format!("{}: {e}", file.display()))
-        })
+        files
+            .iter()
+            .try_for_each(|(file, value)| write_sysctl(file, value))
     })
     .await
+}
+
+/// Writes `value` to the sysctl `file`, as `sysctl(8)` does: never made, never truncated.
+fn write_sysctl(file: &Path, value: &str) -> Result<(), String> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(file)
+        .and_then(|mut f| f.write_all(value.as_bytes()))
+        .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// The file of a network sysctl: one that cannot leave `/proc/sys/net`.
@@ -148,6 +158,20 @@ mod tests {
             assert!(e.contains(&ns.display().to_string()), "{e}");
             assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "{e}");
         }
+    }
+
+    /// As `sysctl(8)`: a sysctl the kernel does not have is an error, never a file made.
+    #[test]
+    fn a_sysctl_is_written_only_if_it_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent");
+        let e = write_sysctl(&absent, "1").unwrap_err();
+        assert!(e.contains(&absent.display().to_string()), "{e}");
+        assert!(!absent.exists());
+        let there = dir.path().join("there");
+        std::fs::write(&there, "0").unwrap();
+        write_sysctl(&there, "1").unwrap();
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), "1");
     }
 
     /// A bad name or sysctl is refused before any thread enters anything.
