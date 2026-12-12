@@ -143,7 +143,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   leader a copy may be when something is served from it (#144 8d). A caller that needs a read
   index of its own asked now (the node index of a controller that does not lead, 7d) takes one
   through the same source (`Current::read_index`, `Current::read_prefixes`), which also records
-  it.
+  it. A confirmation as the leader ends the follower half: a member deposed soon after it took
+  over is not fresh as a follower on a read index it applied before it led.
   A replica's local state without the leader (`Store::local_view`, with its applied index as the
   revision, and `Store::local_get`; both for the peer transport, the first for its authorization
   (its member list), the second for the stored level, which gives the peer protocol number and the

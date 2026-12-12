@@ -460,6 +460,9 @@ impl Current {
             Ok(()) => {
                 held.at = Some(held.at.map_or(at, |t| t.max(at)));
                 held.lost = false;
+                // Confirmed as the leader: what it applied as a follower before no longer counts
+                // (deposed soon after, it is not fresh as a follower on that strength, 7d).
+                held.followed = None;
             }
             Err(e) if e.is_definite() => held.lost = true,
             // Late: the last confirmation ages.
@@ -478,9 +481,13 @@ impl Current {
     }
 
     /// Records a read index of the leader applied, asked at `at`. The latest start is kept: one
-    /// that ends after a later one does not age it.
+    /// that ends after a later one does not age it. One asked before this member's last
+    /// confirmation as the leader is not recorded (that confirmation ended the follower half).
     fn record_read_index(&self, at: Instant) {
         let mut held = self.held();
+        if held.at.is_some_and(|confirmed| confirmed >= at) {
+            return;
+        }
         held.followed = Some(held.followed.map_or(at, |t| t.max(at)));
     }
 
