@@ -26,6 +26,14 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Controllers prepare to share the nodes' streams
+
+- Controllers of this release can serve a node's stream of changes and its heartbeats from any voting controller,
+  not only from the leader, to spread that load. It stays off: nothing in this release turns it on, and nodes are
+  served by the leader as before. A later release adds the setting and the node's side.
+- The list of controllers sent to nodes can mark a controller that serves streams; nodes of earlier releases
+  ignore the mark, and it is not sent while the feature is off. Nothing to do on update.
+
 ## After a force or a forget, the node reports again first
 
 - After `torngat member forget` or `torngat node force-remove`, a node is given a member role again only on a report

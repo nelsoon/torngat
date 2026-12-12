@@ -53,8 +53,18 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   (`Sync` kind `CONTROLLERS`, `<data>/controllers.json`) and tries in a round: its own endpoint on a
   controller, the controller of its last comparison, its list from a place taken from its name, its
   `node.json` address. A controller that does not lead refuses every control call before its
-  handler (`crates/controller/src/leader.rs`, the interceptor of `serve`) with `UNAVAILABLE` and the
-  leader's node and endpoint in metadata; a `Sync` stream it ends because it no longer leads
+  handler (`crates/controller/src/leader.rs`, `leader::admit`, the gate `Gated` of `serve`, which
+  sees the call's path) with `UNAVAILABLE` and the leader's node and endpoint in metadata, but,
+  while the setting `platform/settings/nodestreams` is `voters` (off by default; #144 7d), a node's
+  `Sync` stream and its `Heartbeat` on a voting controller that knows a leader and applied a read
+  index of it less than 3 s ago (`node_index::decide`); those two it refuses otherwise with
+  `torngat-not-current: 1` and no hint. There each batch of syncs and heartbeats asks a read
+  index of the leader after its calls were queued (at least 100 ms apart), the index is built by a
+  read behind one, the caller is checked against the index (`service::stream_caller`), and every
+  node identity is read again every 5 s behind a read index and compared with the index, a
+  difference rebuilding it; a heartbeat there is not liveness. The list sent to nodes marks the
+  voters that serve streams (`ListedController.streams`). The node side, and the API route that
+  sets the setting, are 7d-2; a `Sync` stream it ends because it no longer leads
   ends with the same refusal, after waiting at most the store's longest election timeout (1.2 s)
   for a leader it can name (or to be confirmed as the leader again). The agent dials that hint
   next and never keeps it (`crates/agent/src/controllers.rs`); a hinted leader that cannot serve
@@ -129,7 +139,10 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   Every member that does not lead also applies a read index of the leader each second and records
   when it asked (`torngat_members::leader::follow_leader`, the follower half of `Current`): its copy
   is fresh for 3 s after that, behind until 10 s, then lost. It is the bound on how far behind the
-  leader a copy may be when something is served from it (#144 8d).
+  leader a copy may be when something is served from it (#144 8d). A caller that needs a read
+  index of its own asked now (the node index of a controller that does not lead, 7d) takes one
+  through the same source (`Current::read_index`, `Current::read_prefixes`), which also records
+  it.
   A replica's local state without the leader (`Store::local_view`, with its applied index as the
   revision, and `Store::local_get`; both for the peer transport, the first for its authorization
   (its member list), the second for the stored level, which gives the peer protocol number and the
@@ -286,7 +299,7 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   leader answers so at once, however fresh its copy, on every route that does not accept a
   slightly-old read: every route in this version (Q121; the gate follows the route's read rule,
   `Route::copy_read` and `routes::wants_on`, through `Follow::under` in
-  `crates/members/src/leader.rs`, which 7d's streams will use). Then it checks the caller's
+  `crates/members/src/leader.rs`, which 7d's node streams use too). Then it checks the caller's
   key against its own copy of the keys (`KeyCache::held_here`, `Store::local_get`, refusals from
   a copy read at most 1 s ago) only for a request it sends on or the version
   (`auth::key_check`; anything else served off the leader needs the current check), refuses any

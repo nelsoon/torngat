@@ -740,14 +740,14 @@ mod tests {
             ) -> std::pin::Pin<
                 Box<
                     dyn std::future::Future<
-                            Output = Result<(), torngat_members::leader::ReadIndexError>,
+                            Output = Result<u64, torngat_members::leader::ReadIndexError>,
                         > + Send
                         + '_,
                 >,
             > {
                 Box::pin(async {
                     tokio::time::sleep(Duration::from_secs(10)).await;
-                    Ok(())
+                    Ok(1)
                 })
             }
         }

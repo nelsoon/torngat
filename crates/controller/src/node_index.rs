@@ -71,7 +71,9 @@ use torngat_api::storage::{StoragePool, Volume, VolumePhase, VolumeType};
 use torngat_api::{Name, Object, Scope};
 // What the index may do for this replica, as leader: it serves while `Lead::Serving`; while
 // `Lead::Waiting` it sends nothing, and heartbeats read the store; once `Lead::Lost` streams end.
-use torngat_members::leader::{Current, Lead};
+// As a voting member that does not lead (7d): while its copy follows the leader (`Follow`).
+use torngat_api::settings::{NodeStreams, StreamsFrom};
+use torngat_members::leader::{Current, Follow, Lead, Wants};
 use torngat_store::{Event, Key, KeyError, Prefix, Store, StoreError, Unconfirmed, Versioned};
 use uuid::Uuid;
 
@@ -135,7 +137,59 @@ pub(crate) enum View {
     Unavailable,
     /// The node's identity no longer admits its certificate: end the stream with this.
     Refused(tonic::Status),
-    Ready(()),
+    /// Serve, under the rule of the leader or of a member that does not lead.
+    Ready(As),
+}
+
+/// Under whose rule this replica serves nodes' streams now ([`Serves`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum As {
+    /// Confirmed as the leader lately ([`Lead::Serving`]).
+    Leader,
+    /// A voting member that does not lead, its copy current with the leader (7d).
+    Follower,
+}
+
+/// What this replica may do with nodes' streams now (7d, spec 4.3), from its index, its two
+/// halves of [`Current`] and the cluster's setting: [`decide`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Serves {
+    /// Open streams, send answers and changes, answer heartbeats from the index.
+    Serve(As),
+    /// Open nothing and send nothing; streams wait to be woken.
+    Wait,
+    /// Streams end; none is opened.
+    End,
+}
+
+/// What the follower's half of [`decide`] needs: the cluster's setting, whether this replica is a
+/// voter of the store's effective membership, its copy's state as a caller that wants the
+/// current state sees it (`Follow::under(.., Wants::Current)`: not fresh while no leader is
+/// known), and whether its last complete read of the node identities (or its build) is recent
+/// (Q158 b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Following {
+    pub voters: bool,
+    pub votes: bool,
+    pub follow: Follow,
+    pub identities_read: bool,
+}
+
+/// The rule of 7d (spec 4.3), pure: **serve** while the index is ready and either this replica
+/// is confirmed as the leader lately, or the setting is `voters`, it votes, its identities were
+/// read lately and its copy is fresh; **wait** otherwise while the index is being built, the
+/// leader's confirmation is only late, or the follower's condition holds but for a copy behind;
+/// **end** otherwise.
+pub(crate) fn decide(status: Status, lead: Lead, f: Following) -> Serves {
+    let follower = f.voters && f.votes && f.identities_read;
+    match (status, lead) {
+        (Status::Unavailable, _) => Serves::End,
+        (Status::Ready, Lead::Serving) => Serves::Serve(As::Leader),
+        (Status::Ready, _) if follower && f.follow == Follow::Fresh => Serves::Serve(As::Follower),
+        (Status::Building, _) | (Status::Ready, Lead::Waiting) => Serves::Wait,
+        (Status::Ready, _) if follower && f.follow == Follow::Behind => Serves::Wait,
+        (Status::Ready, _) => Serves::End,
+    }
 }
 
 // ---------- what is kept ----------
@@ -158,6 +212,8 @@ enum Kind {
     Member,
     /// A member's pinned peer key (`torngat_members::peerkeys`).
     PeerKey,
+    /// Where nodes take their `Sync` stream ([`NodeStreams`], 7d).
+    Streams,
 }
 
 /// Where each kind is stored.
@@ -166,11 +222,13 @@ struct Layout {
     prefixes: Vec<(Kind, Prefix)>,
     settings: Key,
     history: Key,
+    streams: Key,
 }
 
 impl Layout {
     fn new() -> Result<Self, KeyError> {
         let settings = keys::image_settings()?;
+        let streams = keys::node_streams()?;
         Ok(Self {
             prefixes: vec![
                 (Kind::Instance, keys::all_instances()?),
@@ -190,10 +248,23 @@ impl Layout {
                 (Kind::History, keys::sync_history_prefix()?),
                 (Kind::Member, torngat_members::records_prefix()?),
                 (Kind::PeerKey, torngat_members::pins_prefix()?),
+                (
+                    Kind::Streams,
+                    Prefix::new("platform", ["settings", "nodestreams"])?,
+                ),
             ],
             settings,
             history: keys::sync_history()?,
+            streams,
         })
+    }
+
+    /// The prefix of `kind` (one of [`Layout::new`]'s).
+    fn prefix(&self, kind: Kind) -> Option<&Prefix> {
+        self.prefixes
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, p)| p)
     }
 
     fn all(&self) -> Vec<Prefix> {
@@ -206,6 +277,7 @@ impl Layout {
         match kind {
             Kind::Settings => (*key == self.settings).then_some(*kind),
             Kind::History => (*key == self.history).then_some(*kind),
+            Kind::Streams => (*key == self.streams).then_some(*kind),
             _ => Some(*kind),
         }
     }
@@ -397,6 +469,9 @@ pub(crate) struct World {
     top: u64,
     /// The store's history (`crate::sync_history`); `Err` if its value is not one.
     history: Option<Result<Vec<u8>, ()>>,
+    /// Where nodes take their `Sync` stream (7d); `None`: not stored; `Err`: a value of another
+    /// version or shape. Only `Some(Ok(Voters))` turns it on.
+    streams: Option<Result<StreamsFrom, ()>>,
 }
 
 /// Which nodes' sets a change can change.
@@ -759,8 +834,53 @@ impl World {
                 }
                 self.history = row;
             }
+            Kind::Streams => {
+                let row = value.map(|v| {
+                    NodeStreams::decode(v)
+                        .map(|s| s.streams)
+                        .map_err(|_| ((), Category::Data))
+                });
+                let row = self.noted(key, revision, row);
+                // Every node's list of controllers, and what every controller that does not lead
+                // may serve, change with it.
+                t.all = row != self.streams;
+                self.streams = row;
+            }
         }
         t
+    }
+
+    /// Whether the cluster's setting turns 7d on: `voters`, of a version and shape this release
+    /// reads. Absent, or anything else: off.
+    fn streams_from_voters(&self) -> bool {
+        self.streams == Some(Ok(StreamsFrom::Voters))
+    }
+
+    /// How many node identities differ between this index and `rows`, a read of every identity
+    /// as of the index's own revision (7d, Q147 b): a key on one side only, or a recorded key
+    /// hash that differs, decoded as [`World::apply`] decodes it (a value that does not decode
+    /// equals only another that does not). Both sides come from the store: plain equality.
+    fn identities_differ(&self, rows: &[(Key, Versioned)]) -> usize {
+        let read: BTreeMap<&Key, Result<String, ()>> = rows
+            .iter()
+            .map(|(k, v)| {
+                let hash = decode::<torngat_pki::NodeIdentity>(&v.value)
+                    .map(|i| i.spki_sha256)
+                    .map_err(drop);
+                (k, hash)
+            })
+            .collect();
+        let missing = self
+            .identities
+            .rows
+            .keys()
+            .filter(|k| !read.contains_key(k))
+            .count();
+        let differ = read
+            .iter()
+            .filter(|(k, hash)| self.identities.rows.get(**k) != Some(*hash))
+            .count();
+        missing + differ
     }
 
     /// Replaces `key`'s row in the table `table` picks: the old row is unlinked from its groups
@@ -1001,9 +1121,11 @@ impl World {
 
     /// The controllers every node may dial (JSON of [`torngat_api::node::ControllerList`]): the
     /// records of kind controller in state `voter` or `removing` that have a peer address, each at
-    /// its control endpoint (the address's IP at `port`), in Raft id order. Its revision is its
-    /// own, kept by the sync side (moved when its content changes). `Ok(None)` when none can be
-    /// listed; `Err` while some record does not decode (nodes keep their list).
+    /// its control endpoint (the address's IP at `port`), in Raft id order, each in state `voter`
+    /// marked `streams` while the setting is `voters` (7d; with it off the list's bytes are those
+    /// of the release before). Its revision is its own, kept by the sync side (moved when its
+    /// content changes). `Ok(None)` when none can be listed; `Err` while some record does not
+    /// decode (nodes keep their list).
     pub(crate) fn controller_list(&self, port: u16) -> Result<Option<Vec<u8>>, ()> {
         use torngat_api::node::{
             ControllerList, ListedController, ListedKind, MemberKind, MemberState as S,
@@ -1019,6 +1141,8 @@ impl World {
             .filter(|m| m.record.kind == MemberKind::Controller)
             .collect();
         rows.sort_by_key(|m| m.id);
+        // 7d: a voter serves streams while the setting says so; one being removed never does.
+        let voters = self.streams_from_voters();
         let controllers: Vec<ListedController> = rows
             .iter()
             .filter(|m| matches!(m.record.state, S::Voter | S::Removing))
@@ -1028,6 +1152,7 @@ impl World {
                     id: m.id,
                     kind: ListedKind::Controller,
                     address: torngat_members::control_address(m.record.address?, port),
+                    streams: voters && m.record.state == S::Voter,
                 })
             })
             .collect();
@@ -1276,6 +1401,23 @@ const FEED_CHANGES: usize = 65_536;
 /// Most bytes of values (and keys) that queue may hold.
 const FEED_BYTES: usize = 256 << 20;
 
+/// The least time between two read indexes of the leader the index's task asks on a member that
+/// does not lead (7d, Q148 b): its batches and its reads of the identities. A sync that comes
+/// sooner waits for it and joins the batch asked at its end. About ten a second at most.
+const READ_INDEX_FLOOR: Duration = Duration::from_millis(100);
+
+/// How often a member that does not lead and may serve reads every node identity behind a read
+/// index of its own and compares them with its index (7d, Q147 b): the period of a leader's
+/// stream's own store check ([`crate::sync_service::ENROLLMENT_CHECK`]).
+const IDENTITIES_EVERY: Duration = crate::sync_service::ENROLLMENT_CHECK;
+
+/// A member that does not lead serves no stream once its last complete read of the identities
+/// (or its build) is this old (7d, Q158 b): two periods, the bound of `Follow::Lost`.
+const IDENTITIES_FOR: Duration = CONFIRM_GRACE;
+
+/// How long the build's read on a member that does not lead may take, its read index included.
+const BUILD_READ: Duration = Duration::from_secs(5);
+
 /// The timing of leadership confirmations: the constants above, or a test's.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Timing {
@@ -1284,6 +1426,12 @@ pub(crate) struct Timing {
     pub apply: Duration,
     pub confirmed_for: Duration,
     pub grace: Duration,
+    /// [`READ_INDEX_FLOOR`].
+    pub floor: Duration,
+    /// [`IDENTITIES_EVERY`].
+    pub identities_every: Duration,
+    /// [`IDENTITIES_FOR`].
+    pub identities_for: Duration,
 }
 
 impl Default for Timing {
@@ -1294,6 +1442,9 @@ impl Default for Timing {
             apply: CONFIRM_APPLY,
             confirmed_for: CONFIRMED_FOR,
             grace: CONFIRM_GRACE,
+            floor: READ_INDEX_FLOOR,
+            identities_every: IDENTITIES_EVERY,
+            identities_for: IDENTITIES_FOR,
         }
     }
 }
@@ -1303,7 +1454,7 @@ const RESTART_MIN: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Status {
+pub(crate) enum Status {
     Building,
     Ready,
     /// Not read, or gone: streams end.
@@ -1317,6 +1468,11 @@ struct State {
     sync: sync::SyncSide,
     /// What the index may do, as streams were last woken to see.
     announced: Lead,
+    /// What this replica may do with streams, as they were last woken to see ([`Shared::announce`]).
+    decided: Serves,
+    /// When the last complete read of the node identities (or of everything, a build) was asked
+    /// (7d, Q158 b).
+    identities_read: Option<Instant>,
 }
 
 struct Shared {
@@ -1339,6 +1495,9 @@ struct Shared {
     started: Instant,
     /// How many times it was built.
     builds: std::sync::atomic::AtomicU64,
+    /// How many reads of the node identities differed from the index (7d), each of which rebuilt
+    /// it.
+    identity_differences: std::sync::atomic::AtomicU64,
     /// Who leads, as the control service refuses with it ([`NodeIndex::follow_leader`]): a
     /// stream that ends because this replica no longer leads names the leader.
     leader: std::sync::OnceLock<crate::leader::Leader>,
@@ -1373,6 +1532,76 @@ impl Shared {
     /// recorded under it.
     fn lead(&self, _st: &State) -> Lead {
         self.current.lead()
+    }
+
+    /// Whether this replica takes itself for the leader now (`Store::believes_leader`; a test may
+    /// make it a member that does not lead). Decides which path checks a caller and answers a
+    /// batch: the leader's (the store, a confirmation) or a member's that does not lead (the
+    /// index, a read index of the leader).
+    fn believes_leader(&self) -> bool {
+        !self.hooks.follower() && self.store.believes_leader()
+    }
+
+    /// What this replica may do with nodes' streams now ([`decide`]), with the state's lock held.
+    fn serves(&self, st: &State) -> Serves {
+        let leading = self.leading().unwrap_or_else(|| {
+            use crate::leader::{Known, Leading};
+            match self.store.known_leader() {
+                None => Leading::Nobody,
+                Some(id) if id == self.store.id() => Leading::Me,
+                Some(id) => Leading::Other(Known {
+                    id,
+                    node: None,
+                    control: None,
+                    api: None,
+                    join: None,
+                }),
+            }
+        });
+        let following = Following {
+            voters: st.world.streams_from_voters(),
+            votes: self.votes(),
+            follow: self.current.follow().under(&leading, Wants::Current),
+            identities_read: st
+                .identities_read
+                .is_some_and(|t| t.elapsed() < self.timing.identities_for),
+        };
+        decide(st.status, self.lead(st), following)
+    }
+
+    /// Whether this replica reads the node identities again every few seconds (7d, Q147 b): the
+    /// index is ready, the setting is `voters`, it votes and does not take itself for the leader
+    /// (the leader's streams read the store themselves).
+    fn reads_identities(&self) -> bool {
+        let st = self.read();
+        st.status == Status::Ready
+            && st.world.streams_from_voters()
+            && !self.believes_leader()
+            && self.votes()
+    }
+
+    /// Whether this replica is a voter of the store's effective membership (during a joint
+    /// change, a voter being taken out still is one).
+    fn votes(&self) -> bool {
+        !self.hooks.not_voter() && self.store.membership().voters.contains(&self.store.id())
+    }
+
+    /// Wakes every stream when what this replica may do with them ([`Shared::serves`]) has
+    /// changed since they were last woken for it: by time alone (a copy grown old, 3 s and 10 s),
+    /// by a read index, a confirmation or the setting.
+    fn announce(&self) {
+        let mut st = self.write();
+        let now = self.serves(&st);
+        let before = std::mem::replace(&mut st.decided, now);
+        drop(st);
+        if before != now {
+            tracing::debug!(
+                ?before,
+                ?now,
+                "what this controller may do with sync streams"
+            );
+            self.wake_all();
+        }
     }
 
     /// Records the outcome of a confirmation started at `at`, and wakes every stream when what
@@ -1563,13 +1792,13 @@ impl NodeIndex {
     #[cfg(test)]
     pub(crate) fn start(store: Store) -> Self {
         let current = Current::new(store.clone());
-        Self::start_with(store, current, Hooks::default())
+        Self::start_with(store, current, Hooks::default(), None)
     }
 
     /// Starts the index of `store`'s state on the current runtime; its confirmations are recorded
     /// in `current`, which others read.
     pub(crate) fn start_for(store: Store, current: Current) -> Self {
-        Self::start_with(store, current, Hooks::default())
+        Self::start_with(store, current, Hooks::default(), None)
     }
 
     /// Tells nodes of their membership of the store's Raft group, in the cluster `uid` (the
@@ -1612,7 +1841,14 @@ impl NodeIndex {
         }
     }
 
-    fn start_with(store: Store, current: Current, hooks: Hooks) -> Self {
+    /// `source`: where a test's `Current` takes read indexes of the leader (`None` in a release
+    /// build: the controller's `Current` has its own, `torngatd`'s `follow_leader`).
+    fn start_with(
+        store: Store,
+        current: Current,
+        hooks: Hooks,
+        source: Option<Arc<dyn torngat_members::leader::ReadIndexed>>,
+    ) -> Self {
         let (sync, sync_rx) = mpsc::channel(SYNC_QUEUE);
         let timing = hooks.timing().unwrap_or_default();
         // A test's timing, also for how long a confirmation holds.
@@ -1620,12 +1856,17 @@ impl NodeIndex {
             Some(t) => Current::with_bounds(store.clone(), t.confirmed_for, t.grace),
             None => current,
         };
+        if let Some(source) = source {
+            current.read_from(source);
+        }
         let shared = Arc::new(Shared {
             state: RwLock::new(State {
                 status: Status::Building,
                 world: World::default(),
                 sync: sync::SyncSide::default(),
                 announced: Lead::Lost,
+                decided: Serves::Wait,
+                identities_read: None,
             }),
             all: watch::Sender::new(0),
             nodes: Mutex::default(),
@@ -1635,6 +1876,7 @@ impl NodeIndex {
             timing,
             hooks,
             builds: Default::default(),
+            identity_differences: Default::default(),
             make_history: tokio::sync::Notify::new(),
             counters: sync::Counters::default(),
             started: Instant::now(),
@@ -1686,10 +1928,10 @@ impl NodeIndex {
     }
 
     fn may(&self, st: &State) -> View {
-        match (st.status, self.shared.lead(st)) {
-            (Status::Building, _) | (Status::Ready, Lead::Waiting) => View::Wait,
-            (Status::Unavailable, _) | (Status::Ready, Lead::Lost) => View::Unavailable,
-            (Status::Ready, Lead::Serving) => View::Ready(()),
+        match self.shared.serves(st) {
+            Serves::Wait => View::Wait,
+            Serves::End => View::Unavailable,
+            Serves::Serve(served) => View::Ready(served),
         }
     }
 
@@ -1698,22 +1940,66 @@ impl NodeIndex {
     pub(crate) fn view(&self, node: &Name, cert: &[u8]) -> View {
         let st = self.shared.read();
         match self.may(&st) {
-            View::Ready(()) => match st.world.admits(node, cert) {
+            View::Ready(served) => match st.world.admits(node, cert) {
                 Err(s) => View::Refused(s),
-                Ok(()) => View::Ready(()),
+                Ok(()) => View::Ready(served),
             },
             other => other,
         }
     }
 
+    /// Whether this replica takes itself for the leader now: which path checks a node's call
+    /// (the store's, or this index's behind a read index of the leader, 7d).
+    pub(crate) fn believes_leader(&self) -> bool {
+        self.shared.believes_leader()
+    }
+
+    /// What this replica, when it does not take itself for the leader, may serve a node off the
+    /// leader now (the control endpoint's gate, `leader::admit`): nothing new while the cluster's
+    /// setting is not `voters` (or not read yet: in doubt, as before 7d); with it, `Sync` and its
+    /// `Heartbeat` while it serves under the follower's rule or the leader's ([`decide`]), and a
+    /// refusal as not current otherwise.
+    pub(crate) fn off_leader(&self) -> crate::leader::OffLeader {
+        use crate::leader::OffLeader;
+        let st = self.shared.read();
+        if !st.world.streams_from_voters() {
+            return OffLeader::Off;
+        }
+        match self.shared.serves(&st) {
+            Serves::Serve(_) => OffLeader::Serves,
+            Serves::Wait | Serves::End => OffLeader::NotCurrent,
+        }
+    }
+
     /// A heartbeat of `node` with `cert`, from the index: the certificate must be valid, the
     /// node's identity admit it and the node be registered, as of a [`NodeIndex::sync`] made for
-    /// it. `None` if the index cannot tell now (being built, unavailable, not confirmed as the
-    /// leader, or slower than [`HEARTBEAT_SYNC`]): ask the store.
+    /// it. `None` if the index cannot tell now (being built, unavailable, serving no stream under
+    /// either rule of [`decide`], or slower than [`HEARTBEAT_SYNC`]): the leader asks the store;
+    /// a member that does not lead refuses (7d), and never reads the store.
     pub(crate) async fn heartbeat(
         &self,
         node: &Name,
         cert: &[u8],
+    ) -> Option<Result<(), tonic::Status>> {
+        self.checked(node, cert, true).await
+    }
+
+    /// The 5 s check of an open stream on a member that does not lead (7d, Q147 b): the
+    /// certificate valid and the node's identity admitting it, as of a [`NodeIndex::sync`] made
+    /// for it (a read index of the leader asked after the call). A check that cannot be made
+    /// (the batch failed, or this replica serves no stream now) is no refusal: `Ok`, and the rule
+    /// of [`decide`] stops and ends the stream if this replica stays unable to serve.
+    pub(crate) async fn recheck(&self, node: &Name, cert: &[u8]) -> Result<(), tonic::Status> {
+        self.checked(node, cert, false).await.unwrap_or(Ok(()))
+    }
+
+    /// `node`'s certificate `cert` checked against the index after a sync made for it (and its
+    /// node record when `registered`); `None` if it cannot tell.
+    async fn checked(
+        &self,
+        node: &Name,
+        cert: &[u8],
+        registered: bool,
     ) -> Option<Result<(), tonic::Status>> {
         if !tokio::time::timeout(HEARTBEAT_SYNC, self.sync())
             .await
@@ -1722,16 +2008,24 @@ impl NodeIndex {
             return None;
         }
         let st = self.shared.read();
-        if st.status != Status::Ready || self.shared.lead(&st) != Lead::Serving {
+        if st.status != Status::Ready || !matches!(self.shared.serves(&st), Serves::Serve(_)) {
             return None;
         }
         Some(st.world.admits(node, cert).and_then(|()| {
-            if st.world.registered(node) {
+            if !registered || st.world.registered(node) {
                 Ok(())
             } else {
                 Err(tonic::Status::failed_precondition("register first"))
             }
         }))
+    }
+
+    /// How many reads of the identities differed from the index (7d).
+    #[cfg(test)]
+    pub(crate) fn identity_differences(&self) -> u64 {
+        self.shared
+            .identity_differences
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// `node`'s set now, if the index is ready.
@@ -1829,6 +2123,19 @@ impl Feed {
         self.watch.try_next()
     }
 
+    /// [`Feed::try_next`], but only a change at or below the revision `upto`: one above it is
+    /// left first in the queue, in its order (a read's comparison at its own index, 7d).
+    fn try_next_upto(&mut self, upto: u64) -> Option<Result<Event, StoreError>> {
+        if self.queue.is_empty() && !self.over {
+            let r = self.watch.try_next()?;
+            self.hold(r);
+        }
+        match self.queue.front() {
+            Some(Ok(e)) if e.revision > upto => None,
+            _ => self.try_next(),
+        }
+    }
+
     /// The next change, waiting for one.
     async fn next(&mut self) -> Result<Event, StoreError> {
         match self.try_next() {
@@ -1841,7 +2148,7 @@ impl Feed {
 /// Applies a change that the read at `applied` does not hold: to the index, then to what is
 /// placed on the nodes it touches (`sync`), under one lock.
 fn apply_event(e: Event, layout: &Layout, applied: u64, shared: &Shared) {
-    if e.revision <= applied || shared.hooks.deaf() {
+    if e.revision <= applied || shared.hooks.deaf() || shared.hooks.dropped(&e.key) {
         return;
     }
     let mut st = shared.write();
@@ -1874,11 +2181,17 @@ fn apply_event(e: Event, layout: &Layout, applied: u64, shared: &Shared) {
 
 /// Applies the changes already queued.
 fn drain(feed: &mut Feed, layout: &Layout, applied: u64, shared: &Shared) -> Next {
+    drain_upto(feed, layout, applied, shared, u64::MAX)
+}
+
+/// Applies the changes already queued at or below the revision `upto`; those above it stay
+/// queued, in order.
+fn drain_upto(feed: &mut Feed, layout: &Layout, applied: u64, shared: &Shared, upto: u64) -> Next {
     if shared.hooks.lagged() {
         return Next::Rebuild;
     }
     loop {
-        match feed.try_next() {
+        match feed.try_next_upto(upto) {
             None => return Next::Go,
             Some(Ok(e)) => apply_event(e, layout, applied, shared),
             Some(Err(StoreError::Closed)) => return Next::Stop,
@@ -1906,6 +2219,63 @@ async fn confirm(shared: &Shared) -> Result<u64, Unconfirmed> {
         .store
         .confirm_leader_index_within(t.quorum, t.apply)
         .await
+}
+
+/// 7d, Q147 b: one read of every node identity behind a read index of the leader asked for it
+/// alone, compared with the index as of that read's own index `A`: the changes the watch queued
+/// at or below `A` are applied first (once this replica's metrics show `A` applied, every one of
+/// them is queued: the store queues a change before Raft records it applied), those above `A`
+/// stay queued, in order. Equal: the read is recorded (`identities_read`). A difference (counted,
+/// logged with the number of keys only) rebuilds the index: `Err(Some(Rebuild))`. A read that
+/// cannot be made is no difference: `Err(None)`, tried again later. `applied` is the build's.
+async fn read_identities(
+    shared: &Shared,
+    feed: &mut Feed,
+    layout: &Layout,
+    applied: u64,
+) -> Result<(), Option<Next>> {
+    let Some(prefix) = layout.prefix(Kind::Identity) else {
+        return Err(None);
+    };
+    let at = Instant::now();
+    let deadline = tokio::time::Instant::now() + shared.timing.confirmed_for;
+    shared.hooks.counted_identity_read();
+    let read = feed
+        .during(shared.current.read_prefixes(vec![prefix.clone()], deadline))
+        .await;
+    let (rows, upto) = match read {
+        Ok((rows, upto)) => (rows, upto.unwrap_or(0)),
+        Err(e) => {
+            tracing::debug!(error = %e, "the node identities could not be read behind a read index: tried again");
+            return Err(None);
+        }
+    };
+    let wait = shared.store.raft().wait(Some(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    ));
+    let queued =
+        wait.applied_index_at_least(Some(upto), "the identities' read is queued for the watch");
+    if feed.during(queued).await.is_err() {
+        return Err(None);
+    }
+    match drain_upto(feed, layout, applied, shared, upto) {
+        Next::Go => {}
+        next => return Err(Some(next)),
+    }
+    let differ = shared.read().world.identities_differ(&rows);
+    drop(rows);
+    if differ > 0 {
+        shared
+            .identity_differences
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tracing::error!(
+            keys = differ,
+            "the node index's identities differ from a read of the store: it is rebuilt"
+        );
+        return Err(Some(Next::Rebuild));
+    }
+    shared.write().identities_read = Some(at);
+    Ok(())
 }
 
 /// Runs the task, and starts it again after it panicked (waiting [`RESTART_MIN`], doubling up to
@@ -1951,6 +2321,11 @@ async fn run(
     let mut waiting: Vec<oneshot::Sender<()>> = Vec::new();
     // Rebuilds in a row that never reached ready: logged when they repeat.
     let mut failed_builds = 0u32;
+    // Reads in a row that failed: logged at the first, then at 2, 4, 8...
+    let mut failed_reads = 0u32;
+    // When this task last asked the leader for a read index (7d, the floor between two).
+    let mut asked: Option<tokio::time::Instant> = None;
+    use openraft::async_runtime::WatchReceiver as _;
     loop {
         shared.set_status(Status::Building);
         shared
@@ -1964,11 +2339,47 @@ async fn run(
         );
         feed.during(shared.hooks.at(Point::Subscribed)).await;
         let read_at = Instant::now();
-        let (rows, applied) = match feed.during(shared.store.read_prefixes(&prefixes)).await {
-            Ok(r) => r,
-            Err(StoreError::Closed) => return,
-            Err(e) => {
-                tracing::warn!(error = %e, "the node index cannot be read: sync streams end until it is");
+        // The leader reads linearizably; a member that does not lead reads behind a read index
+        // of the leader asked now (7d, Q123 a), never from its copy as it is.
+        let as_leader = shared.believes_leader();
+        let read = if as_leader {
+            feed.during(shared.store.read_prefixes(&prefixes))
+                .await
+                .map_err(|e| match e {
+                    StoreError::Closed => None,
+                    e => Some(e.to_string()),
+                })
+        } else {
+            asked = Some(tokio::time::Instant::now());
+            let deadline = tokio::time::Instant::now() + BUILD_READ;
+            feed.during(shared.current.read_prefixes(prefixes.clone(), deadline))
+                .await
+                .map_err(|e| Some(e.to_string()))
+        };
+        let (rows, applied) = match read {
+            Ok(r) => {
+                failed_reads = 0;
+                r
+            }
+            Err(None) => return,
+            // Raft stopped: the store closes, nothing will be read again.
+            Err(_)
+                if shared
+                    .store
+                    .raft()
+                    .metrics()
+                    .borrow_watched()
+                    .running_state
+                    .is_err() =>
+            {
+                return;
+            }
+            Err(Some(e)) => {
+                failed_reads += 1;
+                if failed_reads.is_power_of_two() {
+                    tracing::warn!(error = %e, failed_reads, as_leader,
+                        "the node index cannot be read: sync streams end until it is");
+                }
                 shared.set_status(Status::Unavailable);
                 waiting.clear();
                 // Syncs meanwhile are refused.
@@ -2027,31 +2438,57 @@ async fn run(
             }
             Next::Stop => return,
         }
-        // The read was linearizable: a confirmation as of its start.
-        shared.confirmed(read_at, Ok(()));
+        if as_leader {
+            // The read was linearizable: a confirmation as of its start.
+            shared.confirmed(read_at, Ok(()));
+        }
+        // Every identity was read with the rest: as recent as an identity read (7d).
+        shared.write().identities_read = Some(read_at);
         shared.set_status(Status::Ready);
+        shared.announce();
         for w in waiting.drain(..) {
             let _ = w.send(());
         }
         let mut tick = tokio::time::interval(shared.timing.every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.reset();
+        // The first identity read of a member that does not lead is due a period after the build.
+        let mut identities_due = tokio::time::Instant::now() + shared.timing.identities_every;
         let next = loop {
             tokio::select! {
                 biased;
                 w = sync_rx.recv() => {
                     let Some(w) = w else { break Next::Stop };
-                    // One confirmation answers every sync queued by now.
+                    let as_leader = shared.believes_leader();
+                    if !as_leader {
+                        // 7d, Q148 b: at least the floor after the last read index asked; the
+                        // syncs that come meanwhile join this batch.
+                        if let Some(last) = asked {
+                            feed.during(tokio::time::sleep_until(last + shared.timing.floor)).await;
+                        }
+                    }
+                    // One confirmation, or one read index of the leader, asked after every sync
+                    // queued by now, answers them all.
                     let mut batch = vec![w];
                     while let Ok(w) = sync_rx.try_recv() {
                         batch.push(w);
                     }
                     let at = Instant::now();
-                    let outcome = feed.during(confirm(&shared)).await;
-                    tracing::debug!(took = ?at.elapsed(), ok = outcome.is_ok(), syncs = batch.len(), "leadership confirmed for syncs");
-                    shared.confirmed(at, outcome.clone().map(drop));
-                    // Refused: their callers ask the store, or end.
-                    let Ok(index) = outcome else { continue };
+                    let outcome = if as_leader {
+                        let outcome = feed.during(confirm(&shared)).await;
+                        tracing::debug!(took = ?at.elapsed(), ok = outcome.is_ok(), syncs = batch.len(), "leadership confirmed for syncs");
+                        shared.confirmed(at, outcome.clone().map(drop));
+                        outcome.ok()
+                    } else {
+                        asked = Some(tokio::time::Instant::now());
+                        let outcome = feed.during(shared.current.read_index()).await;
+                        tracing::debug!(took = ?at.elapsed(), error = ?outcome.as_ref().err(), syncs = batch.len(), "read index of the leader for syncs");
+                        shared.announce();
+                        outcome.ok()
+                    };
+                    // Refused: the leader's callers ask the store, or end; a member that does
+                    // not lead refuses them as not current.
+                    let Some(index) = outcome else { continue };
                     match drain(&mut feed, &layout, applied, &shared) {
                         Next::Go => {
                             shared.write().world.reached(index);
@@ -2073,6 +2510,22 @@ async fn run(
                             next => break next,
                         }
                     }
+                    // What a member that does not lead may do changes with time alone (7d).
+                    shared.announce();
+                }
+                () = tokio::time::sleep_until(identities_due), if shared.reads_identities() => {
+                    // 7d, Q147 b: every identity, behind a read index of its own, compared
+                    // with the index at that read's index.
+                    if let Some(last) = asked {
+                        feed.during(tokio::time::sleep_until(last + shared.timing.floor)).await;
+                    }
+                    asked = Some(tokio::time::Instant::now());
+                    match read_identities(&shared, &mut feed, &layout, applied).await {
+                        Ok(()) => identities_due = tokio::time::Instant::now() + shared.timing.identities_every,
+                        Err(None) => identities_due = tokio::time::Instant::now() + RETRY,
+                        Err(Some(next)) => break next,
+                    }
+                    shared.announce();
                 }
                 e = feed.next(), if !shared.hooks.hold_pump() => match e {
                     Ok(e) => apply_event(e, &layout, applied, &shared),
@@ -2147,6 +2600,15 @@ pub(crate) struct Faults {
     pub leading: Mutex<Option<crate::leader::Leading>>,
     /// How many waits for a leader to name were started.
     pub namings: std::sync::atomic::AtomicUsize,
+    /// This replica does not take itself for the leader (7d): it answers batches with read indexes
+    /// of its `Current`'s source, builds behind one, and reads the identities again.
+    pub follower: std::sync::atomic::AtomicBool,
+    /// This replica is not a voter of the store's membership.
+    pub not_voter: std::sync::atomic::AtomicBool,
+    /// The next change of this key is taken from the watch and dropped, as if lost.
+    pub drop_once: Mutex<Option<Key>>,
+    /// How many reads of the identities were asked.
+    pub identity_reads: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -2292,6 +2754,43 @@ impl Hooks {
         }
     }
 
+    fn follower(&self) -> bool {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.follower.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        false
+    }
+
+    fn not_voter(&self) -> bool {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.not_voter.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        false
+    }
+
+    /// Whether the change of `_key` is to be dropped (once).
+    fn dropped(&self, _key: &Key) -> bool {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            let mut d = f.drop_once.lock().unwrap_or_else(PoisonError::into_inner);
+            if d.as_ref() == Some(_key) {
+                *d = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn counted_identity_read(&self) {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            f.identity_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     async fn woken(&self) {
         #[cfg(test)]
         if let Some(f) = &self.0 {
@@ -2305,7 +2804,17 @@ impl Hooks {
 impl NodeIndex {
     pub(crate) fn start_faulty(store: Store, faults: Arc<Faults>) -> Self {
         let current = Current::new(store.clone());
-        Self::start_with(store, current, Hooks(Some(faults)))
+        Self::start_with(store, current, Hooks(Some(faults)), None)
+    }
+
+    /// [`NodeIndex::start_faulty`], its `Current` taking read indexes of the leader from `source`.
+    pub(crate) fn start_reading(
+        store: Store,
+        faults: Arc<Faults>,
+        source: Arc<dyn torngat_members::leader::ReadIndexed>,
+    ) -> Self {
+        let current = Current::new(store.clone());
+        Self::start_with(store, current, Hooks(Some(faults)), Some(source))
     }
 }
 

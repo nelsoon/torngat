@@ -16,6 +16,9 @@ use torngat_store::{Precondition, default_config};
 
 use super::*;
 
+/// #144 7d: the index of a voting member that does not lead.
+mod follower;
+
 /// Histories run, each from its own seed (as the store simulation's default).
 const SEEDS: u64 = 8;
 /// Steps of each history.

@@ -94,7 +94,9 @@ use torngat_proto::sync::{KNOWN_KINDS, MAX_HISTORY_BYTES, MAX_ID_BYTES, MAX_OBJE
 use torngat_proto::v1::{Held, SyncDown, SyncUp};
 
 use crate::identity;
-use crate::node_index::{Counters, NodeIndex, NotOpened, Take, View, compare_again, log_faults};
+use crate::node_index::{
+    As, Counters, NodeIndex, NotOpened, Take, View, compare_again, log_faults,
+};
 use crate::sync_plan::{Change, MAX_UNKNOWN_ENTRIES, plan};
 
 /// Most `Held` entries in one page of an inventory.
@@ -525,9 +527,12 @@ fn mib_of(bytes: usize) -> u32 {
 /// compares, sends the answer and the changes on `tx` until the stream ends: replaced by a newer
 /// one, "compare again", the node's identity no longer admitting its certificate (checked in the
 /// index, with the certificate's validity, before each message of the answer and at each wake
-/// after it, in the store every few seconds once the answer is sent, and when the certificate
-/// expires),
-/// the index unavailable or this controller no longer the confirmed leader, or the node gone.
+/// after it, every few seconds once the answer is sent (in the store on the leader, in the index
+/// behind a read index of the leader on a member that does not lead, 7d), and when the
+/// certificate expires),
+/// the index unavailable or this controller no longer serving (the confirmed leader, or a voting
+/// member current with it), or the node gone. A stream this replica last served as a member that
+/// does not lead ends, when it no longer serves, with the refusal as not current at once.
 pub(crate) async fn run<S>(
     cx: SyncCtx,
     me: Name,
@@ -547,6 +552,17 @@ pub(crate) async fn run<S>(
             Status::unavailable("sync is unavailable, retry"),
             OPEN_EVERY,
         )
+    };
+    // Under whose rule the stream is served (until the index says otherwise): how it ends when
+    // this replica cannot serve it.
+    let mut served = if cx.index.believes_leader() {
+        As::Leader
+    } else {
+        As::Follower
+    };
+    let not_serving = |served: As| match served {
+        As::Leader => unavailable(),
+        As::Follower => crate::leader::not_current(),
     };
     // One inventory per node at a time: a second stream is refused while the first holds one
     // (it cannot end the first, nor its node's hold-back).
@@ -607,13 +623,15 @@ pub(crate) async fn run<S>(
         tracing::warn!(node = %me, "too many comparisons at once: a stream waits too long");
         return out.finish(unavailable()).await;
     };
-    // The snapshot holds every write this controller answered before the stream was asked for.
+    // The snapshot holds every write this controller answered before the stream was asked for;
+    // on a member that does not lead, every write the leader acknowledged before its inventory was
+    // complete (a read index of the leader asked after it, 7d).
     let deadline = tokio::time::Instant::now() + cx.first_sync;
     if !tokio::time::timeout_at(deadline, cx.index.sync())
         .await
         .unwrap_or(false)
     {
-        return out.finish(unavailable()).await;
+        return out.finish(not_serving(served)).await;
     }
     let mut wake = cx.index.watch(&me);
     let opened = loop {
@@ -629,10 +647,10 @@ pub(crate) async fn run<S>(
                     tokio::time::timeout_at(deadline, wake.changed()).await,
                     Ok(true)
                 ) {
-                    return out.finish(unavailable()).await;
+                    return out.finish(not_serving(served)).await;
                 }
             }
-            Err(NotOpened::Unavailable) => return out.finish(unavailable()).await,
+            Err(NotOpened::Unavailable) => return out.finish(not_serving(served)).await,
             Err(NotOpened::Refused(e)) => return out.finish(e).await,
         }
     };
@@ -716,7 +734,10 @@ pub(crate) async fn run<S>(
             wake.seen();
             // The node's identity, and its certificate's validity on this controller's clock.
             match cx.index.view(&me, &cert) {
-                View::Ready(()) => break,
+                View::Ready(now) => {
+                    served = now;
+                    break;
+                }
                 View::Refused(e) => {
                     stopped = Some(Stopped::With(e));
                     break 'answer;
@@ -764,12 +785,27 @@ pub(crate) async fn run<S>(
     // The share goes back (and the answer is dropped, by the loop) before anything else is sent:
     // a last status may wait for the node, or for a leader to name.
     drop(sending);
+    let mut stream = Open {
+        me: &me,
+        cert: &cert,
+        stream,
+        served,
+    };
     match stopped {
-        None => follow(&cx, &me, &cert, stream, &opened.notify, &mut wake, &out).await,
-        Some(Stopped::Index) => end_now(&cx.index, &me, stream, &out).await,
-        Some(Stopped::Lost) => end_lost(&cx, &out).await,
+        None => follow(&cx, &mut stream, &opened.notify, &mut wake, &out).await,
+        Some(Stopped::Index) => end_now(&cx.index, &me, stream.stream, &out).await,
+        Some(Stopped::Lost) => end_lost(&cx, &out, stream.served).await,
         Some(Stopped::With(status)) => out.finish(status).await,
     }
+}
+
+/// An open stream, once compared: its node and certificate, its number, and under whose rule it
+/// was last served.
+struct Open<'a> {
+    me: &'a Name,
+    cert: &'a [u8],
+    stream: u64,
+    served: As,
 }
 
 /// Why an answer stopped before its end.
@@ -781,9 +817,14 @@ enum Stopped {
     With(Status),
 }
 
-/// Ends a stream because this controller no longer serves: with [`NodeIndex::lost`], which may
-/// wait for a leader to name; nothing is sent if the node goes first.
-async fn end_lost(cx: &SyncCtx, out: &Tx<'_>) {
+/// Ends a stream because this controller no longer serves: one last served as the leader with
+/// [`NodeIndex::lost`], which may wait for a leader to name; one last served as a member that does
+/// not lead at once, as not current (its node holds a session with the leader already, 7d).
+/// Nothing is sent if the node goes first.
+async fn end_lost(cx: &SyncCtx, out: &Tx<'_>, served: As) {
+    if served == As::Follower {
+        return out.finish(crate::leader::not_current()).await;
+    }
     tokio::select! {
         status = cx.index.lost(cx.naming_wait) => out.finish(status).await,
         _ = out.tx.closed() => {}
@@ -800,13 +841,12 @@ async fn end_now(index: &NodeIndex, me: &Name, stream: u64, out: &Tx<'_>) {
 /// Sends the changes queued for the stream, while this controller serves, until it ends.
 async fn follow(
     cx: &SyncCtx,
-    me: &Name,
-    cert: &[u8],
-    stream: u64,
+    open: &mut Open<'_>,
     notify: &tokio::sync::Notify,
     wake: &mut crate::node_index::NodeWatch,
     out: &Tx<'_>,
 ) {
+    let (me, cert, stream) = (open.me, open.cert, open.stream);
     // When the certificate expires (with a second of margin): the stream ends then.
     let mut expiry = torngat_pki::Validity::of(cert)
         .ok()
@@ -819,9 +859,10 @@ async fn follow(
         match cx.index.view(me, cert) {
             // Not confirmed lately: nothing is sent until it is, or until it is lost.
             View::Wait => {}
-            View::Unavailable => return end_lost(cx, out).await,
+            View::Unavailable => return end_lost(cx, out, open.served).await,
             View::Refused(e) => return out.finish(e).await,
-            View::Ready(()) => loop {
+            View::Ready(now) => loop {
+                open.served = now;
                 match cx.index.take(me, stream) {
                     Take::Msg(m) => {
                         if !out.send(m).await {
@@ -838,10 +879,18 @@ async fn follow(
         tokio::select! {
             () = notify.notified() => {}
             woken = wake.changed() => if !woken {
-                return end_lost(cx, out).await;
+                return end_lost(cx, out, open.served).await;
             },
             _ = recheck.tick() => {
-                if let Err(e) = identity::check_enrolled(&cx.store, me, cert).await {
+                // The leader reads the store; a member that does not lead checks its index
+                // behind a read index of the leader asked for it (7d, Q147 b), whose failure is
+                // no refusal (the index's rule stops and ends the stream if it lasts).
+                let checked = if cx.index.believes_leader() {
+                    identity::check_enrolled(&cx.store, me, cert).await
+                } else {
+                    cx.index.recheck(me, cert).await
+                };
+                if let Err(e) = checked {
                     return out.finish(e).await;
                 }
             }

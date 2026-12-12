@@ -577,9 +577,9 @@ async fn a_read_behind_a_read_index_fails_at_once_with_no_leader_known() {
         fn apply_read_index(
             &self,
             _deadline: tokio::time::Instant,
-        ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ReadIndexError>> + Send + '_>>
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<u64, ReadIndexError>> + Send + '_>>
         {
-            Box::pin(async { Ok(()) })
+            Box::pin(async { Ok(1) })
         }
     }
     let dir = TempDir::new().unwrap();

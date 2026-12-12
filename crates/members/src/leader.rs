@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use torngat_api::Name;
-use torngat_store::{NodeId, Store, Unconfirmed};
+use torngat_store::{NodeId, Prefix, Rows, Store, Unconfirmed};
 
 use crate::{API_PORT, CONTROL_PORT, JOIN_PORT, api_address, control_address, join_address};
 
@@ -236,15 +236,34 @@ pub const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 /// Why a read index was not applied ([`ReadIndexed::apply_read_index`]): for the log only.
 pub type ReadIndexError = Box<dyn std::error::Error + Send + Sync>;
 
+/// What a [`ReadIndexed`] answers, later.
+pub type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T, ReadIndexError>> + Send + 'a>>;
+
+/// A read behind a read index ([`ReadIndexed::read_prefixes`]): the rows, and the index of the
+/// last entry applied in the view they were read from.
+pub type Read = (Rows, Option<u64>);
+
 /// Applies a read index of the leader on this replica: asks the leader for one after the call
 /// began, and waits until this replica has applied it, by `deadline`. The peer transport gives it
 /// (`torngat_peer::read::ReadIndexClient`, under its rules for an index that crosses between
 /// members); tests give their own.
 pub trait ReadIndexed: Send + Sync + 'static {
-    fn apply_read_index(
+    /// One read index, applied: its answer is the log index this replica waited for (every entry
+    /// up to it is applied here, and queued for this replica's watchers).
+    fn apply_read_index(&self, deadline: tokio::time::Instant) -> Answer<'_, u64>;
+
+    /// One read of every key under each of `prefixes`, from one view of this replica, behind a
+    /// read index of the leader asked after the call (one index, one read), by `deadline`: the
+    /// rows and the index of the last entry applied in that view, as
+    /// `torngat_store::Store::read_prefixes` gives them. A source that makes no reads refuses.
+    fn read_prefixes(
         &self,
+        prefixes: Vec<Prefix>,
         deadline: tokio::time::Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ReadIndexError>> + Send + '_>>;
+    ) -> Answer<'_, Read> {
+        let _ = (prefixes, deadline);
+        Box::pin(async { Err("this source makes no reads".into()) })
+    }
 }
 
 /// Why a member could not catch up with the leader ([`Current::catch_up`]). Shared by every
@@ -356,22 +375,51 @@ impl Current {
         {
             return Err(e.clone());
         }
-        let outcome = self.apply_read_index(bound).await;
+        let outcome = self.apply_read_index(bound).await.map(drop);
         *last = outcome.clone().err().map(|e| (Instant::now(), e));
         outcome
     }
 
-    /// One read index of the leader from the source, by `deadline` (also for a source that does not
-    /// keep to the deadline it is given), recorded with the time it was asked once applied.
-    async fn apply_read_index(&self, deadline: tokio::time::Instant) -> Result<(), CatchUpError> {
+    /// One read index of the leader asked now, applied within `confirmed_for` and recorded as
+    /// [`follow_leader`] records it: the log index applied. Never answered from the copy as it is,
+    /// fresh or not, and shared with no request of another caller (unlike [`Current::catch_up`]):
+    /// for what must be as of a moment after its call, as a batch of the node index on a member
+    /// that does not lead (7d), which shares it only among the calls all made before it asks.
+    pub async fn read_index(&self) -> Result<u64, CatchUpError> {
+        self.apply_read_index(tokio::time::Instant::now() + self.0.confirmed_for)
+            .await
+    }
+
+    /// One read of every key under each of `prefixes`, behind a read index of the leader asked
+    /// now, by `deadline`, recorded as [`Current::read_index`] records it: the rows and the index
+    /// applied in that view ([`ReadIndexed::read_prefixes`]).
+    pub async fn read_prefixes(
+        &self,
+        prefixes: Vec<Prefix>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Read, CatchUpError> {
         let source = self.0.source.get().ok_or(CatchUpError::NoSource)?;
         let at = Instant::now();
-        tokio::time::timeout_at(deadline, source.apply_read_index(deadline))
+        let read = tokio::time::timeout_at(deadline, source.read_prefixes(prefixes, deadline))
             .await
             .map_err(|_| CatchUpError::TimedOut)?
             .map_err(|e| CatchUpError::ReadIndex(e.into()))?;
         self.record_read_index(at);
-        Ok(())
+        Ok(read)
+    }
+
+    /// One read index of the leader from the source, by `deadline` (also for a source that does not
+    /// keep to the deadline it is given), recorded with the time it was asked once applied: the
+    /// log index applied.
+    async fn apply_read_index(&self, deadline: tokio::time::Instant) -> Result<u64, CatchUpError> {
+        let source = self.0.source.get().ok_or(CatchUpError::NoSource)?;
+        let at = Instant::now();
+        let index = tokio::time::timeout_at(deadline, source.apply_read_index(deadline))
+            .await
+            .map_err(|_| CatchUpError::TimedOut)?
+            .map_err(|e| CatchUpError::ReadIndex(e.into()))?;
+        self.record_read_index(at);
+        Ok(index)
     }
 
     /// What this controller may do as the leader now.
@@ -672,7 +720,7 @@ mod tests {
         fn apply_read_index(
             &self,
             _deadline: tokio::time::Instant,
-        ) -> Pin<Box<dyn Future<Output = Result<(), ReadIndexError>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Result<u64, ReadIndexError>> + Send + '_>> {
             use std::sync::atomic::Ordering::SeqCst;
             self.asked.fetch_add(1, SeqCst);
             let fail = self.fail.load(SeqCst);
@@ -680,11 +728,7 @@ mod tests {
             Box::pin(async move {
                 // As a leader's answer: not at once.
                 tokio::time::sleep(delay).await;
-                if fail {
-                    Err("no leader".into())
-                } else {
-                    Ok(())
-                }
+                if fail { Err("no leader".into()) } else { Ok(1) }
             })
         }
     }
@@ -791,6 +835,46 @@ mod tests {
         current.catch_up().await.unwrap();
         assert_eq!(current.follow(), Follow::Fresh);
         assert_eq!(source.asked.load(SeqCst), 3);
+        store.shutdown().await.unwrap();
+    }
+
+    /// 7d, case 19 (the members' half): `read_index` asks the leader at each call, also while the
+    /// copy is fresh (a read index asked before the call is never used), records what it applied
+    /// as the recorder does, and answers the index applied; a failure records nothing. A source
+    /// that makes no reads refuses `read_prefixes`.
+    #[tokio::test]
+    async fn a_read_index_is_asked_at_each_call_even_while_fresh() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let store = no_leader(dir.path()).await;
+        let current = Current::with_bounds(
+            store.clone(),
+            Duration::from_millis(300),
+            Duration::from_millis(600),
+        );
+        assert!(matches!(
+            current.read_index().await,
+            Err(CatchUpError::NoSource)
+        ));
+        let source = Arc::new(Source::default());
+        assert!(current.read_from(source.clone()));
+        assert_eq!(current.read_index().await.unwrap(), 1);
+        assert_eq!(current.follow(), Follow::Fresh);
+        assert_eq!(current.read_index().await.unwrap(), 1);
+        assert_eq!(source.asked.load(SeqCst), 2, "asked again though fresh");
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        source.fail.store(true, SeqCst);
+        assert!(current.read_index().await.is_err());
+        assert_eq!(
+            current.follow(),
+            Follow::Behind,
+            "a failure records nothing"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert!(matches!(
+            current.read_prefixes(vec![], deadline).await,
+            Err(CatchUpError::ReadIndex(_))
+        ));
         store.shutdown().await.unwrap();
     }
 

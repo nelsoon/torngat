@@ -259,6 +259,11 @@ impl ControlService {
         }
     }
 
+    /// Its node index (the control endpoint's gate asks it what may be served off the leader).
+    pub(crate) fn index(&self) -> &NodeIndex {
+        &self.index
+    }
+
     /// The node `me`'s control protocol numbers as its `Register` announces them, judged against
     /// this controller's: of their form (else `INVALID_ARGUMENT`) and sharing a number with it
     /// (else the refusal of [`torngat_proto::protocol::refusal`]). A refusal is logged once per
@@ -715,7 +720,12 @@ impl Control for ControlService {
     ) -> Result<Response<HeartbeatResponse>, Status> {
         let (me, der) = identity::presented(&req)?;
         heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;
-        self.ctl.live.touch(&me);
+        // Liveness is the leader's: a member that does not lead counts the heartbeat for the
+        // node's stream only (7d), so it places nothing on a node it only heard there once it
+        // leads.
+        if self.index.believes_leader() {
+            self.ctl.live.touch(&me);
+        }
         // Its stream, seq and digest, together: checked against the node's stream.
         self.index.heartbeat_sync(&me, req.get_ref());
         // No interval to impose.
@@ -728,7 +738,7 @@ impl Control for ControlService {
         &self,
         req: Request<tonic::Streaming<SyncUp>>,
     ) -> Result<Response<Self::SyncStream>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = stream_caller(&self.index, &self.ctl.store, &req).await?;
         // Each stream costs a full comparison: rate-limited per authenticated node.
         if let Err(wait) = self.sync.limit.admit(&me) {
             tracing::debug!(node = %me, ?wait, "a node opens sync streams too often");
@@ -1224,12 +1234,36 @@ async fn guest_config(
 /// with `UNAVAILABLE`).
 pub(crate) const STREAM_SYNC: Duration = Duration::from_secs(5);
 
+/// The caller of `Sync` (7d, Q122 a, Q146 a): on a replica that takes itself for the leader,
+/// `identity::authenticate` against the store, as every control call; on a member that does not
+/// lead (which the gate let through only while it serves), the same checks and a node record
+/// against the node index as of a read index of the leader asked after the call (a heartbeat's
+/// checks, `NodeIndex::heartbeat`), and a refusal as not current when the index cannot tell: never
+/// a pass, never a store read.
+pub(crate) async fn stream_caller<T>(
+    index: &NodeIndex,
+    store: &torngat_store::Store,
+    req: &Request<T>,
+) -> Result<Name, Status> {
+    if index.believes_leader() {
+        return identity::authenticate(store, req).await;
+    }
+    let (me, der) = identity::presented(req)?;
+    match index.heartbeat(&me, &der).await {
+        Some(checked) => checked.map(|()| me),
+        None => Err(crate::leader::not_current()),
+    }
+}
+
 /// A heartbeat's checks: those of `identity::authenticate` (certificate valid on the controller's
 /// clock, the key enrolled for its name, compared in constant time) and a node record, against
-/// the node index's copy of the identity and node records while it can tell (ready, confirmed as
-/// the leader, holding every write this controller answered before); otherwise against the store,
-/// through `identity::check_enrolled` and a linearizable read of the node record, refused
-/// (`UNAVAILABLE`) if the store does not answer within [`HEARTBEAT_STORE`].
+/// the node index's copy of the identity and node records while it can tell (ready, serving
+/// streams, holding every write this controller answered before, or on a member that does not
+/// lead every write the leader acknowledged before a read index asked after the call); otherwise,
+/// on the leader, against the store, through `identity::check_enrolled` and a linearizable read
+/// of the node record, refused (`UNAVAILABLE`) if the store does not answer within
+/// [`HEARTBEAT_STORE`]; on a member that does not lead, refused as not current (7d: it never reads
+/// the store for a node).
 pub(crate) async fn heartbeat_check(
     index: &NodeIndex,
     store: &torngat_store::Store,
@@ -1238,6 +1272,9 @@ pub(crate) async fn heartbeat_check(
 ) -> Result<(), Status> {
     if let Some(checked) = index.heartbeat(me, der).await {
         return checked;
+    }
+    if !index.believes_leader() {
+        return Err(crate::leader::not_current());
     }
     // Bounded: the store answers a read within its own bound (`READ_TIMEOUT`, 5 s; a leader cut
     // off from its quorum answers `Unavailable` after openraft's lease), and the heartbeat keeps
@@ -1662,7 +1699,10 @@ mod tests {
     /// Every control RPC authenticates its caller first, with
     /// `identity::authenticate(&self.ctl.store, &req).await?`, but `Heartbeat`, the one named
     /// exception, which makes the same checks through `heartbeat_check(..).await?` (the node
-    /// index's copy, or the store's `identity::check_enrolled`). A source check, on the code
+    /// index's copy, or the store's `identity::check_enrolled`), and `Sync` (7d, the second), which
+    /// goes through `stream_caller(..).await?`: `identity::authenticate` on the leader, else the
+    /// heartbeat's checks against the index, a refusal when it cannot tell (both functions'
+    /// bodies pinned in order below). A source check, on the code
     /// without its comments: the handlers must be exactly the RPCs of the `Control` service in
     /// `control.proto` (a new RPC fails it until it is classified here), each a recognised
     /// `async fn` item of the service's impl whose first statements are these. One such impl
@@ -1750,13 +1790,13 @@ mod tests {
                 .filter(|l| !l.is_empty() && !l.starts_with("use "))
                 .take(2)
                 .collect();
-            let want: &[&str] = if name == "heartbeat" {
-                &[
+            let want: &[&str] = match name.as_str() {
+                "heartbeat" => &[
                     "let (me, der) = identity::presented(&req)?;",
                     "heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;",
-                ]
-            } else {
-                &["let me = identity::authenticate(&self.ctl.store, &req).await?;"]
+                ],
+                "sync" => &["let me = stream_caller(&self.index, &self.ctl.store, &req).await?;"],
+                _ => &["let me = identity::authenticate(&self.ctl.store, &req).await?;"],
             };
             assert_eq!(
                 &first[..want.len()],
@@ -1764,22 +1804,47 @@ mod tests {
                 "{name} does not authenticate its caller first"
             );
         }
-        // The exception's checks: the index's answer, or the store's, propagated.
-        let check = &src[src
-            .find("pub(crate) async fn heartbeat_check(")
-            .expect("heartbeat_check")..];
-        let check = &check[..check.find("\n}\n").expect("its end")];
-        let order = [
-            "if let Some(checked) = index.heartbeat(me, der).await {",
-            "return checked;",
-            "identity::check_enrolled(store, me, der).await?;",
-        ];
-        let mut at = 0;
-        for step in order {
-            at += check[at..]
-                .find(step)
-                .unwrap_or_else(|| panic!("heartbeat_check lacks {step:?}"));
-        }
+        // The exceptions' checks, in order: the index's answer, or the store's on the leader,
+        // propagated; a refusal, and no store read, on a member that does not lead.
+        let body = |f: &str| {
+            let at = src.find(f).unwrap_or_else(|| panic!("{f}"));
+            let b = &src[at..];
+            b[..b.find("\n}\n").expect("its end")].to_owned()
+        };
+        let in_order = |f: &str, order: &[&str]| {
+            let check = body(f);
+            let mut at = 0;
+            for step in order {
+                at += check[at..]
+                    .find(step)
+                    .unwrap_or_else(|| panic!("{f} lacks {step:?} in its place"));
+            }
+        };
+        in_order(
+            "pub(crate) async fn heartbeat_check(",
+            &[
+                "if let Some(checked) = index.heartbeat(me, der).await {",
+                "return checked;",
+                "if !index.believes_leader()",
+                "return Err(crate::leader::not_current());",
+                "identity::check_enrolled(store, me, der).await?;",
+            ],
+        );
+        in_order(
+            "pub(crate) async fn stream_caller<T>(",
+            &[
+                "if index.believes_leader()",
+                "return identity::authenticate(store, req).await;",
+                "let (me, der) = identity::presented(req)?;",
+                "match index.heartbeat(&me, &der).await",
+                "Some(checked) => checked.map(|()| me),",
+                "None => Err(crate::leader::not_current()),",
+            ],
+        );
+        assert!(
+            !body("pub(crate) async fn stream_caller<T>(").contains("store.get"),
+            "no store read off the leader"
+        );
     }
 
     /// The cluster keys reach a controller member on its own peer connection, never through the

@@ -654,12 +654,10 @@ impl NodeIndex {
         let (node_history, kinds) = first;
         let counters = &self.shared.counters;
         let mut st = self.shared.write();
-        match (st.status, self.shared.lead(&st)) {
-            (Status::Building, _) | (Status::Ready, Lead::Waiting) => return Err(NotOpened::Wait),
-            (Status::Unavailable, _) | (Status::Ready, Lead::Lost) => {
-                return Err(NotOpened::Unavailable);
-            }
-            (Status::Ready, Lead::Serving) => {}
+        match self.shared.serves(&st) {
+            Serves::Wait => return Err(NotOpened::Wait),
+            Serves::End => return Err(NotOpened::Unavailable),
+            Serves::Serve(_) => {}
         }
         st.world.admits(node, cert).map_err(NotOpened::Refused)?;
         let Some(Ok(history)) = st.world.history.clone() else {
@@ -881,7 +879,7 @@ impl NodeIndex {
         let now = self.shared.started.elapsed();
         let mut guard = self.shared.write();
         let st = &mut *guard;
-        if st.status != Status::Ready || self.shared.lead(st) != Lead::Serving {
+        if !matches!(self.shared.serves(st), Serves::Serve(_)) {
             return;
         }
         let Some(slot) = st
@@ -1080,6 +1078,93 @@ mod tests {
         assert!(!starts.contains(&0));
     }
 
+    /// 7d (spec 4.1, case 8's list half): the list marks `streams` on the voters, never on a
+    /// controller being removed, only while the setting is `voters`; with the setting absent, set
+    /// to `leader` or of a form this release does not read, its bytes and revision are those of
+    /// the release before. A change of the setting touches every node.
+    #[test]
+    fn the_list_marks_the_voters_that_serve_streams_only_while_the_setting_is_on() {
+        use torngat_api::node::{MemberKind, MemberState};
+        let layout = super::super::Layout::new().unwrap();
+        let record = |id: u8, state| torngat_members::Record {
+            node: Name::new(format!("ctl-{id}")).unwrap(),
+            kind: MemberKind::Controller,
+            state,
+            address: Some(std::net::SocketAddr::from(([192, 0, 2, id], 7445))),
+            spki_sha256: "ab".repeat(32),
+            since: time::OffsetDateTime::UNIX_EPOCH,
+            keys_sent: None,
+        };
+        let rows = [
+            (1, MemberState::Voter),
+            (2, MemberState::Voter),
+            (3, MemberState::Removing),
+        ]
+        .into_iter()
+        .map(|(id, state)| {
+            (
+                torngat_members::record_key(u64::from(id)).unwrap(),
+                torngat_store::Versioned {
+                    revision: 10,
+                    value: torngat_members::encode(&record(id, state)).unwrap(),
+                },
+            )
+        })
+        .collect();
+        let mut st = State {
+            status: Status::Ready,
+            world: World::build(&layout, rows, HashMap::new(), 100),
+            sync: SyncSide::default(),
+            announced: Lead::Serving,
+            decided: Serves::Serve(As::Leader),
+            identities_read: None,
+        };
+        st.sync.controllers = Some(7443);
+        let counters = Counters::default();
+        let node = Name::new("n1").unwrap();
+        let listed = |st: &mut State| {
+            let w = st.track(&node, &counters);
+            let (rev, json) = w.objects[&(PKind::Controllers, String::new())].clone();
+            (rev, String::from_utf8(json.to_vec()).unwrap())
+        };
+        let (rev, before) = listed(&mut st);
+        assert!(!before.contains("streams"), "{before}");
+        let key = crate::keys::node_streams().unwrap();
+        let set = |st: &mut State, value: Option<&[u8]>, revision: u64| {
+            st.world.apply(&layout, &key, value, revision).all
+        };
+        for (i, off) in [
+            br#"{"version":1,"streams":"leader"}"#.as_slice(),
+            br#"{"version":2,"streams":"voters"}"#.as_slice(),
+            b"voters".as_slice(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            set(&mut st, Some(off), 110 + i as u64);
+            assert_eq!(listed(&mut st), (rev, before.clone()), "off: the same list");
+        }
+        assert!(set(
+            &mut st,
+            Some(br#"{"version":1,"streams":"voters"}"#),
+            120
+        ));
+        let (on_rev, on) = listed(&mut st);
+        assert_eq!(on_rev, 120, "its content changed");
+        let list: torngat_api::node::ControllerList = serde_json::from_str(&on).unwrap();
+        assert_eq!(
+            list.controllers
+                .iter()
+                .map(|c| (c.id, c.streams))
+                .collect::<Vec<_>>(),
+            vec![(1, true), (2, true), (3, false)]
+        );
+        assert!(set(&mut st, None, 130), "deleted: off again");
+        let (_, after) = listed(&mut st);
+        assert_eq!(after, before);
+        assert!(!set(&mut st, None, 131), "no change touches no one");
+    }
+
     /// The list of controllers carries its own revision (D2): the index's when its content
     /// changes, whatever the records' revisions; kept while its content is the same.
     #[test]
@@ -1107,6 +1192,8 @@ mod tests {
             world: World::build(&layout, rows, HashMap::new(), 100),
             sync: SyncSide::default(),
             announced: Lead::Serving,
+            decided: Serves::Serve(As::Leader),
+            identities_read: None,
         };
         let counters = Counters::default();
         let node = Name::new("n1").unwrap();
@@ -1149,6 +1236,8 @@ mod tests {
             world: World::build(&layout, Vec::new(), HashMap::new(), 5),
             sync: SyncSide::default(),
             announced: Lead::Serving,
+            decided: Serves::Serve(As::Leader),
+            identities_read: None,
         };
         let counters = Counters::default();
         let told = |st: &mut State| {

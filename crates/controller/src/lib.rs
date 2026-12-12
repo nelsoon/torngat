@@ -394,9 +394,10 @@ impl Stop {
 }
 
 /// Serves the control protocol on a bound listener, with mandatory client certificates signed
-/// by `tls.client_ca_pem`, until `stop` ([`Stop`]). Every call is refused first unless this
-/// replica takes itself for the leader ([`leader::refuse_unless_leading`]); callers must also be
-/// enrolled (see [`identity::authenticate`]).
+/// by `tls.client_ca_pem`, until `stop` ([`Stop`]). Every call passes the gate first ([`Gated`],
+/// [`leader::admit`]): refused unless this replica takes itself for the leader, but for a node's
+/// `Sync` stream and its `Heartbeat` on a voting controller that serves them (#144 7d); callers
+/// must also be enrolled (see [`identity::authenticate`]).
 pub async fn serve(
     ctl: Controller,
     listener: tokio::net::TcpListener,
@@ -406,17 +407,72 @@ pub async fn serve(
     let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
     let incoming = tls::incoming(listener, config, CONTROL_HANDSHAKES);
     let leader = ctl.leader.clone();
-    let service = torngat_proto::v1::control_server::ControlServer::new(ControlService::new(ctl))
+    let service = ControlService::new(ctl);
+    let index = service.index().clone();
+    let inner = torngat_proto::v1::control_server::ControlServer::new(service)
         .max_decoding_message_size(sync_service::MAX_UP_MESSAGE);
     let server = tonic::transport::Server::builder()
         // Per connection; a node has one sync stream at a time.
         .max_concurrent_streams(32)
-        .add_service(tonic::service::interceptor::InterceptedService::new(
-            service,
-            move |req: tonic::Request<()>| leader::refuse_unless_leading(&leader).map(|()| req),
-        ))
+        .add_service(Gated {
+            inner,
+            leader,
+            index,
+        })
         .serve_with_incoming_shutdown(incoming, stop.clone().requested());
     stop.bound(server).await
+}
+
+/// The control endpoint's gate ([`leader::admit`]), in front of the service: it sees which call
+/// is made (its path), and refuses it before its body is read, so before any handler and any
+/// store read. What a replica that does not lead may serve comes from its node index
+/// ([`node_index::NodeIndex::off_leader`]).
+#[derive(Clone)]
+struct Gated<S> {
+    inner: S,
+    leader: leader::Leader,
+    index: node_index::NodeIndex,
+}
+
+impl<S: tonic::server::NamedService> tonic::server::NamedService for Gated<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S> tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for Gated<S>
+where
+    S: tower::Service<
+            tonic::codegen::http::Request<tonic::body::Body>,
+            Response = tonic::codegen::http::Response<tonic::body::Body>,
+            Error = std::convert::Infallible,
+        >,
+    S::Future: Send + 'static,
+{
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+        let leading = self.leader.leading();
+        // Only asked of a replica that does not take itself for the leader.
+        let off = match leading {
+            leader::Leading::Me => leader::OffLeader::Off,
+            _ => self.index.off_leader(),
+        };
+        let method = req.uri().path().rsplit('/').next().unwrap_or_default();
+        match leader::admit(&leading, method, off) {
+            Ok(()) => Box::pin(self.inner.call(req)),
+            Err(refused) => Box::pin(std::future::ready(Ok(refused.into_http()))),
+        }
+    }
 }
 
 /// The control service of a controller that has no store (one that stood down after its store's

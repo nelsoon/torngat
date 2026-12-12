@@ -1171,7 +1171,9 @@ impl std::fmt::Debug for LocalRead {
 /// - the call is bound to the cluster uid, and an index is accepted only from the leader in this
 ///   replica's own membership, authenticated and authorized as such;
 /// - one index per read, asked after the read began, in the answer to that one request: never
-///   cached, batched for several reads, or reused;
+///   cached or reused, and never shared by reads of which one began after it was asked (the node
+///   index's catch-up on a member that does not lead is one read, which answers the calls queued
+///   before its index was asked);
 /// - the member, not the leader, sets the deadline of its wait.
 ///
 /// An index from anyone else is a stale read waiting to happen: a forged or replayed low index is

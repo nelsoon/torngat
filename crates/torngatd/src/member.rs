@@ -1416,6 +1416,7 @@ pub(crate) mod tests {
                 id: *id,
                 kind: torngat_api::node::ListedKind::Controller,
                 address: SocketAddr::from(([192, 0, 2, *k], 7443)),
+                streams: false,
             })
             .collect();
         let json = serde_json::to_vec(&torngat_api::node::ControllerList {
