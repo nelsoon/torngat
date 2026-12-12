@@ -105,6 +105,15 @@ async fn force_and_forget_write_their_mark_with_the_administrator() {
     s.shutdown().await.unwrap();
 }
 
+/// A node record (only what `cleared::report_time` reads) whose report holding nothing was stored
+/// at `t`.
+fn reported_at(t: OffsetDateTime) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "status": {"membership": {}, "membership_time": cleared::rfc3339(t)}
+    }))
+    .unwrap()
+}
+
 /// An administrator's mark is never before the node's stored report (owner's decision Q119 c, a
 /// guard behind #380): a leader whose clock is behind the time the node's report was stored dates
 /// the mark just after that report, so that report is never believed as later than the mark by
@@ -114,17 +123,11 @@ async fn force_and_forget_write_their_mark_with_the_administrator() {
 async fn an_administrator_s_mark_is_never_before_the_node_s_report() {
     let dir = TempDir::new().unwrap();
     let s = one(dir.path()).await;
-    let stored = |t: i64| {
-        serde_json::to_vec(&serde_json::json!({
-            "status": {"membership": {}, "membership_time": cleared::rfc3339(at(t))}
-        }))
-        .unwrap()
-    };
     let node_key = |n: &str| Key::new("platform", ["nodes", n]).unwrap();
     let mut ended = Vec::new();
     for (n, value) in [
-        ("n2", Some(stored(100))),
-        ("n3", Some(stored(40))),
+        ("n2", Some(reported_at(at(100)))),
+        ("n3", Some(reported_at(at(40)))),
         ("n4", None),
         (
             "n5",
@@ -187,17 +190,11 @@ async fn force_and_forget_refuse_a_report_stamped_far_ahead() {
     assert_eq!(cleared::REPORT_AHEAD_LIMIT, time::Duration::minutes(5));
     let dir = TempDir::new().unwrap();
     let s = one(dir.path()).await;
-    let stamped = |t: OffsetDateTime| {
-        serde_json::to_vec(&serde_json::json!({
-            "status": {"membership": {}, "membership_time": cleared::rfc3339(t)}
-        }))
-        .unwrap()
-    };
     let now = at(1000);
     let far = now + cleared::REPORT_AHEAD_LIMIT + time::Duration::SECOND;
     let id = ended_as(&s, "n2", MemberKind::NonVoting, MemberState::Removed).await;
     let key = Key::new("platform", ["nodes", "n2"]).unwrap();
-    s.put(key.clone(), stamped(far), Precondition::Absent)
+    s.put(key.clone(), reported_at(far), Precondition::Absent)
         .await
         .unwrap();
     for (how, kind) in [
@@ -221,9 +218,13 @@ async fn force_and_forget_refuse_a_report_stamped_far_ahead() {
     // At the limit: ended, the mark just after the report.
     let limit = now + cleared::REPORT_AHEAD_LIMIT;
     let cur = s.get(&key).await.unwrap().unwrap();
-    s.put(key, stamped(limit), Precondition::Revision(cur.revision))
-        .await
-        .unwrap();
+    s.put(
+        key,
+        reported_at(limit),
+        Precondition::Revision(cur.revision),
+    )
+    .await
+    .unwrap();
     let (_, m) = cleared::end_wait(&s, &name("n2"), id, How::Forgotten, None, None, now)
         .await
         .unwrap();

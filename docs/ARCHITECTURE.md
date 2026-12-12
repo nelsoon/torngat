@@ -438,7 +438,12 @@ of the model from day one.
   (`torngat_members::admit::gate`, in the grant's checks for a new member and again in `create`)
   makes no new member for a node while a removed record of it has no mark, or while the node
   does not report holding nothing (no report, held, clearing, a part this release does not
-  know); a renewal's pre-check and a standby made a controller under its id are not gated. A node
+  know); once an administrator ended a wait of the node (`forced`, `forgotten`), only a report
+  stored after the latest such mark is believed (`status.membership_time`, #240 Q116 b, Q118 b);
+  a renewal's pre-check and a standby made a controller under its id are not gated. Force and
+  forget date their mark just after the node's stored report if the leader's clock is behind it
+  (Q119 c), and are refused while that report is stamped more than 5 minutes ahead of the
+  leader's clock (Q127 b). A node
   is not deleted while a removal of its member role is not over. The API computes, at each read,
   `status.role_removals` (the removals not over: state, since, limit, what the node reports,
   what its machine may still hold) and lists the removed records whose removal is not over in
@@ -728,8 +733,12 @@ One executable, two programs:
   own run (`agent_side::Clearing`): `held`, `cleared` only after a wipe begun under the mark exited
   0, else `clearing` with the reason its exit status gives, `pending` before one ended, or
   `no_wipe` without the controller's user; the agent's status loop sends a change at once. The
-  controller stores the report with the node, validated; the leader's removal pass and the member
-  gate read it from there (RR-3, above).
+  controller stores the report with the node, validated, with the time the registration that
+  carried it arrived (`status.membership_time`: the leader's clock, set by the server, never by
+  the agent; kept while the same report comes again, unless a `forced` or `forgotten` mark of
+  the node is at or after it, or it is ahead of the leader's clock); the leader's removal pass
+  and the member gate read it from there (RR-3, above). A restore drops every report and its
+  time: a node reports again to the restored controller before it can be made a member.
 - Where S1-7 stands (S1-7a and S1-7b, `crates/torngatd/src/offline.rs`): `init`, `restore`,
   `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` run in two halves. The node half, the
   process the operator starts as root, holds the node's directory, `node.json` and the terminal,

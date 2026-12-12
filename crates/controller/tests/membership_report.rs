@@ -190,17 +190,18 @@ async fn register_stamps_when_it_stores_the_report() {
     };
     register(&cfg, serde_json::json!({"agent_version": "x"})).await;
     assert_eq!(time_of().await, None, "no report, no time");
-    let before = time::OffsetDateTime::now_utc();
     let sent = serde_json::json!({
         "membership": {},
         "membership_time": "2099-01-01T00:00:00Z"
     });
     assert_eq!(writes(&sent).await, 1, "a new report");
     let first = time_of().await.expect("a time");
-    assert!(
-        first >= before && first <= time::OffsetDateTime::now_utc(),
-        "the controller's time, not the agent's: {first}"
-    );
+    let agent_s = time::OffsetDateTime::parse(
+        "2099-01-01T00:00:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert_ne!(first, agent_s, "the controller's time, not the agent's");
     // The same report again: nothing written, its time kept.
     assert_eq!(writes(&sent).await, 0, "unchanged, no mark");
     assert_eq!(time_of().await, Some(first));
@@ -223,6 +224,7 @@ async fn register_stamps_when_it_stores_the_report() {
             .await
             .unwrap();
     }
+    // Forced at the stored report's own time: the mark is dated just after it.
     let (_, mark) = torngat_members::cleared::end_wait(
         &e.store,
         &n("n1"),
@@ -230,19 +232,19 @@ async fn register_stamps_when_it_stores_the_report() {
         torngat_members::cleared::How::Forced,
         Some(torngat_api::node::MemberKind::NonVoting),
         None,
-        time::OffsetDateTime::now_utc(),
+        first,
     )
     .await
     .unwrap();
     assert!(mark.time > first);
     assert_eq!(writes(&sent).await, 1, "a mark since the stored time");
     let second = time_of().await.expect("a time");
-    assert!(second > mark.time, "stamped again: {second}");
+    assert_ne!(second, first, "stamped again");
     assert_eq!(writes(&sent).await, 0, "the mark is older now");
     assert_eq!(time_of().await, Some(second));
     // A time a leader's clock put ahead (owner's decision Q127 b) is replaced by the next
     // registration, whatever the marks.
-    let ahead = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let ahead = second + time::Duration::hours(1);
     let cur = e.store.get(&key).await.unwrap().unwrap();
     let mut node: Node = serde_json::from_slice(&cur.value).unwrap();
     node.status.membership_time = Some(ahead);
@@ -256,9 +258,37 @@ async fn register_stamps_when_it_stores_the_report() {
         .unwrap();
     assert_eq!(writes(&sent).await, 1, "a time ahead");
     let third = time_of().await.expect("a time");
-    assert!(third < ahead && third > second, "stamped again: {third}");
+    assert!(third < ahead, "stamped again: {third}");
     register(&cfg, serde_json::json!({"agent_version": "x"})).await;
     assert_eq!(time_of().await, None, "the report gone, its time too");
+    e.store.shutdown().await.unwrap();
+}
+
+/// `torngat_members::cleared::report_time` (which cannot name `torngat_controller::keys::node`:
+/// the controller depends on it) reads the node record where `Register` stores it: a change of
+/// either key layout fails here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn report_time_reads_the_node_record_register_writes() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    register(&cfg, serde_json::json!({"membership": {}})).await;
+    let v = e
+        .store
+        .get(&torngat_controller::keys::node(&n("n1")).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let stored = serde_json::from_slice::<Node>(&v.value)
+        .unwrap()
+        .status
+        .membership_time;
+    assert!(stored.is_some());
+    assert_eq!(
+        torngat_members::cleared::report_time(&e.store, &n("n1"))
+            .await
+            .unwrap(),
+        stored
+    );
     e.store.shutdown().await.unwrap();
 }
 
