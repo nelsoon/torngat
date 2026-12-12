@@ -572,6 +572,14 @@ lockdown_check fail 'lockdown, rd.lockdown= only: refused' "$base rd.lockdown=co
 lockdown_check fail 'lockdown, twice: refused' "$base lockdown=confidentiality lockdown=integrity"
 lockdown_check fail 'lockdown, a word alone: refused' "$base lockdown=confidentiality lockdown"
 lockdown_check fail 'lockdown, a part of another word only: refused' "$base xlockdown=confidentiality"
+# The LSM words: the signed line cannot turn AppArmor off or change the LSM order (S1-9a).
+lockdown_check pass 'lockdown, words that only contain an LSM word pass' "$base lockdown=confidentiality myapparmor=0 xsecurity=selinux lsm_x=1 apparmor.x=0"
+# (The three names have no - or _, so the kernel's reading of those has no variant to try here.)
+for w in apparmor=0 apparmor=1 apparmor security=selinux security=apparmor security lsm=landlock \
+  lsm=lockdown,yama lsm; do
+  lockdown_check fail "lockdown, $w: refused" "$base lockdown=confidentiality $w"
+done
+lockdown_check fail 'lockdown, first word apparmor=0: refused' "apparmor=0 $base lockdown=confidentiality"
 # The section as build.sh passes it: a NUL only as its last byte (as the UKI has it).
 cmdline_nul() { # WANT LABEL PRINTF-FORMAT (%s is $base)
   local got=fail
