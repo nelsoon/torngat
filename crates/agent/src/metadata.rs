@@ -167,11 +167,10 @@ pub async fn reconcile_ns(host: &impl Host) -> Result<(), String> {
     host.run(IP, &["link", "set", META_PORT, "up"], None)
         .await?;
     let mac = mac_str(META_MAC);
-    host.run(
+    host.run_in(
+        META_NS,
         IP,
-        &[
-            "-n", META_NS, "link", "set", META_DEV, "address", &mac, "up",
-        ],
+        &["link", "set", META_DEV, "address", &mac, "up"],
         None,
     )
     .await?;
@@ -187,11 +186,10 @@ pub async fn reconcile_ns(host: &impl Host) -> Result<(), String> {
     .await?;
     crate::router::only_addr(host, META_NS, META_DEV, &format!("{ADDRESS}/32")).await?;
     let hop = NEXT_HOP.to_string();
-    host.run(
+    host.run_in(
+        META_NS,
         IP,
         &[
-            "-n",
-            META_NS,
             "neigh",
             "replace",
             &hop,
@@ -205,10 +203,11 @@ pub async fn reconcile_ns(host: &impl Host) -> Result<(), String> {
         None,
     )
     .await?;
-    host.run(
+    host.run_in(
+        META_NS,
         IP,
         &[
-            "-n", META_NS, "route", "replace", CLIENTS, "via", &hop, "dev", META_DEV, "onlink",
+            "route", "replace", CLIENTS, "via", &hop, "dev", META_DEV, "onlink",
         ],
         None,
     )

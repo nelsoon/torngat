@@ -65,6 +65,13 @@ async fn nft_and_sysctls_act_in_the_namespace_only() {
     assert_eq!(seen.trim(), want.trim());
     assert_ne!(std::path::Path::new(seen.trim()), before);
 
+    // `ip` without `-n` acts in the namespace (Q157 a).
+    host.run_in(ns.0, "/usr/sbin/ip", &["link", "set", "lo", "up"], None)
+        .await
+        .unwrap();
+    let lo = sh(&format!("ip netns exec {} ip -o link show lo", ns.0));
+    assert!(lo.contains("UP"), "{lo}");
+
     // Rules on stdin land in the namespace, not on the host.
     let rules = "table inet tg_test_setns {\n  chain c {\n    type filter hook input priority 0; policy accept;\n  }\n}\n";
     host.run_in(ns.0, "/usr/sbin/nft", &["-f", "-"], Some(rules.as_bytes()))

@@ -189,14 +189,14 @@ pub(crate) async fn ensure_ns(host: &impl Host, have: &[String], ns: &str) -> Re
     if !have.iter().any(|n| n == ns) {
         host.run(IP, &["netns", "add", ns], None).await?;
     }
-    host.run(IP, &["-n", ns, "link", "set", "lo", "up"], None)
+    host.run_in(ns, IP, &["link", "set", "lo", "up"], None)
         .await?;
     Ok(())
 }
 
 /// Whether `link` exists in namespace `ns`.
 async fn has_link_in(host: &impl Host, ns: &str, link: &str) -> bool {
-    host.run(IP, &["-n", ns, "link", "show", link], None)
+    host.run_in(ns, IP, &["link", "show", link], None)
         .await
         .is_ok()
 }
@@ -263,23 +263,19 @@ pub(crate) async fn only_addr(
 ) -> Result<(), String> {
     // The others first: one in the same subnet would make the new one a secondary, gone with it.
     let shown = host
-        .run(
-            IP,
-            &["-j", "-n", ns, "-4", "addr", "show", "dev", dev],
-            None,
-        )
+        .run_in(ns, IP, &["-j", "-4", "addr", "show", "dev", dev], None)
         .await?;
     let v: serde_json::Value = serde_json::from_str(&shown).map_err(|e| e.to_string())?;
     for a in v[0]["addr_info"].as_array().into_iter().flatten() {
         if let (Some(l), Some(p)) = (a["local"].as_str(), a["prefixlen"].as_u64()) {
             let have = format!("{l}/{p}");
             if have != addr {
-                host.run(IP, &["-n", ns, "addr", "del", &have, "dev", dev], None)
+                host.run_in(ns, IP, &["addr", "del", &have, "dev", dev], None)
                     .await?;
             }
         }
     }
-    host.run(IP, &["-n", ns, "addr", "replace", addr, "dev", dev], None)
+    host.run_in(ns, IP, &["addr", "replace", addr, "dev", dev], None)
         .await
         .map(|_| ())
 }
@@ -336,24 +332,20 @@ pub async fn reconcile(
         let addr = format!("{}/{}", e.ip, e.cidr.prefix);
         let mac = crate::net::mac_str(egress_mac(e.ip));
         let gw = e.gateway.to_string();
-        host.run(
+        host.run_in(EGRESS_NS, IP, &["link", "set", EXT, "address", &mac], None)
+            .await?;
+        host.run_in(
+            EGRESS_NS,
             IP,
-            &["-n", EGRESS_NS, "link", "set", EXT, "address", &mac],
-            None,
-        )
-        .await?;
-        host.run(
-            IP,
-            &["-n", EGRESS_NS, "link", "set", EXT, "mtu", &mtu, "up"],
+            &["link", "set", EXT, "mtu", &mtu, "up"],
             None,
         )
         .await?;
         only_addr(host, EGRESS_NS, EXT, &addr).await?;
-        host.run(
+        host.run_in(
+            EGRESS_NS,
             IP,
-            &[
-                "-n", EGRESS_NS, "route", "replace", "default", "via", &gw, "dev", EXT,
-            ],
+            &["route", "replace", "default", "via", &gw, "dev", EXT],
             None,
         )
         .await?;
@@ -381,7 +373,7 @@ pub async fn reconcile(
         host.run(IP, &["link", "set", &leg, "up"], None).await?;
         let (first, _) = r.cidr.hosts();
         let lan = format!("{first}/{}", r.cidr.prefix);
-        host.run(IP, &["-n", &ns, "link", "set", LAN, "up"], None)
+        host.run_in(&ns, IP, &["link", "set", LAN, "up"], None)
             .await?;
         only_addr(host, &ns, LAN, &lan).await?;
         forwarding(host, &ns).await?;
@@ -391,11 +383,11 @@ pub async fn reconcile(
         }
         let t = transit_port(r.network);
         if !has_link_in(host, EGRESS_NS, &t).await {
-            host.run(
+            host.run_in(
+                EGRESS_NS,
                 IP,
                 &[
-                    "-n", EGRESS_NS, "link", "add", &t, "type", "veth", "peer", "name", UP,
-                    "netns", &ns,
+                    "link", "add", &t, "type", "veth", "peer", "name", UP, "netns", &ns,
                 ],
                 None,
             )
@@ -404,18 +396,17 @@ pub async fn reconcile(
         let (outer, inner) = transit(r.tag);
         let outer_a = format!("{outer}/30");
         let inner_a = format!("{inner}/30");
-        host.run(IP, &["-n", EGRESS_NS, "link", "set", &t, "up"], None)
+        host.run_in(EGRESS_NS, IP, &["link", "set", &t, "up"], None)
             .await?;
-        host.run(IP, &["-n", &ns, "link", "set", UP, "up"], None)
+        host.run_in(&ns, IP, &["link", "set", UP, "up"], None)
             .await?;
         only_addr(host, EGRESS_NS, &t, &outer_a).await?;
         only_addr(host, &ns, UP, &inner_a).await?;
         let via = outer.to_string();
-        host.run(
+        host.run_in(
+            &ns,
             IP,
-            &[
-                "-n", &ns, "route", "replace", "default", "via", &via, "dev", UP,
-            ],
+            &["route", "replace", "default", "via", &via, "dev", UP],
             None,
         )
         .await?;

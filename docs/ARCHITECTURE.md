@@ -818,13 +818,12 @@ namespaces. With it a unit's read-only views can be undone. The access policy is
 it. Step 3 removes the need for storage. Network namespaces keep it until step 4.
 
 The agent enters a router's, the egress's or the metadata service's network namespace itself to
-load its rules (`nft`) and write its sysctls: a thread of its own joins `/run/netns/<name>`
-(`setns`, network only), starts `nft` or writes `/proc/sys/net`, and ends
-(`crates/agent/src/netns.rs`). It does not use `ip netns exec`, which unshares a mount namespace
-and mounts a new, writable sysfs (Q72 a): these steps need no mount at all. `ip -n <name>`,
-still used for links, addresses and routes in those namespaces, makes the same mounts as
-`ip netns exec`, so the access policy can be left with only the mount rules of `ip netns add`
-and `del` once those calls move too.
+load its rules (`nft`), set its links, addresses and routes (`ip` without `-n`) and write its
+sysctls: a thread of its own joins `/run/netns/<name>` (`setns`, network only), starts the
+program or writes `/proc/sys/net`, and ends (`crates/agent/src/netns.rs`). It uses neither
+`ip netns exec` nor `ip -n`, which both unshare a mount namespace and mount a new, writable
+sysfs (Q72 a, Q157 a). The access policy is left with only the mount rules of `ip netns add`
+and `del`.
 
 ### What comes after the first lab run
 
