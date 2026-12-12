@@ -873,8 +873,8 @@ async fn named_leader_replica(
 /// commit) still takes the leader it was named, by its pinned key, for an append or a snapshot,
 /// and for nothing else; no other caller is taken by that rule, nor the leader's name with another
 /// key; with its record here, pinned, it is taken by the records (a read index too); with its
-/// record here not pinned yet, by the rule (an append or a snapshot, by the key it was named
-/// with). Before any
+/// record here not pinned yet, or pinned while it is not a voter here yet (Q128 a), by the rule
+/// (an append or a snapshot, by the key it was named with). Before any
 /// voter is known, the named leader is the only caller taken. Once the replica has applied its
 /// addition (here: its own only voter), the bootstrap rule has ended: the same leader, with no
 /// record here, is refused, by the gate and before TLS.
@@ -980,6 +980,37 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
     }
     assert_eq!(
         unpinned.admit(Some(&certs(&c, &other_key)), Call::Append),
+        Err(Refusal::KeyChanged)
+    );
+    wired.store.shutdown().await.unwrap();
+
+    // Q128 a. Its record here pinned, but not a voter in this replica's membership (promoted in
+    // a later entry than its record and pin: here the membership names voters 2 and 3, which
+    // this replica alone cannot commit): the rule, as for a record not pinned.
+    let dir = TempDir::new().unwrap();
+    let (wired, b) = named_leader_replica(&c, &dir, &n2, &c1, &[2, 3], false).await;
+    let not_voter = Authority::new(
+        wired.store.clone(),
+        c.uid,
+        crate::members::StaticRoster::new(vec![b.leader.clone()]),
+    )
+    .with_bootstrap(b);
+    for call in [Call::Append, Call::Snapshot] {
+        assert_eq!(
+            not_voter.admit(Some(&certs(&c, &c1)), call).unwrap().id,
+            1,
+            "{call:?}"
+        );
+    }
+    for call in [Call::Vote, Call::ReadIndex, Call::RenewPeer] {
+        assert_eq!(
+            not_voter.admit(Some(&certs(&c, &c1)), call),
+            Err(Refusal::NotAllowed),
+            "{call:?}"
+        );
+    }
+    assert_eq!(
+        not_voter.admit(Some(&certs(&c, &other_key)), Call::Append),
         Err(Refusal::KeyChanged)
     );
     wired.store.shutdown().await.unwrap();

@@ -162,11 +162,11 @@ pub async fn knows_voters(store: &Store) -> Result<bool, StoreError> {
 /// membership names it (a voter or a learner) and its state machine has applied that membership's
 /// entry. What ends the bootstrap rule (Q125 a): a leader's own record and pin are written before
 /// the instruction that names it, and the member is added after, so a replica that has applied
-/// its addition by that leader holds them (a leader that changes meanwhile: an open point, see
-/// docs/SECURITY-NOTES.md). Knowing a voter is
-/// not enough: Raft's first membership (the first log entry) names one, and a learner's first
-/// append can stop there, before the leader's record. Never true while the core has not
-/// reported (no membership yet): at a start, [`applied_own_addition_at_open`].
+/// its addition by that leader holds them (a leader that changes meanwhile: a stated limitation,
+/// see docs/SECURITY-NOTES.md). Knowing a voter is not enough: Raft's first membership (the first
+/// log entry) names one, and a learner's first append can stop there, before the leader's record.
+/// Never true while the core has not reported (no membership yet): at a start,
+/// [`applied_own_addition_at_open`].
 pub fn applied_own_addition(m: &openraft::RaftMetrics<torngat_store::TypeConfig>) -> bool {
     m.membership_config.membership().get_node(&m.id).is_some() && membership_applied(m)
 }
