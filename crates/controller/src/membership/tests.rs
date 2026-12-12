@@ -687,3 +687,41 @@ fn the_hand_over_goes_to_the_lowest_id_in_reach_whatever_the_first_controller() 
         );
     }
 }
+
+/// A member heard from that has matched nothing has received no data: it is not in reach, however
+/// short the leader's log (Q129; the flaw Q126 a took out of `ready`). So it is neither promoted
+/// nor handed leadership; once it has matched an entry within [`READY_LAG`] of the last, it is.
+#[test]
+fn a_member_that_matched_nothing_is_not_in_reach_even_on_a_short_log() {
+    use MemberState::*;
+    let soon = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1);
+    // Promotion: learner 3, `ready`, heard from just now, matched nothing on a log of 37.
+    let m = members(&[(3, controller("c3", Ready))]);
+    let mut short = raft(&[3]);
+    short.last_log = 37;
+    short.matched.remove(&3);
+    assert!(short.heard(3));
+    assert_eq!(promotion(&m, &short, 1, soon, yes), None);
+    assert!(!short.in_reach(3));
+    short.matched.insert(3, 0);
+    assert!(short.in_reach(3));
+    assert_eq!(promotion(&m, &short, 1, soon, yes), Some(Step::Promote(3)));
+
+    // Hand-over: leader 2 being removed; voter 1 heard from but matched nothing, voter 3 caught
+    // up. Leadership goes to 3, not to the lower id that has no data.
+    let m = with_first(
+        &[
+            (2, controller("c2", Removing)),
+            (3, controller("c3", Voter)),
+        ],
+        Some(Some(1)),
+    );
+    let mut r = voters(&[1, 2, 3], &[]);
+    r.last_log = 37;
+    r.matched.remove(&1);
+    assert!(r.heard(1));
+    assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(3))));
+    assert!(!r.in_reach(1));
+    r.matched.insert(1, 0);
+    assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(1))));
+}

@@ -561,8 +561,9 @@ of the model from day one.
   the leader's read index, signs its own certificates with the CA it holds (removing the controller certificate a leader issued it), and
   reports `status.runs_controller`.
   The leader's reconciler (`membership::promotion`) then makes it a voter, one voter per change, once its node
-  passes the add's checks and the level gate, reports that it runs the services, is caught up and heard from
-  within 5 s, and every voter has its record's `ready` write (or, 10 s after it, a majority of them); the record
+  passes the add's checks and the level gate, reports that it runs the services, is caught up (it matched an
+  entry of the leader's log and is at most `READY_LAG`, 64, entries behind) and heard from within 5 s, and
+  every voter has its record's `ready` write (or, 10 s after it, a majority of them); the record
   becomes `voter` once the committed membership has it. Agents follow the leader; the API answers on every
   voter and sends the administrator to the leader (above); joins are passed on to the leader (below). Any number of voters is allowed; the quorum is a majority (two voters tolerate no
   loss, three or four tolerate one). A node whose role is the controller's acts only on the instructions that
@@ -575,7 +576,7 @@ of the model from day one.
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a
   majority heard from within 5 s. The leader being removed hands leadership over first (to the voter of the
-  lowest id in reach and caught up, bounded by 10 s); of several voters
+  lowest id in reach and caught up, as for a promotion, bounded by 10 s); of several voters
   `removing`, the first in id order that passes is taken out; one refused stays `removing` with no time limit; then the voter is taken out of the voters, kept a
   learner, in one entry; then it is removed as any learner and its record marked `removed`; its node then gets the
   leave of its membership. Each step starts from what the store and Raft say, so a crash between two is resumed

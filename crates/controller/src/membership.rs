@@ -25,10 +25,10 @@
 //!   once all of this holds: its node passes the add's checks, the level gate included (#217),
 //!   and reports that it runs the controller's services (`status.runs_controller`, which the
 //!   node's `run` sets once they serve; its node is told to by its instruction); it is in reach
-//!   (within [`READY_LAG`] entries, heard from within [`CONTACT`]); and every voter has its record's
-//!   `ready` write, or, [`READY_WAIT`] after it, a majority of them ("does not lead too early").
-//!   The node's checks are read again just before the change. Once Raft's committed membership
-//!   has it as a voter, its record is `voter`.
+//!   (it matched an entry within [`READY_LAG`] of the last, heard from within [`CONTACT`]); and
+//!   every voter has its record's `ready` write, or, [`READY_WAIT`] after it, a majority of them
+//!   ("does not lead too early"). The node's checks are read again just before the change. Once
+//!   Raft's committed membership has it as a voter, its record is `voter`.
 //! - **Remove**: a record `removing` is taken out of Raft's membership (a learner needs no answer
 //!   from the member it removes, so an unreachable one is removed too); once the committed
 //!   membership no longer has it, its record is `removed`, for good. A record that a restore
@@ -149,11 +149,11 @@ impl RaftView {
         self.voters.contains(&id) || self.learners.contains(&id)
     }
 
-    /// Whether member `id` replicated to within [`READY_LAG`] entries of the leader's last log
-    /// and acknowledged the leader within [`CONTACT`]: one that can vote at once.
+    /// Whether member `id` is caught up (`caught_up`: it matched an entry, within [`READY_LAG`]
+    /// entries of the leader's last log; one that matched nothing is not, however short the log,
+    /// Q129) and acknowledged the leader within [`CONTACT`]: one that can vote at once.
     pub fn in_reach(&self, id: NodeId) -> bool {
-        let matched = self.matched.get(&id).copied().unwrap_or(0);
-        matched.saturating_add(READY_LAG) >= self.last_log && self.heard(id)
+        caught_up(self.matched.get(&id).copied(), self.last_log) && self.heard(id)
     }
 
     /// Whether member `id` acknowledged the leader within [`CONTACT`].
