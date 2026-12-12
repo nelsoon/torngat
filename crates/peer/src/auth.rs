@@ -24,8 +24,9 @@
 //!    replica has applied its own addition to the membership (Q125 a), the leader its promotion
 //!    named ([`Bootstrap`]: its id, node and pinned key) may make an append or a snapshot, and no
 //!    other call: while it knows no voter, it is the only caller taken; once it knows one, the
-//!    named leader is taken by that rule only when its record here is missing or has no pin yet
-//!    (its first data stopped before them), and every other caller as above;
+//!    named leader is taken by that rule only when its record here is missing or has no pin yet,
+//!    or when it is not a voter in this replica's membership yet (its first data stopped before
+//!    them; Q128 a), and every other caller as above;
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
 //!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
 //! 7. a unary call's request arrives whole within [`crate::Limits::request_timeout`].
@@ -486,11 +487,13 @@ impl Authority {
             .view(record.map(|m| m.id))
             .ok_or(Refusal::Unavailable)?;
         // The bootstrap rule: every caller while no voter is known; once one is, only the named
-        // leader whose record here is missing or not yet pinned (its first data stopped before
-        // them), its key checked against the pin it was named with.
+        // leader whose record here is missing or not yet pinned, or who is not a voter here yet
+        // (its first data stopped before them: Q125 a, Q128 a), its key checked against the pin
+        // it was named with.
         let rule = self.bootstrapping(view.added).filter(|b| {
             !view.knows_voters
-                || (b.node == node && record.is_none_or(|m| m.spki_sha256.is_empty()))
+                || (b.node == node
+                    && (!view.standing.voter || record.is_none_or(|m| m.spki_sha256.is_empty())))
         });
         let member = match (record, rule) {
             (Some(m), _) if !view.knows_voters => m,
