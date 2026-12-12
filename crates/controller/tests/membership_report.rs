@@ -239,7 +239,7 @@ async fn register_stamps_when_it_stores_the_report() {
     assert!(mark.time > first);
     assert_eq!(writes(&sent).await, 1, "a mark since the stored time");
     let second = time_of().await.expect("a time");
-    assert_ne!(second, first, "stamped again");
+    assert!(second > mark.time, "stamped again: {second}");
     assert_eq!(writes(&sent).await, 0, "the mark is older now");
     assert_eq!(time_of().await, Some(second));
     // A time a leader's clock put ahead (owner's decision Q127 b) is replaced by the next
@@ -258,7 +258,7 @@ async fn register_stamps_when_it_stores_the_report() {
         .unwrap();
     assert_eq!(writes(&sent).await, 1, "a time ahead");
     let third = time_of().await.expect("a time");
-    assert!(third < ahead, "stamped again: {third}");
+    assert!(third > second && third < ahead, "stamped again: {third}");
     register(&cfg, serde_json::json!({"agent_version": "x"})).await;
     assert_eq!(time_of().await, None, "the report gone, its time too");
     e.store.shutdown().await.unwrap();

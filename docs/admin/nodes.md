@@ -450,9 +450,11 @@ controller whose removal waits for a majority of the voters that answer needs
 [a recovery](backup.md#a-cluster-that-lost-most-of-its-controllers)), while the node holds a current membership (it
 waits until that one ends), when nothing waits, and while the node's last report of its membership was stamped
 more than 5 minutes ahead of the clock of the controller you ask (`status.membership_time` in `torngat node get`):
-the controllers' clocks disagree. Correct the clock of the controller that is wrong (see that it runs NTP), restart
-`torngatd` on the node so that it reports again, then run the command again. `compute` has no removal to force in
-this release.
+the controllers' clocks disagree. Correct the clock of the controller that is wrong (see that it runs NTP), then
+either restart `torngatd` on the node so that it reports again and run the command again, or, for a node that cannot
+report (it is off), run the command again with `--drop-report-time`, which clears that time first: the node is then
+made a member again only once it has reported again. Waiting until the controller's clock is within 5 minutes of the
+time the error shows works too. `compute` has no removal to force in this release.
 
 ### Give a standby a fresh copy
 

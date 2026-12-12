@@ -469,8 +469,10 @@ pub enum MemberError {
     #[error(
         "node {node}'s last membership report is stamped {reported}, more than 5 minutes ahead of \
          this controller's clock ({now}): the controllers' clocks disagree. Correct the clock of \
-         the controller that is wrong (NTP), restart `torngatd` on the node so that it reports \
-         again, then retry",
+         the controller that is wrong (NTP), then restart `torngatd` on the node so that it \
+         reports again and retry; or retry with `--drop-report-time` (API: `drop_report_time`), \
+         which clears that time (the node is then made a member only once it has reported \
+         again); or wait until this controller's clock is within 5 minutes of {reported}",
         reported = cleared::rfc3339(*reported),
         now = cleared::rfc3339(*now)
     )]

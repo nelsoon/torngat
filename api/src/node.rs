@@ -319,6 +319,14 @@ pub struct ForceRemoveRole {
     pub member: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number: Option<u64>,
+    /// Clear the node's stored report time (`status.membership_time`) before the wait is ended
+    /// (`--drop-report-time`; #240, owner's decision Q140 c): for a node whose report was stamped
+    /// by a leader with a clock far ahead, which the controller otherwise refuses to end until it
+    /// reports again. The node is then made a member only once it has reported again. Absent:
+    /// false, and not written, so the body is the same as before for an earlier server (which
+    /// refuses the field, as any unknown one).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_report_time: bool,
 }
 
 impl ForceRemoveRole {
@@ -349,6 +357,14 @@ impl ForceRemoveRole {
 #[serde(deny_unknown_fields)]
 pub struct ForgetMember {
     pub member: u64,
+    /// Clear the node's stored report time (`status.membership_time`) before the wait is ended
+    /// (`--drop-report-time`; #240, owner's decision Q140 c): for a node whose report was stamped
+    /// by a leader with a clock far ahead, which the controller otherwise refuses to end until it
+    /// reports again. The node is then made a member only once it has reported again. Absent:
+    /// false, and not written, so the body is the same as before for an earlier server (which
+    /// refuses the field, as any unknown one).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_report_time: bool,
 }
 
 impl ForgetMember {
@@ -2304,12 +2320,37 @@ mod tests {
         // Forget: one member id, above 0.
         let forget = |v: serde_json::Value| serde_json::from_value::<ForgetMember>(v);
         let f = forget(serde_json::json!({"member": 5})).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(f, ForgetMember { member: 5 });
+        assert_eq!(
+            f,
+            ForgetMember {
+                member: 5,
+                drop_report_time: false
+            }
+        );
         assert!(f.validate().is_ok());
         let zero = forget(serde_json::json!({"member": 0})).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(zero.validate().is_err());
         assert!(forget(serde_json::json!({})).is_err());
         assert!(forget(serde_json::json!({"member": 5, "members": [5]})).is_err());
+        // Q140 c: `drop_report_time`, false when absent and then not written (the body an earlier
+        // server reads), true when given.
+        assert_eq!(
+            serde_json::to_string(&f).unwrap_or_default(),
+            r#"{"member":5}"#
+        );
+        let drop = forget(serde_json::json!({"member": 5, "drop_report_time": true}))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(drop.drop_report_time);
+        assert_eq!(
+            serde_json::to_string(&drop).unwrap_or_default(),
+            r#"{"member":5,"drop_report_time":true}"#
+        );
+        let force_drop = force(serde_json::json!({
+            "role": "controller", "member": 4, "drop_report_time": true
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(force_drop.drop_report_time && force_drop.validate().is_ok());
+        assert!(!ok.drop_report_time);
     }
 
     /// What a node reports of a member, as a `node_reports` token: none, a later release's part,

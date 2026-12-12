@@ -225,6 +225,50 @@ pub fn after_report(now: OffsetDateTime, reported: Option<OffsetDateTime>) -> Of
     }
 }
 
+/// Node `node`'s record: the key of `torngat_controller::keys::node`, which depends on this crate
+/// (tied by `report_time_reads_the_node_record_register_writes`, `crates/controller/tests`).
+fn node_key(node: &Name) -> Result<Key, KeyError> {
+    Key::new("platform", ["nodes", node.as_str()])
+}
+
+/// Clears node `node`'s stored report time (`status.membership_time`) by compare-and-swap, its
+/// update time set to `now`; the rest of the record is kept as it is. Nothing to do without a
+/// record or a time. A record that does not decode is refused, and nothing is written over it.
+async fn clear_report_time(
+    store: &Store,
+    node: &Name,
+    now: OffsetDateTime,
+) -> Result<(), MemberError> {
+    let key = node_key(node)?;
+    let unreadable = |_| bad_form("node record", key.as_str())(FormatError);
+    for _ in 0..ATTEMPTS {
+        let Some(v) = store.get(&key).await? else {
+            return Ok(());
+        };
+        let mut record: serde_json::Value = serde_json::from_slice(&v.value).map_err(unreadable)?;
+        let Some(status) = record.get_mut("status").and_then(|s| s.as_object_mut()) else {
+            return Ok(());
+        };
+        if status.remove("membership_time").is_none() {
+            return Ok(());
+        }
+        if let Some(meta) = record.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+            meta.insert("update_time".into(), rfc3339(now).into());
+        }
+        let value = serde_json::to_vec(&record).map_err(unreadable)?;
+        match store
+            .put(key.clone(), value, Precondition::Revision(v.revision))
+            .await
+        {
+            Ok(_) => return Ok(()),
+            // Written meanwhile (a registration): read again.
+            Err(StoreError::PreconditionFailed { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(MemberError::Contended)
+}
+
 /// When node `node`'s membership report was stored (`status.membership_time`), read from its node
 /// record: `None` when the record is absent, has no such time, or does not decode (the gate does
 /// not admit a node whose record does not decode). A store error is an error.
@@ -243,9 +287,7 @@ pub async fn report_time(
         #[serde(default)]
         status: Status,
     }
-    // The key of `torngat_controller::keys::node`, which depends on this crate.
-    let key = Key::new("platform", ["nodes", node.as_str()])?;
-    Ok(store.get(&key).await?.and_then(|v| {
+    Ok(store.get(&node_key(node)?).await?.and_then(|v| {
         serde_json::from_slice::<NodeRecord>(&v.value)
             .ok()
             .and_then(|n| n.status.membership_time)
@@ -272,8 +314,7 @@ pub async fn report_time(
 /// node can be made while that one has no mark ([`crate::create`]). The mark's time is `now`, or
 /// just after the node's report if the clock is behind it ([`after_report`]); refused
 /// ([`MemberError::ReportAhead`]) while that report is stamped more than [`REPORT_AHEAD_LIMIT`]
-/// ahead of `now`. Returns the record
-/// and the mark written.
+/// ahead of `now`. Returns the record and the mark written.
 pub async fn end_wait(
     store: &Store,
     node: &Name,
@@ -283,6 +324,53 @@ pub async fn end_wait(
     by: Option<AdminFingerprint>,
     now: OffsetDateTime,
 ) -> Result<(crate::Record, Mark), MemberError> {
+    let ending = Ending {
+        how,
+        kind,
+        by,
+        now,
+        drop_report_time: false,
+    };
+    end_wait_as(store, node, id, ending).await
+}
+
+/// An administrator's end of a wait, as [`end_wait_as`] takes it: [`end_wait`]'s arguments, and
+/// whether to clear the node's stored report time first.
+#[derive(Debug, Clone)]
+pub struct Ending {
+    pub how: How,
+    pub kind: Option<MemberKind>,
+    pub by: Option<AdminFingerprint>,
+    pub now: OffsetDateTime,
+    /// Clear the node's stored report time (`status.membership_time`) before the mark is written
+    /// (owner's decision Q140 c: `--drop-report-time`): the way out of
+    /// [`MemberError::ReportAhead`] for a node that cannot report again (one that is off, whose
+    /// time a leader with a clock far ahead stamped). The mark is then dated `now`, and the member
+    /// gate refuses the node until it reports again (a report without a time is not believed
+    /// after such a mark).
+    pub drop_report_time: bool,
+}
+
+/// [`end_wait`], with [`Ending::drop_report_time`]. The time is cleared after every refusal of
+/// [`end_wait`] but the one of a report stamped far ahead, and before the mark is written: while
+/// it is cleared and the record has no mark, the gate's first half refuses the node; once the
+/// mark is written, the report has no time and the second half refuses it. The other order would
+/// leave a moment in which the far-ahead report reads as later than the mark, and is believed. A
+/// registration between the clear and the mark stamps the report anew, which is read again: a
+/// live report from about the time of the act counts as after it, as in [`after_report`].
+pub async fn end_wait_as(
+    store: &Store,
+    node: &Name,
+    id: NodeId,
+    ending: Ending,
+) -> Result<(crate::Record, Mark), MemberError> {
+    let Ending {
+        how,
+        kind,
+        by,
+        now,
+        drop_report_time,
+    } = ending;
     if !how.by_administrator() {
         return Err(bad_form(WHAT, mark_key(id)?.as_str())(FormatError));
     }
@@ -330,7 +418,11 @@ pub async fn end_wait(
         });
     }
     let record = record.clone();
-    let reported = report_time(store, node).await?;
+    let mut reported = report_time(store, node).await?;
+    if drop_report_time && reported.is_some() {
+        clear_report_time(store, node, now).await?;
+        reported = report_time(store, node).await?;
+    }
     if let Some(r) = reported.filter(|r| *r > now.saturating_add(REPORT_AHEAD_LIMIT)) {
         return Err(MemberError::ReportAhead {
             node: node.clone(),

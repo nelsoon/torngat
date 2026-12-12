@@ -4835,7 +4835,8 @@ async fn after_a_force_only_a_report_stored_later_is_believed() {
 
 /// Force and forget answer `FAILED_PRECONDITION`, writing nothing, while the node's last report is
 /// stamped more than 5 minutes ahead of the controller's clock (owner's decision Q127 b), naming
-/// the clocks; once the report is stamped right, they go through.
+/// the clocks and `drop_report_time`. With `drop_report_time` (Q140 c) the wait ends, the time is
+/// cleared, and the node is refused a member role until it reports again, then given it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn force_and_forget_refuse_a_report_stamped_far_ahead() {
     let e = env().await;
@@ -4866,15 +4867,39 @@ async fn force_and_forget_refuse_a_report_stamped_far_ahead() {
     }
     let m = torngat_members::read(&e.store).await.unwrap();
     assert_eq!(m.cleared(gone).unwrap(), None, "nothing written");
-    reports(&e, "n1", Some(json!({}))).await;
+    refused(
+        call(
+            &e.app,
+            "POST",
+            "/v1/platform/members/n1:forget",
+            Some(json!({"member": gone})),
+            true,
+        )
+        .await,
+        "FAILED_PRECONDITION",
+        "`drop_report_time`",
+    );
     let (s, v) = call(
         &e.app,
         "POST",
         "/v1/platform/members/n1:forget",
-        Some(json!({"member": gone})),
+        Some(json!({"member": gone, "drop_report_time": true})),
         true,
     )
     .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, node) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert!(node["status"].get("membership_time").is_none(), "{node}");
+    let back = json!({"roles": ["compute", "standby-controller"]});
+    refused(
+        set_spec(&e, "n1", back.clone()).await,
+        "FAILED_PRECONDITION",
+        "was stored without a time",
+    );
+    assert_eq!(record_of(&e.store, "n1").await, None);
+    // Its next registration.
+    reports(&e, "n1", Some(json!({}))).await;
+    let (s, v) = set_spec(&e, "n1", back).await;
     assert_eq!(s, StatusCode::OK, "{v}");
 }
 
