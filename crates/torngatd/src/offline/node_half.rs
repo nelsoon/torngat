@@ -485,7 +485,7 @@ pub(crate) struct InitArgs {
     pub tpm_device: String,
     pub tpm_ca: Vec<PathBuf>,
     pub roles: Vec<crate::NodeRole>,
-    pub peer_address: Option<std::net::SocketAddr>,
+    pub peer_address: std::net::SocketAddr,
     /// The boot event log ([`torngat_agent::BOOT_EVENT_LOG`] on a node).
     pub boot_log: PathBuf,
 }
@@ -562,14 +562,7 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
     println!("Cluster created; this node is {name}.");
     println!("  CA:          {ca}");
     println!("  Node key:    {key_cfg}");
-    match a.peer_address {
-        Some(at) => println!("  Peer address: {at} (member 1 of the store)"),
-        None => println!(
-            "  Peer address: none (member 1 of the store): no other controller or standby \
-             controller can be added until it is set, once: torngat node set-roles {name} <its \
-             roles> --peer-address <ip>"
-        ),
-    }
+    println!("  Peer address: {} (member 1 of the store)", a.peer_address);
     println!(
         "  Roles:       {}",
         a.roles

@@ -760,7 +760,7 @@ async fn a_restore_makes_the_restored_node_a_new_member_and_ends_the_others() {
         (MemberKind::Controller, MemberState::Voter, &key, at(10))
     );
     assert_eq!(first.address, new("c1").address, "its address is kept");
-    assert_eq!(restored.address, first.address);
+    assert_eq!(Some(restored.address), first.address);
     assert_eq!(m.first().unwrap(), Some(id), "named the first controller");
     assert_eq!(m.counter().unwrap().0, id + 1);
     // Its old record, member 1, is ended.
@@ -994,7 +994,7 @@ async fn a_restore_takes_the_peer_address_given() {
     )
     .await
     .unwrap();
-    assert_eq!(got.address, Some(given));
+    assert_eq!(got.address, given);
     let m = read(&s).await.unwrap();
     assert_eq!(
         m.current(&name("c1")).unwrap().unwrap().2.address,
@@ -1023,20 +1023,61 @@ async fn a_restore_takes_the_peer_address_given() {
     s.shutdown().await.unwrap();
 }
 
-/// A member's address is set while it is `adding`, and once on a controller that has none; in
-/// any other state, or a second time on that controller, it is refused and the record is as it
-/// was; an address other members cannot reach is refused.
+/// A restore that would make the restored controller's record without a peer address (none given,
+/// and none in the backup: one without records, or whose record of the node has none) is refused
+/// before anything is written (Q159): no member could join a controller without one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_address_changes_only_while_adding_or_once_on_a_controller_without_one() {
+async fn a_restore_without_a_peer_address_is_refused() {
+    let restore_none = |s: Store| async move {
+        let before = raft_values(&s).await;
+        let r = restore(
+            &s,
+            &name("c1"),
+            &"ef".repeat(32),
+            &"9a".repeat(32),
+            None,
+            &BTreeSet::new(),
+            at(10),
+        )
+        .await;
+        assert!(
+            matches!(&r, Err(e) if e.to_string().contains("--peer-address")),
+            "{:?}",
+            r.as_ref().map(|r| r.id)
+        );
+        assert_eq!(raft_values(&s).await, before, "nothing written");
+        s.shutdown().await.unwrap();
+    };
+    // A backup without records.
+    let dir = TempDir::new().unwrap();
+    restore_none(empty(dir.path()).await).await;
+    // A backup whose record of the node has no address (made by an earlier release).
+    let dir = TempDir::new().unwrap();
+    let old = empty(dir.path()).await;
+    let mut first = new("c1");
+    first.kind = MemberKind::Controller;
+    first.address = None;
+    init_first(&old, first, at(0)).await.unwrap();
+    let backup = raft_values(&old).await;
+    old.shutdown().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    write_backup(&s, &backup).await;
+    restore_none(s).await;
+}
+
+/// A member's address is set only while it is `adding`; in any other state it is refused and the
+/// record is as it was (member 1 too: `init` gives it one, Q159); an address other members
+/// cannot reach is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_changes_only_while_adding() {
     let a: SocketAddr = "192.0.2.5:7445".parse().unwrap();
     let b: SocketAddr = "192.0.2.6:7445".parse().unwrap();
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
-    let mut first = new("c1");
-    first.address = None;
-    init_first(&s, first, at(0)).await.unwrap();
-    // Member 1 without an address: set once, then fixed.
-    assert_eq!(set_address(&s, FIRST_ID, a).await.unwrap().address, Some(a));
+    init_first(&s, new("c1"), at(0)).await.unwrap();
+    // Member 1, a voter: fixed.
+    let before = s.get(&record_key(FIRST_ID).unwrap()).await.unwrap();
     assert!(matches!(
         set_address(&s, FIRST_ID, b).await,
         Err(MemberError::AddressFixed {
@@ -1044,6 +1085,7 @@ async fn an_address_changes_only_while_adding_or_once_on_a_controller_without_on
             ..
         })
     ));
+    assert_eq!(s.get(&record_key(FIRST_ID).unwrap()).await.unwrap(), before);
     // A member adding: corrected, again and again; once removing, fixed.
     let id = create(&s, &new("n2"), at(1)).await.unwrap();
     assert_eq!(set_address(&s, id, a).await.unwrap().address, Some(a));
@@ -1064,11 +1106,9 @@ async fn an_address_changes_only_while_adding_or_once_on_a_controller_without_on
         })
     ));
     assert_eq!(s.get(&record_key(id).unwrap()).await.unwrap(), before);
-    // A controller without an address that is not a voter (here being removed) gets none: the
-    // once-fill is member 1's, a voter.
+    // A controller's record past `adding` (here being removed): fixed as well.
     let mut controller = new("c2");
     controller.kind = MemberKind::Controller;
-    controller.address = None;
     let c2 = create(&s, &controller, at(3)).await.unwrap();
     set_state(&s, c2, &[MemberState::Adding], MemberState::Removing, at(4))
         .await
@@ -1084,7 +1124,7 @@ async fn an_address_changes_only_while_adding_or_once_on_a_controller_without_on
 }
 
 /// A backup made before member records existed: the restore makes the counter and member 1, as
-/// `init` does (without a peer address).
+/// `init` does, at the peer address given.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_of_a_backup_without_records_makes_member_1() {
     let dir = TempDir::new().unwrap();
@@ -1094,7 +1134,7 @@ async fn a_restore_of_a_backup_without_records_makes_member_1() {
         &name("c1"),
         &"ef".repeat(32),
         &"9a".repeat(32),
-        None,
+        Some("192.0.2.20:7445".parse().unwrap()),
         &BTreeSet::new(),
         at(1),
     )
@@ -1103,7 +1143,10 @@ async fn a_restore_of_a_backup_without_records_makes_member_1() {
     let m = read(&s).await.unwrap();
     assert_eq!(m.counter().unwrap().0, 2);
     let (id, _, first) = m.current(&name("c1")).unwrap().unwrap();
-    assert_eq!((id, first.address.is_none()), (FIRST_ID, true));
+    assert_eq!(
+        (id, first.address),
+        (FIRST_ID, Some("192.0.2.20:7445".parse().unwrap()))
+    );
     assert_eq!(first.spki_sha256, "ef".repeat(32));
     s.shutdown().await.unwrap();
 }
@@ -1168,7 +1211,7 @@ async fn a_restore_ends_controller_members_that_never_voted() {
         &name("c1"),
         &"ef".repeat(32),
         &"9a".repeat(32),
-        None,
+        Some("192.0.2.20:7445".parse().unwrap()),
         &BTreeSet::new(),
         at(9),
     )
@@ -1441,7 +1484,7 @@ async fn a_restore_takes_any_voters_of_any_node() {
             &restored,
             &"ef".repeat(32),
             &"9a".repeat(32),
-            None,
+            Some("192.0.2.20:7445".parse().unwrap()),
             &BTreeSet::new(),
             at(9),
         )
@@ -2198,7 +2241,7 @@ async fn a_restore_pins_the_restored_controller_and_keeps_the_ended_pins() {
         &name("c1"),
         &"ef".repeat(32),
         &"9a".repeat(32),
-        None,
+        Some("192.0.2.20:7445".parse().unwrap()),
         &BTreeSet::new(),
         at(5),
     )

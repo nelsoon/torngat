@@ -313,7 +313,7 @@ The image boots with the platform installed but idle. On the first node:
 ```sh
 torngat-enroll-secure-boot    # see above; then reboot
 torngat-seal-root             # shows the recovery key
-torngatd init --name n1 --admin-key torngatk1-sha256:...   # creates the cluster; node key in the TPM
+torngatd init --name n1 --peer-address <its address> --admin-key torngatk1-sha256:...   # creates the cluster; node key in the TPM
 systemctl start torngatd
 ```
 

@@ -17,7 +17,8 @@
 //!   its section last (with the leader to take its first data from), then `torngatd` restarts
 //!   (instances run in units of their own and are not touched). From then on `run` opens its store
 //!   on the peer transport and its listener. The leader named is taken once: the section's
-//!   `bootstrap` is removed for good once the store knows a voter, and a member whose section has
+//!   `bootstrap` is removed for good once the store has applied its own addition to the
+//!   membership (not at its first data, Q125 a), and a member whose section has
 //!   none and whose store knows no voter (it lost its store) does not start Raft: it is renewed
 //!   (`torngat member renew`) and joins again under a new Raft id.
 //! - A node told that its membership is removed writes its section away first, then wipes its
@@ -73,7 +74,8 @@ pub(crate) struct MemberConfig {
     /// takes its own from its record).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<SocketAddr>,
-    /// The leader its first data comes from, until its store knows a voter; then removed for good.
+    /// The leader its first data comes from, until its store has applied its own addition; then
+    /// removed for good.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<MemberLeader>,
 }
@@ -394,6 +396,7 @@ pub(crate) fn bootstrap(l: &MemberLeader) -> torngat_peer::Bootstrap {
             kind: torngat_peer::Kind::Controller,
             removed: false,
             learns: false,
+            removing: false,
         },
     }
 }
@@ -408,7 +411,7 @@ pub(crate) async fn listen(
         let _ = s.wait_for(|v| *v).await;
     };
     loop {
-        // The address its record gives (the first controller's once it is set).
+        // The address its record gives.
         let wait = match address() {
             None => Duration::from_secs(1),
             Some(addr) => {
@@ -477,7 +480,7 @@ fn update_section<T>(
 
 /// Removes the bootstrap leader from member `id`'s section, if `node.json` still holds that
 /// membership: from now on the member takes data only from the voters its store knows. The agent
-/// does it when the controller program reports that member's store knows a voter.
+/// does it when the controller program reports that member's store has applied its own addition.
 pub(crate) fn clear_bootstrap(data: &Path, id: NodeId) -> Res<()> {
     update_section(data, |m| {
         let clear = m.id == id && m.bootstrap.is_some();
@@ -601,13 +604,18 @@ pub(crate) struct Standby {
     promotion: Option<tokio::task::JoinHandle<()>>,
     /// Its API ([`crate::standby_api`]).
     api: Option<crate::standby_api::StandbyApi>,
+    /// Whether its listener takes the leader its section names (tests).
+    #[cfg(test)]
+    named: bool,
 }
 
 impl Standby {
     /// Opens member `m`'s store (its cluster uid checked first) with its peer certificate (kept,
     /// or a new one), and serves its listener at its address. Its first data comes only from the
-    /// leader its section names, until its store knows a voter; then the program reports it
-    /// (`voters_known`) and the agent removes the section's leader for good. A store that knows no
+    /// leader its section names, until its store has applied its own addition (Q125 a); then the
+    /// program reports it (`voters_known`) and the agent removes the section's leader for good. A
+    /// store that knows a voter while the section still names the leader keeps taking it until
+    /// then (its first data may stop before the leader's record). A store that knows no
     /// voter while the section names no leader is refused: this member lost its store, and is
     /// renewed (a new Raft id).
     ///
@@ -658,17 +666,24 @@ impl Standby {
             Ok(None) => {}
             Err(e) => tracing::warn!(error = %e, "cannot read the cluster level"),
         }
-        // From the state Raft loaded from the store, not its first metrics (which show no
-        // membership until its core has reported).
-        let knows = torngat_peer::knows_voters(&wired.store).await;
-        let bootstrap = match (knows, &m.bootstrap) {
-            (Ok(true), Some(_)) => {
+        // Both from what the store loaded, not from its first metrics (which show no membership
+        // until its core has reported). The leader named is taken until the store has applied
+        // its own addition (Q125 a), not only until its first data: a store that has applied it
+        // already takes it no more and reports it at once; one that has not keeps it, and the
+        // task below reports it once applied.
+        let loaded = async {
+            let knows = torngat_peer::knows_voters(&wired.store).await?;
+            let added = knows && torngat_peer::applied_own_addition_at_open(&wired.store).await?;
+            Ok::<_, torngat_store::StoreError>((knows, added))
+        };
+        let bootstrap = match (loaded.await, &m.bootstrap) {
+            (Ok((_, true)), Some(_)) => {
                 ctx.reports.voters_known(data, m.id);
                 None
             }
-            (Ok(true), None) => None,
-            (Ok(false), Some(l)) => Some(bootstrap(l)),
-            (Ok(false), None) => {
+            (Ok((_, false)), Some(l)) => Some(bootstrap(l)),
+            (Ok((true, _)), None) => None,
+            (Ok((false, _)), None) => {
                 wired.store.shutdown().await?;
                 return Err(format!(
                     "member {} has no data and no leader to take it from (its store was lost): \
@@ -684,16 +699,23 @@ impl Standby {
             }
         };
         if bootstrap.is_some() {
-            // The latch: once the store knows a voter, the leader named is never taken again.
-            let (store, reports, id, data) =
-                (wired.store.clone(), ctx.reports.clone(), m.id, data.clone());
+            // The latch: once the store has applied its own addition, the leader named is never
+            // taken again, by this replica's listeners (closed here as well, so a later change
+            // that hides the addition from them cannot leave them taking it) and, once reported,
+            // by the next start.
+            let (w, reports, id, data) = (wired.clone(), ctx.reports.clone(), m.id, data.clone());
             tokio::spawn(async move {
-                let first = store
+                let added = w
+                    .store
                     .raft()
                     .wait(None)
-                    .metrics(torngat_peer::wired::has_voters, "first data")
+                    .metrics(
+                        torngat_peer::wired::applied_own_addition,
+                        "own addition applied",
+                    )
                     .await;
-                if first.is_ok() {
+                if added.is_ok() {
+                    w.end_bootstrap();
                     reports.voters_known(&data, id);
                 }
             });
@@ -701,6 +723,8 @@ impl Standby {
         tokio::spawn(renew(issuer, key, cert, until, Some(wired.clone())));
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let w = wired.clone();
+        #[cfg(test)]
+        let named = bootstrap.is_some();
         let listener = tokio::spawn(listen(
             move || w.listener(bootstrap.clone()),
             move || Some(address),
@@ -739,6 +763,8 @@ impl Standby {
             .ok()
         });
         Ok(Self {
+            #[cfg(test)]
+            named,
             wired,
             stop,
             listener,
@@ -1010,8 +1036,8 @@ pub(crate) fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
     let same_cluster = held.is_some_and(|m| m.cluster == i.cluster_uid);
     match (i.action, held.map(|m| m.id)) {
         // Its address was corrected (while `adding`): the listener moves there, but only while the
-        // member has no data yet (its section still names its first leader, which goes once its
-        // store knows a voter); later, a lagging controller could make it flap.
+        // member has not applied its addition yet (its section still names its first leader,
+        // which goes then); later, a lagging controller could make it flap.
         (MemberAction::Join, Some(id)) if id == i.id && same_cluster => {
             // A standby given the role `controller`: its record became a controller's.
             if i.kind == MemberKind::Controller && promote(&ctx.data, id)? {
@@ -2024,12 +2050,70 @@ pub(crate) mod tests {
 
     /// A member with data whose section still names its first leader (#144 step 1, S1-6: the
     /// program never writes `node.json`; before, its start wrote the latch itself and failed when
-    /// it could not): the start reports that its store knows a voter, for the agent to remove the
-    /// leader, and writes nothing in the node's directory (read-only here); its store is shut down
-    /// when it stops (it opens again at once).
+    /// it could not): its store has applied its own addition (Q125 a; its data made it its own
+    /// only voter), so the start, a restart after the addition, decides from what the store
+    /// loaded, before Raft's first metrics: its listener does not take the leader, and it reports
+    /// at once, for the agent to remove the leader; it writes nothing in the node's directory
+    /// (read-only here); its store is shut down when it stops (it opens again at once).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_start_with_data_reports_its_latch_and_writes_no_section() {
         use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, true);
+        let s = torngat_store::Store::open(
+            store_dir(d),
+            2,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        s.initialize(std::collections::BTreeMap::from([(
+            2,
+            torngat_store::Node::default(),
+        )]))
+        .await
+        .unwrap();
+        s.raft()
+            .wait(Some(Duration::from_secs(20)))
+            .metrics(torngat_peer::wired::applied_own_addition, "applied")
+            .await
+            .unwrap();
+        s.shutdown().await.unwrap();
+        let c = ctx(d, &ca);
+        let m = c.cfg.member.clone().unwrap();
+        let before = std::fs::read(d.join("node.json")).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let started = Standby::start(&c.standby, &m).await;
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let standby = started.unwrap();
+        // Decided at the start, from what the store loaded: not taken, reported at once.
+        assert!(
+            !standby.named,
+            "the leader named is taken after the addition"
+        );
+        assert_eq!(c.standby.reports.now().voters_known, Some(2));
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        standby.stop().await.unwrap();
+        let again = torngat_store::Store::open(
+            store_dir(d),
+            2,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        again.shutdown().await.unwrap();
+    }
+
+    /// A member whose store knows a voter but has not applied its own addition (its first data
+    /// stopped before it: here a membership of two voters that its store alone cannot commit)
+    /// keeps its first leader (Q125 a): the start does not report the latch, so neither the agent
+    /// nor the program removes the leader's name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_with_data_short_of_its_addition_keeps_its_first_leader() {
         let data = tempfile::tempdir().unwrap();
         let d = data.path();
         let ca = Arc::new(Ca::generate().unwrap());
@@ -2049,15 +2133,86 @@ pub(crate) mod tests {
         s.shutdown().await.unwrap();
         let c = ctx(d, &ca);
         let m = c.cfg.member.clone().unwrap();
-        let before = std::fs::read(d.join("node.json")).unwrap();
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let started = Standby::start(&c.standby, &m).await;
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let standby = started.unwrap();
-        assert_eq!(c.standby.reports.now().voters_known, Some(2));
-        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        let standby = Standby::start(&c.standby, &m).await.unwrap();
+        assert!(standby.named);
+        assert!(
+            torngat_peer::knows_voters(&standby.wired.store)
+                .await
+                .unwrap()
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(c.standby.reports.now().voters_known, None);
         standby.stop().await.unwrap();
-        let again = torngat_store::Store::open(
+    }
+
+    /// Log id `index` of member 1 leading in term 1.
+    fn log_of_1(index: u64) -> openraft::alias::LogIdOf<torngat_store::TypeConfig> {
+        openraft::alias::LogIdOf::<torngat_store::TypeConfig>::new(
+            openraft::impls::leader_id_adv::LeaderId {
+                term: 1,
+                node_id: 1,
+            },
+            index,
+        )
+    }
+
+    /// A membership entry at `index`: member 1 the voter, `learners` the learners.
+    fn membership_at(
+        index: u64,
+        learners: Vec<NodeId>,
+    ) -> openraft::alias::EntryOf<torngat_store::TypeConfig> {
+        openraft::alias::EntryOf::<torngat_store::TypeConfig> {
+            log_id: log_of_1(index),
+            payload: openraft::EntryPayload::Membership(openraft::alias::MembershipOf::<
+                torngat_store::TypeConfig,
+            >::new_with_defaults(
+                vec![std::collections::BTreeSet::from([1])],
+                learners,
+            )),
+        }
+    }
+
+    /// Appends `entries` after `prev` to `store`, as member 1 leading in term 1 sends them, with
+    /// `commit` the last entry it has committed.
+    async fn append_from_1(
+        store: &torngat_store::Store,
+        prev: Option<u64>,
+        entries: Vec<openraft::alias::EntryOf<torngat_store::TypeConfig>>,
+        commit: Option<u64>,
+    ) {
+        let r = store
+            .raft()
+            .append_entries(openraft::raft::AppendEntriesRequest {
+                vote: openraft::alias::VoteOf::<torngat_store::TypeConfig>::new_committed(1, 1),
+                prev_log_id: prev.map(log_of_1),
+                entries,
+                leader_commit: commit.map(log_of_1),
+            })
+            .await
+            .unwrap();
+        assert!(r.is_ok(), "{r:?}");
+        if let Some(c) = commit {
+            store
+                .raft()
+                .wait(Some(Duration::from_secs(20)))
+                .applied_index_at_least(Some(c), "applied")
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Q132 a, Q137. A member that starts with data whose addition is applied and committed, and
+    /// a later change (its removal) appended but not committed: the effective membership Raft
+    /// loads no longer names it, the committed one does, so the start sees the addition applied
+    /// (`applied_own_addition_at_open` reads both): its listener does not take the leader, and it
+    /// reports at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_sees_its_addition_applied_under_a_later_change_not_committed() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, true);
+        let s = torngat_store::Store::open(
             store_dir(d),
             2,
             torngat_store::default_config(),
@@ -2065,7 +2220,63 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        again.shutdown().await.unwrap();
+        // Its addition (a learner) at 0, committed and applied; its removal at 1, not committed.
+        append_from_1(
+            &s,
+            None,
+            vec![membership_at(0, vec![2]), membership_at(1, vec![])],
+            Some(0),
+        )
+        .await;
+        s.shutdown().await.unwrap();
+        let c = ctx(d, &ca);
+        let m = c.cfg.member.clone().unwrap();
+        let standby = Standby::start(&c.standby, &m).await.unwrap();
+        assert!(
+            !standby.named,
+            "the leader named is taken after the addition"
+        );
+        assert_eq!(c.standby.reports.now().voters_known, Some(2));
+        standby.stop().await.unwrap();
+    }
+
+    /// Q132 a, Q137. A member that starts named (its addition appended, not committed): once its
+    /// leader commits the addition, the program's watcher sees it applied and ends the bootstrap
+    /// rule on the replica's listeners itself (no call reaches them here, so nothing else would).
+    /// The latch is one-way (`bootstrap_ends_for_good_once_its_addition_is_applied` in
+    /// `crates/peer`), so a later change cannot reopen it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_watcher_ends_the_bootstrap_rule_once_the_addition_is_applied() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, true);
+        let s = torngat_store::Store::open(
+            store_dir(d),
+            2,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        append_from_1(&s, None, vec![membership_at(0, vec![2])], None).await;
+        s.shutdown().await.unwrap();
+        let c = ctx(d, &ca);
+        let m = c.cfg.member.clone().unwrap();
+        let standby = Standby::start(&c.standby, &m).await.unwrap();
+        assert!(standby.named);
+        assert!(!standby.wired.bootstrap_ended());
+        append_from_1(&standby.wired.store, Some(0), vec![], Some(0)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while c.standby.reports.now().voters_known.is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "never reported");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            standby.wired.bootstrap_ended(),
+            "the watcher saw the addition applied and left the rule open"
+        );
+        standby.stop().await.unwrap();
     }
 
     /// A start that fails after its store opened (here: no data and no first leader to take it
