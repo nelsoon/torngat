@@ -123,7 +123,7 @@ fn member(id: NodeId, kind: Kind) -> Member {
         kind,
         removed: false,
         learns: false,
-        joins: false,
+        removing: false,
     }
 }
 
@@ -756,6 +756,40 @@ fn bootstrap_ends_for_good_once_its_addition_is_applied() {
     let ended = crate::auth::BootstrapEnded::default();
     ended.end();
     assert!(ended.ends(false));
+}
+
+/// Q141 a. A pinned key that cannot be read is no pin for the records (no key matches it), and
+/// the bootstrap rule takes it as a record it cannot read; one that can be read is neither.
+#[test]
+fn a_pin_that_cannot_be_read_counts_as_unreadable() {
+    use torngat_api::node::{MemberKind, MemberState};
+    let record = torngat_members::Record {
+        node: torngat_api::Name::new("c1").unwrap(),
+        kind: MemberKind::Controller,
+        state: MemberState::Voter,
+        address: Some("127.0.0.1:7445".parse().unwrap()),
+        spki_sha256: "ab".repeat(32),
+        since: time::OffsetDateTime::UNIX_EPOCH,
+        keys_sent: None,
+    };
+    let rows = |pin: Vec<u8>| {
+        let v = |value| torngat_store::Versioned { revision: 1, value };
+        vec![
+            (
+                torngat_members::record_key(1).unwrap(),
+                v(torngat_members::encode(&record).unwrap()),
+            ),
+            (torngat_members::peerkeys::pin_key(1).unwrap(), v(pin)),
+        ]
+    };
+    let (members, left_out) = crate::stored::members(rows(b"junk".to_vec()));
+    assert_eq!(members[0].spki_sha256, "");
+    assert!(left_out.unreadable);
+    let pin = "cd".repeat(32);
+    let (members, left_out) =
+        crate::stored::members(rows(torngat_members::peerkeys::encode_pin(&pin).unwrap()));
+    assert_eq!(members[0].spki_sha256, pin);
+    assert!(!left_out.unreadable);
 }
 
 /// Q132 a. The addition counts as applied when the effective or the committed membership names

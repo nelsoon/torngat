@@ -396,7 +396,7 @@ pub(crate) fn bootstrap(l: &MemberLeader) -> torngat_peer::Bootstrap {
             kind: torngat_peer::Kind::Controller,
             removed: false,
             learns: false,
-            joins: false,
+            removing: false,
         },
     }
 }
@@ -2242,9 +2242,9 @@ pub(crate) mod tests {
 
     /// Q132 a, Q137. A member that starts named (its addition appended, not committed): once its
     /// leader commits the addition, the program's watcher sees it applied and ends the bootstrap
-    /// rule on the replica's listeners itself (no call reaches them here, so nothing else would),
-    /// and a later change applied (its removal), which hides the addition from the metrics, does
-    /// not reopen it.
+    /// rule on the replica's listeners itself (no call reaches them here, so nothing else would).
+    /// The latch is one-way (`bootstrap_ends_for_good_once_its_addition_is_applied` in
+    /// `crates/peer`), so a later change cannot reopen it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_watcher_ends_the_bootstrap_rule_once_the_addition_is_applied() {
         let data = tempfile::tempdir().unwrap();
@@ -2275,17 +2275,6 @@ pub(crate) mod tests {
         assert!(
             standby.wired.bootstrap_ended(),
             "the watcher saw the addition applied and left the rule open"
-        );
-        append_from_1(
-            &standby.wired.store,
-            Some(0),
-            vec![membership_at(1, vec![])],
-            Some(1),
-        )
-        .await;
-        assert!(
-            standby.wired.bootstrap_ended(),
-            "reopened by a later change"
         );
         standby.stop().await.unwrap();
     }

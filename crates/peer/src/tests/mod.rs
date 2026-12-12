@@ -258,7 +258,7 @@ impl Cluster {
             kind,
             removed: false,
             learns: false,
-            joins: false,
+            removing: false,
         };
         self.roster.update(|m| m.push(member.clone()));
         self.creds.insert(id, cred);

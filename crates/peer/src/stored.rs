@@ -53,7 +53,7 @@ use torngat_api::node::{MemberKind, MemberState};
 use torngat_members::recovery::{OldVoterState, RecoveryState};
 use torngat_store::{Store, StoreError};
 
-use crate::members::{Kind, LeftOut, Member, Roster};
+use crate::members::{Kind, LeftOut, Member, Roster, Unaddressed};
 
 /// The member records as this replica applied them, kept up to date by a task, and read again on
 /// a miss ([`Roster::refresh`]).
@@ -501,7 +501,7 @@ fn formers(rows: &torngat_store::Rows) -> bool {
 }
 
 /// What the transport knows of the records in `rows`, and the records it leaves out.
-fn members(rows: torngat_store::Rows) -> (Vec<Member>, LeftOut) {
+pub(crate) fn members(rows: torngat_store::Rows) -> (Vec<Member>, LeftOut) {
     let found = torngat_members::Members::from_rows(rows);
     let mut left_out = LeftOut::default();
     for id in found.unreadable() {
@@ -514,24 +514,38 @@ fn members(rows: torngat_store::Rows) -> (Vec<Member>, LeftOut) {
     let members = found
         .records()
         .filter_map(|(id, r)| {
-            if r.address.is_none() {
-                left_out.nodes.push(r.node.clone());
+            let spki_sha256 = found.pin(id).unwrap_or_default().to_owned();
+            // A pin that does not decode reads as none for the records (no key matches it); the
+            // bootstrap rule takes it as a record it cannot read.
+            if found.pinned(id).is_err() {
+                left_out.unreadable = true;
             }
+            let (removed, removing) = (
+                r.state == MemberState::Removed,
+                r.state == MemberState::Removing,
+            );
+            let Some(address) = r.address else {
+                left_out.unaddressed.push(Unaddressed {
+                    id,
+                    node: r.node.clone(),
+                    spki_sha256,
+                    removed,
+                    removing,
+                });
+                return None;
+            };
             Some(Member {
                 id,
                 node: r.node.clone(),
-                address: r.address?,
-                spki_sha256: found.pin(id).unwrap_or_default().to_owned(),
+                address,
+                spki_sha256,
                 kind: match r.kind {
                     MemberKind::Controller => Kind::Controller,
                     MemberKind::NonVoting => Kind::Standby,
                 },
-                removed: r.state == MemberState::Removed,
+                removed,
                 learns: matches!(r.state, MemberState::Learner | MemberState::Ready),
-                joins: matches!(
-                    r.state,
-                    MemberState::Adding | MemberState::Learner | MemberState::Ready
-                ),
+                removing,
             })
         })
         .collect();

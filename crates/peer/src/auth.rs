@@ -24,12 +24,12 @@
 //!    replica has applied its own addition to the membership (Q125 a), the leader its promotion
 //!    named ([`Bootstrap`]: its id, node and pinned key) may make an append or a snapshot, and no
 //!    other call: while it knows no voter, it is the only caller taken; once it knows one, the
-//!    named leader is taken by that rule only when this replica holds no record of its node at
-//!    all (none removed, none left out of the roster), or its own record (the id it was named
-//!    with) has no pin yet, or is pinned with the key it was named with, on its way in (`adding`,
-//!    `learner` or `ready`, a controller's) and not a voter in this replica's membership yet
-//!    (its first data stopped before them; Q128 a, Q132 a); never by a key pinned for one of its
-//!    node's removed records; every other caller as above;
+//!    named leader is judged by its own id (Q141 a; its first data can stop anywhere in the
+//!    history of its records): taken by that rule when no record here is unreadable and its node
+//!    has none of a higher id, and either this replica holds no record of that id, or that record
+//!    (left out for want of an address or not, of any kind) is neither `removed` nor `removing`
+//!    and has no pin yet, or the pin it was named with while that id is not a voter here; never
+//!    by a key pinned for one of its node's removed records; every other caller as above;
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
 //!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
 //! 7. a unary call's request arrives whole within [`crate::Limits::request_timeout`].
@@ -60,7 +60,7 @@ use torngat_proto::peer::v1::Envelope;
 use torngat_store::{ClusterUid, NodeId, Store};
 
 use crate::listen::Stats;
-use crate::members::{Kind, Member, Records, Roster};
+use crate::members::{Kind, LeftOut, Member, Records, Roster};
 use crate::{Limits, LogLimit, Protocol, ProtocolGap, Who, accepts};
 
 /// This replica's clock, for certificates' validity.
@@ -255,10 +255,51 @@ impl std::fmt::Debug for Authority {
 struct View {
     /// The caller's standing (none when no id was asked for).
     standing: Standing,
+    /// The named leader's own id is a voter here.
+    leader_votes: bool,
     /// This replica knows a voter: it has had its first data.
     knows_voters: bool,
     /// It has applied its own addition ([`crate::wired::applied_own_addition`]).
     added: bool,
+}
+
+/// Whether the bootstrap rule takes the named leader `b`, once this replica knows voters, judged by
+/// its own id (Q141 a). Never when a record here cannot be read (whose it is cannot be told,
+/// Q136 a), nor when its node has a record of a higher id here (a later membership: ids only go
+/// up). Otherwise: with no record of id `b.id` here (every record of its node is then an earlier
+/// membership's); or with its own record (one left out for want of an address included), while
+/// that record, of any kind, is not `removed` nor `removing` and has no pin yet, or has the pin
+/// it was named with while `b.id` is not a voter here (`voter_here`). Each batch of its first
+/// data can stop anywhere in the history of its records: a standby made a controller under the
+/// same id, a node that was a member before, a first controller recorded without an address.
+fn takes_named(b: &Member, records: &[Member], left_out: &LeftOut, voter_here: bool) -> bool {
+    let later = records
+        .iter()
+        .map(|m| (m.id, &m.node))
+        .chain(left_out.unaddressed.iter().map(|u| (u.id, &u.node)))
+        .any(|(id, node)| node == &b.node && id > b.id);
+    if left_out.unreadable || later {
+        return false;
+    }
+    let own = records
+        .by_id(b.id)
+        .map(|m| (&m.node, m.spki_sha256.as_str(), m.removed, m.removing))
+        .or_else(|| {
+            left_out
+                .unaddressed
+                .iter()
+                .find(|u| u.id == b.id)
+                .map(|u| (&u.node, u.spki_sha256.as_str(), u.removed, u.removing))
+        });
+    // Not pinned yet, the records cannot take it, a voter here or not (a first controller is one
+    // from the first entry, its pin a later entry than its record); pinned with the named key, the
+    // records take it once it votes here, with every call a voter makes.
+    own.is_none_or(|(node, pin, removed, removing)| {
+        node == &b.node
+            && !removed
+            && !removing
+            && (pin.is_empty() || (!voter_here && torngat_pki::digest_eq(pin, &b.spki_sha256)))
+    })
 }
 
 /// A member's place in this replica's Raft membership (the effective one: what Raft itself acts
@@ -363,24 +404,24 @@ impl Authority {
         &self.store
     }
 
-    /// `id`'s standing in Raft's membership on this replica, whether this replica knows any
-    /// voter and whether it has applied its own addition; `None` once Raft has stopped here.
-    fn view(&self, id: Option<NodeId>) -> Option<View> {
+    /// `id`'s standing in Raft's membership on this replica, whether `leader` is a voter there,
+    /// whether this replica knows any voter and whether it has applied its own addition; `None`
+    /// once Raft has stopped here.
+    fn view(&self, id: Option<NodeId>, leader: Option<NodeId>) -> Option<View> {
         let m = self.store.raft().metrics();
         let m = m.borrow_watched();
         m.running_state.as_ref().ok()?;
         let config = m.membership_config.membership();
         let configs = config.get_joint_config();
         let knows_voters = configs.iter().any(|c| !c.is_empty());
-        let standing = id.map_or(Standing::default(), |id| {
-            let voter = configs.iter().any(|c| c.contains(&id));
-            Standing {
-                voter,
-                learner: !voter && config.get_node(&id).is_some(),
-            }
+        let voter = |id: &NodeId| configs.iter().any(|c| c.contains(id));
+        let standing = id.map_or(Standing::default(), |id| Standing {
+            voter: voter(&id),
+            learner: !voter(&id) && config.get_node(&id).is_some(),
         });
         Some(View {
             standing,
+            leader_votes: leader.is_some_and(|l| voter(&l)),
             knows_voters,
             added: crate::wired::applied_own_addition(&m),
         })
@@ -414,7 +455,7 @@ impl Authority {
         {
             return true;
         }
-        let Some(view) = self.view(None) else {
+        let Some(view) = self.view(None, None) else {
             return false;
         };
         if view.knows_voters {
@@ -434,7 +475,7 @@ impl Authority {
         who: &mut Who,
     ) -> Result<Caller, Refusal> {
         match self.admit_as(certs, call, who) {
-            Err(Refusal::NotMember) if self.view(None).is_some_and(|v| v.knows_voters) => {
+            Err(Refusal::NotMember) if self.view(None, None).is_some_and(|v| v.knows_voters) => {
                 self.roster.refresh().await;
                 *who = Who::Unknown;
                 self.admit_as(certs, call, who)
@@ -479,59 +520,51 @@ impl Authority {
         if let Some(m) = record {
             *who = Who::Member(m.id);
         }
+        // One reading of Raft's membership: the record's standing (none without a record, where
+        // only the bootstrap leader can be taken), whether the leader named on this node is a
+        // voter, whether any voter is known and whether this replica has applied its own addition.
+        let named_here = self
+            .bootstrap
+            .as_ref()
+            .map(|b| &b.leader)
+            .filter(|b| b.node == node);
+        let view = self
+            .view(record.map(|m| m.id), named_here.map(|b| b.id))
+            .ok_or(Refusal::Unavailable)?;
+        // The bootstrap rule: every caller while no voter is known; once one is, only the named
+        // leader, judged by its own id (Q141 a: its first data stops at any batch, whatever the
+        // records of its node said then), its key checked against the pin it was named with.
+        let rule = self.bootstrapping(view.added).filter(|b| {
+            !view.knows_voters
+                || (b.node == node && takes_named(b, &records, &left_out, view.leader_votes))
+        });
+        // Judged by the rule: the named leader, once a voter is known (before, its record if it
+        // has one). Decided before its node's records, so that a removed record of its node (an
+        // earlier membership) does not refuse it.
+        let named = rule.filter(|b| b.node == node && (view.knows_voters || record.is_none()));
         // Refused as removed only for a key pinned for one of the node's removed records: a removal
         // of the caller's own key, which no later record undoes, so that its replica may keep it
         // for good (#144 step 1, S1-6b, B1). A leader whose records lag (they hold the node's
         // earlier, removed record, not yet the one the caller is a member under) refuses another
         // key as another key.
-        if record.is_some_and(|m| m.removed) {
+        if named.is_none() && record.is_some_and(|m| m.removed) {
             return Err(if records.removed_with_key(&node, &spki) {
                 Refusal::Removed
             } else {
                 Refusal::KeyChanged
             });
         }
-        // One reading of Raft's membership: the record's standing (none without a record, where
-        // only the bootstrap leader can be taken), whether any voter is known and whether this
-        // replica has applied its own addition.
-        let view = self
-            .view(record.map(|m| m.id))
-            .ok_or(Refusal::Unavailable)?;
-        // The bootstrap rule: every caller while no voter is known; once one is, only the named
-        // leader (its first data stopped before its record, pin or promotion: Q125 a, Q128 a,
-        // Q132 a), its key checked against the pin it was named with. Any other record of its
-        // node goes by the records: a renewal's (another id or another pin), one leaving
-        // (`removing`), two current ones, one left out of the roster.
-        let rule = self.bootstrapping(view.added).filter(|b| {
-            !view.knows_voters
-                || (b.node == node
-                    && match record {
-                        // No record of its node at all here.
-                        None => !records.names(&node) && !left_out.may_name(&node),
-                        // Its own record: not pinned yet, or pinned with the key it was named
-                        // with, on its way in and not a voter here yet.
-                        Some(m) => {
-                            m.id == b.id
-                                && (m.spki_sha256.is_empty()
-                                    || (m.joins
-                                        && m.kind == Kind::Controller
-                                        && !view.standing.voter
-                                        && torngat_pki::digest_eq(&m.spki_sha256, &b.spki_sha256)))
-                        }
-                    })
-        });
-        let member = match (record, rule) {
-            (Some(m), _) if !view.knows_voters => m,
+        let member = match (named, record) {
             // A key pinned for one of the node's removed records is never taken by the rule: a
             // superseded key.
-            (_, Some(b)) if b.node == node => {
+            (Some(b), _) => {
                 if records.removed_with_key(&node, &spki) {
                     return Err(Refusal::Removed);
                 }
                 b
             }
-            (Some(m), _) => m,
-            (None, _) => return Err(Refusal::NotMember),
+            (None, Some(m)) => m,
+            (None, None) => return Err(Refusal::NotMember),
         };
         if !torngat_pki::digest_eq(&spki, &member.spki_sha256) {
             // The key of an earlier membership of this node, which ended (a renewal made it a

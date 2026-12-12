@@ -119,7 +119,8 @@ impl Wired {
     }
 
     /// Whether the bootstrap rule has ended for good on this replica's listeners (read only: it
-    /// ends nothing).
+    /// ends nothing). For the program's tests.
+    #[doc(hidden)]
     pub fn bootstrap_ended(&self) -> bool {
         self.latch.ends(false)
     }

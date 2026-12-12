@@ -94,7 +94,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub use auth::{Authority, Bootstrap, Clock, Refusal};
-pub use members::{Kind, LeftOut, Member, Roster, StaticRoster};
+pub use members::{Kind, LeftOut, Member, Roster, StaticRoster, Unaddressed};
 pub use stored::{StoredRoster, stored_level};
 pub use wired::{Wired, applied_own_addition_at_open, knows_voters};
 

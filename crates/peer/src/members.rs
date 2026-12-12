@@ -43,10 +43,9 @@ pub struct Member {
     /// (#144 8c, Q69 b: a member asks the leader for its API certificate only once its own record
     /// says so, as the leader issues one only then).
     pub learns: bool,
-    /// Its record is `adding`, `learner` or `ready`: a member on its way in (what the bootstrap
-    /// rule takes a named leader by while it is not a voter here yet, Q132 a; one `removing` is
-    /// on its way out).
-    pub joins: bool,
+    /// Its record is `removing`: on its way out (the bootstrap rule never takes a named leader
+    /// by such a record, Q141 a).
+    pub removing: bool,
 }
 
 /// This replica's records of the members, removed ones included.
@@ -84,22 +83,28 @@ pub trait Roster: Send + Sync + std::fmt::Debug + 'static {
     }
 }
 
-/// The records a roster leaves out of its members (none of them is ever taken): a record without
-/// an address, removed or not, and a record that cannot be read. What the bootstrap rule needs to
-/// tell a node of which this replica holds no record at all.
+/// The records a roster leaves out of its members (none of them is ever taken by the records):
+/// a record without an address, removed or not, and a record or a pin that cannot be read. What
+/// the bootstrap rule needs to judge a named leader by its own id (Q141 a).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LeftOut {
-    /// The nodes of the records left out that could be read.
-    pub nodes: Vec<Name>,
-    /// A record could not be read: whose it is cannot be told.
+    /// The records left out for want of an address.
+    pub unaddressed: Vec<Unaddressed>,
+    /// A record, or a pinned key, could not be read: whose it is, or what it says, cannot be
+    /// told.
     pub unreadable: bool,
 }
 
-impl LeftOut {
-    /// Whether a record left out may be `node`'s (any, when one could not be read).
-    pub fn may_name(&self, node: &Name) -> bool {
-        self.unreadable || self.nodes.contains(node)
-    }
+/// A record left out for want of an address: what the bootstrap rule reads of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unaddressed {
+    pub id: NodeId,
+    pub node: Name,
+    /// As [`Member::spki_sha256`].
+    pub spki_sha256: String,
+    pub removed: bool,
+    /// As [`Member::removing`].
+    pub removing: bool,
 }
 
 /// Lookups in a set of records.
@@ -109,9 +114,6 @@ pub(crate) trait Records {
     fn by_name(&self, node: &Name) -> Option<&Member>;
     /// The record of `id` (removed or not).
     fn by_id(&self, id: NodeId) -> Option<&Member>;
-    /// Whether one of the records, removed or not, is `node`'s (also where [`Records::by_name`]
-    /// names none: two that are not removed).
-    fn names(&self, node: &Name) -> bool;
     /// Whether `spki` is the key pinned for one of `node`'s removed records (an earlier
     /// membership of that node, which a renewal or a removal ended).
     fn removed_with_key(&self, node: &Name, spki: &str) -> bool;
@@ -135,10 +137,6 @@ impl Records for [Member] {
 
     fn by_id(&self, id: NodeId) -> Option<&Member> {
         self.iter().find(|m| m.id == id)
-    }
-
-    fn names(&self, node: &Name) -> bool {
-        self.iter().any(|m| &m.node == node)
     }
 
     fn removed_with_key(&self, node: &Name, spki: &str) -> bool {
