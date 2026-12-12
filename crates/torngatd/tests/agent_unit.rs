@@ -171,10 +171,9 @@ const UNIT_DIRS: [&str; 4] = [
 /// The service units the image ships, by name; links (masks, the `.wants` directories) left out.
 /// Drop-ins are not read: none may change the agent's unit (it has no `.d` directory).
 fn shipped_units() -> Vec<(String, String)> {
-    let image = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../image");
     let mut units = Vec::new();
     for dir in UNIT_DIRS {
-        for entry in std::fs::read_dir(image.join(dir)).unwrap() {
+        for entry in std::fs::read_dir(image_file(dir)).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().into_string().unwrap();
             assert!(
@@ -348,7 +347,9 @@ fn image_file(path: &str) -> std::path::PathBuf {
 /// The base unit or script `name` as the image ships it (`mkosi.extra/usr/lib/DIR/NAME`).
 fn base_file(dir: &str, name: &str) -> String {
     let path = image_file(&format!("mkosi.extra/usr/lib/{dir}/{name}"));
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    std::fs::read_to_string(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+        .unwrap()
 }
 
 /// Every path under `dir`, links not followed.

@@ -454,23 +454,27 @@ fn the_installer_loads_the_profiles_before_it_restarts_the_agent() {
     );
     let mut install = 0;
     let mut then_load = 0;
+    let mut without_load = Vec::new();
     for (i, l) in code.iter().enumerate() {
         if !l.split_whitespace().any(|w| w == "refresh") {
             continue;
         }
         if l.starts_with("if ! refresh || ") && l.ends_with(" || ! load_profile; then") {
             install += 1;
-        } else if l.starts_with("refresh || stuck ") {
-            assert!(
-                code.get(i + 1)
-                    .is_some_and(|n| n.starts_with("load_profile || stuck ")),
-                "the merge is not followed by the profiles' load: {l}"
-            );
+        } else if l.starts_with("refresh || stuck ")
+            && code
+                .get(i + 1)
+                .is_some_and(|n| n.starts_with("load_profile || stuck "))
+        {
             then_load += 1;
         } else {
-            panic!("a merge without a load of the profiles: {l}");
+            without_load.push(*l);
         }
     }
+    assert!(
+        without_load.is_empty(),
+        "merges without a load of the profiles right after: {without_load:?}"
+    );
     assert_eq!((install, then_load), (1, 2), "the three merges");
     let restarts: Vec<&&str> = code
         .iter()
