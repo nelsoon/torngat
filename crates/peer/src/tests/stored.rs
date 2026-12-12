@@ -843,7 +843,9 @@ async fn named_leader_replica(
     )
     .await
     .unwrap();
-    init_voters(&wired.store, voters).await;
+    if !voters.is_empty() {
+        init_voters(&wired.store, voters).await;
+    }
     if applied {
         wired
             .store
@@ -870,8 +872,10 @@ async fn named_leader_replica(
 /// stopped before the leader's record: here a membership of two voters that it alone cannot
 /// commit) still takes the leader it was named, by its pinned key, for an append or a snapshot,
 /// and for nothing else; no other caller is taken by that rule, nor the leader's name with another
-/// key. Once it has applied its addition (here: its own only voter), the bootstrap rule has ended:
-/// the same leader, with no record here, is refused, by the gate and before TLS.
+/// key; with its record here, pinned, it is taken by the records (a read index too). Before any
+/// voter is known, the named leader is the only caller taken. Once the replica has applied its
+/// addition (here: its own only voter), the bootstrap rule has ended: the same leader, with no
+/// record here, is refused, by the gate and before TLS.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() {
     let c = Cluster::new();
@@ -883,10 +887,24 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
     );
     let other_key = Cred::new(&c.ca, "c1", now);
 
+    // No voter known yet: the named leader alone, by its node.
+    let dir = TempDir::new().unwrap();
+    let (wired, b) = named_leader_replica(&c, &dir, &n2, &c1, &[], false).await;
+    let gate = wired.authority(Some(b));
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &c1)), Call::Append).unwrap().id,
+        1
+    );
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &n3)), Call::Append),
+        Err(Refusal::NotMember)
+    );
+    wired.store.shutdown().await.unwrap();
+
     let dir = TempDir::new().unwrap();
     let (wired, b) = named_leader_replica(&c, &dir, &n2, &c1, &[1, 2], false).await;
     assert!(crate::knows_voters(&wired.store).await.unwrap());
-    let gate = wired.authority(Some(b));
+    let gate = wired.authority(Some(b.clone()));
     assert_eq!(
         gate.admit(Some(&certs(&c, &c1)), Call::Append).unwrap().id,
         1
@@ -919,6 +937,20 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
     );
     assert!(gate.admits_source(ip(1)));
     assert!(!gate.admits_source(ip(3)));
+    // Its record here, pinned: taken by the records, not by the rule.
+    let recorded = Authority::new(
+        wired.store.clone(),
+        c.uid,
+        crate::members::StaticRoster::new(vec![b.leader.clone()]),
+    )
+    .with_bootstrap(b);
+    assert_eq!(
+        recorded
+            .admit(Some(&certs(&c, &c1)), Call::ReadIndex)
+            .unwrap()
+            .id,
+        1
+    );
     wired.store.shutdown().await.unwrap();
 
     let dir = TempDir::new().unwrap();
