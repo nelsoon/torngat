@@ -521,11 +521,11 @@ fn a_put_in_an_open_comparison_does_not_raise_the_fence() {
 }
 
 /// A served node follows a moved leader's hint at once only once per 15 s
-/// ([`crate::COMPARE_AGAIN_SPACING`]): a second move within that waits as usual, so a flapping
+/// ([`QUICK_SPACING`]): a second move within that waits as usual, so a flapping
 /// leader cannot make every node dial again at once, again and again (round 3, item 1).
 #[test]
 fn a_move_is_followed_at_once_at_most_once_per_spacing() {
-    let every = crate::COMPARE_AGAIN_SPACING;
+    let every = QUICK_SPACING;
     let t0 = Instant::now();
     let mut last = None;
     assert!(spaced(&mut last, t0, every), "the first move: at once");
@@ -545,34 +545,34 @@ fn a_move_is_followed_at_once_at_most_once_per_spacing() {
 }
 
 /// A node whose sessions end with both a moved leader and a request for a new comparison, twice
-/// in a row, opens the next session at once only once per 15 s
-/// ([`crate::COMPARE_AGAIN_SPACING`]): a spent move does not fall through to the comparison's
-/// turn (#250, PR 7a round-3 review). Whatever the reason, one session at once per spacing.
+/// in a row, opens the next session at once only once per 15 s ([`QUICK_SPACING`]): a spent move
+/// does not fall through to the comparison's turn (#250, PR 7a round-3 review). Whatever the
+/// reason, one session at once per spacing. `asked` is the caller's "moved or compare again".
 #[test]
 fn a_move_with_a_comparison_asked_is_followed_at_once_at_most_once_per_spacing() {
-    let every = crate::COMPARE_AGAIN_SPACING;
+    let every = QUICK_SPACING;
     let t0 = Instant::now();
     let mut quick = QuickWait::default();
-    assert!(quick.at_once(true, true, t0), "the first: at once");
+    // Moved and compare again.
+    assert!(quick.at_once(true, t0), "the first: at once");
+    // Moved and compare again, again.
     assert!(
-        !quick.at_once(true, true, t0 + Duration::from_secs(1)),
+        !quick.at_once(true, t0 + Duration::from_secs(1)),
         "the second within 15 s waits as usual"
     );
-    assert!(!quick.at_once(false, true, t0 + Duration::from_secs(2)));
-    assert!(!quick.at_once(true, false, t0 + every - Duration::from_millis(1)));
-    assert!(
-        quick.at_once(true, true, t0 + every),
-        "15 s on: at once again"
-    );
-    assert!(
-        !quick.at_once(false, false, t0 + every * 3),
-        "neither: as usual"
-    );
+    // Compare again only.
+    assert!(!quick.at_once(true, t0 + Duration::from_secs(2)));
+    // Moved only.
+    assert!(!quick.at_once(true, t0 + every - Duration::from_millis(1)));
+    // Moved and compare again.
+    assert!(quick.at_once(true, t0 + every), "15 s on: at once again");
+    assert!(!quick.at_once(false, t0 + every * 3), "neither: as usual");
 
-    // One reason after the other is still one session at once per spacing.
+    // One reason (moved) after the other (compare again) is still one session at once per
+    // spacing.
     let mut quick = QuickWait::default();
-    assert!(quick.at_once(true, false, t0));
-    assert!(!quick.at_once(false, true, t0 + Duration::from_secs(1)));
+    assert!(quick.at_once(true, t0));
+    assert!(!quick.at_once(true, t0 + Duration::from_secs(1)));
 }
 
 /// The hint of a refused heartbeat is cleared by one that succeeds (the controller serves: the

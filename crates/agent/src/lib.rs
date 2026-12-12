@@ -624,8 +624,8 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     }
     let mut out_of_reach = controllers::OutOfReach::default();
     // The leader that refused the last served session: dialed first in the next round, at once,
-    // at most once per [`COMPARE_AGAIN_SPACING`] (a flapping leader does not make every node
-    // dial again at once, again and again); otherwise after the usual wait.
+    // at most once per [`controllers::QUICK_SPACING`] (a flapping leader does not make every
+    // node dial again at once, again and again); otherwise after the usual wait.
     let mut moved: Option<std::net::SocketAddr> = None;
     // How long the last session lasted after its first comparison.
     let mut held = None;
@@ -639,9 +639,9 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut said_refused: Option<std::time::Instant> = None;
     loop {
         // A moved leader or a new comparison the controller asked for: at once, at most once per
-        // [`COMPARE_AGAIN_SPACING`] for both together; otherwise after the usual wait. A round
-        // refused for the control protocol waits [`backoff::Policy::refused`] more.
-        let wait = if quick.at_once(moved.is_some(), compare_again, std::time::Instant::now()) {
+        // [`controllers::QUICK_SPACING`] for both together; otherwise after the usual wait. A
+        // round refused for the control protocol waits [`backoff::Policy::refused`] more.
+        let wait = if quick.at_once(moved.is_some() || compare_again, std::time::Instant::now()) {
             Duration::ZERO
         } else {
             waits.next(held, backoff::spread_seed())
@@ -1715,10 +1715,6 @@ pub struct Ended {
     /// start again.
     pub roles_changed: bool,
 }
-
-/// Least time between two streams opened at once, because a leader moved or the controller asked
-/// for a new comparison ([`controllers::QuickWait`]); a closer one waits as after any other end.
-pub const COMPARE_AGAIN_SPACING: Duration = Duration::from_secs(15);
 
 /// One connected session: register, heartbeat, open the `Sync` stream and follow it.
 pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: net::Network>(
