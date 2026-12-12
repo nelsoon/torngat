@@ -328,12 +328,17 @@ impl Cluster {
 
     /// What the standby's instruction names as its leader: member 1.
     fn bootstrap(&self) -> Bootstrap {
+        self.bootstrap_by(1)
+    }
+
+    /// An instruction that names member `id` as the leader.
+    fn bootstrap_by(&self, id: NodeId) -> Bootstrap {
         Bootstrap {
             leader: Member {
-                id: 1,
-                node: self.creds[&1].node.clone(),
-                address: self.addresses[&1],
-                spki_sha256: self.creds[&1].spki.clone(),
+                id,
+                node: self.creds[&id].node.clone(),
+                address: self.addresses[&id],
+                spki_sha256: self.creds[&id].spki.clone(),
                 kind: Kind::Controller,
                 removed: false,
                 learns: false,
@@ -584,18 +589,7 @@ async fn a_standby_named_to_a_promoted_leader_takes_the_log_by_appends() {
 
     // The standby `m3`, named to member 2.
     c.member_record_of(&s2, 3, MemberKind::NonVoting).await;
-    let named = Bootstrap {
-        leader: Member {
-            id: 2,
-            node: c.creds[&2].node.clone(),
-            address: c.addresses[&2],
-            spki_sha256: c.creds[&2].spki.clone(),
-            kind: Kind::Controller,
-            removed: false,
-            learns: false,
-        },
-    };
-    let mut standby = c.start(3, Some(named)).await;
+    let mut standby = c.start(3, Some(c.bootstrap_by(2))).await;
     reconcile_until(&s2, 3, MemberState::Ready).await;
     let r = put(&s2, "after").await;
     let followed = standby
