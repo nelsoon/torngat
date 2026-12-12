@@ -2267,9 +2267,9 @@ pub(crate) mod tests {
         assert!(standby.named);
         assert!(!standby.wired.bootstrap_ended());
         append_from_1(&standby.wired.store, Some(0), vec![], Some(0)).await;
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while c.standby.reports.now().voters_known.is_none() {
-            assert!(std::time::Instant::now() < deadline, "never reported");
+            assert!(tokio::time::Instant::now() < deadline, "never reported");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
