@@ -40,7 +40,7 @@
 //! [`MemberState::Removed`] record. A record without a pin, or whose pin cannot be read, is kept
 //! with no key ([`Member::spki_sha256`] empty), which no certificate's key matches: its member is
 //! refused every call as one that presents another key, never as a removed one. A record without an
-//! address (the first member made without one) and a record this version cannot read are left
+//! address (only an earlier release made one, Q159) and a record this version cannot read are left
 //! out: their member is refused everything, as one that has no record, until it has one that can
 //! be used. Left out, an unreadable record cannot make a removed member pass for a current one: the
 //! gate takes a member by its node's record that is not removed, and the record left out is either
@@ -53,7 +53,7 @@ use torngat_api::node::{MemberKind, MemberState};
 use torngat_members::recovery::{OldVoterState, RecoveryState};
 use torngat_store::{Store, StoreError};
 
-use crate::members::{Kind, LeftOut, Member, Roster, Unaddressed};
+use crate::members::{Kind, LeftOut, Member, Roster};
 
 /// The member records as this replica applied them, kept up to date by a task, and read again on
 /// a miss ([`Roster::refresh`]).
@@ -520,23 +520,11 @@ pub(crate) fn members(rows: torngat_store::Rows) -> (Vec<Member>, LeftOut) {
             if found.pinned(id).is_err() {
                 left_out.unreadable = true;
             }
-            let (removed, removing) = (
-                r.state == MemberState::Removed,
-                r.state == MemberState::Removing,
-            );
-            let kind = match r.kind {
-                MemberKind::Controller => Kind::Controller,
-                MemberKind::NonVoting => Kind::Standby,
-            };
+            // No record of this release lacks an address (`init` and `restore` require one,
+            // Q159): one that does is of an earlier release, and the bootstrap rule does not
+            // judge by it.
             let Some(address) = r.address else {
-                left_out.unaddressed.push(Unaddressed {
-                    id,
-                    node: r.node.clone(),
-                    spki_sha256,
-                    removed,
-                    removing,
-                    kind,
-                });
+                left_out.unreadable = true;
                 return None;
             };
             Some(Member {
@@ -544,10 +532,13 @@ pub(crate) fn members(rows: torngat_store::Rows) -> (Vec<Member>, LeftOut) {
                 node: r.node.clone(),
                 address,
                 spki_sha256,
-                kind,
-                removed,
+                kind: match r.kind {
+                    MemberKind::Controller => Kind::Controller,
+                    MemberKind::NonVoting => Kind::Standby,
+                },
+                removed: r.state == MemberState::Removed,
                 learns: matches!(r.state, MemberState::Learner | MemberState::Ready),
-                removing,
+                removing: r.state == MemberState::Removing,
             })
         })
         .collect();

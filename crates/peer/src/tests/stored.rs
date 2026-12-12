@@ -235,23 +235,9 @@ async fn the_gate_takes_its_members_from_the_stored_records() {
     shows(&roster, "the marker", |m| m.by_id(id4 + 2).is_some()).await;
     let members = roster.members().unwrap();
     assert!(members.by_id(id4).is_none() && members.by_id(id4 + 1).is_none());
-    // What it left out, of the same view: the record without an address (its id, node, pin and
-    // state), and that a record could not be read.
+    // What it left out, of the same view: a record that could not be read (or had no address).
     let (_, left_out) = roster.members_with_left_out().unwrap();
-    assert_eq!(
-        *left_out,
-        crate::LeftOut {
-            unaddressed: vec![crate::Unaddressed {
-                id: id4,
-                node: n4.node.clone(),
-                spki_sha256: String::new(),
-                removed: false,
-                removing: false,
-                kind: Kind::Standby,
-            }],
-            unreadable: true
-        }
-    );
+    assert_eq!(*left_out, crate::LeftOut { unreadable: true });
     assert_eq!(
         gate.admit(Some(&certs(&c, &n4)), Call::ReadIndex),
         Err(Refusal::NotMember)
@@ -1031,14 +1017,57 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
             "{call:?}"
         );
     }
-    assert_eq!(
-        standby_record.admit(Some(&certs(&c, &c1)), Call::Vote),
-        Err(Refusal::NotAllowed)
-    );
+    for call in [Call::Vote, Call::PreVote, Call::ReadIndex] {
+        assert_eq!(
+            standby_record.admit(Some(&certs(&c, &c1)), call),
+            Err(Refusal::NotAllowed),
+            "{call:?}"
+        );
+    }
     assert_eq!(
         as_standby(other_key.spki()).admit(Some(&certs(&c, &c1)), Call::Append),
         Err(Refusal::KeyChanged)
     );
+    // Q159 (B1). Its own record a controller's without an address, pinned with the named key, a
+    // voter here: what a standby saw of a first controller made without `--peer-address`, its
+    // first batch ending between the pin and the address. The roster counts the record as one it
+    // cannot read: the rule stops, the records do not hold it, the leader is refused. Nothing
+    // here closes that; `init` and `restore` refusing a controller without an address do
+    // (`init_without_a_peer_address_is_refused`, `a_restore_without_a_peer_address_is_refused`).
+    let unaddressed = torngat_members::Record {
+        node: c1.node.clone(),
+        kind: MemberKind::Controller,
+        state: MemberState::Voter,
+        address: None,
+        spki_sha256: c1.spki(),
+        since: at(0),
+        keys_sent: None,
+    };
+    let v = |value| torngat_store::Versioned { revision: 1, value };
+    let (records, left_out) = crate::stored::members(vec![
+        (
+            torngat_members::record_key(1).unwrap(),
+            v(torngat_members::encode(&unaddressed).unwrap()),
+        ),
+        (
+            torngat_members::peerkeys::pin_key(1).unwrap(),
+            v(torngat_members::peerkeys::encode_pin(&c1.spki()).unwrap()),
+        ),
+    ]);
+    assert!(records.is_empty() && left_out.unreadable);
+    let gate = Authority::new(
+        wired.store.clone(),
+        c.uid,
+        crate::members::StaticRoster::with_left_out(records, left_out),
+    )
+    .with_bootstrap(b.clone());
+    for call in [Call::Append, Call::Snapshot] {
+        assert_eq!(
+            gate.admit(Some(&certs(&c, &c1)), call),
+            Err(Refusal::NotMember),
+            "{call:?}"
+        );
+    }
     wired.store.shutdown().await.unwrap();
 
     // Q128 a. Its record here pinned, but not a voter in this replica's membership (promoted in
@@ -1190,63 +1219,12 @@ async fn the_named_leader_is_taken_until_the_replica_applied_its_own_addition() 
         .admit(Some(&certs(&c, &c1)), Call::Append),
         Err(Refusal::NotMember)
     );
-    // Records left out for want of an address. Its own (a first controller made without one: NB1
-    // case 3), pinned with the named key: taken; `removed`, `removing` or pinned with another key:
-    // not. Its node's under a higher id, or a record that cannot be read: not taken. Another
-    // node's: no bar.
-    let unaddressed =
-        |id, node: &Name, spki_sha256: String, removed, removing| crate::Unaddressed {
-            id,
-            node: node.clone(),
-            spki_sha256,
-            removed,
-            removing,
-            kind: Kind::Controller,
-        };
-    let left = |unaddressed, unreadable| crate::LeftOut {
-        unaddressed,
-        unreadable,
-    };
-    let taken = |l: crate::LeftOut| {
-        gate_of(vec![], l)
-            .admit(Some(&certs(&c, &c1)), Call::Append)
-            .map(|caller| caller.id)
-    };
+    // A record that cannot be read, or has no address: not taken.
     assert_eq!(
-        taken(left(
-            vec![unaddressed(1, &c1.node, c1.spki(), false, false)],
-            false
-        )),
-        Ok(1)
+        gate_of(vec![], crate::LeftOut { unreadable: true })
+            .admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::NotMember)
     );
-    assert_eq!(
-        taken(left(
-            vec![unaddressed(6, &n3.node, c1.spki(), false, false)],
-            false
-        )),
-        Ok(1)
-    );
-    for l in [
-        left(
-            vec![unaddressed(1, &c1.node, c1.spki(), true, false)],
-            false,
-        ),
-        left(
-            vec![unaddressed(1, &c1.node, c1.spki(), false, true)],
-            false,
-        ),
-        left(
-            vec![unaddressed(1, &c1.node, other_key.spki(), false, false)],
-            false,
-        ),
-        left(
-            vec![unaddressed(6, &c1.node, String::new(), false, false)],
-            false,
-        ),
-        left(vec![], true),
-    ] {
-        assert_eq!(taken(l.clone()), Err(Refusal::NotMember), "{l:?}");
-    }
     // Its node renewed since it was named: the old record removed (pinned with the named key),
     // a new one (member 4, not in this replica's membership) pinned with another key. The named
     // key is superseded and refused as removed; the new key is not taken by the rule, only by

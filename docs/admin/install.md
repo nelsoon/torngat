@@ -44,8 +44,8 @@
 
    Store the recovery code that it shows: it opens [backups](backup.md). Keep the `CA: sha256:...` line it prints:
    clients check the cluster against it (`torngat trust`, see [Connect](cli.md#connect)). `--peer-address` is where other controllers
-   will reach this one. It can be left out and set once later, before adding standby controllers (see
-   [Nodes](nodes.md)). The `Boot proof:` line says whether nodes must prove what they booted when they join, and which
+   will reach this one: one of this machine's own addresses, which the other controllers can reach. It is required
+   and cannot be changed later (see [Nodes](nodes.md)). The `Boot proof:` line says whether nodes must prove what they booted when they join, and which
    Secure Boot certificates of this machine's boot it accepts (see [Boot proof](nodes.md#boot-proof)).
 
    On the others, see [nodes](nodes.md). `torngatd` starts by itself at every boot from then on.

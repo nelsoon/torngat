@@ -26,6 +26,19 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A controller's peer address is required (breaking)
+
+- `torngatd init` requires `--peer-address`: the first controller always has a peer address, fixed from then on.
+  Before, it could be left out and set once later through the API; that step is gone (`torngat node set-roles
+  --peer-address` now corrects only a membership that is `adding`).
+- `torngatd restore` is refused, before anything is written, when neither `--peer-address` nor the backup gives the
+  restored controller a peer address (a node that was not a member in the backup, or a backup made before
+  memberships existed). With an address in the backup, it is kept as before.
+- A cluster whose first controller was set up without a peer address by an earlier version is not converted: set it
+  up again, as for any change before the first release.
+- A standby whose membership was made under the previous version and that stays stuck (it does not catch up with
+  the controllers' store) is made a member again with `torngat member renew <node>`.
+
 ## Etags are opaque tokens
 
 - An etag is now a token the API makes (in quotes, for example `"AREREREREREREREREREREREAAAAAAAAABw"`), no longer a

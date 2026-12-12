@@ -396,16 +396,16 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
     {
         removable_voter(st, node, id)?;
     }
-    // A peer address given for a member is a correction of its record: only while it may take
-    // one (`adding`, or once on a controller voter that has none), and not in the update that
-    // takes a member's role away (its record is marked removing by it).
+    // A peer address given for a member is a correction of its record: only while it is
+    // `adding`, and not in the update that takes a member's role away (its record is marked
+    // removing by it).
     if let (Some((id, _, r)), Some(a)) = (current, new.peer_address)
         && Some(a) != r.address
     {
         if !r.address_may_change() {
             return Err(member_err(MemberError::AddressFixed { id, state: r.state }));
         }
-        if wants != Some(r.kind) && r.state != MemberState::Voter {
+        if wants != Some(r.kind) {
             return Err(ApiError::FailedPrecondition(format!(
                 "the peer address of member {id} cannot change in the update that takes its \
                  role away"
@@ -578,7 +578,7 @@ pub(crate) async fn follow_roles(
             && let Some(a) = n.spec.peer_address
             && r.address != Some(a)
             && r.address_may_change()
-            && (wants == Some(r.kind) || r.kind == MemberKind::Controller)
+            && wants == Some(r.kind)
         {
             match torngat_members::set_address(&st.store, id, a).await {
                 Ok(_) => tracing::info!(%node, member = id, address = %a, "member address set"),

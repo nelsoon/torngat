@@ -124,8 +124,17 @@ pub fn halves<'a>(args: &[&'a str]) -> Vec<&'a str> {
     if two {
         all.push("--controller-child");
     }
+    if args.first() == Some(&"init") && !args.contains(&"--peer-address") {
+        all.extend(PEER_ADDRESS);
+    }
     all
 }
+
+/// The peer address `init` is given in tests that name none (`init` requires one, Q159): a
+/// documentation address (RFC 5737), which other members could reach and no test dials. The
+/// first controller's peer listener cannot bind it and tries again every 10 s.
+#[allow(dead_code)]
+pub const PEER_ADDRESS: [&str; 2] = ["--peer-address", "192.0.2.10"];
 
 /// Where `rel`, a path a node's state named before #144 step 1 (S1-6), is now: its identity and
 /// `node.json` in the node's directory `data`, the rest in the controller's ([`ctl`]).

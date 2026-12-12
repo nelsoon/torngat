@@ -9,12 +9,8 @@ instances at once. `--roles controller` (or any comma-separated list of the [rol
 otherwise.
 
 `torngatd init --peer-address <ip>[:<port>]` (port 7445 by default) records where the cluster's other controllers
-will reach this one. Without it, no [standby controller](#standby-controllers) or other controller can be added until
-you set it once, later (`init` says so when it ends):
-
-```sh
-torngat node set-roles n1 controller,compute --peer-address 10.0.0.1   # the first node's roles, kept
-```
+will reach this one, [standby controllers](#standby-controllers) included. It is required, and cannot be changed
+later: give one of this machine's own addresses that the other controllers can reach.
 
 Once set, it cannot change.
 
@@ -554,9 +550,7 @@ Giving the role is refused, and nothing changes, for a node that:
   (loopback, link-local, broadcast, the unspecified address);
 - also has the role `controller`, or is a voter (the first controller: member 1, or a restored controller's new number);
 - is still being removed (`state` `removing`): give the role again once it is removed;
-- is in a cluster made by a version without memberships (no member can be added there);
-- is in a cluster whose first member has no peer address (`torngatd init` without `--peer-address`): set it first
-  (see above).
+- is in a cluster made by a version without memberships (no member can be added there).
 
 A node that is a member (whatever its state but `removed`) cannot be [removed](#remove-a-node): take its role away
 first. A member that is taken away stays `removing` until a later version removes it.

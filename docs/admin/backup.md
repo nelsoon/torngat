@@ -128,8 +128,9 @@ The cluster is then as it was at the backup:
   the backup ends (`removed`), and the restored controller becomes a new member, under a number no member of the
   backup had; it is the store's only voter and the cluster's first controller. It keeps the peer address its node had
   in the backup, unless you give `torngatd restore --peer-address <ip>[:<port>]` (a machine with another address),
-  which also becomes the node's own `spec.peer_address`; restore prints which address it has. A node that had none
-  gets none unless you give one; set it once later otherwise.
+  which also becomes the node's own `spec.peer_address`; restore prints which address it has. When the backup has
+  none for the node (it was not a member then, or the backup was made before memberships existed), `--peer-address`
+  is required: without it the restore is refused before anything is written.
 - Standby controllers of then: you choose which ones the restored cluster keeps, by name, with
   `--keep-standby <node>` (once per standby). A standby removed since the backup was made is then not let back in by
   the restore. Restore prints every standby the backup has, kept or not. Before it writes anything, it refuses a name

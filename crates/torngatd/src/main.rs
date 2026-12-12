@@ -181,11 +181,11 @@ enum Cmd {
         #[arg(long, value_enum, value_delimiter = ',', default_values_t = [NodeRole::Controller, NodeRole::Compute])]
         roles: Vec<NodeRole>,
         /// Where the cluster's other controllers will reach this one (`ip` or `ip:port`, port
-        /// 7445 by default): recorded with this node's membership of the store. Without it, no
-        /// other controller or standby controller can be added until it is set, once, through
-        /// the API (`torngat node set-roles <node> <roles> --peer-address`).
+        /// 7445 by default; one of this machine's own addresses, which other members can reach):
+        /// recorded with this node's membership of the store, and fixed from then on. Required:
+        /// without it no other controller or standby controller could ever be added.
         #[arg(long, value_parser = torngat_api::node::parse_peer_address)]
-        peer_address: Option<SocketAddr>,
+        peer_address: SocketAddr,
         /// Whether nodes must prove at join that they booted with Secure Boot on, through
         /// components accepted by the Secure Boot certificates of this machine's own boot (which
         /// are recorded as the accepted ones). `auto`: required when TPMs are and this machine's
@@ -295,7 +295,9 @@ enum Cmd {
         allow_unsealed_root: bool,
         /// Where the cluster's other controllers will reach this one (`ip` or `ip:port`, port
         /// 7445 by default), when it is not the address the backup holds (a machine with another
-        /// address). Without it, the backup's is kept.
+        /// address). Without it, the backup's is kept; required when the backup has none for
+        /// this node (a backup made before member records, or of a controller without one):
+        /// the restore is then refused before anything is written.
         #[arg(long, value_parser = torngat_api::node::parse_peer_address)]
         peer_address: Option<SocketAddr>,
         /// A standby controller of the backup to keep as a member of the restored cluster

@@ -984,6 +984,7 @@ fn a_restore_in_place_on_a_joined_node_makes_it_the_controller() {
     std::fs::write(&file, r.backup()).unwrap();
     drop(r);
     let key = std::fs::read(b.join("identity/node.key")).unwrap();
+    // n2 has no member record in the backup, so no address to keep: one is given (Q159).
     let args = [
         "restore",
         "--backup",
@@ -991,6 +992,8 @@ fn a_restore_in_place_on_a_joined_node_makes_it_the_controller() {
         "--tpm-device",
         "none",
         "--allow-unsealed-root",
+        "--peer-address",
+        "192.0.2.20",
     ];
     let said = ok(torngatd(&args, &b, &format!("{first}\nyes\n")));
     assert!(
@@ -1474,8 +1477,25 @@ fn a_restore_takes_no_other_node_s_name() {
     let said = ok(torngatd_with(&named("n1"), &c, &format!("{first}\nyes\n")));
     assert!(said.contains("Restored controller n1"), "{said}");
 
+    // n2 has no member record in that backup, so no address to keep: without one given the
+    // restore is refused before anything is written, the node as it was (Q159).
+    let node_json = std::fs::read(b.join("node.json")).unwrap();
+    refused(
+        torngatd_with(
+            &restore_args(&dir.path().join("before-join")),
+            &b,
+            &format!("{first}\nyes\n"),
+        ),
+        "needs a peer address",
+    );
+    assert_eq!(std::fs::read(b.join("node.json")).unwrap(), node_json);
+    assert!(!common::ctl(&b).join("store").exists(), "no store made");
     let o = torngatd_with(
-        &restore_args(&dir.path().join("before-join")),
+        &[
+            restore_args(&dir.path().join("before-join")),
+            vec!["--peer-address".into(), "192.0.2.20".into()],
+        ]
+        .concat(),
         &b,
         &format!("{first}\nyes\n"),
     );

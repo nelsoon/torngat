@@ -3094,17 +3094,12 @@ async fn member_candidate(
 
 /// The store's first member, as `torngatd init --peer-address 10.0.0.1` records it.
 async fn first_member(store: &Store) {
-    first_member_at(store, Some("10.0.0.1:7445")).await;
-}
-
-/// The store's first member, as `torngatd init` records it, `--peer-address` given or not.
-async fn first_member_at(store: &Store, address: Option<&str>) {
     torngat_members::init_first(
         store,
         torngat_members::NewMember {
             node: torngat_api::Name::new("c0").unwrap(),
             kind: torngat_api::node::MemberKind::Controller,
-            address: address.map(|a| a.parse().unwrap()),
+            address: Some("10.0.0.1:7445".parse().unwrap()),
             spki_sha256: "00".repeat(32),
         },
         time::OffsetDateTime::now_utc(),
@@ -3732,59 +3727,6 @@ async fn an_unreadable_member_record_is_shown_not_hidden() {
             .all(|n| n["status"]["member_error"].is_string()),
         "{v}"
     );
-    e.store.shutdown().await.unwrap();
-}
-
-/// A cluster whose first member was made without a peer address (`torngatd init` without
-/// `--peer-address`) gets no other member: the role is refused, nothing is written, and the
-/// first member's status shows no address. Its address is then set once, on its node (`PATCH`
-/// with `peer_address`, which `set-roles --peer-address` sends); a second, other address is
-/// refused, the same one is no change; and a standby can then be added.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_member_is_added_while_the_first_has_no_peer_address() {
-    let e = env().await;
-    first_member_at(&e.store, None).await;
-    tpm_required(&e.store, false).await;
-    member_candidate(&e.store, "c0", "file", "active", Some("10.0.0.10")).await;
-    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
-    refused(
-        set_spec(&e, "n1", json!({"roles": ["standby-controller"]})).await,
-        "FAILED_PRECONDITION",
-        "has no peer address",
-    );
-    assert_eq!(record_of(&e.store, "n1").await, None);
-    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
-    assert_eq!(v["spec"]["roles"], json!(["compute"]));
-    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/c0", None, true).await;
-    assert_eq!(v["status"]["member"]["id"], 1, "{v}");
-    assert!(v["status"]["member"].get("address").is_none(), "{v}");
-
-    // Set once.
-    let with = |a: &str| json!({"roles": ["compute"], "peer_address": a});
-    let (s, v) = set_spec(&e, "c0", with("10.0.0.1")).await;
-    assert_eq!(
-        s,
-        StatusCode::BAD_REQUEST,
-        "an ip:port is needed in the API: {v}"
-    );
-    let (s, v) = set_spec(&e, "c0", with("10.0.0.1:7445")).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["status"]["member"]["address"], "10.0.0.1:7445", "{v}");
-    let (id, r) = record_of(&e.store, "c0").await.unwrap();
-    assert_eq!((id, r.address), (1, Some("10.0.0.1:7445".parse().unwrap())));
-    // Then fixed: another address refused, the record as it was; the same one changes nothing.
-    refused(
-        set_spec(&e, "c0", with("10.0.0.2:7445")).await,
-        "FAILED_PRECONDITION",
-        "cannot change",
-    );
-    assert_eq!(record_of(&e.store, "c0").await.unwrap().1, r);
-    let (s, v) = set_spec(&e, "c0", with("10.0.0.1:7445")).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    // The refusal lifts: a standby can be added.
-    let (s, v) = set_spec(&e, "n1", json!({"roles": ["standby-controller"]})).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["status"]["member"]["id"], 2, "{v}");
     e.store.shutdown().await.unwrap();
 }
 

@@ -25,12 +25,12 @@
 //!    named ([`Bootstrap`]: its id, node and pinned key) may make an append or a snapshot, and no
 //!    other call: while it knows no voter, it is the only caller taken; once it knows one, the
 //!    named leader is judged by its own id (Q141 a; its first data can stop anywhere in the
-//!    history of its records): taken by that rule when no record here is unreadable and its node
-//!    has none of a higher id, and either this replica holds no record of that id, or that record
-//!    (left out for want of an address or not, of any kind) is neither `removed` nor `removing`
-//!    and has no pin yet, or the pin it was named with while that id is not a voter here or that
-//!    record is not a controller's (Q153 a); never by a key pinned for one of its node's removed
-//!    records; every other caller as above;
+//!    history of its records): taken by that rule only when no record here cannot be read or has
+//!    no address (Q159: none of this release lacks one), and its node has no record of a higher
+//!    id; and then either this replica holds no record of that id, or that record, of any kind,
+//!    is its node's, neither `removed` nor `removing`, and has no pin yet, or the pin it was named
+//!    with while that id is not a voter here or that record is not a controller's (Q153 a); never
+//!    by a key pinned for one of its node's removed records; every other caller as above;
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
 //!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
 //! 7. a unary call's request arrives whole within [`crate::Limits::request_timeout`].
@@ -265,59 +265,32 @@ struct View {
 }
 
 /// Whether the bootstrap rule takes the named leader `b`, once this replica knows voters, judged by
-/// its own id (Q141 a). Never when a record here cannot be read (whose it is cannot be told,
-/// Q136 a), nor when its node has a record of a higher id here (a later membership: ids only go
-/// up). Otherwise: with no record of id `b.id` here (every record of its node is then an earlier
-/// membership's); or with its own record (one left out for want of an address included), while
-/// that record, of any kind, is not `removed` nor `removing` and has no pin yet, or has the pin
-/// it was named with while `b.id` is not a voter here (`voter_here`) or the record is not a
-/// controller's (Q153 a). Each batch of its first data can stop anywhere in the history of its
-/// records: a standby made a controller under the same id, a node that was a member before, a
-/// first controller recorded without an address.
+/// its own id (Q141 a). Never when a record here cannot be read or has no address (whose it is
+/// cannot be told, Q136 a; Q159: none of this release lacks one), nor when its node has a record
+/// of a higher id here (a later membership: ids only go up). Otherwise: with no record of id
+/// `b.id` here (every record of its node is then an earlier membership's); or with that record,
+/// of any kind, while it is its node's, neither `removed` nor `removing`, and has no pin yet, or
+/// the pin it was named with while `b.id` is not a voter here (`voter_here`) or the record is not
+/// a controller's (Q153 a). Each batch of its first data can stop anywhere in the history of its
+/// records: a standby made a controller under the same id, a node that was a member before.
 fn takes_named(b: &Member, records: &[Member], left_out: &LeftOut, voter_here: bool) -> bool {
-    let later = records
-        .iter()
-        .map(|m| (m.id, &m.node))
-        .chain(left_out.unaddressed.iter().map(|u| (u.id, &u.node)))
-        .any(|(id, node)| node == &b.node && id > b.id);
+    let later = records.iter().any(|m| m.node == b.node && m.id > b.id);
     if left_out.unreadable || later {
         return false;
     }
-    let own = records
-        .by_id(b.id)
-        .map(|m| {
-            (
-                &m.node,
-                m.spki_sha256.as_str(),
-                m.removed,
-                m.removing,
-                m.kind,
-            )
-        })
-        .or_else(|| {
-            left_out.unaddressed.iter().find(|u| u.id == b.id).map(|u| {
-                (
-                    &u.node,
-                    u.spki_sha256.as_str(),
-                    u.removed,
-                    u.removing,
-                    u.kind,
-                )
-            })
-        });
     // Not pinned yet, the records cannot take it, a voter here or not (a first controller is one
     // from the first entry, its pin a later entry than its record); pinned with the named key, the
     // records take it once it votes here and its record is a controller's, with every call a
     // voter makes. Until then the rule does (Q153 a: Raft's membership here is the appended one,
     // the records the applied ones, so a standby made a controller can be a voter here while its
     // record is still a standby's).
-    own.is_none_or(|(node, pin, removed, removing, kind)| {
-        node == &b.node
-            && !removed
-            && !removing
-            && (pin.is_empty()
-                || ((!voter_here || kind != Kind::Controller)
-                    && torngat_pki::digest_eq(pin, &b.spki_sha256)))
+    records.by_id(b.id).is_none_or(|m| {
+        m.node == b.node
+            && !m.removed
+            && !m.removing
+            && (m.spki_sha256.is_empty()
+                || ((!voter_here || m.kind != Kind::Controller)
+                    && torngat_pki::digest_eq(&m.spki_sha256, &b.spki_sha256)))
     })
 }
 

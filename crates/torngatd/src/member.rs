@@ -411,7 +411,7 @@ pub(crate) async fn listen(
         let _ = s.wait_for(|v| *v).await;
     };
     loop {
-        // The address its record gives (the first controller's once it is set).
+        // The address its record gives.
         let wait = match address() {
             None => Duration::from_secs(1),
             Some(addr) => {

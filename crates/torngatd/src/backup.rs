@@ -516,6 +516,9 @@ pub(crate) async fn restore_half(
         (None, None) => b.name.clone(),
     };
     let checked = check(&b.store, &name, &keep)?;
+    // Its peer address, given or the backup's: a restore without one is refused here, before
+    // anything is written (Q159).
+    checked.restorable.peer_address(asked.peer_address)?;
     let backup_has_members = checked.restorable.has_members;
     let when = b
         .create_time
@@ -675,20 +678,14 @@ pub(crate) async fn restore_half(
             dir.display()
         ));
     }
-    lines.push(match address {
-        Some(a) if backup_has_members && asked.peer_address.is_none() => format!(
-            "Member {id} of the store (this controller) has the peer address {a}, the backup's."
-        ),
-        Some(a) => format!(
-            "Member {id} of the store (this controller) has the peer address {a}, given with \
-             --peer-address."
-        ),
-        None => format!(
-            "Member {id} of the store (this controller) has no peer address: set it once with \
-             `torngat node set-roles {name} <its roles> --peer-address <ip>` before adding \
-             controllers."
-        ),
-    });
+    let from = if backup_has_members && asked.peer_address.is_none() {
+        "the backup's"
+    } else {
+        "given with --peer-address"
+    };
+    lines.push(format!(
+        "Member {id} of the store (this controller) has the peer address {address}, {from}."
+    ));
     lines.push(
         "The other nodes connect again if this machine has the address they dial (the old \
          controller's)."

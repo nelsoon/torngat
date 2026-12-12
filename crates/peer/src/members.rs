@@ -83,29 +83,15 @@ pub trait Roster: Send + Sync + std::fmt::Debug + 'static {
     }
 }
 
-/// The records a roster leaves out of its members (none of them is ever taken by the records):
-/// a record without an address, removed or not, and a record or a pin that cannot be read. What
-/// the bootstrap rule needs to judge a named leader by its own id (Q141 a).
+/// What a roster leaves out of its members (none of it is ever taken by the records): a record
+/// or a pin that cannot be read, and a record without an address. What the bootstrap rule needs
+/// to judge a named leader by its own id (Q141 a).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LeftOut {
-    /// The records left out for want of an address.
-    pub unaddressed: Vec<Unaddressed>,
-    /// A record, or a pinned key, could not be read: whose it is, or what it says, cannot be
-    /// told.
+    /// A record, or a pinned key, could not be read, or a record has no address (none of this
+    /// release lacks one: `init` and `restore` require it, Q159): whose it is, or what it says,
+    /// cannot be told.
     pub unreadable: bool,
-}
-
-/// A record left out for want of an address: what the bootstrap rule reads of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unaddressed {
-    pub id: NodeId,
-    pub node: Name,
-    /// As [`Member::spki_sha256`].
-    pub spki_sha256: String,
-    pub removed: bool,
-    /// As [`Member::removing`].
-    pub removing: bool,
-    pub kind: Kind,
 }
 
 /// Lookups in a set of records.

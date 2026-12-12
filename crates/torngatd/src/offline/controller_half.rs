@@ -307,14 +307,13 @@ async fn init_half(data: &Path, init: &Init, half: &mut Half<'_>) -> Res<(Recove
         torngat_members::level::write_first(&store, level).await?;
         torngat_controller::identity::enroll(&store, &init.name, &identity).await?;
         // This node is the store's first member (Raft id 1, as the store was opened), a
-        // controller voter; the next member takes id 2. Without a peer address it takes no part
-        // in the peer transport, and no other member can be added.
+        // controller voter, at the peer address `init` requires; the next member takes id 2.
         torngat_members::init_first(
             &store,
             torngat_members::NewMember {
                 node: init.name.clone(),
                 kind: torngat_api::node::MemberKind::Controller,
-                address: init.peer_address,
+                address: Some(init.peer_address),
                 spki_sha256: identity.spki_sha256.clone(),
             },
             time::OffsetDateTime::now_utc(),
