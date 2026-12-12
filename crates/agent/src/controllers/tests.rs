@@ -521,11 +521,11 @@ fn a_put_in_an_open_comparison_does_not_raise_the_fence() {
 }
 
 /// A served node follows a moved leader's hint at once only once per 15 s
-/// ([`crate::COMPARE_AGAIN_SPACING`]): a second move within that waits as usual, so a flapping
+/// ([`QUICK_SPACING`]): a second move within that waits as usual, so a flapping
 /// leader cannot make every node dial again at once, again and again (round 3, item 1).
 #[test]
 fn a_move_is_followed_at_once_at_most_once_per_spacing() {
-    let every = crate::COMPARE_AGAIN_SPACING;
+    let every = QUICK_SPACING;
     let t0 = Instant::now();
     let mut last = None;
     assert!(spaced(&mut last, t0, every), "the first move: at once");
@@ -542,6 +542,45 @@ fn a_move_is_followed_at_once_at_most_once_per_spacing() {
     );
     assert!(spaced(&mut last, t0 + every, every));
     assert_eq!(last, Some(t0 + every));
+}
+
+/// A node whose sessions end with both a moved leader and a request for a new comparison, twice
+/// in a row, opens the next session at once only once per 15 s ([`QUICK_SPACING`]): a spent move
+/// does not fall through to the comparison's turn (#250, PR 7a round-3 review). Whatever the
+/// reason, one session at once per spacing.
+#[test]
+fn a_move_with_a_comparison_asked_is_followed_at_once_at_most_once_per_spacing() {
+    let every = QUICK_SPACING;
+    let t0 = Instant::now();
+    let mut quick = QuickWait::default();
+    let both = asked(true, true);
+    assert!(quick.at_once(both, t0), "the first: at once");
+    assert!(
+        !quick.at_once(both, t0 + Duration::from_secs(1)),
+        "the second within 15 s waits as usual"
+    );
+    assert!(!quick.at_once(asked(false, true), t0 + Duration::from_secs(2)));
+    assert!(!quick.at_once(asked(true, false), t0 + every - Duration::from_millis(1)));
+    assert!(quick.at_once(both, t0 + every), "15 s on: at once again");
+    assert!(
+        !quick.at_once(asked(false, false), t0 + every * 3),
+        "neither: as usual"
+    );
+
+    // One reason after the other is still one session at once per spacing.
+    let mut quick = QuickWait::default();
+    assert!(quick.at_once(asked(true, false), t0));
+    assert!(!quick.at_once(asked(false, true), t0 + Duration::from_secs(1)));
+}
+
+/// A session asks for the next one at once when it ended with a moved leader, a request for a
+/// new comparison, or both; not when it ended with neither.
+#[test]
+fn a_move_or_a_comparison_asked_each_asks_for_a_session_at_once() {
+    assert!(asked(true, true));
+    assert!(asked(true, false), "a move alone");
+    assert!(asked(false, true), "a comparison alone");
+    assert!(!asked(false, false), "neither");
 }
 
 /// The hint of a refused heartbeat is cleared by one that succeeds (the controller serves: the
