@@ -500,14 +500,28 @@ mod tests {
         args.iter().map(|a| (*a).to_owned()).collect()
     }
 
+    /// What the recorder answers: no link exists (`ip link show` fails), and `ip -j` finds
+    /// nothing.
+    fn answer(args: &[&str]) -> Result<String, String> {
+        if args.windows(2).any(|w| w == ["link", "show"]) {
+            return Err("no such device".into());
+        }
+        Ok("[]".into())
+    }
+
+    /// Whether `arg` is iproute2's `-netns` option, in any of the spellings `ip` takes.
+    fn is_netns_option(arg: &str) -> bool {
+        let name = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
+        name.is_some_and(|n| !n.is_empty() && "netns".starts_with(n))
+    }
+
     impl Host for Recorder {
         async fn run(&self, prog: &str, args: &[&str], _: Option<&[u8]>) -> Result<String, String> {
             self.runs
                 .lock()
                 .unwrap()
                 .push((prog.to_owned(), owned(args)));
-            // `ip -j`'s answer when there is nothing.
-            Ok("[]".into())
+            answer(args)
         }
         async fn run_in(
             &self,
@@ -520,7 +534,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((ns.to_owned(), prog.to_owned(), owned(args)));
-            Ok(String::new())
+            answer(args)
         }
         async fn sysctl_in(&self, ns: &str, settings: &[(&str, &str)]) -> Result<(), String> {
             self.sysctls.lock().unwrap().extend(
@@ -587,7 +601,135 @@ mod tests {
                 !prog.ends_with("/nft") && !prog.ends_with("/sysctl"),
                 "{prog} {args:?}"
             );
+            // Q157 a: `ip -n` switches namespace as `ip netns exec` does (iproute2's
+            // `netns_switch`: a mount namespace and a new sysfs).
+            assert!(!args.iter().any(|a| is_netns_option(a)), "{prog} {args:?}");
         }
+    }
+
+    #[test]
+    fn netns_option_spellings() {
+        for yes in ["-n", "-ne", "-net", "-netn", "-netns", "--n", "--netns"] {
+            assert!(is_netns_option(yes), "{yes}");
+        }
+        for no in ["-", "--", "-4", "-j", "-netnsx", "netns", "-f", "n"] {
+            assert!(!is_netns_option(no), "{no}");
+        }
+    }
+
+    /// Q157 a: every `ip` command in a router's, the egress's or the metadata namespace runs in
+    /// it, entered by the agent, with no `-n`; these are all the commands run in a namespace.
+    #[tokio::test]
+    async fn ip_runs_in_its_namespace() {
+        let host = Recorder::default();
+        let (router, egress) = a_router_and_an_egress();
+        let r = router_ns(router.network);
+        reconcile(&host, &[router], Some(&egress)).await.unwrap();
+        crate::metadata::reconcile_ns(&host).await.unwrap();
+        let (eg, meta) = (EGRESS_NS, crate::metadata::META_NS);
+        let ip = |ns: &str, args: &[&str]| (ns.to_owned(), IP.to_owned(), owned(args));
+        let nft = |ns: &str| (ns.to_owned(), NFT.to_owned(), owned(&["-f", "-"]));
+        let want = [
+            ip(eg, &["link", "set", "lo", "up"]),
+            ip(eg, &["link", "set", "ext0", "address", "02:74:cb:00:71:05"]),
+            ip(eg, &["link", "set", "ext0", "mtu", "1500", "up"]),
+            ip(eg, &["-j", "-4", "addr", "show", "dev", "ext0"]),
+            ip(eg, &["addr", "replace", "203.0.113.5/24", "dev", "ext0"]),
+            ip(
+                eg,
+                &[
+                    "route",
+                    "replace",
+                    "default",
+                    "via",
+                    "203.0.113.1",
+                    "dev",
+                    "ext0",
+                ],
+            ),
+            nft(eg),
+            ip(&r, &["link", "set", "lo", "up"]),
+            ip(&r, &["link", "set", "lan0", "up"]),
+            ip(&r, &["-j", "-4", "addr", "show", "dev", "lan0"]),
+            ip(&r, &["addr", "replace", "10.9.0.1/24", "dev", "lan0"]),
+            nft(&r),
+            ip(eg, &["link", "show", "tgt2d3e4f5a6b"]),
+            ip(
+                eg,
+                &[
+                    "link",
+                    "add",
+                    "tgt2d3e4f5a6b",
+                    "type",
+                    "veth",
+                    "peer",
+                    "name",
+                    "up0",
+                    "netns",
+                    &r,
+                ],
+            ),
+            ip(eg, &["link", "set", "tgt2d3e4f5a6b", "up"]),
+            ip(&r, &["link", "set", "up0", "up"]),
+            ip(eg, &["-j", "-4", "addr", "show", "dev", "tgt2d3e4f5a6b"]),
+            ip(
+                eg,
+                &["addr", "replace", "169.254.0.29/30", "dev", "tgt2d3e4f5a6b"],
+            ),
+            ip(&r, &["-j", "-4", "addr", "show", "dev", "up0"]),
+            ip(&r, &["addr", "replace", "169.254.0.30/30", "dev", "up0"]),
+            ip(
+                &r,
+                &[
+                    "route",
+                    "replace",
+                    "default",
+                    "via",
+                    "169.254.0.29",
+                    "dev",
+                    "up0",
+                ],
+            ),
+            ip(meta, &["link", "set", "lo", "up"]),
+            ip(
+                meta,
+                &["link", "set", "meta0", "address", "02:74:6d:65:74:61", "up"],
+            ),
+            ip(meta, &["-j", "-4", "addr", "show", "dev", "meta0"]),
+            ip(
+                meta,
+                &["addr", "replace", "169.254.169.254/32", "dev", "meta0"],
+            ),
+            ip(
+                meta,
+                &[
+                    "neigh",
+                    "replace",
+                    "169.254.191.254",
+                    "lladdr",
+                    "02:74:6d:65:74:62",
+                    "dev",
+                    "meta0",
+                    "nud",
+                    "permanent",
+                ],
+            ),
+            ip(
+                meta,
+                &[
+                    "route",
+                    "replace",
+                    "169.254.192.0/18",
+                    "via",
+                    "169.254.191.254",
+                    "dev",
+                    "meta0",
+                    "onlink",
+                ],
+            ),
+            nft(meta),
+        ];
+        assert_eq!(*host.runs_in.lock().unwrap(), want);
     }
 
     /// Q72 a: `nft` runs in each namespace that gets rules, entered by the agent, as itself (no
@@ -606,8 +748,16 @@ mod tests {
                 owned(&["-f", "-"]),
             )
         };
+        let nfts: Vec<_> = host
+            .runs_in
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, prog, _)| prog.as_str() != IP)
+            .cloned()
+            .collect();
         assert_eq!(
-            *host.runs_in.lock().unwrap(),
+            nfts,
             [nft(EGRESS_NS), nft(&rns), nft(crate::metadata::META_NS)]
         );
         let set = |ns: &str, k: &str, v: &str| (ns.to_owned(), k.to_owned(), v.to_owned());
