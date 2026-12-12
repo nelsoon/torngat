@@ -78,6 +78,14 @@ use torngat_store::{Node, NodeId, Store, StoreError, TypeConfig};
 /// counts as caught up.
 pub const READY_LAG: u64 = 64;
 
+/// Whether a member whose last matched index is `matched` (`None`: it has matched nothing, so has
+/// received no data) is caught up with the leader's last log index `last_log`: it has matched an
+/// entry, and is at most [`READY_LAG`] entries behind (Q126 a; the same test as the keys a leader
+/// needs, `crate::controller_keys`).
+pub(crate) fn caught_up(matched: Option<u64>, last_log: u64) -> bool {
+    matched.is_some_and(|m| last_log.saturating_sub(m) <= READY_LAG)
+}
+
 /// How long a change of Raft's membership may take before the pass gives up on it (it may still
 /// be committed: the next pass reads what Raft says).
 const CHANGE_TIMEOUT: Duration = torngat_store::WRITE_TIMEOUT;
@@ -90,7 +98,7 @@ pub struct RaftView {
     pub learners: BTreeSet<NodeId>,
     /// No membership change in progress: the effective membership is the committed one.
     pub settled: bool,
-    /// The leader's replication: each member's last matched index.
+    /// The leader's replication: each member's last matched index (absent: it matched nothing).
     pub matched: BTreeMap<NodeId, u64>,
     /// The leader's last log index.
     pub last_log: u64,
@@ -124,7 +132,7 @@ impl RaftView {
                 .replication
                 .iter()
                 .flatten()
-                .map(|(id, l)| (*id, l.as_ref().map_or(0, |l| l.index)))
+                .filter_map(|(id, l)| Some((*id, l.as_ref()?.index)))
                 .collect(),
             last_log: m.last_log_index.unwrap_or(0),
             contact: m
@@ -274,11 +282,12 @@ pub fn plan(
                 records.push(Step::Voter(id));
             }
             // A controller's is `ready` only once it holds the keys (`crate::controller_keys`).
-            MemberState::Learner if learner && r.kind == MemberKind::NonVoting => {
-                let matched = raft.matched.get(&id).copied().unwrap_or(0);
-                if matched.saturating_add(READY_LAG) >= raft.last_log {
-                    records.push(Step::Ready(id));
-                }
+            MemberState::Learner
+                if learner
+                    && r.kind == MemberKind::NonVoting
+                    && caught_up(raft.matched.get(&id).copied(), raft.last_log) =>
+            {
+                records.push(Step::Ready(id));
             }
             _ => {}
         }

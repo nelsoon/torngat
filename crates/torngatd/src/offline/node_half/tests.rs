@@ -382,7 +382,7 @@ fn init_args(dir: &Path) -> InitArgs {
         tpm_device: "none".into(),
         tpm_ca: Vec::new(),
         roles: vec![crate::NodeRole::Controller, crate::NodeRole::Compute],
-        peer_address: None,
+        peer_address: "192.0.2.10:7445".parse().unwrap(),
         boot_log: dir.join("no-boot-log"),
     }
 }

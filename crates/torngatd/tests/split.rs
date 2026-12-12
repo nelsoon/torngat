@@ -39,6 +39,7 @@ fn init(dir: &Path) -> PathBuf {
             "none",
             "--allow-unsealed-root",
         ])
+        .args(common::PEER_ADDRESS)
         .arg("--data")
         .arg(&a)
         .output()

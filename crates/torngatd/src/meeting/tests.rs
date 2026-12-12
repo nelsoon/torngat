@@ -334,8 +334,8 @@ impl Member {
         )
     }
 
-    /// Starts its store and its listener (taking first data from `bootstrap` while it knows no
-    /// voter), its guard following its replica, as `run_controller` does.
+    /// Starts its store and its listener (taking first data from `bootstrap` until it has applied
+    /// its own addition), its guard following its replica, as `run_controller` does.
     async fn start(&mut self, ca: &Arc<Ca>, uid: ClusterUid, bootstrap: Option<&MemberLeader>) {
         let wired = self.open(ca, uid).await;
         let guard = Guard::new(Instant::now(), Q);

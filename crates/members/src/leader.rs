@@ -44,7 +44,7 @@ pub enum Leading {
 pub struct Known {
     pub id: NodeId,
     /// Its node; `None` when this replica has no current record of that id with an address (not
-    /// applied yet, or a member made without a peer address).
+    /// applied yet, or a member of an earlier release made without a peer address).
     pub node: Option<Name>,
     /// Its control endpoint, which nodes dial; `None` as `node`.
     pub control: Option<SocketAddr>,

@@ -328,15 +328,21 @@ impl Cluster {
 
     /// What the standby's instruction names as its leader: member 1.
     fn bootstrap(&self) -> Bootstrap {
+        self.bootstrap_by(1)
+    }
+
+    /// An instruction that names member `id` as the leader.
+    fn bootstrap_by(&self, id: NodeId) -> Bootstrap {
         Bootstrap {
             leader: Member {
-                id: 1,
-                node: self.creds[&1].node.clone(),
-                address: self.addresses[&1],
-                spki_sha256: self.creds[&1].spki.clone(),
+                id,
+                node: self.creds[&id].node.clone(),
+                address: self.addresses[&id],
+                spki_sha256: self.creds[&id].spki.clone(),
                 kind: Kind::Controller,
                 removed: false,
                 learns: false,
+                removing: false,
             },
         }
     }
@@ -479,6 +485,224 @@ async fn a_standby_is_added_to_a_one_controller_cluster_gets_a_snapshot_and_foll
     assert_eq!(read.get(&key("after")).unwrap().unwrap().revision, r);
     assert_eq!((leader.refused(), standby.refused()), (0, 0));
     standby.stop().await;
+    leader.stop().await;
+}
+
+/// The lab's case (origin/main 105a2af): member 1 leads alone, its own record and pin written
+/// after other entries (`torngatd init` writes the policies, keys and roots first; a cluster that
+/// has run a while holds many more). A standby is then added and takes its first data by appends
+/// (nothing compacted). Its first batch holds Raft's first membership (member 1 a voter) but not
+/// member 1's record: from then on its replica knows a voter, so the transport's bootstrap rule
+/// no longer takes member 1, while its gate has no record of member 1 yet. It must still take the
+/// rest of the log from member 1 and follow, and no call is refused on either listener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_takes_the_log_by_appends_when_the_leader_s_record_is_past_its_first_batch() {
+    let c = Cluster::new().await;
+    let mut leader = c.start(1, None).await;
+    let s = leader.store().clone();
+    s.initialize(BTreeMap::from([(1, Node::default())]))
+        .await
+        .unwrap();
+    leading(&s).await;
+    // More entries before member 1's record than one append carries.
+    for i in 0..2 * torngat_store::MAX_PAYLOAD_ENTRIES {
+        put(&s, &format!("before{i}")).await;
+    }
+    let cred = &c.creds[&1];
+    torngat_members::init_first(
+        &s,
+        NewMember {
+            node: cred.node.clone(),
+            kind: MemberKind::Controller,
+            address: Some(c.addresses[&1]),
+            spki_sha256: cred.spki.clone(),
+        },
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    torngat_members::pin(&s, 1, &cred.spki).await.unwrap();
+    c.standby_record(&s).await;
+
+    let mut standby = c.start(2, Some(c.bootstrap())).await;
+    reconcile_until(&s, 2, MemberState::Ready).await;
+    let r = put(&s, "after").await;
+    let followed = standby
+        .store()
+        .raft()
+        .wait(Some(Duration::from_secs(20)))
+        .applied_index_at_least(Some(r), "applied")
+        .await;
+    let (log, applied, _) = standby.store().progress();
+    let refused = (
+        leader.refused(),
+        standby.refused(),
+        standby.stats.refused_source.load(Ordering::Relaxed),
+    );
+    standby.stop().await;
+    leader.stop().await;
+    assert!(
+        followed.is_ok(),
+        "the standby never took the log: its log {log}, applied {applied}, the leader's write \
+         {r}; refused (leader, standby's gate, standby's source filter) {refused:?}"
+    );
+    assert_eq!(refused, (0, 0, 0));
+}
+
+/// Q128 a. The leader is a promoted controller (member 2), with more entries between its pinned
+/// record and its promotion than one append carries. A standby named to it takes its first data
+/// by appends: for a while its copy holds member 2's record and pin while member 2 is still a
+/// learner in its membership, and it must still take member 2's appends (the bootstrap rule) and
+/// follow; no call is refused on member 2's listener or the standby's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_named_to_a_promoted_leader_takes_the_log_by_appends() {
+    let c = Cluster::new().await;
+    let mut first = c.first().await;
+    let s1 = first.store().clone();
+    // Member 2: its record and pin, then more than one append's worth of entries, then its
+    // promotion (as `voter_of`).
+    c.member_record_of(&s1, 2, MemberKind::Controller).await;
+    for i in 0..2 * torngat_store::MAX_PAYLOAD_ENTRIES {
+        put(&s1, &format!("between{i}")).await;
+    }
+    let mut second = c.start(2, Some(c.bootstrap())).await;
+    reconcile_until(&s1, 2, MemberState::Learner).await;
+    torngat_members::set_state_of(
+        &s1,
+        2,
+        MemberKind::Controller,
+        &[MemberState::Learner],
+        MemberState::Ready,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    edit_node(&s1, &c.creds[&2].node, |n| {
+        n.status.runs_controller = Some(true);
+    })
+    .await;
+    reconcile_until(&s1, 2, MemberState::Voter).await;
+    s1.transfer_leader(2, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let s2 = second.store().clone();
+    leading(&s2).await;
+
+    // The standby `m3`, named to member 2.
+    c.member_record_of(&s2, 3, MemberKind::NonVoting).await;
+    let mut standby = c.start(3, Some(c.bootstrap_by(2))).await;
+    reconcile_until(&s2, 3, MemberState::Ready).await;
+    let r = put(&s2, "after").await;
+    let followed = standby
+        .store()
+        .raft()
+        .wait(Some(Duration::from_secs(20)))
+        .applied_index_at_least(Some(r), "applied")
+        .await;
+    let (log, applied_here, _) = standby.store().progress();
+    let refused = (
+        second.refused(),
+        standby.refused(),
+        standby.stats.refused_source.load(Ordering::Relaxed),
+    );
+    standby.stop().await;
+    second.stop().await;
+    first.stop().await;
+    assert!(
+        followed.is_ok(),
+        "the standby never took the log: its log {log}, applied {applied_here}, the leader's \
+         write {r}; refused (leader, standby's gate, standby's source filter) {refused:?}"
+    );
+    assert_eq!(refused, (0, 0, 0));
+}
+
+/// Q141 a (NB1, case 1). The leader is a standby made a controller (member 2: its record a
+/// standby's, then, more entries later than two appends carry, made a controller's under the same
+/// id, promoted, and leading). A standby named to it takes its first data by appends: for more
+/// than one append its copy holds member 2's record as a standby's, pinned, while member 2 is not a
+/// voter there, and it must still take member 2's appends and follow; no call is refused on
+/// member 2's listener or the standby's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_named_to_a_standby_made_a_controller_takes_the_log_by_appends() {
+    let c = Cluster::new().await;
+    let mut first = c.first().await;
+    let s1 = first.store().clone();
+    // Member 2 a standby: its record and pin, its copy started and ready.
+    c.member_record_of(&s1, 2, MemberKind::NonVoting).await;
+    let mut second = c.start(2, Some(c.bootstrap())).await;
+    reconcile_until(&s1, 2, MemberState::Ready).await;
+    // More than two appends' worth of entries while it is a standby.
+    for i in 0..2 * torngat_store::MAX_PAYLOAD_ENTRIES + 1 {
+        put(&s1, &format!("standby{i}")).await;
+    }
+    // Made a controller (the role `controller` given), ready, promoted, and leading.
+    let now = OffsetDateTime::now_utc();
+    edit_node(&s1, &c.creds[&2].node, |n| {
+        n.spec.roles = BTreeSet::from([torngat_api::node::Role::Controller]);
+        n.status.runs_controller = Some(true);
+    })
+    .await;
+    torngat_members::make_controller(&s1, 2, now).await.unwrap();
+    torngat_members::set_state_of(
+        &s1,
+        2,
+        MemberKind::Controller,
+        &[MemberState::Learner],
+        MemberState::Ready,
+        now,
+    )
+    .await
+    .unwrap();
+    reconcile_until(&s1, 2, MemberState::Voter).await;
+    s1.transfer_leader(2, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let s2 = second.store().clone();
+    leading(&s2).await;
+
+    // The standby `m3`, named to member 2.
+    c.member_record_of(&s2, 3, MemberKind::NonVoting).await;
+    let mut standby = c.start(3, Some(c.bootstrap_by(2))).await;
+    reconcile_until(&s2, 3, MemberState::Learner).await;
+    let r = put(&s2, "after").await;
+    let followed = standby
+        .store()
+        .raft()
+        .wait(Some(Duration::from_secs(20)))
+        .applied_index_at_least(Some(r), "applied")
+        .await;
+    let (log, applied_here, _) = standby.store().progress();
+    let refused = (
+        second.refused(),
+        standby.refused(),
+        standby.stats.refused_source.load(Ordering::Relaxed),
+    );
+    standby.stop().await;
+    second.stop().await;
+    first.stop().await;
+    assert!(
+        followed.is_ok(),
+        "the standby never took the log: its log {log}, applied {applied_here}, the leader's \
+         write {r}; refused (leader, standby's gate, standby's source filter) {refused:?}"
+    );
+    assert_eq!(refused, (0, 0, 0));
+}
+
+/// Q126 a. A standby added to a leader whose log is far shorter than `READY_LAG`, whose copy
+/// never answers (its store and listener not started), is a learner in Raft and stays `learner`:
+/// the leader's own metrics show it matched nothing, so it received no data and is not `ready`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_learner_that_received_nothing_is_not_made_ready() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    reconcile_until(leader.store(), 2, MemberState::Learner).await;
+    let (raft, _) = RaftView::of(leader.store());
+    assert!(raft.last_log < membership::READY_LAG, "{}", raft.last_log);
+    assert_eq!(raft.matched.get(&2), None);
+    assert!(!passes(leader.store()).await.contains(&Step::Ready(2)));
+    let m = torngat_members::read(leader.store()).await.unwrap();
+    assert_eq!(state(&m, 2), Some(MemberState::Learner));
     leader.stop().await;
 }
 

@@ -85,6 +85,7 @@ impl Three {
                 kind: Kind::Controller,
                 removed: false,
                 learns: false,
+                removing: false,
             };
             roster.update(|m| m.extend([member]));
             let tls_key = torngat_pki::tls::provider()
