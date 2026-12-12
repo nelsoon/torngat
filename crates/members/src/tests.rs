@@ -1023,6 +1023,49 @@ async fn a_restore_takes_the_peer_address_given() {
     s.shutdown().await.unwrap();
 }
 
+/// A restore that would make the restored controller's record without a peer address (none given,
+/// and none in the backup: one without records, or whose record of the node has none) is refused
+/// before anything is written (Q159): no member could join a controller without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_without_a_peer_address_is_refused() {
+    let restore_none = |s: Store| async move {
+        let before = raft_values(&s).await;
+        let r = restore(
+            &s,
+            &name("c1"),
+            &"ef".repeat(32),
+            &"9a".repeat(32),
+            None,
+            &BTreeSet::new(),
+            at(10),
+        )
+        .await;
+        assert!(
+            matches!(&r, Err(e) if e.to_string().contains("--peer-address")),
+            "{:?}",
+            r.as_ref().map(|r| r.id)
+        );
+        assert_eq!(raft_values(&s).await, before, "nothing written");
+        s.shutdown().await.unwrap();
+    };
+    // A backup without records.
+    let dir = TempDir::new().unwrap();
+    restore_none(empty(dir.path()).await).await;
+    // A backup whose record of the node has no address (made by an earlier release).
+    let dir = TempDir::new().unwrap();
+    let old = empty(dir.path()).await;
+    let mut first = new("c1");
+    first.kind = MemberKind::Controller;
+    first.address = None;
+    init_first(&old, first, at(0)).await.unwrap();
+    let backup = raft_values(&old).await;
+    old.shutdown().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    write_backup(&s, &backup).await;
+    restore_none(s).await;
+}
+
 /// A member's address is set while it is `adding`, and once on a controller that has none; in
 /// any other state, or a second time on that controller, it is refused and the record is as it
 /// was; an address other members cannot reach is refused.

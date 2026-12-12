@@ -141,6 +141,22 @@ fn init_gives_the_first_node_its_roles() {
     assert!(!c.exists());
 }
 
+/// `torngatd init` without `--peer-address` is refused, nothing made (Q159): a first controller
+/// without a peer address could get no other member.
+#[test]
+fn init_without_a_peer_address_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let o = init(&a, &[]);
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("--peer-address"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!a.exists(), "nothing is made");
+}
+
 /// `torngatd init` makes the first node the store's first member: Raft id 1, a controller voter,
 /// at the peer address given (`--peer-address`, port 7445 by default), or with none. Its status
 /// shows the address its agent's control connection came from (loopback, on the controller
