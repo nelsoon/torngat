@@ -440,3 +440,7 @@ refusing a routine command, a stacked PR left behind its base.
 - Product bugs are not friction: they get their own issue or go on an existing one.
 - Flaky tests are not filed one by one: each goes as a comment on #139, with the test, the
   failure and how often it passed alone.
+- Waiting on a background job (#370): `until ! pgrep -f <name>; do sleep 5; done` never ends,
+  because `pgrep -f` matches the command line of the shell running the loop, which contains the
+  pattern. Agents wait on a PID (`while kill -0 <pid> 2>/dev/null; do sleep 5; done`) or on a
+  file the job writes when it ends. The rule is in the `runner` and `implementer` agent files.
