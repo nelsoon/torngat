@@ -276,7 +276,8 @@ agent keep another way, through the system manager, see `docs/SECURITY-NOTES.md`
 `usr/lib/sysctl.d/99-torngat-hardening.conf`, the same file in `/usr` and in the initrd (`check-usr.sh`
 checks both), so that it is set before the root is mounted and cannot be lowered after;
 `lockdown=confidentiality` on the signed command line, and no `apparmor=` or `apparmor.` option,
-`security=` or `lsm=` word there, which could turn AppArmor off or change the LSM set or order
+`security=` or `lsm=` word, no `bootconfig` word and no `initcall_blacklist=` naming an AppArmor
+initcall there, which could turn AppArmor off or change the LSM set or order
 (`check-lockdown.sh`); debugfs and tracefs not mounted (`sys-kernel-debug.mount` and
 `sys-kernel-tracing.mount` masked). The boot check waits for the
 first two and for no swap (`boot-check`). `check-usr.sh` also refuses a second line setting the ptrace
