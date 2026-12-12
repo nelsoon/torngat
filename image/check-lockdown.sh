@@ -13,9 +13,10 @@
 # once set; a second word is refused all the same, so that the line says one thing. Both dev and
 # release images (Q13 a). Not in check-cmdline.sh: that one has a Rust copy the node applies to an
 # update's UKI, and the signed update test vectors have no lockdown= (an owner decision, see #144).
-# Also no apparmor=, security= or lsm= word (S1-9a, #144), with or without a value: the line must
-# not turn AppArmor off (systemd ignores AppArmorProfile= then, so the agent would run unconfined
-# with no error) or change the order of the LSMs; the image's kernel default stays. The node's own
+# Also no apparmor=, security= or lsm= word, and no apparmor. option (the module's parameters:
+# apparmor.enabled=0, apparmor.mode=complain; S1-9a, #144), with or without a value: the line must
+# not turn AppArmor off or make it log only (systemd ignores AppArmorProfile= when it is off, so the
+# agent would run unconfined with no error) or change the order of the LSMs; the image's kernel default stays. The node's own
 # update check (crates/hostupdate) does not refuse them either, as for lockdown= (SECURITY-NOTES).
 # A word -- (after which the kernel reads no option, so a lockdown= there would not count) is
 # refused by check-cmdline.sh, which build.sh runs first; not checked again here.
@@ -32,8 +33,8 @@ for w in "${words[@]}"; do
   n=${w//-/_}
   [[ $n != lockdown=* && $n != lockdown ]] || found+=("$w")
   case $n in
-  apparmor | apparmor=* | security | security=* | lsm | lsm=*)
-    die "the command line of $name must have no apparmor=, security= or lsm= word (it has: $w)"
+  apparmor | apparmor=* | apparmor.* | security | security=* | lsm | lsm=*)
+    die "the command line of $name must have no apparmor=, apparmor., security= or lsm= word (it has: $w)"
     ;;
   esac
 done
