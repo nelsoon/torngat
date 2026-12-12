@@ -136,6 +136,24 @@ impl Route {
             Credential::Administrator
         }
     }
+
+    /// How far it may be served from a member's own copy ([`CopyRead`]), which the API gate
+    /// follows ([`wants_on`]). [`CopyRead::Never`] for every route in this version; R3 sets it
+    /// from the verb and the group (a group can hold reads and writes: `Nodes`), and changes
+    /// `no_route_accepts_a_slightly_old_read_yet` and SECURITY-NOTES with it.
+    pub fn copy_read(&self) -> CopyRead {
+        match self.group {
+            Group::Writes
+            | Group::Reads
+            | Group::Operations
+            | Group::Console
+            | Group::Upload
+            | Group::Nodes
+            | Group::Security
+            | Group::Backup
+            | Group::Version => CopyRead::Never,
+        }
+    }
 }
 
 /// Every route of the API, with its group.
@@ -217,8 +235,12 @@ pub enum Caller {
     Tenant,
 }
 
-/// How far a read may be served from a member's own copy: what its route is built for. In this
-/// version no route is built for either (every read is the leader's); R3 sets it group by group.
+/// How far a read may be served from a member's own copy: what its route is built for
+/// ([`Route::copy_read`]). In this version no route is built for either (every read is the
+/// leader's); R3 sets it group by group. The API gate follows it too ([`wants_on`]): on a route
+/// built for a semi-stale read the key may be checked on a fresh copy while no leader is known,
+/// on any other it may not (Q121). The gate follows the route's rule, not the request's
+/// [`ReadMode`]: the caller and the read parameters are known only after the check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyRead {
     /// The leader's current state only (writes, security, every route until R3).
@@ -253,7 +275,10 @@ pub enum ReadMode {
 /// - a semi-stale read is served from the copy while it is [`Follow::Fresh`], and otherwise first
 ///   tries a read index (the owner's decision on a copy more than 3 s behind).
 ///
-/// A write never comes here: its route is built for the leader only. Pure: nothing is read.
+/// A write never comes here: its route is built for the leader only. Pure: nothing is read. The
+/// semi-stale row is the rule of [`torngat_members::leader::Follow::under`] for
+/// [`torngat_members::leader::Wants::SlightlyOld`]: a fresh copy serves also when no leader is
+/// known. The API gate's key check follows the route's [`CopyRead`] ([`wants_on`]), not this.
 pub fn read_mode(
     runs: crate::Runs,
     caller: Caller,
@@ -277,6 +302,20 @@ pub fn read_mode(
         (CopyRead::SemiStale, Follow::Behind | Follow::Lost) | (CopyRead::CurrentHere, _) => {
             ReadMode::ReadIndexThenCopy
         }
+    }
+}
+
+/// What the API gate's key check accepts from this member's copy for a request whose route is
+/// built for `allows` (`None`: the request matched no route), on a member that `runs` (Q121): a
+/// slightly-old copy only on a route built for a semi-stale read, on a controller with its
+/// services; the current state everywhere else (a member without the services serves nothing
+/// from its copy). Pure.
+pub fn wants_on(runs: crate::Runs, allows: Option<CopyRead>) -> torngat_members::leader::Wants {
+    use torngat_members::leader::Wants;
+    match (runs, allows) {
+        (crate::Runs::Services, Some(CopyRead::SemiStale)) => Wants::SlightlyOld,
+        (crate::Runs::NoServices, _)
+        | (_, None | Some(CopyRead::Never | CopyRead::CurrentHere)) => Wants::Current,
     }
 }
 
@@ -825,5 +864,53 @@ mod tests {
             }
         }
         assert_eq!(cases, 216);
+        // Q121: the semi-stale row is `Follow::under`'s rule for a slightly-old answer: a
+        // tenant's read is served from the copy exactly when the copy would do for one, on a
+        // member that does not lead.
+        use torngat_members::leader::Wants;
+        for leading in [Leading::Me, Leading::Nobody, other.clone()] {
+            for follow in [Fresh, Behind, Lost] {
+                assert_eq!(
+                    tenant(SemiStale, &leading, follow) == Copy,
+                    follow.under(&leading, Wants::SlightlyOld) == Fresh
+                        && !matches!(leading, Leading::Me),
+                    "{leading:?} {follow:?}"
+                );
+            }
+        }
+    }
+
+    /// Q121, Q139 b: no route accepts a slightly-old read in this version, so the API gate checks
+    /// no key on any route while no leader is known. R3 changes this list together with
+    /// SECURITY-NOTES (the entry on the copy's key check). What the gate accepts from a route
+    /// ([`wants_on`]): a slightly-old copy only on a route built for a semi-stale read, on a
+    /// controller with its services; the current state for every other rule, a request that
+    /// matched no route, and on a member without the services.
+    #[test]
+    fn no_route_accepts_a_slightly_old_read_yet() {
+        use crate::Runs;
+        use torngat_members::leader::Wants;
+        let from_copy: Vec<_> = table()
+            .routes()
+            .iter()
+            .filter(|r| r.copy_read() != CopyRead::Never)
+            .map(|r| (r.verb, r.path, r.copy_read()))
+            .collect();
+        assert_eq!(from_copy, []);
+        for runs in [Runs::Services, Runs::NoServices] {
+            for allows in [
+                None,
+                Some(CopyRead::Never),
+                Some(CopyRead::SemiStale),
+                Some(CopyRead::CurrentHere),
+            ] {
+                let want = if (runs, allows) == (Runs::Services, Some(CopyRead::SemiStale)) {
+                    Wants::SlightlyOld
+                } else {
+                    Wants::Current
+                };
+                assert_eq!(wants_on(runs, allows), want, "{runs:?} {allows:?}");
+            }
+        }
     }
 }

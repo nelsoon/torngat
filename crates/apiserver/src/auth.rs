@@ -19,7 +19,7 @@ use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use torngat_members::leader::Leading;
+use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
 
 use crate::routes::{self, Place};
@@ -241,7 +241,12 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 ///    [`torngat_members::leader::Current`]): one behind first catches up with a bounded read index
 ///    of the leader, and one that cannot answers `503` with `Retry-After`, the version and the
 ///    redirect included (#144 8d, Q102 a: a member cut off from the leader answers nothing). A
-///    caller refused here gets `401` and learns nothing more: no address, no controller named.
+///    replica that knows no leader ([`Leading::Nobody`]) answers so at once, however fresh its
+///    copy, on a route that does not accept a slightly-old read (every route in this version, and
+///    a request that matched no route; [`routes::wants_on`],
+///    [`torngat_members::leader::Follow::under`]; Q121): it looks at no key and counts no
+///    refusal. A caller refused here gets `401` and learns nothing more: no address, no
+///    controller named.
 /// 3. Then it is served here or, for the administrator on a controller that does not lead, sent
 ///    `307` to the same path and query on the leader's API, before the body is read (the client
 ///    proves its key there again; nothing is done here, nothing is written for the leader), or
@@ -272,11 +277,18 @@ pub async fn require_admin(
     // Only a copy that follows the leader closely answers (Q102 a): one behind catches up first,
     // or answers every request `503`, a caller without a certificate included. It looked at no
     // key, and took no place in the caller's count (Q113 a): requests waiting here do not fill it.
-    if check == KeyCheck::ThisCopy
-        && let Err(e) = state.current.catch_up().await
-    {
-        log_behind(&e);
-        return Err(ApiError::KeyUnchecked);
+    // With no leader known, even a fresh copy answers so at once on a route that does not accept
+    // a slightly-old read (Q121): there is no leader to catch up with.
+    if check == KeyCheck::ThisCopy {
+        let wants = routes::wants_on(state.runs, route.map(routes::Route::copy_read));
+        if Follow::Fresh.under(&leading, wants) != Follow::Fresh {
+            log_behind(&"no leader known");
+            return Err(ApiError::KeyUnchecked);
+        }
+        if let Err(e) = state.current.catch_up().await {
+            log_behind(&e);
+            return Err(ApiError::KeyUnchecked);
+        }
     }
     let reserved = limited
         .map(|l| {
@@ -351,9 +363,10 @@ impl Drop for Held<'_> {
     }
 }
 
-/// Logs that this member's copy cannot catch up with the leader, at most once every
-/// [`BEHIND_LOG_EVERY`]: every request finds it so while it lasts.
-fn log_behind(e: &torngat_members::leader::CatchUpError) {
+/// Logs that this member's copy cannot catch up with the leader (`e`: why, a failed catch-up or no
+/// leader known), at most once every [`BEHIND_LOG_EVERY`]: every request finds it so while it
+/// lasts.
+fn log_behind(e: &dyn std::fmt::Display) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
     if last.is_none_or(|t| t.elapsed() >= BEHIND_LOG_EVERY) {
@@ -437,7 +450,10 @@ enum KeyCheck {
 /// `leading`: from this replica's copy only off the leader, and only when the request is sent on
 /// ([`Place::Redirect`]), told that no leader is known ([`Place::NoLeader`]), or is the version
 /// (this server's own, which the keys guard nothing of). Anything else served off the leader
-/// (reads from a controller's own copy, 8d) needs the current check.
+/// (reads from a controller's own copy, 8d) needs the current check. With no leader known, the
+/// gate makes no copy check on a route that does not accept a slightly-old read
+/// ([`require_admin`], Q121); R3, which serves such a route off the leader, must make its check a
+/// copy check for that allowance to apply.
 fn key_check(route: Option<&routes::Route>, place: Place, leading: &Leading) -> KeyCheck {
     if *leading == Leading::Me {
         return KeyCheck::Current;
