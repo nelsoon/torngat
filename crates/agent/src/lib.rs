@@ -641,7 +641,10 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
         // A moved leader or a new comparison the controller asked for: at once, at most once per
         // [`controllers::QUICK_SPACING`] for both together; otherwise after the usual wait. A
         // round refused for the control protocol waits [`backoff::Policy::refused`] more.
-        let wait = if quick.at_once(moved.is_some() || compare_again, std::time::Instant::now()) {
+        let wait = if quick.at_once(
+            controllers::asked(moved.is_some(), compare_again),
+            std::time::Instant::now(),
+        ) {
             Duration::ZERO
         } else {
             waits.next(held, backoff::spread_seed())

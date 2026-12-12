@@ -337,7 +337,7 @@ impl OutOfReach {
 
 /// Least time between two sessions opened at once ([`QuickWait`]), because a leader moved or the
 /// controller asked for a new comparison; a closer one waits as after any other end.
-pub const QUICK_SPACING: Duration = Duration::from_secs(15);
+pub(crate) const QUICK_SPACING: Duration = Duration::from_secs(15);
 
 /// When the node last opened a session at once, for a moved leader or for a new comparison the
 /// controller asked for: at most once per [`QUICK_SPACING`], whatever the reason (one timer for
@@ -351,6 +351,12 @@ impl QuickWait {
     pub fn at_once(&mut self, asked: bool, now: Instant) -> bool {
         asked && spaced(&mut self.0, now, QUICK_SPACING)
     }
+}
+
+/// Whether a session that ended with a moved leader (`moved`) and/or a request for a new
+/// comparison (`compare_again`) asks for the next one at once ([`QuickWait::at_once`]): either.
+pub fn asked(moved: bool, compare_again: bool) -> bool {
+    moved || compare_again
 }
 
 /// Whether something done at most once per `every` may be done at `now`: not within `every` of
