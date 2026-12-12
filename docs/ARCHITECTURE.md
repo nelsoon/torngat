@@ -63,8 +63,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   read behind one, the caller is checked against the index (`service::stream_caller`), and every
   node identity is read again every 5 s behind a read index and compared with the index, a
   difference rebuilding it (that read goes before the syncs queued when it is due, and is given
-  up after 1 s); a heartbeat there is not liveness. With the setting `leader`, nothing is
-  refused as not current. A stream served as the leader never goes on as a follower's: deposed,
+  up after 1 s); a heartbeat there is not liveness. With the setting `leader`, no new stream
+  or heartbeat is refused as not current (a stream served as a follower when the setting turns
+  to `leader` still ends so). A stream served as the leader never goes on as a follower's: deposed,
   the controller ends it naming the leader (`sync_service::end_lost`), even if by then it could
   serve it as a follower; one served as a follower goes on when it takes over. The gate takes the
   call from its exact path `/<service>/<method>`. The list sent to nodes marks the

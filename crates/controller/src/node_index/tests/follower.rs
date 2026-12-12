@@ -1118,6 +1118,64 @@ async fn a_follower_that_takes_over_keeps_its_streams() {
     store.shutdown().await.unwrap();
 }
 
+/// Case 2, review round 4: a stream opened on a replica that has just taken itself for the leader,
+/// before its first confirmation (its index still serves as a fresh follower's), is not ended as
+/// a leader's stream that would go on as a follower's: it goes on as the leader's once confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_opened_before_the_first_confirmation_goes_on() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    // No confirmation on a tick: the stream's own batch makes the first.
+    let timing = Timing {
+        every: Duration::from_secs(60),
+        ..Timing::default()
+    };
+    let (faults, _reads, index) = follower(
+        &store,
+        Faults {
+            timing: Some(timing),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(index.sync().await);
+    // Elected: it takes itself for the leader, not confirmed yet.
+    faults.follower.store(false, SeqCst);
+    faults.not_leader.store(false, SeqCst);
+    assert!(matches!(
+        index.view(&n("n1"), &cert),
+        View::Ready(As::Follower)
+    ));
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        cert.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    rx.recv().await.unwrap().unwrap();
+    assert!(matches!(
+        index.view(&n("n1"), &cert),
+        View::Ready(As::Leader)
+    ));
+    store
+        .put(
+            ikey("a"),
+            instance("a", Some("n1"), &[]),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let set = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the stream goes on")
+        .unwrap()
+        .unwrap();
+    assert_eq!(set.instances_json.len(), 1);
+    store.shutdown().await.unwrap();
+}
+
 /// A source test (spec 4.4): the batch path of the index's task asks a read index of its own
 /// (`Current::read_index`), never the copy as it is: no `catch_up(` and no `.follow()` there.
 #[test]
