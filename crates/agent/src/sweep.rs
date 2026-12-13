@@ -128,16 +128,18 @@ impl Sweeps {
             return;
         }
         st.running = true;
-        // Not spawned under the std mutex; `running` is set, so no other `note` spawns meanwhile.
+        // The task's lock is taken before the state's is let go (always in that order: state,
+        // then task), so a later `note` that spawns again stores its task after this one, never
+        // before. The spawn is not under the state's lock; the task never takes the task's lock.
+        let mut slot = lock(&self.task);
         drop(st);
-        let task = tokio::spawn(sweep(
+        // The task this replaces, if any, cleared `running` under the state's lock after its
+        // last step and then only returns: aborting it stops no step of a sweep.
+        *slot = Some(crate::Aborting(tokio::spawn(sweep(
             self.sweeper.clone(),
             self.state.clone(),
             [self.changed.clone(), self.ended.clone(), self.wake.clone()],
-        ));
-        // The task it replaces cleared `running` under the state's lock, after its last step: it
-        // may not have returned yet, but aborting it now stops no work in progress.
-        *lock(&self.task) = Some(crate::Aborting(task));
+        ))));
     }
 
     /// What the node reports of its sweeps for removal `forced`, the one the roles it reports
