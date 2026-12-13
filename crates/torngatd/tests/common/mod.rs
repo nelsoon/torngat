@@ -167,3 +167,21 @@ pub fn stop(child: &mut std::process::Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// A loopback address kept for this test program until it ends: a socket bound there with
+/// `SO_REUSEADDR` that does not listen. A dial there is refused, as at an address where nothing
+/// runs; no other process is given the port (a bind to port 0 or a dial's own port skips it),
+/// while a listener of this test or of the program it runs binds it whenever it serves (each binds
+/// with `SO_REUSEADDR` too: tokio's `TcpListener::bind`, `torngat_controller::tls::listen`). A
+/// port picked and let go at once could be taken by another test before it is bound, or answer
+/// where nothing should.
+#[allow(dead_code)]
+pub fn free() -> std::net::SocketAddr {
+    static KEPT: std::sync::Mutex<Vec<tokio::net::TcpSocket>> = std::sync::Mutex::new(Vec::new());
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
+    KEPT.lock().unwrap().push(socket);
+    address
+}

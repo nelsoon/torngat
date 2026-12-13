@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use rcgen::PublicKeyData;
@@ -20,6 +20,8 @@ use torngat_store::testnet::TestNet;
 use torngat_store::{Key, NodeId, Precondition, Store};
 
 mod common;
+
+use common::free;
 
 /// The administrator key of the clusters these tests make.
 static KEY: LazyLock<(String, String)> = LazyLock::new(common::admin_key);
@@ -57,23 +59,6 @@ fn said(o: &Output) -> (bool, String) {
             String::from_utf8_lossy(&o.stderr)
         ),
     )
-}
-
-/// A loopback address kept for this test program until it ends: a socket bound there with
-/// `SO_REUSEADDR` that does not listen. A dial there is refused, as at an address where nothing
-/// runs; no other process is given the port (a bind to port 0 or a dial's own port skips it),
-/// while a listener of this test or of the program it runs binds it whenever it serves (each binds
-/// with `SO_REUSEADDR` too: tokio's `TcpListener::bind`, `torngat_controller::tls::listen`). A
-/// port picked and let go at once could be taken by another test before it is bound, or answer
-/// where nothing should.
-fn free() -> SocketAddr {
-    static KEPT: Mutex<Vec<tokio::net::TcpSocket>> = Mutex::new(Vec::new());
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.set_reuseaddr(true).unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = socket.local_addr().unwrap();
-    KEPT.lock().unwrap().push(socket);
-    address
 }
 
 /// Every file (its bytes) and directory (`None`) under `dir`, by path relative to `dir`.
