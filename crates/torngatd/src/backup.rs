@@ -210,32 +210,37 @@ fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
         && *key != torngat_members::recovery::recovery_key()?)
 }
 
-/// A backup's value of `key` as the restored store gets it: a node identity without its renewal
-/// token (one spent after the backup must not work again, as join tokens are left out), a node
-/// record without what its node reported of its membership ([`without_membership_report`]),
-/// anything else as it is. A node identity or a node record that does not decode is refused
-/// ([`check`] decodes every one of the backup and refuses the restore before anything is written,
-/// so it is not met here); one with nothing to drop is kept byte for byte.
-pub(crate) fn restored_value(key: &Key, value: Vec<u8>) -> Res<Vec<u8>> {
+/// The value of `key` of `what.0` (a backup, or the store a recovery fixes up) as the store
+/// made by `what.1` (the restore, the recovery) keeps it: a node identity without its renewal
+/// token (one spent before must not work again, as join tokens are left out), a node record
+/// without what its node reported of its membership ([`without_membership_report`]), anything
+/// else as it is. A node identity or a node record that does not decode refuses `what.1`
+/// ([`check`] decodes every one of a backup and refuses the restore before anything is written,
+/// and a recovery decodes the node records when it takes the roles, so it is not met there); one
+/// with nothing to drop is kept byte for byte.
+pub(crate) fn kept_value(key: &Key, value: Vec<u8>, what: (&str, &str)) -> Res<Vec<u8>> {
     if key.has_prefix(&keys::nodes()?) {
-        return without_membership_report(key, value);
+        return without_membership_report(key, value, what);
     }
-    without_renewal_token(key, value, ("the backup", "the restore"))
+    without_renewal_token(key, value, what)
 }
 
-/// A backup's node record (`value`, at `key`) without its node's membership report and the time
-/// it was stored (`status.membership`, `status.membership_time`; owner's decision Q120 b): after a
-/// restore, a report is believed only if it was stored after the restore, as the node may have
-/// joined the old cluster since the backup. Until the node registers again, the member gate
-/// refuses it as a node that does not report its membership, and the removal pass ends nothing of
-/// it. A record that does not decode is refused, naming the class of error only (not met in a
-/// restore: [`check`] refused it first).
-fn without_membership_report(key: &Key, value: Vec<u8>) -> Res<Vec<u8>> {
+/// A node record of `what.0` (`value`, at `key`) without its node's membership report and the
+/// time it was stored (`status.membership`, `status.membership_time`; owner's decisions Q120 b for
+/// a restore, Q190 a for a recovery, #240): after a restore or a recovery, a report is believed
+/// only if it was stored after it, as the node may have joined since (the old cluster since the
+/// backup; the same cluster, whose recovery may have lost that join, before the recovery). Until
+/// the node registers again, the member gate refuses it as a node that does not report its
+/// membership, and the removal pass ends nothing of it. A record that does not decode refuses
+/// `what.1`, naming the class of error only.
+fn without_membership_report(key: &Key, value: Vec<u8>, what: (&str, &str)) -> Res<Vec<u8>> {
     let mut node: serde_json::Value = serde_json::from_slice(&value).map_err(|e| {
         format!(
-            "{}: a node record of the backup cannot be read ({:?}): the restore is refused",
+            "{}: a node record of {} cannot be read ({:?}): {} is refused",
             key.as_str(),
-            e.classify()
+            what.0,
+            e.classify(),
+            what.1
         )
     })?;
     let Some(status) = node.get_mut("status").and_then(|s| s.as_object_mut()) else {
@@ -253,7 +258,7 @@ fn without_membership_report(key: &Key, value: Vec<u8>) -> Res<Vec<u8>> {
 
 /// `value` at `key` without its renewal token, if it is a node identity that has one; an identity
 /// of `what.0` that cannot be read refuses `what.1` (the class of error only, never the value).
-pub(crate) fn without_renewal_token(key: &Key, value: Vec<u8>, what: (&str, &str)) -> Res<Vec<u8>> {
+fn without_renewal_token(key: &Key, value: Vec<u8>, what: (&str, &str)) -> Res<Vec<u8>> {
     if !key.has_prefix(&keys::node_identities()?) {
         return Ok(value);
     }
@@ -947,7 +952,7 @@ pub(crate) async fn fill(
     });
     for (k, v) in rows {
         if restored(&k, &me)? {
-            let v = restored_value(&k, v)?;
+            let v = kept_value(&k, v, ("the backup", "the restore"))?;
             store.put(k, v, Precondition::Absent).await?;
         }
     }
