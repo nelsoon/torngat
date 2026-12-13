@@ -759,7 +759,10 @@ mod tests {
         };
         for shown in [format!("{stored:?}"), format!("{stored:#?}")] {
             no_value(&shown);
-            assert!(shown.contains("14"), "the length is shown: {shown}");
+            assert!(
+                shown.contains("value_len: 14"),
+                "the length is shown: {shown}"
+            );
         }
         assert_eq!(
             t.to_string(),
