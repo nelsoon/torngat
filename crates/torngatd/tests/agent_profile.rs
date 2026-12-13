@@ -830,10 +830,10 @@ fn programs_a_helper_runs(name: &str) -> BTreeSet<String> {
         .and_then(|l| l.strip_prefix("#!"))
         .expect("a #! line");
     programs.insert(format!("/usr{}", interpreter.trim()));
+    // The keywords are dropped before a command's first word (below).
     let builtins = [
         "exit", "printf", "echo", "local", "return", "test", "true", "false", "read", "set",
-        "break", "continue", "fi", "done", "esac", "case", "then", "else", "elif", "do", "if",
-        "while", "until", "!",
+        "break", "continue", "fi", "done", "esac", "case",
     ];
     for line in code_lines(&text) {
         if line.starts_with("((") {
@@ -878,11 +878,10 @@ fn programs_a_helper_runs(name: &str) -> BTreeSet<String> {
 #[test]
 fn every_exec_rule_names_a_program_the_agent_runs() {
     let code = programs_the_code_names();
-    let mut helpers = BTreeSet::new();
-    for name in HELPERS {
-        let runs = programs_a_helper_runs(name);
-        helpers.extend(runs);
-    }
+    let helpers: BTreeSet<String> = HELPERS
+        .into_iter()
+        .flat_map(programs_a_helper_runs)
+        .collect();
     for must in [
         "/usr/bin/bash",
         "/usr/bin/od",
