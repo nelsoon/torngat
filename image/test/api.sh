@@ -98,7 +98,7 @@ boot_node() {
   start_node
   local fp
   fp=$(admin_key "$work/admin.pem") || fail "making the administrator's key"
-  guest torngatd init --allow-unsealed-root --name n1 --peer-address "$peer_address" --admin-key "$fp" >"$work/init.log" 2>&1 ||
+  guest torngatd init --roles controller,compute --allow-unsealed-root --name n1 --peer-address "$peer_address" --admin-key "$fp" >"$work/init.log" 2>&1 ||
     { tail -n 10 "$work/init.log" >&2; fail "torngatd init"; }
   guest systemctl start torngatd
   guest cat /var/lib/torngat/identity/ca.pem >"$work/ca.pem"
