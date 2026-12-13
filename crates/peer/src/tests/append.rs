@@ -7,7 +7,10 @@ use openraft::EntryPayload;
 use openraft::alias::{EntryOf, LogIdOf, MembershipOf, VoteOf};
 use openraft::impls::leader_id_adv::LeaderId;
 use openraft::raft::AppendEntriesRequest;
-use torngat_store::{Command, MAX_PAYLOAD_ENTRIES, MAX_VALUE_LEN, Precondition, TypeConfig};
+use torngat_store::{
+    Command, Condition, MAX_CONDITIONS, MAX_OPERATIONS, MAX_PAYLOAD_ENTRIES, MAX_TRANSACTION_BYTES,
+    MAX_VALUE_LEN, Operation, Precondition, Transaction, TypeConfig,
+};
 
 use super::key;
 use crate::Form;
@@ -373,4 +376,177 @@ fn a_snapshot_head_decodes_to_what_openraft_wrote() {
     let bytes = rmp_serde::to_vec_named(&(&vote, &meta)).unwrap();
     let (v, m) = crate::service::decode_head(Form::MsgpackOpenraft0_10, &bytes).unwrap();
     assert_eq!((v, m), (vote, meta));
+}
+
+fn transaction(term: u64, index: u64, t: Transaction) -> EntryOf<TypeConfig> {
+    entry(term, index, EntryPayload::Normal(Command::Transaction(t)))
+}
+
+fn deletes(n: usize) -> Vec<Operation> {
+    (0..n)
+        .map(|i| Operation::Delete {
+            key: key(&format!("d{i}")),
+        })
+        .collect()
+}
+
+/// A transaction entry that breaks a rule of its version is refused before Raft sees it: a
+/// version this release does not know (it would stop this replica when applied), a key twice, no
+/// operation, over a limit. A valid one passes, also after the bounded decoding.
+#[test]
+fn an_append_with_an_invalid_transaction_is_refused_before_raft() {
+    let valid = Transaction::new(
+        vec![Condition::Revision {
+            key: key("node"),
+            revision: 4,
+        }],
+        vec![Operation::Put {
+            key: key("placed"),
+            value: vec![7; 100],
+        }],
+    );
+    let rpc = append(Some(log_id(3, 4)), vec![transaction(3, 5, valid.clone())]);
+    check(&rpc, None).unwrap();
+    assert_eq!(roundtrip(&rpc).unwrap().entries, rpc.entries);
+
+    let refused = |t: Transaction| {
+        why(check(
+            &append(Some(log_id(3, 4)), vec![transaction(3, 5, t)]),
+            None,
+        ))
+    };
+    let mut later = valid.clone();
+    later.version = 2;
+    assert_eq!(
+        refused(later),
+        "a transaction entry: transaction version 2 is unknown to this release; refused"
+    );
+    let mut twice = valid.clone();
+    twice.operations.push(twice.operations[0].clone());
+    assert_eq!(
+        refused(twice),
+        "a transaction entry: a key twice among a transaction's operations"
+    );
+    let mut twice = valid.clone();
+    twice.conditions.push(twice.conditions[0].clone());
+    assert_eq!(
+        refused(twice),
+        "a transaction entry: a key twice among a transaction's conditions"
+    );
+    assert_eq!(
+        refused(Transaction::new(valid.conditions.clone(), vec![])),
+        "a transaction entry: a transaction with no operation"
+    );
+    let too_large = |t| {
+        assert!(refused(t).starts_with("a transaction entry: a transaction of more than"));
+    };
+    too_large(Transaction::new(vec![], deletes(MAX_OPERATIONS + 1)));
+    let conditions = (0..=MAX_CONDITIONS)
+        .map(|i| Condition::Exists {
+            key: key(&format!("c{i}")),
+        })
+        .collect();
+    too_large(Transaction::new(conditions, deletes(1)));
+    let room = MAX_TRANSACTION_BYTES - key("placed").as_str().len();
+    let put = |len| Operation::Put {
+        key: key("placed"),
+        value: vec![7; len],
+    };
+    too_large(Transaction::new(vec![], vec![put(room + 1)]));
+    check(
+        &append(
+            Some(log_id(3, 4)),
+            vec![transaction(3, 5, Transaction::new(vec![], vec![put(room)]))],
+        ),
+        None,
+    )
+    .unwrap();
+}
+
+/// A transaction's lists are bounded while they are decoded, by the store's own type: one past
+/// its limit ends the decoding of the append; at the limit it decodes.
+#[test]
+fn a_transactions_lists_are_bounded_while_decoding() {
+    let body = |n: usize| {
+        let t = Transaction::new(vec![], deletes(n));
+        crate::service::encode(
+            Form::MsgpackOpenraft0_10,
+            &append(Some(log_id(3, 4)), vec![transaction(3, 5, t)]),
+        )
+        .unwrap()
+    };
+    decode(Form::MsgpackOpenraft0_10, &body(MAX_OPERATIONS)).unwrap();
+    let e = decode(Form::MsgpackOpenraft0_10, &body(MAX_OPERATIONS + 1)).unwrap_err();
+    assert_eq!(
+        e.message(),
+        format!(
+            "a transaction of more than {MAX_CONDITIONS} conditions or {MAX_OPERATIONS} operations"
+        )
+    );
+}
+
+/// The largest valid transaction (every list full, keys of the longest form, the rest of the
+/// bytes in one value of bytes that MessagePack encodes in two each) fits the room the message
+/// bound leaves per entry, so an append of the most entries of it fits the bound, and passes.
+#[test]
+fn the_largest_transactions_fit_the_message_bound() {
+    use torngat_store::key::{MAX_KEY_LEN, MAX_SEGMENT_LEN};
+    // Distinct keys of about `MAX_KEY_LEN` bytes.
+    let long = |i: usize| {
+        let seg = "x".repeat(MAX_SEGMENT_LEN);
+        let mut segs = vec![format!("k{i}")];
+        let mut len = "compute".len() + 1 + segs[0].len();
+        while len + 1 + MAX_SEGMENT_LEN <= MAX_KEY_LEN {
+            segs.push(seg.clone());
+            len += 1 + MAX_SEGMENT_LEN;
+        }
+        torngat_store::Key::new("compute", segs.iter().map(String::as_str)).unwrap()
+    };
+    let conditions: Vec<Condition> = (0..MAX_CONDITIONS)
+        .map(|i| Condition::Revision {
+            key: long(i),
+            revision: u64::MAX,
+        })
+        .collect();
+    let mut operations: Vec<Operation> = (1..MAX_OPERATIONS)
+        .map(|i| Operation::Delete { key: long(100 + i) })
+        .collect();
+    let keys: usize = conditions
+        .iter()
+        .map(|c| c.key().as_str().len())
+        .chain(operations.iter().map(|o| o.key().as_str().len()))
+        .sum::<usize>()
+        + long(100).as_str().len();
+    operations.push(Operation::Put {
+        key: long(100),
+        value: vec![0xff; MAX_TRANSACTION_BYTES - keys],
+    });
+    let largest = Transaction::new(conditions, operations);
+    assert_eq!(largest.size(), MAX_TRANSACTION_BYTES);
+    largest.check().unwrap();
+    let one = crate::service::encode(
+        Form::MsgpackOpenraft0_10,
+        &transaction(3, 5, largest.clone()),
+    )
+    .unwrap();
+    let n = MAX_PAYLOAD_ENTRIES as usize;
+    assert!(
+        one.len() <= crate::MAX_MESSAGE_BYTES / n,
+        "{} bytes",
+        one.len()
+    );
+    let rpc = append(
+        Some(log_id(3, 4)),
+        (0..n as u64)
+            .map(|i| transaction(3, 5 + i, largest.clone()))
+            .collect(),
+    );
+    let body = crate::service::encode(Form::MsgpackOpenraft0_10, &rpc).unwrap();
+    assert!(
+        body.len() <= crate::MAX_MESSAGE_BYTES,
+        "{} bytes",
+        body.len()
+    );
+    let back = decode(Form::MsgpackOpenraft0_10, &body).unwrap();
+    check(&back, None).unwrap();
 }

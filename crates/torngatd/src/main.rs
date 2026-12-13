@@ -647,31 +647,79 @@ fn node_name(raw: &str) -> Res<Name> {
 
 /// Holds `data`, the node's state directory, for as long as the file returned is open: an
 /// exclusive `flock` on the directory itself, which `run` holds while the daemon runs (released
-/// with the process) and the node halves of the offline commands ([`offline::node_half`]) take
-/// before they read or change anything; the controller program and the controller halves take the
-/// controller's directory the same way. Refused while another process holds it.
+/// with the process), the node halves of the offline commands ([`offline::node_half`]) take before
+/// they read or change anything, and `join`, `init` and `restore` before they make or write a key
+/// (#227, through [`hold_fresh`]); the controller program and the controller halves take the
+/// controller's directory the same way ([`hold_controller_dir`]). Refused with [`Busy`] while
+/// another process holds it, as [`hold`] and [`hold_fresh`] are.
 fn hold_state(data: &Path) -> Res<std::fs::File> {
+    hold(data, STOP_FIRST)
+}
+
+/// [`hold_state`], refused with a [`Busy`] that says `busy`.
+fn hold(data: &Path, busy: &'static str) -> Res<std::fs::File> {
     let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
     match dir.try_lock() {
         Ok(()) => Ok(dir),
-        Err(std::fs::TryLockError::WouldBlock) => Err(Box::new(Busy(data.to_path_buf()))),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Box::new(Busy(data.to_path_buf(), busy))),
         Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", data.display()).into()),
     }
 }
 
-/// [`hold_state`] refused: another process holds the state directory `.0`. `torngatd` ends with
-/// [`EXIT_BUSY`] on it.
+/// [`hold`], then `fresh` (the command's check for a node already there) again under it: a
+/// `join`, `init` or `restore` may have set up the node between the command's first check and
+/// the lock (#227). The directory is let go when `fresh` refuses.
+fn hold_fresh(data: &Path, busy: &'static str, fresh: fn(&Path) -> Res<()>) -> Res<std::fs::File> {
+    let held = hold(data, busy)?;
+    #[cfg(test)]
+    if let Some(meanwhile) = tests::SET_UP_MEANWHILE.take() {
+        meanwhile(data);
+    }
+    fresh(data)?;
+    Ok(held)
+}
+
+/// The first check of `init` and of a `restore` on an empty state directory, before they hold it
+/// or write anything ([`fresh_node`] again once they hold it, through [`hold_fresh`]): a node
+/// already there is refused as such (exit 1), even while its daemon runs. An `identity/` without
+/// a node is a command's still running if another process holds the directory (a join holds it
+/// before it makes `identity/`): busy, exit 75 (owner's decision Q219 a); otherwise what an
+/// interrupted setup left (a partial setup). The lock is only tried, never kept.
+fn fresh_node_or_busy(data: &Path) -> Res<()> {
+    fresh(data)?;
+    if data.join("identity").exists() {
+        drop(hold_state(data)?);
+        // A node may have been completed since the first look, or this is a partial setup.
+        fresh_node(data)?;
+    }
+    Ok(())
+}
+
+/// [`hold`] for the controller program's directory ([`controller_dir`]), which no join takes.
+fn hold_controller_dir(cdata: &Path) -> Res<std::fs::File> {
+    hold(cdata, STOP_CONTROLLER)
+}
+
+/// What [`Busy`] says on a node's state directory: the daemon, an offline command or a join holds
+/// it.
+const STOP_FIRST: &str = "torngatd is running on this state directory (stop it first: \
+                          `systemctl stop torngatd torngat-controller`), or a torngatd join \
+                          is (wait for it to end)";
+/// What it says on the controller program's directory, which no join takes.
+const STOP_CONTROLLER: &str = "torngatd is running on this state directory (stop it first: \
+                               `systemctl stop torngatd torngat-controller`)";
+/// What it says to `join`: most likely another join holds it, which ends by itself.
+const WAIT_FOR_JOIN: &str =
+    "another torngatd join (or torngatd) holds this state directory: wait for it to end";
+
+/// [`hold_state`] refused: another process holds the state directory `.0`; `.1` says what to do.
+/// `torngatd` ends with [`EXIT_BUSY`] on it.
 #[derive(Debug)]
-struct Busy(PathBuf);
+struct Busy(PathBuf, &'static str);
 
 impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}: torngatd is running on this state directory (stop it first: `systemctl stop \
-             torngatd torngat-controller`)",
-            self.0.display()
-        )
+        write!(f, "{}: {}", self.0.display(), self.1)
     }
 }
 
@@ -918,11 +966,12 @@ const CONTROLLER_STATE: [&str; 3] = ["pki", "store", "keys"];
 /// nor 1 or 2 (any failure, a bad command line).
 pub(crate) const EXIT_RECOVERY_CUT_SHORT: u8 = 78;
 /// The exit status of `torngatd` refused because another process holds the state directory it
-/// holds itself ([`Busy`], from [`hold_state`]): every command that takes it, `run`, the
-/// controller program and the offline commands' halves included (owner's decision Q62 a). An
-/// offline command whose controller half ends so still ends with 1: the node half reports the
-/// half's end as an error of its own. The agent reads it from the wipe's unit (or its child) and
-/// reports the membership `clearing` with the reason `busy` (RR-2, #240, owner's decision Q50 a).
+/// holds itself ([`Busy`], from [`hold_state`], [`hold`] or [`hold_fresh`]): every command that
+/// takes it, `run`, `join`, the controller program and the offline commands' halves included
+/// (owner's decision Q62 a). An offline command whose controller half ends so still ends with 1:
+/// the node half reports the half's end as an error of its own. The agent reads it from the wipe's
+/// unit (or its child) and reports the membership `clearing` with the reason `busy` (RR-2, #240,
+/// owner's decision Q50 a).
 /// Pinned as [`EXIT_RECOVERY_CUT_SHORT`] is (`the_wipe_s_exit_statuses_are_pinned`).
 pub(crate) const EXIT_BUSY: u8 = 75;
 /// The exit status of `torngatd controller-wipe` refused for want of the controller program's
@@ -1161,11 +1210,14 @@ async fn join(
 ) -> Res<()> {
     let name = node_name(&name)?;
     fresh(&data)?;
-    let token = std::fs::read_to_string(&token_file)?;
+    let token = zeroize::Zeroizing::new(std::fs::read_to_string(&token_file)?);
     let join_addr = host_port(&controller, join_port)?;
     let control_addr = host_port(&controller, control_port)?;
     let key_cfg = node_key::choose(tpm, &tpm_device)?;
     data_root(&data)?;
+    // One join at a time on a state directory (#227): held until the join ends, before any key
+    // is made, resumed or written.
+    let _held = hold_fresh(&data, WAIT_FOR_JOIN, fresh)?;
     let ident = data.join("identity");
     private_dir(&ident)?;
     let (key, resume) = node_key::create_or_resume(&ident, &key_cfg, node_key::SaveTpmKey::AtJoin)?;
@@ -3278,6 +3330,83 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
+    /// What another process does between a command's first check and [`hold_fresh`]'s lock, in
+    /// tests: run once, by the next [`hold_fresh`] on this thread ([`set_up_meanwhile`]).
+    type Meanwhile = Box<dyn FnOnce(&Path)>;
+    thread_local! {
+        pub(crate) static SET_UP_MEANWHILE: std::cell::RefCell<Option<Meanwhile>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The node in `data` is set up (half: `identity/`, or whole: `node.json`, as `whole` says)
+    /// by "another process" just after the next [`hold_fresh`] on this thread takes the
+    /// directory, before its check.
+    pub(crate) fn set_up_meanwhile(whole: bool) {
+        SET_UP_MEANWHILE.set(Some(Box::new(move |data| {
+            if whole {
+                std::fs::write(data.join("node.json"), "{}").unwrap();
+            } else {
+                private_dir(&data.join("identity")).unwrap();
+            }
+        })));
+    }
+
+    /// Whether [`set_up_meanwhile`]'s setup ran: the command took the directory through
+    /// [`hold_fresh`].
+    pub(crate) fn set_up_ran() -> bool {
+        SET_UP_MEANWHILE.with_borrow(Option::is_none)
+    }
+
+    /// [`hold_fresh`] on a half-set-up directory (`identity/` and no `node.json`), which a check
+    /// for `node.json` alone passes: `fresh_node` under the lock refuses it, and the directory is
+    /// let go. On an empty one it holds the directory.
+    #[test]
+    fn hold_fresh_checks_again_under_the_lock_and_lets_go_when_it_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("torngat");
+        data_root(&data).unwrap();
+        let held = hold_fresh(&data, STOP_FIRST, fresh_node).unwrap();
+        let e = hold_state(&data).unwrap_err().to_string();
+        assert!(e.contains("torngatd is running"), "{e}");
+        drop(held);
+        private_dir(&data.join("identity")).unwrap();
+        fresh(&data).unwrap();
+        let e = hold_fresh(&data, STOP_FIRST, fresh_node)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("holds a partial setup"), "{e}");
+        drop(hold_state(&data).unwrap());
+    }
+
+    /// `join` checks again for a node under the lock (#227): a node set up by another join
+    /// between its first check and the lock is refused, before any key is made or written.
+    #[tokio::test]
+    async fn a_node_set_up_while_join_took_the_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("torngat");
+        let token_file = dir.path().join("token");
+        std::fs::write(&token_file, "not used").unwrap();
+        set_up_meanwhile(true);
+        let e = join(
+            data.clone(),
+            "127.0.0.1".into(),
+            token_file,
+            "n2".into(),
+            (1, 1),
+            (TpmMode::Off, "none".into()),
+            DiskProtection::NoMarker,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            set_up_ran(),
+            "join did not take the directory with hold_fresh: {e}"
+        );
+        assert!(e.contains("already holds a node"), "{e}");
+        assert!(!data.join("identity").exists(), "a key made");
+    }
+
     /// #144 step 1, S1-7b (Q16 a): the exit status of a recovery cut short is pinned. The agent
     /// of one release reads the program of the same release, but the value is also what a node's
     /// status is made of: a change is a change of the contract, not a refactoring.
@@ -3300,7 +3429,7 @@ mod tests {
         for s in [EXIT_BUSY, EXIT_NO_EVIDENCE] {
             assert!(!matches!(s, 0..=2 | 200..), "{s}");
         }
-        let busy = Busy(PathBuf::from("/var/lib/torngat-controller"));
+        let busy = Busy(PathBuf::from("/var/lib/torngat-controller"), STOP_FIRST);
         assert_eq!(exit_status(&busy), EXIT_BUSY);
         assert_eq!(exit_status(&kept::NoEvidence::Copy(5)), EXIT_NO_EVIDENCE);
         let store = kept::NoEvidence::Store(PathBuf::from("store"));
