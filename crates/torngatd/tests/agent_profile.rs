@@ -22,6 +22,8 @@ const TOOLS: [(&str, &[&str]); 5] = [
 /// The rule file the base image writes at each boot (`apparmor-root`), included by its absolute
 /// path: the one include that is not under the extension's directory.
 const ROOT_DEVICE: &str = "include \"/run/torngat-apparmor/root-device\"";
+/// The one flag, on the agent's and `ip`'s profiles only (Q192 a).
+const DISCONNECTED: &str = "flags=(attach_disconnected.path=/disconnected/)";
 
 fn repo(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -219,7 +221,11 @@ fn the_agent_s_capabilities_are_the_unit_s_bound() {
 
 /// Q166 a, and the loader's contract (the base image's `apparmor-load`, `--base` this directory):
 /// six profiles, each with a bare name (no attachment: they are reached only by the unit and by
-/// the agent's exec rules) and no flags (no complain mode, no `attach_disconnected`); every
+/// the agent's exec rules) and no flags but one: `attach_disconnected` with the fixed name
+/// `/disconnected/` on the agent's and `ip`'s profiles, which `ip netns add` needs for its own
+/// `/proc/self/ns/net` and its bind mount's source (owner's decision Q192 a, lab L0 5). No complain
+/// mode, no other flag. Those two allow that one name and nothing under it, so a file of a detached
+/// mount (`/disconnected/<path>`) stays refused (M6); no other profile names it. Every
 /// include in the `<…>` form, naming a file of the extension, but the root device's rule by its
 /// absolute path, a plain include (never "if exists") in each profile whose rules name a
 /// device-mapper node; nothing from `/etc/apparmor`, no abstraction, tunable or variable. The file
@@ -260,9 +266,28 @@ fn no_profile_has_a_flag_an_attachment_or_an_include_outside_the_extension() {
         .collect();
     let want: Vec<String> = rule_files()
         .iter()
-        .map(|(r, _)| format!("profile {} {{", profile_name(r)))
+        .map(|(r, _)| match r.as_str() {
+            "agent" | "ip" => format!("profile {} {DISCONNECTED} {{", profile_name(r)),
+            _ => format!("profile {} {{", profile_name(r)),
+        })
         .collect();
     assert_eq!(headers, want);
+    // The one name of a path-less file the two allow, and only them: read it, bind it to a
+    // namespace file. Nothing else names it.
+    for (r, text) in rule_files() {
+        let named: Vec<&str> = statements(&text)
+            .into_iter()
+            .filter(|s| s.contains("/disconnected"))
+            .collect();
+        let want: Vec<&str> = match r.as_str() {
+            "agent" | "ip" => vec![
+                "/disconnected/ r,",
+                "mount options=(rw, bind) /disconnected/ -> /run/netns/*,",
+            ],
+            _ => vec![],
+        };
+        assert_eq!(named, want, "{r}");
+    }
     // Each block: base, its own rules, and the root device's rule when its rules name dm nodes.
     let mut blocks = main.split("\nprofile ").skip(1);
     for (r, text) in rule_files() {
@@ -295,6 +320,9 @@ fn no_profile_has_a_flag_an_attachment_or_an_include_outside_the_extension() {
     {
         let text = read(file);
         for l in code_lines(&text) {
+            if headers.contains(&l) {
+                continue;
+            }
             for bad in [
                 "flags=",
                 "<abstractions/",
@@ -402,7 +430,13 @@ fn every_exec_is_inherit_or_one_of_the_five_stacks() {
     assert_eq!(stacked, want);
     let main = main_file();
     for (target, _) in &stacked {
-        assert!(main.contains(&format!("\nprofile {target} {{")), "{target}");
+        // ip's carries the one flag (Q192 a), the others none.
+        let header = if target == "torngat-agent-ip" {
+            format!("\nprofile {target} {DISCONNECTED} {{")
+        } else {
+            format!("\nprofile {target} {{")
+        };
+        assert!(main.contains(&header), "{target}");
     }
     for (name, text) in rule_files() {
         let execs = exec_rules(&text);
@@ -423,16 +457,17 @@ fn every_exec_is_inherit_or_one_of_the_five_stacks() {
 
 /// The mount rules of `ip netns add` and `del`, the only mounts the agent makes since it enters
 /// namespaces itself (Q72 a, Q157 a): in the agent's profile and `ip`'s, the same text, and in no
-/// other. None names `/`, `/sys` or a file system type, so that no new sysfs or remount of `/` is
+/// other. Their text is what the lab saw (L0 5): `/run/netns` made a mount of its own by an rbind
+/// the first time, made shared, a namespace file bound there from the path-less nsfs file (named
+/// `/disconnected/` under Q192 a's flag), and unmounted by `del`. None names `/`, `/sys` or a file system type, so that no new sysfs or remount of `/` is
 /// allowed; `pivot_root` is denied.
 #[test]
 fn the_mount_rules_are_the_namespace_ones() {
     let pinned = [
         "mount options=(rw, rshared) -> /run/netns/,",
-        "mount options=(rw, bind) /run/netns/ -> /run/netns/,",
-        "mount options=(rw, bind) /proc/*/ns/net -> /run/netns/*,",
+        "mount options=(rw, rbind) /run/netns/ -> /run/netns/,",
+        "mount options=(rw, bind) /disconnected/ -> /run/netns/*,",
         "umount /run/netns/*,",
-        "umount /run/netns/,",
     ];
     let mount_rules = |text: &str| -> Vec<String> {
         statements(text)
