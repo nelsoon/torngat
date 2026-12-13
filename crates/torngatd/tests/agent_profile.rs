@@ -962,6 +962,51 @@ fn each_profile_s_network_rules_are_these() {
     }
 }
 
+/// Each profile's signal rules, exactly (peers are matched against the whole label, the stack
+/// included). The agent signals itself and its tools; every profile takes the unit's stop and the
+/// agent's kill (`rules/base`). `zpool` signals its own threads (seen on the lab, 2026-12-13: under
+/// `torngat-agent//&torngat-agent-zfs` an import finds no pool without both its rules): the zfs
+/// stack may signal only itself, the agent's half of it takes those signals, and no other peer.
+#[test]
+fn each_profile_s_signal_rules_are_these() {
+    let signal = |text: &str| -> Vec<String> {
+        statements(text)
+            .into_iter()
+            .filter(|s| s.strip_prefix("deny ").unwrap_or(s).starts_with("signal"))
+            .map(String::from)
+            .collect()
+    };
+    let zfs_stack = "torngat-agent//&torngat-agent-zfs";
+    for (name, want) in [
+        (
+            "base",
+            vec![
+                "signal (receive) peer=unconfined,".to_owned(),
+                "signal (receive) peer=torngat-agent,".to_owned(),
+            ],
+        ),
+        (
+            "agent",
+            vec![
+                "signal (send) peer=torngat-agent,".to_owned(),
+                "signal (send) peer=torngat-agent//&torngat-agent-*,".to_owned(),
+                "signal (send) peer=torngat-agent-*,".to_owned(),
+                format!("signal (receive) peer={zfs_stack},"),
+            ],
+        ),
+        ("lvm", vec![]),
+        ("cryptsetup", vec![]),
+        (
+            "zfs",
+            vec![format!("signal (send, receive) peer={zfs_stack},")],
+        ),
+        ("ip", vec![]),
+        ("nft", vec![]),
+    ] {
+        assert_eq!(signal(&rules(name)), want, "{name}");
+    }
+}
+
 /// Senior review S2: the allow rules with `**` (a whole tree), by file, exactly; a new one, or one
 /// widened, is a change of this list.
 #[test]
