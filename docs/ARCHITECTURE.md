@@ -176,8 +176,11 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   entry's changes as one group (`Watch::next_group`; `next` gives them one by one, and a lag
   falls between groups). A transaction is a log entry of its own version: a replica that does not
   know the version stops rather than skip it. The join is the first caller outside the store
-  (its token's delete and the node's identity in one write, #258), with no gate: every controller
-  runs a release that reads the entry (alpha: all are updated together).
+  (its token's delete and the node's identity in one write, #258), with no gate: the operator must
+  update every controller to a release that reads the entry before the next join (alpha: all are
+  updated together); nothing checks it. A member on a build before #408 refuses the append that
+  holds it: a majority of them stops all commits from the first join on until they are updated, a
+  minority stops following. Nothing committed is lost.
 - Reads are up to date by default. The leader reads behind its own read index (a quorum confirms
   it still leads, then it waits for its apply). Another replica reads the same way: the peer
   service (`crates/peer`, `Cluster.ReadIndex`) asks the leader for a read index

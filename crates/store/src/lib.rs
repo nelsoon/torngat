@@ -750,12 +750,7 @@ impl Store {
         let res = tokio::time::timeout(self.write_timeout, self.raft.client_write(cmd))
             .await
             .map_err(|_| StoreError::Unavailable)?
-            .map_err(|e| match e.api_error() {
-                Some(ClientWriteError::ForwardToLeader(f)) => StoreError::NotLeader {
-                    leader: f.leader_id,
-                },
-                _ => self.raft_err(e),
-            })?;
+            .map_err(|e| write_err(e, |e| self.raft_err(e)))?;
         match res.data {
             Response::Applied { revision } => Ok(revision),
             Response::PreconditionFailed { current } => {
@@ -1556,10 +1551,56 @@ impl Watch {
     }
 }
 
+/// A write's error from openraft as the store reports it; anything but a refusal to route goes to
+/// `raft_err` ([`Store::raft_err`]).
+///
+/// Only `ClientWriteError::ForwardToLeader` is [`StoreError::NotLeader`], a definite "nothing
+/// written": openraft 0.10.2 answers it only before the write's entry is appended
+/// (`RaftCore::write_entries` and `ensure_writable_leader_handler`, `src/core/raft_core.rs`:
+/// "This proposal was rejected before its entry was appended", `src/errors/mod.rs`).
+/// `ClientWriteError::LogEntryDiscarded` carries a `ForwardToLeader` too, but its entry was
+/// appended and then discarded on a leader change, and "may have committed or may still commit
+/// through another leader" (`discard_client_responders_upto`, `run_truncate_log`): it must keep
+/// going to `raft_err` ([`StoreError::Raft`], an unknown outcome). So never match with
+/// `try_as_ref::<ForwardToLeader>`, which openraft implements for both variants.
+fn write_err(
+    e: RaftError<TypeConfig, ClientWriteError<TypeConfig>>,
+    raft_err: impl FnOnce(RaftError<TypeConfig, ClientWriteError<TypeConfig>>) -> StoreError,
+) -> StoreError {
+    match e.api_error() {
+        Some(ClientWriteError::ForwardToLeader(f)) => StoreError::NotLeader {
+            leader: f.leader_id,
+        },
+        _ => raft_err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// A write refused before its entry was appended is `NotLeader` (nothing written); one whose
+    /// appended entry was discarded on a leader change is not: it may still commit (`Raft`, an
+    /// unknown outcome), although openraft gives it a `ForwardToLeader` too.
+    #[test]
+    fn only_a_write_refused_before_its_append_is_not_leader() {
+        use openraft::error::ForwardToLeader;
+        let forward = ForwardToLeader::<TypeConfig>::new(2, Node::default());
+        let e = write_err(
+            RaftError::APIError(ClientWriteError::ForwardToLeader(forward.clone())),
+            StoreError::from,
+        );
+        assert!(
+            matches!(e, StoreError::NotLeader { leader: Some(2) }),
+            "{e}"
+        );
+        let e = write_err(
+            RaftError::APIError(ClientWriteError::LogEntryDiscarded(forward)),
+            StoreError::from,
+        );
+        assert!(matches!(e, StoreError::Raft(_)), "{e}");
+    }
 
     /// Pins each setting and its reason (see their documentation).
     #[test]

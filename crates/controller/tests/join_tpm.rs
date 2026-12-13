@@ -686,6 +686,7 @@ async fn a_join_cut_by_a_leader_change_spends_nothing() {
     assert!(j.identity_revision("n1").await.is_some());
     j.shutdown().await;
 }
+
 /// One write per join (#258), for `FinishTpmJoin`: a watch on the tokens and the identities sees
 /// the token's delete and the identity's put as one group of changes, at one revision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -362,6 +362,7 @@ fn not_confirmed(token_id: &str, node: &Name, e: &StoreError) -> Status {
          node was not enrolled",
     )
 }
+
 /// One answer for every token problem (unknown, wrong secret, expired, other node, already used),
 /// so the endpoint tells a caller nothing about which tokens exist.
 fn denied() -> Status {

@@ -514,6 +514,7 @@ async fn only_the_tpm_join_answer_may_exceed_16_kib() {
     assert!(s.message().contains("unknown or expired challenge"), "{s}");
     e.store.shutdown().await.unwrap();
 }
+
 /// What a join whose write was not confirmed answers (`UNAVAILABLE`).
 const NOT_CONFIRMED: &str = "the join was not confirmed: run `torngatd join` again; the same token \
                              works if the node was not enrolled";
@@ -625,9 +626,10 @@ async fn a_join_not_confirmed_says_to_join_again_with_the_same_token() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A node that drops its call while the join's write waits on a stalled disk: once the disk is
-/// back, the token is there exactly when the node is not enrolled, and joining again with the
-/// same key and token succeeds.
+/// A node that drops its call while the join's write waits on a stalled disk, a moment after the
+/// write was asked (its entry appended and committed, not applied): once the disk is back, the
+/// write is there whole (the node enrolled, the token gone), and joining again with the same key
+/// and token succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_dropped_during_its_write_leaves_the_token_or_the_node() {
     let e = Arc::new(common::env_with(Vec::new(), false, false).await);
@@ -640,17 +642,19 @@ async fn a_join_dropped_during_its_write_leaves_the_token_or_the_node() {
         let (e, text, key) = (e.clone(), text.clone(), key.clone());
         async move { raw_join(&e, &text, "n2", &key).await }
     });
-    // Dropped once the write is asked of the store.
+    // Dropped a moment after the write is asked of the store.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while e.store.op_counts().1 == before {
         assert!(tokio::time::Instant::now() < deadline, "no write asked");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    tokio::time::sleep(Duration::from_millis(50)).await;
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
     tokio::time::sleep_until(back).await;
     let (token, enrolled) = token_and_identity(&e, &text, "n2").await;
     assert_ne!(token, enrolled, "token {token}, enrolled {enrolled}");
+    assert!(enrolled, "the committed write was lost");
     join_with(&e.join, &text, &n("n2"), &key, true)
         .await
         .unwrap();
