@@ -501,6 +501,9 @@ pub(crate) struct InitArgs {
 pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
     let name = crate::node_name(&a.name)?;
     crate::admin_keys_from(&a.admin_key, crate::ADMIN_KEY_NAME)?;
+    // A join (or another command) in progress is busy, before its leftovers are a partial setup
+    // (Q219 a).
+    crate::refuse_if_held(data)?;
     crate::fresh_node(data)?;
     let required = a.tpm == crate::TpmRequirement::Required;
     let key_cfg = node_key::for_controller(required, &a.tpm_device)?;
@@ -658,6 +661,7 @@ pub(crate) fn restore(
         };
         (own_ca, own_node) = (Some(read("ca.pem")?), Some(read("node.pem")?));
     } else {
+        crate::refuse_if_held(data)?;
         crate::fresh_node(data)?;
     }
     let command = Command::Restore(Box::new(super::wire::Restore {

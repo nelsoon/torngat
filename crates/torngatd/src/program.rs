@@ -571,7 +571,7 @@ pub(crate) async fn controller(a: Args) -> Res<()> {
     // Made by systemd (`StateDirectory=`, 0700) on a node; by the program itself in the child
     // form. Never by the agent.
     crate::private_dir(&a.data)?;
-    let _running = crate::hold_state(&a.data)?;
+    let _running = crate::hold_controller_dir(&a.data)?;
     // A recovery cut short refuses before anything else, the agent not asked (a controller that
     // stood down is told apart below, once its membership is known).
     // Its own exit status only for a state file read that says so; a file that cannot be read
@@ -716,7 +716,7 @@ pub(crate) async fn standby_loop(
 pub(crate) async fn wipe(data: PathBuf, socket: PathBuf) -> Res<()> {
     refuse_root()?;
     crate::private_dir(&data)?;
-    let _running = crate::hold_state(&data)?;
+    let _running = crate::hold_controller_dir(&data)?;
     if let Some(why) = crate::recover::cut_short(&data)? {
         return Err(CutShort(why).into());
     }
@@ -1080,6 +1080,16 @@ pub(crate) mod tests {
         let held_by_another = crate::hold_state(&args.data).unwrap();
         let e = wipe(args.data.clone(), args.socket.clone()).await;
         assert_eq!(refused(&e), crate::EXIT_BUSY);
+        // The controller's directory: no join takes it, so its message names none (#227).
+        let said = e.unwrap_err().to_string();
+        assert_eq!(
+            said,
+            format!(
+                "{}: torngatd is running on this state directory (stop it first: `systemctl \
+                 stop torngatd torngat-controller`)",
+                args.data.display()
+            )
+        );
         drop(held_by_another);
         wipe(args.data.clone(), args.socket).await.unwrap();
         let dir = tempfile::tempdir().unwrap();

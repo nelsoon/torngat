@@ -874,8 +874,8 @@ fn what_init_refuses_before_the_key_leaves_nothing() {
 }
 
 /// `init` and a `restore` on an empty state directory check again for a node under the lock
-/// (#227): a node half set up by another command between their first check and the lock (its
-/// `identity/`) is refused as a partial setup, and no key is made.
+/// (#227): a node partly set up by another command between their first check and the lock (its
+/// `identity/`, made by the test hook) is refused as a partial setup, and no key is made.
 #[test]
 fn a_node_set_up_while_init_or_restore_took_the_directory_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -904,7 +904,7 @@ fn a_node_set_up_while_init_or_restore_took_the_directory_is_refused() {
         );
         while let Ok(Some(_)) = wire::read::<ToHalf>(i) {}
     });
-    let e = restore(&data, &restore_args(), &mut no, &ask_key)
+    let e = restore(&data, &restore_args(), &mut no, &mut no, &ask_key)
         .unwrap_err()
         .to_string();
     assert!(

@@ -88,23 +88,24 @@ fn held_relay(to: std::net::SocketAddr, go: mpsc::Receiver<()>) -> (u16, mpsc::R
     (port, arrived)
 }
 
-/// `torngatd run` on a state directory while a join holds it is refused at once, as busy (exit
-/// 75), with the message the daemon and the offline commands share, which names a join too; it
-/// writes nothing. The join waits on a relay that never lets it through: no controller is needed.
-#[test]
-fn run_is_refused_while_a_join_holds_the_state_directory() {
-    let dir = tempfile::tempdir().unwrap();
-    let b = dir.path().join("b");
+/// A `torngatd join` on `b` that holds the state directory and waits on a relay that never lets
+/// it through (no controller is needed), until dropped. `dir` holds its token.
+struct HeldJoin {
+    _join: Running,
+    _go: mpsc::Sender<()>,
+}
+
+fn held_join(dir: &Path, b: &Path) -> HeldJoin {
     let ca = torngat_pki::Ca::generate().unwrap();
-    let token = dir.path().join("token");
+    let token = dir.join("token");
     let encoded = torngat_pki::JoinToken::generate()
         .unwrap()
         .encode(&ca.hash());
     std::fs::write(&token, encoded.as_bytes()).unwrap();
-    let (_go, held) = mpsc::channel();
+    let (go, held) = mpsc::channel();
     let (relay, arrived) = held_relay(common::free(), held);
     let mut joining = Running(
-        join(&b, relay, 1, &token)
+        join(b, relay, 1, &token)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -119,24 +120,85 @@ fn run_is_refused_while_a_join_holds_the_state_directory() {
         );
         assert!(Instant::now() < end, "the join never reached the relay");
     }
-    let before = files(&b);
-    let run = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .arg("run")
+    HeldJoin {
+        _join: joining,
+        _go: go,
+    }
+}
+
+/// `args` (a `torngatd` command on the state directory `b`) is refused at once while a join holds
+/// `b`: busy (exit 75), with the message of a node's state directory, which names a join, and
+/// nothing written in `b` or in the controller's directory beside it.
+fn refused_as_busy(args: &[&str], b: &Path) {
+    let before = files(b);
+    let out = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(args)
         .arg("--data")
-        .arg(&b)
+        .arg(b)
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    let said = String::from_utf8_lossy(&run.stderr);
-    assert_eq!(run.status.code(), Some(75), "{said}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(75), "{args:?}: {said}");
     assert!(
         said.contains(
             "torngatd is running on this state directory (stop it first: `systemctl stop \
              torngatd torngat-controller`), or a torngatd join is (wait for it to end)"
         ),
-        "{said}"
+        "{args:?}: {said}"
     );
-    assert_eq!(files(&b), before, "run wrote nothing");
+    assert_eq!(files(b), before, "{args:?} wrote in the state directory");
+    assert!(
+        !common::ctl(b).exists(),
+        "{args:?} made the controller's directory"
+    );
+}
+
+/// `torngatd run` on a state directory while a join holds it is refused at once, as busy (exit
+/// 75), with the message the daemon and the offline commands share, which names a join too; it
+/// writes nothing.
+#[test]
+fn run_is_refused_while_a_join_holds_the_state_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = dir.path().join("b");
+    let _join = held_join(dir.path(), &b);
+    refused_as_busy(&["run"], &b);
+}
+
+/// `torngatd init` and `torngatd restore` on a state directory while a join holds it stop at once
+/// as busy (exit 75) and write nothing (owner's decision Q219 a): before their check for a
+/// partial setup, which the join's `identity/` would fail.
+#[test]
+fn init_and_restore_are_refused_as_busy_while_a_join_holds_the_state_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = dir.path().join("b");
+    let _join = held_join(dir.path(), &b);
+    let (_, fp) = common::admin_key();
+    let init = common::halves(&[
+        "init",
+        "--admin-key",
+        &fp,
+        "--name",
+        "n2",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ]);
+    refused_as_busy(&init, &b);
+    let backup = dir.path().join("no-backup");
+    let restore = common::halves(&[
+        "restore",
+        "--backup",
+        backup.to_str().unwrap(),
+        "--admin-key",
+        &fp,
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ]);
+    refused_as_busy(&restore, &b);
 }
 
 /// Two joins at once on one state directory: the second is refused at once, as busy (exit 75),
@@ -234,8 +296,9 @@ fn a_second_join_on_one_state_directory_is_refused_and_the_first_completes() {
         "{said}"
     );
     assert!(!said.contains("systemctl"), "{said}");
-    // The first is let go at once: the agent gives its TLS handshake 10 s (`TIMEOUT` in `crates/agent/src/join.rs`), and
-    // the relay holds it. The directory is read once more first: the first join writes there next.
+    // Let the first go now: it waits in its TLS handshake, which the agent bounds at 10 s
+    // (`TIMEOUT` in `crates/agent/src/join.rs`), so all since it reached the relay must fit in
+    // that. The directory is read once before: the first join writes there as soon as it goes on.
     let after = files(&b);
     go.send(()).unwrap();
     assert_eq!(after, before, "the second join wrote nothing");

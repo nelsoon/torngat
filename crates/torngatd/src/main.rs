@@ -650,8 +650,8 @@ fn node_name(raw: &str) -> Res<Name> {
 /// with the process), the node halves of the offline commands ([`offline::node_half`]) take before
 /// they read or change anything, and `join`, `init` and `restore` before they make or write a key
 /// (#227, through [`hold_fresh`]); the controller program and the controller halves take the
-/// controller's directory the same way. Refused with [`Busy`] while another process holds it, as
-/// [`hold`] and [`hold_fresh`] are.
+/// controller's directory the same way ([`hold_controller_dir`]). Refused with [`Busy`] while
+/// another process holds it, as [`hold`] and [`hold_fresh`] are.
 fn hold_state(data: &Path) -> Res<std::fs::File> {
     hold(data, STOP_FIRST)
 }
@@ -679,10 +679,30 @@ fn hold_fresh(data: &Path, busy: &'static str, fresh: fn(&Path) -> Res<()>) -> R
     Ok(held)
 }
 
-/// What [`Busy`] says by default: the daemon, an offline command or a join holds the directory.
+/// Refuses as [`hold_state`] does while another process holds `data`, without keeping it: for
+/// `init` and `restore`, which refuse a join in progress as busy (exit 75) before their first
+/// check and before they write anything, and take the directory later with [`hold_fresh`]
+/// (owner's decision Q219 a). Nothing is held before `data` exists.
+fn refuse_if_held(data: &Path) -> Res<()> {
+    if data.is_dir() {
+        drop(hold_state(data)?);
+    }
+    Ok(())
+}
+
+/// [`hold`] for the controller program's directory ([`controller_dir`]), which no join takes.
+fn hold_controller_dir(cdata: &Path) -> Res<std::fs::File> {
+    hold(cdata, STOP_CONTROLLER)
+}
+
+/// What [`Busy`] says on a node's state directory: the daemon, an offline command or a join holds
+/// it.
 const STOP_FIRST: &str = "torngatd is running on this state directory (stop it first: \
                           `systemctl stop torngatd torngat-controller`), or a torngatd join \
                           is (wait for it to end)";
+/// What it says on the controller program's directory, which no join takes.
+const STOP_CONTROLLER: &str = "torngatd is running on this state directory (stop it first: \
+                               `systemctl stop torngatd torngat-controller`)";
 /// What it says to `join`: most likely another join holds it, which ends by itself.
 const WAIT_FOR_JOIN: &str =
     "another torngatd join (or torngatd) holds this state directory: wait for it to end";
