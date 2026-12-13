@@ -1,0 +1,800 @@
+//! The node agent's AppArmor profiles as the platform extension ships them (#144 step 1, S1-9b,
+//! docs/SECURITY-NOTES.md N9): `image/sysext/tree/usr/lib/torngat/apparmor.d/`, one file of six
+//! profiles (`torngat-agent` and the five tools stacked on it) and their rule files. These hold
+//! the files' text to what N9 states; what the kernel does with them is seen on a node
+//! (`image/test/hardening.sh` scenarios `profile` and `stacks`), and that they parse is checked
+//! by the extension's build and `scripts/test-image-keys.sh` (the `profile, …` cases).
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// The five tools, each stacked on `torngat-agent` under a profile of its own (Q75 b), with the
+/// programs that run under it.
+const TOOLS: [(&str, &[&str]); 5] = [
+    ("lvm", &["/usr/sbin/lvm"]),
+    ("cryptsetup", &["/usr/sbin/cryptsetup"]),
+    ("zfs", &["/usr/sbin/zfs", "/usr/sbin/zpool"]),
+    ("ip", &["/usr/sbin/ip"]),
+    ("nft", &["/usr/sbin/nft"]),
+];
+/// The rule file the base image writes at each boot (`apparmor-root`), included by its absolute
+/// path: the one include that is not under the extension's directory.
+const ROOT_DEVICE: &str = "include \"/run/torngat-apparmor/root-device\"";
+
+fn repo(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path)
+}
+
+fn profiles_dir() -> PathBuf {
+    repo("image/sysext/tree/usr/lib/torngat/apparmor.d")
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+        .unwrap()
+}
+
+/// The profile file the loader loads.
+fn main_file() -> String {
+    read(&profiles_dir().join("torngat-agent"))
+}
+
+/// A rule file (`rules/NAME`).
+fn rules(name: &str) -> String {
+    read(&profiles_dir().join("rules").join(name))
+}
+
+/// The rule files of every profile, by profile name (`torngat-agent`, `torngat-agent-lvm`, ...).
+fn rule_files() -> Vec<(String, String)> {
+    std::iter::once("agent")
+        .chain(TOOLS.iter().map(|(t, _)| *t))
+        .map(|n| (n.to_owned(), rules(n)))
+        .collect()
+}
+
+fn profile_name(rules: &str) -> String {
+    if rules == "agent" {
+        "torngat-agent".to_owned()
+    } else {
+        format!("torngat-agent-{rules}")
+    }
+}
+
+/// The statements of a file, comments and blank lines left out, each trimmed.
+fn statements(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(|l| l.split_once('#').map_or(l, |(code, _)| code).trim())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// The comment-free statements of a file, also with a quoted `#` left in (an include's path).
+fn code_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect()
+}
+
+/// Expands `{a,b}` alternations (nested or not), as AppArmor reads them.
+fn expand(pattern: &str) -> Vec<String> {
+    let Some(open) = pattern.find('{') else {
+        return vec![pattern.to_owned()];
+    };
+    let mut depth = 0;
+    let mut close = None;
+    let mut parts = Vec::new();
+    let mut start = open + 1;
+    for (i, c) in pattern[open..].char_indices().map(|(i, c)| (i + open, c)) {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    parts.push(&pattern[start..i]);
+                    close = Some(i);
+                    break;
+                }
+            }
+            ',' if depth == 1 => {
+                parts.push(&pattern[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let close = close.expect("an unbalanced alternation");
+    let (head, tail) = (&pattern[..open], &pattern[close + 1..]);
+    parts
+        .iter()
+        .flat_map(|p| expand(&format!("{head}{p}{tail}")))
+        .collect()
+}
+
+/// Whether `path` matches the AppArmor glob `glob` (alternations expanded first): `*` any run of
+/// characters but `/`, `**` any run, `?` one character but `/`, `[...]` and `[^...]` one character
+/// (ranges `a-z`).
+fn matches(glob: &str, path: &str) -> bool {
+    fn class(set: &[char], c: char) -> bool {
+        let (neg, set) = match set.first() {
+            Some('^') => (true, &set[1..]),
+            _ => (false, set),
+        };
+        let mut found = false;
+        let mut i = 0;
+        while i < set.len() {
+            if i + 2 < set.len() && set[i + 1] == '-' {
+                found |= set[i] <= c && c <= set[i + 2];
+                i += 3;
+            } else {
+                found |= set[i] == c;
+                i += 1;
+            }
+        }
+        found != neg
+    }
+    fn go(g: &[char], p: &[char]) -> bool {
+        match g.first() {
+            None => p.is_empty(),
+            Some('*') if g.get(1) == Some(&'*') => (0..=p.len()).any(|n| go(&g[2..], &p[n..])),
+            Some('*') => (0..=p.len())
+                .take_while(|&n| n == 0 || p[n - 1] != '/')
+                .any(|n| go(&g[1..], &p[n..])),
+            Some('?') => p.first().is_some_and(|&c| c != '/') && go(&g[1..], &p[1..]),
+            Some('[') => {
+                let end = g.iter().position(|&c| c == ']').expect("an open class");
+                p.first().is_some_and(|&c| c != '/' && class(&g[1..end], c))
+                    && go(&g[end + 1..], &p[1..])
+            }
+            Some(&c) => p.first() == Some(&c) && go(&g[1..], &p[1..]),
+        }
+    }
+    let p: Vec<char> = path.chars().collect();
+    expand(glob).iter().any(|g| {
+        let g: Vec<char> = g.chars().collect();
+        go(&g, &p)
+    })
+}
+
+/// A file rule: its path glob and its permissions; `None` for any other statement.
+fn file_rule(statement: &str) -> Option<(bool, &str, &str)> {
+    let s = statement.strip_suffix(',')?;
+    let (deny, s) = match s.strip_prefix("deny ") {
+        Some(rest) => (true, rest.trim()),
+        None => (false, s.strip_prefix("owner ").unwrap_or(s).trim()),
+    };
+    if !s.starts_with('/') {
+        return None;
+    }
+    let (path, perms) = s.split_once(char::is_whitespace)?;
+    Some((deny, path, perms.trim()))
+}
+
+/// The capabilities a rule file allows (its `capability` rules but the denied ones).
+fn capabilities(text: &str) -> BTreeSet<String> {
+    statements(text)
+        .iter()
+        .filter_map(|s| s.strip_prefix("capability "))
+        .flat_map(|s| s.trim_end_matches(',').split_whitespace())
+        .map(String::from)
+        .collect()
+}
+
+/// Q75 b: the agent's capabilities are exactly the unit's bound, and each tool's are the ones its
+/// work needs, a subset of the agent's (a stack cannot grant: every capability must pass both).
+/// `rules/base` allows none.
+#[test]
+fn the_agent_s_capabilities_are_the_unit_s_bound() {
+    let unit = read(&repo(
+        "image/sysext/tree/usr/lib/systemd/system/torngatd.service",
+    ));
+    let bound: BTreeSet<String> = statements(&unit)
+        .iter()
+        .filter_map(|l| l.strip_prefix("CapabilityBoundingSet="))
+        .flat_map(|v| v.split_whitespace())
+        .map(|c| c.trim_start_matches("CAP_").to_lowercase())
+        .collect();
+    assert_eq!(bound.len(), 4, "{bound:?}");
+    let agent = capabilities(&rules("agent"));
+    assert_eq!(agent, bound);
+    for (tool, want) in [
+        ("lvm", &["ipc_lock", "sys_admin"][..]),
+        ("cryptsetup", &["ipc_lock", "sys_admin"]),
+        ("zfs", &["sys_admin"]),
+        ("ip", &["net_admin", "sys_admin"]),
+        ("nft", &["net_admin"]),
+    ] {
+        let got = capabilities(&rules(tool));
+        let want: BTreeSet<String> = want.iter().map(|c| (*c).to_owned()).collect();
+        assert_eq!(got, want, "{tool}");
+        assert!(got.is_subset(&agent), "{tool}");
+    }
+    assert!(capabilities(&rules("base")).is_empty());
+}
+
+/// Q166 a, and the loader's contract (the base image's `apparmor-load`, `--base` this directory):
+/// six profiles, each with a bare name (no attachment: they are reached only by the unit and by
+/// the agent's exec rules) and no flags (no complain mode, no `attach_disconnected`); every
+/// include in the `<…>` form, naming a file of the extension, but the root device's rule by its
+/// absolute path, a plain include (never "if exists") in each profile whose rules name a
+/// device-mapper node; nothing from `/etc/apparmor`, no abstraction, tunable or variable. The file
+/// starts with the `abi` line naming the feature list captured from the kernel, by version. A
+/// quoted relative include does not load under the loader (it resolves against its working
+/// directory).
+#[test]
+fn no_profile_has_a_flag_an_attachment_or_an_include_outside_the_extension() {
+    let main = main_file();
+    let main_code = code_lines(&main);
+    let abi = main_code.first().copied().unwrap_or_default();
+    let name = abi
+        .strip_prefix("abi <abi/")
+        .and_then(|s| s.strip_suffix(">,"));
+    assert!(
+        name.is_some(),
+        "the file does not start with its abi line: {abi:?}"
+    );
+    let name = name.unwrap();
+    assert!(
+        name.starts_with("kernel-")
+            && name.split('-').nth(1).is_some_and(|v| v
+                .split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))),
+        "the feature list is named by its kernel's version: {name}"
+    );
+    assert!(profiles_dir().join("abi").join(name).is_file(), "{name}");
+    assert_eq!(
+        main_code.iter().filter(|l| l.starts_with("abi ")).count(),
+        1
+    );
+
+    // The six headers: `profile NAME {`, nothing between the name and the brace.
+    let headers: Vec<&str> = main_code
+        .iter()
+        .filter(|l| l.starts_with("profile "))
+        .copied()
+        .collect();
+    let want: Vec<String> = rule_files()
+        .iter()
+        .map(|(r, _)| format!("profile {} {{", profile_name(r)))
+        .collect();
+    assert_eq!(headers, want);
+    // Each block: base, its own rules, and the root device's rule when its rules name dm nodes.
+    let mut blocks = main.split("\nprofile ").skip(1);
+    for (r, text) in rule_files() {
+        let block = blocks.next().unwrap();
+        let block = &block[..block.find("\n}").unwrap()];
+        let includes: Vec<&str> = code_lines(block)
+            .into_iter()
+            .filter(|l| l.starts_with("include"))
+            .collect();
+        let mut want = vec![
+            "include <rules/base>".to_owned(),
+            format!("include <rules/{r}>"),
+        ];
+        if text.contains("/dev/dm-") {
+            want.push(ROOT_DEVICE.to_owned());
+        }
+        assert_eq!(includes, want, "{r}");
+        assert_eq!(
+            code_lines(block).len(),
+            1 + want.len(),
+            "{r}: a block holds its includes only"
+        );
+    }
+
+    let mut files = Vec::new();
+    walk(&profiles_dir(), &mut files);
+    for file in files
+        .iter()
+        .filter(|f| !f.starts_with(profiles_dir().join("abi")))
+    {
+        let text = read(file);
+        for l in code_lines(&text) {
+            for bad in [
+                "flags=",
+                "<abstractions/",
+                "<tunables/",
+                "@{",
+                "/etc/apparmor",
+                "if exists",
+            ] {
+                assert!(!l.contains(bad), "{}: {l}", file.display());
+            }
+            if l.starts_with("include") || l.starts_with("#include") || l.starts_with("abi ") {
+                if l == ROOT_DEVICE {
+                    continue;
+                }
+                let target = l
+                    .split_once('<')
+                    .and_then(|(_, t)| t.split_once('>'))
+                    .map(|(t, _)| t);
+                assert!(
+                    target.is_some(),
+                    "{}: not the <…> form: {l}",
+                    file.display()
+                );
+                let target = target.unwrap();
+                assert!(
+                    profiles_dir().join(target).is_file(),
+                    "{}: {l}",
+                    file.display()
+                );
+            }
+        }
+        // A profile is declared in the main file only.
+        if *file != profiles_dir().join("torngat-agent") {
+            for l in code_lines(&text) {
+                for bad in ["profile ", "hat ", "^", "abi "] {
+                    assert!(!l.starts_with(bad), "{}: {l}", file.display());
+                }
+            }
+        }
+    }
+}
+
+/// Every path under `dir`.
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            walk(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// The exec rules of a rule file: the program glob and the rest (mode and target).
+fn exec_rules(text: &str) -> Vec<(String, String)> {
+    statements(text)
+        .iter()
+        .filter_map(|s| file_rule(s))
+        .filter(|(deny, _, perms)| {
+            !deny
+                && perms
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|p| p.contains('x'))
+        })
+        .map(|(_, path, perms)| (path.to_owned(), perms.to_owned()))
+        .collect()
+}
+
+/// Q75 b, Q163: every program the agent runs stays in its profile (`ix`) but the five tools,
+/// each stacked with its own profile (`pix -> &torngat-agent-<tool>`, once each); no exec rule
+/// leaves the agent's profile (no `ux`, `px` or `cx` without the stack), `ip` and `nft` start
+/// no program, and no profile may change its own (`change_profile`).
+#[test]
+fn every_exec_is_inherit_or_one_of_the_five_stacks() {
+    let agent = rules("agent");
+    let mut stacked = Vec::new();
+    for (path, rest) in exec_rules(&agent) {
+        if rest == "ix" {
+            continue;
+        }
+        let target = rest.strip_prefix("pix -> &");
+        assert!(target.is_some(), "{path} {rest}: neither ix nor a stack");
+        let target = target.unwrap();
+        stacked.push((target.to_owned(), path));
+    }
+    stacked.sort();
+    let mut want: Vec<(String, String)> = TOOLS
+        .iter()
+        .map(|(t, programs)| {
+            let path = if programs.len() == 1 {
+                programs[0].to_owned()
+            } else {
+                let names: Vec<&str> = programs
+                    .iter()
+                    .map(|p| p.rsplit('/').next().unwrap())
+                    .collect();
+                format!("/usr/sbin/{{{}}}", names.join(","))
+            };
+            (format!("torngat-agent-{t}"), path)
+        })
+        .collect();
+    want.sort();
+    assert_eq!(stacked, want);
+    let main = main_file();
+    for (target, _) in &stacked {
+        assert!(main.contains(&format!("\nprofile {target} {{")), "{target}");
+    }
+    for (name, text) in rule_files() {
+        let execs = exec_rules(&text);
+        if name != "agent" {
+            assert!(execs.is_empty(), "{name}: {execs:?}");
+        }
+        for s in statements(&text) {
+            assert!(!s.contains("change_profile"), "{name}: {s}");
+            assert!(!s.contains("change_hat"), "{name}: {s}");
+        }
+    }
+    for s in statements(&rules("base")) {
+        if let Some((false, path, perms)) = file_rule(s) {
+            assert!(!perms.contains('x'), "base: {path} {perms}");
+        }
+    }
+}
+
+/// The mount rules of `ip netns add` and `del`, the only mounts the agent makes since it enters
+/// namespaces itself (Q72 a, Q157 a): in the agent's profile and `ip`'s, the same text, and in no
+/// other. None names `/`, `/sys` or a file system type, so that no new sysfs or remount of `/` is
+/// allowed; `pivot_root` is denied.
+#[test]
+fn the_mount_rules_are_the_namespace_ones() {
+    let pinned = [
+        "mount options=(rw, rshared) -> /run/netns/,",
+        "mount options=(rw, bind) /run/netns/ -> /run/netns/,",
+        "mount options=(rw, bind) /proc/*/ns/net -> /run/netns/*,",
+        "umount /run/netns/*,",
+        "umount /run/netns/,",
+    ];
+    let mount_rules = |text: &str| -> Vec<String> {
+        statements(text)
+            .into_iter()
+            .filter(|s| {
+                let s = s.strip_prefix("deny ").unwrap_or(s);
+                ["mount", "umount", "remount", "pivot_root"]
+                    .iter()
+                    .any(|m| s.starts_with(m))
+            })
+            .map(String::from)
+            .collect()
+    };
+    let mut agent = mount_rules(&rules("agent"));
+    assert!(agent.contains(&"deny pivot_root,".to_owned()), "{agent:?}");
+    agent.retain(|s| s != "deny pivot_root,");
+    assert_eq!(agent, pinned);
+    assert_eq!(mount_rules(&rules("ip")), pinned);
+    for name in ["base", "lvm", "cryptsetup", "zfs", "nft"] {
+        assert!(mount_rules(&rules(name)).is_empty(), "{name}");
+    }
+    for rule in pinned {
+        assert!(!rule.contains("fstype"), "{rule}");
+        assert!(!rule.contains("/sys"), "{rule}");
+        assert!(!rule.contains("-> /,") && !rule.contains(" / "), "{rule}");
+    }
+}
+
+/// N9: none of the five tools reaches the system manager's socket (P3), the TPM's device or the
+/// agent's state directory, whatever the agent may: no rule of a tool's file, nor of the shared
+/// `rules/base`, allows them.
+#[test]
+fn no_tool_reaches_the_system_manager_the_tpm_or_the_agent_s_state() {
+    for name in ["base", "lvm", "cryptsetup", "zfs", "ip", "nft"] {
+        for s in statements(&rules(name)) {
+            let Some((false, path, perms)) = file_rule(s) else {
+                continue;
+            };
+            for (probe, what) in [
+                ("/run/systemd/private", "the system manager"),
+                ("/run/dbus/system_bus_socket", "the system bus"),
+                ("/dev/tpmrm0", "the TPM"),
+                ("/var/lib/torngat/node.json", "the agent's state"),
+                ("/var/lib/torngat/identity/node.key", "the agent's state"),
+                ("/var/lib/torngat", "the agent's state"),
+            ] {
+                assert!(
+                    !matches(path, probe),
+                    "{name}: {path} {perms} reaches {what}"
+                );
+            }
+        }
+    }
+    // And the tools that hold an inherited TPM descriptor deny it outright.
+    for name in ["lvm", "cryptsetup", "zfs"] {
+        assert!(
+            statements(&rules(name)).contains(&"deny /dev/tpmrm0 rw,"),
+            "{name}"
+        );
+    }
+}
+
+/// N9: the controller's directory is denied in every profile, whether it exists or not: the rule
+/// is in `rules/base`, which every profile includes (checked by the include test).
+#[test]
+fn the_controller_s_directory_is_denied_in_every_profile() {
+    assert!(statements(&rules("base")).contains(&"deny /var/lib/torngat-controller{,/**} rwklmx,"));
+    for (name, text) in rule_files() {
+        for s in statements(&text) {
+            if let Some((false, path, _)) = file_rule(s) {
+                for probe in [
+                    "/var/lib/torngat-controller",
+                    "/var/lib/torngat-controller/pki/ca.key",
+                ] {
+                    assert!(!matches(path, probe), "{name}: {s}");
+                }
+            }
+        }
+    }
+}
+
+/// N9: the agent's profile denies, by explicit rules that hold whatever a later edit allows, what
+/// root programs read or what boots the node: the boot partition, root's home, writes to `/usr`,
+/// `/sys`, `/etc` (but LVM's metadata copies), `/proc/sys` (but the network keys), the system
+/// manager's units, the extension directories, the root device's rule, another process's memory
+/// and environment, `pivot_root`, and some programs. Each is also checked on paths: the denied
+/// ones match a deny rule, the allowed writes match none.
+#[test]
+fn nothing_writes_where_root_programs_read() {
+    let agent = rules("agent");
+    let s = statements(&agent);
+    for want in [
+        "deny /efi/** rwklmx,",
+        "deny /boot/** rwklmx,",
+        "deny /root/** rwklmx,",
+        "deny /usr/** wl,",
+        "deny /sys/** wl,",
+        "deny /run/torngat/root-unlock wl,",
+        "deny /run/torngat-apparmor/{,**} wl,",
+        "deny /run/udev/rules.d/{,**} wl,",
+        "deny /run/{sysctl.d,modprobe.d,tmpfiles.d}/{,**} wl,",
+        "deny /var/lib/{extensions,confexts}/{,**} wl,",
+        "deny /var/lib/systemd/{,**} wl,",
+        "deny /var/lib/torngat-seal/** rwklmx,",
+        "deny /{var,var/lib}{,/} wl,",
+        "deny /proc/[0-9]*/{mem,environ} rw,",
+        "deny pivot_root,",
+        "deny /usr/sbin/modprobe x,",
+        "deny /usr/bin/systemd-tty-ask-password-agent x,",
+        "deny /usr/bin/{less,more,pager} x,",
+    ] {
+        assert!(s.contains(&want), "{want}");
+    }
+    let denies: Vec<(&str, &str)> = s
+        .iter()
+        .filter_map(|l| file_rule(l))
+        .filter(|(deny, _, _)| *deny)
+        .map(|(_, p, perms)| (p, perms))
+        .collect();
+    let denied = |path: &str, perm: char| {
+        denies
+            .iter()
+            .any(|(p, perms)| perms.contains(perm) && matches(p, path))
+    };
+    for path in [
+        "/etc/ld.so.preload",
+        "/etc/systemd/system/x.service",
+        "/etc/lvm/lvm.conf",
+        "/etc/lvm/devices/system.devices",
+        "/etc/lvm/backupx",
+        "/etc/lvm",
+        "/etc/sysctl.d/x.conf",
+        "/proc/sys/kernel/core_pattern",
+        "/proc/sys/vm/overcommit_memory",
+        "/proc/sys/net/ipv4/conf/all/route_localnet",
+        "/proc/sys/net/core/bpf_jit_harden",
+        "/run/systemd/system/x.conf",
+        "/run/systemd/transient/x.service",
+        "/run/torngat-apparmor/root-device",
+        "/run/torngat/root-unlock",
+        "/sys/kernel/uevent_helper",
+        "/usr/lib/torngat/boot-check",
+        "/var/lib/extensions/torngat-platform.raw",
+        "/var/lib",
+        "/var",
+    ] {
+        assert!(denied(path, 'w'), "a write to {path} is not denied");
+    }
+    for path in [
+        "/etc/lvm/backup/data",
+        "/etc/lvm/archive/data_00001.vg",
+        "/proc/sys/net/ipv4/ip_forward",
+        "/proc/sys/net/ipv4/ip_unprivileged_port_start",
+        "/proc/sys/net/ipv6/conf/all/disable_ipv6",
+        "/proc/sys/net/ipv6/conf/tg-dhcp/disable_ipv6",
+        "/run/torngat/agent.sock",
+        "/var/lib/torngat/node.json",
+    ] {
+        assert!(
+            !denied(path, 'w'),
+            "a write the agent needs is denied: {path}"
+        );
+    }
+}
+
+/// Programs the agent's code runs that have no exec rule, and why.
+const NOT_RUN_UNDER_THE_PROFILE: [(&str, &str); 6] = [
+    (
+        "/usr/sbin/sfdisk",
+        "torngatd host-update, from a root shell",
+    ),
+    (
+        "/usr/sbin/veritysetup",
+        "torngatd host-update, from a root shell",
+    ),
+    ("/usr/bin/qemu-img", "a unit of its own (systemd-run)"),
+    (
+        "/usr/bin/qemu-system-x86_64",
+        "a unit of its own (systemd-run)",
+    ),
+    ("/usr/bin/find", "a unit of its own (the forget unit)"),
+    (
+        "/usr/sbin/losetup",
+        "--fake-storage only, dev probe profile (Q169 a)",
+    ),
+];
+
+/// Every program the agent's code names (a path constant, or a bare name given to
+/// `Command::new`, outside its tests) has an exec rule in the agent's profile, or is on the short
+/// list of programs that do not run under it, with the reason. A program added to the code
+/// without a rule fails here instead of on a node.
+#[test]
+fn every_program_the_agent_runs_has_an_exec_rule() {
+    let mut sources = Vec::new();
+    walk(&repo("crates/agent/src"), &mut sources);
+    sources.push(repo("crates/torngatd/src/agent_side.rs"));
+    let mut programs = BTreeSet::new();
+    for file in sources
+        .iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "rs"))
+    {
+        if file.file_name().is_some_and(|n| n == "tests.rs") {
+            continue;
+        }
+        let text = read(file);
+        let code = text.split("#[cfg(test)]").next().unwrap();
+        for piece in code.split('"').skip(1).step_by(2) {
+            for prefix in [
+                "/usr/bin/",
+                "/usr/sbin/",
+                "/bin/",
+                "/sbin/",
+                "/usr/lib/torngat/",
+            ] {
+                if let Some(name) = piece.strip_prefix(prefix)
+                    && !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                {
+                    let dir = match prefix {
+                        "/bin/" => "/usr/bin/",
+                        "/sbin/" => "/usr/sbin/",
+                        p => p,
+                    };
+                    programs.insert(format!("{dir}{name}"));
+                }
+            }
+        }
+        for (bare, path) in [
+            ("Command::new(\"cryptsetup\")", "/usr/sbin/cryptsetup"),
+            ("Command::new(\"losetup\")", "/usr/sbin/losetup"),
+        ] {
+            if code.contains(bare) {
+                programs.insert(path.to_owned());
+            }
+        }
+        // The two scripts run by name (host.rs: program("trial-boot"), program("loader-var")).
+        for name in ["trial-boot", "loader-var"] {
+            if code.contains(&format!("program(\"{name}\")")) {
+                programs.insert(format!("/usr/lib/torngat/{name}"));
+            }
+        }
+    }
+    // The TPM helper is the agent's own program, started through /proc/self/exe.
+    programs.insert("/usr/bin/torngatd".to_owned());
+    for must in [
+        "/usr/sbin/lvm",
+        "/usr/sbin/cryptsetup",
+        "/usr/sbin/nft",
+        "/usr/sbin/smartctl",
+    ] {
+        assert!(
+            programs.contains(must),
+            "the scan missed {must}: {programs:?}"
+        );
+    }
+    let execs = exec_rules(&rules("agent"));
+    let mut missing = Vec::new();
+    for program in &programs {
+        let ruled = execs.iter().any(|(glob, _)| matches(glob, program));
+        let excused = NOT_RUN_UNDER_THE_PROFILE.iter().any(|(p, _)| p == program);
+        assert!(
+            !(ruled && excused),
+            "{program} has an exec rule and is on the list of programs without one"
+        );
+        if !ruled && !excused {
+            missing.push(program.clone());
+        }
+    }
+    assert!(missing.is_empty(), "no exec rule for {missing:?}");
+    // losetup is the development probe's only (Q169 a): never in the shipped profile.
+    assert!(!rules("agent").contains("losetup") && !rules("agent").contains("/dev/loop"));
+}
+
+/// Q170 a, Q180 a: the only writes under `/proc/sys` in any profile are the three network key
+/// patterns, in the agent's profile (IPv6 off on four interface names, forwarding, the first
+/// unprivileged port), and every key the agent's code writes matches one of them: a key added to
+/// the code without a rule fails here.
+#[test]
+fn the_agent_writes_only_its_network_sysctls() {
+    let pinned = [
+        "/proc/sys/net/ipv6/conf/{all,default,tg-dhcp,tgi*}/disable_ipv6",
+        "/proc/sys/net/ipv4/ip_forward",
+        "/proc/sys/net/ipv4/ip_unprivileged_port_start",
+    ];
+    for (name, text) in std::iter::once(("base".to_owned(), rules("base"))).chain(rule_files()) {
+        let writes: Vec<&str> = statements(&text)
+            .into_iter()
+            .filter_map(file_rule)
+            .filter(|(deny, path, perms)| {
+                !deny
+                    && (perms.contains('w') || perms.contains('a'))
+                    && expand(path).iter().any(|p| p.starts_with("/proc/sys"))
+            })
+            .map(|(_, path, _)| path)
+            .collect();
+        if name == "agent" {
+            assert_eq!(writes, pinned);
+        } else {
+            assert!(writes.is_empty(), "{name}: {writes:?}");
+        }
+    }
+    // The keys the code writes: in a namespace the agent entered (router.rs, metadata.rs), on the
+    // host for a tap (qemu.rs) and for the DHCP port (net.rs, through sysctl(8)).
+    let mut keys = Vec::new();
+    for file in ["crates/agent/src/router.rs", "crates/agent/src/metadata.rs"] {
+        let text = read(&repo(file));
+        let code = text.split("#[cfg(test)]").next().unwrap();
+        for piece in code.split('"').skip(1).step_by(2) {
+            if (piece.starts_with("ipv4/") || piece.starts_with("ipv6/"))
+                && !piece.contains(char::is_whitespace)
+            {
+                keys.push(format!("/proc/sys/net/{piece}"));
+            }
+        }
+    }
+    assert!(keys.len() >= 4, "{keys:?}");
+    let qemu = read(&repo("crates/agent/src/qemu.rs"));
+    assert!(qemu.contains("format!(\"/proc/sys/net/ipv6/conf/{name}/disable_ipv6\")"));
+    // A tap's name (net::port_name): "tgi" and hex digits.
+    let net = read(&repo("crates/agent/src/net.rs"));
+    assert!(net.contains("\"tgi{:02x}"), "net::port_name's format");
+    keys.push("/proc/sys/net/ipv6/conf/tgi0b0c0d0e0f0/disable_ipv6".to_owned());
+    assert!(net.contains("format!(\"net.ipv6.conf.{DHCP_PORT}.disable_ipv6=1\")"));
+    keys.push(format!(
+        "/proc/sys/net/ipv6/conf/{}/disable_ipv6",
+        torngat_agent::net::DHCP_PORT
+    ));
+    for key in &keys {
+        assert!(
+            pinned.iter().any(|p| matches(p, key)),
+            "the code writes {key}, which no rule allows"
+        );
+    }
+    // And nothing else of the network.
+    for key in [
+        "/proc/sys/net/ipv4/conf/all/route_localnet",
+        "/proc/sys/net/ipv4/conf/all/rp_filter",
+        "/proc/sys/net/ipv6/conf/eth0/disable_ipv6",
+        "/proc/sys/net/core/bpf_jit_harden",
+    ] {
+        assert!(!pinned.iter().any(|p| matches(p, key)), "{key}");
+    }
+}
+
+/// The glob matcher these tests use, on AppArmor's own forms.
+#[test]
+fn the_glob_matcher_reads_apparmor_s_forms() {
+    assert!(matches("/usr/sbin/{zfs,zpool}", "/usr/sbin/zpool"));
+    assert!(matches(
+        "/dev/nvme[0-9]*n[0-9]*{,p[0-9]*}",
+        "/dev/nvme0n1p2"
+    ));
+    assert!(matches("/var/lib/torngat/{,**}", "/var/lib/torngat/"));
+    assert!(matches("/var/lib/torngat/{,**}", "/var/lib/torngat/a/b"));
+    assert!(!matches(
+        "/var/lib/torngat/{,**}",
+        "/var/lib/torngat-controller"
+    ));
+    assert!(matches("/etc/{[^l]*,l}{,/**}", "/etc/passwd"));
+    assert!(!matches("/etc/{[^l]*,l}{,/**}", "/etc/lvm"));
+    assert!(!matches("/run/*", "/run/a/b"));
+    assert!(matches("/a/?", "/a/b") && !matches("/a/?", "/a/"));
+}

@@ -390,6 +390,12 @@ fn the_profiles_ship_with_the_agent_and_their_loader_with_the_base() {
         );
     }
     assert!(image_file("mkosi.extra/usr/lib/torngat/apparmor-parser.conf").is_file());
+    // The extension's half: the file the loader loads, beside the agent.
+    let profile = image_file(&format!("sysext/tree{PROFILE}"));
+    assert!(
+        profile.is_file() && std::fs::metadata(&profile).unwrap().len() > 0,
+        "{PROFILE} in the extension"
+    );
     let mut paths = Vec::new();
     walk(&image_file("mkosi.extra"), &mut paths);
     for path in paths {
@@ -480,4 +486,57 @@ fn the_loader_fails_closed() {
             "{dir}/apparmor.service is not a mask"
         );
     }
+    // No drop-in of either unit in the base's tree or the extension's: one could add a condition
+    // or another command (the development images' drop-in is written by image/build.sh --dev and
+    // checked by image/check-usr.sh).
+    for tree in [
+        "mkosi.extra/usr/lib/systemd/system",
+        "mkosi.extra/etc/systemd/system",
+        "sysext/tree/usr/lib/systemd/system",
+    ] {
+        for unit in APPARMOR_UNITS {
+            let dropin = image_file(&format!("{tree}/{unit}.d"));
+            assert!(
+                !dropin.exists() && !dropin.is_symlink(),
+                "{}",
+                dropin.display()
+            );
+        }
+    }
+    // The loader starts on every node, joined or not (S1-9b's second step).
+    let link = std::fs::read_link(image_file(
+        "mkosi.extra/usr/lib/systemd/system/multi-user.target.wants/torngat-apparmor.service",
+    ));
+    assert_eq!(
+        link.ok().as_deref(),
+        Some(std::path::Path::new("../torngat-apparmor.service")),
+        "the loader is not wanted by multi-user.target"
+    );
+}
+
+/// The agent runs under its profile or not at all (#144 step 1, S1-9b, owner's decision Q143 a):
+/// `AppArmorProfile=torngat-agent` once, without `-` (an ignored failure would start it
+/// unconfined when the profile is not loaded), and it requires and is ordered after the loader (a
+/// loader that failed at its start stops the agent's start).
+#[test]
+fn the_agent_runs_under_its_profile_or_not_at_all() {
+    assert_eq!(values(SERVICE, "AppArmorProfile"), ["torngat-agent"]);
+    let words = |key: &str| -> Vec<&str> {
+        values(SERVICE, key)
+            .into_iter()
+            .flat_map(str::split_whitespace)
+            .collect()
+    };
+    for key in ["Requires", "After"] {
+        assert!(
+            words(key).contains(&"torngat-apparmor.service"),
+            "{key}: {:?}",
+            words(key)
+        );
+    }
+    // Still its socket: the line that names it gained the loader, it did not lose the socket.
+    assert!(words("Requires").contains(&"torngatd.socket"));
+    // No Wants= or BindsTo= stand-in, no second profile line in a drop-in of the extension.
+    assert!(!words("Wants").contains(&"torngat-apparmor.service"));
+    assert!(!image_file("sysext/tree/usr/lib/systemd/system/torngatd.service.d").exists());
 }

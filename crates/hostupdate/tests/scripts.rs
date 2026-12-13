@@ -67,6 +67,7 @@ const WORDS: &[&str] = &[
     "-",
     "---",
     "torngat.test.boot-check=fail",
+    "torngat.test.apparmor=complain",
     "rd.torngat.test.x",
     "torngat-test.x=1",
     "torngat.testx=1",
@@ -487,6 +488,60 @@ fn the_installer_loads_the_profiles_before_it_restarts_the_agent() {
         .collect();
     assert_eq!(restarts.len(), 1, "{restarts:?}");
     assert!(restarts[0].starts_with("trap "), "{restarts:?}");
+}
+
+/// `torngat-install-extension` refuses an extension without the agent's profiles (#144 step 1,
+/// S1-9b, owner's decision Q168 a): the install tests that the profile file is a regular file and
+/// not empty (`-f`, `-s`; never `-e`, which a dangling link or an empty file would get wrong)
+/// before it loads it, and the command printed for a merge by hand loads the profiles before it
+/// restarts the agent (Q179 a). What the steps do is in `scripts/test-image-keys.sh`.
+#[test]
+fn the_installer_refuses_an_extension_without_profiles() {
+    let script =
+        std::fs::read_to_string(repo("image/mkosi.extra/usr/sbin/torngat-install-extension"))
+            .unwrap();
+    let code: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let has: Vec<&&str> = code
+        .iter()
+        .filter(|l| l.starts_with("has_profiles() {"))
+        .collect();
+    assert_eq!(has.len(), 1, "one has_profiles, on one line: {has:?}");
+    let words: Vec<&str> = has[0].split_whitespace().collect();
+    assert!(
+        words.contains(&"-f") && words.contains(&"-s") && !words.contains(&"-e"),
+        "{has:?}"
+    );
+    assert!(
+        has[0].contains("/usr/lib/torngat/apparmor.d/torngat-agent"),
+        "{has:?}"
+    );
+    let install: Vec<&&str> = code
+        .iter()
+        .filter(|l| l.starts_with("if ! refresh || "))
+        .collect();
+    assert_eq!(install.len(), 1, "{install:?}");
+    assert!(
+        install[0].ends_with(" || ! has_profiles || ! load_profile; then"),
+        "the install tests the profiles before it loads them: {install:?}"
+    );
+    let merge: Vec<&&str> = code
+        .iter()
+        .filter(|l| l.starts_with("merge_cmd="))
+        .collect();
+    assert_eq!(merge.len(), 1, "{merge:?}");
+    let at = |what: &str| merge[0].find(what);
+    let sysext = at("restart systemd-sysext");
+    let load = at("reload-or-restart torngat-apparmor");
+    let restart = at("try-restart torngatd");
+    assert!(
+        sysext.is_some() && load.is_some() && restart.is_some(),
+        "merge_cmd merges, loads the profiles and restarts the agent: {merge:?}"
+    );
+    assert!(sysext < load && load < restart, "{merge:?}");
 }
 
 /// The os-release the image build writes (`image/mkosi.postinst.chroot`, plus the two lines mkosi

@@ -504,6 +504,11 @@ mod tests {
         missing: Option<&'static str>,
         /// A sysctl that cannot be written: tried, recorded, and an error (`EROFS`).
         read_only: Option<&'static str>,
+        /// A sysctl the access policy refuses: tried, recorded, and an error (`EACCES`).
+        refused: Option<&'static str>,
+        /// No such namespace: every sysctl fails before its file is opened (the namespace's file
+        /// is missing, `ENOENT`).
+        no_namespace: bool,
     }
 
     /// The error the real host gives for writing `key`: the file, then the system's error.
@@ -560,11 +565,19 @@ mod tests {
                     (*k).to_owned(),
                     (*v).to_owned(),
                 ));
+                if self.no_namespace {
+                    let e =
+                        std::io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error());
+                    return Err(format!("in {ns}: /run/netns/{ns}: {e}"));
+                }
                 if self.missing == Some(*k) {
                     return Err(sysctl_error(k, rustix::io::Errno::NOENT));
                 }
                 if self.read_only == Some(*k) {
                     return Err(sysctl_error(k, rustix::io::Errno::ROFS));
+                }
+                if self.refused == Some(*k) {
+                    return Err(sysctl_error(k, rustix::io::Errno::ACCESS));
                 }
             }
             Ok(())
@@ -790,6 +803,30 @@ mod tests {
         );
         // Nothing failed, nothing reported.
         assert!(no_ipv6(&Recorder::default(), EGRESS_NS).await.is_empty());
+    }
+
+    /// Only a missing key is "no IPv6" (#144 step 1, S1-9b, the follow-up of #390's review): a key
+    /// the access policy refuses (the agent's AppArmor profile) and a namespace that is missing
+    /// (its file, not the key's, not found) are failures, reported.
+    #[tokio::test]
+    async fn ipv6_off_takes_only_a_missing_key_for_no_ipv6() {
+        let refused = Recorder {
+            refused: Some("ipv6/conf/all/disable_ipv6"),
+            ..Recorder::default()
+        };
+        let failed = no_ipv6(&refused, EGRESS_NS).await;
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].contains("Permission denied"), "{failed:?}");
+        let gone = Recorder {
+            no_namespace: true,
+            ..Recorder::default()
+        };
+        let failed = no_ipv6(&gone, EGRESS_NS).await;
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert!(
+            failed.iter().all(|e| e.contains("/run/netns/tg-egress")),
+            "{failed:?}"
+        );
     }
 
     /// Q72 a: `nft` runs in each namespace that gets rules, entered by the agent, as itself (no
