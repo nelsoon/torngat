@@ -277,7 +277,7 @@ agent keep another way, through the system manager, see `docs/SECURITY-NOTES.md`
 checks both), so that it is set before the root is mounted and cannot be lowered after;
 `lockdown=confidentiality` on the signed command line, and no `apparmor=` or `apparmor.` option,
 `security=` or `lsm=` word, no `bootconfig` word and no `initcall_blacklist=` entry starting with
-`apparmor` or `aa_`, or `securityfs_init`, there, which could turn AppArmor off or change the LSM
+`apparmor` or `aa_`, or exactly `securityfs_init`, there, which could turn AppArmor off or change the LSM
 set or order (`check-lockdown.sh`); debugfs and tracefs not mounted (`sys-kernel-debug.mount` and
 `sys-kernel-tracing.mount` masked). For the agent's AppArmor profiles (#144 step 1, S1-9b) the image
 has the `apparmor` package (parser and library), Debian's `apparmor.service` masked (it would load

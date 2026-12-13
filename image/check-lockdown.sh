@@ -21,7 +21,7 @@
 # (crates/hostupdate) does not refuse them either, as for lockdown= (Q65 a); that gap extends to
 # these words by the owner's decision Q155 a (SECURITY-NOTES).
 # Also no bootconfig word (it can load kernel parameters from the initrd, outside the line), and no
-# initcall_blacklist= with an entry that starts with apparmor or aa_, or is securityfs_init (it
+# initcall_blacklist= with an entry that starts with apparmor or aa_, or is exactly securityfs_init (it
 # would skip AppArmor's set-up or the securityfs its profiles load through). Not every AppArmor
 # initcall is named (init_profile_hash, harmless, passes); other initcall_blacklist= uses (device
 # passthrough) stay allowed (Q156 b).
