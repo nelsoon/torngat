@@ -7,4 +7,4 @@ repository. A run that failed is fixed and run again before its result is added 
 | Run | What it checked |
 |-----|-----------------|
 | [2026-12-12-s1-9b-base.md](2026-12-12-s1-9b-base.md) | #144 S1-9b, first PR: the base image's AppArmor pieces (package, masks, loader and root device units), inert, on a dev image; the loader's parser flags and reload with test extensions (L0 4) |
-| [2026-12-12-s1-9b-profiles.md](2026-12-12-s1-9b-profiles.md) | #144 S1-9b, second PR: the agent and its tools under the six profiles on a dev image; pool, LUKS volume, router namespace, instance and their deletion with no denial; what the rules refuse |
+| [2026-12-12-s1-9b-profiles.md](2026-12-12-s1-9b-profiles.md) | #144 S1-9b, second PR: the agent and its tools under the six profiles on a dev image; pool, LUKS volume, router namespace, instance and their deletion with no denial; what the rules refuse; round 2: unix sockets not mediated on 6.12, the stack under NoNewPrivileges, the policy hashes |
