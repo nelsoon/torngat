@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the Torngat host image (and the platform extension it ships with). Needs root (mkosi),
 # mkosi 25 or later, systemd-repart 257 or later,
-# systemd-ukify, erofs-utils, sbsigntool, efitools, binutils, mtools, fdisk, jq, cpio and zstd (and
+# systemd-ukify, erofs-utils, sbsigntool, efitools, binutils, mtools, fdisk, jq, cpio, zstd and apparmor (and
 # xz-utils with --zfs).
 #
 #   sudo image/build.sh --torngatd PATH [--version V] [--authorized-keys FILE] [--zfs] [--dev]

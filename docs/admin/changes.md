@@ -26,6 +26,18 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The node daemon runs under AppArmor profiles (breaking)
+
+- The platform extension now ships AppArmor profiles for the node daemon and the programs it runs, and the image
+  loads them before the daemon starts; the daemon does not start without them.
+- Install nodes again with this release's image and extension together. An extension of this release does not
+  start its node daemon on an image from before it, and an extension from before it (without profiles) is not
+  installed on this image.
+- On this image, an extension that is put back after a failed install and has no profiles still runs, with a
+  warning: its node daemon runs without a profile until a newer extension is installed.
+- A trial boot of a new image is marked good only when the six profiles are loaded in enforce mode, no other
+  profile is, and the node daemon runs under its profile.
+
 ## Controllers prepare to share the nodes' streams
 
 - Controllers of this release can serve a node's stream of changes and its heartbeats from any voting controller,
