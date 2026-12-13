@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -9,7 +11,10 @@ use torngat_store::testnet::TestNet;
 mod common;
 
 use common::{current_leader, members, open, open_unregistered, wait_leader};
-use torngat_store::{Key, Node, NodeId, Precondition, Prefix, Store, StoreError, default_config};
+use torngat_store::{
+    Key, Node, NodeId, Operation, Precondition, Prefix, Store, StoreError, Transaction,
+    default_config,
+};
 
 fn key(name: &str) -> Key {
     Key::new("compute", ["orgs", "acme", "instances", name]).unwrap()
@@ -858,12 +863,10 @@ fn refuse_confirmations_is_called_only_in_tests() {
 /// simulation checks what it returns.
 #[test]
 fn local_view_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 5] = [
+    const ALLOWED: [&str; 4] = [
         "crates/store/src/lib.rs",
         "crates/store/tests/sim.rs",
         "crates/store/tests/store.rs",
-        // A view is one of the readers that must see all of a transaction or none (#258).
-        "crates/store/tests/transactions.rs",
         "crates/peer/src/stored.rs",
     ];
     let found = files_using("local_view");
@@ -2216,17 +2219,18 @@ fn wait_applied_is_called_only_where_allowed() {
 
 /// `transact` has no gate of its own: a release before it cannot read its entry, so a caller uses
 /// it only where every member reads it (the cluster level, the caller's decision). Its callers are
-/// pinned by file: none outside the store and its tests yet; the change that adds one (the join,
-/// #258 PR 2) adds its file here by name, and nothing else.
+/// pinned by file: its definition (`crates/store/src/lib.rs`) and the store's tests only, none yet
+/// elsewhere; the change that adds one (the join, #258 PR 2) adds its file here by name, and
+/// nothing else.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 0] = [];
+    const ALLOWED: [&str; 1] = ["crates/store/src/lib.rs"];
     let found = files_using("transact");
     assert!(
         found
             .iter()
-            .all(|f| f.starts_with("crates/store/") || ALLOWED.contains(&f.as_str())),
-        "Store::transact used outside the store: {found:?}"
+            .all(|f| f.starts_with("crates/store/tests/") || ALLOWED.contains(&f.as_str())),
+        "Store::transact used where the design does not allow it: {found:?}"
     );
     // The scan finds the definition and its tests.
     assert!(
@@ -2241,4 +2245,86 @@ fn transact_is_called_only_where_allowed() {
     );
     assert!(uses("s.transact(t)", "transact") && uses("[`Store::transact`]", "transact"));
     assert!(!uses("transaction", "transact") && !uses("transact_on_leader", "transact"));
+}
+
+/// Readers never see part of a transaction (#258): each view of the state (a local view, a
+/// linearizable read of several prefixes) holds every key a transaction wrote at its revision,
+/// or the state before it, while transactions are applied as fast as they come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_during_an_apply_sees_all_of_a_transaction_or_none() {
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let done = Arc::new(AtomicBool::new(false));
+    const NAMES: [&str; 4] = ["p", "q", "r", "s"];
+    let names = NAMES;
+    // Each view: every key at one revision with one value, or none of them.
+    let whole = move |rows: Vec<(String, u64, Vec<u8>)>| {
+        let mine: Vec<_> = rows
+            .into_iter()
+            .filter(|(k, _, _)| names.iter().any(|n| *k == key(n).to_string()))
+            .collect();
+        assert!(
+            mine.is_empty()
+                || (mine.len() == names.len()
+                    && mine
+                        .iter()
+                        .all(|(_, r, v)| (r, v) == (&mine[0].1, &mine[0].2))),
+            "a view holds part of a transaction: {mine:?}"
+        );
+    };
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let (s, done) = (s.clone(), done.clone());
+        readers.push(tokio::task::spawn_blocking(move || {
+            let mut views = 0;
+            while !done.load(Ordering::SeqCst) {
+                whole(
+                    s.local_view(&[Prefix::new("compute", []).unwrap()])
+                        .unwrap()
+                        .into_stale_rows()
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v.revision, v.value))
+                        .collect(),
+                );
+                views += 1;
+            }
+            views
+        }));
+    }
+    let linear = {
+        let (s, done) = (s.clone(), done.clone());
+        tokio::spawn(async move {
+            while !done.load(Ordering::SeqCst) {
+                let (rows, _) = s
+                    .read_prefixes(&[Prefix::new("compute", []).unwrap()])
+                    .await
+                    .unwrap();
+                whole(
+                    rows.into_iter()
+                        .map(|(k, v)| (k.to_string(), v.revision, v.value))
+                        .collect(),
+                );
+            }
+        })
+    };
+    for i in 0..200u32 {
+        let v = i.to_be_bytes();
+        let ops = names
+            .iter()
+            .map(|n| Operation::Put {
+                key: key(n),
+                value: v.to_vec(),
+            })
+            .collect();
+        s.transact(Transaction::new(vec![], ops)).await.unwrap();
+    }
+    done.store(true, Ordering::SeqCst);
+    for r in readers {
+        assert!(r.await.unwrap() > 0);
+    }
+    linear.await.unwrap();
+    s.shutdown().await.unwrap();
 }

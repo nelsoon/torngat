@@ -468,8 +468,8 @@ of the model from day one.
   key recorded for its node, since when). Ids are never given twice, a node has at most one record
   that is not removed, and a removed record is kept for good, unchanged; the records are written
   by single-key compare-and-swap writes (by choice: the store's transactions are not used here),
-  and the crate's documentation says how these hold under concurrent writers. For removing a role, two more versioned values are defined:
-  a cleared mark per member record that ended, written once (`platform/raft/cleared/<id>`, how
+  and the crate's documentation says how these hold under concurrent writers. For removing a
+  role, two more versioned values are defined: a cleared mark per member record that ended, written once (`platform/raft/cleared/<id>`, how
   and when the cluster stopped waiting for its node, and for an administrator's act the
   fingerprint of the administrator's key; `crates/members/src/cleared.rs`), and a removal record
   per node for `compute`, the one role without a member record

@@ -40,12 +40,23 @@ const SNAPSHOT_DATA: &str = "data";
 pub const WATCH_BUFFER: usize = 4096;
 
 /// A change applied to the store, published after it is durable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Event {
     pub key: Key,
     pub revision: u64,
     /// `None` for a delete.
     pub value: Option<Arc<Vec<u8>>>,
+}
+
+/// Shows the key, the revision and the size of a value, never the value: it may be secret.
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Event")
+            .field("key", &self.key)
+            .field("revision", &self.revision)
+            .field("value_len", &self.value.as_ref().map(|v| v.len()))
+            .finish()
+    }
 }
 
 /// What travels on the change channel.
@@ -1286,10 +1297,39 @@ mod tests {
                 .map(|i| op_del(&format!("d{i}")))
                 .collect(),
         );
+        // Over the byte limit with lists within theirs: such an entry decodes (only the lists are
+        // bounded while decoding), so only the rule at apply keeps it out.
+        let half = crate::types::MAX_TRANSACTION_BYTES / 2;
+        let too_big = txn(
+            vec![],
+            ["e", "f"]
+                .iter()
+                .map(|n| Operation::Put {
+                    key: k(n),
+                    value: vec![7; half],
+                })
+                .collect(),
+        );
+        let entry = too_big.clone();
+        let decoded: Command =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&entry).unwrap()).unwrap();
+        assert_eq!(decoded, entry);
+        assert_eq!(
+            decide_alone(&sm, too_big.clone(), 1).0,
+            Response::Invalid {
+                reason: TransactionError::TooLarge.to_string()
+            }
+        );
         apply_at(
             &mut sm,
             1,
-            vec![twice, empty, too_many, put("b", "1", Precondition::None)],
+            vec![
+                twice,
+                empty,
+                too_many,
+                put("b", "1", Precondition::None),
+                too_big,
+            ],
         )
         .await
         .unwrap();

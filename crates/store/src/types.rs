@@ -59,14 +59,15 @@ impl fmt::Display for Command {
 
 /// The format version of a [`Transaction`] that this release writes and applies.
 pub const TRANSACTION_VERSION: u32 = 1;
-/// Most conditions in one [`Transaction`] (owner decision Q211 b). Part of version 1: it may be
-/// raised in a later release, never lowered (a committed entry over a lowered limit could not be
-/// read).
+/// Most conditions in one [`Transaction`] (owner decision Q211 b). Part of version 1: a higher
+/// limit takes a new version (a release of version 1 refuses an entry over it, so it could not
+/// follow a log that holds one), and no limit is ever lowered (a committed entry over it would
+/// become invalid).
 pub const MAX_CONDITIONS: usize = 16;
-/// Most operations in one [`Transaction`] (Q211 b); raised only, as [`MAX_CONDITIONS`].
+/// Most operations in one [`Transaction`] (Q211 b); part of version 1, as [`MAX_CONDITIONS`].
 pub const MAX_OPERATIONS: usize = 16;
-/// Most bytes of keys (of both lists) and values together in one [`Transaction`] (Q211 b); raised
-/// only, as [`MAX_CONDITIONS`]. With it a transaction entry is never larger in raw bytes than the
+/// Most bytes of keys (of both lists) and values together in one [`Transaction`] (Q211 b); part
+/// of version 1, as [`MAX_CONDITIONS`]. With it a transaction entry is never larger in raw bytes than the
 /// largest `Put` entry ([`MAX_VALUE_LEN`] and a key), so the peer transport's message bound holds
 /// for it too. A value alone is then at most [`MAX_VALUE_LEN`].
 pub const MAX_TRANSACTION_BYTES: usize = 1024 * 1024;
@@ -143,7 +144,8 @@ impl fmt::Debug for Operation {
 
 /// A write of several keys in one log entry: if every condition holds against the state just
 /// before the entry, every operation is applied, each put at the entry's revision; otherwise
-/// nothing is written. See [`crate::Store::transact`].
+/// nothing is written. A caller sends it with the store's transaction write ([`crate::Store`]),
+/// the one place outside the store's tests that names it (a test pins the callers by file).
 ///
 /// At-rest format: a [`Command::Transaction`] entry, `version` [`TRANSACTION_VERSION`], unknown
 /// fields refused, each list refused while it is decoded once it holds more elements than its
@@ -414,6 +416,31 @@ mod tests {
         );
     }
 
+    /// The whole log entry of a transaction, as the log stores it and the peer transport sends
+    /// it (MessagePack with names, `openraft-log-wal`'s codec): `{log_id: {leader_id: {term: 7,
+    /// node_id: 2}, index: 42}, payload: {Normal: <the transaction entry above>}}`. Added, never
+    /// edited: an upgrade of openraft that changes the entry's frame fails here.
+    #[test]
+    fn transaction_log_entry_known_answer() {
+        use openraft::alias::{EntryOf, LogIdOf};
+        use openraft::impls::leader_id_adv::LeaderId;
+        let entry = EntryOf::<TypeConfig> {
+            log_id: LogIdOf::<TypeConfig>::new(
+                LeaderId {
+                    term: 7,
+                    node_id: 2,
+                },
+                42,
+            ),
+            payload: openraft::EntryPayload::Normal(Command::Transaction(sample())),
+        };
+        let bytes = rmp_serde::to_vec_named(&entry).unwrap();
+        let known = "82a66c6f675f696482a96c65616465725f696482a47465726d07a76e6f64655f696402a5696e6465782aa77061796c6f616481a64e6f726d616c81ab5472616e73616374696f6e83a776657273696f6e01aa636f6e646974696f6e739381a645786973747381a36b6579ae636f6d707574652f6f7267732f6181a6416273656e7481a36b6579ae636f6d707574652f6f7267732f6281a85265766973696f6e82a36b6579ae636f6d707574652f6f7267732f63a87265766973696f6e07aa6f7065726174696f6e739281a350757482a36b6579ae636f6d707574652f6f7267732f61a576616c756592763181a644656c65746581a36b6579ae636f6d707574652f6f7267732f62";
+        assert_eq!(hex(&bytes), known);
+        let read: EntryOf<TypeConfig> = rmp_serde::from_slice(&unhex(known)).unwrap();
+        assert_eq!(read, entry);
+    }
+
     /// A `Put` entry as every release so far wrote it (pinned with the transaction, #258):
     /// `{"Put": {"key": .., "value": [0x76, 0x31], "precondition": {"Revision": 7}}}`.
     #[test]
@@ -645,6 +672,18 @@ mod tests {
             }],
         );
         let cmd = Command::Transaction(t.clone());
+        // A change as a watch gives it, and a watch holding the rest of a group back.
+        let event = crate::sm::Event {
+            key: key("a"),
+            revision: 4,
+            value: Some(std::sync::Arc::new(b"hunter2-secret".to_vec())),
+        };
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        let watch = crate::Watch {
+            rx,
+            prefixes: vec![crate::key::Prefix::from(&key("a"))],
+            pending: [event.clone(), event.clone()].into(),
+        };
         for shown in [
             format!("{t}"),
             format!("{t:?}"),
@@ -652,8 +691,18 @@ mod tests {
             format!("{cmd}"),
             format!("{cmd:?}"),
             format!("{cmd:#?}"),
+            format!("{event:?}"),
+            format!("{event:#?}"),
+            format!("{watch:?}"),
+            format!("{watch:#?}"),
         ] {
             assert!(!shown.contains("hunter2"), "{shown}");
+            // Nor as the numbers a derived `Debug` shows a byte vector as.
+            let as_numbers = format!("{:?}", &b"hunter2"[..]);
+            assert!(
+                !shown.contains(as_numbers.trim_matches(['[', ']'])),
+                "{shown}"
+            );
             assert!(shown.contains("compute/orgs/a"), "{shown}");
         }
         assert_eq!(

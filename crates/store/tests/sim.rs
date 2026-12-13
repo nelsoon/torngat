@@ -2024,19 +2024,23 @@ impl Completed {
 ///    superseded by a later write or delete (acknowledged or unknown) that explains the state.
 /// 3. Counters: acked increments <= final value <= acked + unknown; on each replica's watch
 ///    stream values between resets rise by exactly one.
-/// 4. Revisions: acknowledged revisions are unique and follow real-time order; linearizable
-///    reads never go behind an acknowledged write that completed before they began, nor behind
-///    what a read of the same key that completed before they began returned (a revision of an
-///    unknown write included); watchers saw each acknowledged write at its revision, and
-///    replicas agree on every revision's event.
-/// 5. Watch streams: revisions strictly increase between resets, and no acknowledged write
-///    inside a segment's revision range is missing from it.
+/// 4. Revisions: an acknowledged revision is one single write's or one transaction's (whose
+///    operations share it), and revisions follow real-time order; linearizable reads never go
+///    behind an acknowledged write that completed before they began, nor behind what a read of
+///    the same key that completed before they began returned (a revision of an unknown write
+///    included); watchers saw each acknowledged write at its revision, a single write's in a
+///    group of its own, and replicas agree on every revision's group (one revision each, never
+///    empty).
+/// 5. Watch streams (groups, [`torngat_store::Watch::next_group`]): revisions strictly increase
+///    from group to group between resets, and no acknowledged put inside a segment's revision
+///    range is missing from it.
 /// 6. Local views: no row's revision is above the view's applied index, each row was written
 ///    (an acknowledged write at that revision, or an unknown one with that value), each view is
 ///    the state as of its applied index (no change any watcher saw is missing from it, and none
 ///    after it is in it), and a replica's applied index never goes back. Also against every
 ///    revision known from any source (watchers, acknowledged writes, reads, other views, the
-///    final state), on which all sources must agree: no known change at or below the view's
+///    final state), on which all sources must agree (several keys at one revision only as the
+///    changes of one transaction): no known change at or below the view's
 ///    applied index is missing from it (a put may be missing only if a delete of unknown
 ///    outcome, invoked before the view was taken, could have followed it). A view may be
 ///    behind by any amount: the store bounds its staleness only in its callers (not yet).

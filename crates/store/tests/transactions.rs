@@ -5,8 +5,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use openraft::async_runtime::WatchReceiver;
@@ -71,12 +69,13 @@ async fn get(s: &Store, name: &str) -> Option<(u64, Vec<u8>)> {
         .map(|v| (v.revision, v.value))
 }
 
-/// Every key under the test prefix on `s`'s own state, with revisions and values.
+/// Every key under the test prefix on `s`'s own state, with revisions and values (a dump for
+/// tests: the local reads of the production API are pinned to the files their design allows).
 fn local_rows(s: &Store) -> Vec<(String, u64, Vec<u8>)> {
-    s.local_view(&[prefix()])
+    s.local_dump()
         .unwrap()
-        .into_stale_rows()
         .into_iter()
+        .filter(|(k, _)| k.has_prefix(&prefix()))
         .map(|(k, v)| (k.to_string(), v.revision, v.value))
         .collect()
 }
@@ -191,70 +190,6 @@ async fn the_rules_are_checked_before_anything_is_proposed() {
         .await
         .unwrap();
     assert_eq!(get(&s, "a").await.unwrap().0, r);
-    s.shutdown().await.unwrap();
-}
-
-/// Readers never see part of a transaction: each view of the state (a local view, a
-/// linearizable read of several prefixes) holds every key a transaction wrote at its revision,
-/// or the state before it, while transactions are applied as fast as they come.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_read_during_an_apply_sees_all_of_a_transaction_or_none() {
-    let net = TestNet::default();
-    let dir = TempDir::new().unwrap();
-    let s = one(&net, &dir).await;
-    let done = Arc::new(AtomicBool::new(false));
-    const NAMES: [&str; 4] = ["p", "q", "r", "s"];
-    let names = NAMES;
-    // Each view: every key at one revision with one value, or none of them.
-    let whole = move |rows: Vec<(String, u64, Vec<u8>)>| {
-        let mine: Vec<_> = rows
-            .into_iter()
-            .filter(|(k, _, _)| names.iter().any(|n| *k == key(n).to_string()))
-            .collect();
-        assert!(
-            mine.is_empty()
-                || (mine.len() == names.len()
-                    && mine
-                        .iter()
-                        .all(|(_, r, v)| (r, v) == (&mine[0].1, &mine[0].2))),
-            "a view holds part of a transaction: {mine:?}"
-        );
-    };
-    let mut readers = Vec::new();
-    for _ in 0..3 {
-        let (s, done) = (s.clone(), done.clone());
-        readers.push(tokio::task::spawn_blocking(move || {
-            let mut views = 0;
-            while !done.load(Ordering::SeqCst) {
-                whole(local_rows(&s));
-                views += 1;
-            }
-            views
-        }));
-    }
-    let linear = {
-        let (s, done) = (s.clone(), done.clone());
-        tokio::spawn(async move {
-            while !done.load(Ordering::SeqCst) {
-                let (rows, _) = s.read_prefixes(&[prefix()]).await.unwrap();
-                whole(
-                    rows.into_iter()
-                        .map(|(k, v)| (k.to_string(), v.revision, v.value))
-                        .collect(),
-                );
-            }
-        })
-    };
-    for i in 0..200u32 {
-        let v = i.to_be_bytes();
-        let ops = names.iter().map(|n| put(n, &v)).collect();
-        s.transact(txn(vec![], ops)).await.unwrap();
-    }
-    done.store(true, Ordering::SeqCst);
-    for r in readers {
-        assert!(r.await.unwrap() > 0);
-    }
-    linear.await.unwrap();
     s.shutdown().await.unwrap();
 }
 

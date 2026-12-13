@@ -1456,13 +1456,22 @@ impl std::fmt::Debug for LocalView {
 /// [`Watch::next_group`], one by one with [`Watch::next`] and [`Watch::try_next`]. A lag, a reset
 /// or the close is reported between groups, never inside one: the rest of a group already begun
 /// is delivered first.
-#[derive(Debug)]
 pub struct Watch {
     rx: broadcast::Receiver<sm::Signal>,
     prefixes: Vec<Prefix>,
     /// The rest of the group that [`Watch::next`] took a change of: under the prefixes, in key
     /// order.
     pending: std::collections::VecDeque<Event>,
+}
+
+/// Shows the prefixes and how many changes are held back, never a change: a value may be secret.
+impl std::fmt::Debug for Watch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Watch")
+            .field("prefixes", &self.prefixes)
+            .field("pending", &self.pending.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Watch {

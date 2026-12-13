@@ -225,7 +225,7 @@ partitions, restarts and stalls of voters). Faults on nodes that are not voters 
 restart, stall) come from draws of their own, on top.
 
 Beside each client runs one of transactions, its streams seeded from its client's seed (no draw of
-the seed's own stream is taken, so every other schedule stays what it was), for 40 steps, on keys
+the seed's own stream is taken, so every other part of the seed makes the same draws), for 40 steps, on keys
 no other client writes: tickets made with a value of their own if absent, then redeemed by a
 transaction that, on condition that the ticket is still at the revision read and that its
 redemption key is absent, deletes it and puts its value under a new key (the join's shape);
