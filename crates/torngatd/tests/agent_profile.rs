@@ -16,9 +16,23 @@ const TOOLS: [(&str, &[&str]); 5] = [
     ("lvm", &["/usr/sbin/lvm"]),
     ("cryptsetup", &["/usr/sbin/cryptsetup"]),
     ("zfs", &["/usr/sbin/zfs", "/usr/sbin/zpool"]),
-    ("ip", &["/usr/sbin/ip"]),
+    ("ip", &["/usr/bin/ip"]),
     ("nft", &["/usr/sbin/nft"]),
 ];
+/// The programs the code names by a link, and the file the link resolves to on the image (Debian 13,
+/// merged `/usr`; seen in the loop). AppArmor matches an exec, and a deny of one, against the
+/// resolved file: a rule on the link's name never applies.
+const RESOLVED: [(&str, &str); 2] = [
+    ("/usr/sbin/ip", "/usr/bin/ip"),
+    ("/usr/sbin/modprobe", "/usr/bin/kmod"),
+];
+/// `program` as AppArmor sees it at exec.
+fn resolved(program: &str) -> &str {
+    RESOLVED
+        .iter()
+        .find(|(link, _)| *link == program)
+        .map_or(program, |(_, file)| file)
+}
 /// The rule file the base image writes at each boot (`apparmor-root`), included by its absolute
 /// path: the one include that is not under the extension's directory.
 const ROOT_DEVICE: &str = "include \"/run/torngat-apparmor/root-device\"";
@@ -575,7 +589,7 @@ fn nothing_writes_where_root_programs_read() {
         "deny /{var,var/lib}{,/} wl,",
         "deny /proc/[0-9]*/{mem,environ} rw,",
         "deny pivot_root,",
-        "deny /usr/sbin/modprobe x,",
+        "deny /usr/bin/kmod x,",
         "deny /usr/bin/systemd-tty-ask-password-agent x,",
         "deny /usr/bin/{less,more,pager} x,",
     ] {
@@ -714,6 +728,18 @@ fn every_program_the_agent_runs_has_an_exec_rule() {
     }
     // The TPM helper is the agent's own program, started through /proc/self/exe.
     programs.insert("/usr/bin/torngatd".to_owned());
+    assert!(
+        programs.contains("/usr/sbin/ip"),
+        "the scan missed /usr/sbin/ip: {programs:?}"
+    );
+    // No rule names a link: it would never apply.
+    for (link, _) in RESOLVED {
+        for (name, text) in rule_files() {
+            for s in statements(&text) {
+                assert!(!s.contains(link), "{name} names {link}, a link: {s}");
+            }
+        }
+    }
     for must in [
         "/usr/sbin/lvm",
         "/usr/sbin/cryptsetup",
@@ -728,7 +754,9 @@ fn every_program_the_agent_runs_has_an_exec_rule() {
     let execs = exec_rules(&rules("agent"));
     let mut missing = Vec::new();
     for program in &programs {
-        let ruled = execs.iter().any(|(glob, _)| matches(glob, program));
+        let ruled = execs
+            .iter()
+            .any(|(glob, _)| matches(glob, resolved(program)));
         let excused = NOT_RUN_UNDER_THE_PROFILE.iter().any(|(p, _)| p == program);
         assert!(
             !(ruled && excused),
