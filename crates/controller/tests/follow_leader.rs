@@ -2602,6 +2602,8 @@ struct Voters {
 
 async fn voters(three: &Three) -> Voters {
     let recorders = recorders(three);
+    // The API's administrator ([`api_app`]'s requests) is one whose key the store holds.
+    torngat_apiserver::testing::write_admin_key(&three.leader().await).await;
     put_node_streams(three, "voters").await;
     let leader = three.leader_id_but(&[]).await;
     let follower = (1..=3).find(|id| *id != leader).unwrap();
