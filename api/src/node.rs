@@ -554,6 +554,12 @@ pub struct ListedController {
     /// Its control endpoint: the IP address of its member record's peer address, at the control
     /// port.
     pub address: std::net::SocketAddr,
+    /// It serves nodes their `Sync` stream though it may not lead (#144 7d): set only for a
+    /// voting controller while the cluster's setting `platform/settings/nodestreams` says
+    /// `voters`. Absent means `false`, and `false` is not written, so a list with no such entry
+    /// is the bytes of the release before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub streams: bool,
 }
 
 /// What a listed member is. A kind added later reads as [`ListedKind::Unknown`] on this release,
@@ -3241,6 +3247,24 @@ mod tests {
         let status: NodeStatus = serde_json::from_str(r#"{"runs_controller":true}"#)?;
         assert_eq!(status.runs_controller, Some(true));
         assert!(!serde_json::to_string(&NodeStatus::default())?.contains("runs_controller"));
+        Ok(())
+    }
+
+    /// #144 7d: an entry's `streams` (a controller that serves `Sync` streams though it may not
+    /// lead) is written only when true, read as false when absent (a list of the release before),
+    /// and changes nothing of what a node may dial.
+    #[test]
+    fn a_listed_controller_that_serves_streams_on_the_wire()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let wire = r#"{"version":1,"controllers":[{"node":"ctl-1","id":1,"kind":"controller","address":"192.0.2.1:7443","streams":true},{"node":"ctl-2","id":4,"kind":"controller","address":"192.0.2.2:7443"}]}"#;
+        let list: ControllerList = serde_json::from_str(wire)?;
+        assert!(list.controllers[0].streams);
+        assert!(!list.controllers[1].streams, "absent: false");
+        assert_eq!(serde_json::to_string(&list)?, wire, "false is not written");
+        assert_eq!(
+            list.addresses(false),
+            Ok(vec!["192.0.2.1:7443".parse()?, "192.0.2.2:7443".parse()?])
+        );
         Ok(())
     }
 

@@ -709,6 +709,264 @@ async fn a_controller_that_does_not_lead_refuses_every_call_and_names_the_leader
     a.abort();
 }
 
+/// #144 7d: each member's `Current` takes read indexes of the leader over the in-process Raft
+/// network and records its follower half each second (as `torngatd` wires a voter), and the
+/// setting is `voters`. The recorders run while the handles are held.
+async fn streams_from_voters(three: &Three) -> Vec<AbortOnDrop> {
+    let all: BTreeMap<NodeId, Store> = three
+        .members
+        .iter()
+        .map(|(id, m)| (*id, m.store.clone()))
+        .collect();
+    let mut recorders = Vec::new();
+    for m in three.members.values() {
+        let source = torngat_apiserver::testing::reads_in_process(
+            three.net.clone(),
+            m.store.clone(),
+            all.clone(),
+        );
+        assert!(m.ctl.current.read_from(source));
+        recorders.push(AbortOnDrop(tokio::spawn(
+            torngat_members::leader::follow_leader(
+                m.ctl.current.clone(),
+                torngat_members::leader::FOLLOW_EVERY,
+            ),
+        )));
+    }
+    three
+        .write(
+            &keys::node_streams().unwrap(),
+            br#"{"version":1,"streams":"voters"}"#.to_vec(),
+        )
+        .await;
+    recorders
+}
+
+/// A task aborted when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// An enrolled, registered node `name` and a raw control client of it at member `id`, once that
+/// member answers its heartbeat (its index saw the setting and the node).
+async fn raw_client(three: &Three, name: &str, id: NodeId, dir: &std::path::Path) -> ControlClient {
+    let cfg = three.node(name, id, dir).await;
+    let c = torngat_agent::Connector::new(&cfg)
+        .unwrap()
+        .at(&three.front(id).to_string())
+        .connect()
+        .await
+        .unwrap();
+    until("the member serves", Duration::from_secs(20), || {
+        let mut c = c.clone();
+        async move {
+            c.heartbeat(torngat_proto::v1::HeartbeatRequest::default())
+                .await
+                .is_ok()
+        }
+    })
+    .await;
+    c
+}
+
+/// A `Sync` stream opened on `c`, read up to its `Compared`: the stream and what the node holds.
+async fn compared_stream(
+    c: &mut ControlClient,
+) -> (
+    tonic::Streaming<torngat_proto::v1::SyncDown>,
+    torngat_agent::Synced,
+) {
+    let mut synced = torngat_agent::Synced::new();
+    let pages = synced.open();
+    let mut down = c
+        .sync(tokio_stream::iter(pages))
+        .await
+        .expect("served")
+        .into_inner();
+    while !synced.state().compared() {
+        let m = down.message().await.unwrap().expect("its answer");
+        synced.apply(m).unwrap();
+    }
+    (down, synced)
+}
+
+/// The uids of the instances `synced` holds.
+fn held_instances(synced: &torngat_agent::Synced) -> Vec<Uuid> {
+    synced
+        .lists()
+        .unwrap_or_default()
+        .instances
+        .iter()
+        .map(|j| {
+            let v: serde_json::Value = serde_json::from_slice(j).unwrap();
+            v["metadata"]["uid"].as_str().unwrap().parse().unwrap()
+        })
+        .collect()
+}
+
+/// Case 1, the controller half (the node's half is 7d-2, and the stream outliving the node's
+/// leader session 7d-3): a stream on a member that does not lead outlives a leader change to the
+/// third member: it waits while no leader is known, then sends again, with no new comparison.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_on_a_follower_outlives_a_leader_change() {
+    let three = Three::form().await;
+    let _recorders = streams_from_voters(&three).await;
+    let leader = three.leader_id_but(&[]).await;
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let third = (1..=3).find(|id| *id != leader && *id != follower).unwrap();
+    let dir = TempDir::new().unwrap();
+    let mut c = raw_client(&three, "n1", follower, dir.path()).await;
+    let (mut down, mut synced) = compared_stream(&mut c).await;
+    hand_to(&three, third).await;
+    assert!(!three.member(follower).store.believes_leader());
+    let uid = three.instance("i1", "n1").await;
+    let got = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let m = down.message().await.expect("no end").expect("no end");
+            synced.apply(m).unwrap();
+            if held_instances(&synced).contains(&uid) {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(got.is_ok(), "sent after the leader change");
+}
+
+/// Case 6: a comparison on a member that does not lead is never behind: every instance written
+/// at the leader (acknowledged) before a stream is opened on the follower is in its comparison,
+/// however soon after the write the stream comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comparison_on_a_follower_is_never_behind() {
+    let three = Three::form().await;
+    let _recorders = streams_from_voters(&three).await;
+    let leader = three.leader_id_but(&[]).await;
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let dir = TempDir::new().unwrap();
+    let mut c = raw_client(&three, "n1", follower, dir.path()).await;
+    let mut written = Vec::new();
+    // Five: a node opens at most six streams at once (`OPEN_BURST`).
+    for i in 0..5 {
+        written.push(three.instance(&format!("i{i}"), "n1").await);
+        let (_down, synced) = compared_stream(&mut c).await;
+        let held = held_instances(&synced);
+        for uid in &written {
+            assert!(held.contains(uid), "comparison {i} lacks {uid}");
+        }
+    }
+    assert_eq!(
+        three.leader_id_but(&[]).await,
+        leader,
+        "one leader all along"
+    );
+}
+
+/// Case 21: a heartbeat on a member that does not lead counts for the stream only, never for
+/// liveness: made leader, that member holds nothing it only heard as a follower as live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followers_heartbeat_is_not_liveness() {
+    let three = Three::form().await;
+    let _recorders = streams_from_voters(&three).await;
+    three.stop_schedulers();
+    let leader = three.leader_id_but(&[]).await;
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let dir = TempDir::new().unwrap();
+    let mut c = raw_client(&three, "n1", follower, dir.path()).await;
+    for _ in 0..5 {
+        c.heartbeat(torngat_proto::v1::HeartbeatRequest::default())
+            .await
+            .unwrap();
+    }
+    assert!(!three.member(follower).ctl.live.is_live(&n("n1")));
+    hand_to(&three, follower).await;
+    assert!(
+        !three.member(follower).ctl.live.is_live(&n("n1")),
+        "nothing heard as a follower counts once it leads"
+    );
+}
+
+/// #144 7d-1 over the sockets: with the setting `voters`, a voting controller that does not lead
+/// (its read indexes of the leader over the in-process network) serves a node's `Sync` and
+/// `Heartbeat`, and refuses every other call as before, naming the leader; once the setting is
+/// back to `leader` the stream it served ends as not current (never as a move of the leader),
+/// and a new one is refused naming the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_serves_a_nodes_stream_off_the_leader_while_the_setting_allows() {
+    use torngat_proto::leader::NOT_CURRENT;
+    use torngat_proto::v1;
+    let three = Three::form().await;
+    let _recorders = streams_from_voters(&three).await;
+    let streams = keys::node_streams().unwrap();
+    let leader = three.leader_id_but(&[]).await;
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let dir = TempDir::new().unwrap();
+    let mut c = raw_client(&three, "n1", follower, dir.path()).await;
+    // Case 21: a heartbeat there counts for the stream only, never for liveness.
+    assert!(!three.member(follower).ctl.live.is_live(&n("n1")));
+    let refused = c
+        .register(v1::RegisterRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused
+            .metadata()
+            .get(NOT_LEADER)
+            .map(|v| v.to_str().unwrap()),
+        Some("1"),
+        "{refused:?}"
+    );
+    assert!(refused.metadata().get(NOT_CURRENT).is_none());
+
+    // A stream, served there to its comparison.
+    let mut synced = torngat_agent::Synced::new();
+    let pages = synced.open();
+    let mut down = c
+        .sync(tokio_stream::iter(pages))
+        .await
+        .expect("served off the leader")
+        .into_inner();
+    while !synced.state().compared() {
+        let m = down.message().await.unwrap().expect("its answer");
+        synced.apply(m).unwrap();
+    }
+
+    // The setting back to `leader`: the stream ends as not current, and a new one is refused
+    // naming the leader.
+    three
+        .write(&streams, br#"{"version":1,"streams":"leader"}"#.to_vec())
+        .await;
+    let end = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match down.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("ended with no status"),
+                Err(s) => return s,
+            }
+        }
+    })
+    .await
+    .expect("the stream ends");
+    assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+    assert_eq!(
+        end.metadata().get(NOT_CURRENT).map(|v| v.to_str().unwrap()),
+        Some("1")
+    );
+    assert!(end.metadata().get(NOT_LEADER).is_none());
+    until("the gate refuses again", Duration::from_secs(10), || {
+        let mut c = c.clone();
+        async move {
+            c.heartbeat(v1::HeartbeatRequest::default())
+                .await
+                .is_err_and(|s| s.metadata().get(NOT_LEADER).is_some())
+        }
+    })
+    .await;
+}
+
 /// A call made once (here the host target) goes to the leader from a follower's address: the
 /// refusal's hint is followed, and the leader's answer is returned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -115,6 +115,7 @@ async fn a_node_refused_for_its_number_waits_says_it_once_and_stops_nothing() {
                 id,
                 kind: ListedKind::Controller,
                 address: addr.parse().unwrap(),
+                streams: false,
             })
             .collect(),
     };

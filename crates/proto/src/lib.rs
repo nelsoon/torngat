@@ -25,6 +25,11 @@ pub mod leader {
     pub const LEADER: &str = "torngat-leader";
     /// That leader's control endpoint (`ip:port`), when it knows it.
     pub const LEADER_ADDRESS: &str = "torngat-leader-address";
+    /// Present (`1`) when a controller that does not lead cannot serve a node's `Sync` stream, or
+    /// that stream's `Heartbeat`, now (#144 7d: it does not vote, knows no leader, is not current
+    /// with the leader, or its index is not ready): the node takes its stream from the leader.
+    /// Never with [`NOT_LEADER`], and never a sign that the leader moved.
+    pub const NOT_CURRENT: &str = "torngat-not-current";
     /// How long to wait before trying again, in milliseconds, on a refusal of a controller that
     /// cannot serve now (a `Sync` stream refused or ended to be tried again).
     pub const RETRY_AFTER: &str = "torngat-retry-after-ms";
