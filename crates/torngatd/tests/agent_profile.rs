@@ -544,11 +544,14 @@ fn the_mount_rules_are_the_namespace_ones() {
     }
 }
 
-/// N9: none of the five tools reaches the system manager's socket (P3), the TPM's device or the
-/// agent's state directory, whatever the agent may: no rule of a tool's file, nor of the shared
-/// `rules/base`, allows them.
+/// N9: no file rule of the five tools, nor of the shared `rules/base`, names the TPM's device, the
+/// agent's state directory, or the system manager's or the system bus's socket, whatever the agent
+/// may. For the TPM and the state directory that is the boundary. For the sockets it is not: the
+/// image's kernel (6.12) does not mediate unix sockets, so a connect passes whatever the file rules
+/// say (seen on the lab; N9 states it as not covered). The rule stays so that the profiles are
+/// right on a kernel that does.
 #[test]
-fn no_tool_reaches_the_system_manager_the_tpm_or_the_agent_s_state() {
+fn no_tool_s_file_rules_name_the_system_manager_the_tpm_or_the_agent_s_state() {
     for name in ["base", "lvm", "cryptsetup", "zfs", "ip", "nft"] {
         for s in statements(&rules(name)) {
             let Some((false, path, perms)) = file_rule(s) else {

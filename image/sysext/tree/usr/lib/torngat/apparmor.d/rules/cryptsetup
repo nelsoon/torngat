@@ -1,6 +1,8 @@
 # torngat-agent-cryptsetup (#144 step 1, S1-9b): cryptsetup, stacked on torngat-agent (luksFormat,
-# isLuks, open, resize, close; keys on standard input). No network but the journal's, no mount, no
-# program, no state of the agent's, no system manager, no LVM, no TPM.
+# isLuks, open, resize, close; keys on standard input). No inet or netlink socket, no mount, no
+# program, no state of the agent's, no LVM, no TPM. Unix sockets are not mediated by the image's
+# kernel (6.12): the system manager's is reachable whatever these rules say (docs/SECURITY-NOTES.md
+# N9).
 
 capability sys_admin ipc_lock,
 

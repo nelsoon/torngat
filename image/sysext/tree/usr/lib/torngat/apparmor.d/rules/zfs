@@ -1,7 +1,8 @@
 # torngat-agent-zfs (#144 step 1, S1-9b): /usr/sbin/zfs and /usr/sbin/zpool, stacked on
 # torngat-agent (zfs list, get, set, inherit, create, destroy; zpool import -N, status, export). No
 # mount (pools are imported with -N, zvols only), no program, no state of the agent's, no system
-# manager, no inet network, no TPM.
+# manager's socket by path (unix sockets are not mediated by the image's kernel, 6.12: N9), no inet
+# network (netlink only), no TPM.
 
 capability sys_admin,
 

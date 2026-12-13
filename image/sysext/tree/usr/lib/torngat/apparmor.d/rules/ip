@@ -1,7 +1,8 @@
 # torngat-agent-ip (#144 step 1, S1-9b): /usr/bin/ip (the file /usr/sbin/ip links to), stacked on torngat-agent, in the host's
 # namespace or one the agent entered; never ip netns exec (it has no exec rule and no other mount),
-# never ip -n. No program, no block device, no state of the agent's, no system manager, no TPM, no
-# write under /proc/sys.
+# never ip -n. No program, no block device, no state of the agent's, no TPM, no write under
+# /proc/sys. Unix sockets are not mediated by the image's kernel (6.12): the system manager's is
+# reachable whatever these rules say (docs/SECURITY-NOTES.md N9).
 
 capability net_admin sys_admin,
 
