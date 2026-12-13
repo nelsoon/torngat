@@ -10,7 +10,10 @@
 # without the platform, even after a reboot. A run that was cut short (a crash, a power cut) after
 # the previous file was linked as $prev leaves it there: the next run sorts that out first. After each
 # merge, the merged extension's AppArmor profiles for the agent are loaded before the agent restarts;
-# profiles that do not load are handled as an image that does not merge.
+# profiles that do not load are handled as an image that does not merge, and so is an extension
+# without them: it is not installed (#144 step 1, S1-9b, owner's decision Q168 a). A previous
+# extension without profiles (one from before S1-9b) is put back all the same, with a warning
+# (Q172 a): its agent runs as it did.
 set -eu
 [ $# -eq 1 ] || { echo "usage: torngat-install-extension FILE" >&2; exit 2; }
 dir=/var/lib/extensions
@@ -30,24 +33,37 @@ refresh() {
 # an extension built for another OS version (ID, VERSION_ID), which would leave nothing merged: the
 # install compares this with the version it put in place.
 merged_version() { sed -n 's/^SYSEXT_VERSION_ID=//p' /usr/lib/extension-release.d/extension-release.torngat-platform 2>/dev/null || true; }
+# Whether the merged extension has the agent's AppArmor profiles: their file is a regular file (not a
+# link, not a directory) and not empty.
+has_profiles() { [ -f /usr/lib/torngat/apparmor.d/torngat-agent ] && [ -s /usr/lib/torngat/apparmor.d/torngat-agent ]; }
 # Loads the merged extension's AppArmor profiles for the agent (torngat-apparmor.service reloaded,
 # which does not restart the agent; #144 step 1, S1-9b, owner's decision Q142 a). With no platform
-# extension merged there is no agent to confine. A merged extension without profiles passes for now:
-# none has any before S1-9b's profiles, which make it a failure (Q168 a).
+# extension merged there is no agent to confine. A merged extension without profiles is one from
+# before S1-9b, which only the rollback and the recovery merge (the install refuses one first,
+# Q168 a): a warning, and it passes (Q172 a).
 load_profile() {
   [ -e /usr/lib/extension-release.d/extension-release.torngat-platform ] || return 0
-  [ -e /usr/lib/torngat/apparmor.d/torngat-agent ] || return 0
+  has_profiles || {
+    echo "torngat-install-extension: warning: the merged extension has no AppArmor profiles for the agent: its agent runs without one" >&2
+    return 0
+  }
   systemctl reload-or-restart torngat-apparmor.service
 }
-# Commands printed for the operator: each can be pasted as it is and stops at the first failure.
-merge_cmd="systemctl reset-failed systemd-sysext && systemctl restart systemd-sysext && systemctl try-restart torngatd && systemctl try-restart torngat-controller"
+# Commands printed for the operator: each can be pasted as it is and stops at the first failure. The
+# merge loads the profiles before the agent's restart when the merged extension has them, and goes
+# on when it has none (as load_profile; owner's decision Q179 a).
+merge_cmd="systemctl reset-failed systemd-sysext && systemctl restart systemd-sysext && { ! { [ -f /usr/lib/torngat/apparmor.d/torngat-agent ] && [ -s /usr/lib/torngat/apparmor.d/torngat-agent ]; } || systemctl reload-or-restart torngat-apparmor; } && systemctl try-restart torngatd && systemctl try-restart torngat-controller"
 why_not="journalctl -u systemd-sysext says why it does not merge."
 load_cmd="systemctl reload-or-restart torngat-apparmor && systemctl try-restart torngatd && systemctl try-restart torngat-controller"
 why_no_load="journalctl -u torngat-apparmor says why its profiles do not load."
-# Putting the previous file back failed: say what is where, keep what is left, stop.
+# A step after which the previous extension cannot be put back failed: say what is where, keep what is
+# left, stop. A merge's stop leaves the node maybe without its platform extension; a profile load's
+# (the extension merged) leaves the agent to be restarted under the profiles the kernel holds.
 stuck() { # WHAT WHERE-THINGS-ARE COMMAND [HINT]
-  printf 'torngat-install-extension: %s failed: %s. The node may run without its platform extension. %s\nTo finish by hand:\n  %s\n' \
-    "$1" "$2" "${4:-}" "$3" >&2
+  state="The node may run without its platform extension."
+  [ "$3" != "$load_cmd" ] || state="The extension is merged; the agent is restarted under the AppArmor profiles the kernel holds."
+  printf 'torngat-install-extension: %s failed: %s. %s %s\nTo finish by hand:\n  %s\n' \
+    "$1" "$2" "$state" "${4:-}" "$3" >&2
   exit 1
 }
 # torngatd is restarted on the way out (also after a refusal) once an extension was put in place,
@@ -123,12 +139,12 @@ fi
 restart=1
 mv -f "$tmp" "$cur"
 status=0
-if ! refresh || [ "$(merged_version)" != "$version" ] || ! load_profile; then
+if ! refresh || [ "$(merged_version)" != "$version" ] || ! has_profiles || ! load_profile; then
   if [ -e "$prev" ]; then
-    echo "torngat-install-extension: $1 does not merge or its AppArmor profiles do not load; putting the previous extension back" >&2
+    echo "torngat-install-extension: $1 does not merge or its AppArmor profiles do not load or it has none; putting the previous extension back" >&2
     mv -f "$prev" "$cur" || stuck "putting the previous extension back" "$cur is $1, which does not merge, and $prev the previous one" "mv -f $prev $cur && $merge_cmd"
   else
-    echo "torngat-install-extension: $1 does not merge or its AppArmor profiles do not load; removing it (there was no previous extension)" >&2
+    echo "torngat-install-extension: $1 does not merge or its AppArmor profiles do not load or it has none; removing it (there was no previous extension)" >&2
     rm -f "$cur" || stuck "removing $1" "$cur is $1, which does not merge (there was no previous extension)" "rm -f $cur && $merge_cmd"
   fi
   refresh || stuck "merging again after the rollback" "$cur is the previous extension, or absent if there was none" "$merge_cmd" "$why_not"
