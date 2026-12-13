@@ -157,7 +157,9 @@ deny /run/udev/rules.d/{,**} wl,
 deny /run/{sysctl.d,modprobe.d,tmpfiles.d}/{,**} wl,
 deny /var/lib/{extensions,confexts}/{,**} wl,
 deny /var/lib/systemd/{,**} wl,
-# The directories above the controller's, and /run: no rename of them.
+# The directories above the controller's, and /run: no rename of them. /run's line is defence in
+# depth: no allow rule gives a write or a link on /run itself (rules/base reads it), and the
+# unit's ProtectSystem=full leaves /run writable.
 deny /{var,var/lib}{,/} wl,
 deny /run{,/} wl,
 deny /proc/[0-9]*/{mem,environ} rw,

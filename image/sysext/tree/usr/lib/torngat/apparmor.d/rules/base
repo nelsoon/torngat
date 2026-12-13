@@ -42,7 +42,11 @@ deny ptrace,
 
 # The controller's directory, whether it exists or not (its CA key, the store's files).
 deny /var/lib/torngat-controller{,/**} rwklmx,
-# The node's password hashes and SSH host keys (owner's decision Q222 a; /etc is readable
-# otherwise). sysext/check-profiles.sh refuses profiles without these two lines.
-deny /etc/{shadow,gshadow}{,-} rwklmx,
+# The node's password hashes with their backups (shadow-, .bak, ~ and the like), the file
+# chpasswd writes before its rename, the old passwords pam_pwhistory keeps, and the SSH host keys
+# (owner's decision Q222 a; /etc is readable otherwise). sysext/check-profiles.sh refuses profiles
+# without these four lines.
+deny /etc/{shadow,gshadow}* rwklmx,
+deny /etc/nshadow rwklmx,
+deny /etc/security/opasswd* rwklmx,
 deny /etc/ssh/ssh_host_* rwklmx,

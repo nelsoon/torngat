@@ -182,7 +182,7 @@ user's alone (mode 0700). Every image also closes the ways other processes on th
 - The node daemon and the programs it runs itself are under AppArmor profiles, in enforce mode, which ship with
   the platform extension: `torngat-agent`, and for `lvm`, `cryptsetup`, `zfs`, `ip` and `nft` a second profile
   stacked on it (each access must pass both). They deny the controller's directory, the root's disk, the node's
-  password hashes (`/etc/shadow`, `/etc/gshadow`) and SSH host keys, the TPM to those five tools, writes to `/etc`,
+  password hashes (`/etc/shadow`, `/etc/gshadow` and their backups), old passwords and SSH host keys, the TPM to those five tools, writes to `/etc`,
   `/usr` and `/sys`, every mount but those of network namespaces, and writes
   to kernel settings but three network ones. The daemon does not start when its profile is not loaded.
   `cat /sys/kernel/security/apparmor/profiles` lists them; `cat /proc/$(systemctl show -P MainPID torngatd)/attr/apparmor/current`

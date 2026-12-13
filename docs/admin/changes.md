@@ -40,7 +40,7 @@ node; without them no update can be made.
 - `torngat-install-extension` now always restarts the node daemon (`systemctl restart torngatd`), also when it was
   not running, so that it runs under the profiles just loaded. The command it prints to finish an install by hand
   does the same. The controller program is still restarted only if it runs.
-- The profiles deny the node daemon the node's password hashes (`/etc/shadow`, `/etc/gshadow`) and SSH host keys.
+- The profiles deny the node daemon the node's password hashes (`/etc/shadow`, `/etc/gshadow` and their backups), its old passwords (`/etc/security/opasswd`) and its SSH host keys.
 
 ## Controllers prepare to share the nodes' streams
 
