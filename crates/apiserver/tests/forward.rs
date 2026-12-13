@@ -1556,7 +1556,8 @@ async fn a_body_that_stops_is_dropped_after_the_idle_bound() {
     assert!(end.is_ok(), "the connection stays open past DRAIN_TIME / 2");
     let waited = sent.elapsed();
     assert!(
-        waited >= DRAIN_IDLE - Duration::from_millis(500) && waited < DRAIN_IDLE * 3,
+        waited >= DRAIN_IDLE - Duration::from_millis(500)
+            && waited < DRAIN_IDLE + Duration::from_secs(5),
         "{waited:?}"
     );
     three.shutdown().await;
@@ -1595,7 +1596,9 @@ async fn a_body_that_keeps_coming_is_dropped_after_the_byte_bound() {
     .unwrap();
     assert!(cut, "the server read {sent} bytes and went on");
     assert!(sent >= DRAIN_MAX / 2, "cut off at {sent}: too soon");
-    // The bound plus what the sockets' buffers hold.
+    // The bound plus what the sockets' buffers hold: on loopback at most a few MiB at the
+    // kernel's default `tcp_wmem`/`tcp_rmem` maxima (4 MiB and 6 MiB), well under 32 MiB. A host
+    // tuned to far larger buffers would need this raised.
     assert!(
         sent <= DRAIN_MAX + (32 << 20),
         "cut off at {sent}: too late"
