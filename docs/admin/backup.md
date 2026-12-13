@@ -54,7 +54,9 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
    ```
 
    `torngatd restore` asks for the recovery code: type it and press Enter. On a terminal it is not shown as you type
-   it; it can also come from a pipe on standard input.
+   it; it can also come from a pipe on standard input. A Ctrl-C at that prompt leaves the terminal without echo: bash
+   turns it back on, in other shells type `stty echo` (or `stty sane` if the terminal still misbehaves). Do not
+   suspend it with Ctrl-Z: after `fg` the rest of the code is shown as you type it.
 
    Run it as root: it does the controller's part of its work in `/var/lib/torngat-controller` as the user
    `torngat-controller` by itself. Every restore takes `--admin-key`, on a new machine and in place: the restored cluster's one administrator key
