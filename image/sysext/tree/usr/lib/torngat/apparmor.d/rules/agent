@@ -19,8 +19,8 @@ deny /run/torngat/root-unlock wl,
 # The DHCP leases and the metadata table.
 /run/torngat-dhcp/{,**} rw,
 /run/torngat-meta/{,**} rw,
-# Network namespaces: the agent opens them to enter them; ip netns add and del.
-/run/netns/{,*} rw,
+# Network namespaces: the agent opens them to enter them; ip netns add and del (and its lock, k).
+/run/netns/{,*} rwk,
 
 # Block devices: the agent opens volumes itself (a header read, zeroing, the files handed to QEMU,
 # an image's staging volume). Never the root's (the rule the base image writes). No loop devices:
@@ -82,11 +82,15 @@ network netlink raw,
 /etc/machine-id r,
 
 # The mounts of ip netns add and del, and nothing else (the same text as rules/ip).
+# The path-less nsfs file ip netns add opens (its own /proc/self/ns/net) and binds, under the
+# profile's flag: this name only, nothing under it (Q192 a).
+/disconnected/ r,
+# (lab L0 5: /run/netns made a mount by an rbind on itself the first time, made shared, the new
+# namespace's nsfs file, named /disconnected/, bound on its file; del unmounts that file.)
 mount options=(rw, rshared) -> /run/netns/,
-mount options=(rw, bind) /run/netns/ -> /run/netns/,
-mount options=(rw, bind) /proc/*/ns/net -> /run/netns/*,
+mount options=(rw, rbind) /run/netns/ -> /run/netns/,
+mount options=(rw, bind) /disconnected/ -> /run/netns/*,
 umount /run/netns/*,
-umount /run/netns/,
 
 # The kill of a child that timed out, stacked or not.
 signal (send) peer=torngat-agent,

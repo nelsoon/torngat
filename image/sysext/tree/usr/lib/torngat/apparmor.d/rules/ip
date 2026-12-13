@@ -10,15 +10,18 @@ network netlink raw,
 network inet dgram,
 network inet6 dgram,
 # The namespace files: netns list, add, del, and link ... netns NAME, which opens the named file.
-/run/netns/{,*} rw,
-/proc/[0-9]*/ns/net r,
-/proc/[0-9]*/task/[0-9]*/ns/net r,
+# The directory's lock is ip's own (k).
+/run/netns/{,*} rwk,
 # The mounts of ip netns add and del, and nothing else.
+# The path-less nsfs file ip netns add opens (its own /proc/self/ns/net) and binds, under the
+# profile's flag: this name only, nothing under it (Q192 a).
+/disconnected/ r,
+# (lab L0 5: /run/netns made a mount by an rbind on itself the first time, made shared, the new
+# namespace's nsfs file, named /disconnected/, bound on its file; del unmounts that file.)
 mount options=(rw, rshared) -> /run/netns/,
-mount options=(rw, bind) /run/netns/ -> /run/netns/,
-mount options=(rw, bind) /proc/*/ns/net -> /run/netns/*,
+mount options=(rw, rbind) /run/netns/ -> /run/netns/,
+mount options=(rw, bind) /disconnected/ -> /run/netns/*,
 umount /run/netns/*,
-umount /run/netns/,
 # ip tuntap ... user torngat-dhcp: the tap device and the user's lookup.
 /dev/net/tun rw,
 /run/systemd/userdb/{,*} rw,

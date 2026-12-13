@@ -7,14 +7,18 @@
 #
 # No profile has an attachment (a path after its name): they are reached only by the unit's
 # AppArmorProfile= and the agent's exec rules, and a stack names its profile (an attached one would
-# be stacked on itself, without the agent's). No flags (no complain mode, no attach_disconnected).
+# be stacked on itself, without the agent's). One flag, on torngat-agent and torngat-agent-ip only
+# (owner's decision Q192 a): attach_disconnected with the fixed name /disconnected/. ip netns add
+# opens its own /proc/self/ns/net and binds that file, which has no path (nsfs); without the flag both
+# labels of the stack refuse it. Their rules allow that one name and nothing under it, so a file of a
+# detached mount (/disconnected/<path>) stays refused. No complain mode, no other flag.
 # Includes: only the <...> form, which the loader resolves under its --base (this directory), and
 # the root device's rule the base image writes at each boot, by its absolute path, without
 # "if exists": a missing rule fails the load and the agent does not start. A quoted relative include
 # resolves against the loader's working directory and does not load.
 abi <abi/kernel-6.12-debian13>,
 
-profile torngat-agent {
+profile torngat-agent flags=(attach_disconnected.path=/disconnected/) {
   include <rules/base>
   include <rules/agent>
   include "/run/torngat-apparmor/root-device"
@@ -38,7 +42,7 @@ profile torngat-agent-zfs {
   include "/run/torngat-apparmor/root-device"
 }
 
-profile torngat-agent-ip {
+profile torngat-agent-ip flags=(attach_disconnected.path=/disconnected/) {
   include <rules/base>
   include <rules/ip>
 }
