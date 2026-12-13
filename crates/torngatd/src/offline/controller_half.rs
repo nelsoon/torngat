@@ -206,7 +206,7 @@ async fn run(half: &mut Half<'_>, data: &Path, shared: bool) -> Res<FromHalf> {
         None
     } else {
         crate::private_dir(data)?;
-        Some(crate::hold_state(data)?)
+        Some(crate::hold_controller_dir(data)?)
     };
     let node = || {
         start
@@ -452,6 +452,8 @@ mod tests {
             "admin_keys_from",
             "private_dir",
             "hold_state",
+            "hold_controller_dir",
+            "hold",
             "check_stored_settings",
             "leading",
             "node_name",
