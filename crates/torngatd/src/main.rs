@@ -47,6 +47,7 @@ mod agent_side;
 mod backup;
 mod boot;
 mod certs;
+mod hidden;
 mod kept;
 mod meeting;
 mod member;
@@ -283,7 +284,7 @@ enum Cmd {
     /// Set this machine up as the one controller of the cluster a backup was made of: on an empty
     /// state directory, or in place on a stopped node of that cluster (its name, key, volumes and
     /// instances kept; its copy of the store set aside). Every membership of the backup ends. Asks
-    /// for the recovery code.
+    /// for the recovery code, not shown as it is typed.
     Restore {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
@@ -1069,6 +1070,11 @@ fn read_line() -> Res<zeroize::Zeroizing<String>> {
     let mut s = zeroize::Zeroizing::new(String::with_capacity(256));
     std::io::stdin().read_line(&mut s)?;
     Ok(s)
+}
+
+/// Reads a recovery code the operator types, not shown on a terminal ([`hidden::read_hidden`]).
+fn read_code() -> Res<zeroize::Zeroizing<String>> {
+    hidden::read_hidden(std::io::stdin(), &mut std::io::stdin().lock())
 }
 
 /// Opens a stopped controller's store (in the controller's directory `cdata`, which the caller
@@ -3123,7 +3129,7 @@ async fn main_async() -> Res<()> {
                 name,
                 admin_key,
             };
-            offline::node_half::restore(&data, &args, &mut read_line, &launch)
+            offline::node_half::restore(&data, &args, &mut read_line, &mut read_code, &launch)
         }
         Cmd::RecoverStore {
             data,
