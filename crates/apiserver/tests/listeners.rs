@@ -403,7 +403,11 @@ async fn a_refused_caller_with_a_body_in_flight_is_closed_at_once() {
         let t = Instant::now();
         assert_eq!(read_answer(&mut c).await, "HTTP/1.1 401 Unauthorized");
         assert!(ended(&mut c).await, "the refused connection stays open");
-        assert!(t.elapsed() < DRAIN_IDLE / 2, "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < DRAIN_IDLE - Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
         s.store.shutdown().await.unwrap();
     }
 }

@@ -1497,6 +1497,7 @@ async fn a_console_opened_as_the_lead_comes_back_is_not_closed_at_once() {
     );
     three.shutdown().await;
 }
+
 /// The head of the answer on `c`, read as far as its blank line.
 async fn read_head(c: &mut (impl AsyncReadExt + Unpin)) -> String {
     let mut got = Vec::new();
@@ -1565,7 +1566,7 @@ async fn a_body_that_stops_is_dropped_after_the_idle_bound() {
 /// soon after that many bytes, not allowed to send the whole 1 GiB.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_body_that_keeps_coming_is_dropped_after_the_byte_bound() {
-    use torngat_apiserver::auth::DRAIN_MAX;
+    use torngat_apiserver::auth::{DRAIN_MAX, DRAIN_TIME};
     let three = Three::form(Listener::Network).await;
     let leader = three.leader_id().await;
     let follower = three.others(leader)[0];
@@ -1577,9 +1578,10 @@ async fn a_body_that_keeps_coming_is_dropped_after_the_byte_bound() {
     let reader = tokio::spawn(async move { read_head(&mut rd).await });
     let chunk = vec![7u8; 1 << 20];
     let mut sent: u64 = 0;
-    // Sending ends in an error once the server has closed the connection; give up at twice the
-    // bound plus the room the sockets' buffers hold.
+    // Sending ends in an error once the server has closed the connection; the cap only ends a
+    // run that fails.
     let cap = DRAIN_MAX * 2 + (64 << 20);
+    let started = Instant::now();
     let cut = tokio::time::timeout(Duration::from_secs(120), async {
         while sent < cap {
             if wr.write_all(&chunk).await.is_err() {
@@ -1593,6 +1595,17 @@ async fn a_body_that_keeps_coming_is_dropped_after_the_byte_bound() {
     .unwrap();
     assert!(cut, "the server read {sent} bytes and went on");
     assert!(sent >= DRAIN_MAX / 2, "cut off at {sent}: too soon");
+    // The bound plus what the sockets' buffers hold.
+    assert!(
+        sent <= DRAIN_MAX + (32 << 20),
+        "cut off at {sent}: too late"
+    );
+    // Sending 64 MiB takes seconds: a cut at `DRAIN_TIME` (30 s) is not the byte bound.
+    assert!(
+        started.elapsed() < DRAIN_TIME / 2,
+        "{:?}",
+        started.elapsed()
+    );
     let head = reader.await.unwrap();
     assert!(head.starts_with("HTTP/1.1 307"), "{head}");
     three.shutdown().await;

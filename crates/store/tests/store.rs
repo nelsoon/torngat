@@ -650,8 +650,17 @@ fn local_get_is_called_only_where_allowed() {
 #[test]
 fn local_get_in_admin_keys_is_called_only_by_held_here() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let text = std::fs::read_to_string(root.join("crates/apiserver/src/admin_keys.rs")).unwrap();
-    let text = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
+    let full = std::fs::read_to_string(root.join("crates/apiserver/src/admin_keys.rs")).unwrap();
+    let tests = full.find("#[cfg(test)]").unwrap();
+    // The test module is the last item of the file: nothing but it follows `#[cfg(test)]`.
+    assert!(
+        full[tests..]
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with([' ', '}']))
+            .all(|l| l == "#[cfg(test)]" || l == "mod tests {"),
+        "an item follows the test module of admin_keys.rs"
+    );
+    let text = &full[..tests];
     let code = |t: &str| -> Vec<String> {
         t.lines()
             .filter(|l| !l.trim_start().starts_with("//"))
@@ -668,7 +677,17 @@ fn local_get_in_admin_keys_is_called_only_by_held_here() {
             .unwrap_or_else(|| panic!("no end of fn {name}"));
         text[start..start + end].to_owned()
     };
-    let calls = |lines: &[String], ident: &str| lines.iter().filter(|l| uses(l, ident)).count();
+    // Whole-word occurrences, not lines: two on one line count twice.
+    let calls = |lines: &[String], ident: &str| {
+        lines
+            .iter()
+            .flat_map(|l| l.match_indices(ident).map(move |(i, m)| (l, i, m.len())))
+            .filter(|&(l, i, n)| {
+                let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                !word(l[..i].chars().next_back()) && !word(l[i + n..].chars().next())
+            })
+            .count()
+    };
 
     let local_keys = code(&body("local_keys", ""));
     assert_eq!(calls(&local_keys, "local_get"), 1, "{local_keys:?}");

@@ -102,8 +102,8 @@ fn api_tls_addr(flag: Option<SocketAddr>, control: SocketAddr) -> SocketAddr {
 /// peer address, `peer`) at port 8443 ([`torngat_members::api_address`]). `None` when it listens
 /// there, on every address of that address's family, or on every IPv6 address (which takes IPv4
 /// too only where the host binds dual stack, as Linux does by default: `net.ipv6.bindv6only=0`;
-/// the program does not check it); and when this controller has no member record with an address (nobody sends anyone
-/// here).
+/// the program does not check it); and when this controller has no member record with an
+/// address (nobody sends anyone here).
 fn api_tls_warning(api_tls: SocketAddr, peer: Option<SocketAddr>) -> Option<String> {
     let want = torngat_members::api_address(peer?, torngat_members::API_PORT);
     (!covers(api_tls, want)).then(|| {
