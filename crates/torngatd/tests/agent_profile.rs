@@ -1,9 +1,10 @@
 //! The node agent's AppArmor profiles as the platform extension ships them (#144 step 1, S1-9b,
 //! docs/SECURITY-NOTES.md N9): `image/sysext/tree/usr/lib/torngat/apparmor.d/`, one file of six
 //! profiles (`torngat-agent` and the five tools stacked on it) and their rule files. These hold
-//! the files' text to what N9 states; what the kernel does with them is seen on a node
-//! (`image/test/hardening.sh` scenarios `profile` and `stacks`), and that they parse is checked
-//! by the extension's build and `scripts/test-image-keys.sh` (the `profile, …` cases).
+//! the files' text to what N9 states; what the kernel does with them was seen on one node in the
+//! development loop (docs/lab/2026-12-12-s1-9b-profiles.md; lab scenarios for it are planned for
+//! the batched lab run), and that they parse is checked by the extension's build and
+//! `scripts/test-image-keys.sh` (the `profile, …` cases).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -191,6 +192,39 @@ fn file_rule(statement: &str) -> Option<(bool, &str, &str)> {
     Some((deny, path, perms.trim()))
 }
 
+/// The file rules of a profile: `rules/base` and its own rule file (`agent`, `lvm`, ...), each as
+/// (denied, glob, permissions); the permissions are the rule's first word only (an exec rule's
+/// target is not a permission).
+fn profile_rules(name: &str) -> Vec<(bool, String, String)> {
+    [rules("base"), rules(name)]
+        .iter()
+        .flat_map(|text| {
+            statements(text)
+                .into_iter()
+                .filter_map(file_rule)
+                .map(|(deny, glob, perms)| {
+                    let perms = perms.split_whitespace().next().unwrap_or_default();
+                    (deny, glob.to_owned(), perms.to_owned())
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Whether profile `name` has an allow rule for `perm` on `path`.
+fn allows(name: &str, path: &str, perm: char) -> bool {
+    profile_rules(name)
+        .iter()
+        .any(|(deny, glob, perms)| !deny && perms.contains(perm) && matches(glob, path))
+}
+
+/// Whether profile `name` has a deny rule for `perm` on `path`.
+fn denies(name: &str, path: &str, perm: char) -> bool {
+    profile_rules(name)
+        .iter()
+        .any(|(deny, glob, perms)| *deny && perms.contains(perm) && matches(glob, path))
+}
+
 /// The capabilities a rule file allows (its `capability` rules but the denied ones).
 fn capabilities(text: &str) -> BTreeSet<String> {
     statements(text)
@@ -296,7 +330,7 @@ fn no_profile_has_a_flag_an_attachment_or_an_include_outside_the_extension() {
         let want: Vec<&str> = match r.as_str() {
             "agent" | "ip" => vec![
                 "/disconnected/ r,",
-                "mount options=(rw, bind) /disconnected/ -> /run/netns/*,",
+                "mount options=(rw, bind) /disconnected/ -> /run/netns/?*,",
             ],
             _ => vec![],
         };
@@ -480,8 +514,8 @@ fn the_mount_rules_are_the_namespace_ones() {
     let pinned = [
         "mount options=(rw, rshared) -> /run/netns/,",
         "mount options=(rw, rbind) /run/netns/ -> /run/netns/,",
-        "mount options=(rw, bind) /disconnected/ -> /run/netns/*,",
-        "umount /run/netns/*,",
+        "mount options=(rw, bind) /disconnected/ -> /run/netns/?*,",
+        "umount /run/netns/?*,",
     ];
     let mount_rules = |text: &str| -> Vec<String> {
         statements(text)
@@ -648,7 +682,7 @@ fn nothing_writes_where_root_programs_read() {
 }
 
 /// Programs the agent's code runs that have no exec rule, and why.
-const NOT_RUN_UNDER_THE_PROFILE: [(&str, &str); 6] = [
+const NOT_RUN_UNDER_THE_PROFILE: [(&str, &str); 7] = [
     (
         "/usr/sbin/sfdisk",
         "torngatd host-update, from a root shell",
@@ -663,6 +697,7 @@ const NOT_RUN_UNDER_THE_PROFILE: [(&str, &str); 6] = [
         "a unit of its own (systemd-run)",
     ),
     ("/usr/bin/find", "a unit of its own (the forget unit)"),
+    ("/usr/bin/sh", "a unit of its own (an instance's init unit)"),
     (
         "/usr/sbin/losetup",
         "--fake-storage only, dev probe profile (Q169 a)",
@@ -675,6 +710,51 @@ const NOT_RUN_UNDER_THE_PROFILE: [(&str, &str); 6] = [
 /// without a rule fails here instead of on a node.
 #[test]
 fn every_program_the_agent_runs_has_an_exec_rule() {
+    let programs = programs_the_code_names();
+    // No rule names a link: it would never apply.
+    for (link, _) in RESOLVED {
+        for (name, text) in rule_files() {
+            for s in statements(&text) {
+                assert!(!s.contains(link), "{name} names {link}, a link: {s}");
+            }
+        }
+    }
+    for must in [
+        "/usr/sbin/lvm",
+        "/usr/sbin/cryptsetup",
+        "/usr/sbin/ip",
+        "/usr/sbin/nft",
+        "/usr/sbin/smartctl",
+    ] {
+        assert!(
+            programs.contains(must),
+            "the scan missed {must}: {programs:?}"
+        );
+    }
+    let execs = exec_rules(&rules("agent"));
+    let mut missing = Vec::new();
+    for program in &programs {
+        let ruled = execs
+            .iter()
+            .any(|(glob, _)| matches(glob, resolved(program)));
+        let excused = NOT_RUN_UNDER_THE_PROFILE.iter().any(|(p, _)| p == program);
+        assert!(
+            !(ruled && excused),
+            "{program} has an exec rule and is on the list of programs without one"
+        );
+        if !ruled && !excused {
+            missing.push(program.clone());
+        }
+    }
+    assert!(missing.is_empty(), "no exec rule for {missing:?}");
+    // losetup is the development probe's only (Q169 a): never in the shipped profile.
+    assert!(!rules("agent").contains("losetup") && !rules("agent").contains("/dev/loop"));
+}
+
+/// The programs the agent's code names: a path constant, or a bare name given to `Command::new`,
+/// outside its tests; the two boot helpers it runs by name; and itself (the TPM helper, started
+/// through /proc/self/exe).
+fn programs_the_code_names() -> BTreeSet<String> {
     let mut sources = Vec::new();
     walk(&repo("crates/agent/src"), &mut sources);
     sources.push(repo("crates/torngatd/src/agent_side.rs"));
@@ -728,44 +808,320 @@ fn every_program_the_agent_runs_has_an_exec_rule() {
     }
     // The TPM helper is the agent's own program, started through /proc/self/exe.
     programs.insert("/usr/bin/torngatd".to_owned());
-    // No rule names a link: it would never apply.
-    for (link, _) in RESOLVED {
-        for (name, text) in rule_files() {
-            for s in statements(&text) {
-                assert!(!s.contains(link), "{name} names {link}, a link: {s}");
+    programs
+}
+
+/// The two boot helpers the agent runs by name (`host.rs`), under its profile.
+const HELPERS: [&str; 2] = ["trial-boot", "loader-var"];
+
+/// The programs a boot helper runs: its interpreter (`#!`), and the first word of each command, a
+/// path or a name under `/usr/bin` (Debian's merged `/usr`). A small reader of the two scripts'
+/// own forms (commands at a line's start, after `$(`, `|`, `&&`, `||`, `;` or a keyword), not of
+/// shell in general: it skips assignments, tests (`[`, `[[`, `((`) and builtins.
+fn programs_a_helper_runs(name: &str) -> BTreeSet<String> {
+    let text = read(&repo(&format!("image/mkosi.extra/usr/lib/torngat/{name}")));
+    let mut programs = BTreeSet::new();
+    let interpreter = text
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("#!"))
+        .expect("a #! line");
+    programs.insert(format!("/usr{}", interpreter.trim()));
+    let builtins = [
+        "exit", "printf", "echo", "local", "return", "test", "true", "false", "read", "set",
+        "break", "continue", "fi", "done", "esac", "case", "then", "else", "elif", "do", "if",
+        "while", "until", "!",
+    ];
+    for line in code_lines(&text) {
+        if line.starts_with("((") {
+            continue;
+        }
+        let mut pieces = vec![line.to_owned()];
+        for sep in ["$(", "&&", "||", "|", ";"] {
+            pieces = pieces
+                .iter()
+                .flat_map(|p| p.split(sep).map(str::to_owned).collect::<Vec<_>>())
+                .collect();
+        }
+        for piece in pieces {
+            let mut words = piece.split_whitespace().skip_while(|w| {
+                ["if", "then", "else", "elif", "while", "until", "do", "!"].contains(w)
+            });
+            let Some(word) = words.next() else { continue };
+            // A program's name or path only: not an assignment, a test, an expression's operand
+            // (`16#...` inside `(( ))` split at `&&`) or a builtin.
+            let named = word.starts_with(|c: char| c == '/' || c.is_ascii_alphabetic())
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b));
+            if !named || builtins.contains(&word) {
+                continue;
             }
+            programs.insert(if word.starts_with('/') {
+                word.to_owned()
+            } else {
+                format!("/usr/bin/{word}")
+            });
         }
     }
+    programs
+}
+
+/// Senior review S2 (the allow side): every exec rule names its programs without a wildcard, and
+/// every program an `ix` rule names is one the agent runs: found by the code scan, or run by one of
+/// the two boot helpers (each of whose programs has an exec rule: a command added to a helper
+/// without one fails here, as `tr` did). The interpreters of the instance units' commands
+/// (`/bin/sh`) run in those units, not here.
+#[test]
+fn every_exec_rule_names_a_program_the_agent_runs() {
+    let code = programs_the_code_names();
+    let mut helpers = BTreeSet::new();
+    for name in HELPERS {
+        let runs = programs_a_helper_runs(name);
+        helpers.extend(runs);
+    }
     for must in [
-        "/usr/sbin/lvm",
-        "/usr/sbin/cryptsetup",
-        "/usr/sbin/ip",
-        "/usr/sbin/nft",
-        "/usr/sbin/smartctl",
+        "/usr/bin/bash",
+        "/usr/bin/od",
+        "/usr/bin/tr",
+        "/usr/lib/torngat/loader-var",
     ] {
         assert!(
-            programs.contains(must),
-            "the scan missed {must}: {programs:?}"
+            helpers.contains(must),
+            "the reader missed {must}: {helpers:?}"
         );
     }
     let execs = exec_rules(&rules("agent"));
-    let mut missing = Vec::new();
-    for program in &programs {
-        let ruled = execs
-            .iter()
-            .any(|(glob, _)| matches(glob, resolved(program)));
-        let excused = NOT_RUN_UNDER_THE_PROFILE.iter().any(|(p, _)| p == program);
+    for program in &helpers {
         assert!(
-            !(ruled && excused),
-            "{program} has an exec rule and is on the list of programs without one"
+            execs
+                .iter()
+                .any(|(glob, _)| matches(glob, resolved(program))),
+            "a boot helper runs {program}, which has no exec rule"
         );
-        if !ruled && !excused {
-            missing.push(program.clone());
+    }
+    let justified: BTreeSet<&str> = code.iter().chain(&helpers).map(|p| resolved(p)).collect();
+    for (glob, rest) in &execs {
+        assert!(
+            !glob.contains(['*', '?', '[']),
+            "an exec rule with a wildcard: {glob} {rest}"
+        );
+        for program in expand(glob) {
+            assert!(
+                justified.contains(program.as_str()),
+                "{program} has an exec rule ({rest}) and the agent does not run it"
+            );
         }
     }
-    assert!(missing.is_empty(), "no exec rule for {missing:?}");
-    // losetup is the development probe's only (Q169 a): never in the shipped profile.
-    assert!(!rules("agent").contains("losetup") && !rules("agent").contains("/dev/loop"));
+}
+
+/// Senior review S2: each profile's network rules, exactly. `unix` (in `rules/base`) is the
+/// journal's and the system manager's; the kernel of the image (6.12) does not mediate it (N9).
+#[test]
+fn each_profile_s_network_rules_are_these() {
+    let network = |text: &str| -> Vec<String> {
+        statements(text)
+            .into_iter()
+            .filter(|s| s.strip_prefix("deny ").unwrap_or(s).starts_with("network"))
+            .map(String::from)
+            .collect()
+    };
+    for (name, want) in [
+        ("base", &["network unix stream,", "network unix dgram,"][..]),
+        (
+            "agent",
+            &[
+                "network inet stream,",
+                "network inet6 stream,",
+                "network inet dgram,",
+                "network inet6 dgram,",
+                "network netlink raw,",
+            ],
+        ),
+        ("lvm", &[]),
+        ("cryptsetup", &[]),
+        ("zfs", &["network netlink raw,"]),
+        (
+            "ip",
+            &[
+                "network netlink raw,",
+                "network inet dgram,",
+                "network inet6 dgram,",
+            ],
+        ),
+        ("nft", &["network netlink raw,"]),
+    ] {
+        assert_eq!(network(&rules(name)), want, "{name}");
+    }
+}
+
+/// Senior review S2: the allow rules with `**` (a whole tree), by file, exactly; a new one, or one
+/// widened, is a change of this list.
+#[test]
+fn no_allow_rule_reaches_a_tree_outside_this_list() {
+    for (name, want) in [
+        (
+            "base",
+            &["/usr/lib/**", "/dev/{,**/}", "/usr/share/zoneinfo/**"][..],
+        ),
+        (
+            "agent",
+            &[
+                "/var/lib/torngat/{,**}",
+                "/var/lib/torngat-vm/{,**}",
+                "/run/torngat-vm/{,**}",
+                "/run/torngat-vm-control/{,**}",
+                "/run/torngat/{,**}",
+                "/run/torngat-dhcp/{,**}",
+                "/run/torngat-meta/{,**}",
+                "/dev/disk/{,**}",
+                "/dev/zvol/{,**}",
+                "/sys/**",
+                "/run/udev/data/**",
+                "/usr/share/**",
+                "/etc/**",
+                "/var/lib/smartmontools/{,**}",
+                "/proc/sys/net/**",
+                "/etc/lvm/{backup,archive}/{,**}",
+                "/run/lvm/{,**}",
+                "/run/lock/lvm/{,**}",
+                "/run/cryptsetup/{,**}",
+                "/run/udev/**",
+                "/run/systemd/resolve/**",
+                "/var/log/journal/{,**}",
+                "/run/log/journal/{,**}",
+            ],
+        ),
+        (
+            "lvm",
+            &[
+                "/dev/disk/{,**}",
+                "/etc/lvm/**",
+                "/etc/lvm/{backup,archive}/{,**}",
+                "/run/lvm/{,**}",
+                "/run/lock/lvm/{,**}",
+                "/run/udev/**",
+                "/sys/**",
+            ],
+        ),
+        (
+            "cryptsetup",
+            &[
+                "/dev/disk/{,**}",
+                "/dev/zvol/{,**}",
+                "/run/cryptsetup/{,**}",
+                "/run/udev/**",
+                "/sys/**",
+            ],
+        ),
+        (
+            "zfs",
+            &[
+                "/dev/disk/{,**}",
+                "/dev/zvol/{,**}",
+                "/etc/zfs/**",
+                "/sys/**",
+                "/run/udev/**",
+            ],
+        ),
+        (
+            "ip",
+            &[
+                "/etc/iproute2/**",
+                "/usr/share/iproute2/**",
+                "/sys/class/net/{,**}",
+                "/sys/devices/**",
+            ],
+        ),
+        ("nft", &["/etc/iproute2/**", "/usr/share/iproute2/**"]),
+    ] {
+        let got: Vec<String> = statements(&rules(name))
+            .into_iter()
+            .filter_map(file_rule)
+            .filter(|(deny, glob, _)| !deny && glob.contains("**"))
+            .map(|(_, glob, _)| glob.to_owned())
+            .collect();
+        assert_eq!(got, want, "{name}");
+    }
+}
+
+/// What the development loop (docs/lab/2026-12-12-s1-9b-profiles.md) found the programs need, each
+/// of which failed on the node without its rule, some with no log line: the tool that makes the
+/// access (none: the agent or a program under its profile alone), the path, the permissions.
+const LOOP_ACCESSES: [(Option<&str>, &str, &str); 17] = [
+    (Some("lvm"), "/run/lvm/hints", "rwk"),
+    (Some("lvm"), "/run/lock/lvm/V_data", "rwk"),
+    (
+        Some("lvm"),
+        "/etc/lvm/archive/data_00001-1234567890.vg",
+        "rwkl",
+    ),
+    (Some("lvm"), "/etc/lvm/backup/data", "rwkl"),
+    (Some("lvm"), "/dev/net/", "r"),
+    (Some("lvm"), "/proc/sys/kernel/osrelease", "r"),
+    (Some("cryptsetup"), "/run/", "r"),
+    (Some("cryptsetup"), "/run/cryptsetup/L_254:3", "rwk"),
+    (Some("cryptsetup"), "/proc/sys/crypto/fips_enabled", "r"),
+    (Some("cryptsetup"), "/proc/filesystems", "r"),
+    (Some("zfs"), "/proc/sys/kernel/spl/hostid", "r"),
+    (Some("ip"), "/proc/filesystems", "r"),
+    (Some("ip"), "/run/netns/tgr-1c88051785", "rwk"),
+    (Some("ip"), "/disconnected/", "r"),
+    (
+        None,
+        "/var/lib/private/torngat-vm/01a26d9c-4501-7494-8cb6-58e3ec005324/",
+        "rw",
+    ),
+    (None, "/run/udev/data/b254:3", "r"),
+    (None, "/var/lib/smartmontools/drivedb/drivedb.h", "r"),
+];
+
+/// Senior review S1: each access of [`LOOP_ACCESSES`] is allowed by the agent's profile and by the
+/// tool's (both labels of a stack check each access), and matched by no deny rule of either:
+/// deleting or narrowing one of those rules fails here instead of on a node.
+#[test]
+fn the_accesses_the_loop_found_stay_allowed() {
+    for (tool, path, perms) in LOOP_ACCESSES {
+        for profile in std::iter::once("agent").chain(tool) {
+            for perm in perms.chars() {
+                assert!(allows(profile, path, perm), "{profile}: {perm} on {path}");
+                assert!(
+                    !denies(profile, path, perm),
+                    "{profile}: {perm} on {path} denied"
+                );
+            }
+        }
+    }
+}
+
+/// Security review S2: the root's key the initrd leaves in `/run/torngat` on a machine without a
+/// TPM (`root.key`, from `make-root`) and `make-root`'s work directory are denied to the agent,
+/// every permission, although its profile allows `/run/torngat` for its socket and marker.
+#[test]
+fn the_agent_never_reaches_the_root_s_key_in_run() {
+    let agent = rules("agent");
+    let s = statements(&agent);
+    for want in [
+        "deny /run/torngat/root.key rwklmx,",
+        "deny /run/torngat/make-root{,/**} rwklmx,",
+    ] {
+        assert!(s.contains(&want), "{want}");
+    }
+    for path in [
+        "/run/torngat/root.key",
+        "/run/torngat/make-root",
+        "/run/torngat/make-root/esp/torngat/root.key",
+    ] {
+        for perm in "rwklmx".chars() {
+            assert!(denies("agent", path, perm), "{perm} on {path}");
+        }
+    }
+    for path in ["/run/torngat/agent.sock", "/run/torngat/ready"] {
+        assert!(
+            allows("agent", path, 'w') && !denies("agent", path, 'w'),
+            "{path}"
+        );
+    }
 }
 
 /// Q170 a, Q180 a: the only writes under `/proc/sys` in any profile are the three network key

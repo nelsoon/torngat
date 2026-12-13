@@ -1224,6 +1224,11 @@ if command -v apparmor_parser >/dev/null && [ -f "$shipped/torngat-agent" ]; the
   profiles_check fail 'profile, the root device'"'"'s rule included only if it exists: refused' "$pd"
   rm -rf "$pd"; cp -a "$shipped" "$pd"; rm "$pd/rules/zfs"
   profiles_check fail 'profile, a rule file missing: refused' "$pd"
+  # No include of the root device's rule at all: refused with its own message (not a silent stop).
+  rm -rf "$pd"; cp -a "$shipped" "$pd"; sed -i '/root-device/d' "$pd/torngat-agent"
+  said=$(image/sysext/check-profiles.sh "$pd" 2>&1 >/dev/null || true)
+  case $said in *"the root device's rule must be included as"*"(found: nothing)"*) said=refused-saying-why ;; esac
+  report refused-saying-why "$said" 'profile, no include of the root device'"'"'s rule: refused, saying why'
   rm -rf "$pd"
 fi
 command -v apparmor_parser >/dev/null ||
