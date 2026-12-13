@@ -46,6 +46,8 @@ pub struct ControlService {
     member_certs: Arc<RenewalLimit>,
     /// Why each node's host status was last not accepted, to warn once per cause.
     host_faults: Arc<HostFaults>,
+    /// Whether each node's compute report was last dropped, to warn once until it is accepted.
+    compute_faults: Arc<Faults<&'static str>>,
     /// The control protocol numbers each node was last refused for, to warn once per pair and at
     /// most once a minute per node.
     protocol_faults: Arc<Faults<Speaks>>,
@@ -262,6 +264,7 @@ impl ControlService {
             renewals: Arc::default(),
             member_certs: Arc::default(),
             host_faults: Arc::default(),
+            compute_faults: Arc::default(),
             protocol_faults: Arc::new(Faults::default().spaced(PROTOCOL_FAULT_EVERY)),
             index,
         }
@@ -627,6 +630,20 @@ impl Control for ControlService {
         reported.control_address = control_address;
         // Server-set: from the registration's own field, never from the report ("none": absent).
         reported.control_protocol = (speaks.own != 0).then_some(speaks.own);
+        // Untrusted (#240 RR-5, owner's decision Q262 a): a compute report that fails its checks
+        // is dropped, not the registration, as a host status not accepted is. None is stored:
+        // none reads as "not swept", so nothing is ever released from a report dropped.
+        let compute_fault = reported.compute.as_ref().and_then(|c| c.validate().err());
+        if compute_fault.is_some() {
+            reported.compute = None;
+        }
+        if self.compute_faults.note(
+            &me,
+            compute_fault.as_ref().map(|_| "does_not_pass_its_checks"),
+        ) && let Some(e) = &compute_fault
+        {
+            tracing::warn!(node = %me, reason = %e, "compute report not accepted: dropped");
+        }
         reported
             .validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;

@@ -1575,7 +1575,7 @@ impl Kept {
     /// report is whole between new roles and the next decision; and what is unfinished, the
     /// first of: a sweep that left processes in the VM slice (`units`), instances it cannot count
     /// (`state`), tables it cannot empty (`tables`). Checked as the controller checks it: one
-    /// that fails is logged and not sent, so it never refuses the rest of the status.
+    /// that fails is logged and not sent (the controller would drop it).
     fn compute_report(&self) -> Option<torngat_api::node::ComputeReport> {
         use torngat_api::node::{self as n, ComputeState};
         let (state, instances, removal, forced, tables) = {
