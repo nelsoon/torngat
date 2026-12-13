@@ -550,6 +550,9 @@ fn the_agent_runs_under_its_profile_or_not_at_all() {
 /// `[Install]` either; and no link of another name points at it.
 #[test]
 fn only_the_agent_starts_the_controller_program() {
+    // The name before the first '.' or '@': `torngat-controller.socket` and the template
+    // `torngat-controller@.service` have it; `torngat-controller-wipe.service` does not (its own
+    // unit, which the agent starts after a membership ends).
     const STEM: &str = "torngat-controller";
     const UNIT: &str = "torngat-controller.service";
     const STARTS: [&str; 9] = [
@@ -583,7 +586,7 @@ fn only_the_agent_starts_the_controller_program() {
         }
         let in_drop_ins = path.parent() == Some(drop_ins.as_path());
         assert!(
-            in_drop_ins || path == drop_ins || name.split('.').next() != Some(STEM),
+            in_drop_ins || path == drop_ins || name.split(['.', '@']).next() != Some(STEM),
             "a unit or link of the controller's name: {}",
             path.display()
         );
@@ -605,8 +608,11 @@ fn only_the_agent_starts_the_controller_program() {
         );
         for key in STARTS {
             for value in values(&text, key) {
+                // A bare `torngat-controller` means its `.service` to systemd.
                 assert!(
-                    !value.split_whitespace().any(|u| u == UNIT),
+                    !value
+                        .split_whitespace()
+                        .any(|u| u.strip_suffix(".service").unwrap_or(u) == STEM),
                     "{} starts {UNIT} ({key}={value})",
                     path.display()
                 );
