@@ -625,15 +625,16 @@ pub(crate) struct RestoreArgs {
 
 /// `torngatd restore` on the state directory `data`: on an empty one, or in place on a stopped
 /// node (its `node.json`, held). This half reads the backup and streams it, sealed, to the
-/// controller half, which opens it with the recovery code read here (`answer`), checks it, asks
-/// for the confirmation, and sets the controller up; on an empty directory, the node's key is made
-/// here when the half asks, after the confirmation (in the TPM the backup's cluster requires). Once
-/// what the half hands back is checked, this half writes `node.json` (and, on an empty directory,
-/// the node's certificates) and shows what the half said.
+/// controller half, which opens it with the recovery code read here (`code`), checks it, asks
+/// for the confirmation (`answer`), and sets the controller up; on an empty directory, the
+/// node's key is made here when the half asks, after the confirmation (in the TPM the backup's
+/// cluster requires). Once what the half hands back is checked, this half writes `node.json`
+/// (and, on an empty directory, the node's certificates) and shows what the half said.
 pub(crate) fn restore(
     data: &Path,
     a: &RestoreArgs,
     answer: Answer<'_>,
+    code: Answer<'_>,
     launch: &Launch,
 ) -> Res<()> {
     crate::admin_keys_from(&a.admin_key, crate::ADMIN_KEY_NAME)?;
@@ -674,7 +675,7 @@ pub(crate) fn restore(
         match hear(&mut half, &command, answer)? {
             Heard::AskBackup => {
                 eprint!("Recovery code: ");
-                let code = torngat_keys::RecoveryCode::parse(&answer()?)?;
+                let code = torngat_keys::RecoveryCode::parse(&code()?)?;
                 let sealed =
                     std::fs::read(&a.backup).map_err(|e| format!("{}: {e}", a.backup.display()))?;
                 half.send_code(&code)?;
