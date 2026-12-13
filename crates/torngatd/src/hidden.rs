@@ -106,14 +106,18 @@ mod tests {
             let mut input = BufReader::new(&term);
             read_hidden(&term, &mut input).map_err(|e| e.to_string())
         });
-        // Typed once the read has turned the echo off (if it never does, after 5 s).
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Typed only once the read has turned the echo off: never before, so that a slow start
+        // cannot pass for a code shown.
+        let deadline = Instant::now() + Duration::from_secs(30);
         while tcgetattr(&slave)
             .unwrap()
             .local_modes
             .contains(LocalModes::ECHO)
-            && Instant::now() < deadline
         {
+            assert!(
+                Instant::now() < deadline,
+                "echo was never turned off (30 s): the code would be shown as it is typed"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         master.write_all(typed).unwrap();

@@ -626,10 +626,10 @@ pub(crate) struct RestoreArgs {
 /// `torngatd restore` on the state directory `data`: on an empty one, or in place on a stopped
 /// node (its `node.json`, held). This half reads the backup and streams it, sealed, to the
 /// controller half, which opens it with the recovery code read here (`code`), checks it, asks
-/// for the confirmation (`answer`), and sets the controller up; on an empty directory, the node's key is made
-/// here when the half asks, after the confirmation (in the TPM the backup's cluster requires). Once
-/// what the half hands back is checked, this half writes `node.json` (and, on an empty directory,
-/// the node's certificates) and shows what the half said.
+/// for the confirmation (`answer`), and sets the controller up; on an empty directory, the
+/// node's key is made here when the half asks, after the confirmation (in the TPM the backup's
+/// cluster requires). Once what the half hands back is checked, this half writes `node.json`
+/// (and, on an empty directory, the node's certificates) and shows what the half said.
 pub(crate) fn restore(
     data: &Path,
     a: &RestoreArgs,
