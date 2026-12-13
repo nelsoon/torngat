@@ -43,7 +43,9 @@ pub use recover::{
 };
 pub use sm::Event;
 pub use types::{
-    Command, MAX_VALUE_LEN, Node, NodeId, Precondition, Raft, Response, TypeConfig, Versioned,
+    Command, Condition, FailedCondition, MAX_CONDITIONS, MAX_OPERATIONS, MAX_TRANSACTION_BYTES,
+    MAX_VALUE_LEN, Node, NodeId, Operation, Precondition, Raft, Response, TRANSACTION_VERSION,
+    Transaction, TransactionError, TypeConfig, Versioned,
 };
 
 /// Keys with their values, in key order.
@@ -58,6 +60,19 @@ pub enum StoreError {
     ValueTooLarge,
     #[error("precondition failed (current revision: {current:?})")]
     PreconditionFailed { current: Option<u64> },
+    /// A transaction's conditions did not all hold ([`Store::transact`]): definite, nothing was
+    /// written. Each failed condition's position in the request and the key's revision then
+    /// (`None`: absent); never a key or a value, so the error can be logged.
+    #[error("transaction conditions failed: {failed:?}")]
+    ConditionFailed { failed: Vec<FailedCondition> },
+    /// A transaction that breaks a rule of its version ([`Transaction::check`]): refused before
+    /// it was proposed, or applied as nothing. Definite.
+    #[error("invalid transaction: {0}")]
+    InvalidTransaction(String),
+    /// A transaction over its limits ([`MAX_CONDITIONS`], [`MAX_OPERATIONS`],
+    /// [`MAX_TRANSACTION_BYTES`]): refused before it was proposed.
+    #[error("{}", TransactionError::TooLarge)]
+    TransactionTooLarge,
     #[error("not the leader (leader: {leader:?})")]
     NotLeader { leader: Option<NodeId> },
     #[error("watch fell behind; re-list and watch again")]
@@ -81,6 +96,15 @@ pub enum StoreError {
     Raft(String),
     #[error("storage: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<TransactionError> for StoreError {
+    fn from(e: TransactionError) -> Self {
+        match e {
+            TransactionError::TooLarge => StoreError::TransactionTooLarge,
+            e => StoreError::InvalidTransaction(e.to_string()),
+        }
+    }
 }
 
 impl<E: std::fmt::Display> From<RaftError<TypeConfig, E>> for StoreError {
@@ -707,8 +731,8 @@ impl Store {
     }
 
     /// Reads (linearizable `get`, `list`, `export`, `read_prefixes`, and reads behind a read
-    /// index, [`Store::linearized`]) and writes (`put`, `delete`, refused ones included) asked of
-    /// this store and its clones so far. Tests only.
+    /// index, [`Store::linearized`]) and writes (`put`, `delete`, `transact`, one each, refused
+    /// ones included once proposed) asked of this store and its clones so far. Tests only.
     #[cfg(feature = "test-util")]
     pub fn op_counts(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::SeqCst;
@@ -737,6 +761,8 @@ impl Store {
             Response::PreconditionFailed { current } => {
                 Err(StoreError::PreconditionFailed { current })
             }
+            Response::ConditionFailed { failed } => Err(StoreError::ConditionFailed { failed }),
+            Response::Invalid { reason } => Err(StoreError::InvalidTransaction(reason)),
             Response::None => Err(StoreError::Raft("unexpected empty response".into())),
         }
     }
@@ -766,6 +792,42 @@ impl Store {
     /// [`Precondition::None`] succeeds. Bounded as [`Store::put`] is.
     pub async fn delete(&self, key: Key, precondition: Precondition) -> Result<u64, StoreError> {
         self.write(Command::Delete { key, precondition }).await
+    }
+
+    /// Writes several keys in one log entry, all together or not at all: if every condition of
+    /// `txn` holds against the state just before its entry, every operation is applied and every
+    /// put gets the entry's revision, which is returned; if any fails, nothing is written and
+    /// [`StoreError::ConditionFailed`] lists every failed condition. Readers and watchers see all
+    /// of it or none ([`Watch::next_group`] gives its changes together). On the leader, bounded
+    /// as [`Store::put`] is; counted as one write by [`Store::op_counts`].
+    ///
+    /// A condition may name a key the transaction does not write: "write B only if A is still as
+    /// I read it" (`Condition::Revision` of A). It fails on any write of A since the read, also
+    /// one that does not matter to the caller (a write of the same value, a status change), and
+    /// on a delete and re-creation of A; the caller reads A again, checks what it cares about,
+    /// and tries again. The key it names is not written and gets no event.
+    ///
+    /// Refused before anything is proposed ([`Transaction::check`]): a version other than
+    /// [`TRANSACTION_VERSION`] or no operation or a key twice among the operations or among the
+    /// conditions ([`StoreError::InvalidTransaction`]); more than [`MAX_CONDITIONS`] conditions,
+    /// [`MAX_OPERATIONS`] operations or [`MAX_TRANSACTION_BYTES`] of keys and values
+    /// ([`StoreError::TransactionTooLarge`]). A delete of an absent key is a no-op; to require
+    /// the key, add a condition on it.
+    ///
+    /// [`StoreError::Unavailable`], `Closed`, `Raft` and `Io` are unknown outcomes, and for a
+    /// transaction "unknown" means all of it or none of it. The store keeps no memory of requests:
+    /// sending one again is safe only when one of its conditions is made false by its own
+    /// operations (the revision of a key it writes or deletes, or `Absent` of a key it puts), so
+    /// that a second attempt after a first that committed fails and writes nothing. One without
+    /// such a condition, applied twice, gives the same state at a new revision and two groups of
+    /// changes.
+    ///
+    /// **No gate of its own:** a release before this one cannot read the entry (a follower that
+    /// cannot stops following at it), so a caller uses it only where every member reads it (the
+    /// cluster level, decided by the caller). A test pins the files that call it.
+    pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
+        txn.check()?;
+        self.write(Command::Transaction(txn)).await
     }
 
     /// The leader's side of a read made anywhere: confirms that this replica leads (ReadIndex: a
@@ -1054,7 +1116,9 @@ impl Store {
     /// without missing events: subscribe, then list, then ignore events at or below the listed
     /// revisions (or, with [`Store::read_prefixes`], at or below the index it gives).
     ///
-    /// A change is in the watch's queue before its writer's `put` or `delete` returns.
+    /// A change is in the watch's queue before its writer's `put`, `delete` or `transact`
+    /// returns. The changes of one entry (a transaction's) come together, one group per entry
+    /// ([`Watch`]).
     pub fn watch(&self, prefix: Prefix) -> Watch {
         self.watch_any(vec![prefix])
     }
@@ -1070,7 +1134,11 @@ impl Store {
                 rx
             }
         };
-        Watch { rx, prefixes }
+        Watch {
+            rx,
+            prefixes,
+            pending: Default::default(),
+        }
     }
 
     /// **Not linearizable.** `key` as *this replica* has applied it, without asking the leader.
@@ -1382,10 +1450,19 @@ impl std::fmt::Debug for LocalView {
 }
 
 /// A stream of changes under a prefix.
+///
+/// The changes of one log entry come as one group (a `put` or a `delete` is a group of one, a
+/// transaction a group of every key it changed), at one revision, in key order: whole with
+/// [`Watch::next_group`], one by one with [`Watch::next`] and [`Watch::try_next`]. A lag, a reset
+/// or the close is reported between groups, never inside one: the rest of a group already begun
+/// is delivered first.
 #[derive(Debug)]
 pub struct Watch {
     rx: broadcast::Receiver<sm::Signal>,
     prefixes: Vec<Prefix>,
+    /// The rest of the group that [`Watch::next`] took a change of: under the prefixes, in key
+    /// order.
+    pending: std::collections::VecDeque<Event>,
 }
 
 impl Watch {
@@ -1393,6 +1470,19 @@ impl Watch {
     /// (this watcher was too slow, or the replica installed a snapshot); the caller must re-list.
     /// Returns [`StoreError::Closed`] once the store shuts down.
     pub async fn next(&mut self) -> Result<Event, StoreError> {
+        if self.pending.is_empty() {
+            self.pending = self.next_group().await?.into();
+        }
+        self.take_pending()
+    }
+
+    /// Every change of the next log entry that changed something under the prefixes (never an
+    /// empty group): one revision, in key order. After [`Watch::next`] took part of a group, the
+    /// rest of it. Errors as [`Watch::next`].
+    pub async fn next_group(&mut self) -> Result<Vec<Event>, StoreError> {
+        if !self.pending.is_empty() {
+            return Ok(std::mem::take(&mut self.pending).into());
+        }
         loop {
             let signal = self.rx.recv().await;
             if let Some(r) = self.filter(signal) {
@@ -1404,7 +1494,7 @@ impl Watch {
     /// [`Watch::next`] if one is already queued, without waiting: `None` once the queue is
     /// empty.
     pub fn try_next(&mut self) -> Option<Result<Event, StoreError>> {
-        loop {
+        while self.pending.is_empty() {
             let r = match self.rx.try_recv() {
                 Err(broadcast::error::TryRecvError::Empty) => return None,
                 Ok(s) => Ok(s),
@@ -1415,22 +1505,36 @@ impl Watch {
                     Err(broadcast::error::RecvError::Closed)
                 }
             };
-            if let Some(r) = self.filter(r) {
-                return Some(r);
+            match self.filter(r) {
+                Some(Ok(group)) => self.pending = group.into(),
+                Some(Err(e)) => return Some(Err(e)),
+                None => {}
             }
         }
+        Some(self.take_pending())
     }
 
-    /// What a signal is to this watch: `None` for a change under none of its prefixes.
+    /// The first change of the group in hand.
+    fn take_pending(&mut self) -> Result<Event, StoreError> {
+        self.pending
+            .pop_front()
+            .ok_or_else(|| StoreError::Raft("an empty group of changes".into()))
+    }
+
+    /// What a signal is to this watch: `None` for changes under none of its prefixes.
     fn filter(
         &self,
         signal: Result<sm::Signal, broadcast::error::RecvError>,
-    ) -> Option<Result<Event, StoreError>> {
+    ) -> Option<Result<Vec<Event>, StoreError>> {
         match signal {
-            Ok(sm::Signal::Change(e)) if self.prefixes.iter().any(|p| e.key.has_prefix(p)) => {
-                Some(Ok(e))
+            Ok(sm::Signal::Changes(group)) => {
+                let mine: Vec<Event> = group
+                    .iter()
+                    .filter(|e| self.prefixes.iter().any(|p| e.key.has_prefix(p)))
+                    .cloned()
+                    .collect();
+                (!mine.is_empty()).then_some(Ok(mine))
             }
-            Ok(sm::Signal::Change(_)) => None,
             Ok(sm::Signal::Reset) | Err(broadcast::error::RecvError::Lagged(_)) => {
                 Some(Err(StoreError::WatchLagged))
             }

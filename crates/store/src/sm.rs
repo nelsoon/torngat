@@ -25,15 +25,18 @@ use tokio::sync::{broadcast, oneshot};
 
 use crate::key::{Key, KeyError, Prefix};
 use crate::snapshot;
-use crate::types::{Command, MAX_VALUE_LEN, Precondition, Response, TypeConfig, Versioned};
+use crate::types::{
+    Command, FailedCondition, MAX_VALUE_LEN, Operation, Precondition, Response, Transaction,
+    TransactionError, TypeConfig, Versioned,
+};
 
 const LAST_APPLIED_LOG: &str = "last_applied_log";
 const LAST_MEMBERSHIP: &str = "last_membership";
 const SNAPSHOT_META: &str = "meta";
 const SNAPSHOT_DATA: &str = "data";
 
-/// Capacity of the change channel. A watcher that falls further behind is told it lagged and
-/// must re-list.
+/// Capacity of the change channel, in log entries (one group of changes each, whatever the number
+/// of keys it changed). A watcher that falls further behind is told it lagged and must re-list.
 pub const WATCH_BUFFER: usize = 4096;
 
 /// A change applied to the store, published after it is durable.
@@ -48,7 +51,9 @@ pub struct Event {
 /// What travels on the change channel.
 #[derive(Debug, Clone)]
 pub(crate) enum Signal {
-    Change(Event),
+    /// Every change of one log entry, at its revision, in key order; never empty. It holds values
+    /// only, never a database handle or a view, so a watch that holds one delays no shutdown.
+    Changes(Arc<[Event]>),
     /// State was replaced wholesale (snapshot install): watchers must re-list.
     Reset,
     /// The store is shutting down.
@@ -425,6 +430,140 @@ fn decide(precondition: Precondition, current: Option<u64>) -> bool {
     }
 }
 
+/// Writes made earlier in one apply call: `None` = deleted. Conditions must see them.
+type Updates = BTreeMap<Key, Option<Versioned>>;
+
+/// Stages a put (`Some`) or a delete (`None`) of `key` at `revision` into `updates`, and its
+/// change into `group`; a delete of a key that is absent (`current`) changes nothing seen.
+fn stage(
+    updates: &mut Updates,
+    group: &mut Vec<Event>,
+    key: Key,
+    value: Option<Vec<u8>>,
+    current: Option<u64>,
+    revision: u64,
+) {
+    match value {
+        Some(value) => {
+            let value = Arc::new(value);
+            group.push(Event {
+                key: key.clone(),
+                revision,
+                value: Some(value.clone()),
+            });
+            updates.insert(
+                key,
+                Some(Versioned {
+                    revision,
+                    value: value.as_ref().clone(),
+                }),
+            );
+        }
+        None => {
+            if current.is_some() {
+                group.push(Event {
+                    key: key.clone(),
+                    revision,
+                    value: None,
+                });
+            }
+            updates.insert(key, None);
+        }
+    }
+}
+
+impl StateMachine {
+    /// The revision of `key` as of the entries staged in `updates` (`None`: absent).
+    fn current(&self, updates: &Updates, key: &Key) -> io::Result<Option<u64>> {
+        Ok(match updates.get(key) {
+            Some(v) => v.as_ref().map(|v| v.revision),
+            None => self.get(key)?.map(|v| v.revision),
+        })
+    }
+
+    /// Decides the command of the entry at `revision` against the state before it (the database,
+    /// then `updates`), and stages what it writes into `updates` and its changes into `group`.
+    /// An error stops the apply, and with it this replica: a transaction of a version this
+    /// release does not know, which it must never skip (its state would differ from the
+    /// replicas that apply it).
+    fn decide_command(
+        &self,
+        cmd: Command,
+        revision: u64,
+        updates: &mut Updates,
+        group: &mut Vec<Event>,
+    ) -> io::Result<Response> {
+        let (key, value, precondition) = match cmd {
+            Command::Put {
+                key,
+                value,
+                precondition,
+            } => (key, Some(value), precondition),
+            Command::Delete { key, precondition } => (key, None, precondition),
+            Command::Transaction(t) => return self.decide_transaction(t, revision, updates, group),
+        };
+        let current = self.current(updates, &key)?;
+        // A delete of a missing key with no precondition succeeds as a no-op.
+        if !decide(precondition, current) {
+            return Ok(Response::PreconditionFailed { current });
+        }
+        stage(updates, group, key, value, current, revision);
+        Ok(Response::Applied { revision })
+    }
+
+    /// A transaction, in two passes: every condition against the state before the entry, then,
+    /// only if all hold, every operation. Nothing of a transaction that fails enters `updates`.
+    fn decide_transaction(
+        &self,
+        t: Transaction,
+        revision: u64,
+        updates: &mut Updates,
+        group: &mut Vec<Event>,
+    ) -> io::Result<Response> {
+        match t.check() {
+            Ok(()) => {}
+            Err(TransactionError::UnknownVersion(v)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "log entry {revision}: transaction version {v} is unknown to this \
+                         release; this replica stops rather than skip it"
+                    ),
+                ));
+            }
+            Err(e) => {
+                // Every replica decides the same: applied as nothing, the cluster stays up. A
+                // correct leader never proposes one, and the peer transport refuses it.
+                tracing::error!(index = revision, error = %e,
+                    "a committed transaction breaks the rules of its version: applied as nothing");
+                return Ok(Response::Invalid {
+                    reason: e.to_string(),
+                });
+            }
+        }
+        let mut failed = Vec::new();
+        for (position, c) in t.conditions.iter().enumerate() {
+            let current = self.current(updates, c.key())?;
+            if !c.holds(current) {
+                failed.push(FailedCondition { position, current });
+            }
+        }
+        if !failed.is_empty() {
+            return Ok(Response::ConditionFailed { failed });
+        }
+        for op in t.operations {
+            let (key, value) = match op {
+                Operation::Put { key, value } => (key, Some(value)),
+                Operation::Delete { key } => (key, None),
+            };
+            let current = self.current(updates, &key)?;
+            stage(updates, group, key, value, current, revision);
+        }
+        group.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(Response::Applied { revision })
+    }
+}
+
 impl RaftStateMachine<TypeConfig> for StateMachine {
     type SnapshotData = Cursor<Vec<u8>>;
     type SnapshotBuilder = SnapshotBuilder;
@@ -442,9 +581,10 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     {
         let mut last_applied = None;
         let mut last_membership = None;
-        // Writes made earlier in this batch: `None` = deleted. Preconditions must see them.
-        let mut updates = BTreeMap::<Key, Option<Versioned>>::new();
-        let mut events = Vec::new();
+        // Writes made earlier in this batch: conditions and preconditions must see them.
+        let mut updates = Updates::new();
+        // The changes of each entry, one group per entry that changed something.
+        let mut groups = Vec::new();
         let mut responses = Vec::new();
 
         while let Some((entry, responder)) = entries.try_next().await? {
@@ -457,48 +597,12 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     Response::None
                 }
                 EntryPayload::Normal(cmd) => {
-                    let key = cmd.key().clone();
-                    let current = match updates.get(&key) {
-                        Some(v) => v.as_ref().map(|v| v.revision),
-                        None => self.get(&key)?.map(|v| v.revision),
-                    };
-                    let precondition = match &cmd {
-                        Command::Put { precondition, .. }
-                        | Command::Delete { precondition, .. } => *precondition,
-                    };
-                    // A delete of a missing key with no precondition succeeds as a no-op.
-                    if !decide(precondition, current) {
-                        Response::PreconditionFailed { current }
-                    } else {
-                        match cmd {
-                            Command::Put { value, .. } => {
-                                let value = Arc::new(value);
-                                events.push(Event {
-                                    key: key.clone(),
-                                    revision,
-                                    value: Some(value.clone()),
-                                });
-                                updates.insert(
-                                    key,
-                                    Some(Versioned {
-                                        revision,
-                                        value: value.as_ref().clone(),
-                                    }),
-                                );
-                            }
-                            Command::Delete { .. } => {
-                                if current.is_some() {
-                                    events.push(Event {
-                                        key: key.clone(),
-                                        revision,
-                                        value: None,
-                                    });
-                                }
-                                updates.insert(key, None);
-                            }
-                        }
-                        Response::Applied { revision }
+                    let mut group = Vec::new();
+                    let response = self.decide_command(cmd, revision, &mut updates, &mut group)?;
+                    if !group.is_empty() {
+                        groups.push(group);
                     }
+                    response
                 }
             };
             last_applied = Some(log_id);
@@ -543,10 +647,11 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         // Only after the batch is durable: notify watchers, then answer clients. Watchers first,
         // so that a write is in every watcher's queue before its writer learns it is done: a
         // watcher that takes what is queued after that write was answered has it (the
-        // controller's node index relies on it to see writes made before a request).
-        for e in events {
+        // controller's node index relies on it to see writes made before a request). One signal
+        // per entry: a watcher that lags does so between entries, never inside one.
+        for g in groups {
             // No receivers is fine.
-            let _ = self.events.send(Signal::Change(e));
+            let _ = self.events.send(Signal::Changes(g.into()));
         }
         for (r, resp) in responses {
             r.send(resp);
@@ -674,6 +779,7 @@ fn deserialize<T: DeserializeOwned>(b: &[u8]) -> io::Result<T> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::types::{Condition, MAX_OPERATIONS};
 
     fn put_stored_snapshot(sm: &StateMachine, data: &[u8]) {
         let mut batch = sm.files.db.batch().durability(Some(PersistMode::SyncAll));
@@ -799,6 +905,396 @@ mod tests {
                 value: b"v".to_vec(),
             },
         )])
+    }
+
+    fn k(name: &str) -> Key {
+        Key::new("compute", ["orgs", name]).unwrap()
+    }
+
+    fn put(name: &str, value: &str, precondition: Precondition) -> Command {
+        Command::Put {
+            key: k(name),
+            value: value.as_bytes().to_vec(),
+            precondition,
+        }
+    }
+
+    fn txn(conditions: Vec<Condition>, operations: Vec<Operation>) -> Command {
+        Command::Transaction(Transaction::new(conditions, operations))
+    }
+
+    fn op_put(name: &str, value: &str) -> Operation {
+        Operation::Put {
+            key: k(name),
+            value: value.as_bytes().to_vec(),
+        }
+    }
+
+    fn op_del(name: &str) -> Operation {
+        Operation::Delete { key: k(name) }
+    }
+
+    fn at(name: &str, revision: u64) -> Condition {
+        Condition::Revision {
+            key: k(name),
+            revision,
+        }
+    }
+
+    /// Applies `cmds` in one apply call, at the log indexes from `first` on.
+    async fn apply_at(sm: &mut StateMachine, first: u64, cmds: Vec<Command>) -> io::Result<()> {
+        let entries: Vec<io::Result<EntryResponder<TypeConfig>>> = cmds
+            .into_iter()
+            .zip(first..)
+            .map(|(cmd, i)| {
+                let log_id = meta_at(Some(i)).last_log_id.unwrap();
+                Ok((
+                    openraft::alias::EntryOf::<TypeConfig> {
+                        log_id,
+                        payload: EntryPayload::Normal(cmd),
+                    },
+                    None,
+                ))
+            })
+            .collect();
+        sm.apply(futures::stream::iter(entries)).await
+    }
+
+    /// What the state machine answers to `cmd` at `revision` against its stored state, and the
+    /// changes it would publish (nothing is written).
+    fn decide_alone(sm: &StateMachine, cmd: Command, revision: u64) -> (Response, Vec<Event>) {
+        let mut group = Vec::new();
+        let r = sm
+            .decide_command(cmd, revision, &mut Updates::new(), &mut group)
+            .unwrap();
+        (r, group)
+    }
+
+    /// Keys with their revisions and values.
+    fn rows(sm: &StateMachine) -> Vec<(String, u64, String)> {
+        sm.dump()
+            .unwrap()
+            .into_iter()
+            .map(|(key, v)| {
+                let name = key.as_str().rsplit('/').next().unwrap().to_owned();
+                (name, v.revision, String::from_utf8(v.value).unwrap())
+            })
+            .collect()
+    }
+
+    /// Every group of changes published so far: (key, revision, value) each.
+    fn published(rx: &mut broadcast::Receiver<Signal>) -> Vec<Vec<(String, u64, Option<String>)>> {
+        let mut out = Vec::new();
+        while let Ok(s) = rx.try_recv() {
+            let Signal::Changes(g) = s else { continue };
+            out.push(
+                g.iter()
+                    .map(|e| {
+                        let name = e.key.as_str().rsplit('/').next().unwrap().to_owned();
+                        let v = e
+                            .value
+                            .as_ref()
+                            .map(|v| String::from_utf8(v.to_vec()).unwrap());
+                        (name, e.revision, v)
+                    })
+                    .collect(),
+            );
+        }
+        out
+    }
+
+    fn row(name: &str, revision: u64, value: &str) -> (String, u64, String) {
+        (name.to_owned(), revision, value.to_owned())
+    }
+
+    fn change(name: &str, revision: u64, value: Option<&str>) -> (String, u64, Option<String>) {
+        (name.to_owned(), revision, value.map(str::to_owned))
+    }
+
+    /// Each kind of condition, true and false, against the state before the entry; every failed
+    /// condition is reported with its position and the key's revision then.
+    #[tokio::test]
+    async fn conditions_of_each_kind_hold_or_fail_with_their_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        apply_at(
+            &mut sm,
+            1,
+            vec![
+                put("a", "1", Precondition::None),
+                put("e", "2", Precondition::None),
+                put("h", "3", Precondition::None),
+            ],
+        )
+        .await
+        .unwrap();
+        let ok = txn(
+            vec![
+                Condition::Exists { key: k("a") },
+                Condition::Absent { key: k("b") },
+                at("e", 2),
+            ],
+            vec![op_put("c", "x")],
+        );
+        assert_eq!(
+            decide_alone(&sm, ok, 4).0,
+            Response::Applied { revision: 4 }
+        );
+        let failing = txn(
+            vec![
+                Condition::Exists { key: k("b") },
+                at("e", 2),
+                Condition::Absent { key: k("a") },
+                at("h", 2),
+                at("f", 1),
+            ],
+            vec![op_put("c", "x")],
+        );
+        let (r, group) = decide_alone(&sm, failing, 4);
+        let failed = |position, current| FailedCondition { position, current };
+        assert_eq!(
+            r,
+            Response::ConditionFailed {
+                failed: vec![
+                    failed(0, None),
+                    failed(2, Some(1)),
+                    failed(3, Some(3)),
+                    failed(4, None)
+                ]
+            }
+        );
+        assert!(group.is_empty());
+    }
+
+    /// A transaction whose condition fails writes nothing and publishes nothing; the entry is
+    /// still applied (its index).
+    #[tokio::test]
+    async fn nothing_is_written_and_nothing_published_when_a_condition_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        apply_at(&mut sm, 1, vec![put("a", "1", Precondition::None)])
+            .await
+            .unwrap();
+        let mut rx = sm.subscribe();
+        let failing = txn(
+            vec![Condition::Absent { key: k("a") }],
+            vec![op_put("b", "2"), op_del("a"), op_put("c", "3")],
+        );
+        apply_at(&mut sm, 2, vec![failing]).await.unwrap();
+        assert_eq!(rows(&sm), vec![row("a", 1, "1")]);
+        assert!(published(&mut rx).is_empty());
+        assert_eq!(sm.applied_in(&sm.files.db.snapshot()).unwrap(), Some(2));
+    }
+
+    /// Every put of a transaction gets the entry's revision; a delete of an absent key changes
+    /// nothing and publishes nothing; the changes are one group, in key order.
+    #[tokio::test]
+    async fn a_transactions_puts_share_its_revision_and_come_as_one_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        apply_at(&mut sm, 1, vec![put("d", "0", Precondition::None)])
+            .await
+            .unwrap();
+        let mut rx = sm.subscribe();
+        let t = txn(
+            vec![],
+            vec![
+                op_put("c", "3"),
+                op_del("absent"),
+                op_put("a", "1"),
+                op_del("d"),
+            ],
+        );
+        apply_at(&mut sm, 2, vec![t]).await.unwrap();
+        assert_eq!(rows(&sm), vec![row("a", 2, "1"), row("c", 2, "3")]);
+        assert_eq!(
+            published(&mut rx),
+            vec![vec![
+                change("a", 2, Some("1")),
+                change("c", 2, Some("3")),
+                change("d", 2, None)
+            ]]
+        );
+        // Only deletes of absent keys: applied, no row, no group.
+        let (r, group) = decide_alone(&sm, txn(vec![], vec![op_del("x"), op_del("y")]), 3);
+        assert_eq!(r, Response::Applied { revision: 3 });
+        assert!(group.is_empty());
+    }
+
+    /// In one apply call, entries are decided in log order: a transaction's conditions see the
+    /// single writes before it, and the writes after it see the transaction's.
+    #[tokio::test]
+    async fn transactions_and_single_writes_in_one_apply_see_each_other_in_log_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        let mut rx = sm.subscribe();
+        apply_at(
+            &mut sm,
+            1,
+            vec![
+                put("x", "1", Precondition::Absent),
+                txn(vec![at("x", 1)], vec![op_put("y", "2"), op_del("x")]),
+                put("x", "3", Precondition::Absent),
+                txn(
+                    vec![Condition::Absent { key: k("y") }],
+                    vec![op_put("z", "4")],
+                ),
+                txn(vec![at("y", 2), at("x", 3)], vec![op_put("w", "5")]),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows(&sm),
+            vec![row("w", 5, "5"), row("x", 3, "3"), row("y", 2, "2")]
+        );
+        assert_eq!(
+            published(&mut rx),
+            vec![
+                vec![change("x", 1, Some("1"))],
+                vec![change("x", 2, None), change("y", 2, Some("2"))],
+                vec![change("x", 3, Some("3"))],
+                vec![change("w", 5, Some("5"))],
+            ]
+        );
+    }
+
+    /// A condition on a key the transaction does not write (#181's placement, Q182 a): it holds
+    /// while that key is untouched, and two writes guarded by it both succeed; it fails after a
+    /// put of the same value (a new revision), after a delete, and after a delete and a
+    /// re-creation. The guarding key itself is never written by it and gets no event.
+    #[tokio::test]
+    async fn a_condition_on_a_key_the_transaction_does_not_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        apply_at(&mut sm, 1, vec![put("node", "uid-1", Precondition::Absent)])
+            .await
+            .unwrap();
+        let mut rx = sm.subscribe();
+        let guarded = |obj: &str, r| txn(vec![at("node", r)], vec![op_put(obj, "placed")]);
+        apply_at(&mut sm, 2, vec![guarded("p1", 1), guarded("p2", 1)])
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&sm),
+            vec![
+                row("node", 1, "uid-1"),
+                row("p1", 2, "placed"),
+                row("p2", 3, "placed")
+            ]
+        );
+        assert_eq!(
+            published(&mut rx),
+            vec![
+                vec![change("p1", 2, Some("placed"))],
+                vec![change("p2", 3, Some("placed"))]
+            ]
+        );
+        let refused = |sm: &StateMachine, current| {
+            let (r, group) = decide_alone(sm, guarded("p3", 1), 99);
+            assert_eq!(
+                r,
+                Response::ConditionFailed {
+                    failed: vec![FailedCondition {
+                        position: 0,
+                        current
+                    }]
+                }
+            );
+            assert!(group.is_empty());
+        };
+        // The same value again: a new revision.
+        apply_at(&mut sm, 4, vec![put("node", "uid-1", Precondition::None)])
+            .await
+            .unwrap();
+        refused(&sm, Some(4));
+        apply_at(
+            &mut sm,
+            5,
+            vec![Command::Delete {
+                key: k("node"),
+                precondition: Precondition::None,
+            }],
+        )
+        .await
+        .unwrap();
+        refused(&sm, None);
+        apply_at(&mut sm, 6, vec![put("node", "uid-1", Precondition::Absent)])
+            .await
+            .unwrap();
+        refused(&sm, Some(6));
+        assert_eq!(
+            decide_alone(&sm, guarded("p3", 6), 7).0,
+            Response::Applied { revision: 7 }
+        );
+    }
+
+    /// An entry of a transaction version this release does not know stops the apply (and with it
+    /// the replica): nothing of the call is written, the entries before it in the same call
+    /// included, and the applied index does not move. It is never skipped.
+    #[tokio::test]
+    async fn a_transaction_of_an_unknown_version_stops_the_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        apply_at(&mut sm, 1, vec![put("a", "1", Precondition::None)])
+            .await
+            .unwrap();
+        let mut rx = sm.subscribe();
+        let mut later = Transaction::new(vec![], vec![op_put("b", "2")]);
+        later.version = 2;
+        let e = apply_at(
+            &mut sm,
+            2,
+            vec![
+                put("c", "3", Precondition::None),
+                Command::Transaction(later),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            e.to_string().contains("transaction version 2 is unknown"),
+            "{e}"
+        );
+        assert_eq!(rows(&sm), vec![row("a", 1, "1")]);
+        assert_eq!(sm.applied_in(&sm.files.db.snapshot()).unwrap(), Some(1));
+        assert!(published(&mut rx).is_empty());
+    }
+
+    /// A committed version 1 transaction that breaks a rule is applied as nothing and answered
+    /// invalid (no key, no value in the answer); the replica goes on, and applies what follows.
+    #[tokio::test]
+    async fn a_version_1_transaction_that_breaks_a_rule_is_applied_as_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        let mut rx = sm.subscribe();
+        let twice = txn(
+            vec![],
+            vec![op_put("a", "secret-1"), op_put("a", "secret-2")],
+        );
+        assert_eq!(
+            decide_alone(&sm, twice.clone(), 1).0,
+            Response::Invalid {
+                reason: "a key twice among a transaction's operations".into()
+            }
+        );
+        let empty = txn(vec![Condition::Absent { key: k("a") }], vec![]);
+        let too_many = txn(
+            vec![],
+            (0..=MAX_OPERATIONS)
+                .map(|i| op_del(&format!("d{i}")))
+                .collect(),
+        );
+        apply_at(
+            &mut sm,
+            1,
+            vec![twice, empty, too_many, put("b", "1", Precondition::None)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows(&sm), vec![row("b", 4, "1")]);
+        assert_eq!(published(&mut rx), vec![vec![change("b", 4, Some("1"))]]);
     }
 
     /// A snapshot stored by a release before format versions is an error when read (the replica

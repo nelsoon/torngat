@@ -200,7 +200,8 @@ time); CPU, memory and file descriptors from `/proc`.
 
 `crates/store/tests/sim.rs` is a seeded simulation of the replicated store. Upstream openraft is
 fuzzed separately; this test covers our integration: preconditions, revisions, the fjall state
-machine, snapshots, watches, restarts, reads behind a read index and membership changes.
+machine, snapshots, watches, restarts, reads behind a read index, membership changes and
+transactions (`Store::transact`).
 
 Per seed it starts 3 voters (even seeds) or 5 voters (odd seeds) with the log and state machine
 on disk, snapshotting every 20 entries, and runs 2-4 concurrent clients against whichever node
@@ -222,6 +223,19 @@ nothing is applied, writes answer `Unavailable` and commit later), and changes m
 exactly as they did at a fixed membership (for a given seed, the same number of isolates,
 partitions, restarts and stalls of voters). Faults on nodes that are not voters (isolate,
 restart, stall) come from draws of their own, on top.
+
+Beside each client runs one of transactions, its streams seeded from its client's seed (no draw of
+the seed's own stream is taken, so every other schedule stays what it was), for 40 steps, on keys
+no other client writes: tickets made with a value of their own if absent, then redeemed by a
+transaction that, on condition that the ticket is still at the revision read and that its
+redemption key is absent, deletes it and puts its value under a new key (the join's shape);
+three accounts made together by one transaction if all are absent, then transfers between two of
+them, each on condition that both are at the revisions read; guards that clients rewrite, delete
+and make again, and writes guarded by them (a key put on the one condition that a guard it does
+not write is at the revision read: #181's placement); and transactions bound to fail (a key never
+written must exist), whose values must never be seen. Each transaction is recorded with its
+outcome, and each of its operations as a write, so that 2, 4, 6, 8 and 9 check them as they check
+single writes. The seed's summary line counts transactions by kind and outcome.
 
 A second nemesis changes the membership at the same time, as the controllers' reconciler will:
 every change goes to the leader through `change_membership_if`, conditioned on the membership it
@@ -247,19 +261,21 @@ checks:
    superseded by a later write or delete that the history can explain.
 3. Counters: acked increments <= final value <= acked + unknown; on each replica's watch stream
    counter values rise by exactly one between resets.
-4. Revisions: acknowledged revisions are unique and respect real-time order; a linearizable read,
+4. Revisions: an acknowledged revision is one single write's or one transaction's (whose
+   operations share it), and revisions respect real-time order; a linearizable read,
    on the leader or on any node behind a read index (learners included), never goes behind an
    acknowledged write that completed before it began, nor behind the revision that a read of the
    same key that completed before it began returned (a revision written by a write of unknown
-   outcome included); watchers saw each acknowledged write at its revision, and replicas agree on
-   the event at every revision.
-5. Watches: revisions strictly increase between resets (lag, snapshot install or restart), and
-   no acknowledged put inside a segment's revision range is missing from it.
+   outcome included); watchers saw each acknowledged write at its revision, a single write's in a
+   group of its own, and replicas agree on the group at every revision (one revision each).
+5. Watches: the watchers take groups (`Watch::next_group`); revisions strictly increase from
+   group to group between resets (lag, snapshot install or restart), and no acknowledged put
+   inside a segment's revision range is missing from it.
 6. Local views: no row's revision is above the view's applied index, every row was written, each
    view is the state as of its applied index (no change any watcher saw at or below it is missing,
    none above it is there), and a replica's applied index never goes back. Every source of
    revisions (watchers, acknowledged writes, reads, views, the final state) agrees on what each
-   revision wrote, and no change known from any of them at or below a view's applied index is
+   revision wrote (several keys only as the changes of one transaction), and no change known from any of them at or below a view's applied index is
    missing from that view (a put may be missing only if a delete of unknown outcome, invoked
    before the view was taken, could have followed it). A view may be behind by any amount: the store does not bound a view's staleness
    (its callers will).
@@ -288,6 +304,27 @@ the only voter of its committed membership and take a write, and once it applied
     the recovery) is byte for byte what it was before the copy, every such node is started again
     from it, the run goes on, and 1 to 7 are checked at its end.
     This one checks the harness (it copies before anything is written), not the store's code.
+
+Transactions are checked on every watch stream, on every final state and local view, and on the
+forced copy (there with the higher of its applied and stored commit indexes as the bound of what
+must be whole, and its guarded writes only at or below it):
+
+11. All or nothing: a revision's changes (a watch group, the rows of a state at one revision) are
+    one single write's or all of one transaction's, nothing more and nothing less (a watch group
+    exactly its operations; a change only a transaction makes, a redemption's delete for one,
+    never alone); an acknowledged transaction at or below a state's index is there whole, or later
+    writes explain each of its keys; nothing a failed transaction, or one bound to fail, wrote is
+    seen anywhere, and none bound to fail is acknowledged.
+12. Tickets: a ticket's value is in at most one place, the ticket or one redemption, and in
+    exactly one in a state at or above its acknowledged creation; at most one redeem of a ticket
+    is acknowledged.
+13. Accounts: in every state the accounts are all there or none, and their balances add up to
+    what they started with.
+14. Conditions: on every replica's watch stream, between resets, a transaction's conditions held
+    against the last change of each key before its group (a revision condition within the
+    stretch must find its change there); a guarded write names a write of its guard at the
+    revision it read, and no change of the guard, acknowledged or seen anywhere, lies between
+    that revision and the guarded write's.
 
 A seed where no voter's copy can be forced fails. At the end the run prints how many seeds forced
 a copy whose log held entries past its applied one, and how many held a membership among them.
@@ -319,7 +356,7 @@ entries per append) on top of the simulation's own timing. The seed variables ap
 ### Running
 
 ```sh
-cargo test -p torngat-store --test sim -- --nocapture   # seeds 0..8, both tests, about 19 s on 20 cores
+cargo test -p torngat-store --test sim -- --nocapture   # seeds 0..8, both tests, about 23 s on 20 cores
 TORNGAT_SIM_SEEDS=64 cargo test -p torngat-store --test sim -- --nocapture
 TORNGAT_SIM_SEED=17 cargo test -p torngat-store --test sim -- --nocapture
 TORNGAT_SIM_SEED=17 TORNGAT_SIM_DETERMINISM=1 cargo test -p torngat-store --test sim -- --nocapture
@@ -335,7 +372,8 @@ faults by kind and by the role of their target, watch resets (snapshot installs,
 term (elections), the snapshot index per member, membership changes acknowledged, failed and
 unknown, the final voters and learners, the nodes outside the final membership and the messages
 the network refused because their sender or receiver was removed, and the recovery (the survivor,
-its applied and last log indexes, the rows its forced copy held). A failure panics with
+its applied and last log indexes, the rows its forced copy held), and the transactions by
+kind, acknowledged, failed and unknown. A failure panics with
 `sim seed N: invariant violated: ...`; rerun with `TORNGAT_SIM_SEED=N`, and add
 `TORNGAT_SIM_SCHEDULE=1` to print what both nemeses did (`N membership ...` lines are the
 membership nemesis, with each change's outcome and, when refused, why), before any check runs;

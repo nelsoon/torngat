@@ -858,10 +858,12 @@ fn refuse_confirmations_is_called_only_in_tests() {
 /// simulation checks what it returns.
 #[test]
 fn local_view_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 4] = [
+    const ALLOWED: [&str; 5] = [
         "crates/store/src/lib.rs",
         "crates/store/tests/sim.rs",
         "crates/store/tests/store.rs",
+        // A view is one of the readers that must see all of a transaction or none (#258).
+        "crates/store/tests/transactions.rs",
         "crates/peer/src/stored.rs",
     ];
     let found = files_using("local_view");
@@ -2210,4 +2212,33 @@ fn wait_applied_is_called_only_where_allowed() {
     assert!(found.iter().any(|f| f == ALLOWED[0]), "{found:?}");
     assert!(uses("s.wait_applied(r, d)", "wait_applied"));
     assert!(!uses("wait_applied_waits", "wait_applied"));
+}
+
+/// `transact` has no gate of its own: a release before it cannot read its entry, so a caller uses
+/// it only where every member reads it (the cluster level, the caller's decision). Its callers are
+/// pinned by file: none outside the store and its tests yet; the change that adds one (the join,
+/// #258 PR 2) adds its file here by name, and nothing else.
+#[test]
+fn transact_is_called_only_where_allowed() {
+    const ALLOWED: [&str; 0] = [];
+    let found = files_using("transact");
+    assert!(
+        found
+            .iter()
+            .all(|f| f.starts_with("crates/store/") || ALLOWED.contains(&f.as_str())),
+        "Store::transact used outside the store: {found:?}"
+    );
+    // The scan finds the definition and its tests.
+    assert!(
+        found.iter().any(|f| f == "crates/store/src/lib.rs"),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|f| f == "crates/store/tests/transactions.rs"),
+        "{found:?}"
+    );
+    assert!(uses("s.transact(t)", "transact") && uses("[`Store::transact`]", "transact"));
+    assert!(!uses("transaction", "transact") && !uses("transact_on_leader", "transact"));
 }

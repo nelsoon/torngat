@@ -60,6 +60,11 @@ fn again(e: &StoreError) -> StoreError {
         StoreError::PreconditionFailed { current } => {
             StoreError::PreconditionFailed { current: *current }
         }
+        StoreError::ConditionFailed { failed } => StoreError::ConditionFailed {
+            failed: failed.clone(),
+        },
+        StoreError::InvalidTransaction(m) => StoreError::InvalidTransaction(m.clone()),
+        StoreError::TransactionTooLarge => StoreError::TransactionTooLarge,
         StoreError::NotLeader { leader } => StoreError::NotLeader { leader: *leader },
         StoreError::WatchLagged => StoreError::WatchLagged,
         StoreError::Closed => StoreError::Closed,

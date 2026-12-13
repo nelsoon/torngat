@@ -996,3 +996,68 @@ async fn a_stopped_store_copied_and_renamed_opens_as_it_was() {
     assert!(r > seen.last_log.unwrap().index);
     s.shutdown().await.unwrap();
 }
+
+/// A transaction in the survivor's uncommitted tail (held by the lost leader and the survivor,
+/// never committed, never applied by it) is applied whole by the forced copy: every key it
+/// writes, at the entry's index, and its delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_copy_applies_a_transaction_of_its_tail_whole() {
+    use torngat_store::{Condition, Operation, Transaction};
+    let net = TestNet::default();
+    let dirs = dirs();
+    let stores = three(&net, &dirs).await;
+    let (leader, survivor, other) = roles(&stores).await;
+    let r1 = of(&stores, leader)
+        .put(key("ticket"), b"t".to_vec(), Precondition::Absent)
+        .await
+        .unwrap();
+    applied(&stores.iter().collect::<Vec<_>>(), r1).await;
+
+    net.partition(&[&[leader], &[other]]);
+    net.cut(survivor, leader);
+    let before = of(&stores, survivor).progress().0;
+    let write = {
+        let l = of(&stores, leader).clone();
+        let t = Transaction::new(
+            vec![Condition::Revision {
+                key: key("ticket"),
+                revision: r1,
+            }],
+            vec![
+                Operation::Delete { key: key("ticket") },
+                Operation::Put {
+                    key: key("redeemed"),
+                    value: b"t".to_vec(),
+                },
+                Operation::Put {
+                    key: key("node"),
+                    value: b"n".to_vec(),
+                },
+            ],
+        );
+        tokio::spawn(async move { l.transact(t).await })
+    };
+    holds(of(&stores, survivor), before + 1).await;
+    assert!(
+        matches!(
+            write.await.unwrap(),
+            Err(torngat_store::StoreError::Unavailable)
+        ),
+        "the tail entry was not committed"
+    );
+    let tail = before + 1;
+    assert!(of(&stores, survivor).progress().1 < tail, "not applied");
+    stop(&stores).await;
+
+    let copy = copy_of(dirs[survivor as usize - 1].path());
+    let (seen, forced) = force(copy.path(), survivor).await;
+    assert_eq!(seen.last_log.unwrap().index, tail);
+    let s = open_alone(copy.path(), survivor).await;
+    leads_alone(&s, survivor, &forced).await;
+    assert!(s.get(&key("ticket")).await.unwrap().is_none());
+    for (name, value) in [("redeemed", b"t"), ("node", b"n")] {
+        let got = s.get(&key(name)).await.unwrap().unwrap();
+        assert_eq!((got.revision, got.value.as_slice()), (tail, &value[..]));
+    }
+    s.shutdown().await.unwrap();
+}
