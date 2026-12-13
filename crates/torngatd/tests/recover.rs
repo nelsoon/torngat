@@ -870,6 +870,40 @@ fn a_recovery_drops_the_nodes_membership_reports() {
     );
 }
 
+/// RR-5 (#240): a recovery drops what each node reported of its compute side, its sweep
+/// included, as a restore does: a removal of `compute` is released only on a report sent after
+/// the recovery. The rest of the record is kept, and a record without a report byte for byte.
+#[test]
+fn a_recovery_drops_the_nodes_compute_reports() {
+    let reported = serde_json::to_vec(&serde_json::json!({
+        "metadata": {"name": "r6", "scope": {"kind": "platform"}},
+        "spec": {"roles": []},
+        "status": {
+            "phase": "active",
+            "agent_version": "2026.12.0",
+            "compute": {"state": "off", "instances": 0, "removal": 2, "swept": 2}
+        },
+    }))
+    .unwrap();
+    let plain = node_row("r7", &["compute"]);
+    let rows = [(node_key("r6"), reported), plain.clone()];
+    let lost = Lost::with(async |stores, _| {
+        for (k, v) in rows {
+            stores[0].put(k, v, Precondition::None).await.unwrap();
+        }
+    });
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(ok, "{out}");
+    let (r6, r7) = lost.read(async |s| {
+        let get = async |n: &str| s.get(&node_key(n)).await.unwrap().unwrap().value;
+        (get("r6").await, get("r7").await)
+    });
+    let r6: torngat_api::node::Node = serde_json::from_slice(&r6).unwrap();
+    assert_eq!(r6.status.compute, None, "the report dropped");
+    assert_eq!(r6.status.agent_version.as_deref(), Some("2026.12.0"));
+    assert_eq!(r7, plain.1, "kept byte for byte");
+}
+
 /// The roles and members are taken from what the store holds once its whole log is applied, not
 /// from what it had applied when the command read it: entries `n1` appended while cut off from the
 /// others (never committed, so not applied before the recovery) give a node `n9` the role

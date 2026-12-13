@@ -139,6 +139,27 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   cannot be written only hold starts and never decide the guest paths. Before the agent ends to drop
   them, the DHCP leases and the metadata table are emptied (`Network::clear`); if that fails, the
   restart waits for a later pass.
+- The roles also carry the removals of the node's roles (`NodeRoles.removals`, #240 RR-5): the
+  role, the removal's number and whether its force has started. Roles kept that carry a removal of
+  `compute` forced, after roles that did not, and every start of the agent with such roles kept,
+  begin a sweep (`crates/agent/src/sweep.rs`; roles that cannot be written begin none): a task
+  owned by the agent's `Kept`, beside the session's loop (which keeps reading the stream and is
+  woken when a sweep ends), aborted when the agent's run ends. Through systemd only
+  (`qemu::SystemdSweep`; the agent has no `CAP_KILL`): every running guest, as systemd lists the
+  units, is asked to shut down and given 120 s (`FORCED_STOP_GRACE`), then every `torngat-vm-*`
+  unit (the instances' and their init and forget helpers) and `torngat-vms.slice` are stopped,
+  then the slice's processes are read from the kernel (`cgroup.procs` under `/sys/fs/cgroup`, in
+  the control group `systemctl show` names before the stop; only when the agent's own group in
+  `/proc/self/cgroup` is the host's, and a group not there is empty only when systemd says the
+  slice is stopped). A sweep that is not clean is done again after `SWEEP_RETRY` (10 s), doubled
+  up to 5 min, and at once when the node is newly told forced. The image tool (`qemu-img`) runs
+  in `torngat-images.slice`, which the sweep leaves. It runs whether or not the agent runs its
+  guest paths. The agent reports `status.compute` (its state, the instances it keeps, the removal
+  number, `swept` once a sweep found the slice empty, and what is unfinished: `units`, `state`,
+  `tables`), from one read of the roles on disk, sent at once when it changes; the controller stores it
+  with the node, validated, and a restore or a recovery drops it. Nothing tells a node a removal
+  forced in this release: the controller's half (the removal record version 2, the stored start
+  of the force, the release of instances on `swept`) is RR-6.
 - `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
   join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
   then the store, within `STOP_LIMIT` (90 s) or until a second signal; then it exits without
@@ -813,7 +834,8 @@ One executable, two programs:
   the agent; kept while the same report comes again, unless a `forced` or `forgotten` mark of
   the node is at or after it, or it is ahead of the leader's clock); the leader's removal pass
   and the member gate read it from there (RR-3, above). A restore drops every report and its
-  time: a node reports again to the restored controller before it can be made a member.
+  time: a node reports again to the restored controller before it can be made a member. A
+  restore and a recovery drop the compute report (`status.compute`) the same way.
 - Where S1-7 stands (S1-7a and S1-7b, `crates/torngatd/src/offline.rs`): `init`, `restore`,
   `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` run in two halves. The node half, the
   process the operator starts as root, holds the node's directory, `node.json` and the terminal,

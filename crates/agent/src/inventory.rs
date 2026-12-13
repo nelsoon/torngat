@@ -285,6 +285,8 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         membership: membership(),
         // Server-set: when the controller stored the report.
         membership_time: None,
+        // Filled by the session, from what the agent keeps (`Kept::compute_report`).
+        compute: None,
         role_removals: Vec::new(),
     }
 }

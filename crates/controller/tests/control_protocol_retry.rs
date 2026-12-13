@@ -129,6 +129,7 @@ async fn a_node_refused_for_its_number_waits_says_it_once_and_stops_nothing() {
     let roles = NodeRoles {
         version: NodeRoles::VERSION,
         roles: BTreeSet::from([Role::Compute]),
+        removals: Vec::new(),
     };
     torngat_agent::roles::write(dir.path(), &roles).unwrap();
     let files = || {

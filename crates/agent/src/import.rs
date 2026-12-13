@@ -689,6 +689,10 @@ fn unit(task: Uuid) -> String {
     format!("torngat-image-{task}")
 }
 
+/// The slice the image tool runs in: its own, never the instances' ([`crate::qemu::SLICE`]),
+/// which a forced removal of `compute` stops whole ([`crate::sweep`]).
+pub(crate) const SLICE: &str = "torngat-images.slice";
+
 impl QemuImg {
     /// The sandbox's properties, with `read` readable and `write` writable.
     pub fn properties(&self, read: &Path, write: Option<&Path>) -> Vec<String> {
@@ -718,6 +722,27 @@ impl QemuImg {
         p
     }
 
+    /// `systemd-run`'s arguments before the program: task `task`'s unit, in [`SLICE`], with the
+    /// sandbox's properties.
+    fn run_args(&self, task: Uuid, read: &Path, write: Option<&Path>) -> Vec<String> {
+        let mut a: Vec<String> = [
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--quiet",
+            "--service-type=exec",
+        ]
+        .map(str::to_owned)
+        .into();
+        a.push(format!("--unit={}", unit(task)));
+        a.push(format!("--slice={SLICE}"));
+        for p in self.properties(read, write) {
+            a.extend(["-p".to_owned(), p]);
+        }
+        a.push("--".into());
+        a
+    }
+
     /// Runs qemu-img with `args` in the sandbox; returns its output.
     async fn run(
         &self,
@@ -732,19 +757,9 @@ impl QemuImg {
         // A unit left by an agent that stopped.
         self.stop(task).await;
         let mut cmd = tokio::process::Command::new(crate::qemu::SYSTEMD_RUN);
-        cmd.args([
-            "--wait",
-            "--pipe",
-            "--collect",
-            "--quiet",
-            "--service-type=exec",
-        ])
-        .arg(format!("--unit={}", unit(task)))
-        .arg(format!("--slice={}", crate::qemu::SLICE));
-        for p in self.properties(&read, write.as_deref()) {
-            cmd.arg("-p").arg(p);
-        }
-        cmd.arg("--").arg(&self.program).args(args);
+        cmd.args(self.run_args(task, &read, write.as_deref()))
+            .arg(&self.program)
+            .args(args);
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1034,6 +1049,28 @@ mod tests {
             !ro.iter()
                 .any(|x| x.contains(" rw") || x.starts_with("BindPaths="))
         );
+    }
+
+    /// RR-5 (#240, round 1): the image tool (imports, volume fills) runs in a slice of its own
+    /// under `torngat.slice`, not in the instances' slice that a forced removal of `compute`
+    /// stops whole, nor below it; and its unit is not one of the `torngat-vm-*` units it stops.
+    #[test]
+    fn an_import_is_not_in_the_vm_slice() {
+        let task = Uuid::now_v7();
+        let a = QemuImg::default().run_args(task, Path::new("/dev/dm-1"), None);
+        assert!(
+            a.contains(&"--slice=torngat-images.slice".to_owned()),
+            "{a:?}"
+        );
+        assert_eq!(a.iter().filter(|x| x.starts_with("--slice=")).count(), 1);
+        assert_eq!(a.last().map(String::as_str), Some("--"));
+        let (vms, images) = (
+            crate::qemu::slice_cgroup(crate::qemu::SLICE),
+            crate::qemu::slice_cgroup(SLICE),
+        );
+        assert_eq!(images, Path::new("torngat.slice/torngat-images.slice"));
+        assert!(!images.starts_with(&vms) && !vms.starts_with(&images));
+        assert!(!unit(task).starts_with(crate::qemu::UNIT_PREFIX));
     }
 
     #[tokio::test]

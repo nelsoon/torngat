@@ -213,7 +213,8 @@ fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
 /// The value of `key` of `what.0` (a backup, or the store a recovery fixes up) as the store
 /// made by `what.1` (the restore, the recovery) keeps it: a node identity without its renewal
 /// token (one spent before must not work again, as join tokens are left out), a node record
-/// without what its node reported of its membership ([`without_membership_report`]), anything
+/// without what its node reported of its membership and of its compute side
+/// ([`without_membership_report`]), anything
 /// else as it is. A node identity or a node record that does not decode refuses `what.1`
 /// ([`check`] decodes every one of a backup and refuses the restore before anything is written,
 /// and a recovery decodes the node records when it takes the roles, so it is not met there); one
@@ -231,7 +232,10 @@ pub(crate) fn kept_value(key: &Key, value: Vec<u8>, what: (&str, &str)) -> Res<V
 /// only if it was stored after it, as the node may have joined since (the old cluster since the
 /// backup; the same cluster, whose recovery may have lost that join, before the recovery). Until
 /// the node registers again, the member gate refuses it as a node that does not report its
-/// membership, and the removal pass ends nothing of it. A record that does not decode refuses
+/// membership, and the removal pass ends nothing of it. Its compute report (`status.compute`) goes
+/// too (#240 RR-5): a removal of `compute` is released only on a report the node sent after the
+/// restore or the recovery, so a `swept` stored before (perhaps for a removal number seen again)
+/// is never taken; the node sweeps and reports again. A record that does not decode refuses
 /// `what.1`, naming the class of error only.
 fn without_membership_report(key: &Key, value: Vec<u8>, what: (&str, &str)) -> Res<Vec<u8>> {
     let mut node: serde_json::Value = serde_json::from_slice(&value).map_err(|e| {
@@ -249,6 +253,7 @@ fn without_membership_report(key: &Key, value: Vec<u8>, what: (&str, &str)) -> R
     let dropped = [
         status.remove("membership"),
         status.remove("membership_time"),
+        status.remove("compute"),
     ];
     if dropped.iter().all(Option::is_none) {
         return Ok(value);
@@ -1841,6 +1846,69 @@ mod tests {
         assert_eq!(got("n7").await, without, "kept byte for byte");
         let n6: torngat_pki::NodeIdentity = serde_json::from_slice(&got("n6").await).unwrap();
         assert_eq!(n6, ident(false), "the token dropped, the rest kept");
+        store.shutdown().await.unwrap();
+    }
+
+    /// RR-5 (#240): a restore drops what each node reported of its compute side, its sweep
+    /// included: a removal of `compute` is released only on a report sent after the restore. The
+    /// rest of the record is kept, and a record without a report byte for byte.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restore_drops_the_nodes_compute_reports() {
+        let v = serde_json::json!({
+            "metadata": {"name": "n6", "scope": {"kind": "platform"}},
+            "spec": {"roles": []},
+            "status": {
+                "phase": "active",
+                "agent_version": "2026.12.0",
+                "compute": {"state": "off", "instances": 0, "removal": 2, "swept": 2}
+            },
+        });
+        let reported = (
+            keys::node(&name("n6")).unwrap(),
+            serde_json::to_vec(&v).unwrap(),
+        );
+        let plain = node_row("n7", &["compute"]);
+        let rows = backup(vec![reported, plain.clone()]);
+        let keep = Default::default();
+        let checked = check(&rows, &name("c1"), &keep).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store = crate::open_store(data.path(), Cluster::New, checked.restorable.id)
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let identity = torngat_pki::NodeIdentity {
+            spki_sha256: "cd".repeat(32),
+            key_storage: torngat_pki::KeyStorage::File,
+            issue_time: now,
+            not_after: now + time::Duration::days(365),
+            ek_sha256: None,
+            ak_sha256: None,
+            renewal_token: None,
+        };
+        fill(
+            &store,
+            rows,
+            &name("c1"),
+            &identity,
+            (None, &"9a".repeat(32)),
+            &keep,
+            checked,
+        )
+        .await
+        .unwrap();
+        let got = async |n: &str| {
+            store
+                .get(&keys::node(&name(n)).unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+        };
+        let n6: torngat_api::node::Node = serde_json::from_slice(&got("n6").await).unwrap();
+        assert_eq!(n6.status.compute, None, "the report dropped");
+        assert_eq!(n6.status.agent_version.as_deref(), Some("2026.12.0"));
+        assert_eq!(n6.status.phase, torngat_api::node::NodePhase::Active);
+        assert_eq!(got("n7").await, plain.1, "kept byte for byte");
         store.shutdown().await.unwrap();
     }
 

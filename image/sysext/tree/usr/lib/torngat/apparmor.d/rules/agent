@@ -48,6 +48,11 @@ deny /run/torngat/make-root{,/**} rwklmx,
 /sys/** r,
 /proc/{meminfo,cmdline,devices,partitions,mounts,crypto,filesystems,swaps} r,
 /proc/[0-9]*/stat r,
+# The forced sweep (#240 RR-5) reads its own control group (/proc/self/cgroup), to read the VM
+# slice's only in the host's hierarchy. AppArmor cannot say "self only": this allows the control
+# group path of any process the agent's user (root) owns. The tree itself is readable already
+# (/sys/** r, above), the slice's `cgroup.procs` included.
+owner /proc/[0-9]*/cgroup r,
 /run/udev/data/** r,
 /run/systemd/tpm2-pcr-public-key.pem r,
 /usr/share/** r,
