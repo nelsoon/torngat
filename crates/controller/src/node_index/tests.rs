@@ -1396,6 +1396,20 @@ pub(crate) fn quick(confirmed_for: Duration, grace: Duration) -> Timing {
     }
 }
 
+/// Bounds a loaded machine does not reach (30 s for a confirmation and for a heartbeat's wait, a
+/// minute for a confirmation to hold): for a test of what the index answers, not of when it gives
+/// up and lets the store answer.
+fn unreachable_bounds() -> Timing {
+    Timing {
+        quorum: Duration::from_secs(30),
+        apply: Duration::from_secs(30),
+        confirmed_for: Duration::from_secs(60),
+        grace: Duration::from_secs(120),
+        heartbeat: Duration::from_secs(30),
+        ..Timing::default()
+    }
+}
+
 /// Enrolls and registers `name` in `store`: its certificate.
 pub(crate) async fn enrolled(store: &Store, ca: &torngat_pki::Ca, name: &str) -> Vec<u8> {
     let issued = ca.issue_node(&n(name)).unwrap();
@@ -1837,11 +1851,16 @@ async fn a_revoked_node_is_refused_by_the_next_heartbeat() {
         .await
         .unwrap();
     // Nothing is taken from the watch while the index confirms: what a sync must see is still
-    // in the store's buffer then.
+    // in the store's buffer then. The index's bounds are out of this test's reach: past them it
+    // does not answer and the store is read, by design (see
+    // a_late_confirmation_holds_streams_without_ending_them); with the production ones (a
+    // heartbeat waits 2 s) a stall of a loaded machine did that, and the reads counted below
+    // were the store's.
     let index = NodeIndex::start_faulty(
         store.clone(),
         Arc::new(Faults {
             hold_pump: true.into(),
+            timing: Some(unreachable_bounds()),
             ..Default::default()
         }),
     );

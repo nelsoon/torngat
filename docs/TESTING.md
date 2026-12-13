@@ -30,9 +30,11 @@ each TPM test program.
 A test that needs an address before something listens there (a member's recorded peer address, a
 port given to the real program) does not pick a port and let it go: another test can take it in
 between. It keeps a socket bound there with `SO_REUSEADDR` that does not listen (`free()` in
-`crates/torngatd/tests/recover.rs`): a dial there is refused, no other process is given the port,
-and listeners that bind with `SO_REUSEADDR` (tokio's `TcpListener::bind`, the controller's
-`tls::listen`) still bind it.
+`crates/torngatd/tests/common/mod.rs`): a dial there is refused, no other process is given the
+port, and listeners that bind with `SO_REUSEADDR` (tokio's `TcpListener::bind`, the controller's
+`tls::listen`) still bind it. A port taken does not end `torngatd run --controller-child`: its
+controller program fails and is started again every 2 s on the same ports, so a test waiting for
+its API waits in vain.
 
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on

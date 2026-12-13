@@ -1437,7 +1437,8 @@ const IDENTITIES_READ: Duration = Duration::from_secs(1);
 /// How long the build's read on a member that does not lead may take, its read index included.
 const BUILD_READ: Duration = Duration::from_secs(5);
 
-/// The timing of leadership confirmations: the constants above, or a test's.
+/// The timing of leadership confirmations, of a member that does not lead, and how long a
+/// heartbeat waits for the index: the constants above, or a test's.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Timing {
     pub every: Duration,
@@ -1445,6 +1446,8 @@ pub(crate) struct Timing {
     pub apply: Duration,
     pub confirmed_for: Duration,
     pub grace: Duration,
+    /// [`HEARTBEAT_SYNC`].
+    pub heartbeat: Duration,
     /// [`READ_INDEX_FLOOR`].
     pub floor: Duration,
     /// [`IDENTITIES_EVERY`].
@@ -1461,6 +1464,7 @@ impl Default for Timing {
             apply: CONFIRM_APPLY,
             confirmed_for: CONFIRMED_FOR,
             grace: CONFIRM_GRACE,
+            heartbeat: HEARTBEAT_SYNC,
             floor: READ_INDEX_FLOOR,
             identities_every: IDENTITIES_EVERY,
             identities_for: IDENTITIES_FOR,
@@ -2037,7 +2041,7 @@ impl NodeIndex {
         cert: &[u8],
         registered: bool,
     ) -> Option<Result<As, tonic::Status>> {
-        if !tokio::time::timeout(HEARTBEAT_SYNC, self.sync())
+        if !tokio::time::timeout(self.shared.timing.heartbeat, self.sync())
             .await
             .unwrap_or(false)
         {

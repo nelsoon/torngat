@@ -47,6 +47,7 @@ mod agent_side;
 mod backup;
 mod boot;
 mod certs;
+mod hidden;
 mod kept;
 mod meeting;
 mod member;
@@ -101,8 +102,9 @@ fn api_tls_addr(flag: Option<SocketAddr>, control: SocketAddr) -> SocketAddr {
 /// controllers send the administrator: the IP address of this controller's member record (its
 /// peer address, `peer`) at port 8443 ([`torngat_members::api_address`]). `None` when it listens
 /// there, on every address of that address's family, or on every IPv6 address (which takes IPv4
-/// too); and when this controller has no member record with an address (nobody sends anyone
-/// here).
+/// too only where the host binds dual stack, as Linux does by default: `net.ipv6.bindv6only=0`;
+/// the program does not check it); and when this controller has no member record with an
+/// address (nobody sends anyone here).
 fn api_tls_warning(api_tls: SocketAddr, peer: Option<SocketAddr>) -> Option<String> {
     let want = torngat_members::api_address(peer?, torngat_members::API_PORT);
     (!covers(api_tls, want)).then(|| {
@@ -116,7 +118,8 @@ fn api_tls_warning(api_tls: SocketAddr, peer: Option<SocketAddr>) -> Option<Stri
 }
 
 /// Whether a listener at `listen` takes connections to `want`: the same port, and the same
-/// address, every address of its family, or every IPv6 address (which takes IPv4 too).
+/// address, every address of its family, or every IPv6 address (which takes IPv4 too, assuming a
+/// dual-stack host: `net.ipv6.bindv6only=0`, the default on Linux).
 fn covers(listen: SocketAddr, want: SocketAddr) -> bool {
     let ip = listen.ip();
     listen.port() == want.port()
@@ -281,7 +284,7 @@ enum Cmd {
     /// Set this machine up as the one controller of the cluster a backup was made of: on an empty
     /// state directory, or in place on a stopped node of that cluster (its name, key, volumes and
     /// instances kept; its copy of the store set aside). Every membership of the backup ends. Asks
-    /// for the recovery code.
+    /// for the recovery code, not shown as it is typed.
     Restore {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
@@ -1067,6 +1070,11 @@ fn read_line() -> Res<zeroize::Zeroizing<String>> {
     let mut s = zeroize::Zeroizing::new(String::with_capacity(256));
     std::io::stdin().read_line(&mut s)?;
     Ok(s)
+}
+
+/// Reads a recovery code the operator types, not shown on a terminal ([`hidden::read_hidden`]).
+fn read_code() -> Res<zeroize::Zeroizing<String>> {
+    hidden::read_hidden(std::io::stdin(), &mut std::io::stdin().lock())
 }
 
 /// Opens a stopped controller's store (in the controller's directory `cdata`, which the caller
@@ -2803,11 +2811,16 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
     }
 }
 
-/// How long the controller's stop may take before `torngatd run` ends anyway: the servers' grace
-/// (`STOP_GRACE`, 1 s), Raft's stop and the store's wait for its files to be released (30 s at
-/// most), and running volume formats (seconds) alongside, with room. Within the unit's
-/// `TimeoutStopSec`. The store survives an abrupt end by design (as after a power loss).
-const STOP_LIMIT: Duration = Duration::from_secs(60);
+/// How long the controller's stop (and the agent's) may take before `torngatd run` ends anyway:
+/// the servers' grace (`STOP_GRACE`, 1 s), Raft's stop (not bounded by the store itself: a disk
+/// frozen in the middle of one of its storage calls holds it) and the store's two waits (for its
+/// files' holders to let go, `torngat_store::RELEASE_TIMEOUT`, then for their close,
+/// `CLOSE_TIMEOUT`: 60 s at most together), and running volume formats (seconds) alongside, with
+/// room, so that the store reports a slow close itself rather than being cut short by this limit
+/// (issue 397). Within the unit's `TimeoutStopSec` (120 s): a frozen disk (issue 160) that holds
+/// the store's stop longer still ends here, before systemd's SIGKILL. The store survives an
+/// abrupt end by design (as after a power loss).
+const STOP_LIMIT: Duration = Duration::from_secs(90);
 
 /// How a stop sequence ended ([`race_stop`]).
 #[derive(Debug, PartialEq)]
@@ -3132,7 +3145,7 @@ async fn main_async() -> Res<()> {
                 name,
                 admin_key,
             };
-            offline::node_half::restore(&data, &args, &mut read_line, &launch)
+            offline::node_half::restore(&data, &args, &mut read_line, &mut read_code, &launch)
         }
         Cmd::RecoverStore {
             data,
@@ -3834,6 +3847,14 @@ mod tests {
             let timeout = timeout.unwrap();
             assert!(STOP_LIMIT + torngat_controller::STOP_GRACE < Duration::from_secs(timeout));
         }
+    }
+
+    /// The store's two waits at its stop fit in [`STOP_LIMIT`] after the servers' grace (issue
+    /// 397), so that a slow close is reported by the store and not cut short.
+    #[test]
+    fn the_stores_shutdown_waits_fit_in_the_stop_limit() {
+        let store = torngat_store::RELEASE_TIMEOUT + torngat_store::CLOSE_TIMEOUT;
+        assert!(torngat_controller::STOP_GRACE + store < STOP_LIMIT);
     }
 
     /// `torngatd controller ARGS`'s API listeners, or the parse error.

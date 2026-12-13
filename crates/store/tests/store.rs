@@ -171,6 +171,126 @@ async fn shutdown_releases_directory() {
     }
 }
 
+/// Hands `held` (a handle on the database) to a thread of its own that drops it once `s` has let
+/// go of its own handle, as a read in flight ending during the stop would: the close then runs on
+/// that thread, while `shutdown` waits.
+fn drop_once_shut(s: &Store, held: impl Send + 'static) -> std::thread::JoinHandle<()> {
+    let s = s.clone();
+    std::thread::spawn(move || {
+        while s.local_dump().is_ok() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(held);
+    })
+}
+
+/// A close that takes longer than the wait for the files' holders (the syncs of a slow disk,
+/// issue 397) is not reported as a file still in use: `shutdown` waits for the close and the
+/// directory opens again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_close_is_not_taken_for_a_file_still_in_use() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1)
+        .await
+        .with_release_timeout(Duration::from_secs(5));
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let close = Duration::from_secs(8);
+    s.stall_close(close).unwrap();
+    let holder = drop_once_shut(&s, s.hold_database().unwrap());
+    let started = Instant::now();
+    s.shutdown().await.unwrap();
+    assert!(started.elapsed() >= close, "{:?}", started.elapsed());
+    holder.join().unwrap();
+    net.unregister(1);
+    let s = open(&net, dir.path(), 1).await;
+    s.shutdown().await.unwrap();
+}
+
+/// A close longer than its own limit is reported as a close that did not finish (a slow disk),
+/// not as a file still in use; once the close has ended, a second `shutdown` finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_past_its_limit_says_the_close_did_not_finish() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1)
+        .await
+        .with_release_timeout(Duration::from_secs(5))
+        .with_close_timeout(Duration::from_secs(1));
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    s.stall_close(Duration::from_secs(8)).unwrap();
+    let holder = drop_once_shut(&s, s.hold_database().unwrap());
+    let e = s.shutdown().await.unwrap_err();
+    assert!(e.to_string().contains("did not finish closing"), "{e}");
+    holder.join().unwrap();
+    // The close may run on another thread than the holder's (the last handle may be Raft's), so
+    // the second call is given room to wait for it; it shares the first one's signals.
+    s.clone()
+        .with_close_timeout(Duration::from_secs(30))
+        .shutdown()
+        .await
+        .unwrap();
+    net.unregister(1);
+    let s = open(&net, dir.path(), 1).await;
+    s.shutdown().await.unwrap();
+}
+
+/// The close is timed also when the store's own handle is the last one, so that it runs at
+/// `shutdown`'s own drop of it: a close past its limit is reported, not waited out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_at_the_stores_own_last_handle_is_timed_too() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1)
+        .await
+        .with_release_timeout(Duration::from_secs(5))
+        .with_close_timeout(Duration::from_secs(1));
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let stall = Duration::from_secs(8);
+    s.stall_close(stall).unwrap();
+    // Raft stopped first, until its tasks have let go of the database: the store's own handle is
+    // then the last one.
+    s.stop_raft_as_shutdown_does().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while s.database_handles().unwrap() > 1 {
+        assert!(Instant::now() < deadline, "Raft still holds the database");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started = Instant::now();
+    let e = s.shutdown().await.unwrap_err();
+    assert!(e.to_string().contains("did not finish closing"), "{e}");
+    assert!(started.elapsed() < stall, "{:?}", started.elapsed());
+    s.clone()
+        .with_close_timeout(Duration::from_secs(30))
+        .shutdown()
+        .await
+        .unwrap();
+    net.unregister(1);
+    let s = open(&net, dir.path(), 1).await;
+    s.shutdown().await.unwrap();
+}
+
+/// A handle still held past the wait (a real leak) is reported as such; once it is dropped, a
+/// second `shutdown` finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_still_in_use_is_reported_and_a_second_shutdown_finishes() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1)
+        .await
+        .with_release_timeout(Duration::from_secs(1));
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let held = s.hold_database().unwrap();
+    let e = s.shutdown().await.unwrap_err();
+    assert!(e.to_string().contains("still in use"), "{e}");
+    drop(held);
+    s.shutdown().await.unwrap();
+}
+
 /// The store's directory lock (`torngat_store::lock`) is refused while a store holds the directory
 /// open, and taken before it was ever opened and once it has shut down; while held, the store does
 /// not open.
@@ -206,7 +326,7 @@ async fn the_group_view_shows_each_member_as_the_leader_sees_it() {
     let s1 = open(&net, dirs[0].path(), 1).await;
     let s2 = open(&net, dirs[1].path(), 2).await;
     s1.initialize(members(&[1])).await.unwrap();
-    wait_leader(&[&s1], None).await;
+    settle(std::slice::from_ref(&s1)).await;
     s1.raft()
         .add_learner(2, Node::default(), true)
         .await
@@ -437,6 +557,7 @@ async fn snapshot_install_resets_watchers() {
         stores.push(s);
     }
     stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    settle(&stores).await;
     let leader_id = wait_leader(&stores.iter().collect::<Vec<_>>(), None).await;
     let leader = stores.iter().find(|s| s.id() == leader_id).unwrap();
     let follower = stores.iter().find(|s| s.id() != leader_id).unwrap();
@@ -507,6 +628,7 @@ async fn local_get_may_be_behind_and_says_how_far() {
         stores.push(open(&net, d.path(), i as NodeId + 1).await);
     }
     stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    settle(&stores).await;
     let all: Vec<&Store> = stores.iter().collect();
     let leader_id = wait_leader(&all, None).await;
     let leader = *all.iter().find(|s| s.id() == leader_id).unwrap();
@@ -642,6 +764,68 @@ fn local_get_is_called_only_where_allowed() {
     assert!(!uses("my_local_get(") && !uses("local_get_all()") && !uses("local_getx"));
 }
 
+/// The allowance for `crates/apiserver/src/admin_keys.rs` is for one function only: its code
+/// (comments and its test module left out) calls `local_get` in `local_keys` alone, and calls
+/// `local_keys` from `KeyCache::held_here` alone.
+#[test]
+fn local_get_in_admin_keys_is_called_only_by_held_here() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let full = std::fs::read_to_string(root.join("crates/apiserver/src/admin_keys.rs")).unwrap();
+    let tests = full.find("#[cfg(test)]").unwrap();
+    // The test module is the last item of the file: nothing but it follows `#[cfg(test)]`.
+    assert!(
+        full[tests..]
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with([' ', '}']))
+            .all(|l| l == "#[cfg(test)]" || l == "mod tests {"),
+        "an item follows the test module of admin_keys.rs"
+    );
+    let text = &full[..tests];
+    let code = |t: &str| -> Vec<String> {
+        t.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(str::to_owned)
+            .collect()
+    };
+    // The body of the function `name`: from its signature to the closing brace at its indent.
+    let body = |name: &str, indent: &str| -> String {
+        let start = text
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"));
+        let end = text[start..]
+            .find(&format!("\n{indent}}}\n"))
+            .unwrap_or_else(|| panic!("no end of fn {name}"));
+        text[start..start + end].to_owned()
+    };
+    // Whole-word occurrences, not lines: two on one line count twice.
+    let calls = |lines: &[String], ident: &str| {
+        lines
+            .iter()
+            .flat_map(|l| l.match_indices(ident).map(move |(i, m)| (l, i, m.len())))
+            .filter(|&(l, i, n)| {
+                let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                !word(l[..i].chars().next_back()) && !word(l[i + n..].chars().next())
+            })
+            .count()
+    };
+
+    let local_keys = code(&body("local_keys", ""));
+    assert_eq!(calls(&local_keys, "local_get"), 1, "{local_keys:?}");
+    assert_eq!(
+        calls(&code(text), "local_get"),
+        1,
+        "`local_get` is used outside `local_keys` in admin_keys.rs"
+    );
+    // `local_keys` is named by its definition, and by `held_here`, which calls it twice.
+    let held_here = code(&body("held_here", "    "));
+    assert_eq!(calls(&held_here, "local_keys"), 2, "{held_here:?}");
+    assert_eq!(
+        calls(&code(text), "local_keys"),
+        1 + 2,
+        "`local_keys` is called outside `held_here` in admin_keys.rs"
+    );
+}
+
 /// `Store::refuse_confirmations` (test-util) makes a leader refuse its confirmations: only tests
 /// may call it. Every file that names it is its definition, a test file (under a `tests`
 /// directory), or a source file that names it only after its first `#[cfg(test)]` (its test
@@ -701,6 +885,7 @@ async fn a_cut_off_node_does_not_raise_its_term() {
         stores.push(open(&net, d.path(), i as NodeId + 1).await);
     }
     stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    settle(&stores).await;
     let all: Vec<&Store> = stores.iter().collect();
     let leader_id = wait_leader(&all, None).await;
     let leader = *all.iter().find(|s| s.id() == leader_id).unwrap();
@@ -955,6 +1140,7 @@ async fn confirm_leader_only_on_the_leader() {
         stores.push(open(&net, d.path(), i as NodeId + 1).await);
     }
     stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    settle(&stores).await;
     let leader_id = wait_leader(&stores.iter().collect::<Vec<_>>(), None).await;
     let leader = stores.iter().find(|s| s.id() == leader_id).unwrap();
     leader
@@ -1051,6 +1237,14 @@ async fn put_on_leader(stores: &[Store], exclude: Option<NodeId>, k: Key, v: &[u
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Returns once the leader of `stores` has committed an entry of its own term. A leader just
+/// elected takes no membership change before then (`UncommittedLeaderLog`), and under load it
+/// may lose the election's aftermath to another one and answer `NotLeader { leader: None }`
+/// to its first write: `wait_leader` alone is not "ready to be acted on".
+async fn settle(stores: &[Store]) {
+    put_on_leader(stores, None, key("settled"), b"1").await;
 }
 
 /// A read through a read index, on any replica, sees every write acknowledged before it began:
@@ -1232,7 +1426,7 @@ async fn a_write_on_a_stalled_disk_is_unavailable_in_time_and_commits_later() {
     let bound = Duration::from_millis(400);
     let s = open(&net, dir.path(), 1).await.with_timeouts(bound, bound);
     s.initialize(members(&[1])).await.unwrap();
-    wait_leader(&[&s], None).await;
+    settle(std::slice::from_ref(&s)).await;
     let before = s
         .put(key("d"), b"1".to_vec(), Precondition::None)
         .await
@@ -1645,7 +1839,7 @@ async fn voters_change_only_from_the_membership_read() {
     let stores = replicas(&net, &dirs, &default_config()).await;
     let s1 = &stores[0];
     s1.initialize(members(&[1])).await.unwrap();
-    wait_leader(&[s1], None).await;
+    settle(&stores[..1]).await;
     for id in [2, 3] {
         s1.raft()
             .add_learner(id, Node::default(), true)
@@ -1712,6 +1906,10 @@ async fn leadership_is_handed_to_the_voter_named() {
     let stores = replicas(&net, &dirs, &config).await;
     stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
     let voters = &stores[..3];
+    // A leader just elected refuses a membership change until its first entry is committed
+    // (`UncommittedLeaderLog`) and while no quorum has answered it yet (`LeaseExpired`); a
+    // committed write is both.
+    put_on_leader(voters, None, key("elected"), b"1").await;
     let (leader, _) = leader_and_others(voters, None).await;
     leader
         .raft()

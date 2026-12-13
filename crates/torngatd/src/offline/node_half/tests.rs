@@ -696,7 +696,7 @@ fn init_and_restore_take_only_their_own_frames() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("torngat");
-        let e = restore(&data, &restore_args(), &mut no, &launch)
+        let e = restore(&data, &restore_args(), &mut no, &mut no, &launch)
             .unwrap_err()
             .to_string();
         assert!(e.contains("does not take"), "restore, {what}: {e}");
@@ -720,7 +720,7 @@ fn init_and_restore_take_only_their_own_frames() {
     let in_place = fake(|i, o| {
         key_of_restore(i, o);
     });
-    let e = restore(&d.node, &restore_args(), &mut no, &in_place)
+    let e = restore(&d.node, &restore_args(), &mut no, &mut no, &in_place)
         .unwrap_err()
         .to_string();
     assert!(e.contains("does not take"), "{e}");
@@ -742,7 +742,7 @@ fn an_empty_restore_checks_the_set_up_its_controller_half_hands_it() {
         let set_up = honest(&ca, &other, &Name::new("c1").unwrap());
         wire::send(o, &FromHalf::SetUp(Box::new(set_up))).unwrap();
     });
-    let e = restore(&data, &restore_args(), &mut no, &launch)
+    let e = restore(&data, &restore_args(), &mut no, &mut no, &launch)
         .unwrap_err()
         .to_string();
     assert!(
