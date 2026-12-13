@@ -55,7 +55,7 @@ QEMU comes from trixie-backports (pinned in `mkosi.sandbox/etc/apt/preferences.d
 
 Needs Debian 13 (or newer) with mkosi 25+, systemd-repart 257+, systemd-ukify, erofs-utils
 (systemd-repart makes the erofs `/usr` and extension with it), sbsigntool, efitools, binutils,
-mtools, fdisk, jq, cpio, zstd and root. Build `torngatd` first on
+mtools, fdisk, jq, cpio, zstd, apparmor (`apparmor_parser`, for the extension's profiles) and root. Build `torngatd` first on
 Debian 13, so it links against the image's libraries:
 
 ```sh
@@ -286,11 +286,26 @@ writes `/run/torngat-apparmor/root-device`, the rule that denies the root's devi
 fails when `/` is not on the node named `root`; `torngat-apparmor.service` (`apparmor-load`), after
 it and after the extensions are merged, compiles the agent's profiles from the merged platform
 extension, then loads them, with an empty parser configuration of its own and no cache.
-`torngat-install-extension` loads them again after each merge it makes, before the agent restarts,
-and puts the previous extension back when they do not load. Nothing loads a profile yet: no
-extension ships one, and nothing starts the two units. `check-usr.sh` refuses an image without the
-masks, the library, the parser, the units or their scripts, with a condition in either unit, or
-with the agent's profile in the base. The boot check waits for the
+The loader is wanted by `multi-user.target`, and the agent's unit (in the extension) requires it and
+names its profile (`AppArmorProfile=torngat-agent`): the agent does not start without it. The
+profiles are in the extension, `sysext/tree/usr/lib/torngat/apparmor.d/`: `torngat-agent` (six
+profiles: the agent's, and one each for `lvm`, `cryptsetup`, `zfs`, `ip` and `nft`, stacked on it by
+the agent's exec rules), the rule files under `rules/` and the kernel's feature list under `abi/`.
+`sysext/build.sh` compiles them as the loader does (`sysext/check-profiles.sh`) before it builds the
+extension, so it needs `apparmor_parser` (the `apparmor` package). `torngat-install-extension`
+loads them again after each merge it makes, before the agent restarts, puts the previous extension
+back when they do not load or when the new extension has none, and puts back a previous one without
+profiles with a warning. `check-usr.sh` refuses an image without the masks, the library, the
+parser, the units or their scripts, with a condition or a drop-in in either unit (but the dev
+switch's), without the loader's `multi-user.target` link, or with the agent's profile in the base.
+A `--dev` image adds the AppArmor test switch: a drop-in of the loader runs
+`/usr/lib/torngat/apparmor-dev` after each start and reload, which loads the probe profile
+`torngat-agent-probe` (the agent's rules, any program of `/usr` run under them, loop devices for
+`--fake-storage`) and, with `torngat.test.apparmor=complain` on the signed command line, the six
+again in complain mode; `check-usr.sh` refuses all of it in a release image. In a trial boot the
+boot check also waits for AppArmor on, the six in enforce mode and no other profile (but the probe
+in a dev image), the root device's rule naming the device of `/`, the root's key a keyring
+reference, and on a joined node the agent under its profile. The boot check waits for the
 ptrace scope and lockdown and for no swap (`boot-check`). `check-usr.sh` also refuses a second line setting the ptrace
 scope (in `/usr` or the initrd), an initrd without `systemd-sysctl`, and debug or tracing mounts that are
 not masks. The node daemon runs as root bounded to four capabilities, in group `tss` only (the TPM's: its
@@ -310,7 +325,13 @@ so otherwise), the kernel's settings (scenario
 then reboots), that root cannot ptrace the controller program (`strace -p` refused) or open its memory and the agent's bound opens none of
 its files, which long-running processes hold `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`,
 `CAP_SYS_MODULE` or `CAP_SYS_PTRACE` (against a list, in `docs/SECURITY-NOTES.md` N8), and that the path
-the system manager still gives the agent is open (N10). It never prints a key: a file of the
+the system manager still gives the agent is open (N10). On a dev image (its probe profile runs a shell
+command under the agent's rules), scenarios `profile`, `stacks` and `rootdev` check the AppArmor profiles
+(N9, N10 P4): the six in enforce mode and the agent under its own, what the agent's rules refuse (the
+controller's directory, writes where root programs read, mounts), each tool's stack (the agent's state and
+the TPM refused, the system manager still reached: N9's "Not covered"), and the root's device refused by
+each of its names, a second mapping of it busy and the TPM's refusal of its key after boot; on a release
+image they say so and stop. It never prints a key: a file of the
 controller's is only opened and the exit status read. `hardening.sh list` names the scenarios. Several
 of these settings are lab-only defaults until a lab run confirms them (the capability set, the device
 list, the modules unit, the system call filter, lockdown, the N8 list, the owner of `/dev/tpmrm0` (`tss:tss` 0660,
@@ -446,10 +467,12 @@ has no second copy: one that fails to start cannot fall back.
 `CERT=FILE SSH_KEY=KEY KEYS=DIR image/test/trial-boot.sh IMAGE` (a `--dev` image, same environment
 as `test/sealed-root.sh`) tests this: the layout; a new UKI marked good on a sealed node before and
 after it is set up; the fallback after a TPM refusal (no prompt), a failed boot check, a power-off and
-a power cut; a failed mark-good; waits forever in the system and in the initrd; an entry with no tries
+a power cut, and the agent's profiles in complain mode (`torngat.test.apparmor=complain`); a failed
+mark-good; waits forever in the system and in the initrd; an entry with no tries
 left that asks for the recovery key as a normal boot; on a machine without a TPM, a UKI marked good
 and a failed check that falls back; and, with two disks, that `/efi` is the boot partition booted
-from, and that a copy of the image attached later keeps it from being mounted. About 90 minutes.
+from, and that a copy of the image attached later keeps it from being mounted. Each UKI marked good
+runs under the agent's profiles. About 90 minutes.
 
 `image/test/host-update.sh` is the lab test of `torngatd host-update` on a real machine that runs the
 image (not a VM it starts): a trial that succeeds and one that fails, both slot directions, power cuts
@@ -525,7 +548,9 @@ it, a file that is not a regular one or is larger than 1 GiB. A root hash in an 
 ours is ignored by the merge, and `/var/lib/extensions.mutable` is not used by it. The version rule,
 with extensions it signs with KEY: no version line, a version that is not a release version, an older
 one, and ours once a newer one is installed are refused; a newer one and the same again install; with
-nothing merged, ours installs.
+nothing merged, ours installs. The agent's AppArmor profiles: an install restarts the agent, the six
+profiles in enforce mode; an extension without profiles, and one whose profiles do not load, are not
+installed, and ours is put back with its profiles loaded and the agent restarted.
 `image/test/zfs-db.sh IMAGE` does the `--zfs` case with an image built with `--zfs`. See
 `docs/SECURITY-NOTES.md` for the limits.
 

@@ -729,7 +729,7 @@ One executable, two programs:
 
 | Program | Command | Runs as | Holds |
 |---|---|---|---|
-| Agent | `torngatd run` | root, bounded to `CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO` and `CAP_IPC_LOCK`, no new privileges, a device list. An access policy comes later (below) | the node's identity, the connection to the leader, host status and update, storage, instances |
+| Agent | `torngatd run` | root, bounded to `CAP_NET_ADMIN`, `CAP_SYS_ADMIN`, `CAP_SYS_RAWIO` and `CAP_IPC_LOCK`, no new privileges, a device list, under AppArmor profiles (below) | the node's identity, the connection to the leader, host status and update, storage, instances |
 | Controller | `torngatd controller` | the user `torngat-controller`, no capability | the store, the cluster CA key, the platform key, the member key, the API and the services |
 
 - The controller program has its own user and its own state directory,
@@ -849,21 +849,20 @@ Binding the keys to the controller program through the TPM is issue 223.
 ### The requirement and the threats
 
 The rows closed by the capability bound, Yama and lockdown apply from the first of the parts
-after the first lab run (below); the rows closed by the access policy, only once the second
-lands.
+after the first lab run (below); the rows closed by the AppArmor profiles, from the second.
 
 The requirement: no other process on the node, the root agent included, can read the
 controller's data or memory.
 
 | Path | After step 1 | Closed by |
 |---|---|---|
-| Read the controller's files | closed for the agent and the tools it starts | no `CAP_DAC_OVERRIDE`, no `CAP_DAC_READ_SEARCH`; no fanotify, no new mount calls, no user namespace (no idmapped mount); a directory owned by another user at 0700; the access policy |
+| Read the controller's files | closed for the agent and the tools it starts | no `CAP_DAC_OVERRIDE`, no `CAP_DAC_READ_SEARCH`; no fanotify, no new mount calls, no user namespace (no idmapped mount); a directory owned by another user at 0700; the agent's AppArmor profiles deny the controller's directory in every profile |
 | Read its memory (`ptrace`, `/proc/<pid>/mem`, `process_vm_readv`, core dumps, BPF) | no other process can read it with `ptrace`, `/proc/<pid>/mem` or `process_vm_readv`, root included; a root login, PID 1 and the agent keep another way (a drop-in for its unit and a restart, through the system manager), a stated limit | Yama `ptrace_scope=3` set in the initrd; the process is not dumpable; core dumps off; for the agent `SystemCallFilter=~@debug bpf process_vm_readv process_vm_writev` (`EPERM`) |
 | Read kernel memory | closed, if the image still works with it | `lockdown=confidentiality`; a closed device list |
-| Change a root-owned file that privileged code trusts | closed for the agent while its profile holds | the access policy: path and mount rules |
+| Change a root-owned file that privileged code trusts | closed for the agent while its profile holds | the AppArmor profiles: path and mount rules |
 | Be handed the keys, or a signature in the controller's name | closed, except before the pin | the member key; the cluster keys on the peer connection |
 | Swap | closed | no swap; the boot check refuses a node with swap |
-| Read the root device | closed for the agent only if the generated device rules prove sound; otherwise open, and said so | the access policy, the device list |
+| Read the root device | closed for the agent on a root sealed to the TPM, while its profile is loaded; open on an unsealed root (a key file on the boot partition), and said so | the profile's rule for the root's device, written at each boot; the root's key in the kernel's keyring, not in its table; the TPM refuses the key after boot |
 | Ask PID 1 to run a command as the controller user | **open until step 4** | the agent starts instances, DHCP, metadata and image imports as transient units it describes; whoever controls the agent can ask PID 1 to run any command as any user |
 
 What step 1 does not guarantee:
@@ -888,7 +887,7 @@ What step 1 does not guarantee:
    endpoints, its logs, and copies of keys in memory that are not zeroed.
 
 The agent keeps `CAP_SYS_ADMIN` in step 1 because it drives LVM, LUKS, ZFS and network
-namespaces. With it a unit's read-only views can be undone. The access policy is what holds
+namespaces. With it a unit's read-only views can be undone. Its AppArmor profile is what holds
 it. Step 3 removes the need for storage. Network namespaces keep it until step 4.
 
 The agent enters a router's, the egress's or the metadata service's network namespace itself to
@@ -896,14 +895,16 @@ load its rules (`nft`), set its links, addresses and routes (`ip` without `-n`) 
 sysctls: a thread of its own joins `/run/netns/<name>` (`setns`, network only), starts the
 program or writes `/proc/sys/net`, and ends (`crates/agent/src/netns.rs`). It uses neither
 `ip netns exec` nor `ip -n`, which both unshare a mount namespace and mount a new, writable
-sysfs (Q72 a, Q157 a). The access policy is left with only the mount rules of `ip netns add`
-and `del`. The unit keeps kernel tunables read-only (`ProtectKernelTunables=yes`) but for
+sysfs (Q72 a, Q157 a). The profiles allow the agent no mount but those of `ip netns add` and
+`del`. The unit keeps kernel tunables read-only (`ProtectKernelTunables=yes`) but for
 `/proc/sys/net` (`ReadWritePaths=/proc/sys/net`, Q160 a), where these writes go; that they
 succeed in a router's namespace under the real unit is a lab check. That exception is wide: the
 agent can write any key under `/proc/sys/net` in the host's namespace too (`route_localnet`,
 `rp_filter`, `ip_forward`, `bridge/*`, `netfilter/*`, ...), while its code writes there only
-`ipv6/conf/<tap>/disable_ipv6`. Its own path checks do not bind a compromised agent; the access
-policy of S1-9b must narrow the host's writes to the keys really written.
+`ipv6/conf/<tap>/disable_ipv6`. Its own path checks do not bind a compromised agent; its profile
+does, to `disable_ipv6` of `all`, `default`, the DHCP port and the taps, `ipv4/ip_forward` and
+`ipv4/ip_unprivileged_port_start` (Q170 a). A path rule does not see the namespace: the last two
+stay writable on the host too.
 
 ### What comes after the first lab run
 
@@ -919,9 +920,12 @@ real test is an image booted on a machine:
   set-group-id directory, and an instance's state directory is 0711 with its console log 0606, so
   that the agent reaches the log as "other" and a short unit as the instance's own user empties a
   deleted instance's state.
-- **AppArmor:** profiles for the agent and what it starts, loaded from the read-only `/usr`
-  before any Torngat unit, tried in complain mode first, then enforced. The boot check refuses
-  a boot where the agent is not confined. SELinux can state the requirement for every
+- **AppArmor:** one profile for the agent and the programs it runs as its own processes, and
+  five more stacked on it for `lvm`, `cryptsetup`, `zfs`, `ip` and `nft`; shipped in the platform
+  extension, loaded by the base image after the extension is merged and before the agent; the
+  units the agent asks the system manager for are not under them. The agent does not start
+  without its profile. A trial boot is marked good only with the six loaded in enforce mode and
+  the agent under its profile. SELinux can state the requirement for every
   process, root logins included. It is a later option, not part of step 1.
 
 Until those land, the table above describes the goal, not the state of the image.

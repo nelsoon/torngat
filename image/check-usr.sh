@@ -13,14 +13,18 @@
 # - AppArmor (#144 step 1, S1-9b): Debian's apparmor.service is a mask in /usr and in the root's
 #   template; libapparmor and apparmor_parser are there; torngat-apparmor.service,
 #   torngat-apparmor-root.service, their scripts and the parser's configuration are there, with no
-#   Condition or Assert line; the agent's profile (lib/torngat/apparmor.d/torngat-agent) is not.
+#   Condition or Assert line; the agent's profile (lib/torngat/apparmor.d/torngat-agent) is not. The
+#   loader is wanted by multi-user.target. Neither unit has a drop-in (under lib/systemd/system or the
+#   root's template), but a --dev image's loader exactly the test switch's (build.sh), with its two
+#   lines.
 # - No systemd-boot-update.service, systemd-sysupdate.timer or systemd-sysupdate-reboot.timer, under
 #   any path, except as a mask (a link to /dev/null: the root's template in /usr has the masks).
 # - The TPM's device is tss:tss 0660 (Debian's tpm-udev rule, lib/udev/rules.d/60-tpm-udev.rules) and
 #   group tss is in the root's template (lib/torngat/root/etc/group): torngatd.service opens the TPM
 #   only through that group and does not start without it (#144 step 1, S1-8).
-# - The switch that makes the boot check fail (torngat.test.boot-check=, see build.sh) is in a --dev
-#   image, and in no file at all of a release image's /usr.
+# - The switch that makes the boot check fail (torngat.test.boot-check=, see build.sh) and the AppArmor
+#   test switch (torngat.test.apparmor=, with the probe profile torngat-agent-probe) are in a --dev
+#   image, and in no file at all of a release image's /usr (nor a file of that name).
 # Tested by scripts/test-image-keys.sh (the "usr check, ..." cases).
 set -euo pipefail
 die() { echo "check-usr.sh: $*" >&2; exit 1; }
@@ -75,6 +79,26 @@ for u in torngat-apparmor.service torngat-apparmor-root.service; do
 done
 [ ! -e "$dir/lib/torngat/apparmor.d/torngat-agent" ] && [ ! -L "$dir/lib/torngat/apparmor.d/torngat-agent" ] ||
   die "the agent's AppArmor profile is in the base's /usr (it belongs to the platform extension)"
+# The loader runs on every node (the agent's unit Requires= it), and nothing changes either unit on
+# the side: no drop-in, where the system manager reads them from /usr and from the root's template,
+# but the dev switch's (build.sh --dev): ExecStartPost= and ExecReload= of apparmor-dev, nothing else.
+[ "$(readlink "$dir/lib/systemd/system/multi-user.target.wants/torngat-apparmor.service")" = ../torngat-apparmor.service ] ||
+  die "torngat-apparmor.service is not wanted by multi-user.target (lib/systemd/system/multi-user.target.wants)"
+aa_switch='ExecStartPost=/usr/lib/torngat/apparmor-dev
+ExecReload=/usr/lib/torngat/apparmor-dev'
+for m in lib/systemd/system lib/torngat/root/etc/systemd/system; do
+  for u in torngat-apparmor.service torngat-apparmor-root.service; do
+    d=$dir/$m/$u.d
+    if [ "$mode:$m/$u" = dev:lib/systemd/system/torngat-apparmor.service ]; then
+      [ "$(ls -A "$d" 2>/dev/null)" = 50-dev-test.conf ] && [ -f "$d/50-dev-test.conf" ] ||
+        die "/usr/$m/$u.d does not hold exactly the dev switch's 50-dev-test.conf"
+      [ "$(grep -vE '^[[:space:]]*(#.*)?$|^\[Service\]$' "$d/50-dev-test.conf")" = "$aa_switch" ] ||
+        die "/usr/$m/$u.d/50-dev-test.conf holds more or less than the dev switch's two lines"
+    else
+      [ ! -e "$d" ] && [ ! -L "$d" ] || die "$u has a drop-in in /usr/$m ($u.d)"
+    fi
+  done
+done
 # The TPM: torngatd.service is root without CAP_DAC_OVERRIDE and opens /dev/tpmrm0 through group tss
 # (SupplementaryGroups=tss). The rule that makes the device tss:tss 0660, and the group in the root's
 # template, from which a node's /etc is made: a unit whose group does not resolve does not start.
@@ -96,13 +120,28 @@ for u in systemd-boot-update.service systemd-sysupdate.timer systemd-sysupdate-r
   found=$(find "$dir" -name "$u" ! -lname /dev/null -print -quit) || die "cannot search $dir"
   [ -z "$found" ] || die "$u is in /usr: ${found#"$dir"}"
 done
-# Every file, whatever its name or kind (links are not followed); 0 found, 1 not found, else an error.
-found=0
-grep -rqaF -- torngat.test.boot-check= "$dir" || found=$?
-case $mode:$found in
-  dev:0 | release:1) ;;
-  dev:1) die "the boot check's test switch is missing from a --dev image" ;;
-  release:0) die "the boot check's test switch is in a release image: $(grep -rlaF -- torngat.test.boot-check= "$dir" | head -3 | xargs)" ;;
-  *) die "cannot search $dir" ;;
-esac
+# The test switches: in a --dev image, in no file of a release image. Every file, whatever its name or
+# kind (links are not followed); 0 found, 1 not found, else an error.
+switch() { # STRING NAME
+  local found=0
+  grep -rqaF -- "$1" "$dir" || found=$?
+  case $mode:$found in
+    dev:0 | release:1) ;;
+    dev:1) die "$2 is missing from a --dev image" ;;
+    release:0) die "$2 is in a release image: $(grep -rlaF -- "$1" "$dir" | head -3 | xargs)" ;;
+    *) die "cannot search $dir" ;;
+  esac
+}
+switch torngat.test.boot-check= "the boot check's test switch"
+switch torngat.test.apparmor= "the AppArmor test switch"
+# The probe profile (build.sh --dev) and the script that loads it, where the dev switch's drop-in
+# runs them; no file of that name in a release image.
+probe=$(find "$dir" -name torngat-agent-probe -print -quit) || die "cannot search $dir"
+if [ "$mode" = dev ]; then
+  [ -f "$dir/lib/torngat/apparmor-dev.d/torngat-agent-probe" ] && [ -s "$dir/lib/torngat/apparmor-dev.d/torngat-agent-probe" ] ||
+    die "no probe profile (/usr/lib/torngat/apparmor-dev.d/torngat-agent-probe) in a --dev image"
+  [ -f "$dir/lib/torngat/apparmor-dev" ] || die "no /usr/lib/torngat/apparmor-dev in a --dev image"
+else
+  [ -z "$probe" ] || die "the probe profile is in a release image: ${probe#"$dir"}"
+fi
 echo "check-usr.sh: /usr and the initrd are good for a $mode image"

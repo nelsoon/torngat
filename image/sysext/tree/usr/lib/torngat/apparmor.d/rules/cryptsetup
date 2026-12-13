@@ -1,0 +1,28 @@
+# torngat-agent-cryptsetup (#144 step 1, S1-9b): cryptsetup, stacked on torngat-agent (luksFormat,
+# isLuks, open, resize, close; keys on standard input). No inet or netlink socket, no mount, no
+# program, no state of the agent's, no LVM, no TPM. Unix sockets are not mediated by the image's
+# kernel (6.12): the system manager's is reachable whatever these rules say (docs/SECURITY-NOTES.md
+# N9).
+
+capability sys_admin ipc_lock,
+
+# The volume, and the temporary mapping it uses for key slots; never the root's.
+/dev/mapper/control rw,
+/dev/{sd,vd}[a-z]* rwk,
+/dev/nvme[0-9]*n[0-9]*{,p[0-9]*} rwk,
+/dev/md[0-9]* rwk,
+/dev/zd[0-9]* rwk,
+/dev/dm-[0-9]* rwk,
+/dev/{,mapper/,block/} r,
+/dev/disk/{,**} r,
+/dev/zvol/{,**} r,
+# Its locks, probes.
+/run/cryptsetup/{,**} rwk,
+/run/udev/** r,
+/sys/** r,
+/proc/{devices,meminfo,crypto,cmdline,filesystems} r,
+/proc/sys/crypto/fips_enabled r,
+/etc/ssl/openssl.cnf r,
+
+# The TPM's descriptor it inherits is closed at its start.
+deny /dev/tpmrm0 rw,

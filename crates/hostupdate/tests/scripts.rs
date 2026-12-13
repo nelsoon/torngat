@@ -67,6 +67,7 @@ const WORDS: &[&str] = &[
     "-",
     "---",
     "torngat.test.boot-check=fail",
+    "torngat.test.apparmor=complain",
     "rd.torngat.test.x",
     "torngat-test.x=1",
     "torngat.testx=1",
@@ -476,17 +477,142 @@ fn the_installer_loads_the_profiles_before_it_restarts_the_agent() {
         "merges without a load of the profiles right after: {without_load:?}"
     );
     assert_eq!((install, then_load), (1, 2), "the three merges");
+    // The agent's restart: one line, in `restart_agent`, which only the exit trap calls. Printed
+    // commands (`*_cmd=`) and messages (`echo`) are not code that restarts anything.
+    let runs = |l: &&&str| {
+        let printed = l
+            .split_once('=')
+            .is_some_and(|(k, _)| k.ends_with("_cmd") && !k.contains(' '));
+        !printed && !l.starts_with("echo ")
+    };
     let restarts: Vec<&&str> = code
         .iter()
-        .filter(|l| {
-            let printed = l
-                .split_once('=')
-                .is_some_and(|(k, _)| k.ends_with("_cmd") && !k.contains(' '));
-            !printed && l.contains("restart") && l.contains("torngatd")
-        })
+        .filter(|l| runs(l) && l.contains("restart torngatd"))
         .collect();
-    assert_eq!(restarts.len(), 1, "{restarts:?}");
-    assert!(restarts[0].starts_with("trap "), "{restarts:?}");
+    assert_eq!(restarts, [&"systemctl restart torngatd.service || true"]);
+    let calls: Vec<&&str> = code
+        .iter()
+        .filter(|l| runs(l) && l.contains("restart_agent"))
+        .collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(*calls[0], "restart_agent() {", "{calls:?}");
+    let trap = calls[1];
+    assert!(trap.starts_with("trap "), "{calls:?}");
+    // Q221 a: always restarted, also when it is not running (a start refused for want of its
+    // profile), so that it runs under the profiles just loaded; the controller program only if it
+    // runs (the agent starts it on a member).
+    assert!(
+        trap.contains("restart_agent;")
+            && !trap.contains("try-restart torngatd")
+            && trap.contains("systemctl try-restart torngat-controller.service"),
+        "{trap}"
+    );
+    // Q227 b: but not when it is masked for maintenance (the test is in restart_agent, before the
+    // restart; what it does is in scripts/test-image-keys.sh).
+    let body: Vec<&&str> = code
+        .iter()
+        .skip_while(|l| **l != "restart_agent() {")
+        .take_while(|l| **l != "}")
+        .collect();
+    let masked = body
+        .iter()
+        .position(|l| l.contains("show -P LoadState torngatd.service") && l.contains("= masked"));
+    let restart = body.iter().position(|l| l.contains("restart torngatd"));
+    assert!(
+        masked.is_some() && masked < restart,
+        "restart_agent: {body:?}"
+    );
+}
+
+/// `torngat-install-extension` refuses an extension without the agent's profiles (#144 step 1,
+/// S1-9b, owner's decision Q168 a): the install tests that the profile file is a regular file and
+/// not empty (`-f`, `-s`; never `-e`, which a dangling link or an empty file would get wrong)
+/// before it loads it, and the command printed for a merge by hand loads the profiles before it
+/// restarts the agent (Q179 a). What the steps do is in `scripts/test-image-keys.sh`.
+#[test]
+fn the_installer_refuses_an_extension_without_profiles() {
+    let script =
+        std::fs::read_to_string(repo("image/mkosi.extra/usr/sbin/torngat-install-extension"))
+            .unwrap();
+    let code: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let has: Vec<&&str> = code
+        .iter()
+        .filter(|l| l.starts_with("has_profiles() {"))
+        .collect();
+    assert_eq!(has.len(), 1, "one has_profiles, on one line: {has:?}");
+    let words: Vec<&str> = has[0].split_whitespace().collect();
+    assert!(
+        words.contains(&"-f") && words.contains(&"-s") && !words.contains(&"-e"),
+        "{has:?}"
+    );
+    assert!(
+        has[0].contains("/usr/lib/torngat/apparmor.d/torngat-agent"),
+        "{has:?}"
+    );
+    let install: Vec<&&str> = code
+        .iter()
+        .filter(|l| l.starts_with("if ! refresh || "))
+        .collect();
+    assert_eq!(install.len(), 1, "{install:?}");
+    assert!(
+        install[0].ends_with(" || ! has_profiles || ! load_profile; then"),
+        "the install tests the profiles before it loads them: {install:?}"
+    );
+    let merge: Vec<&&str> = code
+        .iter()
+        .filter(|l| l.starts_with("merge_cmd="))
+        .collect();
+    assert_eq!(merge.len(), 1, "{merge:?}");
+    let at = |what: &str| merge[0].find(what);
+    let sysext = at("restart systemd-sysext");
+    let load = at("reload-or-restart torngat-apparmor");
+    let restart = at("systemctl restart torngatd");
+    assert!(
+        sysext.is_some() && load.is_some() && restart.is_some(),
+        "merge_cmd merges, loads the profiles and restarts the agent: {merge:?}"
+    );
+    assert!(sysext < load && load < restart, "{merge:?}");
+    // Q221 a: the printed commands restart the agent whether it runs or not, as the script does.
+    for line in code
+        .iter()
+        .filter(|l| l.starts_with("merge_cmd=") || l.starts_with("load_cmd="))
+    {
+        assert!(
+            line.contains("systemctl restart torngatd") && !line.contains("try-restart torngatd"),
+            "{line}"
+        );
+    }
+}
+
+/// The administrator's guide quotes the command the installer prints for a merge by hand as it is
+/// printed (a table cell, so `|` is written `\|`): an operator runs what the guide says.
+#[test]
+fn the_guide_quotes_the_installer_s_merge_command() {
+    let script =
+        std::fs::read_to_string(repo("image/mkosi.extra/usr/sbin/torngat-install-extension"))
+            .unwrap();
+    let merge: Vec<&str> = script
+        .lines()
+        .filter_map(|l| l.strip_prefix("merge_cmd=\""))
+        .collect();
+    assert_eq!(merge.len(), 1, "{merge:?}");
+    let raw = merge[0].strip_suffix('"').unwrap();
+    // A fixed text: no `$` but an escaped one (`\$`, printed as `$`, Q227 b's mask test).
+    assert!(
+        !raw.replace("\\$", "").contains('$'),
+        "merge_cmd is a fixed text: {raw}"
+    );
+    let merge = raw.replace("\\$", "$").replace("\\\"", "\"");
+    let guide = std::fs::read_to_string(repo("docs/admin/troubleshooting.md")).unwrap();
+    let quoted = format!(" && {}`", merge.replace('|', "\\|"));
+    assert!(
+        guide.contains(&quoted),
+        "docs/admin/troubleshooting.md does not quote the printed command: {merge}"
+    );
 }
 
 /// The os-release the image build writes (`image/mkosi.postinst.chroot`, plus the two lines mkosi

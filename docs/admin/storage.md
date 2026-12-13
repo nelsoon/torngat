@@ -307,7 +307,8 @@ vgcreate data /dev/md/data
 - RAID 0 and linear arrays work, without redundancy: a lost member makes the pool `faulted`.
 
 `torngatd run --fake-storage DIR` is for tests only: every pool is a directory under `DIR`, volumes are files
-attached as loop devices, and nothing keeps the file system from filling up.
+attached as loop devices, and nothing keeps the file system from filling up. It does not run under the node
+daemon's unit on a release image (its AppArmor profile allows no loop device); from a root shell it does.
 
 ## Volume keys
 

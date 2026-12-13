@@ -1,0 +1,28 @@
+# torngat-agent-lvm (#144 step 1, S1-9b): /usr/sbin/lvm, stacked on torngat-agent (vgs, pvs, lvs,
+# lvchange, vgchange, lvcreate, lvextend, lvremove). No inet or netlink socket, no mount, no other
+# program, no state of the agent's, no TPM. Unix sockets are not mediated by the image's kernel
+# (6.12): the system manager's is reachable whatever these rules say (docs/SECURITY-NOTES.md N9).
+
+capability sys_admin ipc_lock,
+
+# Scans and activation (the image's devices file limits what it opens); never the root's.
+/dev/mapper/control rw,
+/dev/{sd,vd}[a-z]* rwk,
+/dev/nvme[0-9]*n[0-9]*{,p[0-9]*} rwk,
+/dev/md[0-9]* rwk,
+/dev/dm-[0-9]* rwk,
+/dev/{,mapper/,block/} r,
+/dev/disk/{,**} r,
+# Configuration, metadata copies, locks, udev's records.
+/etc/lvm/** r,
+/etc/lvm/{backup,archive}/{,**} rwkl,
+/run/lvm/{,**} rwk,
+/run/lock/lvm/{,**} rwk,
+/run/udev/** r,
+/sys/** r,
+/proc/{devices,partitions,mounts,meminfo,cmdline,filesystems,swaps} r,
+
+# It tries to load device-mapper targets (it cannot); the TPM's descriptor it inherits is closed at
+# its start.
+deny /usr/bin/kmod x,
+deny /dev/tpmrm0 rw,

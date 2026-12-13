@@ -28,7 +28,9 @@ body=$(sed -n '/^waiting_for() {/,$p' "$script" | sed '$d')
 moved=$(sed -e "s|/run/torngat|$T/run/torngat|g" -e "s|/var/lib/torngat|$T/var/lib/torngat|g" \
   -e "s|/usr/lib/extension-release.d|$T/usr/lib/extension-release.d|g" \
   -e "s|/proc/sys/kernel/yama|$T/proc/sys/kernel/yama|g" -e "s|/proc/swaps|$T/proc/swaps|g" \
-  -e "s|/sys/kernel/security|$T/sys/kernel/security|g" <<<"$body")
+  -e "s|/sys/kernel/security|$T/sys/kernel/security|g" -e "s|/sys/module/apparmor|$T/sys/module/apparmor|g" \
+  -e "s|/sys/dev/block|$T/sys/dev/block|g" -e "s|/usr/lib/torngat/|$T/usr/lib/torngat/|g" \
+  -e "s|/proc/\"\$pid\"|$T/proc/\"\$pid\"|g" <<<"$body")
 # Every absolute path it looks at is moved: the test must never look at this machine's. (uptime_s reads
 # /proc/uptime: the test replaces it with a clock of its own.)
 stray=$(grep -vE '^[[:space:]]*#' <<<"$moved" | grep -v "^uptime_s() " | grep -oE '(^|[ "(<])/(run|var|usr|etc|proc|sys)/[^ ")]*' | grep -v "$T" || true)
@@ -47,6 +49,7 @@ systemctl() {
         [ "${ACTIVE:-yes}" = yes ]
       fi ;;
     "show -P")
+      [ "$3" != MainPID ] || { [ "$4" = torngatd.service ] && echo 4242; return; }
       local u
       for u in "${@:4}"; do
         case "$u ${CTL:-active}" in
@@ -60,6 +63,18 @@ systemctl() {
     *) echo "unexpected systemctl $*" >&2; return 2 ;;
   esac
 }
+# The device of / (254:1, dm-1 under $T/sys/dev/block) and the root's table (TABLE: keyring, inline
+# or none). The agent's main process is 4242 (systemctl show -P MainPID): its AppArmor label is
+# $T/proc/4242/attr/apparmor/current.
+mountpoint() { [ "$*" = "-d /" ] && echo 254:1; }
+dmsetup() {
+  [ "$*" = "table root" ] || { echo "unexpected dmsetup $*" >&2; return 2; }
+  case ${TABLE:-keyring} in
+    keyring) echo '0 2048 crypt aes-xts-plain64 :64:logon:cryptsetup:ab-d0 0 252:2 32768' ;;
+    inline) echo "0 2048 crypt aes-xts-plain64 $(printf '0%.0s' {1..128}) 0 252:2 32768" ;;
+    none) return 1 ;;
+  esac
+}
 # The clock: 5 s a pause; after 20 pauses (100 s) the wait gives up, unhealthy.
 uptime_s() { echo "$CLOCK"; }
 pause() { CLOCK=$((CLOCK + 5)); ((CLOCK < 100)) || exit 3; }
@@ -69,10 +84,27 @@ mkdir -p "$T/run/torngat" "$T/var/lib/torngat" "$T/usr/lib/extension-release.d"
 touch "$T/usr/lib/extension-release.d/extension-release.torngat-platform"
 # The node's hardening as a hardened kernel shows it (#144 step 1).
 mkdir -p "$T/proc/sys/kernel/yama" "$T/sys/kernel/security"
+# The agent's six AppArmor profiles (#144 step 1, S1-9b), as the kernel lists them.
+six="torngat-agent torngat-agent-lvm torngat-agent-cryptsetup torngat-agent-zfs torngat-agent-ip torngat-agent-nft"
+loaded() { # MODE: the six in that mode
+  local p
+  for p in $six; do echo "$p ($1)"; done >"$T/sys/kernel/security/apparmor/profiles"
+}
 hardened() {
   echo 3 >"$T/proc/sys/kernel/yama/ptrace_scope"
   echo 'none integrity [confidentiality]' >"$T/sys/kernel/security/lockdown"
   printf 'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n' >"$T/proc/swaps"
+  # AppArmor on, the six in enforce, the root device's rule naming dm-1 (the device of /), the root's
+  # key a keyring reference, the agent under its profile; a release image (no probe profile).
+  mkdir -p "$T/sys/module/apparmor/parameters" "$T/sys/kernel/security/apparmor" "$T/run/torngat-apparmor" \
+    "$T/sys/dev/block" "$T/proc/4242/attr/apparmor"
+  echo Y >"$T/sys/module/apparmor/parameters/enabled"
+  loaded enforce
+  printf 'deny /dev/dm-1 rwklmx,  # 254:1\n' >"$T/run/torngat-apparmor/root-device"
+  ln -sfn ../../devices/virtual/block/dm-1 "$T/sys/dev/block/254:1"
+  TABLE=keyring
+  echo 'torngat-agent (enforce)' >"$T/proc/4242/attr/apparmor/current"
+  rm -rf "$T/usr/lib/torngat/apparmor-dev.d"
 }
 reset() { rm -f "$T/run/torngat/ready" "$T/var/lib/torngat/node.json"; ACTIVE=yes; FAILED=no; CTL=active; hardened; }
 member() { printf '{\n  "name": "n1",\n  "member": {\n    "id": 5\n  }\n}\n' >"$T/var/lib/torngat/node.json"; }
@@ -117,6 +149,61 @@ report "systemd-networkd to be active" "$(waiting_for)" "joined, marker, service
 reset; touch "$T/var/lib/torngat/node.json" "$T/run/torngat/ready"
 rm "$T/usr/lib/extension-release.d/extension-release.torngat-platform"
 report "the platform extension to be merged" "$(waiting_for)" "joined, marker, no platform extension: not healthy"
+
+# AppArmor (#144 step 1, S1-9b): each condition missing is never healthy, joined or not; complain mode
+# is never accepted (owner's decision Q164 a), nor a profile the image does not ship (Q177 a).
+aa_off="AppArmor to be enabled" aa_six="the agent's profiles to be loaded in enforce mode"
+aa_other="no AppArmor profile but the agent's to be loaded" aa_rule="the root device's rule to name the root"
+aa_key="the root's key to be a keyring reference" aa_agent="torngatd to run under its profile"
+# The platform extension merged again (the case above removed it).
+touch "$T/usr/lib/extension-release.d/extension-release.torngat-platform"
+for joined in no yes; do
+  aa_case() { reset; [ $joined = no ] || touch "$T/var/lib/torngat/node.json" "$T/run/torngat/ready"; }
+  aa_case; echo N >"$T/sys/module/apparmor/parameters/enabled"
+  report "$aa_off" "$(waiting_for)" "joined $joined, AppArmor off: not healthy"
+  aa_case; rm "$T/sys/module/apparmor/parameters/enabled"
+  report "$aa_off" "$(waiting_for)" "joined $joined, no AppArmor module: not healthy"
+  for p in $six; do
+    aa_case; sed -i "/^$p (enforce)\$/d" "$T/sys/kernel/security/apparmor/profiles"
+    report "$aa_six" "$(waiting_for)" "joined $joined, $p not loaded: not healthy"
+  done
+  aa_case; sed -i 's/^torngat-agent-zfs (enforce)$/torngat-agent-zfs (complain)/' "$T/sys/kernel/security/apparmor/profiles"
+  report "$aa_six" "$(waiting_for)" "joined $joined, one profile in complain mode: not healthy"
+  aa_case; loaded complain
+  report "$aa_six" "$(waiting_for)" "joined $joined, the six in complain mode (the dev switch): not healthy"
+  aa_case; rm "$T/sys/kernel/security/apparmor/profiles"
+  report "$aa_six" "$(waiting_for)" "joined $joined, no profile list: not healthy"
+  aa_case; echo '/usr/bin/x (enforce)' >>"$T/sys/kernel/security/apparmor/profiles"
+  report "$aa_other" "$(waiting_for)" "joined $joined, a seventh profile loaded: not healthy"
+  aa_case; echo 'torngat-agent-probe (enforce)' >>"$T/sys/kernel/security/apparmor/profiles"
+  report "$aa_other" "$(waiting_for)" "joined $joined, the probe profile in a release image: not healthy"
+  aa_case; mkdir -p "$T/usr/lib/torngat/apparmor-dev.d"; touch "$T/usr/lib/torngat/apparmor-dev.d/torngat-agent-probe"
+  echo 'torngat-agent-probe (enforce)' >>"$T/sys/kernel/security/apparmor/profiles"
+  report "" "$(waiting_for)" "joined $joined, the probe profile in a dev image: healthy"
+  echo 'other (complain)' >>"$T/sys/kernel/security/apparmor/profiles"
+  report "$aa_other" "$(waiting_for)" "joined $joined, the probe and another profile in a dev image: not healthy"
+  aa_case; rm "$T/run/torngat-apparmor/root-device"
+  report "$aa_rule" "$(waiting_for)" "joined $joined, no root device rule: not healthy"
+  aa_case; printf 'deny /dev/dm-10 rwklmx,  # 254:10\n' >"$T/run/torngat-apparmor/root-device"
+  report "$aa_rule" "$(waiting_for)" "joined $joined, the rule names another device: not healthy"
+  aa_case; printf 'deny /dev/dm-1 rwklmx,  # 254:1\ndeny /dev/dm-1 r,\n' >"$T/run/torngat-apparmor/root-device"
+  report "$aa_rule" "$(waiting_for)" "joined $joined, a second line in the rule: not healthy"
+  aa_case; ln -sfn ../../devices/virtual/block/dm-10 "$T/sys/dev/block/254:1"
+  report "$aa_rule" "$(waiting_for)" "joined $joined, / on another node than the rule's: not healthy"
+  aa_case; TABLE=inline
+  report "$aa_key" "$(waiting_for)" "joined $joined, the root's key inline in its table: not healthy"
+  aa_case; TABLE=none
+  report "$aa_key" "$(waiting_for)" "joined $joined, no table for the root: not healthy"
+done
+reset
+report "" "$(waiting_for)" "not joined, AppArmor good, the agent not running: healthy"
+reset; touch "$T/var/lib/torngat/node.json" "$T/run/torngat/ready"
+echo unconfined >"$T/proc/4242/attr/apparmor/current"
+report "$aa_agent" "$(waiting_for)" "joined, the agent unconfined: not healthy"
+echo 'torngat-agent (complain)' >"$T/proc/4242/attr/apparmor/current"
+report "$aa_agent" "$(waiting_for)" "joined, the agent in complain mode: not healthy"
+rm "$T/proc/4242/attr/apparmor/current"
+report "$aa_agent" "$(waiting_for)" "joined, the agent's label unreadable: not healthy"
 
 # A member of the store: the controller program must be active, and stay one run for 30 s.
 touch "$T/usr/lib/extension-release.d/extension-release.torngat-platform"

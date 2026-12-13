@@ -10,10 +10,14 @@ It does **not** have the data on volumes, nor any administrator's key: only thei
 - Store it away from the cluster, and not with the backups. **Whoever has both a backup and the code controls the
   cluster.**
 - Lost, or on a cluster that has none: stop `torngatd` (instances keep running) and make another. Earlier backups still need the old one. It is refused while `torngatd` runs.
+  Mask it first, so that nothing starts it while you work (an extension install restarts it), and unmask it before
+  you start it again; a reboot unmasks it too ([The two programs of a node](nodes.md#the-two-programs-of-a-node)):
 
   ```sh
+  systemctl mask --runtime torngatd
   systemctl stop torngatd torngat-controller
   torngatd new-recovery-code
+  systemctl unmask --runtime torngatd
   systemctl start torngatd
   ```
 
@@ -45,11 +49,13 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
    - a new machine: [install](install.md) a node up to sealing it, with the **address the other nodes know the
      controller by**, and the new disks or the old ones with the volumes; or
    - in place, a node of that cluster (a controller whose store is lost or wrong, a standby controller, or a plain
-     node): stop `torngatd` on it (`systemctl stop torngatd torngat-controller`). It keeps its name, its key and its volumes.
+     node): mask and stop `torngatd` on it (`systemctl mask --runtime torngatd`, then
+     `systemctl stop torngatd torngat-controller`). It keeps its name, its key and its volumes.
 3. Check the backup's date and cluster when asked, then go on:
 
    ```sh
    torngatd restore --backup torngat-backup --admin-key torngatk1-sha256:...
+   systemctl unmask --runtime torngatd
    systemctl start torngatd
    ```
 
@@ -154,8 +160,10 @@ The cluster is then as it was at the backup:
   ([Clear a standby's copy](nodes.md#clear-a-standbys-copy)); clear the others' too, to free their disk:
 
   ```sh
+  systemctl mask --runtime torngatd
   systemctl stop torngatd torngat-controller
   torngatd member reset
+  systemctl unmask --runtime torngatd
   systemctl start torngatd
   ```
 
@@ -179,8 +187,10 @@ The cluster is then as it was at the backup:
   restored controller's control endpoint with `--controller <host>:7443`):
 
   ```sh
+  systemctl mask --runtime torngatd
   systemctl stop torngatd torngat-controller
   torngatd member reset
+  systemctl unmask --runtime torngatd
   systemctl start torngatd
   ```
 
@@ -210,7 +220,8 @@ hold is lost.
 1. Make sure that every other controller is off. Each one still holds the cluster's CA key and platform key, and its
    copy of the store, where it is still a voter, until it stands down after the recovery (see
    [The other controllers](#the-other-controllers)).
-2. On the remaining controller, stop `torngatd` (`systemctl stop torngatd torngat-controller`).
+2. On the remaining controller, mask and stop `torngatd` (`systemctl mask --runtime torngatd`, then
+   `systemctl stop torngatd torngat-controller`). It stays masked until you start it again (below).
 3. Look at what its copy holds, which changes nothing:
 
    ```sh
@@ -250,7 +261,8 @@ host or network, or a certificate the cluster did not issue count as no answer. 
 this controller's peer address gives no connection, which is no answer: the probe does not try again from another
 address then. Make sure no firewall between the controllers drops port 7445 before you trust a `no answer`.
 
-Stop that controller first, or, if a majority of the voters is up, start `torngatd` on this controller instead. It is
+Stop that controller first, or, if a majority of the voters is up, start `torngatd` on this controller instead
+(`systemctl unmask --runtime torngatd`, then `systemctl start torngatd`). It is
 also refused when this node cannot make the probe itself (no certificate to dial with, its peer address cannot be
 used): fix that and run it again. A voter that gives no answer is tried a second time. Then it shows what the copy
 holds, what each other voter did (`no answer`, with the reason: refused, timed out, unreachable, or a certificate
@@ -259,6 +271,8 @@ a controller cut off from this machine may still run. Check from a machine that 
 
 To go on, type the first 8 digits of the cluster uid it shows. Anything else stops it with nothing changed. Right
 after you type it, it tries the other voters again: one that came back meanwhile stops it, with nothing changed.
+If you give up the recovery there, unmask the agent before you start it: `systemctl unmask --runtime torngatd`,
+then `systemctl start torngatd`.
 
 It then makes this controller the only voter of its store, and:
 
@@ -279,6 +293,7 @@ since. To go back, restore a backup.
 Then:
 
 ```sh
+systemctl unmask --runtime torngatd
 systemctl start torngatd
 ```
 
@@ -364,8 +379,10 @@ not start on that node, nor do the commands that change the store: they name `/v
 The node's status hints at it, `controller_refusal: recovery_cut_short` (`torngat node show <node>`), while the
 controller program is not running; the agent and the node's own work go on. The status is the program's word, not
 evidence: before you run anything, check on the node that `/var/lib/torngat-controller/recover.json` exists, or that
-`journalctl -u torngat-controller` has the line `... was cut short on this node`. Then run
-`torngatd recover-store` again with the same arguments. If it was cut before it swapped the stores, that run throws
+`journalctl -u torngat-controller` has the line `... was cut short on this node`. Then mask and stop the agent
+(`systemctl mask --runtime torngatd`, then `systemctl stop torngatd torngat-controller`) and run
+`torngatd recover-store` again with the same arguments; once it is done, `systemctl unmask --runtime torngatd`,
+then `systemctl start torngatd`. If it was cut before it swapped the stores, that run throws
 its copy away (and the directory it may have made for the store under `replaced/`), removes `recover.json` and
 stops, the store as it was: run it once more to recover (it asks again). If
 it was cut during the swap, it finishes it without asking anything. Do not remove `recover.json` or `store.new` by hand (but see

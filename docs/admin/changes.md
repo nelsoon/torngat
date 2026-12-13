@@ -26,6 +26,27 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The node daemon runs under AppArmor profiles (breaking)
+
+- The platform extension now ships AppArmor profiles for the node daemon and the programs it runs, and the image
+  loads them before the daemon starts; the daemon does not start without them.
+- Install nodes again with this release's image and extension together. An extension of this release does not
+  start its node daemon on an image from before it, and an extension from before it (without profiles) is not
+  installed on this image.
+- On this image, an extension that is put back after a failed install and has no profiles still runs, with a
+  warning: its node daemon runs without a profile until a newer extension is installed.
+- A trial boot of a new image is marked good only when the six profiles are loaded in enforce mode, no other
+  profile is, and the node daemon runs under its profile.
+- `torngat-install-extension` now always restarts the node daemon (`systemctl restart torngatd`), also when it was
+  not running, so that it runs under the profiles just loaded. The command it prints to finish an install by hand
+  does the same. The controller program is still restarted only if it runs.
+- The procedures that stop the node daemon (new recovery code, restore in place, recover-store, member reset,
+  set-controller, set-admin-key) now mask it first (`systemctl mask --runtime torngatd`) and unmask it before they
+  start it again, so that nothing starts it meanwhile. `torngat-install-extension` leaves a masked daemon stopped and says so. A
+  forgotten unmask leaves the node without its daemon until it reboots, and `torngat node list` does not show it
+  ([The two programs of a node](nodes.md#the-two-programs-of-a-node)).
+- The profiles deny the node daemon the node's password hashes (`/etc/shadow`, `/etc/gshadow` and their backups), its old passwords (`/etc/security/opasswd`) and its SSH host keys.
+
 ## One join at a time on a node
 
 - `torngatd join` now holds the node's state directory while it runs, as `init`, `restore` and `run` already
@@ -300,7 +321,9 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - Logs: the controller's are in `journalctl -u torngat-controller`, the agent's in `journalctl -u torngatd`.
 - Commands run with the controller stopped (`torngatd member reset`, `recover-store`, `restore`, `new-recovery-code`,
   `set-admin-key`): stop both, `systemctl stop torngatd torngat-controller`, then `systemctl start torngatd`
-  after (it starts the controller program). Run them as root, as before.
+  after (it starts the controller program). Run them as root, as before. Since the release whose agent runs
+  under AppArmor profiles, mask the agent first and unmask it before the start
+  ([The two programs of a node](nodes.md#the-two-programs-of-a-node)).
 - `init`, `restore`, `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` do their work in
   `/var/lib/torngat-controller` as the user `torngat-controller`, under the controller program's restrictions; nothing
   to type differently. They refuse while any process of that user runs, and take no `--data` other than
@@ -527,10 +550,15 @@ controller of the cluster (standby controllers do not count). On the controller,
 (instances keep running):
 
 ```sh
-systemctl stop torngatd
+systemctl mask --runtime torngatd
+systemctl stop torngatd torngat-controller
 torngatd set-admin-key torngatk1-sha256:...
+systemctl unmask --runtime torngatd
 systemctl start torngatd
 ```
+
+The mask keeps anything from starting the agent meanwhile; a start before the unmask is refused, and a reboot
+unmasks it ([The two programs of a node](nodes.md#the-two-programs-of-a-node)).
 
 It refuses, and changes nothing, while `torngatd` runs, on a node that is not the controller, and when the cluster has
 more than one voting controller: a lost key on such a cluster means a [restore](backup.md#restore) with `--admin-key`.

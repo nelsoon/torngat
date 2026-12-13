@@ -23,11 +23,11 @@ fn lines(unit: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The values of `key` in the unit, in order.
+/// The values of `key` in the unit, in order (systemd allows spaces around the `=`).
 fn values<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
     lines(unit)
         .into_iter()
-        .filter_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+        .filter_map(|l| Some(l.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim()))
         .collect()
 }
 
@@ -390,6 +390,12 @@ fn the_profiles_ship_with_the_agent_and_their_loader_with_the_base() {
         );
     }
     assert!(image_file("mkosi.extra/usr/lib/torngat/apparmor-parser.conf").is_file());
+    // The extension's half: the file the loader loads, beside the agent.
+    let profile = image_file(&format!("sysext/tree{PROFILE}"));
+    assert!(
+        profile.is_file() && std::fs::metadata(&profile).unwrap().len() > 0,
+        "{PROFILE} in the extension"
+    );
     let mut paths = Vec::new();
     walk(&image_file("mkosi.extra"), &mut paths);
     for path in paths {
@@ -479,5 +485,138 @@ fn the_loader_fails_closed() {
             Some(std::path::Path::new("/dev/null")),
             "{dir}/apparmor.service is not a mask"
         );
+    }
+    // No drop-in of either unit in the base's tree or the extension's: one could add a condition
+    // or another command (the development images' drop-in is written by image/build.sh --dev and
+    // checked by image/check-usr.sh).
+    for tree in [
+        "mkosi.extra/usr/lib/systemd/system",
+        "mkosi.extra/etc/systemd/system",
+        "sysext/tree/usr/lib/systemd/system",
+    ] {
+        for unit in APPARMOR_UNITS {
+            let dropin = image_file(&format!("{tree}/{unit}.d"));
+            assert!(
+                !dropin.exists() && !dropin.is_symlink(),
+                "{}",
+                dropin.display()
+            );
+        }
+    }
+    // The loader starts on every node, joined or not (S1-9b's second step).
+    let link = std::fs::read_link(image_file(
+        "mkosi.extra/usr/lib/systemd/system/multi-user.target.wants/torngat-apparmor.service",
+    ));
+    assert_eq!(
+        link.ok().as_deref(),
+        Some(std::path::Path::new("../torngat-apparmor.service")),
+        "the loader is not wanted by multi-user.target"
+    );
+}
+
+/// The agent runs under its profile or not at all (#144 step 1, S1-9b, owner's decision Q143 a):
+/// `AppArmorProfile=torngat-agent` once, without `-` (an ignored failure would start it
+/// unconfined when the profile is not loaded), and it requires and is ordered after the loader (a
+/// loader that failed at its start stops the agent's start).
+#[test]
+fn the_agent_runs_under_its_profile_or_not_at_all() {
+    assert_eq!(values(SERVICE, "AppArmorProfile"), ["torngat-agent"]);
+    let words = |key: &str| -> Vec<&str> {
+        values(SERVICE, key)
+            .into_iter()
+            .flat_map(str::split_whitespace)
+            .collect()
+    };
+    for key in ["Requires", "After"] {
+        assert!(
+            words(key).contains(&"torngat-apparmor.service"),
+            "{key}: {:?}",
+            words(key)
+        );
+    }
+    // Still its socket: the line that names it gained the loader, it did not lose the socket.
+    assert!(words("Requires").contains(&"torngatd.socket"));
+    // No Wants= or BindsTo= stand-in, no second profile line in a drop-in of the extension.
+    assert!(!words("Wants").contains(&"torngat-apparmor.service"));
+    assert!(!image_file("sysext/tree/usr/lib/systemd/system/torngatd.service.d").exists());
+}
+
+/// The maintenance mask (Q227 b): the procedures that stop the agent mask `torngatd` only, so the
+/// agent must be the one thing that starts the controller program. Its unit has no `[Install]`
+/// (nothing enables it), no unit of the image (any kind, any directory) pulls it in or names it as
+/// what it triggers, and no `.wants` or `.requires` link names it. Nothing else in the unit
+/// directories bears its name (a `.socket`, `.path` or `.timer` of the same name would start it, an
+/// alias would be a second name for it): only the unit itself and its drop-ins, which have no
+/// `[Install]` either; and no link of another name points at it.
+#[test]
+fn only_the_agent_starts_the_controller_program() {
+    // The name before the first '.' or '@': `torngat-controller.socket` and the template
+    // `torngat-controller@.service` have it; `torngat-controller-wipe.service` does not (its own
+    // unit, which the agent starts after a membership ends).
+    const STEM: &str = "torngat-controller";
+    const UNIT: &str = "torngat-controller.service";
+    const STARTS: [&str; 9] = [
+        "Wants",
+        "Requires",
+        "BindsTo",
+        "Upholds",
+        "OnSuccess",
+        "OnFailure",
+        "Unit",
+        "Service",
+        "Also",
+    ];
+    let own = image_file(&format!("sysext/tree/usr/lib/systemd/system/{UNIT}"));
+    assert!(
+        !lines(&std::fs::read_to_string(&own).unwrap()).contains(&"[Install]"),
+        "{UNIT} has an [Install] section"
+    );
+    let mut paths = Vec::new();
+    for dir in UNIT_DIRS {
+        walk(&image_file(dir), &mut paths);
+    }
+    let drop_ins = own.with_extension("service.d");
+    for path in paths {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if path == own {
+            continue;
+        }
+        let in_drop_ins = path.parent() == Some(drop_ins.as_path());
+        assert!(
+            in_drop_ins || path == drop_ins || name.split(['.', '@']).next() != Some(STEM),
+            "a unit or link of the controller's name: {}",
+            path.display()
+        );
+        if let Ok(target) = std::fs::read_link(&path) {
+            assert!(
+                target.file_name().and_then(|n| n.to_str()) != Some(UNIT),
+                "{} links to {UNIT}",
+                path.display()
+            );
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !in_drop_ins || !lines(&text).contains(&"[Install]"),
+            "{} gives {UNIT} an [Install] section",
+            path.display()
+        );
+        for key in STARTS {
+            for value in values(&text, key) {
+                // A bare `torngat-controller` means its `.service` to systemd.
+                assert!(
+                    !value
+                        .split_whitespace()
+                        .any(|u| u.strip_suffix(".service").unwrap_or(u) == STEM),
+                    "{} starts {UNIT} ({key}={value})",
+                    path.display()
+                );
+            }
+        }
     }
 }

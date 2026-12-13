@@ -98,6 +98,18 @@ type_line() {
   python3 -c 'import socket, sys, time
 s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(sys.stdin.buffer.read() + b"\r"); time.sleep(2)' "$dir/console.sock"
 }
+# The agent's AppArmor profiles (#144, S1-9b, docs/SECURITY-NOTES.md N9): the six in enforce mode
+# and, on a node that is set up (the agent runs only there), torngatd running under torngat-agent.
+under_profiles() { # WHAT
+  local p got
+  got=$(guest cat /sys/kernel/security/apparmor/profiles) || fail "$1: AppArmor's profiles cannot be read"
+  for p in torngat-agent torngat-agent-lvm torngat-agent-cryptsetup torngat-agent-zfs torngat-agent-ip torngat-agent-nft; do
+    grep -qxF "$p (enforce)" <<<"$got" || fail "$1: $p is not loaded in enforce mode"
+  done
+  guest test -e /var/lib/torngat/node.json || return 0
+  [ "$(guest 'cat /proc/$(systemctl show -P MainPID torngatd)/attr/apparmor/current')" = "torngat-agent (enforce)" ] ||
+    fail "$1: torngatd does not run under torngat-agent"
+}
 no_failed_units() {
   local failed
   failed=$(guest systemctl --failed --no-legend) || fail "systemctl --failed"

@@ -179,6 +179,17 @@ user's alone (mode 0700). Every image also closes the ways other processes on th
   (`open_tree`, `fsopen` and the like) or make a user namespace, so it makes no idmapped mount (`unshare -U` fails
   under it).
   `systemctl show torngatd -p CapabilityBoundingSet -p SystemCallFilter -p RestrictNamespaces` shows the bound.
+- The node daemon and the programs it runs itself are under AppArmor profiles, in enforce mode, which ship with
+  the platform extension: `torngat-agent`, and for `lvm`, `cryptsetup`, `zfs`, `ip` and `nft` a second profile
+  stacked on it (each access must pass both). They deny the controller's directory, the root's disk, the node's
+  password hashes (`/etc/shadow`, `/etc/gshadow` and their backups), old passwords and SSH host keys, the TPM to those five tools, writes to `/etc`,
+  `/usr` and `/sys`, every mount but those of network namespaces, and writes
+  to kernel settings but three network ones. The daemon does not start when its profile is not loaded.
+  `cat /sys/kernel/security/apparmor/profiles` lists them; `cat /proc/$(systemctl show -P MainPID torngatd)/attr/apparmor/current`
+  shows the daemon's (`torngat-agent (enforce)`). `torngat-install-extension` restarts the daemon after an install
+  so that it runs under the new profiles, except while it is masked for maintenance
+  ([The two programs of a node](nodes.md#the-two-programs-of-a-node)): then it says so, and the daemon starts under
+  them once unmasked.
 
 A root login (SSH, console) still has every capability: it can read the controller's files, and it keeps another
 way to the controller's memory than the three closed above. Through the system manager it can change the
@@ -189,7 +200,10 @@ refuse it). Keep root logins to the people who may hold the cluster's keys. Not 
 - the system manager (PID 1) and what it is asked to run: it starts the controller and can start it otherwise, and
   the node daemon can ask it to run a command as any user, the controller's included;
 - the node daemon reading the node's disks below the file system (it manages them: encryption, LVM, ZFS), and
-  with them the controller's files;
+  with them the controller's files, on a node whose root is not sealed to its TPM (a key file on the boot
+  partition): on a sealed root its profile denies it the root's disk, and the root's key is not readable from it;
+- the services the node daemon asks the system manager to start (instances, DHCP, metadata, imports): they are not
+  under its profiles;
 - a kernel flaw, and whoever holds the machine itself.
 
 Some kernel settings cannot be lowered until the next boot, by anyone: `kernel.yama.ptrace_scope` (3),

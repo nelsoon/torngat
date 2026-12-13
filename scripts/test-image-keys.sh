@@ -415,10 +415,21 @@ usr_tree() {
   for m in apparmor-load apparmor-root apparmor-parser.conf; do
     cp "image/mkosi.extra/usr/lib/torngat/$m" "$usr/lib/torngat/"
   done
+  # The loader's link from multi-user.target, as the image ships it (agent_unit.rs pins that one).
+  mkdir -p "$usr/lib/systemd/system/multi-user.target.wants"
+  ln -s ../torngat-apparmor.service "$usr/lib/systemd/system/multi-user.target.wants/torngat-apparmor.service"
+}
+# The text of the heredoc build.sh writes to TARGET (as its cat line names it).
+build_heredoc() { # TARGET
+  sed -n "/^  cat >\"\$extra\/usr\/$1\" <<.EOF.\$/,/^EOF\$/p" image/build.sh | sed '1d;$d'
 }
 dev_dropin() {
-  sed -n '/^  cat >"$extra\/usr\/$dev_hook" <<.EOF.$/,/^EOF$/p' image/build.sh | sed '1d;$d' \
-    >"$usr/lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf"
+  build_heredoc '$dev_hook' >"$usr/lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf"
+  # The AppArmor test switch and probe profile (#144 step 1, S1-9b), as build.sh --dev writes them.
+  mkdir -p "$usr/lib/systemd/system/torngat-apparmor.service.d" "$usr/lib/torngat/apparmor-dev.d"
+  build_heredoc '$aa_hook' >"$usr/lib/systemd/system/torngat-apparmor.service.d/50-dev-test.conf"
+  build_heredoc '$aa_dev' >"$usr/lib/torngat/apparmor-dev"
+  build_heredoc '$aa_probe' >"$usr/lib/torngat/apparmor-dev.d/torngat-agent-probe"
 }
 usr_check() { # WANT LABEL MODE
   local got=fail
@@ -524,6 +535,45 @@ usr_tree; sed -i 's/^\[Unit\]$/&\n  AssertPathExists=\/run/' "$usr/lib/systemd/s
 usr_check fail 'usr check, an Assert line in the root device'"'"'s unit: refused' release
 usr_tree; mkdir "$usr/lib/torngat/apparmor.d"; echo 'profile torngat-agent {}' >"$usr/lib/torngat/apparmor.d/torngat-agent"
 usr_check fail 'usr check, the agent'"'"'s profile in the base: refused' release
+# The second step of S1-9b: the loader is wanted by multi-user.target on every node; neither unit
+# has a drop-in but the dev switch's (in a --dev image only, exactly its two lines); the AppArmor
+# test switch and the probe profile in a --dev image only.
+wants=lib/systemd/system/multi-user.target.wants/torngat-apparmor.service
+usr_tree; rm "$usr/$wants"
+usr_check fail 'usr check, the loader not wanted by multi-user.target: refused' release
+usr_tree; ln -sf ../torngat-boot-check.service "$usr/$wants"
+usr_check fail 'usr check, the loader'"'"'s wants link to another unit: refused' release
+usr_tree; dev_dropin
+ok 'usr check, the AppArmor dev pieces found in build.sh' eval 'grep -qx "ExecStartPost=/usr/lib/torngat/apparmor-dev" "$usr/lib/systemd/system/torngat-apparmor.service.d/50-dev-test.conf" &&
+  grep -qF torngat.test.apparmor=complain "$usr/lib/torngat/apparmor-dev" && grep -q "^profile torngat-agent-probe {" "$usr/lib/torngat/apparmor-dev.d/torngat-agent-probe"'
+usr_tree; dev_dropin; rm "$usr/lib/torngat/apparmor-dev.d/torngat-agent-probe"
+usr_check fail 'usr check, dev, no probe profile: refused' dev
+usr_tree; dev_dropin; rm "$usr/lib/torngat/apparmor-dev"
+usr_check fail 'usr check, dev, no AppArmor test switch: refused' dev
+usr_tree; dev_dropin; rm -r "$usr/lib/systemd/system/torngat-apparmor.service.d"
+usr_check fail 'usr check, dev, no drop-in of the loader: refused' dev
+usr_tree; dev_dropin; echo '[Service]' >"$usr/lib/systemd/system/torngat-apparmor.service.d/60-other.conf"
+usr_check fail 'usr check, dev, a second drop-in of the loader: refused' dev
+usr_tree; dev_dropin; sed -i 's/^\[Service\]$/[Unit]\nConditionPathExists=\/x\n&/' "$usr/lib/systemd/system/torngat-apparmor.service.d/50-dev-test.conf"
+usr_check fail 'usr check, dev, a Condition line in the loader'"'"'s drop-in: refused' dev
+usr_tree; dev_dropin; echo 'ExecStart=/bin/true' >>"$usr/lib/systemd/system/torngat-apparmor.service.d/50-dev-test.conf"
+usr_check fail 'usr check, dev, a third line in the loader'"'"'s drop-in: refused' dev
+usr_tree; dev_dropin; mkdir "$usr/lib/systemd/system/torngat-apparmor-root.service.d"
+usr_check fail 'usr check, dev, a drop-in of the root device'"'"'s unit: refused' dev
+for where in lib/systemd/system lib/torngat/root/etc/systemd/system; do
+  for u in torngat-apparmor.service torngat-apparmor-root.service; do
+    usr_tree; mkdir -p "$usr/$where/$u.d"; echo '[Unit]' >"$usr/$where/$u.d/10-x.conf"
+    usr_check fail "usr check, release, a drop-in of $u in /usr/$where: refused" release
+  done
+done
+usr_tree; mkdir -p "$usr/lib/torngat/apparmor-dev.d"; echo 'profile torngat-agent-probe {}' >"$usr/lib/torngat/apparmor-dev.d/torngat-agent-probe"
+usr_check fail 'usr check, release, the probe profile: refused' release
+usr_tree; echo 'profile x {}' >"$usr/share/torngat-agent-probe"
+usr_check fail 'usr check, release, a file named torngat-agent-probe anywhere: refused' release
+usr_tree; printf 'binary\0data torngat.test.apparmor=complain\0' >"$usr/share/other"
+usr_check fail 'usr check, release, the AppArmor test switch in a file: refused' release
+usr_tree; dev_dropin
+usr_check fail 'usr check, release, every dev piece: refused' release
 rm -rf "$usr" "$initrd"
 
 # check-cmdline.sh on made-up command lines, the first one shaped like the image's own.
@@ -538,6 +588,10 @@ cmdline_check() { # WANT LABEL MODE CMDLINE
 cmdline_check pass 'command line, release, as built' release "$base"
 cmdline_check pass 'command line, dev, as built' dev "$base"
 cmdline_check fail 'command line, release, the boot check'"'"'s test switch: refused' release "$base torngat.test.boot-check=fail"
+# The AppArmor test switch (#144 step 1, S1-9b): a test word like the others, refused in a release
+# build by the generic rule (a guard: it passes before and after the change).
+cmdline_check fail 'command line, release, the AppArmor test switch: refused' release "$base torngat.test.apparmor=complain"
+cmdline_check pass 'command line, dev, the AppArmor test switch' dev "$base torngat.test.apparmor=complain"
 cmdline_check fail 'command line, release, another torngat.test. option, first: refused' release "torngat.test.trial=x $base"
 cmdline_check pass 'command line, dev, test switches' dev "$base torngat.test.trial=x torngat.test.boot-check=fail"
 cmdline_check fail 'command line, release, the stage'"'"'s test stop switch: refused' release "$base torngat.test.stage-stop"
@@ -607,6 +661,9 @@ lockdown_check() { # WANT LABEL CMDLINE (as the section has it: a NUL at the end
 }
 lockdown_check pass 'lockdown, confidentiality' "$base lockdown=confidentiality"
 lockdown_check pass 'lockdown, confidentiality, first' "lockdown=confidentiality $base"
+# The development images' AppArmor switch is not an AppArmor option of the kernel's (its name starts
+# with torngat.): a later widening of the LSM rule must not end it silently (a guard).
+lockdown_check pass 'lockdown, torngat.test.apparmor=complain passes' "$base lockdown=confidentiality torngat.test.apparmor=complain"
 lockdown_check pass 'lockdown, the command line of mkosi.conf' \
   "$(sed -n 's/^KernelCommandLine=//p' image/mkosi.conf)"
 lockdown_check fail 'lockdown, none: refused' "$base"
@@ -931,23 +988,43 @@ report "" "$(stray "$tmp/install-extension" "$inst")" 'installer, every path it 
 cat >"$inst/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 x=$INST/usr/lib/extension-release.d/extension-release.torngat-platform p=$INST/usr/lib/torngat/apparmor.d
-case "$*" in
-  "reset-failed systemd-sysext.service") ;;
-  "restart systemd-sysext.service")
+# Unit names with or without .service: the script's own calls have it, the commands it prints for
+# the operator do not.
+case "${*%.service}" in
+  "reset-failed systemd-sysext") ;;
+  "restart systemd-sysext")
     rm -rf "$x" "$p"
     f=$INST/var/lib/extensions/torngat-platform.raw
     if [ -f "$f" ] && ! grep -qx merges=no "$f"; then
       v=$(sed -n 's/^version=//p' "$f")
       echo "SYSEXT_VERSION_ID=$v" >"$x"
-      mkdir "$p" && sed -n "s/^profiles=/$v /p" "$f" >"$p/torngat-agent"
+      mkdir "$p"
+      # PROFILES none: no profile file; empty: an empty one; link: a link to nothing (S1-9b).
+      case $(sed -n 's/^profiles=//p' "$f") in
+        none) ;;
+        empty) : >"$p/torngat-agent" ;;
+        link) ln -s nowhere "$p/torngat-agent" ;;
+        *) sed -n "s/^profiles=/$v /p" "$f" >"$p/torngat-agent" ;;
+      esac
       echo "merge $v" >>"$INST/calls"
     else
       echo "merge nothing" >>"$INST/calls"
     fi ;;
-  "reload-or-restart torngat-apparmor.service")
+  "reload-or-restart torngat-apparmor")
     echo "load $(cat "$p/torngat-agent" 2>&1)" >>"$INST/calls"
     [[ $(cat "$p/torngat-agent") == *' good' ]] ;;
-  "try-restart torngatd.service" | "try-restart torngat-controller.service") echo "restart ${2%.service}" >>"$INST/calls" ;;
+  # Q227 b: the agent masked for maintenance when $INST/var/masked exists (as systemctl says it).
+  "show -P LoadState torngatd") if [ -e "$INST/var/masked" ]; then echo masked; else echo loaded; fi ;;
+  "restart torngatd") if [ -e "$INST/var/masked" ]; then
+      echo "Failed to restart torngatd.service: Unit torngatd.service is masked." >&2
+      echo "restart refused: masked" >>"$INST/calls"
+      exit 1
+    fi
+    echo "restart torngatd" >>"$INST/calls" ;;
+  # Q221 a: the agent always restarted (logged as "restart"), the controller program if it runs; a
+  # try-restart of the agent is logged as such, and fails the cases below.
+  "try-restart torngat-controller") echo "restart ${2%.service}" >>"$INST/calls" ;;
+  "try-restart torngatd") echo "try-restart torngatd" >>"$INST/calls" ;;
   *) echo "unexpected: systemctl $*" >>"$INST/calls"; exit 2 ;;
 esac
 EOF
@@ -959,6 +1036,8 @@ ext() { # FILE VERSION PROFILES [merges=no]
 }
 in_place() { ext "$inst/var/lib/extensions/torngat-platform.raw" "$@"; }
 left_as_prev() { ext "$inst/var/lib/extensions/torngat-platform.prev" "$@"; }
+# The start of the printed load (Q179 a, Q227 b): the profiles, then the agent unless it is masked.
+printed_load='  systemctl reload-or-restart torngat-apparmor && if [ "$(systemctl show -P LoadState torngatd)" = masked ]; then '
 # installer WANT-EXIT WANT-CALLS LABEL SETUP...: SETUP (in a fresh tree) writes $inst/new and what is
 # in place, then the install of $inst/new; its exit status and the stand-in's log, one line a step.
 installer() {
@@ -990,14 +1069,16 @@ installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge 2026.1.0,load 2026.1.0 bad,r
   'installer, the previous profiles do not load again either: stops' \
   eval 'in_place 2026.1.0 bad; ext "$inst/new" 2026.2.0 bad'
 ok 'installer, the previous profiles do not load again either: the command to finish by hand' \
-  grep -q '^  systemctl reload-or-restart torngat-apparmor && systemctl try-restart torngatd' "$inst/err"
+  grep -qF -- "$printed_load" "$inst/err"
+ok 'installer, a stop on the profiles does not say the node may run without its extension' \
+  eval '! grep -q "may run without its platform extension" "$inst/err"'
 # The recovery of a run cut short: .prev put back and merged, its profiles do not load: it stops
 # there, before the install, with the command to finish by hand.
 installer 1 'merge 2026.1.0,load 2026.1.0 bad,restart torngatd,restart torngat-controller' \
   'installer, an install cut short, .prev put back whose profiles do not load: stops before the install' \
   eval 'left_as_prev 2026.1.0 bad; ext "$inst/new" 2026.2.0 good'
 ok 'installer, an install cut short, .prev put back whose profiles do not load: the command to finish by hand' \
-  eval 'grep -q "loading the AppArmor profiles of .* again failed" "$inst/err" && grep -q "^  systemctl reload-or-restart torngat-apparmor && systemctl try-restart torngatd" "$inst/err"'
+  eval 'grep -q "loading the AppArmor profiles of .* again failed" "$inst/err" && grep -qF -- "$printed_load" "$inst/err"'
 # No previous extension: the new one's profiles do not load, it is removed, nothing is merged and
 # no load is asked for nothing.
 installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge nothing,restart torngatd,restart torngat-controller' \
@@ -1005,6 +1086,91 @@ installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge nothing,restart torngatd,res
   ext "$inst/new" 2026.2.0 bad
 ok 'installer, the new profiles do not load and there was no previous extension: nothing in place, no .prev' \
   eval '[ -z "$(ls -A "$inst/var/lib/extensions" | grep -vx .torngat-install-extension.lock)" ]'
+# An extension without the agent's profiles is not installed on this base (#144 step 1, S1-9b, owner's
+# decision Q168 a): no profile file, an empty one, a link to nothing. No load is asked for it; the
+# previous extension is put back, merged and its profiles loaded.
+for kind in none empty link; do
+  installer 1 'merge 2026.2.0,merge 2026.1.0,load 2026.1.0 good,restart torngatd,restart torngat-controller' \
+    "installer, an extension without profiles ($kind) is not installed: the previous one put back and loaded, exit 1" \
+    eval "in_place 2026.1.0 good; ext \"\$inst/new\" 2026.2.0 $kind"
+  ok "installer, an extension without profiles ($kind): said so" grep -q 'or it has none' "$inst/err"
+done
+installer 1 'merge 2026.2.0,merge nothing,restart torngatd,restart torngat-controller' \
+  'installer, an extension without profiles and no previous one: removed, exit 1' \
+  ext "$inst/new" 2026.2.0 none
+# The rollback and the recovery accept a previous extension without profiles, one from before S1-9b,
+# with a warning (owner's decision Q172 a): no stop, its agent runs as it did.
+installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge 2026.1.0,restart torngatd,restart torngat-controller' \
+  'installer, the new profiles do not load and the previous extension has none: put back, exit 1' \
+  eval 'in_place 2026.1.0 none; ext "$inst/new" 2026.2.0 bad'
+ok 'installer, the previous extension has no profiles: the warning, nothing to finish by hand' \
+  eval 'grep -q "has no AppArmor profiles for the agent" "$inst/err" && ! grep -q "To finish by hand" "$inst/err"'
+installer 0 'merge 2026.1.0,merge 2026.2.0,load 2026.2.0 good,restart torngatd,restart torngat-controller' \
+  'installer, an install cut short whose .prev has no profiles: put back with the warning, then installed' \
+  eval 'left_as_prev 2026.1.0 none; ext "$inst/new" 2026.2.0 good'
+ok 'installer, an install cut short whose .prev has no profiles: the warning' \
+  grep -q 'has no AppArmor profiles for the agent' "$inst/err"
+installer 0 'merge 2026.2.0,load 2026.2.0 good,restart torngatd,restart torngat-controller' \
+  'installer, the first extension with profiles over one without: installed' \
+  eval 'in_place 2026.1.0 none; ext "$inst/new" 2026.2.0 good'
+# The agent masked for maintenance (owner's decision Q227 b): the install completes, the agent is not
+# restarted and the installer says so, the controller program's try-restart still asked; the same
+# after a refusal.
+installer 0 'merge 2026.2.0,load 2026.2.0 good,restart torngat-controller' \
+  'installer, the agent masked: installed, not restarted, exit 0' \
+  eval 'touch "$inst/var/masked"; in_place 2026.1.0 good; ext "$inst/new" 2026.2.0 good'
+ok 'installer, the agent masked: said so, with how it starts' \
+  eval 'grep -q "torngatd is masked for maintenance: not restarted" "$inst/err" && grep -qF "systemctl unmask --runtime torngatd" "$inst/err" && ! grep -q "is masked\.$" "$inst/err"'
+installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge 2026.1.0,load 2026.1.0 good,restart torngat-controller' \
+  'installer, the agent masked, the new profiles do not load: the previous one back, not restarted, exit 1' \
+  eval 'touch "$inst/var/masked"; in_place 2026.1.0 good; ext "$inst/new" 2026.2.0 bad'
+ok 'installer, the agent masked after a refusal: said so' grep -q 'torngatd is masked for maintenance' "$inst/err"
+installer 0 'merge 2026.2.0,load 2026.2.0 good,restart torngatd,restart torngat-controller' \
+  'installer, the agent not masked: no mask message' \
+  eval 'in_place 2026.1.0 good; ext "$inst/new" 2026.2.0 good'
+ok 'installer, the agent not masked: no mask message' eval '! grep -q "masked" "$inst/err"'
+# The commands printed for a merge by hand (owner's decision Q179 a) load the profiles before the
+# agent's restart, go on when the merged extension has none, and stop when they do not load. Run
+# here as printed, with the stand-ins, after the files a stop left.
+installer 1 '' 'installer, a .prev beside another file in place: stops with the commands to choose' \
+  eval 'in_place 2026.1.0 good; left_as_prev 2026.0.9 good; ext "$inst/new" 2026.2.0 good'
+hand_merge=$(grep -o 'systemctl reset-failed systemd-sysext.*' "$inst/err" | head -1)
+ok 'installer, the printed merge found' test -n "$hand_merge"
+merged_by_hand() { # PROFILES [masked]: the calls of the printed merge, with PROFILES in place
+  rm -rf "$inst/usr/lib/extension-release.d" "$inst/usr/lib/torngat/apparmor.d" "$inst/calls" "$inst/var/masked"
+  mkdir -p "$inst/usr/lib/extension-release.d"
+  touch "$inst/calls"
+  [ -z "${2:-}" ] || touch "$inst/var/masked"
+  in_place 2026.1.0 "$1"
+  INST=$inst PATH=$inst/bin:$PATH sh -c "$hand_merge" >"$inst/hand.out" 2>&1 || echo "failed" >>"$inst/calls"
+  paste -sd, "$inst/calls"
+}
+report 'merge 2026.1.0,load 2026.1.0 good,restart torngatd,restart torngat-controller' "$(merged_by_hand good)" \
+  'installer, the printed merge, profiles that load: loaded, then the restarts'
+for kind in none link; do
+  report 'merge 2026.1.0,restart torngatd,restart torngat-controller' "$(merged_by_hand $kind)" \
+    "installer, the printed merge, an extension without profiles ($kind): no load, the restarts"
+done
+report 'merge 2026.1.0,load 2026.1.0 bad,failed' "$(merged_by_hand bad)" \
+  'installer, the printed merge, profiles that do not load: stops before the restarts'
+# Q227 b: the printed merge with the agent masked: no failure, the agent left masked, said so.
+report 'merge 2026.1.0,load 2026.1.0 good,restart torngat-controller' "$(merged_by_hand good masked)" \
+  'installer, the printed merge, the agent masked: loaded, the agent not restarted, no failure'
+ok 'installer, the printed merge, the agent masked: said so' grep -q 'torngatd is masked for maintenance' "$inst/hand.out"
+# And the printed load (a stop on the profiles), run as printed with the agent masked.
+installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge 2026.1.0,load 2026.1.0 bad,restart torngatd,restart torngat-controller' \
+  'installer, the previous profiles do not load again either (for the printed load)' \
+  eval 'in_place 2026.1.0 bad; ext "$inst/new" 2026.2.0 bad'
+hand_load=$(grep -o '^  systemctl reload-or-restart torngat-apparmor.*' "$inst/err" | head -1)
+ok 'installer, the printed load found' test -n "$hand_load"
+in_place 2026.1.0 good
+INST=$inst PATH=$inst/bin:$PATH systemctl restart systemd-sysext # merged, as the stop leaves it
+: >"$inst/calls"; touch "$inst/var/masked"
+INST=$inst PATH=$inst/bin:$PATH sh -c "$hand_load" >"$inst/hand.out" 2>&1 || echo "failed" >>"$inst/calls"
+report 'load 2026.1.0 good,restart torngat-controller' "$(paste -sd, "$inst/calls")" \
+  'installer, the printed load, the agent masked: loaded, the agent not restarted, no failure'
+ok 'installer, the printed load, the agent masked: said so' grep -q 'torngatd is masked for maintenance' "$inst/hand.out"
+rm -f "$inst/var/masked"
 
 # apparmor-root (#144 step 1, S1-9b, owner's decision Q73 a): the rule that denies the agent the
 # root's device, from the device of / (a stand-in mountpoint), with /sys/dev/block and its output
@@ -1081,6 +1247,51 @@ loader() { # WANT-EXIT WANT-CALLS LABEL FAIL_AT
 loader 0 "$parse --skip-kernel-load $profiles|$parse --replace $profiles" 'loader, compiles, then loads' 0
 loader 3 "$parse --skip-kernel-load $profiles" 'loader, the compile fails: nothing loaded, its status' 1
 loader 4 "$parse --skip-kernel-load $profiles|$parse --replace $profiles" 'loader, the load fails: its status' 2
+
+# The agent's profiles parse and compile as the loader compiles them (#144 step 1, S1-9b, owner's
+# decision Q145 a): image/sysext/check-profiles.sh, which the extension's build runs, with the
+# loader's first step and a stand-in for the root device's rule. Needs apparmor_parser: without it
+# the cases are skipped, said on a NOTE line (CI's runner has it).
+profiles_check() { # WANT LABEL DIR
+  local got=fail
+  ! image/sysext/check-profiles.sh "$3" >/dev/null 2>&1 || got=pass
+  report "$1" "$got" "$2"
+}
+if command -v apparmor_parser >/dev/null; then
+  shipped=image/sysext/tree/usr/lib/torngat/apparmor.d
+  profiles_check pass 'profile, the shipped profiles parse' "$shipped"
+  ok 'profile, the shipped profiles are there (the cases below change a copy)' test -f "$shipped/torngat-agent"
+fi
+if command -v apparmor_parser >/dev/null && [ -f "$shipped/torngat-agent" ]; then
+  pd=$tmp/profiles
+  rm -rf "$pd"; cp -a "$shipped" "$pd"; printf 'not a rule\n' >>"$pd/rules/nft"
+  profiles_check fail 'profile, a rule that does not parse: refused' "$pd"
+  rm -rf "$pd"; cp -a "$shipped" "$pd"; sed -i 's|include <rules/ip>|include "rules/ip"|' "$pd/torngat-agent"
+  profiles_check fail 'profile, a quoted relative include (it does not load under the loader): refused' "$pd"
+  rm -rf "$pd"; cp -a "$shipped" "$pd"; sed -i 's|^\( *\)include "/run/torngat-apparmor/root-device"|\1include if exists "/run/torngat-apparmor/root-device"|' "$pd/torngat-agent"
+  profiles_check fail 'profile, the root device'"'"'s rule included only if it exists: refused' "$pd"
+  rm -rf "$pd"; cp -a "$shipped" "$pd"; rm "$pd/rules/zfs"
+  profiles_check fail 'profile, a rule file missing: refused' "$pd"
+  # Q222 a: profiles without one of the denials of the password hashes (with their backups), the
+  # old passwords or the SSH host keys are refused, and so is the narrower rule of before.
+  for want in 'deny /etc/{shadow,gshadow}* rwklmx,' 'deny /etc/nshadow rwklmx,' \
+    'deny /etc/security/opasswd* rwklmx,' 'deny /etc/ssh/ssh_host_* rwklmx,'; do
+    ok "profile, rules/base has: $want" grep -qxF -- "$want" "$shipped/rules/base"
+    rm -rf "$pd"; cp -a "$shipped" "$pd"; grep -vxF -- "$want" "$shipped/rules/base" >"$pd/rules/base"
+    profiles_check fail "profile, without: $want: refused" "$pd"
+  done
+  rm -rf "$pd"; cp -a "$shipped" "$pd"
+  sed -i 's|^deny /etc/{shadow,gshadow}\* rwklmx,$|deny /etc/{shadow,gshadow}{,-} rwklmx,|' "$pd/rules/base"
+  profiles_check fail 'profile, the password hashes denied without their backups: refused' "$pd"
+  # No include of the root device's rule at all: refused with its own message (not a silent stop).
+  rm -rf "$pd"; cp -a "$shipped" "$pd"; sed -i '/root-device/d' "$pd/torngat-agent"
+  said=$(image/sysext/check-profiles.sh "$pd" 2>&1 >/dev/null || true)
+  case $said in *"the root device's rule must be included as"*"(found: nothing)"*) said=refused-saying-why ;; esac
+  report refused-saying-why "$said" 'profile, no include of the root device'"'"'s rule: refused, saying why'
+  rm -rf "$pd"
+fi
+command -v apparmor_parser >/dev/null ||
+  echo "NOTE  profile, ...: no apparmor_parser on this machine, the parse cases are skipped"
 
 # image/tools/check-initrd, which build.sh runs on the initrd of each UKI: initrds made here as mkosi
 # makes them (a zstd-compressed cpio archive), with the masks image/initrd/mkosi.extra ships.
