@@ -2247,6 +2247,40 @@ fn transact_is_called_only_where_allowed() {
     assert!(!uses("transaction", "transact") && !uses("transact_on_leader", "transact"));
 }
 
+/// The pin above holds only if a transaction entry is made nowhere else: one written straight
+/// into the log (`raft().client_write(Command::Transaction(t))`) would pass neither it nor
+/// `Transaction::check`. So the files that name the entry's variant or make a transaction are
+/// pinned too: the store, its tests, the peer transport's append check and its tests. (A struct
+/// literal or a decoded entry is not caught by a name: those are for tests and the decoders.)
+#[test]
+fn a_transaction_entry_is_made_only_where_allowed() {
+    let allowed = |f: &str| {
+        f.starts_with("crates/store/src/")
+            || f.starts_with("crates/store/tests/")
+            || f == "crates/peer/src/append.rs"
+            || f.starts_with("crates/peer/src/tests/")
+    };
+    for ident in ["Command::Transaction", "Transaction::new"] {
+        let found = files_using(ident);
+        let outside: Vec<_> = found.iter().filter(|f| !allowed(f)).collect();
+        assert!(
+            outside.is_empty(),
+            "{ident} named where the design does not allow it: {outside:?}"
+        );
+        // The scan finds the store's own uses.
+        assert!(
+            found.iter().any(|f| f.starts_with("crates/store/src/")),
+            "{ident}: {found:?}"
+        );
+    }
+    assert!(uses(
+        "s.raft().client_write(Command::Transaction(t))",
+        "Command::Transaction"
+    ));
+    assert!(uses("types::Transaction::new(c, o)", "Transaction::new"));
+    assert!(!uses("Command::TransactionX", "Command::Transaction"));
+}
+
 /// Readers never see part of a transaction (#258): each view of the state (a local view, a
 /// linearizable read of several prefixes) holds every key a transaction wrote at its revision,
 /// or the state before it, while transactions are applied as fast as they come.

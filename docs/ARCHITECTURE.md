@@ -469,10 +469,11 @@ of the model from day one.
   that is not removed, and a removed record is kept for good, unchanged; the records are written
   by single-key compare-and-swap writes (by choice: the store's transactions are not used here),
   and the crate's documentation says how these hold under concurrent writers. For removing a
-  role, two more versioned values are defined: a cleared mark per member record that ended, written once (`platform/raft/cleared/<id>`, how
-  and when the cluster stopped waiting for its node, and for an administrator's act the
-  fingerprint of the administrator's key; `crates/members/src/cleared.rs`), and a removal record
-  per node for `compute`, the one role without a member record
+  role, two more versioned values are defined: a cleared mark per member record that ended,
+  written once (`platform/raft/cleared/<id>`, how and when the cluster stopped waiting for its
+  node, and for an administrator's act the fingerprint of the administrator's key;
+  `crates/members/src/cleared.rs`), and a removal record per node for `compute`, the one role
+  without a member record
   (`platform/roleremovals/<node>/compute`, its number, changed by compare-and-swap;
   `crates/members/src/removal.rs`, with the time limits and the state of a removal computed from
   them; nothing writes it yet). The leader writes the cleared marks (role removal, RR-3): each

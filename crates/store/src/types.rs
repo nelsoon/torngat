@@ -27,7 +27,7 @@ pub enum Precondition {
 /// Stored in the log and sent between members as MessagePack with named fields; the variant name
 /// is the only tag of `Put` and `Delete`, whose encoding is pinned by known answers. A
 /// [`Transaction`] carries its own format version.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Put {
         key: Key,
@@ -40,6 +40,30 @@ pub enum Command {
     },
     /// Several keys written all together or not at all, under conditions ([`Transaction`]).
     Transaction(Transaction),
+}
+
+/// Shows keys, preconditions and the size of a value, never the value: it may be secret.
+impl fmt::Debug for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Command::Put {
+                key,
+                value,
+                precondition,
+            } => f
+                .debug_struct("Put")
+                .field("key", key)
+                .field("value_len", &value.len())
+                .field("precondition", precondition)
+                .finish(),
+            Command::Delete { key, precondition } => f
+                .debug_struct("Delete")
+                .field("key", key)
+                .field("precondition", precondition)
+                .finish(),
+            Command::Transaction(t) => f.debug_tuple("Transaction").field(t).finish(),
+        }
+    }
 }
 
 impl fmt::Display for Command {
@@ -67,9 +91,9 @@ pub const MAX_CONDITIONS: usize = 16;
 /// Most operations in one [`Transaction`] (Q211 b); part of version 1, as [`MAX_CONDITIONS`].
 pub const MAX_OPERATIONS: usize = 16;
 /// Most bytes of keys (of both lists) and values together in one [`Transaction`] (Q211 b); part
-/// of version 1, as [`MAX_CONDITIONS`]. With it a transaction entry is never larger in raw bytes than the
-/// largest `Put` entry ([`MAX_VALUE_LEN`] and a key), so the peer transport's message bound holds
-/// for it too. A value alone is then at most [`MAX_VALUE_LEN`].
+/// of version 1, as [`MAX_CONDITIONS`]. With it a transaction entry is never larger in raw bytes
+/// than the largest `Put` entry ([`MAX_VALUE_LEN`] and a key), so the peer transport's message
+/// bound holds for it too. A value alone is then at most [`MAX_VALUE_LEN`].
 pub const MAX_TRANSACTION_BYTES: usize = 1024 * 1024;
 
 /// Marks the decoding error of a transaction whose list is over its limit.
@@ -331,10 +355,20 @@ pub struct FailedCondition {
 }
 
 /// A stored value and the revision of the write that stored it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Versioned {
     pub revision: u64,
     pub value: Vec<u8>,
+}
+
+/// Shows the revision and the size of the value, never the value: it may be secret.
+impl fmt::Debug for Versioned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Versioned")
+            .field("revision", &self.revision)
+            .field("value_len", &self.value.len())
+            .finish()
+    }
 }
 
 /// Raft node address (filled in when the network layer exists).
@@ -672,6 +706,22 @@ mod tests {
             }],
         );
         let cmd = Command::Transaction(t.clone());
+        let single = Command::Put {
+            key: key("a"),
+            value: b"hunter2-secret".to_vec(),
+            precondition: Precondition::None,
+        };
+        // Neither as text nor as the numbers a derived `Debug` shows a byte vector as, on one line
+        // or one per line (`{:#?}`): whitespace is left out of both sides.
+        let no_value = |shown: &str| {
+            assert!(!shown.contains("hunter2"), "{shown}");
+            let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+            let as_numbers = format!("{:?}", &b"hunter2"[..]);
+            assert!(
+                !squeeze(shown).contains(&squeeze(as_numbers.trim_matches(['[', ']']))),
+                "{shown}"
+            );
+        };
         // A change as a watch gives it, and a watch holding the rest of a group back.
         let event = crate::sm::Event {
             key: key("a"),
@@ -695,15 +745,21 @@ mod tests {
             format!("{event:#?}"),
             format!("{watch:?}"),
             format!("{watch:#?}"),
+            format!("{single}"),
+            format!("{single:?}"),
+            format!("{single:#?}"),
         ] {
-            assert!(!shown.contains("hunter2"), "{shown}");
-            // Nor as the numbers a derived `Debug` shows a byte vector as.
-            let as_numbers = format!("{:?}", &b"hunter2"[..]);
-            assert!(
-                !shown.contains(as_numbers.trim_matches(['[', ']'])),
-                "{shown}"
-            );
+            no_value(&shown);
             assert!(shown.contains("compute/orgs/a"), "{shown}");
+        }
+        // A stored value and its revision, as reads return it.
+        let stored = Versioned {
+            revision: 4,
+            value: b"hunter2-secret".to_vec(),
+        };
+        for shown in [format!("{stored:?}"), format!("{stored:#?}")] {
+            no_value(&shown);
+            assert!(shown.contains("14"), "the length is shown: {shown}");
         }
         assert_eq!(
             t.to_string(),

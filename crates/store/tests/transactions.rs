@@ -69,8 +69,9 @@ async fn get(s: &Store, name: &str) -> Option<(u64, Vec<u8>)> {
         .map(|v| (v.revision, v.value))
 }
 
-/// Every key under the test prefix on `s`'s own state, with revisions and values (a dump for
-/// tests: the local reads of the production API are pinned to the files their design allows).
+/// Every key under the test prefix on `s`'s own state, with revisions and values. Read with
+/// `local_dump`, for tests, so that the list of files allowed to call the production local view
+/// stays at its four (a source check pins it; this comment does not name that call).
 fn local_rows(s: &Store) -> Vec<(String, u64, Vec<u8>)> {
     s.local_dump()
         .unwrap()
@@ -611,9 +612,11 @@ async fn transact_answers_closed_after_shutdown() {
     assert!(matches!(r, Err(StoreError::Closed)), "{r:?}");
 }
 
-/// A log of `put` and `delete` entries only (as every release before transactions wrote it:
-/// their encoding is pinned by known answers) is read back and applied again as before: the state
-/// machine is thrown away, and the log alone rebuilds the same state.
+/// A log of `put` and `delete` entries only (as every release before transactions wrote it) is
+/// read back and applied again as before: the state machine is thrown away, and the log alone
+/// rebuilds the same state. The log here is written by this release: that an older release's log
+/// reads the same rests also on the known answers of its entries (`put_entry_known_answer`,
+/// `delete_entry_known_answer` in `src/types.rs`), which pin the bytes those releases wrote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_log_of_puts_and_deletes_applies_as_before() {
     let dir = TempDir::new().unwrap();

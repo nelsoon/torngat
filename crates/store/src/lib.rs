@@ -816,9 +816,10 @@ impl Store {
     ///
     /// [`StoreError::Unavailable`], `Closed`, `Raft` and `Io` are unknown outcomes, and for a
     /// transaction "unknown" means all of it or none of it. The store keeps no memory of requests:
-    /// sending one again is safe only when one of its conditions is made false by its own
-    /// operations (the revision of a key it writes or deletes, or `Absent` of a key it puts), so
-    /// that a second attempt after a first that committed fails and writes nothing. One without
+    /// sending one again is safe when one of its conditions is made false by its own operations,
+    /// for example the revision of a key it writes or deletes, `Absent` of a key it puts or
+    /// `Exists` of a key it deletes, so that a second attempt after a first that committed fails
+    /// and writes nothing. One without
     /// such a condition, applied twice, gives the same state at a new revision and two groups of
     /// changes.
     ///
