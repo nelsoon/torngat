@@ -117,6 +117,51 @@ impl BootSettings {
     }
 }
 
+/// Where nodes take their `Sync` stream (#144 7d), as stored at `platform/settings/nodestreams`:
+/// `{"version":1,"streams":"leader"}` or `"voters"`. Absent, `leader`. A value of another
+/// version or shape is refused ([`NodeStreams::decode`]), never read as something else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeStreams {
+    /// [`NodeStreams::VERSION`].
+    pub version: u32,
+    pub streams: StreamsFrom,
+}
+
+/// Which controllers serve nodes their `Sync` stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamsFrom {
+    /// The leader only, as before 7d.
+    #[default]
+    Leader,
+    /// Also a voting controller that does not lead, while it is current.
+    Voters,
+}
+
+impl NodeStreams {
+    /// The only format version.
+    pub const VERSION: u32 = 1;
+
+    /// The setting `streams`, in this version.
+    pub fn new(streams: StreamsFrom) -> Self {
+        Self {
+            version: Self::VERSION,
+            streams,
+        }
+    }
+
+    /// A stored value: only of this version and shape.
+    pub fn decode(value: &[u8]) -> Result<Self, String> {
+        let s: Self = serde_json::from_slice(value).map_err(|e| format!("{:?}", e.classify()))?;
+        if s.version == Self::VERSION {
+            Ok(s)
+        } else {
+            Err(format!("version {} is not {}", s.version, Self::VERSION))
+        }
+    }
+}
+
 /// 64 lowercase hex digits.
 pub fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -171,6 +216,42 @@ impl ImageSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #144 7d: the stored form of `platform/settings/nodestreams`, both values pinned (known
+    /// answer, only ever added to); another version, another value, a missing or an unknown field
+    /// is refused, never read as something else.
+    #[test]
+    fn node_streams_known_answer() {
+        for (bytes, streams) in [
+            (r#"{"version":1,"streams":"leader"}"#, StreamsFrom::Leader),
+            (r#"{"version":1,"streams":"voters"}"#, StreamsFrom::Voters),
+        ] {
+            assert_eq!(
+                NodeStreams::decode(bytes.as_bytes()),
+                Ok(NodeStreams::new(streams))
+            );
+            assert_eq!(
+                serde_json::to_string(&NodeStreams::new(streams))
+                    .ok()
+                    .as_deref(),
+                Some(bytes)
+            );
+        }
+        assert_eq!(StreamsFrom::default(), StreamsFrom::Leader);
+        for bad in [
+            r#"{"version":2,"streams":"voters"}"#,
+            r#"{"version":0,"streams":"leader"}"#,
+            r#"{"version":1,"streams":"all"}"#,
+            r#"{"version":1,"streams":"Voters"}"#,
+            r#"{"version":1}"#,
+            r#"{"streams":"voters"}"#,
+            r#"{"version":1,"streams":"voters","zone":"a"}"#,
+            r#""voters""#,
+            "",
+        ] {
+            assert!(NodeStreams::decode(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn boot_settings_take_bounded_sha256_lists() {

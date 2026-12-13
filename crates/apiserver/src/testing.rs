@@ -233,6 +233,28 @@ pub fn reads_in_process(
         me: Store,
         all: BTreeMap<torngat_store::NodeId, Store>,
     }
+    impl InProcess {
+        /// One read behind a read index, and the log index it waited for.
+        async fn read(
+            &self,
+            deadline: tokio::time::Instant,
+        ) -> Result<(torngat_store::Linearized, u64), torngat_members::leader::ReadIndexError>
+        {
+            let id = self.me.known_leader().ok_or("no leader known")?;
+            // As the peer transport: the leader reads its own index, with no hop.
+            let index = if id == self.me.id() {
+                self.me.read_index().await?
+            } else {
+                let leader = self.all.get(&id).ok_or("no leader known")?;
+                self.net
+                    .call(self.me.id(), id, leader.read_index())
+                    .await
+                    .map_err(|e| e.to_string())??
+            };
+            let at = index.index();
+            Ok((self.me.linearized(index, deadline).await?, at))
+        }
+    }
     impl torngat_members::leader::ReadIndexed for InProcess {
         fn apply_read_index(
             &self,
@@ -240,26 +262,20 @@ pub fn reads_in_process(
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<
-                        Output = Result<(), torngat_members::leader::ReadIndexError>,
+                        Output = Result<u64, torngat_members::leader::ReadIndexError>,
                     > + Send
                     + '_,
             >,
         > {
-            Box::pin(async move {
-                let id = self.me.known_leader().ok_or("no leader known")?;
-                // As the peer transport: the leader reads its own index, with no hop.
-                let index = if id == self.me.id() {
-                    self.me.read_index().await?
-                } else {
-                    let leader = self.all.get(&id).ok_or("no leader known")?;
-                    self.net
-                        .call(self.me.id(), id, leader.read_index())
-                        .await
-                        .map_err(|e| e.to_string())??
-                };
-                self.me.linearized(index, deadline).await.map(drop)?;
-                Ok(())
-            })
+            Box::pin(async move { Ok(self.read(deadline).await?.1) })
+        }
+
+        fn read_prefixes(
+            &self,
+            prefixes: Vec<torngat_store::Prefix>,
+            deadline: tokio::time::Instant,
+        ) -> torngat_members::leader::Answer<'_, torngat_members::leader::Read> {
+            Box::pin(async move { Ok(self.read(deadline).await?.0.read_prefixes(&prefixes)?) })
         }
     }
     Arc::new(InProcess { net, me, all })

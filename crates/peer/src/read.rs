@@ -84,6 +84,15 @@ impl ReadIndexClient {
     /// One read of this replica that holds every write acknowledged before this call, by
     /// `deadline`.
     pub async fn read(&self, deadline: tokio::time::Instant) -> Result<Linearized, ReadError> {
+        self.read_at(deadline).await.map(|(read, _)| read)
+    }
+
+    /// [`ReadIndexClient::read`], with the log index of the read index it waited for: a plain
+    /// number, which says how far this replica had applied; the index itself stays here.
+    async fn read_at(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(Linearized, u64), ReadError> {
         let (leader, voter) = {
             let m = self.store.raft().metrics();
             let m = m.borrow_watched();
@@ -95,17 +104,18 @@ impl ReadIndexClient {
                 .any(|v| v == leader);
             (leader, voter)
         };
-        if leader == self.store.id() {
-            let index = self.store.read_index().await?;
-            return Ok(self.store.linearized(index, deadline).await?);
-        }
-        if !voter {
-            return Err(ReadError::NotVoter(leader));
-        }
-        let nonce = torngat_pki::random::<NONCE_LEN>().map_err(|_| ReadError::Random)?;
-        let (sent, reply) = self.ask(leader, &nonce, deadline).await?;
-        let index = self.dialer.accept_read_index(leader, sent, &nonce, reply)?;
-        Ok(self.store.linearized(index, deadline).await?)
+        let index = if leader == self.store.id() {
+            self.store.read_index().await?
+        } else {
+            if !voter {
+                return Err(ReadError::NotVoter(leader));
+            }
+            let nonce = torngat_pki::random::<NONCE_LEN>().map_err(|_| ReadError::Random)?;
+            let (sent, reply) = self.ask(leader, &nonce, deadline).await?;
+            self.dialer.accept_read_index(leader, sent, &nonce, reply)?
+        };
+        let at = index.index();
+        Ok((self.store.linearized(index, deadline).await?, at))
     }
 
     /// Whether `voter` refuses this replica's member as removed, by `deadline` (Q10-2 a′, the
@@ -184,19 +194,34 @@ impl ReadIndexClient {
 }
 
 /// The follower half of `Current` (`torngat_members::leader::follow_leader`): one read index of
-/// the leader, under this module's rules, applied on this replica; the read it gives is not made.
+/// the leader, under this module's rules, applied on this replica; the read it gives is not made,
+/// and only the log index it waited for is answered. Also one read of prefixes behind one read
+/// index of its own (the node index of a member that does not lead, 7d).
 impl torngat_members::leader::ReadIndexed for ReadIndexClient {
     fn apply_read_index(
         &self,
         deadline: tokio::time::Instant,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = Result<(), torngat_members::leader::ReadIndexError>>
+            dyn std::future::Future<Output = Result<u64, torngat_members::leader::ReadIndexError>>
                 + Send
                 + '_,
         >,
     > {
-        Box::pin(async move { self.read(deadline).await.map(drop).map_err(Into::into) })
+        Box::pin(async move {
+            self.read_at(deadline)
+                .await
+                .map(|(_, index)| index)
+                .map_err(Into::into)
+        })
+    }
+
+    fn read_prefixes(
+        &self,
+        prefixes: Vec<torngat_store::Prefix>,
+        deadline: tokio::time::Instant,
+    ) -> torngat_members::leader::Answer<'_, torngat_members::leader::Read> {
+        Box::pin(async move { Ok(self.read(deadline).await?.read_prefixes(&prefixes)?) })
     }
 }
 

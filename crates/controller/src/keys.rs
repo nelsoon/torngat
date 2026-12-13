@@ -67,6 +67,11 @@ pub fn image_settings() -> Result<Key, KeyError> {
     Key::new("platform", ["settings", "images"])
 }
 
+/// Where nodes take their `Sync` stream ([`torngat_api::settings::NodeStreams`], #144 7d).
+pub fn node_streams() -> Result<Key, KeyError> {
+    Key::new("platform", ["settings", "nodestreams"])
+}
+
 pub fn storage_pool(name: &Name) -> Result<Key, KeyError> {
     Key::new("platform", ["storagepools", name.as_str()])
 }

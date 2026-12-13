@@ -135,9 +135,28 @@ impl Prefix {
     }
 }
 
+/// A key is the prefix of itself (and of nothing else: whole segments only).
+impl From<&Key> for Prefix {
+    fn from(k: &Key) -> Self {
+        Prefix(k.0.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key's own prefix matches it and what lies below it, whole segments only.
+    #[test]
+    fn a_key_is_its_own_prefix() -> Result<(), KeyError> {
+        let k = Key::new("platform", ["settings", "nodestreams"])?;
+        let p = Prefix::from(&k);
+        assert_eq!(p, Prefix::new("platform", ["settings", "nodestreams"])?);
+        assert!(k.has_prefix(&p));
+        let longer = Key::new("platform", ["settings", "nodestreamsx"])?;
+        assert!(!longer.has_prefix(&p));
+        Ok(())
+    }
 
     #[test]
     fn builds_and_validates() {

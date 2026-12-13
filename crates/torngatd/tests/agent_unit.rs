@@ -171,10 +171,9 @@ const UNIT_DIRS: [&str; 4] = [
 /// The service units the image ships, by name; links (masks, the `.wants` directories) left out.
 /// Drop-ins are not read: none may change the agent's unit (it has no `.d` directory).
 fn shipped_units() -> Vec<(String, String)> {
-    let image = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../image");
     let mut units = Vec::new();
     for dir in UNIT_DIRS {
-        for entry in std::fs::read_dir(image.join(dir)).unwrap() {
+        for entry in std::fs::read_dir(image_file(dir)).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().into_string().unwrap();
             assert!(
@@ -328,4 +327,157 @@ fn the_agent_s_socket_is_made_by_systemd_as_the_agent_made_it() {
     assert!(l.contains(
         &"ExecStartPre=+/usr/bin/install -d -m 2750 -o root -g torngat-meta /run/torngat-meta"
     ));
+}
+
+/// The base image's AppArmor pieces (#144 step 1, S1-9b): the loader of the agent's profiles, the
+/// unit that writes the root device's rule, their scripts.
+const APPARMOR_UNITS: [&str; 2] = ["torngat-apparmor.service", "torngat-apparmor-root.service"];
+const APPARMOR_SCRIPTS: [&str; 2] = ["apparmor-load", "apparmor-root"];
+/// The file the loader loads, and the directory its includes resolve under (the contract between
+/// the base image and the platform extension).
+const PROFILE_DIR: &str = "/usr/lib/torngat/apparmor.d";
+const PROFILE: &str = "/usr/lib/torngat/apparmor.d/torngat-agent";
+
+fn image_file(path: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../image")
+        .join(path)
+}
+
+/// The base unit or script `name` as the image ships it (`mkosi.extra/usr/lib/DIR/NAME`).
+fn base_file(dir: &str, name: &str) -> String {
+    let path = image_file(&format!("mkosi.extra/usr/lib/{dir}/{name}"));
+    std::fs::read_to_string(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+        .unwrap()
+}
+
+/// Every path under `dir`, links not followed.
+fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            walk(&path, out);
+        }
+        out.push(path);
+    }
+}
+
+/// Q70 a, the base's half: the loader, the root device's unit and their scripts come with the
+/// base image (they must be there before any extension is merged), never with the extension; no
+/// profile of the agent comes with the base (they belong to the extension, signed with the agent).
+#[test]
+fn the_profiles_ship_with_the_agent_and_their_loader_with_the_base() {
+    for unit in APPARMOR_UNITS {
+        assert!(
+            image_file(&format!("mkosi.extra/usr/lib/systemd/system/{unit}")).is_file(),
+            "{unit} in the base"
+        );
+        assert!(
+            !image_file(&format!("sysext/tree/usr/lib/systemd/system/{unit}")).exists(),
+            "{unit} in the extension"
+        );
+    }
+    for script in APPARMOR_SCRIPTS {
+        assert!(
+            image_file(&format!("mkosi.extra/usr/lib/torngat/{script}")).is_file(),
+            "{script} in the base"
+        );
+        assert!(
+            !image_file(&format!("sysext/tree/usr/lib/torngat/{script}")).exists(),
+            "{script} in the extension"
+        );
+    }
+    assert!(image_file("mkosi.extra/usr/lib/torngat/apparmor-parser.conf").is_file());
+    let mut paths = Vec::new();
+    walk(&image_file("mkosi.extra"), &mut paths);
+    for path in paths {
+        let in_profiles = path.components().any(|c| c.as_os_str() == "apparmor.d");
+        assert!(
+            !in_profiles && path.file_name().is_some_and(|n| n != "torngat-agent"),
+            "a profile in the base image: {}",
+            path.display()
+        );
+    }
+}
+
+/// The loader cannot be skipped and stops at the first error (Q73 a, Q142 a): a unit skipped by a
+/// condition satisfies `Requires=`, and an ignored failure (`-`) would let the agent start without
+/// its profile. It compiles every profile before it loads any (`--skip-kernel-load`, then
+/// `--replace`), reads no file of `/etc` (its own empty configuration, no cache) and resolves
+/// includes under the extension's directory only. Debian's own `apparmor.service`, which loads
+/// `/etc/apparmor.d`, is masked (Q77 a).
+#[test]
+fn the_loader_fails_closed() {
+    let loader = base_file("systemd/system", "torngat-apparmor.service");
+    let root = base_file("systemd/system", "torngat-apparmor-root.service");
+    for (name, unit) in [("loader", &loader), ("root device", &root)] {
+        for l in lines(unit) {
+            assert!(
+                !l.starts_with("Condition") && !l.starts_with("Assert"),
+                "{name}: {l}"
+            );
+        }
+        assert_eq!(values(unit, "Type"), ["oneshot"], "{name}");
+        assert_eq!(values(unit, "RemainAfterExit"), ["yes"], "{name}");
+    }
+    let script = "/usr/lib/torngat/apparmor-load";
+    assert_eq!(values(&loader, "ExecStart"), [script]);
+    assert_eq!(values(&loader, "ExecReload"), [script]);
+    assert_eq!(
+        values(&root, "ExecStart"),
+        ["/usr/lib/torngat/apparmor-root"]
+    );
+    let words = |unit: &str, key: &str| -> Vec<String> {
+        values(unit, key)
+            .iter()
+            .flat_map(|v| v.split_whitespace())
+            .map(String::from)
+            .collect()
+    };
+    assert!(words(&loader, "Requires").contains(&"torngat-apparmor-root.service".into()));
+    for after in ["torngat-apparmor-root.service", "systemd-sysext.service"] {
+        assert!(words(&loader, "After").contains(&after.into()), "{after}");
+    }
+    assert!(words(&loader, "Before").contains(&"torngatd.service".into()));
+    assert!(words(&root, "Before").contains(&"torngat-apparmor.service".into()));
+
+    let load = base_file("torngat", "apparmor-load");
+    assert!(lines(&load).contains(&"set -eu"));
+    let calls: Vec<Vec<&str>> = lines(&load)
+        .into_iter()
+        .filter(|l| l.starts_with("apparmor_parser "))
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for (call, (step, not)) in calls.iter().zip([
+        ("--skip-kernel-load", "--replace"),
+        ("--replace", "--skip-kernel-load"),
+    ]) {
+        let has = |pair: [&str; 2]| call.windows(2).any(|w| w == pair);
+        assert!(
+            has(["--config-file", "/usr/lib/torngat/apparmor-parser.conf"]),
+            "{call:?}"
+        );
+        assert!(has(["--base", PROFILE_DIR]), "{call:?}");
+        assert!(call.contains(&"--skip-cache"), "{call:?}");
+        assert!(call.contains(&step) && !call.contains(&not), "{call:?}");
+        assert_eq!(call.last(), Some(&PROFILE), "{call:?}");
+        assert!(
+            !call.iter().any(|w| w.contains("||") || w.contains('&')),
+            "{call:?}"
+        );
+    }
+    for dir in [
+        "mkosi.extra/usr/lib/systemd/system",
+        "mkosi.extra/etc/systemd/system",
+    ] {
+        let mask = std::fs::read_link(image_file(&format!("{dir}/apparmor.service")));
+        assert_eq!(
+            mask.ok().as_deref(),
+            Some(std::path::Path::new("/dev/null")),
+            "{dir}/apparmor.service is not a mask"
+        );
+    }
 }
