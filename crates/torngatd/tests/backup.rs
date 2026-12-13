@@ -158,9 +158,18 @@ fn run_as(data: &Path, key: &str) -> Running {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    // What it wrote: its standard error closes once it has stopped.
+    // What it wrote: its standard error closes once it has stopped, unless its controller
+    // program (a child that shares the pipe) outlives it; a second at most for the reader.
     common::stop(&mut r.child);
-    let said = String::from_utf8_lossy(&log.join().unwrap()).into_owned();
+    let wait = Instant::now() + Duration::from_secs(1);
+    while !log.is_finished() && Instant::now() < wait {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let said = if log.is_finished() {
+        String::from_utf8_lossy(&log.join().unwrap()).into_owned()
+    } else {
+        "(its standard error not closed yet)".to_owned()
+    };
     let api = &r.api;
     assert!(
         exited.is_some(),
