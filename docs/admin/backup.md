@@ -10,10 +10,14 @@ It does **not** have the data on volumes, nor any administrator's key: only thei
 - Store it away from the cluster, and not with the backups. **Whoever has both a backup and the code controls the
   cluster.**
 - Lost, or on a cluster that has none: stop `torngatd` (instances keep running) and make another. Earlier backups still need the old one. It is refused while `torngatd` runs.
+  Mask it first, so that nothing starts it while you work (an extension install restarts it), and unmask it before
+  you start it again; a reboot unmasks it too ([The two programs of a node](nodes.md#the-two-programs-of-a-node)):
 
   ```sh
+  systemctl mask --runtime torngatd
   systemctl stop torngatd torngat-controller
   torngatd new-recovery-code
+  systemctl unmask --runtime torngatd
   systemctl start torngatd
   ```
 
@@ -45,11 +49,13 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
    - a new machine: [install](install.md) a node up to sealing it, with the **address the other nodes know the
      controller by**, and the new disks or the old ones with the volumes; or
    - in place, a node of that cluster (a controller whose store is lost or wrong, a standby controller, or a plain
-     node): stop `torngatd` on it (`systemctl stop torngatd torngat-controller`). It keeps its name, its key and its volumes.
+     node): mask and stop `torngatd` on it (`systemctl mask --runtime torngatd`, then
+     `systemctl stop torngatd torngat-controller`). It keeps its name, its key and its volumes.
 3. Check the backup's date and cluster when asked, then go on:
 
    ```sh
    torngatd restore --backup torngat-backup --admin-key torngatk1-sha256:...
+   systemctl unmask --runtime torngatd
    systemctl start torngatd
    ```
 
@@ -154,8 +160,10 @@ The cluster is then as it was at the backup:
   ([Clear a standby's copy](nodes.md#clear-a-standbys-copy)); clear the others' too, to free their disk:
 
   ```sh
+  systemctl mask --runtime torngatd
   systemctl stop torngatd torngat-controller
   torngatd member reset
+  systemctl unmask --runtime torngatd
   systemctl start torngatd
   ```
 
@@ -179,8 +187,10 @@ The cluster is then as it was at the backup:
   restored controller's control endpoint with `--controller <host>:7443`):
 
   ```sh
+  systemctl mask --runtime torngatd
   systemctl stop torngatd torngat-controller
   torngatd member reset
+  systemctl unmask --runtime torngatd
   systemctl start torngatd
   ```
 
@@ -210,7 +220,8 @@ hold is lost.
 1. Make sure that every other controller is off. Each one still holds the cluster's CA key and platform key, and its
    copy of the store, where it is still a voter, until it stands down after the recovery (see
    [The other controllers](#the-other-controllers)).
-2. On the remaining controller, stop `torngatd` (`systemctl stop torngatd torngat-controller`).
+2. On the remaining controller, mask and stop `torngatd` (`systemctl mask --runtime torngatd`, then
+   `systemctl stop torngatd torngat-controller`). It stays masked until you start it again (below).
 3. Look at what its copy holds, which changes nothing:
 
    ```sh
@@ -276,6 +287,7 @@ since. To go back, restore a backup.
 Then:
 
 ```sh
+systemctl unmask --runtime torngatd
 systemctl start torngatd
 ```
 

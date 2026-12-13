@@ -40,6 +40,9 @@ node; without them no update can be made.
 - `torngat-install-extension` now always restarts the node daemon (`systemctl restart torngatd`), also when it was
   not running, so that it runs under the profiles just loaded. The command it prints to finish an install by hand
   does the same. The controller program is still restarted only if it runs.
+- The procedures that stop the node daemon (new recovery code, restore in place, recover-store, member reset,
+  set-controller) now mask it first (`systemctl mask --runtime torngatd`) and unmask it before they start it again,
+  so that nothing starts it meanwhile. `torngat-install-extension` leaves a masked daemon stopped and says so.
 - The profiles deny the node daemon the node's password hashes (`/etc/shadow`, `/etc/gshadow` and their backups), its old passwords (`/etc/security/opasswd`) and its SSH host keys.
 
 ## Controllers prepare to share the nodes' streams

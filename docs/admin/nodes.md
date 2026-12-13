@@ -244,7 +244,12 @@ Its files are in `/var/lib/torngat-controller`; the agent never opens them.
 - Restart the controller program alone with `systemctl restart torngat-controller`. Restarting `torngatd` does not
   restart it.
 - Before a command that works on the store with the controller stopped (`member reset`, `recover-store`, `restore` in
-  place, `new-recovery-code`, `set-admin-key`), stop both: `systemctl stop torngatd torngat-controller`. Run them, and
+  place, `new-recovery-code`, `set-admin-key`, `set-controller`), mask the agent, then stop both:
+  `systemctl mask --runtime torngatd`, then `systemctl stop torngatd torngat-controller`. The mask keeps anything from
+  starting the agent while you work (an [extension install](install.md) restarts it; a masked agent is left stopped,
+  and the install says so). Only the agent starts `torngat-controller`: masking the agent is enough. When you are done,
+  `systemctl unmask --runtime torngatd`, then `systemctl start torngatd`; a start before the unmask is refused. A
+  reboot unmasks it too (the mask is in `/run`). Run those commands, and
   `init`, as root: each does its work in `/var/lib/torngat-controller` as the user `torngat-controller` by itself.
 - Logs: `journalctl -u torngatd -u torngat-controller`.
 - When the node's membership ends, the agent stops the controller program and has its directory emptied by
@@ -483,8 +488,10 @@ standby with `torngatd` stopped, it deletes the node's copy of the store, its me
 node's membership in `/var/lib/torngat/node.json`:
 
 ```sh
+systemctl mask --runtime torngatd
 systemctl stop torngatd torngat-controller
 torngatd member reset
+systemctl unmask --runtime torngatd
 systemctl start torngatd
 ```
 
@@ -585,8 +592,8 @@ at most one of three parts:
 - `clearing`: its membership ended, and its directory is not emptied yet. `reason` says why:
   - `pending`: the wipe has not finished yet (seconds);
   - `no_evidence`: the controller program has no evidence of its own that the membership ended. Nothing is removed
-    until it has, or until you run `torngatd member reset` on the node (`systemctl stop torngatd
-    torngat-controller` first);
+    until it has, or until you run `torngatd member reset` on the node (mask and stop the agent first, as in
+    [Clear a standby's copy](#clear-a-standbys-copy));
   - `busy`: another process holds `/var/lib/torngat-controller`;
   - `recovery_cut_short`: a `torngatd recover-store` was cut short there
     ([A recovery cut short](backup.md#a-recovery-cut-short));
@@ -665,8 +672,10 @@ address, and no DNS name in its `node.json` that points at it), give it the new 
 `torngatd` stopped (instances keep running):
 
 ```sh
+systemctl mask --runtime torngatd
 systemctl stop torngatd torngat-controller
 torngatd set-controller 10.0.0.9:7443
+systemctl unmask --runtime torngatd
 systemctl start torngatd
 ```
 
