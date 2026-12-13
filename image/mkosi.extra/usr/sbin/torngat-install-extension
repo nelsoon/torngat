@@ -52,9 +52,9 @@ load_profile() {
 # Commands printed for the operator: each can be pasted as it is and stops at the first failure. The
 # merge loads the profiles before the agent's restart when the merged extension has them, and goes
 # on when it has none (as load_profile; owner's decision Q179 a).
-merge_cmd="systemctl reset-failed systemd-sysext && systemctl restart systemd-sysext && { ! { [ -f /usr/lib/torngat/apparmor.d/torngat-agent ] && [ -s /usr/lib/torngat/apparmor.d/torngat-agent ]; } || systemctl reload-or-restart torngat-apparmor; } && systemctl try-restart torngatd && systemctl try-restart torngat-controller"
+merge_cmd="systemctl reset-failed systemd-sysext && systemctl restart systemd-sysext && { ! { [ -f /usr/lib/torngat/apparmor.d/torngat-agent ] && [ -s /usr/lib/torngat/apparmor.d/torngat-agent ]; } || systemctl reload-or-restart torngat-apparmor; } && systemctl restart torngatd && systemctl try-restart torngat-controller"
 why_not="journalctl -u systemd-sysext says why it does not merge."
-load_cmd="systemctl reload-or-restart torngat-apparmor && systemctl try-restart torngatd && systemctl try-restart torngat-controller"
+load_cmd="systemctl reload-or-restart torngat-apparmor && systemctl restart torngatd && systemctl try-restart torngat-controller"
 why_no_load="journalctl -u torngat-apparmor says why its profiles do not load."
 # A step after which the previous extension cannot be put back failed: say what is where, keep what is
 # left, stop. A merge's stop leaves the node maybe without its platform extension; a profile load's
@@ -67,9 +67,11 @@ stuck() { # WHAT WHERE-THINGS-ARE COMMAND [HINT]
   exit 1
 }
 # torngatd is restarted on the way out (also after a refusal) once an extension was put in place,
-# then the controller program if it runs (the agent first: it serves the program's socket).
+# whether it runs or not, so that it runs under the profiles just loaded (owner's decision Q221 a: a
+# start refused for want of its profile is tried again); then the controller program if it runs (the
+# agent first: it serves the program's socket).
 restart=
-trap '[ -z "$restart" ] || { systemctl try-restart torngatd.service || true; systemctl try-restart torngat-controller.service || true; }' EXIT
+trap '[ -z "$restart" ] || { systemctl restart torngatd.service || true; systemctl try-restart torngat-controller.service || true; }' EXIT
 
 # The argument first: a bad one changes nothing. A regular file (cp would read a pipe or a device
 # without end) of at most 1 GiB (the extension is a few tens of MiB).

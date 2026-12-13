@@ -25,6 +25,11 @@ cp -a "$dir" "$tmp/apparmor.d"
 # a grep failure that would stop the script before its message).
 lines=$({ grep -rhF -- "$rule" "$tmp/apparmor.d" || true; } | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sort -u)
 [ "$lines" = "include \"$rule\"" ] || die "the root device's rule must be included as: include \"$rule\" (found: ${lines:-nothing})"
+# Denials every profile must have, in rules/base (owner's decision Q222 a): a profile set without
+# them is not built.
+for want in 'deny /etc/{shadow,gshadow}{,-} rwklmx,' 'deny /etc/ssh/ssh_host_* rwklmx,'; do
+  grep -qxF -- "$want" "$tmp/apparmor.d/rules/base" || die "rules/base must have: $want"
+done
 printf 'deny /dev/dm-1 rwklmx,  # 254:1\n' >"$tmp/root-device"
 : >"$tmp/parser.conf"
 grep -rlF -- "$rule" "$tmp/apparmor.d" | while IFS= read -r f; do

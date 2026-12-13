@@ -157,8 +157,9 @@ deny /run/udev/rules.d/{,**} wl,
 deny /run/{sysctl.d,modprobe.d,tmpfiles.d}/{,**} wl,
 deny /var/lib/{extensions,confexts}/{,**} wl,
 deny /var/lib/systemd/{,**} wl,
-# The directories above the controller's: no rename of them.
+# The directories above the controller's, and /run: no rename of them.
 deny /{var,var/lib}{,/} wl,
+deny /run{,/} wl,
 deny /proc/[0-9]*/{mem,environ} rw,
 deny pivot_root,
 deny /usr/bin/kmod x,

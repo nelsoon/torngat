@@ -42,3 +42,7 @@ deny ptrace,
 
 # The controller's directory, whether it exists or not (its CA key, the store's files).
 deny /var/lib/torngat-controller{,/**} rwklmx,
+# The node's password hashes and SSH host keys (owner's decision Q222 a; /etc is readable
+# otherwise). sysext/check-profiles.sh refuses profiles without these two lines.
+deny /etc/{shadow,gshadow}{,-} rwklmx,
+deny /etc/ssh/ssh_host_* rwklmx,
