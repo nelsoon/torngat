@@ -1,0 +1,134 @@
+//! A line the operator types that must not be shown: the recovery code of `restore` (#349).
+
+use std::io::BufRead;
+use std::os::fd::AsFd;
+
+use zeroize::Zeroizing;
+
+use crate::Res;
+
+/// Reads a line from `input`, whose file is `term`.
+pub(crate) fn read_hidden(term: impl AsFd, input: &mut impl BufRead) -> Res<Zeroizing<String>> {
+    let _ = term;
+    let mut s = Zeroizing::new(String::with_capacity(256));
+    input.read_line(&mut s)?;
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::io::{BufReader, Read, Write};
+    use std::time::{Duration, Instant};
+
+    use rustix::pty::OpenptFlags;
+    use rustix::termios::{ControlModes, InputModes, LocalModes, OutputModes, Termios, tcgetattr};
+
+    use super::*;
+
+    /// A pseudo-terminal: its master (the operator's side) and its slave (what `restore` reads).
+    fn pty() -> (File, File) {
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY;
+        let master = rustix::pty::openpt(flags).unwrap();
+        rustix::pty::grantpt(&master).unwrap();
+        rustix::pty::unlockpt(&master).unwrap();
+        let slave = rustix::pty::ioctl_tiocgptpeer(&master, flags).unwrap();
+        (File::from(master), File::from(slave))
+    }
+
+    fn modes(t: &Termios) -> Modes {
+        (
+            t.input_modes,
+            t.output_modes,
+            t.control_modes,
+            t.local_modes,
+        )
+    }
+
+    type Modes = (InputModes, OutputModes, ControlModes, LocalModes);
+
+    /// What [`type_on_a_terminal`] saw.
+    struct Typed {
+        read: Result<Zeroizing<String>, String>,
+        /// What the terminal showed, up to the first newline.
+        shown: Vec<u8>,
+        before: Modes,
+        after: Modes,
+    }
+
+    /// Types `typed` on a new terminal while `read_hidden` reads it.
+    fn type_on_a_terminal(typed: &[u8]) -> Typed {
+        let (mut master, slave) = pty();
+        let before = modes(&tcgetattr(&slave).unwrap());
+        assert!(before.3.contains(LocalModes::ECHO), "a new terminal echoes");
+        let term = slave.try_clone().unwrap();
+        let reading = std::thread::spawn(move || {
+            let mut input = BufReader::new(&term);
+            read_hidden(&term, &mut input).map_err(|e| e.to_string())
+        });
+        // Typed once the read has turned the echo off (if it never does, after 5 s).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tcgetattr(&slave)
+            .unwrap()
+            .local_modes
+            .contains(LocalModes::ECHO)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        master.write_all(typed).unwrap();
+        let read = reading.join().unwrap();
+        // The newline is shown either way: echoed, or alone.
+        let mut shown = Vec::new();
+        let mut buf = [0u8; 256];
+        while !shown.contains(&b'\n') {
+            let n = master.read(&mut buf).unwrap();
+            assert!(n > 0, "the terminal closed");
+            shown.extend_from_slice(&buf[..n]);
+        }
+        let after = modes(&tcgetattr(&slave).unwrap());
+        Typed {
+            read,
+            shown,
+            before,
+            after,
+        }
+    }
+
+    /// #349: a recovery code typed on a terminal is read, not shown (the newline is), and the
+    /// terminal's settings are as they were once it is read.
+    #[test]
+    fn a_code_typed_on_a_terminal_is_not_echoed_and_the_terminal_is_put_back() {
+        let t = type_on_a_terminal(b"secret-code\n");
+        assert_eq!(t.read.unwrap().as_str(), "secret-code\n");
+        assert!(
+            !t.shown.windows(6).any(|w| w == b"secret"),
+            "the code was shown: {:?}",
+            String::from_utf8_lossy(&t.shown)
+        );
+        assert_eq!(t.after, t.before, "settings put back");
+    }
+
+    /// #349: a read that fails (here, a line that is not UTF-8) puts the terminal back too.
+    #[test]
+    fn a_failed_read_on_a_terminal_puts_it_back() {
+        let t = type_on_a_terminal(b"\xff\xfe\n");
+        assert!(t.read.is_err(), "a line that is not UTF-8 is refused");
+        assert_eq!(t.after, t.before, "settings put back");
+    }
+
+    /// #349: from a pipe the code is read as before, one line, the rest left for what follows
+    /// (a terminal's settings asked of a pipe would fail).
+    #[test]
+    fn a_code_from_a_pipe_is_read_as_is() {
+        let (r, mut w) = std::io::pipe().unwrap();
+        w.write_all(b"secret-code\nyes\n").unwrap();
+        drop(w);
+        let mut input = BufReader::new(&r);
+        let code = read_hidden(&r, &mut input).unwrap();
+        assert_eq!(code.as_str(), "secret-code\n");
+        let mut rest = String::new();
+        input.read_line(&mut rest).unwrap();
+        assert_eq!(rest, "yes\n");
+    }
+}

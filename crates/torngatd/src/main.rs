@@ -47,6 +47,7 @@ mod agent_side;
 mod backup;
 mod boot;
 mod certs;
+mod hidden;
 mod kept;
 mod meeting;
 mod member;
@@ -1067,6 +1068,11 @@ fn read_line() -> Res<zeroize::Zeroizing<String>> {
     let mut s = zeroize::Zeroizing::new(String::with_capacity(256));
     std::io::stdin().read_line(&mut s)?;
     Ok(s)
+}
+
+/// Reads a recovery code the operator types, not shown on a terminal ([`hidden::read_hidden`]).
+fn read_code() -> Res<zeroize::Zeroizing<String>> {
+    hidden::read_hidden(std::io::stdin(), &mut std::io::stdin().lock())
 }
 
 /// Opens a stopped controller's store (in the controller's directory `cdata`, which the caller
@@ -3116,7 +3122,7 @@ async fn main_async() -> Res<()> {
                 name,
                 admin_key,
             };
-            offline::node_half::restore(&data, &args, &mut read_line, &launch)
+            offline::node_half::restore(&data, &args, &mut read_line, &mut read_code, &launch)
         }
         Cmd::RecoverStore {
             data,
