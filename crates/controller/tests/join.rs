@@ -626,29 +626,37 @@ async fn a_join_not_confirmed_says_to_join_again_with_the_same_token() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A node that drops its call while the join's write waits on a stalled disk, a moment after the
-/// write was asked (its entry appended and committed, not applied): once the disk is back, the
-/// write is there whole (the node enrolled, the token gone), and joining again with the same key
-/// and token succeeds.
+/// A node that drops its call while the join's write waits on a stalled disk, once the write's
+/// entry is committed (not applied): once the disk is back, the write is there whole (the node
+/// enrolled, the token gone), and joining again with the same key and token succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_dropped_during_its_write_leaves_the_token_or_the_node() {
+    use openraft::async_runtime::WatchReceiver;
     let e = Arc::new(common::env_with(Vec::new(), false, false).await);
     let text = e.token(None, DAY, None).await;
     let key = fresh_key();
-    let back = tokio::time::Instant::now() + Duration::from_secs(4);
+    // The index this store has committed; nothing else writes to it here (no passes).
+    let committed = || {
+        let m = e.store.raft().metrics();
+        let m = m.borrow_watched();
+        m.cluster_committed.as_ref().map_or(0, |l| l.index)
+    };
+    let back = tokio::time::Instant::now() + Duration::from_secs(8);
     e.store.stall_apply_until(back).unwrap();
-    let (_, before) = e.store.op_counts();
+    let before = committed();
     let call = tokio::spawn({
         let (e, text, key) = (e.clone(), text.clone(), key.clone());
         async move { raw_join(&e, &text, "n2", &key).await }
     });
-    // Dropped a moment after the write is asked of the store.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while e.store.op_counts().1 == before {
-        assert!(tokio::time::Instant::now() < deadline, "no write asked");
+    // Dropped once the join's entry is committed: its apply waits for the disk.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while committed() == before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the join's entry was never committed"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
     tokio::time::sleep_until(back).await;

@@ -1000,7 +1000,7 @@ is down; only changes (new instances, keys, disks) wait for it.
   says "the join was not confirmed: run `torngatd join` again; the same token works if the node was not enrolled",
   or times out. The join was recorded whole or not at all. Run `torngatd join` again on the node with the same
   token: if the node was enrolled, this finishes the join within an hour of the enrolment; if it was not, the token
-  was left as it was and joins it while it is valid. After that hour, a node that was enrolled has a spent token:
+  is unchanged: the join uses it while it is still valid. After that hour, a node that was enrolled has a spent token:
   [remove it](#remove-a-node) and join it again with a new join token.
 - A node cut off from the controller is usually back within two minutes of the network coming back: its connection
   survives a cut of up to about a quarter of an hour and recovers on its own. If the connection was lost meanwhile (a

@@ -29,9 +29,13 @@ node; without them no update can be made.
 ## A join is recorded whole or not at all (breaking)
 
 - You must update every controller before the next join; nothing checks it. A controller of an earlier
-  release cannot read how this release records a join. If most controllers still run an earlier release, the
-  cluster takes no change at all from the first join on, until they are updated. If fewer than half do, those
-  stop following the cluster until they are updated. Nothing recorded is lost.
+  release cannot take how this release records a join. If half or more of the controllers still run an earlier
+  release, the cluster takes no change at all from the first join on, until enough of them are updated. That
+  join is answered "the join was not confirmed": it is recorded whole once enough controllers are updated, or
+  dropped if another controller takes the lead first, possibly long after. Update the controllers before you
+  run the join again; if the node was enrolled more than an hour after its join, remove the node and join it
+  again with a new join token. If fewer than half run an earlier release, those stop following the cluster
+  until they are updated. Nothing recorded is lost.
 - A join now uses its token and records the node in one step. A join cut by a controller stop, a change of
   leader or a lost connection either enrolled the node and used the token, or did neither: the token is left
   as it was (it may expire meanwhile, and a TPM join starts again with a new challenge). A token is no longer

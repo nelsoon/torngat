@@ -716,7 +716,9 @@ fn outcome(r: &Result<Enrolled, JoinError>) -> Outcome {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_member() {
     let j = Joins::form().await;
-    let mut in_flight = 0;
+    // Rounds whose write was proposed before the handover met it: answered not confirmed, or
+    // enrolled although leadership moved after the write was asked.
+    let mut proposed = 0;
     for round in 0..6 {
         let node = format!("r{round}");
         let text = j.token(None).await;
@@ -725,7 +727,8 @@ async fn a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_mem
         let ikey = keys::node_identity(&n(&node)).unwrap();
         let leader = j.leader_id().await;
         let next = j.others(leader)[0];
-        // Round 0: the handover comes before the join.
+        // Round 0: the handover comes before the join, which the old leader passes on to the new
+        // one; the stall below (on the old leader, now a follower) is not exercised there.
         if round == 0 {
             j.hand(leader, next).await;
         }
@@ -744,10 +747,10 @@ async fn a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_mem
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             j.hand(leader, next).await;
-            in_flight += usize::from(!call.is_finished());
         }
         let answer = call.await.unwrap();
         let expected = outcome(&answer);
+        let mut enrolled_here = false;
         // Written after the join: a member that has it has applied whatever the join committed.
         let marker = torngat_store::Key::new("test", ["marker", &round.to_string()]).unwrap();
         j.write(&marker, Vec::new()).await;
@@ -766,13 +769,21 @@ async fn a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_mem
             let what =
                 format!("round {round}, m{id}: {expected:?}, token {token}, enrolled {enrolled}");
             assert_ne!(token, enrolled, "{what}");
+            enrolled_here = enrolled;
             match expected {
                 Outcome::Enrolled => assert!(enrolled, "{what}"),
                 Outcome::NotEnrolled => assert!(token, "{what}"),
                 Outcome::Either => {}
             }
         }
+        if round > 0 && (expected == Outcome::Either || enrolled_here) {
+            proposed += 1;
+        }
     }
-    assert!(in_flight > 0, "no write was in flight at a handover");
+    assert!(
+        proposed > 0,
+        "no round had its write proposed before the handover (every one was answered retry, \
+         nothing written): the handover never met a proposed write"
+    );
     j.shutdown().await;
 }
