@@ -666,8 +666,8 @@ fn a_kept_list_keeps_its_marks() {
 fn a_node_chooses_its_voter_from_its_name() {
     let addrs = ["192.0.2.1:7443", "192.0.2.2:7443", "192.0.2.3:7443"];
     let free = |_: SocketAddr| false;
-    let session = Some(a("192.0.2.1:7443"));
-    let other = Some(a("192.0.2.9:7443"));
+    let session = a("192.0.2.1:7443");
+    let other = a("192.0.2.9:7443");
     let none = take_marked_but(&marked_json(&addrs, &[]), false, None).unwrap();
     assert_eq!(choose("n1", &none, other, free), None);
     assert_eq!(choose("n1", &[], other, free), None);
@@ -686,7 +686,7 @@ fn a_node_chooses_its_voter_from_its_name() {
         counts[start_of(&name, 2)] += 1;
         // The session's own controller, or one held back: the leader's session, never the next.
         assert_eq!(
-            choose(&name, &list, Some(expected), free),
+            choose(&name, &list, expected, free),
             None,
             "{name}: its session's"
         );
@@ -703,11 +703,11 @@ fn a_node_chooses_its_voter_from_its_name() {
     // Compared as a socket address: another spelling of it is the same controller (N1).
     let v6 = take_marked_but(&marked_json(&["[2001:db8::1]:7443"], &[0]), false, None).unwrap();
     let spelled: SocketAddr = "[2001:db8:0:0:0:0:0:1]:7443".parse().unwrap();
-    assert_eq!(choose("n1", &v6, Some(spelled), free), None);
+    assert_eq!(choose("n1", &v6, spelled, free), None);
     assert_eq!(
-        choose("n1", &v6, None, free),
+        choose("n1", &v6, a("192.0.2.9:7443"), free),
         Some(spelled),
-        "a session not dialed at one"
+        "a session with another controller"
     );
 }
 
@@ -721,18 +721,23 @@ fn a_members_node_chooses_no_voter() {
     let list = take_marked_but(&marked_json(&addrs, &[0, 1]), false, None).unwrap();
     let dir = tempfile::TempDir::new().unwrap();
     let free = |_: SocketAddr| false;
+    let elsewhere = a("192.0.2.9:7443");
     let f = follow(dir.path());
     assert!(
-        voter_of(&f, false, &list, None, free).is_some(),
+        voter_of(&f, false, &list, elsewhere, free).is_some(),
         "a node of no member"
     );
-    assert_eq!(voter_of(&f, true, &list, None, free), None, "told to join");
+    assert_eq!(
+        voter_of(&f, true, &list, elsewhere, free),
+        None,
+        "told to join"
+    );
     let standby = Follow {
         member: true,
         ..follow(dir.path())
     };
     assert_eq!(
-        voter_of(&standby, false, &list, None, free),
+        voter_of(&standby, false, &list, elsewhere, free),
         None,
         "a standby's"
     );
@@ -740,7 +745,7 @@ fn a_members_node_chooses_no_voter() {
         own: Some("192.0.2.7:7443".into()),
         ..follow(dir.path())
     };
-    assert_eq!(voter_of(&controller, false, &list, None, free), None);
+    assert_eq!(voter_of(&controller, false, &list, elsewhere, free), None);
 }
 
 /// Q206 b: the member instruction the leader sends tells the node it is a member when it says

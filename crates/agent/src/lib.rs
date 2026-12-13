@@ -1364,8 +1364,9 @@ struct Followed {
     held: controllers::HoldBack,
     /// When a voter that gave it no stream was last said.
     said_no_stream: Option<std::time::Instant>,
-    /// The leader told it, in a comparison or change since the daemon started, to join the
-    /// store as a member ([`controllers::told_to_join`]).
+    /// The leader told it, in a comparison or change of a stream from the leader since the agent
+    /// started (the daemon started, or the agent ran again for a change of its guest paths), to
+    /// join the store as a member ([`controllers::told_to_join`]).
     told: bool,
 }
 
@@ -1530,9 +1531,15 @@ impl Kept {
         let session = session?;
         let now = std::time::Instant::now();
         let f = self.followed();
-        controllers::voter_of(follow, f.told, &f.list, Some(session), |a| {
-            f.held.held(a, now)
-        })
+        controllers::voter_of(follow, f.told, &f.list, session, |a| f.held.held(a, now))
+    }
+
+    /// Takes the member instruction of a stream from the leader (`json`): one that tells the node
+    /// to join sets [`Followed::told`] for good; none, or another, leaves it as it is.
+    fn told(&self, json: Option<&[u8]>) {
+        if controllers::told_to_join(json) {
+            self.followed().told = true;
+        }
     }
 
     /// What follows the end of the stream of the voter at `addr` ([`controllers::after_voter`]);
@@ -1846,9 +1853,7 @@ impl Voter {
     fn compare_by(voter: &Option<Voter>) -> Option<tokio::time::Instant> {
         voter.as_ref().and_then(|v| v.compare_by)
     }
-}
 
-impl Voter {
     /// Dials the voter at `addr` with the session's checks of a controller (`connector`) and
     /// opens the node's stream there, with its heartbeats. A refused or failed heartbeat there
     /// is logged and changes nothing: it gives no hint, and only the stream's end counts.
@@ -1916,6 +1921,8 @@ fn no_stream_why(e: &AgentError) -> &'static str {
     match e {
         AgentError::Rpc(s) if s.metadata().get(NOT_CURRENT).is_some() => "not current",
         AgentError::Rpc(s) if s.metadata().get(NOT_LEADER).is_some() => "not the leader",
+        // Whether it is a refusal for the protocol only: the node's numbers named in it do not
+        // matter here.
         AgentError::Rpc(_) | AgentError::Sync(sync::SyncError::ControlProtocol(_))
             if e.control_protocol(Speaks::THIS_RELEASE).is_some() =>
         {
@@ -2208,12 +2215,13 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
                         });
-                        // Told to join the store: its streams are the leader's from the next
-                        // session on (Q206 b), until the daemon starts again (as a member
-                        // section read then): a comparison without the instruction (a join
+                        // Told to join the store, on a stream from the leader (a voter's word
+                        // is not taken for it): its streams are the leader's from the next
+                        // session on (Q206 b), until the agent starts again (a daemon start reads
+                        // the member section then). A comparison without the instruction (a join
                         // cancelled, or not sent for a while) does not undo it.
-                        if controllers::told_to_join(lists.member.as_deref()) {
-                            kept.followed().told = true;
+                        if voter.is_none() {
+                            kept.told(lists.member.as_deref());
                         }
                         if let Some(hook) = &cfg.member {
                             hook(lists.member.clone());
@@ -2829,6 +2837,7 @@ mod tests {
         );
         let word = beat_failed(&mut said, t0 + controllers::SAY_EVERY, plain).unwrap();
         assert_eq!(word, tonic::Code::PermissionDenied.description());
+        assert!(!word.contains(secret));
     }
 
     fn follow(dir: &std::path::Path) -> controllers::Follow {
@@ -3621,7 +3630,14 @@ mod tests {
     #[tokio::test]
     async fn a_session_dialed_by_name_never_chooses_its_own_controller_as_voter() {
         let r = Renewing::new();
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // The leader listens at the first address `localhost` resolves to here (127.0.0.1, or
+        // ::1 on a host that names only that), which a dial of the name tries first.
+        let first = tokio::net::lookup_host("localhost:0")
+            .await
+            .unwrap()
+            .next()
+            .unwrap();
+        let l = tokio::net::TcpListener::bind(first).await.unwrap();
         let leader = l.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((s, _)) = l.accept().await {
@@ -3632,6 +3648,7 @@ mod tests {
             .unwrap()
             .at(&format!("localhost:{}", leader.port()));
         assert!(c.connect().await.is_err(), "no TLS there");
+        assert_eq!(c.peer(), Some(leader), "the name reached the leader");
         // Its list marks the leader at the place this node's name chooses, and another voter.
         let other: std::net::SocketAddr = "127.0.0.2:7443".parse().unwrap();
         let mut entries = [other, other];
@@ -3660,6 +3677,35 @@ mod tests {
             "its name's voter"
         );
         assert_eq!(kept.choose(&f, c.peer()), None);
+        assert_eq!(
+            kept.choose(&f, None),
+            None,
+            "the session's address not known"
+        );
+    }
+
+    /// Q206 b: the leader's word that the node is to join the store holds for the rest of the
+    /// agent's run: a later comparison without it, or with another instruction, does not undo
+    /// it (S2 of the pre-PR review).
+    #[test]
+    fn a_comparison_without_the_join_instruction_keeps_told() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let f = follow(dir.path());
+        let kept = Kept::default();
+        let json = br#"{"version":1,"controllers":[{"node":"ctl-1","id":1,"kind":"controller","address":"192.0.2.1:7443","streams":true}]}"#;
+        kept.take_list(&f, Some(json));
+        let session: std::net::SocketAddr = "192.0.2.9:7443".parse().unwrap();
+        assert!(kept.choose(&f, Some(session)).is_some(), "not told");
+        kept.told(None);
+        let leave = br#"{"id":4,"cluster_uid":"abababababababababababababababab","kind":"non_voting","action":"leave"}"#;
+        kept.told(Some(leave));
+        assert!(kept.choose(&f, Some(session)).is_some(), "not told yet");
+        let join = br#"{"id":4,"cluster_uid":"abababababababababababababababab","kind":"non_voting","action":"join"}"#;
+        kept.told(Some(join));
+        assert_eq!(kept.choose(&f, Some(session)), None, "told");
+        kept.told(None);
+        kept.told(Some(leave));
+        assert_eq!(kept.choose(&f, Some(session)), None, "still told");
     }
 
     /// A controller whose kernel accepted the connection but that never answers the handshake:

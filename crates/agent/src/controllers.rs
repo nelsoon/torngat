@@ -392,12 +392,13 @@ impl QuickWait {
 /// controller left out): among the entries marked `streams`, in the list's order, the one at
 /// [`start_of`] (the same for one node every time, spread over the voters for many nodes).
 /// `None`, the stream on the session's controller (the leader), when no entry is marked, when the
-/// one chosen is `session` (the address the session dialed, compared as a socket address; `None`
-/// when it is not one), or when it is `held` back.
+/// one chosen is `session` (the socket address the session's connection reached, compared as a
+/// socket address: another spelling of it is the same), or when it is `held` back. A controller
+/// the session reached at an address its list does not hold is not recognised.
 pub fn choose(
     name: &str,
     list: &[Listed],
-    session: Option<SocketAddr>,
+    session: SocketAddr,
     held: impl Fn(SocketAddr) -> bool,
 ) -> Option<SocketAddr> {
     let marked: Vec<SocketAddr> = list
@@ -406,18 +407,19 @@ pub fn choose(
         .map(|c| c.address)
         .collect();
     let chosen = *marked.get(start_of(name, marked.len()))?;
-    (Some(chosen) != session && !held(chosen)).then_some(chosen)
+    (chosen != session && !held(chosen)).then_some(chosen)
 }
 
-/// [`choose`] for the node of `follow`; none at all on a member of the store (Q175 a: a voter
-/// would refuse it; Q206 b: it does not dial one): a node the daemon said is one
-/// ([`Follow::member`]), whose list leaves its own entry out ([`Follow::but`]: a controller's), or
-/// that the leader `told` to join as one since the daemon started ([`told_to_join`]).
+/// [`choose`] for the node of `follow` in a session whose connection reached `session`; none at
+/// all on a member of the store (Q175 a: a voter would refuse it; Q206 b: it does not dial one):
+/// a node the daemon said is one ([`Follow::member`]), whose list leaves its own entry out
+/// ([`Follow::but`]: a controller's), or that the leader `told` to join as one since the agent
+/// started ([`told_to_join`]).
 pub fn voter_of(
     follow: &Follow,
     told: bool,
     list: &[Listed],
-    session: Option<SocketAddr>,
+    session: SocketAddr,
     held: impl Fn(SocketAddr) -> bool,
 ) -> Option<SocketAddr> {
     if follow.member || told || follow.but().is_some() {

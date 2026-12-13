@@ -77,7 +77,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   stream from the marked voter its name chooses (not the session's controller, compared by the
   socket address the session's connection reached; not one held back; the node of a member of
   the store chooses none: a controller's or a standby's, from `node.json`'s member section
-  (`Follow::member`), or a node the leader told to join since the daemon started), with that
+  (`Follow::member`), or a node the leader, on a stream of its own, told to join since the agent
+  started), with that
   stream's heartbeats there; the leader's
   heartbeats then carry no stream and count for liveness. Any end of that stream but a new
   comparison asked, a stream that does not open within 5 s (`VOTER_OPEN`: the session's
