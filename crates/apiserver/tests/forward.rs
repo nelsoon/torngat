@@ -1187,11 +1187,24 @@ impl Three {
     /// The cluster, with a fake node per controller ([`consoles`]), and a `Current` with the
     /// bounds `bounds` that the test records; instance `vm-1` placed on a node.
     async fn with_consoles(bounds: (Duration, Duration)) -> (Self, Nodes) {
+        Self::with_consoles_closing(bounds, None).await
+    }
+
+    /// As [`Self::with_consoles`], with the time a session's close frame may take set to
+    /// `close_within` if given.
+    async fn with_consoles_closing(
+        bounds: (Duration, Duration),
+        close_within: Option<Duration>,
+    ) -> (Self, Nodes) {
         let nodes: Nodes = (1..=3).map(|id| (id, Default::default())).collect();
         let dir = TempDir::new().unwrap();
+        let of = consoles(&nodes);
+        let consoles = move |id| match close_within {
+            Some(d) => of(id).with_close_within(d),
+            None => of(id),
+        };
         let cluster =
-            testing::Three::form_with(dir.path(), Listener::Network, consoles(&nodes), bounds)
-                .await;
+            testing::Three::form_with(dir.path(), Listener::Network, consoles, bounds).await;
         let three = Self { cluster, _dir: dir };
         three.instance().await;
         (three, nodes)
@@ -1436,7 +1449,7 @@ async fn a_console_on_a_cut_off_leader_ends_within_its_grace() {
 }
 
 /// A client that does not read does not hold the end of a session: the node's side is released
-/// first, and the close frame gets `CLOSE_WITHIN` (1 s) and is then given up. The guest fills what
+/// first, and the close frame gets its bound (1 s in production, 5 s here) and is then given up. The guest fills what
 /// the socket can hold, the leader is cut off, and the client reads nothing until well after the
 /// bound: what it then reads ends by EOF or an error, soon, without a close frame (a close frame
 /// with no bound would still be waiting, and be delivered, once the client reads).
@@ -1444,8 +1457,11 @@ async fn a_console_on_a_cut_off_leader_ends_within_its_grace() {
 async fn a_client_that_does_not_read_does_not_hold_the_end_of_a_session() {
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
+    // Longer than in production (1 s), so that the gap to the release is wide.
+    const CLOSE_WITHIN: Duration = Duration::from_secs(5);
     let grace = Duration::from_secs(1);
-    let (three, nodes) = Three::with_consoles((Duration::from_millis(300), grace)).await;
+    let (three, nodes) =
+        Three::with_consoles_closing((Duration::from_millis(300), grace), Some(CLOSE_WITHIN)).await;
     let leader = three.leader_id().await;
     let current = three.current(leader).clone();
     let confirming = tokio::spawn(async move {
@@ -1477,12 +1493,11 @@ async fn a_client_that_does_not_read_does_not_hold_the_end_of_a_session() {
     let cut = Instant::now();
     // The node's side is released first, within the grace and one look, whatever the client does.
     released((typed, guest)).await;
-    // Tighter than the sibling's margin: with the release after the close bound (1 s) it comes
-    // at the grace plus that second, which this bound is under.
-    let bound = grace + torngat_apiserver::LEADS_EVERY + Duration::from_millis(250);
+    // The close bound is 5 s here, so a release after the close would be far over this bound.
+    let bound = grace + torngat_apiserver::LEADS_EVERY + Duration::from_secs(1);
     assert!(cut.elapsed() < bound, "{:?}", cut.elapsed());
-    // Past the close bound (1 s) with margin; the client has read nothing.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Past the close bound with margin; the client has read nothing.
+    tokio::time::sleep(CLOSE_WITHIN + Duration::from_secs(1)).await;
     let (mut closed, mut ended) = (false, false);
     let reading = Instant::now();
     loop {
