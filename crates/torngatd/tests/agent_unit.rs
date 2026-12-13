@@ -23,11 +23,11 @@ fn lines(unit: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The values of `key` in the unit, in order.
+/// The values of `key` in the unit, in order (systemd allows spaces around the `=`).
 fn values<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
     lines(unit)
         .into_iter()
-        .filter_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+        .filter_map(|l| Some(l.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim()))
         .collect()
 }
 
@@ -544,9 +544,13 @@ fn the_agent_runs_under_its_profile_or_not_at_all() {
 /// The maintenance mask (Q227 b): the procedures that stop the agent mask `torngatd` only, so the
 /// agent must be the one thing that starts the controller program. Its unit has no `[Install]`
 /// (nothing enables it), no unit of the image (any kind, any directory) pulls it in or names it as
-/// what it triggers, and no `.wants` or `.requires` link names it.
+/// what it triggers, and no `.wants` or `.requires` link names it. Nothing else in the unit
+/// directories bears its name (a `.socket`, `.path` or `.timer` of the same name would start it, an
+/// alias would be a second name for it): only the unit itself and its drop-ins, which have no
+/// `[Install]` either; and no link of another name points at it.
 #[test]
 fn only_the_agent_starts_the_controller_program() {
+    const STEM: &str = "torngat-controller";
     const UNIT: &str = "torngat-controller.service";
     const STARTS: [&str; 9] = [
         "Wants",
@@ -568,15 +572,37 @@ fn only_the_agent_starts_the_controller_program() {
     for dir in UNIT_DIRS {
         walk(&image_file(dir), &mut paths);
     }
+    let drop_ins = own.with_extension("service.d");
     for path in paths {
-        if path.file_name().and_then(|n| n.to_str()) == Some(UNIT) {
-            assert_eq!(path, own, "another file or link named {UNIT}");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if path == own {
             continue;
+        }
+        let in_drop_ins = path.parent() == Some(drop_ins.as_path());
+        assert!(
+            in_drop_ins || path == drop_ins || name.split('.').next() != Some(STEM),
+            "a unit or link of the controller's name: {}",
+            path.display()
+        );
+        if let Ok(target) = std::fs::read_link(&path) {
+            assert!(
+                target.file_name().and_then(|n| n.to_str()) != Some(UNIT),
+                "{} links to {UNIT}",
+                path.display()
+            );
         }
         if !path.is_file() {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !in_drop_ins || !lines(&text).contains(&"[Install]"),
+            "{} gives {UNIT} an [Install] section",
+            path.display()
+        );
         for key in STARTS {
             for value in values(&text, key) {
                 assert!(
