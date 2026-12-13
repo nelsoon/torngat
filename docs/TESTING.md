@@ -120,8 +120,8 @@ they are sent. Build it with `cargo build --release -p torngat-loadtest`; it nee
 controller's addresses, its CA certificate (`identity/ca.pem`) and an administrator's key file
 (`torngat admin-key new`, its fingerprint given to `init --admin-key` or added with `torngat
 admin-key add`; read from the file, never printed). The controller must allow file keys
-(`torngatd init --tpm optional`). Run it on machines other than the controller's, and raise the
-open-file limit (`ulimit -n 65536`) on both sides: each fake node holds one connection.
+(`torngatd init --tpm optional --peer-address <address> --admin-key <fingerprint>`). Run it on machines other than
+the controller's, and raise the open-file limit (`ulimit -n 65536`) on both sides: each fake node holds one connection.
 
 `--api` is always the API of the controller that leads (`torngat member list` shows it): the
 load tool does not follow a redirect, so that its timings are the leader's own, and a controller
