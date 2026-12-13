@@ -25,6 +25,29 @@ waiting_for() {
   [ "$(wc -l 2>/dev/null </proc/swaps)" = 1 ] || { echo "no swap to be on"; return; }
   [ -e /usr/lib/extension-release.d/extension-release.torngat-platform ] ||
     { echo "the platform extension to be merged"; return; }
+  # The agent's AppArmor profiles (#144 step 1, S1-9b, docs/SECURITY-NOTES.md N9): AppArmor on; the
+  # six loaded, in enforce mode, never complain (owner's decision Q164 a, also under the dev switch);
+  # no other profile (Q177 a: early policy or one loaded by hand), but the probe in a dev image.
+  [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ] ||
+    { echo "AppArmor to be enabled"; return; }
+  local profiles p six='torngat-agent(-(lvm|cryptsetup|zfs|ip|nft))?'
+  profiles=$(cat /sys/kernel/security/apparmor/profiles 2>/dev/null) || profiles=
+  for p in torngat-agent torngat-agent-lvm torngat-agent-cryptsetup torngat-agent-zfs torngat-agent-ip torngat-agent-nft; do
+    grep -qxF "$p (enforce)" <<<"$profiles" || { echo "the agent's profiles to be loaded in enforce mode"; return; }
+  done
+  [ ! -e /usr/lib/torngat/apparmor-dev.d/torngat-agent-probe ] || six='torngat-agent(-(lvm|cryptsetup|zfs|ip|nft|probe))?'
+  ! grep -qvxE "$six \\(enforce\\)" <<<"$profiles" ||
+    { echo "no AppArmor profile but the agent's to be loaded"; return; }
+  # The rule that denies the agent the root's device names the device / is on now, and nothing else.
+  local dev node
+  dev=$(mountpoint -d / 2>/dev/null) && node=$(readlink /sys/dev/block/"$dev" 2>/dev/null) &&
+    [ "$(cat /run/torngat-apparmor/root-device 2>/dev/null)" = "deny /dev/${node##*/} rwklmx,  # $dev" ] ||
+    { echo "the root device's rule to name the root"; return; }
+  # The root's key is in the kernel's keyring, not in its device-mapper table (where the agent, which
+  # may read tables, would find it): the key field is a reference (":<size>:logon:<name>"). The field
+  # is only tested here, never printed.
+  dmsetup table root 2>/dev/null | awk '$3 == "crypt" { k = $5 } END { exit substr(k, 1, 1) != ":" }' ||
+    { echo "the root's key to be a keyring reference"; return; }
   local u
   for u in systemd-networkd openvswitch-switch ovsdb-server ovs-vswitchd; do
     systemctl -q is-active "$u.service" || { echo "$u to be active"; return; }
@@ -32,6 +55,11 @@ waiting_for() {
   # A node that is set up (torngatd's own condition).
   if [ -e /var/lib/torngat/node.json ]; then
     systemctl -q is-active torngatd.service || { echo "torngatd to be active"; return; }
+    # Under its profile, in enforce mode (its unit names it: AppArmorProfile=torngat-agent).
+    local pid
+    pid=$(systemctl show -P MainPID torngatd.service)
+    [ "$(cat /proc/"$pid"/attr/apparmor/current 2>/dev/null)" = "torngat-agent (enforce)" ] ||
+      { echo "torngatd to run under its profile"; return; }
     # torngatd writes /run/torngat/ready at its first completed comparison with its controller
     # (and removes it at its start): a new image is marked good only when the node can reach its
     # controller and synchronise with it. Under /run, so a marker never comes from an earlier boot.
