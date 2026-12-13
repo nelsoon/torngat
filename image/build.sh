@@ -212,6 +212,55 @@ ExecStartPre=/bin/sh -c '! grep -qwF torngat.test.boot-check=fail /proc/cmdline'
 EOF
   chmod 0644 "$extra/usr/$dev_hook"
 fi
+# The AppArmor test switch and probe profile (#144 step 1, S1-9b; docs/SECURITY-NOTES.md N9). After
+# each start and reload of the loader, the probe profile is loaded: the agent's own rules, under which
+# a lab test runs any program (test/hardening.sh); and with torngat.test.apparmor=complain on the
+# signed command line the agent's six again, in complain mode (a boot the boot check never passes).
+# Never in a release image (check-usr.sh).
+aa_hook=lib/systemd/system/torngat-apparmor.service.d/50-dev-test.conf
+aa_dev=lib/torngat/apparmor-dev
+aa_probe=lib/torngat/apparmor-dev.d/torngat-agent-probe
+if [ -n "$dev" ]; then
+  install -d -m 0755 "$extra/usr/${aa_hook%/*}" "$extra/usr/${aa_probe%/*}"
+  cat >"$extra/usr/$aa_hook" <<'EOF'
+# Development images only (image/build.sh --dev).
+[Service]
+ExecStartPost=/usr/lib/torngat/apparmor-dev
+ExecReload=/usr/lib/torngat/apparmor-dev
+EOF
+  cat >"$extra/usr/$aa_dev" <<'EOF'
+#!/bin/sh
+# Development images only (image/build.sh --dev): run after torngat-apparmor.service's start and
+# reload. Loads the probe profile, with the loader's flags and the extension's directory as --base
+# (it includes the agent's rules); with torngat.test.apparmor=complain on the command line, loads
+# the agent's six again in complain mode.
+set -eu
+parse="apparmor_parser --config-file /usr/lib/torngat/apparmor-parser.conf --skip-cache --base /usr/lib/torngat/apparmor.d"
+$parse --replace /usr/lib/torngat/apparmor-dev.d/torngat-agent-probe
+if grep -qwF torngat.test.apparmor=complain /proc/cmdline; then
+  $parse --replace --complain /usr/lib/torngat/apparmor.d/torngat-agent
+fi
+EOF
+  cat >"$extra/usr/$aa_probe" <<'EOF'
+# Development images only (image/build.sh --dev): the agent's rules (resolved under the platform
+# extension's directory) and any program of /usr run under them, so that a lab test can try what a
+# compromised agent would (test/hardening.sh); and what torngatd run --fake-storage needs, which the
+# shipped profile does not allow (owner's decision Q169 a).
+abi <abi/kernel-6.12-debian13>,
+
+profile torngat-agent-probe {
+  include <rules/base>
+  include <rules/agent>
+  include "/run/torngat-apparmor/root-device"
+  /usr/{bin,sbin}/** ix,
+  /dev/loop-control rw,
+  /dev/loop[0-9]* rwk,
+  /var/lib/torngat/fake/{,**} rw,
+}
+EOF
+  chmod 0755 "$extra/usr/$aa_dev"
+  chmod 0644 "$extra/usr/$aa_hook" "$extra/usr/$aa_probe"
+fi
 # For torngat-enroll-secure-boot: db and KEK are appended (-a), the platform key is self-signed.
 sb=$extra/usr/lib/torngat/secure-boot
 owner=7a3f2c1e-5d0b-4f6a-9c38-1b2e4d6f8a90 # says who added an entry; any fixed GUID
