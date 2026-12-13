@@ -88,6 +88,57 @@ fn held_relay(to: std::net::SocketAddr, go: mpsc::Receiver<()>) -> (u16, mpsc::R
     (port, arrived)
 }
 
+/// `torngatd run` on a state directory while a join holds it is refused at once, as busy (exit
+/// 75), with the message the daemon and the offline commands share, which names a join too; it
+/// writes nothing. The join waits on a relay that never lets it through: no controller is needed.
+#[test]
+fn run_is_refused_while_a_join_holds_the_state_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = dir.path().join("b");
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let token = dir.path().join("token");
+    let encoded = torngat_pki::JoinToken::generate()
+        .unwrap()
+        .encode(&ca.hash());
+    std::fs::write(&token, encoded.as_bytes()).unwrap();
+    let (_go, held) = mpsc::channel();
+    let (relay, arrived) = held_relay(common::free(), held);
+    let mut joining = Running(
+        join(&b, relay, 1, &token)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let end = Instant::now() + Duration::from_secs(30);
+    while let Err(e) = arrived.recv_timeout(Duration::from_millis(50)) {
+        assert_eq!(e, mpsc::RecvTimeoutError::Timeout, "the relay ended");
+        assert!(
+            joining.0.try_wait().unwrap().is_none(),
+            "the join ended before it reached the relay"
+        );
+        assert!(Instant::now() < end, "the join never reached the relay");
+    }
+    let before = files(&b);
+    let run = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .arg("run")
+        .arg("--data")
+        .arg(&b)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(75), "{said}");
+    assert!(
+        said.contains(
+            "torngatd is running on this state directory (stop it first: `systemctl stop \
+             torngatd torngat-controller`), or a torngatd join is (wait for it to end)"
+        ),
+        "{said}"
+    );
+    assert_eq!(files(&b), before, "run wrote nothing");
+}
+
 /// Two joins at once on one state directory: the second is refused at once, as busy (exit 75),
 /// and writes nothing; the first completes, with the certificate of the key it saved.
 #[test]
