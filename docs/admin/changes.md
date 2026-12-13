@@ -468,7 +468,8 @@ and join endpoints now run in the controller program, `torngat-controller.servic
   keys (`--controller <host:port>` on the first controller). `--replaced` deletes the copies a
   restore in place set aside. See [Clear a standby's copy](nodes.md#clear-a-standbys-copy).
 - The store records which member is the first controller, in place of taking member 1 for it. A cluster set up by the
-  previous version has none until it is restored from a backup or set up again.
+  previous version has none until it is restored from a backup or set up again; nothing reads it to decide
+  anything since [Any controller can be removed](#any-controller-can-be-removed), so an update needs no restore for it.
 - A node of the previous version that held member 1 (the old first controller, reset and following a restored
   cluster) refuses the controller's leave of that record and logs an error at each try, harmlessly: update it.
 
