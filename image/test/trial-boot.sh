@@ -17,6 +17,9 @@
 # 4. A UKI whose TPM policy is signed by another key: no recovery key prompt; it reboots by itself
 #    into the previous UKI, and stays marked bad.
 # 5. A UKI whose boot check fails (the development images' switch): it reboots into the previous one.
+#    So does one whose agent's profiles are loaded in complain mode (torngat.test.apparmor=complain,
+#    the development images' AppArmor switch, H5): the boot check says so. Every trial boot that is
+#    marked good runs under the profiles: the six in enforce mode, the agent under its own.
 # 6. A power-off during the trial boot stays a power-off, and the next boot is the previous UKI. So
 #    does a power cut.
 # 7. A UKI with no tries left, booted again (the only entry, as when chosen in the boot menu), is a
@@ -80,6 +83,7 @@ make_uki good "$keys/dev-pcr.key"
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/other-pcr.key" 2>/dev/null
 make_uki other-pcr "$work/other-pcr.key"
 make_uki check-fails "$keys/dev-pcr.key" torngat.test.boot-check=fail
+make_uki complain "$keys/dev-pcr.key" torngat.test.apparmor=complain
 # Waits forever for a device that never comes, as for the root's: a mount that the system needs
 # (local-fs.target), and one that initrd.target needs (ordered by its options only: a mount before
 # local-fs.target in the initrd would make an ordering cycle with make-root).
@@ -125,6 +129,7 @@ expect_good() { # VARS UNLOCK WHAT
   [ "$(guest systemctl is-active torngat-boot-check.service systemd-bless-boot.service | xargs)" = "active active" ] ||
     fail "$3: the new UKI was not marked good"
   guest test -e "/efi/EFI/Linux/torngat_$new.efi" || fail "$3: the new UKI keeps its counter: $(guest ls /efi/EFI/Linux)"
+  under_profiles "$3"
   no_failed_units
   shut_down
   [ "$(others)" = "torngat_$new.efi" ] || fail "$3: after the trial: $(others)"
@@ -227,6 +232,17 @@ not_blessed_report "a failed boot check"
 ! grep -aq 'the root was not unlocked' "$dir/serial.log" || fail "a failed boot check: the root was refused"
 shut_down
 expect_bad "after the failed boot check"
+
+try complain
+REUSE=1 start node "$work/setup.fd"
+# The boot check waits for enforce mode until its own bound (TimeoutStartSec=15min) runs out.
+expect_previous "the agent's profiles in complain mode" $((900 + 600))
+grep -aq 'failed its trial boot' "$dir/serial.log" || fail "complain mode: the fallback was not the trial boot's"
+guest "journalctl -b -1 -o cat | grep -qF \"the agent's profiles to be loaded in enforce mode\"" ||
+  fail "complain mode: the boot check did not fail for the profiles' mode"
+not_blessed_report "the agent's profiles in complain mode"
+shut_down
+expect_bad "after the profiles in complain mode"
 
 # Powered off while the boot check runs (it needs 30 s): stopping it must not turn into a reboot.
 try good

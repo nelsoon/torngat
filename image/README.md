@@ -467,10 +467,12 @@ has no second copy: one that fails to start cannot fall back.
 `CERT=FILE SSH_KEY=KEY KEYS=DIR image/test/trial-boot.sh IMAGE` (a `--dev` image, same environment
 as `test/sealed-root.sh`) tests this: the layout; a new UKI marked good on a sealed node before and
 after it is set up; the fallback after a TPM refusal (no prompt), a failed boot check, a power-off and
-a power cut; a failed mark-good; waits forever in the system and in the initrd; an entry with no tries
+a power cut, and the agent's profiles in complain mode (`torngat.test.apparmor=complain`); a failed
+mark-good; waits forever in the system and in the initrd; an entry with no tries
 left that asks for the recovery key as a normal boot; on a machine without a TPM, a UKI marked good
 and a failed check that falls back; and, with two disks, that `/efi` is the boot partition booted
-from, and that a copy of the image attached later keeps it from being mounted. About 90 minutes.
+from, and that a copy of the image attached later keeps it from being mounted. Each UKI marked good
+runs under the agent's profiles. About 90 minutes.
 
 `image/test/host-update.sh` is the lab test of `torngatd host-update` on a real machine that runs the
 image (not a VM it starts): a trial that succeeds and one that fails, both slot directions, power cuts
@@ -546,7 +548,9 @@ it, a file that is not a regular one or is larger than 1 GiB. A root hash in an 
 ours is ignored by the merge, and `/var/lib/extensions.mutable` is not used by it. The version rule,
 with extensions it signs with KEY: no version line, a version that is not a release version, an older
 one, and ours once a newer one is installed are refused; a newer one and the same again install; with
-nothing merged, ours installs.
+nothing merged, ours installs. The agent's AppArmor profiles: an install restarts the agent, the six
+profiles in enforce mode; an extension without profiles, and one whose profiles do not load, are not
+installed, and ours is put back with its profiles loaded and the agent restarted.
 `image/test/zfs-db.sh IMAGE` does the `--zfs` case with an image built with `--zfs`. See
 `docs/SECURITY-NOTES.md` for the limits.
 

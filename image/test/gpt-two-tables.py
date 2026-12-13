@@ -16,6 +16,9 @@ and GOOD's in the backup GPT: the kernel takes the primary, blkid and partx refu
 its own usable range) and read the backup. With --outside both GPTs are GOOD's with one more entry
 first, on sectors 1 to 33, outside the usable range: the kernel makes a partition of it, blkid and
 partx skip it. Used by extensions.sh.
+
+"At 32 MiB" is at the first MiB boundary past GOOD's data when GOOD is larger (OTHER's data must not
+fall on GOOD's partitions).
 """
 import struct
 import sys
@@ -63,7 +66,8 @@ def main():
         sys.argv
     gdata, gh, gparts = read_gpt(good)
     _, _, oparts = read_gpt(other)
-    size = max(len(gdata), 32 << 20) + sum(len(b) + 4096 for _, b, _ in oparts) + (2 << 20)
+    base = max(32 << 20, -(-len(gdata) // (1 << 20)) * (1 << 20))  # OTHER's partitions start here
+    size = base + sum(len(b) + 4096 for _, b, _ in oparts) + (2 << 20)
     size = -(-size // 4096) * 4096
     buf = bytearray(size)
 
@@ -81,7 +85,7 @@ def main():
         put(64 * 512, ent)
         put((last - 32) * 512, ent)
         put(last * 512, header(last, 1, 96, last - 33, gh[56:72], last - 32, ent, rev))
-        k, at, starts = 4096, (32 << 20) // 4096, []
+        k, at, starts = 4096, base // 4096, []
         for _, body, _ in oparts:
             starts.append(at)
             put(at * k, body)
@@ -90,7 +94,7 @@ def main():
         put(2 * k, ent4)
         put(k, header(1, size // k - 1, 6, size // k - 7, uuid.uuid4().bytes_le, 2, ent4))
     else:
-        at, starts = (32 << 20) // 512, []
+        at, starts = base // 512, []
         for _, body, _ in oparts:
             starts.append(at)
             put(at * 512, body)

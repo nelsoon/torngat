@@ -59,6 +59,13 @@
 #    an installed file whose check fails for any reason (its version not a release version, its
 #    mount or its mktemp made to fail, a foreign file) refuses ours, nothing changed; once the foreign
 #    file is removed, and with nothing installed, ours installs.
+# 9. The agent's AppArmor profiles (#144, S1-9b), with extensions built from the tree as in 8: after
+#    an install the six are loaded in enforce mode and the agent was restarted (Q221 a), whether it
+#    ran or not (on a node not set up its start is skipped, and the restart is still asked for). One
+#    without profiles is not installed and ours is put back (Q168 a); so is one whose profiles do not
+#    load, after which ours's are loaded again and the agent is restarted under them. With the agent
+#    masked for maintenance (Q227 b) an install completes, the agent is not started and the
+#    installer says so; once unmasked it starts.
 #
 #   SSH_KEY=KEY CERT=FILE KEY=FILE image/test/extensions.sh IMAGE
 #   KEY: the private key of CERT (a development key: --dev builds make it in their key directory),
@@ -453,12 +460,14 @@ mkext() { # NAME VERSION: an extension signed with KEY, as sysext/build.sh makes
 mkext older "$older_v"
 mkext newer "$newer_v"
 mkext notrelease 9999.01.0
-# The same tree with another extension-release (sysext/build.sh writes only its own), signed with KEY.
-mkrel() { # NAME RELEASE-FILE-TEXT
+# The same tree with another extension-release (sysext/build.sh writes only its own), signed with KEY;
+# CMD, when given, changes the tree first (run in it).
+mkrel() { # NAME RELEASE-FILE-TEXT [CMD]
   mkdir -p "$work/tree-$1/usr/lib/extension-release.d"
   cp -a "$here/../sysext/tree/." "$work/tree-$1/"
   install -D -m 0755 "$work/torngatd" "$work/tree-$1/usr/bin/torngatd"
   printf %s "$2" >"$work/tree-$1/usr/lib/extension-release.d/extension-release.torngat-platform"
+  [ -z "${3:-}" ] || (cd "$work/tree-$1" && eval "$3") || fail "$1: the tree could not be changed"
   systemd-repart --make-ddi=sysext --copy-source="$work/tree-$1" --empty=create --size=auto --seed=random \
     --private-key="$key" --certificate="$cert" --dry-run=no "$work/ext-$1.raw" >"$work/repart.log" 2>&1 ||
     { cat "$work/repart.log" >&2; fail "systemd-repart ($1)"; }
@@ -478,7 +487,7 @@ version_refused older "version $older_v is older than the merged platform extens
 # Another OS version: past the checks, not merged by systemd-sysext, ours put back.
 sum=$(guest "sha256sum <$ext")
 if guest "torngat-install-extension /var/tmp/otheros.raw" >"$work/out" 2>&1; then cat "$work/out" >&2; fail "otheros: installed"; fi
-grep -qF 'does not merge; putting the previous extension back' "$work/out" || { cat "$work/out" >&2; fail "otheros: unexpected outcome"; }
+grep -qF 'does not merge or its AppArmor profiles do not load or it has none; putting the previous extension back' "$work/out" || { cat "$work/out" >&2; fail "otheros: unexpected outcome"; }
 merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$sum" ] ||
   fail "otheros: ours is not back in place and merged"
 echo "ok: torngat-install-extension installs one for another OS version, it does not merge, ours is put back"
@@ -658,5 +667,49 @@ grep -qF '/var/tmp/missing.raw is not a regular file' "$work/out" && ! grep -qF 
   { cat "$work/out" >&2; fail "bad argument: unexpected outcome"; }
 guest "test -e $prevf && rm $prevf"
 echo "ok: a bad argument is refused before a leftover is looked at"
+
+# 9. The agent's AppArmor profiles. Ours is merged here, at its version. When the system manager last
+# tried to start the agent (each start, whether its conditions hold or not).
+agent_tried() { guest "systemctl show -P ConditionTimestampMonotonic torngatd.service"; }
+under_profiles "ours, installed"
+# Ours's tree, with ours's extension-release, changed.
+release=$(guest "cat /usr/lib/extension-release.d/extension-release.torngat-platform")$'\n'
+mkrel noprofiles "$release" 'rm -r usr/lib/torngat/apparmor.d'
+mkrel badprofiles "$release" 'printf "not a rule\n" >>usr/lib/torngat/apparmor.d/rules/nft'
+copy_in noprofiles badprofiles
+# Installed again: the agent is restarted (Q221 a), under the profiles.
+before=$(agent_tried)
+guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "ours again: not installed"; }
+[ "$(agent_tried)" != "$before" ] || fail "ours again: the agent was not restarted"
+under_profiles "ours, installed again"
+echo "ok: an install restarts the agent, the six profiles in enforce mode"
+# Masked for maintenance, as the admin procedures do (Q227 b): installed, not started, said so.
+guest "systemctl mask --runtime torngatd" >/dev/null 2>&1 || fail "masked: the mask failed"
+masked_fail() { guest "systemctl unmask --runtime torngatd"; cat "$work/out" >&2; fail "masked: $1"; }
+before=$(agent_tried)
+guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || masked_fail "not installed"
+grep -qF 'torngatd is masked for maintenance: not restarted' "$work/out" && ! grep -qi 'failed to restart' "$work/out" ||
+  masked_fail "unexpected outcome"
+[ "$(agent_tried)" = "$before" ] || masked_fail "the agent was started"
+guest "systemctl unmask --runtime torngatd && systemctl start torngatd" || fail "masked: the unmask and start failed"
+[ "$(agent_tried)" != "$before" ] || fail "masked: the agent was not started once unmasked"
+merged && under_profiles "masked, then unmasked"
+echo "ok: with the agent masked an install completes, says so and leaves it stopped; unmasked, it starts"
+# Without profiles (Q168 a), and with profiles that do not load: not installed, ours back, its
+# profiles loaded again and the agent restarted on the way out (the trap).
+for n in noprofiles badprofiles; do
+  before=$(agent_tried)
+  if guest "torngat-install-extension /var/tmp/$n.raw" >"$work/out" 2>&1; then fail "$n: installed"; fi
+  grep -qF 'does not merge or its AppArmor profiles do not load or it has none; putting the previous extension back' "$work/out" ||
+    { cat "$work/out" >&2; fail "$n: unexpected outcome"; }
+  merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$osum" ] || fail "$n: ours is not back in place and merged"
+  guest test -s /usr/lib/torngat/apparmor.d/torngat-agent || fail "$n: ours's profiles are not merged"
+  [ "$(agent_tried)" != "$before" ] || fail "$n: the agent was not restarted"
+  under_profiles "$n refused"
+  echo "ok: an extension $( [ $n = noprofiles ] && echo without profiles || echo whose profiles do not load) is not installed; ours is put back, its profiles loaded, the agent restarted"
+done
+guest "journalctl -u torngat-apparmor -b --no-pager -o cat | grep -q 'not a rule\|syntax error'" ||
+  fail "badprofiles: the loader did not refuse its rules"
+no_failed_units
 done_with
 echo "PASS"

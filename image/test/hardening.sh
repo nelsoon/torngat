@@ -18,7 +18,10 @@
 #
 # Environment: NODE (required), SSH_PORT (default 22), SSH_KEY (required), BOOT_WAIT (seconds,
 # scenario reboot, default 900). Scenario reboot writes a file in the node's /etc/sysctl.d, reboots
-# the node and removes the file after: run it only against a test machine.
+# the node and removes the file after: run it only against a test machine. ZFS_DISK (scenario
+# stacks, optional): a disk of the node, its first 16 MiB zero (refused otherwise), on which root
+# makes a pool (the operator's part: the profile refuses the agent a write to a whole disk) that is
+# imported, given a volume and exported under the zfs tools' stack; its start is written over.
 set -euo pipefail
 port=${SSH_PORT:-22}
 wait_boot=${BOOT_WAIT:-900}
@@ -396,6 +399,13 @@ scenario_profile() {
     'mv /var/lib /var/.l0-lib || exit 1; mv /var/.l0-lib /var/lib; exit 0'
   ok "the controller's directory: its key, links, a directory, its rename and /var/lib's are refused"
 
+  # The node's password hashes and an SSH host key (Q222 a): opened, never read out.
+  probe_refuses "refuse /etc/shadow" "Permission denied" ': </etc/passwd' ': </etc/shadow'
+  f=$(guest 'ls /etc/ssh/ssh_host_*_key 2>/dev/null | head -1')
+  [ -n "$f" ] || fail "the node has no SSH host key"
+  probe_refuses "refuse the SSH host key $f" "Permission denied" ': </etc/ssh/sshd_config' ": <$f"
+  ok "the password hashes and the SSH host keys are refused, /etc/passwd and sshd_config read"
+
   # Writes where root programs read. The controls: LVM's metadata copies, the agent's /run/torngat.
   for f in /etc/ld.so.preload /etc/systemd/system/l0.conf; do
     probe_refuses "refuse a write to $f" "Permission denied" \
@@ -437,13 +447,13 @@ scenario_profile() {
 # N9: each tool under the agent's rules stacked with its own profile; what each may and may not reach.
 scenario_stacks() {
   has_probe || return 0
-  local t out
+  local t out got
   # nft: rules from a file it may read are parsed (a syntax error); the agent's state is refused.
   probe_refuses "refuse the agent's state to nft" "Permission denied" \
     'nft -c -f /etc/protocols 2>&1 | grep -q "syntax error"' 'nft -c -f /var/lib/torngat/node.json'
   # ip: the same pair; a block device; ip netns exec (no exec rule, no sysfs mount).
   probe_refuses "refuse the agent's state to ip" "Permission denied" \
-    'ip -b /usr/share/iproute2/rt_protos 2>&1 | grep -qv "Permission denied"' 'ip -b /var/lib/torngat/node.json'
+    '! { ip -b /usr/share/iproute2/rt_protos 2>&1 | grep -q "Permission denied"; }' 'ip -b /var/lib/torngat/node.json'
   probe_refuses "refuse a block device to ip" "Permission denied" ': </dev/vda || : </dev/sda' \
     'ip -b /dev/vda 2>&1 || ip -b /dev/sda'
   out=$(as_probe 'ip netns add l0-stacks && ip netns exec l0-stacks /usr/bin/true; r=$?; ip netns del l0-stacks; exit $r' 2>&1) &&
@@ -463,10 +473,37 @@ scenario_stacks() {
     'cryptsetup isLuks --disable-locks /var/lib/torngat/node.json'
   # zpool: only with ZFS on the node.
   if guest 'test -e /sys/module/zfs && command -v zpool >/dev/null'; then
-    # A search for pools fails when none is found: each side fails only on a refusal.
-    local scan='o=$(zpool import -d "$0" 2>&1); echo "$o"; case $o in *"Permission denied"*) exit 1 ;; esac'
-    probe_refuses "refuse the agent's state to zpool" "Permission denied" \
-      "sh -c '$scan' /dev/disk/by-id" "sh -c '$scan' /var/lib/torngat"
+    # The control: zpool runs under the stack (exit 0, with or without pools). A search for pools in
+    # the agent's state fails only on a refusal (it fails too when it finds none).
+    probe_refuses "refuse the agent's state to zpool" "Permission denied" 'zpool list -H >/dev/null' \
+      'o=$(zpool import -d /var/lib/torngat 2>&1); echo "$o"; case $o in *"Permission denied"*) exit 1 ;; esac'
+    if [ -n "${ZFS_DISK:-}" ]; then
+      # Only a disk whose first 16 MiB are zero (as the agent formats nothing else).
+      guest "cmp -s -n 16777216 $ZFS_DISK /dev/zero" || fail "ZFS_DISK $ZFS_DISK: its first 16 MiB are not zero"
+      # The pool made by root and exported, as an operator makes one (a whole disk is written: the
+      # profile refuses that to the agent, the control); then what the agent does, under its zfs
+      # tools' stack (aa-exec, one command each: the agent's rules run no shell): the import from
+      # the agent's search directory, a volume made and destroyed, the export. The label of zpool
+      # started by the probe read from a root shell while it runs.
+      local zpool_out zstack="torngat-agent//&torngat-agent-zfs"
+      zpool_out=$(guest "$(as_label "$zstack" "zpool create -o cachefile=none l0-stacks $ZFS_DISK")" 2>&1) &&
+        { guest "zpool destroy -f l0-stacks"; fail "the zfs tools' stack made a pool on a whole disk"; }
+      [[ $zpool_out == *"Error preparing/labeling disk"* ]] || fail "zpool create under the stack failed, but not on the disk: $zpool_out"
+      guest "zpool create -o cachefile=none l0-stacks $ZFS_DISK && zpool export l0-stacks" || fail "root could not make the pool"
+      for c in "zpool import -N -d /dev/disk/by-id -o cachefile=none l0-stacks" "zfs create -V 64M l0-stacks/v" \
+        "zfs destroy l0-stacks/v" "zpool export l0-stacks"; do
+        zpool_out=$(guest "$(as_label "$zstack" "$c")" 2>&1) && continue
+        guest "zpool import -N -d /dev/disk/by-id l0-stacks 2>/dev/null; zpool destroy -f l0-stacks 2>/dev/null; true"
+        fail "under the zfs tools' stack, $c failed: $zpool_out"
+      done
+      got=$(label /usr/sbin/zpool events -f)
+      [[ $got == *torngat-agent-zfs* ]] || fail "zpool started by the probe is not stacked with torngat-agent-zfs: $got"
+      # Root destroys the pool and clears its labels (a destroyed pool keeps them), then the disk's start.
+      guest "zpool import -N -d /dev/disk/by-id -o cachefile=none l0-stacks && zpool destroy l0-stacks &&
+        for p in $ZFS_DISK-part*; do zpool labelclear -f \$p; done; wipefs -q -a $ZFS_DISK &&
+        dd if=/dev/zero of=$ZFS_DISK bs=1M count=16 status=none" || fail "root could not destroy the pool"
+      ok "a pool on $ZFS_DISK: not made by the zfs tools' stack (root makes it), imported, given a volume and exported under it"
+    fi
   else
     note "no ZFS on this node: zpool not checked"
   fi
@@ -509,15 +546,16 @@ scenario_rootdev() {
   has_probe || return 0
   other=$(guest "ls /dev | grep -E '^dm-[0-9]+\$' | grep -vx $node | head -1")
   [ -n "$other" ] || fail "no other device-mapper device to open (the control)"
-  for name in "/dev/$node" /dev/mapper/root "$(guest "ls /dev/disk/by-id/dm-name-root 2>/dev/null || true")" \
-    "$(guest "ls -d /dev/disk/by-uuid/* | while read -r l; do [ \"\$(readlink -f \$l)\" = /dev/$node ] && echo \$l; done | head -1")"; do
-    [ -n "$name" ] || continue
+  local names
+  names=$(guest "for l in /dev/disk/by-*/*; do [ \"\$(readlink -f \$l)\" = /dev/$node ] && echo \$l; done; true")
+  [ -n "$names" ] || fail "no /dev/disk/by-* link to the root's mapping"
+  for name in "/dev/$node" /dev/mapper/root $names; do
     probe_refuses "refuse the root's device as $name" "Permission denied" \
       "dd if=/dev/$other of=/dev/null count=1 status=none" "dd if=$name of=/dev/null count=1 status=none"
   done
   probe_refuses "refuse the root's device through a loop device" "Permission denied" \
     "dd if=/dev/$other of=/dev/null count=1 status=none" "l=\$(losetup -f --show -r /dev/$node) || exit 1; losetup -d \$l; exit 0"
-  ok "the agent's rules refuse the root's device by each of its names and through a loop device"
+  ok "the agent's rules refuse the root's device by each of its names ($(wc -w <<<"$names") under /dev/disk) and through a loop device"
   # L0 7 (e): a second mapping over the mounted root is refused by the kernel (busy).
   if out=$(guest "dmsetup create l0-second --table '0 8 linear /dev/mapper/root 0'" 2>&1); then
     guest 'dmsetup remove l0-second'
