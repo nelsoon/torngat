@@ -540,3 +540,51 @@ fn the_agent_runs_under_its_profile_or_not_at_all() {
     assert!(!words("Wants").contains(&"torngat-apparmor.service"));
     assert!(!image_file("sysext/tree/usr/lib/systemd/system/torngatd.service.d").exists());
 }
+
+/// The maintenance mask (Q227 b): the procedures that stop the agent mask `torngatd` only, so the
+/// agent must be the one thing that starts the controller program. Its unit has no `[Install]`
+/// (nothing enables it), no unit of the image (any kind, any directory) pulls it in or names it as
+/// what it triggers, and no `.wants` or `.requires` link names it.
+#[test]
+fn only_the_agent_starts_the_controller_program() {
+    const UNIT: &str = "torngat-controller.service";
+    const STARTS: [&str; 9] = [
+        "Wants",
+        "Requires",
+        "BindsTo",
+        "Upholds",
+        "OnSuccess",
+        "OnFailure",
+        "Unit",
+        "Service",
+        "Also",
+    ];
+    let own = image_file(&format!("sysext/tree/usr/lib/systemd/system/{UNIT}"));
+    assert!(
+        !lines(&std::fs::read_to_string(&own).unwrap()).contains(&"[Install]"),
+        "{UNIT} has an [Install] section"
+    );
+    let mut paths = Vec::new();
+    for dir in UNIT_DIRS {
+        walk(&image_file(dir), &mut paths);
+    }
+    for path in paths {
+        if path.file_name().and_then(|n| n.to_str()) == Some(UNIT) {
+            assert_eq!(path, own, "another file or link named {UNIT}");
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for key in STARTS {
+            for value in values(&text, key) {
+                assert!(
+                    !value.split_whitespace().any(|u| u == UNIT),
+                    "{} starts {UNIT} ({key}={value})",
+                    path.display()
+                );
+            }
+        }
+    }
+}

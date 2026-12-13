@@ -249,8 +249,13 @@ Its files are in `/var/lib/torngat-controller`; the agent never opens them.
   starting the agent while you work (an [extension install](install.md) restarts it; a masked agent is left stopped,
   and the install says so). Only the agent starts `torngat-controller`: masking the agent is enough. When you are done,
   `systemctl unmask --runtime torngatd`, then `systemctl start torngatd`; a start before the unmask is refused. A
-  reboot unmasks it too (the mask is in `/run`). Run those commands, and
-  `init`, as root: each does its work in `/var/lib/torngat-controller` as the user `torngat-controller` by itself.
+  reboot unmasks it too (the mask is in `/run`). Use `--runtime`: a mask without it is kept in `/etc` and holds the
+  agent stopped after every reboot too. Run those commands, and `init`, as root: each does its work in
+  `/var/lib/torngat-controller` as the user `torngat-controller` by itself.
+- A forgotten unmask leaves the node without its agent until you unmask and start it, or until it reboots.
+  `torngat node list` does not show it: the node keeps its phase and the versions it last reported, and only its
+  certificate's `WARNING` appears, when expiry is near. On the node, `systemctl show -P LoadState torngatd` prints
+  `masked`.
 - Logs: `journalctl -u torngatd -u torngat-controller`.
 - When the node's membership ends, the agent stops the controller program and has its directory emptied by
   `torngat-controller-wipe.service`, as the controller's user. The controller program keeps its own copy of the

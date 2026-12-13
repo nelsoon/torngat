@@ -261,7 +261,8 @@ host or network, or a certificate the cluster did not issue count as no answer. 
 this controller's peer address gives no connection, which is no answer: the probe does not try again from another
 address then. Make sure no firewall between the controllers drops port 7445 before you trust a `no answer`.
 
-Stop that controller first, or, if a majority of the voters is up, start `torngatd` on this controller instead. It is
+Stop that controller first, or, if a majority of the voters is up, start `torngatd` on this controller instead
+(`systemctl unmask --runtime torngatd`, then `systemctl start torngatd`). It is
 also refused when this node cannot make the probe itself (no certificate to dial with, its peer address cannot be
 used): fix that and run it again. A voter that gives no answer is tried a second time. Then it shows what the copy
 holds, what each other voter did (`no answer`, with the reason: refused, timed out, unreachable, or a certificate
@@ -270,6 +271,8 @@ a controller cut off from this machine may still run. Check from a machine that 
 
 To go on, type the first 8 digits of the cluster uid it shows. Anything else stops it with nothing changed. Right
 after you type it, it tries the other voters again: one that came back meanwhile stops it, with nothing changed.
+If you give up the recovery there, unmask the agent before you start it: `systemctl unmask --runtime torngatd`,
+then `systemctl start torngatd`.
 
 It then makes this controller the only voter of its store, and:
 
@@ -373,8 +376,10 @@ not start on that node, nor do the commands that change the store: they name `/v
 The node's status hints at it, `controller_refusal: recovery_cut_short` (`torngat node show <node>`), while the
 controller program is not running; the agent and the node's own work go on. The status is the program's word, not
 evidence: before you run anything, check on the node that `/var/lib/torngat-controller/recover.json` exists, or that
-`journalctl -u torngat-controller` has the line `... was cut short on this node`. Then run
-`torngatd recover-store` again with the same arguments. If it was cut before it swapped the stores, that run throws
+`journalctl -u torngat-controller` has the line `... was cut short on this node`. Then mask and stop the agent
+(`systemctl mask --runtime torngatd`, then `systemctl stop torngatd torngat-controller`) and run
+`torngatd recover-store` again with the same arguments; once it is done, `systemctl unmask --runtime torngatd`,
+then `systemctl start torngatd`. If it was cut before it swapped the stores, that run throws
 its copy away (and the directory it may have made for the store under `replaced/`), removes `recover.json` and
 stops, the store as it was: run it once more to recover (it asks again). If
 it was cut during the swap, it finishes it without asking anything. Do not remove `recover.json` or `store.new` by hand (but see

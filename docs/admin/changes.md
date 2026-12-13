@@ -41,8 +41,10 @@ node; without them no update can be made.
   not running, so that it runs under the profiles just loaded. The command it prints to finish an install by hand
   does the same. The controller program is still restarted only if it runs.
 - The procedures that stop the node daemon (new recovery code, restore in place, recover-store, member reset,
-  set-controller) now mask it first (`systemctl mask --runtime torngatd`) and unmask it before they start it again,
-  so that nothing starts it meanwhile. `torngat-install-extension` leaves a masked daemon stopped and says so.
+  set-controller, set-admin-key) now mask it first (`systemctl mask --runtime torngatd`) and unmask it before they
+  start it again, so that nothing starts it meanwhile. `torngat-install-extension` leaves a masked daemon stopped and says so. A
+  forgotten unmask leaves the node without its daemon until it reboots, and `torngat node list` does not show it
+  ([The two programs of a node](nodes.md#the-two-programs-of-a-node)).
 - The profiles deny the node daemon the node's password hashes (`/etc/shadow`, `/etc/gshadow` and their backups), its old passwords (`/etc/security/opasswd`) and its SSH host keys.
 
 ## One join at a time on a node
@@ -527,10 +529,15 @@ controller of the cluster (standby controllers do not count). On the controller,
 (instances keep running):
 
 ```sh
-systemctl stop torngatd
+systemctl mask --runtime torngatd
+systemctl stop torngatd torngat-controller
 torngatd set-admin-key torngatk1-sha256:...
+systemctl unmask --runtime torngatd
 systemctl start torngatd
 ```
+
+The mask keeps anything from starting the agent meanwhile; a start before the unmask is refused, and a reboot
+unmasks it ([The two programs of a node](nodes.md#the-two-programs-of-a-node)).
 
 It refuses, and changes nothing, while `torngatd` runs, on a node that is not the controller, and when the cluster has
 more than one voting controller: a lost key on such a cluster means a [restore](backup.md#restore) with `--admin-key`.
