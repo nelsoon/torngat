@@ -1449,10 +1449,11 @@ async fn a_console_on_a_cut_off_leader_ends_within_its_grace() {
 }
 
 /// A client that does not read does not hold the end of a session: the node's side is released
-/// first, and the close frame gets its bound (1 s in production, 5 s here) and is then given up. The guest fills what
-/// the socket can hold, the leader is cut off, and the client reads nothing until well after the
-/// bound: what it then reads ends by EOF or an error, soon, without a close frame (a close frame
-/// with no bound would still be waiting, and be delivered, once the client reads).
+/// first, and the close frame gets its bound (1 s in production, 5 s here) and is then given up.
+/// The guest fills what the socket can hold, the leader is cut off, and the client reads nothing
+/// until well after the bound: what it then reads ends by EOF or an error, soon, without a close
+/// frame (a close frame with no bound would still be waiting, and be delivered, once the client
+/// reads).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_does_not_read_does_not_hold_the_end_of_a_session() {
     use futures_util::StreamExt;
@@ -1566,7 +1567,8 @@ async fn a_console_opened_as_the_lead_comes_back_is_not_closed_at_once() {
     let up = std::time::Instant::now();
     let old = match up.checked_sub(3 * grace) {
         Some(old) => old,
-        // A clock started less than that ago (a machine just booted): wait until there is such an instant.
+        // A clock started less than that ago (a machine just booted): wait until there is such
+        // an instant.
         None => {
             tokio::time::sleep(3 * grace).await;
             up
