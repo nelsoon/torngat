@@ -1435,11 +1435,11 @@ async fn a_console_on_a_cut_off_leader_ends_within_its_grace() {
     three.shutdown().await;
 }
 
-/// A client that does not read does not hold the end of a session: the close frame goes within
-/// `CLOSE_WITHIN` (1 s) of the end and is then given up, and the node's side is released at once.
-/// The guest fills what the socket can hold, the leader is cut off, and the client reads nothing
-/// until well after the bound: what it then reads ends without a close frame (given a longer
-/// bound, the frame would still have been delivered).
+/// A client that does not read does not hold the end of a session: the node's side is released
+/// first, and the close frame gets `CLOSE_WITHIN` (1 s) and is then given up. The guest fills what
+/// the socket can hold, the leader is cut off, and the client reads nothing until well after the
+/// bound: what it then reads ends by EOF or an error, soon, without a close frame (a close frame
+/// with no bound would still be waiting, and be delivered, once the client reads).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_does_not_read_does_not_hold_the_end_of_a_session() {
     use futures_util::StreamExt;
@@ -1456,10 +1456,11 @@ async fn a_client_that_does_not_read_does_not_hold_the_end_of_a_session() {
     });
     let mut ws = three.session(three.api(leader), CONSOLE).await.unwrap();
     let (typed, guest) = nodes[&leader].last();
-    // The guest writes until nothing more goes: the socket's buffers and the channel are full.
+    // The guest writes until a send is blocked for 2 s: the socket's buffers and the channel are
+    // full and the relay is stuck in its send to the client.
     let mut sent = 0;
     while guest
-        .send_timeout(vec![b'x'; 64 * 1024], Duration::from_millis(500))
+        .send_timeout(vec![b'x'; 64 * 1024], Duration::from_secs(2))
         .await
         .is_ok()
     {
@@ -1474,10 +1475,27 @@ async fn a_client_that_does_not_read_does_not_hold_the_end_of_a_session() {
         grace + torngat_apiserver::LEADS_EVERY + Duration::from_secs(1) + Duration::from_secs(2),
     )
     .await;
-    let mut closed = false;
-    while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
-        closed |= matches!(m, Message::Close(_));
+    let (mut closed, mut ended) = (false, false);
+    let reading = Instant::now();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+            Err(_) => break,
+            Ok(None | Some(Err(_))) => {
+                ended = true;
+                break;
+            }
+            Ok(Some(Ok(m))) => closed |= matches!(m, Message::Close(_)),
+        }
     }
+    assert!(
+        ended,
+        "the session never ended: the client read to its timeout"
+    );
+    assert!(
+        reading.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        reading.elapsed()
+    );
     assert!(
         !closed,
         "the close frame was still sent to a client that did not read"
