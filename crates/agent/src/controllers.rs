@@ -382,11 +382,12 @@ impl QuickWait {
 /// controller left out): among the entries marked `streams`, in the list's order, the one at
 /// [`start_of`] (the same for one node every time, spread over the voters for many nodes).
 /// `None`, the stream on the session's controller (the leader), when no entry is marked, when the
-/// one chosen is `session` (the address the session dialed), or when it is `held` back.
+/// one chosen is `session` (the address the session dialed, compared as a socket address; `None`
+/// when it is not one), or when it is `held` back.
 pub fn choose(
     name: &str,
     list: &[Listed],
-    session: &str,
+    session: Option<SocketAddr>,
     held: impl Fn(SocketAddr) -> bool,
 ) -> Option<SocketAddr> {
     let marked: Vec<SocketAddr> = list
@@ -395,8 +396,27 @@ pub fn choose(
         .map(|c| c.address)
         .collect();
     let chosen = *marked.get(start_of(name, marked.len()))?;
-    (chosen.to_string() != session && !held(chosen)).then_some(chosen)
+    (Some(chosen) != session && !held(chosen)).then_some(chosen)
 }
+
+/// [`choose`] for the node of `follow`; none at all on a node whose list leaves its own entry
+/// out ([`Follow::but`]: a controller's), which is a member of the store and takes
+/// its stream from the leader (Q175 a: a voter would refuse it).
+pub fn voter_of(
+    follow: &Follow,
+    list: &[Listed],
+    session: Option<SocketAddr>,
+    held: impl Fn(SocketAddr) -> bool,
+) -> Option<SocketAddr> {
+    if follow.but().is_some() {
+        return None;
+    }
+    choose(&follow.node, list, session, held)
+}
+
+/// The longest a node waits for a voter's stream to open (its connection, TLS and the answer to
+/// `Sync`), before it takes the stream from the leader: the session's other calls wait for it.
+pub const VOTER_OPEN: Duration = Duration::from_secs(5);
 
 /// How long a voter that gave the node no stream is not chosen again, before its random part
 /// ([`HoldBack`]).

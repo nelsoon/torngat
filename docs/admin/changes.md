@@ -34,10 +34,11 @@ node; without them no update can be made.
   their stream](cli.md#where-nodes-take-their-stream)). Turn it on only once every controller and every node runs
   this release; nothing checks that for you.
 - With it on, a node keeps its connection to the leader for everything else (registration, reports, keys,
-  requests) and opens a second one to its controller. When that controller cannot serve it (it stops, is cut off,
-  runs an earlier release, or the setting is turned off), the node takes its stream from the leader at once, with
-  one more comparison there, and does not choose that controller again for a minute or more. Nodes that are
-  members of the store (controllers and standby controllers) always take their stream from the leader.
+  requests) and opens a second one to the voting controller chosen from its name. When that controller cannot serve
+  it (it stops, is cut off, does not answer within 5 seconds, runs an earlier release, or the setting is turned
+  off), the node takes its stream from the leader at once, with one more comparison there, and does not choose that
+  controller again for a minute or more. Nodes that are members of the store (controllers and standby controllers)
+  always take their stream from the leader.
 - Nothing to do on update: the setting starts at `leader`.
 
 ## Controllers prepare to share the nodes' streams

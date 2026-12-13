@@ -664,10 +664,11 @@ fn a_kept_list_keeps_its_marks() {
 fn a_node_chooses_its_voter_from_its_name() {
     let addrs = ["192.0.2.1:7443", "192.0.2.2:7443", "192.0.2.3:7443"];
     let free = |_: SocketAddr| false;
-    let session = "192.0.2.1:7443";
+    let session = Some(a("192.0.2.1:7443"));
+    let other = Some(a("192.0.2.9:7443"));
     let none = take_marked_but(&marked_json(&addrs, &[]), false, None).unwrap();
-    assert_eq!(choose("n1", &none, "192.0.2.9:7443", free), None);
-    assert_eq!(choose("n1", &[], "192.0.2.9:7443", free), None);
+    assert_eq!(choose("n1", &none, other, free), None);
+    assert_eq!(choose("n1", &[], other, free), None);
 
     // Two marked of three (the third, not marked, is never chosen).
     let list = take_marked_but(&marked_json(&addrs, &[0, 1]), false, None).unwrap();
@@ -676,20 +677,19 @@ fn a_node_chooses_its_voter_from_its_name() {
     for i in 0..200 {
         let name = format!("node-{i}");
         let expected = marked[start_of(&name, 2)];
-        let got = choose(&name, &list, "192.0.2.9:7443", free);
+        let got = choose(&name, &list, other, free);
         assert_eq!(got, Some(expected), "{name}");
-        assert_eq!(choose(&name, &list, "192.0.2.9:7443", free), got, "stable");
+        assert_eq!(choose(&name, &list, other, free), got, "stable");
         assert_ne!(got, Some(a(addrs[2])), "not marked");
         counts[start_of(&name, 2)] += 1;
         // The session's own controller, or one held back: the leader's session, never the next.
-        let own = expected.to_string();
         assert_eq!(
-            choose(&name, &list, &own, free),
+            choose(&name, &list, Some(expected), free),
             None,
             "{name}: its session's"
         );
         assert_eq!(
-            choose(&name, &list, "192.0.2.9:7443", |x| x == expected),
+            choose(&name, &list, other, |x| x == expected),
             None,
             "{name}: held back"
         );
@@ -698,6 +698,33 @@ fn a_node_chooses_its_voter_from_its_name() {
     // The session's controller is not chosen even when it is the only one marked.
     let one = take_marked_but(&marked_json(&addrs, &[0]), false, None).unwrap();
     assert_eq!(choose("n1", &one, session, free), None);
+    // Compared as a socket address: another spelling of it is the same controller (N1).
+    let v6 = take_marked_but(&marked_json(&["[2001:db8::1]:7443"], &[0]), false, None).unwrap();
+    let spelled: SocketAddr = "[2001:db8:0:0:0:0:0:1]:7443".parse().unwrap();
+    assert_eq!(choose("n1", &v6, Some(spelled), free), None);
+    assert_eq!(
+        choose("n1", &v6, None, free),
+        Some(spelled),
+        "a session not dialed at one"
+    );
+}
+
+/// Round 1, S4: a node whose list leaves its own entry out (a controller's: a
+/// member of the store) chooses no voter, whatever its list marks; another node of the same list
+/// does.
+#[test]
+fn a_members_node_chooses_no_voter() {
+    let addrs = ["192.0.2.1:7443", "192.0.2.2:7443"];
+    let list = take_marked_but(&marked_json(&addrs, &[0, 1]), false, None).unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut f = follow(dir.path());
+    let free = |_: SocketAddr| false;
+    assert!(
+        voter_of(&f, &list, None, free).is_some(),
+        "a node of no member"
+    );
+    f.own = Some("192.0.2.7:7443".into());
+    assert_eq!(voter_of(&f, &list, None, free), None);
 }
 
 /// #144 7d-2: a voter that gave no stream is held back for 60 s and a part of 30 s drawn at

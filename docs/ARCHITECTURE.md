@@ -75,13 +75,15 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   stored format is `NodeStreams`). The node (7d-2, `crates/agent/src/controllers.rs` `choose`,
   `HoldBack`, `after_voter`; `Voter` in `session`): after `Register` at the leader it takes its
   stream from the marked voter its name chooses (not the session's controller, not one held
-  back), with that stream's heartbeats there; the leader's heartbeats then carry no stream and
-  count for liveness. Any end of that stream but a new comparison asked, or a stream that does
-  not open, costs only the stream: it is taken from the leader at once in the session, no hint
+  back; a controller's node chooses none), with that stream's heartbeats there; the leader's
+  heartbeats then carry no stream and count for liveness. Any end of that stream but a new
+  comparison asked, or a stream that does not open within 5 s (`VOTER_OPEN`: the session's
+  `Requests` waits for it), costs only the stream: it is taken from the leader at once in the session, no hint
   followed, the voter held back 60 to 90 s; a new comparison asked there reopens on it only
   within the node's one 15 s allowance (`QuickWait`, kept in `Kept`). The voter's stream ends
   with the session. A voter serves no stream to a member of the store (it would name itself as
-  that member's leader; `World::is_member`). A `Sync` stream a controller ends because it no
+  that member's leader; `World::is_member`, checked again as each message is taken,
+  `take_served`). A `Sync` stream a controller ends because it no
   longer leads
   ends with the same refusal, after waiting at most the store's longest election timeout (1.2 s)
   for a leader it can name (or to be confirmed as the leader again). The agent dials that hint

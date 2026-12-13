@@ -1500,12 +1500,14 @@ impl Kept {
         self.followed().quick.at_once(asked, now)
     }
 
-    /// The voter whose stream node `name` takes in the session with `session`
-    /// ([`controllers::choose`]); `None`: the session's.
-    fn choose(&self, name: &str, session: &str) -> Option<std::net::SocketAddr> {
+    /// The voter whose stream the node of `follow` takes in the session with `session`, the
+    /// address it dialed ([`controllers::voter_of`]); `None`: the session's.
+    fn choose(&self, follow: &controllers::Follow, session: &str) -> Option<std::net::SocketAddr> {
         let now = std::time::Instant::now();
         let f = self.followed();
-        controllers::choose(name, &f.list, session, |a| f.held.held(a, now))
+        controllers::voter_of(follow, &f.list, session.parse().ok(), |a| {
+            f.held.held(a, now)
+        })
     }
 
     /// What follows the end of the stream of the voter at `addr` ([`controllers::after_voter`]);
@@ -1772,15 +1774,21 @@ async fn take_stream(
     elsewhere: &std::sync::atomic::AtomicBool,
 ) -> Result<(tonic::Streaming<torngat_proto::v1::SyncDown>, Option<Voter>), AgentError> {
     if let Some(addr) = to {
-        match Voter::open(connector, addr, synced).await {
-            Ok((stream, voter)) => {
+        // Bounded, as a stream that does not open: the session's `Requests` waits for it.
+        let opened = tokio::time::timeout(
+            controllers::VOTER_OPEN,
+            Voter::open(connector, addr, synced),
+        )
+        .await;
+        let why = match opened {
+            Ok(Ok((stream, voter))) => {
                 elsewhere.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Ok((stream, Some(voter)));
             }
-            Err(e) => {
-                kept.after_voter(addr, false, &no_stream_why(&e));
-            }
-        }
+            Ok(Err(e)) => no_stream_why(&e),
+            Err(_) => "no answer in time",
+        };
+        kept.after_voter(addr, false, why);
     }
     elsewhere.store(false, std::sync::atomic::Ordering::SeqCst);
     Ok((open_stream(client, synced).await?, None))
@@ -1829,20 +1837,35 @@ impl Voter {
     }
 }
 
-/// Why a voter gave no stream, as the node says it: the marker of a controller that is not
-/// current or does not lead, the control protocol's refusal, or the status code; for an end the
-/// node made itself, its reason. Never a message the controller sent.
-fn no_stream_why(e: &AgentError) -> String {
+/// The next message of the session's stream (`None` only while the next one opens).
+async fn next_down(
+    stream: &mut Option<tonic::Streaming<torngat_proto::v1::SyncDown>>,
+) -> Result<Option<torngat_proto::v1::SyncDown>, tonic::Status> {
+    match stream {
+        Some(s) => s.message().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Why a voter gave no stream, as the node says it: a fixed word for each reason (the marker of
+/// a controller that is not current or does not lead, the control protocol's refusal, the status
+/// code, the kind of message refused). Never a text the controller sent.
+fn no_stream_why(e: &AgentError) -> &'static str {
     use torngat_proto::leader::{NOT_CURRENT, NOT_LEADER};
     match e {
-        AgentError::Rpc(s) if s.metadata().get(NOT_CURRENT).is_some() => "not current".into(),
-        AgentError::Rpc(s) if s.metadata().get(NOT_LEADER).is_some() => "not the leader".into(),
-        AgentError::Rpc(s) => match e.control_protocol() {
-            Some(m) => format!("control protocol refused: {m}"),
-            None => format!("{:?}", s.code()),
-        },
-        AgentError::Transport(_) => "cannot be reached".into(),
-        e => e.to_string(),
+        AgentError::Rpc(s) if s.metadata().get(NOT_CURRENT).is_some() => "not current",
+        AgentError::Rpc(s) if s.metadata().get(NOT_LEADER).is_some() => "not the leader",
+        AgentError::Rpc(_) | AgentError::Sync(sync::SyncError::ControlProtocol(_))
+            if e.control_protocol().is_some() =>
+        {
+            "control protocol refused"
+        }
+        AgentError::Rpc(s) => s.code().description(),
+        AgentError::Sync(sync::SyncError::CompareAgain { .. }) => "a message out of order",
+        AgentError::Sync(sync::SyncError::BelowFence { .. }) => "a comparison below the fence",
+        AgentError::Sync(_) => "a message refused",
+        AgentError::Transport(_) => "cannot be reached",
+        _ => "failed",
     }
 }
 
@@ -1933,7 +1956,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let chosen = cfg
             .follow
             .as_ref()
-            .and_then(|f| kept.choose(&f.node, connector.addr()));
+            .and_then(|f| kept.choose(f, connector.addr()));
         // The stream is on a voter: the leader's heartbeats carry no stream (they count for
         // liveness only); that voter gets the stream's.
         let elsewhere = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(chosen.is_some()));
@@ -1966,10 +1989,12 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
 
         // The inventory: what the node holds, by id and revision; on the voter chosen, else (or
         // when that voter gives no stream) on this session's connection.
-        let (mut stream, mut voter) =
+        let (stream, mut voter) =
             take_stream(connector, kept, &mut client, synced, chosen, &elsewhere).await?;
+        // `None` only while the next one opens: the one that ended is dropped first.
+        let mut stream = Some(stream);
         // How the voter's stream ended, to be acted on before the next message.
-        let mut voter_ended: Option<(bool, String)> = None;
+        let mut voter_ended: Option<(bool, &'static str)> = None;
         // What the controller asks: answered alongside the sync stream.
         let (answers, answers_rx) = tokio::sync::mpsc::channel(4);
         let client_for_requests = client.clone();
@@ -2013,17 +2038,20 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 if let Some((again, why)) = voter_ended.take()
                     && let Some(addr) = voter.take().map(|v| v.addr)
                 {
-                    let again = kept.after_voter(addr, again, &why) == controllers::AfterVoter::Again;
+                    let again = kept.after_voter(addr, again, why) == controllers::AfterVoter::Again;
                     let to = again.then_some(addr);
-                    (stream, voter) =
+                    // The voter's stream too (also one the node refused a message of).
+                    stream = None;
+                    let (s, v) =
                         take_stream(connector, kept, &mut client, synced, to, &elsewhere).await?;
+                    (stream, voter) = (Some(s), v);
                     (instances, assigned, networks, waiting) = (Vec::new(), None, None, false);
                 }
                 let mut changed = false;
                 tokio::select! {
                     // The stream first: retries can take a while.
                     biased;
-                    down = stream.message() => {
+                    down = next_down(&mut stream) => {
                         // On a voter's stream, any end costs only that stream: a new one, there
                         // or from the leader (Q33 a), never the session.
                         let down = match down {
@@ -2031,7 +2059,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             // Ended without a status (the controller could not even queue its
                             // "compare again"): a new comparison, as asked.
                             Ok(None) if voter.is_some() => {
-                                voter_ended = Some((true, "ended with no status".into()));
+                                voter_ended = Some((true, "ended with no status"));
                                 continue;
                             }
                             Ok(None) => {
