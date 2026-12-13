@@ -26,8 +26,8 @@ fn standby(node: &str, state: MemberState) -> Record {
     record(node, MemberKind::NonVoting, state)
 }
 
-/// The counter, member 1 (a controller voter) and `others`; no first controller stored (it is not
-/// read).
+/// The counter, member 1 (a controller voter) and `others`; no first controller stored (the
+/// planning never reads it).
 fn members(others: &[(NodeId, Record)]) -> Members {
     with_first(others, None)
 }
