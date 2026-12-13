@@ -1438,6 +1438,195 @@ async fn the_cluster_level_can_be_read_and_held_by_an_administrator() {
     e.store.shutdown().await.unwrap();
 }
 
+const STREAMS: &str = "/v1/platform/settings/nodestreams";
+
+/// [`call`] with `body` sent as it is, as JSON: what is not JSON.
+async fn call_raw(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Vec<u8>,
+    auth: bool,
+) -> (StatusCode, Vec<u8>) {
+    let key = if auth {
+        testing::admin()
+    } else {
+        ClientKey(None)
+    };
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .extension(key)
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, bytes.to_vec())
+}
+
+/// Where the setting is stored: the key the controllers' node index reads.
+fn node_streams_key() -> torngat_store::Key {
+    torngat_store::Key::new("platform", ["settings", "nodestreams"]).unwrap()
+}
+
+/// The setting and its etag apart.
+fn streams_and_etag(mut v: Value) -> (Value, Value) {
+    let etag = v
+        .as_object_mut()
+        .and_then(|o| o.remove("etag"))
+        .unwrap_or(Value::Null);
+    (v, etag)
+}
+
+/// Where nodes take their `Sync` stream (#144 7d-2, `docs/SECURITY-NOTES.md`, **streams off the
+/// leader**): read and written by administrators only; no record reads `leader`; a `PUT` stores
+/// exactly the versioned record the controllers read (the known answer of
+/// `node_streams_known_answer`), and its body is checked for its form only (another value, an
+/// unknown field, a missing field, not JSON: `400`); with the etag a `GET` gave, the write is
+/// made only if the setting has not changed since (`409`); a stored value that does not decode
+/// is a `500`, never read as a value, and a `PUT` without an etag replaces it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_node_streams_setting_is_read_and_set_by_an_administrator() {
+    let e = env().await;
+    for (m, body) in [("GET", None), ("PUT", Some(json!({"streams": "voters"})))] {
+        let (s, _) = call(&e.app, m, STREAMS, body, false).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{m}");
+    }
+    assert!(e.store.get(&node_streams_key()).await.unwrap().is_none());
+
+    // No record: `leader`, at the etag of revision 0.
+    let (s, v) = call(&e.app, "GET", STREAMS, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let none = revision::etag(testing::cluster(), 0).0;
+    assert_eq!(
+        streams_and_etag(v),
+        (json!({"streams": "leader"}), json!(none))
+    );
+
+    let (s, v) = call(
+        &e.app,
+        "PUT",
+        STREAMS,
+        Some(json!({"streams": "voters"})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (v, put_etag) = streams_and_etag(v);
+    assert_eq!(v, json!({"streams": "voters"}));
+    let (v, etag) = streams_and_etag(call(&e.app, "GET", STREAMS, None, true).await.1);
+    assert_eq!((v, &etag), (json!({"streams": "voters"}), &put_etag));
+    // Stored as the record the controllers read, byte for byte.
+    let raw = e
+        .store
+        .get(&node_streams_key())
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(raw, br#"{"version":1,"streams":"voters"}"#);
+
+    for bad in [
+        json!({"streams": "all"}),
+        json!({"streams": "Voters"}),
+        json!({"streams": "voters", "version": 1}),
+        json!({"streams": "voters", "extra": 1}),
+        json!({}),
+        json!({"etag": etag.clone()}),
+        json!("voters"),
+        json!({"streams": "voters", "etag": "nope"}),
+    ] {
+        let (s, v) = call(&e.app, "PUT", STREAMS, Some(bad.clone()), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    let (s, v) = call_raw(&e.app, "PUT", STREAMS, b"{not json".to_vec(), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v:?}");
+    let (v, _) = streams_and_etag(call(&e.app, "GET", STREAMS, None, true).await.1);
+    assert_eq!(v, json!({"streams": "voters"}), "unchanged");
+
+    // With the etag read: taken once; a second change from the same reading is refused and
+    // changes nothing; the etag of revision 0 once a record exists is refused too.
+    let (s, v) = call(
+        &e.app,
+        "PUT",
+        STREAMS,
+        Some(json!({"streams": "leader", "etag": etag.clone()})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for stale in [etag, json!(none)] {
+        let (s, v) = call(
+            &e.app,
+            "PUT",
+            STREAMS,
+            Some(json!({"streams": "voters", "etag": stale})),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    }
+    let (v, _) = streams_and_etag(call(&e.app, "GET", STREAMS, None, true).await.1);
+    assert_eq!(v, json!({"streams": "leader"}));
+    let raw = e.store.get(&node_streams_key()).await.unwrap().unwrap();
+    assert_eq!(raw.value, br#"{"version":1,"streams":"leader"}"#);
+
+    // A stored value that does not decode (another version) is never read as a value; a `PUT`
+    // without an etag replaces it.
+    e.store
+        .put(
+            node_streams_key(),
+            br#"{"version":2,"streams":"voters"}"#.to_vec(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    let (s, _) = call(&e.app, "GET", STREAMS, None, true).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    let (s, v) = call(
+        &e.app,
+        "PUT",
+        STREAMS,
+        Some(json!({"streams": "voters"})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (v, _) = streams_and_etag(call(&e.app, "GET", STREAMS, None, true).await.1);
+    assert_eq!(v, json!({"streams": "voters"}));
+    e.store.shutdown().await.unwrap();
+}
+
+/// Q151 a: `voters` is not checked against the cluster level: it is taken while an administrator
+/// holds the level, as at any other time (the admin guide says when to turn it on).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn put_voters_is_not_checked_against_the_level() {
+    let e = env().await;
+    let (s, _) = call(
+        &e.app,
+        "PUT",
+        "/v1/platform/settings/level",
+        Some(json!({"hold": true})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(
+        &e.app,
+        "PUT",
+        STREAMS,
+        Some(json!({"streams": "voters"})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let raw = e.store.get(&node_streams_key()).await.unwrap().unwrap();
+    assert_eq!(raw.value, br#"{"version":1,"streams":"voters"}"#);
+    e.store.shutdown().await.unwrap();
+}
+
 const POOLS: &str = "/v1/platform/storagePools";
 const TYPES: &str = "/v1/platform/volumeTypes";
 const UID: &str = "0193a000-0000-7000-8000-000000000001";

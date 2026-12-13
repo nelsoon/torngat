@@ -915,6 +915,13 @@ impl NodeIndex {
         &self.shared.counters
     }
 
+    /// The number of `node`'s open stream on this controller, if it has one (tests, here and in
+    /// the crate's integration tests: which controller serves a node's stream).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn stream_of(&self, node: &Name) -> Option<u64> {
+        self.shared.read().sync.slots.get(node).map(|s| s.stream)
+    }
+
     /// The `seq` of the last message of `node`'s open stream, if no change is queued on it (none
     /// without a stream). Tests: when to stop waiting for messages.
     #[cfg(test)]

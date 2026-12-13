@@ -247,6 +247,8 @@ impl ControlService {
             index.tell_members(uid);
         }
         index.follow_leader(ctl.leader.clone());
+        #[cfg(any(test, feature = "test-util"))]
+        ctl.note_index(&index);
         Self {
             sync: crate::sync_service::SyncCtx::new(index.clone(), ctl.store.clone())
                 .speaking(ctl.control_protocol()),
