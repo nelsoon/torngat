@@ -172,14 +172,55 @@ does. An unknown role name is refused, and the other
 fields of the node's spec (`profile`, `unschedulable`) cannot be changed with this call; the only other one it takes is
 the [target host version](#target-host-version).
 
-Removing a role means the node stops doing that role's work. For `compute` that will drain the node once draining
-exists; until then `set-roles` is **refused while any instance is assigned to the node** (whatever its state, one that is
-`deleting` too): delete the instances first and wait until they are gone (a `deleting` instance goes once the node has
-stopped it), or wait for draining. Removing `compute` from a node with no instance, adding roles and
-removing the other roles are not refused. The scheduler reads the roles once per pass and places every pending instance of that pass from that reading, and
-a pass is not bounded in time. So after you remove `compute`, the pass that was running can still place **any number**
-of instances (with their volumes) on the node; the check does not see them. Nothing is lost: look at the node's
-instances again after the command.
+Removing a role means the node stops doing that role's work. Taking `compute` away is never refused for the
+instances on the node: it opens a [removal of compute](#take-compute-away-from-a-node), which stops none of them.
+Adding roles and removing the other roles are not refused either. The scheduler reads the roles once per pass and
+places every pending instance of that pass from that reading, and a pass is not bounded in time. So after you remove
+`compute`, the pass that was running can still place **any number** of instances (with their volumes) on the node.
+Nothing is lost: the removal lists them, and they are part of it like the others.
+
+### Take compute away from a node
+
+```
+torngat node set-roles n2 storage                    # compute taken away: removal 1 of compute opens
+torngat node removals                                # what still holds the node
+torngat node force-remove n2 compute --wait 30m      # stop what is left, in 30 minutes
+torngat node withdraw-force n2                       # changed your mind before it started
+torngat node set-roles n2 compute,storage            # give it back: the removal is cancelled
+```
+
+Taking `compute` away opens a removal of compute on the node, in the same write as the roles: it has a number (1, then
+one more for each removal of that node), and `torngat node get` and `torngat node removals` show it with the instances
+that still hold the node (`org/project/name`, and whether each has a disk on the node).
+
+- **Nothing is stopped by the removal itself.** Running instances keep running on the node. An instance you stop
+  (`torngat instance stop`) is taken off the node once the node reports it stopped; one without disks on the node
+  can then be started elsewhere, and one with a volume on the node stays `stopped` with the message `its disks are
+  kept; it starts again when the node is back`. The node starts no instance while `compute` is away (see below).
+- **After 60 minutes** a removal with instances left shows `failed`. That is a display: nothing happens because of
+  it, and the removal still ends `done` as soon as the last instance is gone and the node reports it has nothing left.
+- **To end it while instances run**, force it: `torngat node force-remove <node> compute`. It shows the removal and,
+  for each instance, what the force will do to it, and asks you to type the node's name (`--confirm <node>` to give
+  it on the command line). The force is due 60 minutes after you ask, or after `--wait` (`0`, `90s`, `30m`, `2h`; at
+  most `24h`; `0` is at once). Until it starts you can ask it again with another wait (counted from the new request)
+  or withdraw it (`torngat node withdraw-force <node>`): the removal goes on as a normal one. Once it has started,
+  nothing changes it. The API is `POST /v1/platform/nodes/{node}:forceRemoveRole` with
+  `{"role": "compute", "number": N, "wait_seconds": S}` and `POST /v1/platform/nodes/{node}:withdrawForce` with
+  `{"role": "compute", "number": N}`.
+- **When the force is due**, the leading controller records that it started, once, and tells the node. The node gives
+  every guest 120 seconds to shut down, then stops what is left ([below](#what-a-node-runs-from-its-roles)), and
+  reports when nothing is left. Only then are its instances taken off it: an instance with no disk on the node is
+  started on another node with `compute`, with the message `stopped by the operator: its node was taken out of
+  service`; one with a volume on the node stays `pending`, with `... its disks are kept; it starts again when the
+  node is back`, and starts there again once you give the node `compute`. The removal then ends `forced`. No disk,
+  volume, pool or key is deleted or changed; disks on the node stay there, and keep the node's storage busy, until
+  you delete the instance or its volumes.
+- **A node that does not report** (off, unreachable) keeps its instances: nothing is taken off a node that has not
+  said it stopped them. Bring it back, or [remove the node](#remove-a-node) once it is gone for good.
+- **Giving `compute` back** cancels a removal that has no force, in the same write. It is refused while a force
+  waits (`withdraw the force first`) and once the force has started (`the removal cannot be cancelled`): give it back
+  once the removal is over.
+- The controller logs every step with the fingerprint of the administrator's key that asked it (`by`).
 
 ### What a node runs from its roles
 
@@ -207,17 +248,17 @@ its certificate, its connection to the controllers and, on a controller or stand
   process (the log says `whether the node runs its guest paths changed: the agent starts again`). It takes a few
   seconds; on a controller the controller's own services keep running. A change of the other roles is kept and starts
   nothing again.
-- **When `compute` is taken away**, nothing stops. The refusal above makes this rare (a scheduler pass that raced it,
-  or a change made in the store itself), but if instances remain on the node it keeps the instance side: running
-  instances keep running, reported, and can be stopped and deleted. Its log says `compute removed but N instances
+- **When `compute` is taken away**, nothing stops unless you force the removal
+  ([Take compute away from a node](#take-compute-away-from-a-node)). If instances remain on the node it keeps the
+  instance side: running instances keep running, reported, and can be stopped and deleted. Its log says `compute removed but N instances
   remain: kept until they are removed`. Meanwhile it **starts no instance**: not one placed on it since, not a stopped
   one you turn on again, not one whose process ended; each shows `failed` with the message `not started: this node's
   compute role is being removed`. Delete or move them; once the last one is gone the agent starts again without the
   instance side. Give `compute` back instead, and the node starts them again. An instance that is still assigned to
   the node but never started there keeps that `failed` status once the node runs without the instance side: delete
   it or move it.
-- **A forced removal of `compute`** reaches a node with its roles, in `roles.json` (`"removals"`). The controllers of
-  this release never send one: they do not force the removal of `compute`. A node told one, once it has written
+- **A forced removal of `compute`** reaches a node with its roles, in `roles.json` (`"removals"`), once the force
+  has started (its wait is over and the leading controller recorded the start). A node told one, once it has written
   those roles to `roles.json` (roles it cannot write start nothing), asks every guest on it to shut down, all at
   once, and gives them 120 seconds; then it stops every `torngat-vm-*` unit and `torngat-vms.slice`, through
   systemd, whatever its own list of instances says and whether or not it runs the instance side; then it checks
@@ -489,7 +530,8 @@ either restart `torngatd` on the node so that it reports again and run the comma
 report (it is off), run the command again with `--drop-report-time`, which clears that time first: the node is then
 made a member again only once it has reported again (also if the command is still refused after the clear, or fails:
 run it again). The flag clears only a time more than 5 minutes ahead; otherwise it changes nothing. Waiting until the controller's clock is within 5 minutes of the
-time the error shows works too. `compute` has no removal to force in this release.
+time the error shows works too. For `compute`, see [Take compute away from a node](#take-compute-away-from-a-node):
+its force has a wait and `--drop-report-time` does not apply to it.
 
 ### Give a standby a fresh copy
 
@@ -982,11 +1024,13 @@ DELETE /v1/platform/nodes/<name>
   stopped it), host networks, an image it is importing, or a membership of the controllers' store that is not
   `removed` ([Standby controllers](#standby-controllers)), or a removed membership that still waits for the node to
   report it cleared ([A removal waits for its node](#a-removal-waits-for-its-node); for a node that is gone, end the
-  wait first: [End a removal's wait from the controller](#end-a-removals-wait-from-the-controller)). Move or
+  wait first: [End a removal's wait from the controller](#end-a-removals-wait-from-the-controller)), or a removal of
+  `compute` that is not over ([Take compute away from a node](#take-compute-away-from-a-node)). Move or
   delete them first; the message says what is left.
 - Then it is decommissioned (nothing more is placed there) and checked again; if something was placed on it in
   between, it is put back as it was and the removal is refused. Then its identity goes (it can no longer connect to
-  the controller, nor get any volume key, and its name can join again), then its record. `?etag=` makes it apply only
+  the controller, nor get any volume key, and its name can join again), then its record and its removal record of
+  `compute`, in one write. `?etag=` makes it apply only
   to the node as you last read it (409 if it changed: its agent reports often, read it again).
 - On the machine itself nothing changes: `torngatd` keeps trying to connect and is refused. Stop it, and wipe the disks
   if the machine leaves (its volumes are encrypted, their keys were only in the cluster). To join it again, remove

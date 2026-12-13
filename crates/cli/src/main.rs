@@ -283,8 +283,10 @@ enum NodeCmd {
     },
     /// Set the roles of a node (controller, compute, storage, gateway, standby-controller),
     /// replacing its roles: a node that joined has none and gets no instance until it has
-    /// `compute`. `none` removes all roles. Removing `compute` is refused while an instance is
-    /// assigned to the node. `standby-controller` makes the node a non-voting member of the
+    /// `compute`. `none` removes all roles. Removing `compute` places nothing more on the node and
+    /// stops nothing: its removal waits for its instances to stop or go (`torngat node removals`),
+    /// or for a force (`torngat node force-remove`). Giving `compute` back cancels it, refused
+    /// while a force waits or once it started. `standby-controller` makes the node a non-voting member of the
     /// store (shown as `status.member`); `controller` on another node than the first makes it a
     /// controller that takes the keys a leader needs, then votes
     SetRoles {
@@ -311,14 +313,21 @@ enum NodeCmd {
     /// Force the removal of a role from a node: stop waiting for the node to report it removed.
     /// For controller and standby-controller, nothing is erased on the node: it may still hold a
     /// copy of the store and its member keys, and a former controller the cluster CA's key and
-    /// the platform key (not revoked); run `torngatd member reset` there, or wipe it. Shows what
-    /// may remain and asks you to type the node's name
+    /// the platform key (not revoked); run `torngatd member reset` there, or wipe it. For compute,
+    /// after the wait (`--wait`, 60 minutes by default) every guest still on the node is asked to
+    /// shut down, gets 120 s, and is then stopped; an instance with disks on the node waits for it.
+    /// Shows what may remain, or the instances it stops, and asks you to type the node's name
     ForceRemove {
         #[arg(value_parser = parse_name)]
         node: Name,
-        /// controller or standby-controller
+        /// controller, standby-controller or compute
         #[arg(value_parser = parse_role)]
         role: torngat_api::node::Role,
+        /// For compute: how long the removal goes on waiting before the force starts, from now:
+        /// `0` (at once) to `24h`, in seconds or with `s`, `m` or `h`. Default 60 minutes. Given
+        /// again before the force started, it replaces the wait
+        #[arg(long, value_parser = parse_wait)]
+        wait: Option<u64>,
         /// Confirm without a terminal: the node's name again
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
@@ -327,6 +336,13 @@ enum NodeCmd {
         /// The node is then made a member only once it has reported again
         #[arg(long)]
         drop_report_time: bool,
+    },
+    /// Withdraw the force of the removal of compute from a node while it waits: the removal goes
+    /// on as a normal one (nothing is stopped), and compute can be given back. Refused once the
+    /// force has started
+    WithdrawForce {
+        #[arg(value_parser = parse_name)]
+        node: Name,
     },
     /// Set the host OS image version a node is meant to run (`year.release.revision`), or `none`
     /// to clear it. The target is recorded and shown; it does not install anything: the node's
@@ -1587,10 +1603,21 @@ async fn run(cli: &Cli) -> Result<(), String> {
             role,
             confirm,
             drop_report_time,
-        }) => {
-            let asked = (confirm.as_ref(), *drop_report_time);
-            end_waits(c, cli, node, Some(*role), asked).await
-        }
+            wait,
+        }) => match (*role == torngat_api::node::Role::Compute, wait) {
+            (true, _) if *drop_report_time => Err("--drop-report-time is for a member role: the \
+                 removal of compute does not wait for a membership report"
+                .into()),
+            (true, _) => force_compute(c, cli, node, confirm.as_ref(), *wait).await,
+            (false, Some(_)) => {
+                Err("--wait is for compute: the removal of a member role is forced at once".into())
+            }
+            (false, None) => {
+                let asked = (confirm.as_ref(), *drop_report_time);
+                end_waits(c, cli, node, Some(*role), asked).await
+            }
+        },
+        Command::Node(NodeCmd::WithdrawForce { node }) => withdraw_force(c, cli, node).await,
         Command::Member(MemberCmd::List { removed: false }) => {
             let v = parse(&c.request("GET", "/v1/platform/members", None).await?)?;
             if cli.output == Some(Format::Json) {
@@ -2071,6 +2098,142 @@ async fn end_waits(
                 ended.join(", ")
             ))
         }
+    }
+}
+
+/// The removal of compute of `node` that is not over, from the list of removals: refused when
+/// there is none, or when its record cannot be read.
+async fn compute_removal(c: &Client, node: &Name) -> Result<Value, String> {
+    let found = removals(c, false)
+        .await?
+        .into_iter()
+        .find(|r| r["node"] == node.as_str() && r["role"] == "compute");
+    match found {
+        None => Err(format!("no removal of compute waits on node {node}")),
+        Some(r) if r.get("error").is_some() => Err(output::removal_line(&r).unwrap_or_default()),
+        Some(r) => Ok(r),
+    }
+}
+
+/// `torngat node force-remove <node> compute [--wait W]` (#240 RR-6): shows the removal, the
+/// instances the force will stop and which of them will then wait for the node, asks for the
+/// typed confirmation, then asks the force with its wait (60 minutes when not given, set by the
+/// server). Refused before anything is asked: no removal waits, or its force has started.
+async fn force_compute(
+    c: &Client,
+    cli: &Cli,
+    node: &Name,
+    confirm: Option<&Name>,
+    wait: Option<u64>,
+) -> Result<(), String> {
+    let r = compute_removal(c, node).await?;
+    let number = r["compute"]["number"].as_u64().unwrap_or_default();
+    if r.pointer("/compute/force_started").is_some() {
+        return Err(format!(
+            "the force of removal {number} of compute on node {node} has started: it cannot be \
+             changed"
+        ));
+    }
+    eprintln!("{}", output::removal_line(&r).unwrap_or_default());
+    let holders = r
+        .pointer("/compute/holders")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let when = match wait {
+        Some(0) => "at once".to_owned(),
+        Some(s) => format!("in {s} s"),
+        None => "in 60 minutes".to_owned(),
+    };
+    eprintln!(
+        "The force starts {when}, unless the node is empty by then or the force is withdrawn. Then \
+         every guest still on node {node} is asked to shut down, gets 120 s, and is stopped."
+    );
+    for h in &holders {
+        let then = if h["disks"] == true {
+            "waits for this node: its disks are kept, it starts again when the node has compute"
+        } else {
+            "restarts on another node"
+        };
+        let line = format!("  {}: stopped, then {then}", output::field(h, "/instance"));
+        eprintln!("{}", output::sanitize(line.as_bytes()));
+    }
+    use std::io::IsTerminal;
+    let stdin = std::io::stdin();
+    confirm_name(
+        node,
+        confirm,
+        stdin.is_terminal(),
+        &mut stdin.lock(),
+        &mut std::io::stderr(),
+    )?;
+    let mut body = json!({"role": "compute", "number": number});
+    if let Some(w) = wait {
+        body["wait_seconds"] = json!(w);
+    }
+    let out = c
+        .request(
+            "POST",
+            &format!("/v1/platform/nodes/{node}:forceRemoveRole"),
+            Some(body.to_string().into_bytes()),
+        )
+        .await?;
+    let a = parse(&out)?;
+    if cli.output == Some(Format::Json) {
+        print_json(&a);
+    } else {
+        print(&format!(
+            "removal {number} of compute ({node}): force due at {}\n",
+            output::field(&a, "/compute/force_at")
+        ));
+    }
+    Ok(())
+}
+
+/// `torngat node withdraw-force <node>` (#240 RR-6): withdraws the force of the removal of compute
+/// while it waits.
+async fn withdraw_force(c: &Client, cli: &Cli, node: &Name) -> Result<(), String> {
+    let r = compute_removal(c, node).await?;
+    let number = r["compute"]["number"].as_u64().unwrap_or_default();
+    let out = c
+        .request(
+            "POST",
+            &format!("/v1/platform/nodes/{node}:withdrawForce"),
+            Some(
+                json!({"role": "compute", "number": number})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        )
+        .await?;
+    let a = parse(&out)?;
+    if cli.output == Some(Format::Json) {
+        print_json(&a);
+    } else {
+        print(&format!(
+            "removal {number} of compute ({node}): force withdrawn, the removal goes on without it\n"
+        ));
+    }
+    Ok(())
+}
+
+/// The wait of `--wait`: seconds, or a number with `s`, `m` or `h`; at most 24 hours.
+fn parse_wait(s: &str) -> Result<u64, String> {
+    let (digits, unit) = match s.char_indices().last() {
+        Some((i, c @ ('s' | 'm' | 'h'))) => (&s[..i], c),
+        _ => (s, 's'),
+    };
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| "a wait such as 0, 90s, 30m or 2h".to_string())?;
+    let seconds = n.checked_mul(match unit {
+        'h' => 3_600,
+        'm' => 60,
+        _ => 1,
+    });
+    match seconds {
+        Some(s) if s <= torngat_api::node::FORCE_WAIT_MAX_SECONDS => Ok(s),
+        _ => Err("a wait of at most 24h".into()),
     }
 }
 

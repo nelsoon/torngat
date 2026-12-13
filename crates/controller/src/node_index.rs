@@ -215,6 +215,9 @@ enum Kind {
     PeerKey,
     /// Where nodes take their `Sync` stream ([`NodeStreams`], 7d).
     Streams,
+    /// A removal record of `compute` (`torngat_members::removal`, #240 RR-6): what a node is
+    /// told of the removal of its role.
+    Removal,
 }
 
 /// Where each kind is stored.
@@ -250,6 +253,7 @@ impl Layout {
                 (Kind::Member, torngat_members::records_prefix()?),
                 (Kind::PeerKey, torngat_members::pins_prefix()?),
                 (Kind::Streams, Prefix::from(&streams)),
+                (Kind::Removal, torngat_members::removal::removals_prefix()?),
             ],
             settings,
             history: keys::sync_history()?,
@@ -421,6 +425,14 @@ struct NodeRow {
     roles: BTreeSet<torngat_api::node::Role>,
 }
 
+/// A removal record of `compute`, as far as its node is told of it ([`World::roles_of`]).
+struct RemovalRow {
+    number: u64,
+    /// Its force has started (`force_started` stored): only then is the node told `forced`.
+    started: bool,
+    over: bool,
+}
+
 /// Every object that reaches nodes, decoded once, and the node identities' key hashes.
 #[derive(Default)]
 pub(crate) struct World {
@@ -461,6 +473,9 @@ pub(crate) struct World {
     /// The peer keys pinned for the members (`torngat_members::peerkeys`), by key: the SHA-256
     /// and the revision of its key (written once).
     peer_keys: Table<(String, u64)>,
+    /// The removal records of `compute`, by key (`Err`: one that cannot be read, which tells its
+    /// node nothing).
+    removals: Table<RemovalRow>,
     /// The keys whose value does not decode, logged at that revision (see [`World::noted`]).
     logged: HashMap<Key, u64>,
     /// The highest store revision applied: the read's, then each change's.
@@ -832,6 +847,24 @@ impl World {
                 }
                 self.history = row;
             }
+            Kind::Removal => {
+                // Only a record of `compute` is one; its node is in its key.
+                let Some(node) = torngat_members::removal::compute_node_of(key) else {
+                    return t;
+                };
+                let row = value.map(|v| {
+                    torngat_members::removal::decode_removal(v)
+                        .map(|r| RemovalRow {
+                            number: r.number,
+                            started: r.force_started.is_some(),
+                            over: r.is_over(),
+                        })
+                        .map_err(|_| ((), Category::Data))
+                });
+                let row = self.noted(key, revision, row);
+                self.removals.replace(key, row);
+                t.node(Some(&node));
+            }
             Kind::Streams => {
                 let row = value.map(|v| {
                     NodeStreams::decode(v)
@@ -1165,20 +1198,36 @@ impl World {
     }
 
     /// What `node` is told of its roles (JSON of [`torngat_api::node::NodeRoles`]): those of its
-    /// record, read from the store alone. Its revision is its own, kept by the sync side (moved
-    /// when its content changes). `Ok(None)` without a record (nothing is sent: the node keeps
-    /// the roles it has); `Err` while its record does not decode (likewise).
+    /// record, and the removal of `compute` that is not over while its record lacks the role,
+    /// with `forced` only once its force has started (its stored `force_started`, never a clock:
+    /// #240 RR-6), read from the store alone. Its revision is its own, kept by the sync side
+    /// (moved when its content changes). `Ok(None)` without a record (nothing is sent: the node
+    /// keeps the roles it has); `Err` while its record, or its removal record, does not decode
+    /// (likewise: a removal record that cannot be read tells nothing).
     pub(crate) fn roles_of(&self, node: &Name) -> Result<Option<Vec<u8>>, ()> {
+        use torngat_api::node::{NodeRoles, RemovalTold, Role};
         let Ok(key) = keys::node(node) else {
             return Ok(None);
         };
-        match self.nodes.rows.get(&key) {
-            None => Ok(None),
-            Some(Err(())) => Err(()),
-            Some(Ok(r)) => {
-                Ok(serde_json::to_vec(&torngat_api::node::NodeRoles::new(r.roles.clone())).ok())
-            }
+        let r = match self.nodes.rows.get(&key) {
+            None => return Ok(None),
+            Some(Err(())) => return Err(()),
+            Some(Ok(r)) => r,
+        };
+        let mut roles = NodeRoles::new(r.roles.clone());
+        let removal = torngat_members::removal::removal_key(node, Role::Compute)
+            .ok()
+            .and_then(|k| self.removals.rows.get(&k));
+        match removal {
+            Some(Err(())) => return Err(()),
+            Some(Ok(rm)) if !rm.over && !roles.compute() => roles.removals.push(RemovalTold {
+                role: Role::Compute,
+                number: rm.number,
+                forced: rm.started,
+            }),
+            _ => {}
         }
+        Ok(serde_json::to_vec(&roles).ok())
     }
 
     /// What `node` is wanted to hold now, as whole lists (the oracle's form).

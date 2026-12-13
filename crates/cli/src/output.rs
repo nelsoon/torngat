@@ -407,6 +407,9 @@ pub fn removal_line(r: &Value) -> Option<String> {
     let (node, id) = (field(r, "/node"), field(r, "/member"));
     let text = |p: &str| r.pointer(p).and_then(Value::as_str);
     let held = may_hold(r);
+    if r["role"] == "compute" {
+        return compute_line(r);
+    }
     if let Some(error) = text("/error") {
         // Its state was computed without the mark: said first, nothing else.
         let line = format!("member {id} ({node}): its mark cannot be read: {error}");
@@ -456,6 +459,53 @@ pub const REMOVALS: Columns = Columns {
         ]
     },
 };
+
+/// The line of a removal of `compute` that is not over: what holds the node, and its force (#240
+/// RR-6); for one whose record cannot be read, why. Nothing for one that ended.
+fn compute_line(r: &Value) -> Option<String> {
+    let node = field(r, "/node");
+    let text = |p: &str| r.pointer(p).and_then(Value::as_str);
+    if let Some(error) = text("/error") {
+        let line = format!("removal of compute ({node}): {error}");
+        return Some(sanitize(line.as_bytes()));
+    }
+    if text("/how").is_some() {
+        return None;
+    }
+    let number = field(r, "/compute/number");
+    let holders = r
+        .pointer("/compute/holders")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let held = match holders.len() {
+        0 => "no instance holds the node; it waits for the node's report".to_owned(),
+        k => format!(
+            "{k} instance(s) hold the node: {}",
+            holders
+                .iter()
+                .map(|h| {
+                    let disks = if h["disks"] == true {
+                        "has disks on this node"
+                    } else {
+                        "no disk"
+                    };
+                    format!("{} ({disks})", field(h, "/instance"))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let force = match (text("/compute/force_started"), text("/compute/force_at")) {
+        (Some(t), _) => format!("; its force started at {t}: the node stops every guest on it"),
+        (None, Some(t)) => format!(
+            "; a force is due at {t} (`torngat node withdraw-force {node}` withdraws it until then)"
+        ),
+        (None, None) => String::new(),
+    };
+    let line = format!("removal {number} of compute ({node}): {held}{force}");
+    Some(sanitize(line.as_bytes()))
+}
 
 /// Removals that ended (`GET /v1/platform/roleRemovals?state=ended`).
 pub const ENDED_REMOVALS: Columns = Columns {

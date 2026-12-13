@@ -285,7 +285,63 @@ pub struct RoleRemoval {
         with = "time::serde::rfc3339::option"
     )]
     pub ended: Option<time::OffsetDateTime>,
+    /// For a removal of `compute` (#240 RR-6): its number, its force, and what still holds the
+    /// node. Absent for a member role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<ComputeRemoval>,
 }
+
+/// What [`RoleRemoval::compute`] shows of a removal of `compute`, from its removal record and the
+/// instances assigned to the node. Server-set, display only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeRemoval {
+    /// Its number, from 1: what `forceRemoveRole` and `withdrawForce` name.
+    pub number: u64,
+    /// When an administrator last asked to force it (`by` names whose key); absent: no force
+    /// asked, or withdrawn.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub force_asked: Option<time::OffsetDateTime>,
+    /// When that force is due: its request's time plus its wait. The leader starts it at its
+    /// first round from then on.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub force_at: Option<time::OffsetDateTime>,
+    /// When the leader started the force: the node stops every guest on it; nothing changes the
+    /// force from then on.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub force_started: Option<time::OffsetDateTime>,
+    /// The instances still assigned to the node, which hold it (for a removal that is not over).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holders: Vec<RemovalHolder>,
+}
+
+/// An instance that holds a node whose `compute` is being removed ([`ComputeRemoval::holders`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalHolder {
+    /// `<org>/<project>/<instance>`.
+    pub instance: String,
+    /// It has disks, on that node: after a force it waits for the node, its disks kept.
+    pub disks: bool,
+}
+
+/// The longest wait of a force of `compute`, in seconds (`ForceRemoveRole::wait_seconds`, owner's
+/// decision Q238 (2) a): 24 hours.
+pub const FORCE_WAIT_MAX_SECONDS: u64 = 86_400;
+
+/// The wait of a force of `compute` asked without one, in seconds (Q238 (1) b): 60 minutes, set
+/// by the server.
+pub const FORCE_WAIT_DEFAULT_SECONDS: u64 = 3_600;
 
 /// `how`: the node reported that membership cleared.
 pub const HOW_REPORTED: &str = "reported";
@@ -298,6 +354,9 @@ pub const HOW_RESTORE: &str = "restore";
 pub const HOW_FORCED: &str = "forced";
 /// `how`: an administrator forgot the membership (`torngat member forget`).
 pub const HOW_FORGOTTEN: &str = "forgotten";
+/// `how`, of a removal of `compute`: nothing was left on the node, by the controller's own facts
+/// and the node's report (#240 RR-6). Its forced end is [`HOW_FORCED`].
+pub const HOW_DONE: &str = "done";
 
 /// The removals of roles from nodes (`GET /v1/platform/roleRemovals`, operator API): those that are
 /// not over, or with `?state=ended` those that ended, of every node, records whose node record is
@@ -327,6 +386,12 @@ pub struct ForceRemoveRole {
     /// refuses the field, as any unknown one).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drop_report_time: bool,
+    /// For `compute` only (#240 RR-6, owner's decisions Q235, Q238): how long the removal goes on
+    /// waiting for its instances before the force starts, in seconds, from this request: 0 to
+    /// [`FORCE_WAIT_MAX_SECONDS`]. Absent: [`FORCE_WAIT_DEFAULT_SECONDS`], set by the server. A
+    /// request while the force waits replaces it, counted from the new request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_seconds: Option<u64>,
 }
 
 impl ForceRemoveRole {
@@ -335,6 +400,19 @@ impl ForceRemoveRole {
     /// role: a compute removal does not wait for a membership report.
     pub fn validate(&self) -> Result<(), String> {
         let role = self.role.name();
+        match self.wait_seconds {
+            Some(_) if self.role != Role::Compute => {
+                return Err(format!(
+                    "`wait_seconds` is for compute: the removal of {role} is forced at once"
+                ));
+            }
+            Some(w) if w > FORCE_WAIT_MAX_SECONDS => {
+                return Err(format!(
+                    "`wait_seconds` is 0 to {FORCE_WAIT_MAX_SECONDS} (24 hours)"
+                ));
+            }
+            _ => {}
+        }
         if self.drop_report_time && self.role.member_kind().is_none() {
             return Err(format!(
                 "`drop_report_time` is for a member role (controller, standby-controller): the \
@@ -355,6 +433,32 @@ impl ForceRemoveRole {
             ),
             (None, _, _) => Err(format!("the role {role} has no removal to force")),
         }
+    }
+}
+
+/// Body of `POST /v1/platform/nodes/{node}:withdrawForce` (operator API, #240 RR-6, owner's
+/// decision Q239 c): withdraws the force of `compute`'s removal `number` while it waits; the
+/// removal is a normal one again. Refused once the force has started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawForce {
+    pub role: Role,
+    pub number: u64,
+}
+
+impl WithdrawForce {
+    /// `compute`, whose removal has a force with a wait, and a number above 0.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.role != Role::Compute {
+            return Err(format!(
+                "the role {} has no force that waits: only that of compute can be withdrawn",
+                self.role.name()
+            ));
+        }
+        if self.number == 0 {
+            return Err("`number` is a removal's number, above 0".into());
+        }
+        Ok(())
     }
 }
 
@@ -2353,6 +2457,7 @@ mod tests {
             how: None,
             by: None,
             ended: None,
+            compute: None,
         };
         let status = NodeStatus {
             role_removals: vec![r],
@@ -2418,6 +2523,7 @@ mod tests {
             how: Some(HOW_FORCED.into()),
             by: Some(by.clone()),
             ended: Some(t + time::Duration::minutes(20)),
+            compute: None,
         };
         let forgotten = RoleRemoval {
             role: Role::StandbyController,

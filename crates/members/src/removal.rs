@@ -1,40 +1,53 @@
-//! Removing a role from a node (role removal, RR-1): the removal record of a role without a
-//! member record (`compute` in this series), its write rule, the time limits, and the state of a
-//! removal, computed from stored facts.
+//! Removing a role from a node (role removal, RR-1, RR-6): the removal record of a role without
+//! a member record (`compute` in this series), its write rule, the time limits, the force's wait,
+//! and the state of a removal, computed from stored facts.
 //!
 //! The removal record, `platform/roleremovals/<node>/<role>`, is a small JSON value with a format
-//! version: `{"version":1,"number":3,"requested":"<rfc3339>"}`, and once forced or ended also
-//! `"forced":"<rfc3339>"`, optionally with `"by"` (the fingerprint of the administrator's key that
-//! forced it, `torngatk1-sha256:<64 lowercase hex>` as the API writes it, [`AdminFingerprint`],
-//! #141), `"ended":"<rfc3339>"` and `"how"` (`done`, `forced` or `cancelled`; `ended` and `how`
-//! together or neither). A value of another version or shape is refused, never read as something
-//! else: number 0; `by` empty, of another form, or without `forced`; an end `forced` of a removal
-//! not forced; an end `cancelled` of one forced.
+//! version. **Version 2** is written always (#240 RR-6, owner's decision Q247 b):
+//! `{"version":2,"number":3,"requested":"<rfc3339>"}`, and once a force is asked also
+//! `"forced":"<rfc3339>"` (when the force was last asked), `"by"` (optional: the fingerprint of
+//! the administrator's key that asked it, `torngatk1-sha256:<64 lowercase hex>` as the API writes
+//! it, [`AdminFingerprint`], #141) and `"force_at"` (when it is due: the request's time plus its
+//! wait, at most [`FORCE_WAIT_MAX`] after `forced`); once the leader started it,
+//! `"force_started"` (not before `force_at`); and once ended, `"ended"` and `"how"` (`done`,
+//! `forced` or `cancelled`, together or neither). Refused, never read as something else: number
+//! 0; `forced` without `force_at` or the reverse; `by` empty, of another form, or without
+//! `forced`; `force_at` before `forced` or more than [`FORCE_WAIT_MAX`] after it;
+//! `force_started` without `force_at` or before it; an end `forced` without `force_started`; an
+//! end `done` with it; an end `cancelled` with any force.
+//!
+//! **Version 1** is still read, by its own rules, unchanged ([`decode_removal`]): no `force_at`
+//! nor `force_started`; `by` only with `forced`; an end `forced` only of a forced removal, an end
+//! `cancelled` only of one that was not. It is no longer written: a version 1 record that changes
+//! is written back as version 2. One with `forced` (it has no due moment) never starts: its next
+//! step is a new force request, which gives it one, or a withdrawal.
 //!
 //! The rules ([`change`], [`follows`]):
 //!
-//! 1. **Each change is a compare-and-swap** on the revision read ("absent" for the first).
+//! 1. **Each change is a compare-and-swap** on the revision read ("absent" for the first), or an
+//!    operation of a store transaction conditioned on that revision ([`next_value`] gives the
+//!    value and checks the step, with no store call: the API's role change and node deletion).
 //! 2. **The number only grows** for a node and role while its node record exists: the first
 //!    removal is 1, a new one is opened only once the last one ended, and takes its number plus 1.
-//!    A removal keeps its number and its `requested` until it ends; `forced` (with its `by`) is set
-//!    once; an ended removal never changes (only a new one replaces it). One step may set `forced`
-//!    and end the removal `forced` together: the rule allows it, and the leader's pass must not do
-//!    it (it ends a forced compute removal only after the node's sweep).
-//! 3. Deleted only with the node's record, by node deletion (not here); a node made again under
-//!    that name starts at 1.
+//!    A removal keeps its number and its `requested` until it ends. Until the force has started,
+//!    `forced`, `by` and `force_at` are set together, replaced together by a new request (a new
+//!    `forced`), or cleared together (a withdrawal, owner's decision Q239 c), never in the step
+//!    that ends the removal. `force_started` is set alone, once, on the force there; after it the
+//!    four never change and only the end follows. An ended removal never changes (only a new one
+//!    replaces it).
+//! 3. Deleted only with the node's record, by node deletion (in the same write); a node made
+//!    again under that name starts at 1.
 //! 4. **Only `compute`** has a removal record in this series ([`removal_key`]).
 //!
 //! A member role (`controller`, `standby-controller`) has no removal record: its removal is its
 //! member record and the record's cleared mark ([`crate::cleared`], [`member_state`]).
-//!
-//! Nothing writes or reads a removal record yet but this crate.
 
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::node::{MemberState, MembershipReport, Role};
 use torngat_pki::admin::AdminFingerprint;
-use torngat_store::{Key, NodeId, Precondition, Store, StoreError};
+use torngat_store::{Key, KeyError, NodeId, Precondition, Prefix, Store, StoreError};
 
 use crate::cleared::{How, Mark};
 use crate::{ATTEMPTS, FormatError, MemberError, Record, bad_form};
@@ -42,16 +55,28 @@ use crate::{ATTEMPTS, FormatError, MemberError, Record, bad_form};
 /// What a removal record is called in an error.
 const WHAT: &str = "removal record";
 
-/// The format version of a removal record.
-pub const REMOVAL_VERSION: u32 = 1;
+/// The format version of a removal record, the one written (owner's decision Q247 b).
+pub const REMOVAL_VERSION: u32 = 2;
+
+/// The earlier format version of a removal record: still read, by its own rules, never written.
+pub const REMOVAL_VERSION_1: u32 = 1;
 
 /// How long a removal of `controller` or `standby-controller` may be in progress before it is
 /// shown failed (owner's decision Q26 a): a node that is up clears in about a minute.
 pub const MEMBER_LIMIT: Duration = Duration::minutes(10);
 
-/// How long a removal of `compute` may be in progress before it is shown failed (Q26 a): nothing
-/// moves instances yet, an operator or a tenant deletes them.
+/// How long a removal of `compute` may be in progress before it is shown failed (Q26 a, Q235): a
+/// display only, the removal goes on waiting.
 pub const COMPUTE_LIMIT: Duration = Duration::minutes(60);
+
+/// The shortest wait of a force of `compute` (owner's decision Q238 (2) a): due at once.
+pub const FORCE_WAIT_MIN: Duration = Duration::ZERO;
+
+/// The longest wait of a force of `compute` (Q238 (2) a): 24 hours after its request.
+pub const FORCE_WAIT_MAX: Duration = Duration::hours(24);
+
+/// The wait of a force of `compute` asked with none (Q238 (1) b): 60 minutes after its request.
+pub const FORCE_WAIT_DEFAULT: Duration = Duration::minutes(60);
 
 /// The removal record of `role` on `node`: `platform/roleremovals/<node>/<role>`, the role by its
 /// name in the API. Only `compute` has one ([`MemberError::NoRemovalRecord`] for another role: a
@@ -64,6 +89,19 @@ pub fn removal_key(node: &Name, role: Role) -> Result<Key, MemberError> {
         "platform",
         ["roleremovals", node.as_str(), role.name()],
     )?)
+}
+
+/// Every removal record: `platform/roleremovals/`.
+pub fn removals_prefix() -> Result<Prefix, KeyError> {
+    Prefix::new("platform", ["roleremovals"])
+}
+
+/// The node of a removal record of `compute`, from its key ([`removal_key`]'s form); `None` for
+/// another key.
+pub fn compute_node_of(key: &Key) -> Option<Name> {
+    let rest = key.as_str().strip_prefix("platform/roleremovals/")?;
+    let node = rest.strip_suffix("/compute")?;
+    Name::new(node).ok().filter(|n| n.as_str() == node)
 }
 
 /// How a removal ended.
@@ -85,10 +123,15 @@ pub struct Removal {
     pub number: u64,
     /// When the role was taken away: what its time limit counts from.
     pub requested: OffsetDateTime,
-    /// When an administrator forced it; `None`: not forced.
+    /// When an administrator last asked to force it; `None`: no force asked (or withdrawn).
     pub forced: Option<OffsetDateTime>,
-    /// The administrator's key that forced it, if known; only with `forced`.
+    /// The administrator's key that asked the force, if known; only with `forced`.
     pub by: Option<AdminFingerprint>,
+    /// When the force is due: the request's time plus its wait; with `forced` (version 2). A
+    /// version 1 record with `forced` has none, and never starts.
+    pub force_at: Option<OffsetDateTime>,
+    /// When the leader started the force (its clock); only with `force_at`, not before it.
+    pub force_started: Option<OffsetDateTime>,
     /// When and how it ended; `None`: not over.
     pub ended: Option<(OffsetDateTime, End)>,
 }
@@ -101,6 +144,8 @@ impl Removal {
             requested,
             forced: None,
             by: None,
+            force_at: None,
+            force_started: None,
             ended: None,
         }
     }
@@ -110,10 +155,79 @@ impl Removal {
         self.ended.is_some()
     }
 
-    /// Whether its fields agree: a number from 1, `by` only with `forced`, an end `forced` only for
-    /// a forced removal, an end `cancelled` only for one that was not.
+    /// Open, with a force asked that has not started (it waits for its due moment, or, read from
+    /// version 1, has none).
+    pub fn force_waits(&self) -> bool {
+        !self.is_over() && self.forced.is_some() && self.force_started.is_none()
+    }
+
+    /// Open, its force due at `now` and not started: the leader starts it.
+    pub fn force_due(&self, now: OffsetDateTime) -> bool {
+        self.force_waits() && self.force_at.is_some_and(|at| at <= now)
+    }
+
+    /// This removal, its force asked at `now` by `by` with `wait` (a new request, or one that
+    /// replaces the waiting one). `None` for a wait out of bounds ([`FORCE_WAIT_MIN`] to
+    /// [`FORCE_WAIT_MAX`]).
+    pub fn with_force(
+        &self,
+        now: OffsetDateTime,
+        by: Option<AdminFingerprint>,
+        wait: Duration,
+    ) -> Option<Self> {
+        if !(FORCE_WAIT_MIN..=FORCE_WAIT_MAX).contains(&wait) {
+            return None;
+        }
+        Some(Removal {
+            forced: Some(now),
+            by,
+            force_at: Some(now.checked_add(wait)?),
+            ..self.clone()
+        })
+    }
+
+    /// This removal, its waiting force withdrawn: a normal removal again.
+    pub fn without_force(&self) -> Self {
+        Removal {
+            forced: None,
+            by: None,
+            force_at: None,
+            ..self.clone()
+        }
+    }
+
+    /// Whether its fields agree under version 2's rules (see the module's documentation): what
+    /// is written, and what a version 2 value must hold.
     fn well_formed(&self) -> bool {
+        let wait = match (self.forced, self.force_at) {
+            (Some(f), Some(a)) => (FORCE_WAIT_MIN..=FORCE_WAIT_MAX).contains(&(a - f)),
+            (None, None) => true,
+            _ => false,
+        };
+        let started = match (self.force_at, self.force_started) {
+            (_, None) => true,
+            (Some(a), Some(s)) => s >= a,
+            (None, Some(_)) => false,
+        };
         self.number >= 1
+            && wait
+            && started
+            && (self.by.is_none() || self.forced.is_some())
+            && match self.ended {
+                Some((_, End::Forced)) => self.force_started.is_some(),
+                Some((_, End::Done)) => self.force_started.is_none(),
+                Some((_, End::Cancelled)) => self.forced.is_none(),
+                None => true,
+            }
+    }
+
+    /// Whether its fields agree under version 1's rules, unchanged: a number from 1, no due
+    /// moment nor start, `by` only with `forced`, an end `forced` only for a forced removal, an
+    /// end `cancelled` only for one that was not.
+    fn well_formed_v1(&self) -> bool {
+        self.number >= 1
+            && self.force_at.is_none()
+            && self.force_started.is_none()
             && (self.by.is_none() || self.forced.is_some())
             && match self.ended {
                 Some((_, End::Forced)) => self.forced.is_some(),
@@ -123,7 +237,7 @@ impl Removal {
     }
 }
 
-/// The stored form of a [`Removal`].
+/// The stored form of a [`Removal`], of either version.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RemovalValue {
@@ -144,12 +258,25 @@ struct RemovalValue {
         skip_serializing_if = "Option::is_none",
         with = "time::serde::rfc3339::option"
     )]
+    force_at: Option<OffsetDateTime>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    force_started: Option<OffsetDateTime>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
     ended: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     how: Option<End>,
 }
 
-/// The stored form of `r`; an error for a removal whose fields do not agree.
+/// The stored form of `r`, always version 2; an error for a removal whose fields do not agree
+/// under version 2's rules (a version 1 force without a due moment among them).
 pub fn encode_removal(r: &Removal) -> Result<Vec<u8>, FormatError> {
     if !r.well_formed() {
         return Err(FormatError);
@@ -160,13 +287,15 @@ pub fn encode_removal(r: &Removal) -> Result<Vec<u8>, FormatError> {
         requested: r.requested,
         forced: r.forced,
         by: r.by.map(|f| f.to_string()),
+        force_at: r.force_at,
+        force_started: r.force_started,
         ended: r.ended.map(|(t, _)| t),
         how: r.ended.map(|(_, h)| h),
     })
     .map_err(|_| FormatError)
 }
 
-/// The removal a stored value holds.
+/// The removal a stored value holds: version 2 by its rules, version 1 by its own.
 pub fn decode_removal(value: &[u8]) -> Result<Removal, FormatError> {
     let v: RemovalValue = serde_json::from_slice(value).map_err(|_| FormatError)?;
     let ended = match (v.ended, v.how) {
@@ -180,29 +309,65 @@ pub fn decode_removal(value: &[u8]) -> Result<Removal, FormatError> {
         requested: v.requested,
         forced: v.forced,
         by,
+        force_at: v.force_at,
+        force_started: v.force_started,
         ended,
     };
-    (v.version == REMOVAL_VERSION && r.well_formed())
-        .then_some(r)
-        .ok_or(FormatError)
+    let good = match v.version {
+        REMOVAL_VERSION => r.well_formed(),
+        REMOVAL_VERSION_1 => r.well_formed_v1(),
+        _ => false,
+    };
+    good.then_some(r).ok_or(FormatError)
 }
 
 /// Whether `next` may be written where `last` is (`None`: no record), under the module's rule 2:
 /// the first removal is number 1, a new one follows only an ended one with its number plus 1, and
-/// both start open; a change of a removal that is not over keeps its number and `requested`, and
-/// a `forced` already set with its `by`; nothing follows an ended removal but a new one. Whether
-/// `next`'s own fields agree is not looked at here ([`change`] checks it first).
+/// both start open; a change of a removal that is not over keeps its number and `requested`;
+/// until the force has started, `forced`, `by` and `force_at` are kept, replaced by a new
+/// request (another `forced`) or cleared, and kept by the step that ends it; `force_started` is
+/// set alone (no other change, no end) on the force there, and once set the four are kept and
+/// only the end follows; nothing follows an ended removal but a new one. Whether `next`'s own
+/// fields agree is not looked at here ([`change`] and [`next_value`] check it first).
 pub fn follows(last: Option<&Removal>, next: &Removal) -> bool {
     let opens = |number| *next == Removal::open(number, next.requested);
     match last {
         None => opens(1),
         Some(l) if l.is_over() => l.number.checked_add(1).is_some_and(opens),
         Some(l) => {
+            let same_force = (next.forced, next.by, next.force_at) == (l.forced, l.by, l.force_at);
             next.number == l.number
                 && next.requested == l.requested
-                && (l.forced.is_none() || (next.forced, next.by) == (l.forced, l.by))
+                && match (l.force_started, next.force_started) {
+                    // Started: nothing changes the force; only the end follows.
+                    (Some(s), Some(n)) => s == n && same_force,
+                    (Some(_), None) => false,
+                    // The start: alone, on the force there.
+                    (None, Some(_)) => same_force && next.ended.is_none(),
+                    // Ended with the force as it is.
+                    (None, None) if next.is_over() => same_force,
+                    // Kept, replaced by a new request, or withdrawn.
+                    (None, None) => same_force || next.forced != l.forced,
+                }
         }
     }
+}
+
+/// The value to write for `next` where `last` is (`None`: no record) at `key`, as one operation
+/// of a write the caller makes (a store transaction conditioned on the revision read): refused as
+/// [`change`] refuses it, a removal whose fields do not agree or that does not follow `last`
+/// ([`MemberError::Removal`]). No store call.
+pub fn next_value(
+    key: &Key,
+    last: Option<&Removal>,
+    next: &Removal,
+) -> Result<Vec<u8>, MemberError> {
+    if !next.well_formed() || !follows(last, next) {
+        return Err(MemberError::Removal(NotAStep {
+            key: key.as_str().to_owned(),
+        }));
+    }
+    encode_removal(next).map_err(bad_form(WHAT, key.as_str()))
 }
 
 /// Why a removal record was not changed ([`change`]).
@@ -243,12 +408,7 @@ pub async fn change(
         if last.as_ref() == Some(&next) {
             return Ok(last);
         }
-        if !next.well_formed() || !follows(last.as_ref(), &next) {
-            return Err(MemberError::Removal(NotAStep {
-                key: key.as_str().to_owned(),
-            }));
-        }
-        let value = encode_removal(&next).map_err(bad_form(WHAT, key.as_str()))?;
+        let value = next_value(&key, last.as_ref(), &next)?;
         match store.put(key.clone(), value, precondition).await {
             Ok(_) => return Ok(Some(next)),
             // Another writer changed it: read again.
@@ -342,6 +502,7 @@ pub fn shown(
         how: None,
         by: None,
         ended: None,
+        compute: None,
     })
 }
 
@@ -384,6 +545,7 @@ pub fn ended(
         how: Some(mark.how.token().to_owned()),
         by: mark.by.map(|b| b.to_string()),
         ended: Some(mark.time),
+        compute: None,
     })
 }
 
@@ -440,4 +602,53 @@ pub fn compute_state(r: &Removal, reported: Option<u64>, now: OffsetDateTime) ->
         (None, None) if reported == Some(r.number) => Some(State::InProgress),
         (None, None) => Some(State::Requested),
     }
+}
+
+/// What the API shows of compute removal `r` (`status.role_removals`, without the node; the list
+/// of removals, with it), given the number of the removal the node's report carries (`reported`)
+/// and the instances still assigned to the node (`holders`, shown only while it is not over), at
+/// `now`: its state ([`compute_state`]); `limit` only while it waits without a force; how, by
+/// whom and when for one that ended; its number and force. `None` for one cancelled.
+pub fn compute_shown(
+    r: &Removal,
+    reported: Option<u64>,
+    holders: Vec<torngat_api::node::RemovalHolder>,
+    now: OffsetDateTime,
+) -> Option<torngat_api::node::RoleRemoval> {
+    use torngat_api::node::{ComputeRemoval, HOW_DONE, HOW_FORCED, RemovalState};
+    let state = match compute_state(r, reported, now)? {
+        State::Requested => RemovalState::Requested,
+        State::InProgress => RemovalState::InProgress,
+        State::Failed => RemovalState::Failed,
+        State::Done => RemovalState::Done,
+        State::Forced => RemovalState::Forced,
+    };
+    let waits = !r.is_over() && r.forced.is_none();
+    Some(torngat_api::node::RoleRemoval {
+        node: None,
+        role: Role::Compute,
+        state,
+        since: r.requested,
+        limit: waits
+            .then(|| r.requested.checked_add(COMPUTE_LIMIT))
+            .flatten(),
+        member: None,
+        node_reports: None,
+        may_hold: Vec::new(),
+        error: None,
+        how: r.ended.and_then(|(_, h)| match h {
+            End::Done => Some(HOW_DONE.to_owned()),
+            End::Forced => Some(HOW_FORCED.to_owned()),
+            End::Cancelled => None,
+        }),
+        by: r.by.map(|b| b.to_string()),
+        ended: r.ended.map(|(t, _)| t),
+        compute: Some(ComputeRemoval {
+            number: r.number,
+            force_asked: r.forced,
+            force_at: r.force_at,
+            force_started: r.force_started,
+            holders: if r.is_over() { Vec::new() } else { holders },
+        }),
+    })
 }

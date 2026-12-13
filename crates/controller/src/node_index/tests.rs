@@ -2349,3 +2349,131 @@ fn a_join_names_its_leader_by_its_pinned_key() {
     assert_eq!((rev, i.action), (30, MemberAction::Join));
     assert_eq!(i.leader.unwrap().spki_sha256, pin);
 }
+/// The rows of node `name`'s record (its roles) and, if given, its removal record of `compute`.
+fn roles_rows(name: &str, roles: &[&str], removal: Option<Vec<u8>>) -> Vec<(Key, Versioned)> {
+    let record = json!({
+        "metadata": {"name": name, "scope": Scope::Platform, "uid": Uuid::from_u128(1), "generation": 1},
+        "spec": {"roles": roles}, "status": {"phase": "active"}});
+    let mut rows = vec![(
+        keys::node(&n(name)).unwrap(),
+        Versioned {
+            revision: 3,
+            value: serde_json::to_vec(&record).unwrap(),
+        },
+    )];
+    if let Some(value) = removal {
+        let key = torngat_members::removal::removal_key(&n(name), torngat_api::node::Role::Compute)
+            .unwrap();
+        rows.push((key, Versioned { revision: 4, value }));
+    }
+    rows
+}
+
+/// What node `name` is told of its roles in a world of `rows`, as text.
+fn roles_told(rows: Vec<(Key, Versioned)>, name: &str) -> Result<Option<String>, ()> {
+    let layout = Layout::new().unwrap();
+    let w = World::build(&layout, rows, HashMap::new(), 0);
+    w.roles_of(&n(name))
+        .map(|o| o.map(|b| String::from_utf8(b).unwrap()))
+}
+
+/// A node is told `forced` only from the stored start (`force_started`, #240 RR-6, owner's
+/// decision Q240 b), never from a clock: a force whose due moment has long passed and that has no
+/// start is told as not forced; one with its start is told forced. A removal that is over, or of
+/// a role the node holds again, is not told. The same index serves the leader and every voting
+/// member (7d-2), so what one tells the other tells.
+#[test]
+fn a_node_is_told_forced_only_from_the_stored_start() {
+    use torngat_members::removal::{End, Removal, encode_removal};
+    let past_due = Removal::open(1, OffsetDateTime::UNIX_EPOCH)
+        .with_force(OffsetDateTime::UNIX_EPOCH, None, time::Duration::ZERO)
+        .unwrap();
+    let started = Removal {
+        force_started: Some(OffsetDateTime::UNIX_EPOCH),
+        ..past_due.clone()
+    };
+    let over = Removal {
+        ended: Some((OffsetDateTime::UNIX_EPOCH, End::Forced)),
+        ..started.clone()
+    };
+    let told = |roles: &[&str], r: &Removal| {
+        roles_told(
+            roles_rows("n1", roles, Some(encode_removal(r).unwrap())),
+            "n1",
+        )
+    };
+    assert_eq!(
+        told(&[], &past_due),
+        Ok(Some(
+            r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":false}]}"#
+                .into()
+        ))
+    );
+    assert_eq!(
+        told(&[], &started),
+        Ok(Some(
+            r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":true}]}"#
+                .into()
+        ))
+    );
+    for (roles, r) in [(&[][..], &over), (&["compute"][..], &past_due)] {
+        let t = told(roles, r).unwrap().unwrap();
+        assert!(!t.contains("removals"), "{t}");
+    }
+}
+
+/// A removal record that cannot be read tells nothing: the roles are not sent (the node keeps
+/// what it has), and never `forced`.
+#[test]
+fn an_unreadable_removal_record_tells_no_node_forced() {
+    for bad in [&b"{}"[..], br#"{"version":9,"number":1}"#] {
+        assert_eq!(
+            roles_told(roles_rows("n1", &[], Some(bad.to_vec())), "n1"),
+            Err(())
+        );
+    }
+    // Another node's roles are told as before.
+    let mut rows = roles_rows("n1", &[], Some(b"{}".to_vec()));
+    rows.extend(
+        roles_rows("n2", &["compute"], None)
+            .into_iter()
+            .map(|(k, mut v)| {
+                let mut node: Value = serde_json::from_slice(&v.value).unwrap();
+                node["metadata"]["name"] = json!("n2");
+                node["metadata"]["uid"] = json!(Uuid::from_u128(2));
+                v.value = serde_json::to_vec(&node).unwrap();
+                (k, v)
+            }),
+    );
+    assert_eq!(
+        roles_told(rows, "n2"),
+        Ok(Some(r#"{"version":1,"roles":["compute"]}"#.into()))
+    );
+}
+
+/// A change of a node's removal record wakes that node's stream, and no other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_record_wakes_its_node() {
+    let (_dir, store) = store().await;
+    let index = NodeIndex::start(store.clone());
+    assert!(index.sync().await);
+    let mut w: Vec<NodeWatch> = ["n1", "n2"].iter().map(|x| index.watch(&n(x))).collect();
+    for x in &mut w {
+        x.seen();
+    }
+    let key =
+        torngat_members::removal::removal_key(&n("n1"), torngat_api::node::Role::Compute).unwrap();
+    let r = torngat_members::removal::Removal::open(1, OffsetDateTime::UNIX_EPOCH);
+    store
+        .put(
+            key,
+            torngat_members::removal::encode_removal(&r).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(index.sync().await);
+    assert!(woken(&mut w[0]).await, "n1");
+    assert!(!woken(&mut w[1]).await, "n2");
+    store.shutdown().await.unwrap();
+}

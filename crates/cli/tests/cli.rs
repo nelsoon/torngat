@@ -329,13 +329,58 @@ async fn cli_against_the_api() {
         .await
         .unwrap();
     e.ok(&["node", "set-roles", "n1", "compute"]).await;
-    let o = e.run(&["node", "set-roles", "n1", "storage"]).await;
-    assert_eq!(o.code, 1);
+    // Taken away also while an instance is on the node (owner's decision Q28 a, #240 RR-6): its
+    // removal opens and names the instance; its force waits `--wait`, asked with the typed
+    // confirmation, and is withdrawn; given back, the removal is cancelled.
+    e.ok(&["node", "set-roles", "n1", "storage"]).await;
+    let o = e.ok(&["node", "removals"]).await;
     assert!(
-        o.stderr.contains("node n1 still has 1 instance(s)"),
+        o.stderr.contains(
+            "removal 2 of compute (n1): 1 instance(s) hold the node: acme/web/onnode (no disk)"
+        ),
         "{}",
         o.stderr
     );
+    let force = ["node", "force-remove", "n1", "compute", "--wait", "30m"];
+    let o = e.run(&[&force[..], &["--confirm", "n2"]].concat()).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("not confirmed"), "{}", o.stderr);
+    assert!(
+        o.stderr
+            .contains("acme/web/onnode: stopped, then restarts on another node"),
+        "{}",
+        o.stderr
+    );
+    let o = e
+        .run(&[
+            "node",
+            "force-remove",
+            "n1",
+            "compute",
+            "--wait",
+            "25h",
+            "--confirm",
+            "n1",
+        ])
+        .await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("a wait of at most 24h"), "{}", o.stderr);
+    let o = e.ok(&[&force[..], &["--confirm", "n1"]].concat()).await;
+    assert!(
+        o.stdout
+            .contains("removal 2 of compute (n1): force due at "),
+        "{}",
+        o.stdout
+    );
+    let o = e.run(&["node", "set-roles", "n1", "compute,storage"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("withdraw the force first"),
+        "{}",
+        o.stderr
+    );
+    let o = e.ok(&["node", "withdraw-force", "n1"]).await;
+    assert!(o.stdout.contains("force withdrawn"), "{}", o.stdout);
     e.ok(&["node", "set-roles", "n1", "compute,storage"]).await;
     // On a node: it stays, `deleting`, until its node has stopped it.
     let o = e.ok(&run(&["instance", "delete", "onnode"])).await;
