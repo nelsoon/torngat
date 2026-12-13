@@ -75,7 +75,25 @@ pub struct StateMachine {
     /// Until when `apply` waits before it writes (a stalled disk), for tests.
     #[cfg(feature = "test-util")]
     stall: Arc<Mutex<Option<tokio::time::Instant>>>,
+    /// How long the drop of the last clone takes once its database handles are gone (a slow
+    /// close), for tests. Declared after them and before `released`.
+    #[cfg(feature = "test-util")]
+    close_stall: Arc<CloseStall>,
     released: Arc<Released>,
+}
+
+/// Sleeps for its duration when dropped: a close that takes that long. For tests.
+#[cfg(feature = "test-util")]
+#[derive(Default)]
+struct CloseStall(Mutex<Option<std::time::Duration>>);
+
+#[cfg(feature = "test-util")]
+impl Drop for CloseStall {
+    fn drop(&mut self) {
+        if let Some(d) = *self.0.get_mut().unwrap_or_else(PoisonError::into_inner) {
+            std::thread::sleep(d);
+        }
+    }
 }
 
 impl std::fmt::Debug for StateMachine {
@@ -102,6 +120,8 @@ impl StateMachine {
             events,
             #[cfg(feature = "test-util")]
             stall: Arc::default(),
+            #[cfg(feature = "test-util")]
+            close_stall: Arc::default(),
             released: Arc::default(),
         })
     }
@@ -110,6 +130,17 @@ impl StateMachine {
     #[cfg(feature = "test-util")]
     pub(crate) fn stall_until(&self, until: tokio::time::Instant) {
         *self.stall.lock().unwrap_or_else(PoisonError::into_inner) = Some(until);
+    }
+
+    /// Makes the drop of the last clone take `by` longer once its database handles are gone, as
+    /// a slow close would. For tests.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn stall_close(&self, by: std::time::Duration) {
+        *self
+            .close_stall
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(by);
     }
 
     /// A receiver that completes once every clone of this state machine, and every snapshot

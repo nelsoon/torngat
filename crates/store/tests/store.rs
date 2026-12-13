@@ -171,6 +171,61 @@ async fn shutdown_releases_directory() {
     }
 }
 
+/// Hands `held` (a handle on the database) to a thread of its own that drops it once `s` has let
+/// go of its own handle, as a read in flight ending during the stop would: the close then runs on
+/// that thread, while `shutdown` waits.
+fn drop_once_shut(s: &Store, held: impl Send + 'static) -> std::thread::JoinHandle<()> {
+    let s = s.clone();
+    std::thread::spawn(move || {
+        while s.local_dump().is_ok() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(held);
+    })
+}
+
+/// A close that takes longer than the wait for the files' holders (the syncs of a slow disk,
+/// issue 397) is not reported as a file still in use: `shutdown` waits for the close and the
+/// directory opens again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_close_is_not_taken_for_a_file_still_in_use() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1)
+        .await
+        .with_release_timeout(Duration::from_secs(1));
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let close = Duration::from_secs(3);
+    s.stall_close(close).unwrap();
+    let holder = drop_once_shut(&s, s.hold_database().unwrap());
+    let started = Instant::now();
+    s.shutdown().await.unwrap();
+    assert!(started.elapsed() >= close, "{:?}", started.elapsed());
+    holder.join().unwrap();
+    net.unregister(1);
+    let s = open(&net, dir.path(), 1).await;
+    s.shutdown().await.unwrap();
+}
+
+/// A handle still held past the wait (a real leak) is reported as such; once it is dropped, a
+/// second `shutdown` finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_still_in_use_is_reported_and_a_second_shutdown_finishes() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1)
+        .await
+        .with_release_timeout(Duration::from_secs(1));
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let held = s.hold_database().unwrap();
+    let e = s.shutdown().await.unwrap_err();
+    assert!(e.to_string().contains("still in use"), "{e}");
+    drop(held);
+    s.shutdown().await.unwrap();
+}
+
 /// The store's directory lock (`torngat_store::lock`) is refused while a store holds the directory
 /// open, and taken before it was ever opened and once it has shut down; while held, the store does
 /// not open.

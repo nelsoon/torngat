@@ -174,6 +174,8 @@ pub struct Store {
     /// [`READ_TIMEOUT`] and [`WRITE_TIMEOUT`]; tests may shorten them ([`Store::with_timeouts`]).
     read_timeout: Duration,
     write_timeout: Duration,
+    /// [`RELEASE_TIMEOUT`]; tests may shorten it ([`Store::with_release_timeout`]).
+    release_timeout: Duration,
     /// Reads and writes asked of this store (all its clones), for tests.
     #[cfg(feature = "test-util")]
     ops: Arc<OpCounts>,
@@ -347,6 +349,7 @@ impl Store {
             id,
             read_timeout: READ_TIMEOUT,
             write_timeout: WRITE_TIMEOUT,
+            release_timeout: RELEASE_TIMEOUT,
             #[cfg(feature = "test-util")]
             ops: Arc::default(),
             #[cfg(feature = "test-util")]
@@ -369,6 +372,29 @@ impl Store {
         self.read_timeout = read;
         self.write_timeout = write;
         self
+    }
+
+    /// This store with another bound than [`RELEASE_TIMEOUT`] for [`Store::shutdown`] (clones
+    /// made before keep theirs). For tests.
+    #[cfg(feature = "test-util")]
+    pub fn with_release_timeout(mut self, held: Duration) -> Self {
+        self.release_timeout = held;
+        self
+    }
+
+    /// A handle on this replica's database, as a read in flight holds one: [`Store::shutdown`]
+    /// waits until it is dropped. For tests.
+    #[cfg(feature = "test-util")]
+    pub fn hold_database(&self) -> Result<impl Send + 'static, StoreError> {
+        self.sm()
+    }
+
+    /// Makes closing this replica's database take `by` longer once nothing holds it any more
+    /// (as a slow disk would make the close's sync). For tests.
+    #[cfg(feature = "test-util")]
+    pub fn stall_close(&self, by: Duration) -> Result<(), StoreError> {
+        self.sm()?.stall_close(by);
+        Ok(())
     }
 
     /// Makes this replica's state machine wait until `until` before it writes what it applies
@@ -1044,7 +1070,7 @@ impl Store {
             // A receiver completes (with an error) once its sender is dropped with the last
             // handle, which is the signal. The deadline is wall time: under a paused or
             // accelerated test clock a tokio timeout would expire early.
-            let deadline = Instant::now() + RELEASE_TIMEOUT;
+            let deadline = Instant::now() + self.release_timeout;
             loop {
                 let wait = async {
                     if let Some(rx) = r.sm.as_mut() {
