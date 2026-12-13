@@ -1164,9 +1164,10 @@ fn switch(data: &Path, id: NodeId, cluster: &str, keys_held: bool) -> Res<bool> 
 /// section, before anything is wiped (then the controller program is stopped and its directory
 /// emptied, as a plain node's: [`wipe`]). Only when the
 /// list of controllers it keeps names another controller ([`crate::listed_controller`], the
-/// address its agent then takes when `node.json` has none): as a plain node it dials its list, and
-/// nothing else without a `controller` address. Without one such a leave or join is refused with an
-/// error, and tried again (the list comes in the same stream as the instruction). It is also
+/// address its agent takes when `node.json` has no `controller` address): this is checked
+/// whatever `node.json` holds, a `controller` address included. Without such a name a leave or
+/// join is refused with an error, and tried again (the list comes in the same stream as the
+/// instruction). It is also
 /// refused, and tried again, while the leave guard does not allow it (`guard`,
 /// [`crate::meeting::Guard::allows`]: no evidence yet that its membership ended, from its replica
 /// or the leader; the agent reads it from the controller program's report).
