@@ -325,7 +325,13 @@ so otherwise), the kernel's settings (scenario
 then reboots), that root cannot ptrace the controller program (`strace -p` refused) or open its memory and the agent's bound opens none of
 its files, which long-running processes hold `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`,
 `CAP_SYS_MODULE` or `CAP_SYS_PTRACE` (against a list, in `docs/SECURITY-NOTES.md` N8), and that the path
-the system manager still gives the agent is open (N10). It never prints a key: a file of the
+the system manager still gives the agent is open (N10). On a dev image (its probe profile runs a shell
+command under the agent's rules), scenarios `profile`, `stacks` and `rootdev` check the AppArmor profiles
+(N9, N10 P4): the six in enforce mode and the agent under its own, what the agent's rules refuse (the
+controller's directory, writes where root programs read, mounts), each tool's stack (the agent's state and
+the TPM refused, the system manager still reached: N9's "Not covered"), and the root's device refused by
+each of its names, a second mapping of it busy and the TPM's refusal of its key after boot; on a release
+image they say so and stop. It never prints a key: a file of the
 controller's is only opened and the exit status read. `hardening.sh list` names the scenarios. Several
 of these settings are lab-only defaults until a lab run confirms them (the capability set, the device
 list, the modules unit, the system call filter, lockdown, the N8 list, the owner of `/dev/tpmrm0` (`tss:tss` 0660,
