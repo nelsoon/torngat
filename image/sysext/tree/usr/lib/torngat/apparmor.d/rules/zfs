@@ -24,6 +24,9 @@ capability sys_admin,
 /proc/{devices,partitions,mounts,meminfo,cmdline,filesystems} r,
 /run/udev/** r,
 network netlink raw,
+# zpool signals its own threads (an import finds no pool without it: lab, 2026-12-13). Peers are
+# matched against the whole label: only this stack, so not the agent itself. rules/agent takes them.
+signal (send, receive) peer=torngat-agent//&torngat-agent-zfs,
 
 deny /usr/bin/kmod x,
 deny /dev/tpmrm0 rw,
