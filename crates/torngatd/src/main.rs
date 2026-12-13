@@ -645,7 +645,7 @@ fn node_name(raw: &str) -> Res<Name> {
 /// Holds `data`, the node's state directory, for as long as the file returned is open: an
 /// exclusive `flock` on the directory itself, which `run` holds while the daemon runs (released
 /// with the process) and the node halves of the offline commands ([`offline::node_half`]) take
-/// before they read or change anything; the controller program and the controller halves take the
+/// before they read or change anything, `join` before it makes or writes a key (#227); the controller program and the controller halves take the
 /// controller's directory the same way. Refused while another process holds it.
 fn hold_state(data: &Path) -> Res<std::fs::File> {
     let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
@@ -1158,6 +1158,11 @@ async fn join(
     let control_addr = host_port(&controller, control_port)?;
     let key_cfg = node_key::choose(tpm, &tpm_device)?;
     data_root(&data)?;
+    // One join at a time on a state directory (#227): held until the join ends, before any key
+    // is made, resumed or written, and the check for a node made again under it (another join
+    // may have completed since).
+    let _held = hold_state(&data)?;
+    fresh(&data)?;
     let ident = data.join("identity");
     private_dir(&ident)?;
     let (key, resume) = node_key::create_or_resume(&ident, &key_cfg, node_key::SaveTpmKey::AtJoin)?;

@@ -83,6 +83,7 @@
 | the same message without the part in brackets | the node runs a release without boot proof | install this release on the node, then `torngatd join` again with the same token |
 | `torngatd join`: "boot proof refused: ..." | the node's boot is not one you accept (the reason follows) | see [boot proof](#boot-proof); the token is kept |
 | `torngatd join`: "this cluster requires boot proof, which needs a TPM-held node key" | the node joins with its key in a file | join with its TPM (`--tpm on`) |
+| `torngatd join`: "torngatd is running on this state directory" | another `torngatd join` runs on this node; this one did nothing | let the other join end and read what it says; run `torngatd join` again only if it failed |
 | `torngatd init`: "--boot-proof required, but this machine's boot does not show which Secure Boot certificates to accept" | the machine has no TPM boot log, or Secure Boot is off | turn Secure Boot on (see [install](install.md)), or leave `--boot-proof` out |
 | `torngatd init`: "this machine's boot event log cannot be read (...)" | the log is there but cannot be read, is larger than 1 MiB, or does not parse | run `init` as root; if the firmware's log is unusual, `--boot-proof optional` and set the certificates later ([boot proof](nodes.md#boot-proof)) |
 | `torngat-controller.service` failed: `the controller program never runs as root` | it was started as root, not by its unit | start `torngatd` only: the agent starts the controller program as its own user |
