@@ -35,6 +35,8 @@ node; without them no update can be made.
 - `torngatd init`, `torngatd restore` and `torngatd run` started while a join runs stop the same way (exit 75)
   and write nothing; on a node's state directory their message now also names a join
   ([troubleshooting](troubleshooting.md)).
+- `torngatd init` on a node that is already set up still says that the directory already holds a node, whether
+  or not its `torngatd` runs.
 - Nothing to do on update.
 
 ## Controllers prepare to share the nodes' streams

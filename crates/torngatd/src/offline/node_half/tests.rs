@@ -933,3 +933,45 @@ fn init_on_a_running_node_says_it_already_holds_a_node() {
     assert!(e.to_string().contains("already holds a node"), "{e}");
     drop(running);
 }
+
+/// `init` and a `restore` on an empty state directory, which holds an `identity/` and no node:
+/// busy (exit 75) while another process holds the directory (a join that has made its
+/// `identity/`, Q219 a), whenever it made it; a partial setup (exit 1) once nothing holds it (a
+/// setup cut short). Nothing is written either way.
+#[test]
+fn an_identity_without_a_node_is_busy_while_held_and_a_partial_setup_once_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("torngat");
+    crate::data_root(&data).unwrap();
+    crate::private_dir(&data.join("identity")).unwrap();
+    let commands: [(&str, &dyn Fn() -> Res<()>); 2] = [
+        ("init", &|| {
+            init(&data, &init_args(dir.path()), &fake(|_, _| {}))
+        }),
+        ("restore", &|| {
+            restore(&data, &restore_args(), &mut no, &mut no, &fake(|_, _| {}))
+        }),
+    ];
+    for (what, command) in commands {
+        let joining = crate::hold_state(&data).unwrap();
+        let e = command().unwrap_err();
+        assert_eq!(crate::exit_status(&*e), crate::EXIT_BUSY, "{what}: {e}");
+        drop(joining);
+        let e = command().unwrap_err();
+        assert_eq!(crate::exit_status(&*e), 1, "{what}: {e}");
+        assert!(
+            e.to_string().contains("holds a partial setup"),
+            "{what}: {e}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&data).unwrap().count(),
+            1,
+            "{what}: wrote beside identity/"
+        );
+        assert_eq!(
+            std::fs::read_dir(data.join("identity")).unwrap().count(),
+            0,
+            "{what}: wrote in identity/"
+        );
+    }
+}

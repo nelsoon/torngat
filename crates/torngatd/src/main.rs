@@ -679,13 +679,18 @@ fn hold_fresh(data: &Path, busy: &'static str, fresh: fn(&Path) -> Res<()>) -> R
     Ok(held)
 }
 
-/// Refuses as [`hold_state`] does while another process holds `data`, without keeping it: for
-/// `init` and `restore`, which refuse a join in progress as busy (exit 75) before their first
-/// check and before they write anything, and take the directory later with [`hold_fresh`]
-/// (owner's decision Q219 a). Nothing is held before `data` exists.
-fn refuse_if_held(data: &Path) -> Res<()> {
-    if data.is_dir() {
+/// The first check of `init` and of a `restore` on an empty state directory, before they hold it
+/// or write anything ([`fresh_node`] again once they hold it, through [`hold_fresh`]): a node
+/// already there is refused as such (exit 1), even while its daemon runs. An `identity/` without
+/// a node is a command's still running if another process holds the directory (a join holds it
+/// before it makes `identity/`): busy, exit 75 (owner's decision Q219 a); otherwise what an
+/// interrupted setup left (a partial setup). The lock is only tried, never kept.
+fn fresh_node_or_busy(data: &Path) -> Res<()> {
+    fresh(data)?;
+    if data.join("identity").exists() {
         drop(hold_state(data)?);
+        // A node may have been completed since the first look, or this is a partial setup.
+        fresh_node(data)?;
     }
     Ok(())
 }
