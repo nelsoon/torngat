@@ -8,7 +8,9 @@
 # not merge (wrong OS version, damaged), the previous one is put back: systemd-sysext refuses the
 # whole refresh when any image fails, so a bad file left in /var/lib/extensions would leave the host
 # without the platform, even after a reboot. A run that was cut short (a crash, a power cut) after
-# the previous file was linked as $prev leaves it there: the next run sorts that out first.
+# the previous file was linked as $prev leaves it there: the next run sorts that out first. After each
+# merge, the merged extension's AppArmor profiles for the agent are loaded before the agent restarts;
+# profiles that do not load are handled as an image that does not merge.
 set -eu
 [ $# -eq 1 ] || { echo "usage: torngat-install-extension FILE" >&2; exit 2; }
 dir=/var/lib/extensions
@@ -28,9 +30,20 @@ refresh() {
 # an extension built for another OS version (ID, VERSION_ID), which would leave nothing merged: the
 # install compares this with the version it put in place.
 merged_version() { sed -n 's/^SYSEXT_VERSION_ID=//p' /usr/lib/extension-release.d/extension-release.torngat-platform 2>/dev/null || true; }
+# Loads the merged extension's AppArmor profiles for the agent (torngat-apparmor.service reloaded,
+# which does not restart the agent; #144 step 1, S1-9b, owner's decision Q142 a). With no platform
+# extension merged there is no agent to confine. A merged extension without profiles passes for now:
+# none has any before S1-9b's profiles, which make it a failure (Q168 a).
+load_profile() {
+  [ -e /usr/lib/extension-release.d/extension-release.torngat-platform ] || return 0
+  [ -e /usr/lib/torngat/apparmor.d/torngat-agent ] || return 0
+  systemctl reload-or-restart torngat-apparmor.service
+}
 # Commands printed for the operator: each can be pasted as it is and stops at the first failure.
 merge_cmd="systemctl reset-failed systemd-sysext && systemctl restart systemd-sysext && systemctl try-restart torngatd && systemctl try-restart torngat-controller"
 why_not="journalctl -u systemd-sysext says why it does not merge."
+load_cmd="systemctl reload-or-restart torngat-apparmor && systemctl try-restart torngatd && systemctl try-restart torngat-controller"
+why_no_load="journalctl -u torngat-apparmor says why its profiles do not load."
 # Putting the previous file back failed: say what is where, keep what is left, stop.
 stuck() { # WHAT WHERE-THINGS-ARE COMMAND [HINT]
   printf 'torngat-install-extension: %s failed: %s. The node may run without its platform extension. %s\nTo finish by hand:\n  %s\n' \
@@ -72,6 +85,7 @@ if [ -e "$prev" ] || [ -L "$prev" ]; then
     mv -f "$prev" "$cur" || stuck "putting $prev back" "$prev is the previous extension, nothing is in place" "mv -f $prev $cur && $merge_cmd"
     restart=1
     refresh || stuck "merging $cur again" "$cur is the previous extension, put back" "$merge_cmd" "$why_not"
+    load_profile || stuck "loading the AppArmor profiles of $cur again" "$cur is the previous extension, put back and merged" "$load_cmd" "$why_no_load"
   else
     die "$prev was left by an install cut short, beside another $cur: nothing was changed. Keep the one that should run (torngat node list shows the version that runs).
 To keep the previous one:
@@ -109,15 +123,16 @@ fi
 restart=1
 mv -f "$tmp" "$cur"
 status=0
-if ! refresh || [ "$(merged_version)" != "$version" ]; then
+if ! refresh || [ "$(merged_version)" != "$version" ] || ! load_profile; then
   if [ -e "$prev" ]; then
-    echo "torngat-install-extension: $1 does not merge; putting the previous extension back" >&2
+    echo "torngat-install-extension: $1 does not merge or its AppArmor profiles do not load; putting the previous extension back" >&2
     mv -f "$prev" "$cur" || stuck "putting the previous extension back" "$cur is $1, which does not merge, and $prev the previous one" "mv -f $prev $cur && $merge_cmd"
   else
-    echo "torngat-install-extension: $1 does not merge; removing it (there was no previous extension)" >&2
+    echo "torngat-install-extension: $1 does not merge or its AppArmor profiles do not load; removing it (there was no previous extension)" >&2
     rm -f "$cur" || stuck "removing $1" "$cur is $1, which does not merge (there was no previous extension)" "rm -f $cur && $merge_cmd"
   fi
   refresh || stuck "merging again after the rollback" "$cur is the previous extension, or absent if there was none" "$merge_cmd" "$why_not"
+  load_profile || stuck "loading the previous extension's profiles again" "$cur is the previous extension, merged" "$load_cmd" "$why_no_load"
   status=1
 fi
 rm -f "$prev"

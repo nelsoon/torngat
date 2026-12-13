@@ -18,8 +18,8 @@
 # not turn AppArmor off or make it log only (systemd ignores AppArmorProfile= when it is off, so the
 # agent would run unconfined with no error) or change the set or order of the LSMs (lsm= can drop
 # yama, landlock or apparmor); the image's kernel default stays. The node's own update check
-# (crates/hostupdate) does not refuse them either, as for lockdown= (Q65 a); extending that gap to
-# these words is for the owner's approval in the PR (SECURITY-NOTES).
+# (crates/hostupdate) does not refuse them either, as for lockdown= (Q65 a); that gap extends to
+# these words by the owner's decision Q155 a (SECURITY-NOTES).
 # Also no bootconfig word (it can load kernel parameters from the initrd, outside the line), and no
 # initcall_blacklist= with an entry that starts with apparmor or aa_, or is exactly securityfs_init (it
 # would skip AppArmor's set-up or the securityfs its profiles load through). Not every AppArmor

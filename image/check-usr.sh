@@ -10,6 +10,10 @@
 # - Yama's ptrace scope 3 (lib/sysctl.d/99-torngat-hardening.conf), the same file in /usr and in
 #   the initrd, the only line setting the scope in either; the initrd has systemd-sysctl; the
 #   kernel's debug and tracing mounts are masked in /usr (#144 step 1).
+# - AppArmor (#144 step 1, S1-9b): Debian's apparmor.service is a mask in /usr and in the root's
+#   template; libapparmor and apparmor_parser are there; torngat-apparmor.service,
+#   torngat-apparmor-root.service, their scripts and the parser's configuration are there, with no
+#   Condition or Assert line; the agent's profile (lib/torngat/apparmor.d/torngat-agent) is not.
 # - No systemd-boot-update.service, systemd-sysupdate.timer or systemd-sysupdate-reboot.timer, under
 #   any path, except as a mask (a link to /dev/null: the root's template in /usr has the masks).
 # - The TPM's device is tss:tss 0660 (Debian's tpm-udev rule, lib/udev/rules.d/60-tpm-udev.rules) and
@@ -50,6 +54,27 @@ done
 for m in sys-kernel-debug.mount sys-kernel-tracing.mount; do
   [ "$(readlink "$dir/lib/systemd/system/$m")" = /dev/null ] || die "$m in /usr is not a mask (a link to /dev/null)"
 done
+# AppArmor (#144 step 1, S1-9b): Debian's apparmor.service, which would load /etc/apparmor.d from the
+# writable root, is a mask in /usr and in the root's template. The library (without it systemd
+# ignores AppArmorProfile= and the agent would run unconfined, with no error) and the parser are
+# there, found by name. The units that write the root device's rule and load the agent's profiles,
+# and their scripts, are there, never skipped by a condition (a skipped unit satisfies Requires=). The
+# agent's profiles come with the platform extension, never with the base.
+for m in lib/systemd/system lib/torngat/root/etc/systemd/system; do
+  [ "$(readlink "$dir/$m/apparmor.service")" = /dev/null ] || die "apparmor.service in /usr/$m is not a mask (a link to /dev/null)"
+done
+for f in 'libapparmor.so.1*' apparmor_parser; do
+  [ -n "$(find "$dir" -name "$f" -type f -size +0 -print -quit)" ] || die "no $f in /usr"
+done
+for f in systemd/system/torngat-apparmor.service systemd/system/torngat-apparmor-root.service \
+  torngat/apparmor-load torngat/apparmor-root torngat/apparmor-parser.conf; do
+  [ -f "$dir/lib/$f" ] || die "no /usr/lib/$f"
+done
+for u in torngat-apparmor.service torngat-apparmor-root.service; do
+  ! grep -qE '^[[:space:]]*(Condition|Assert)' "$dir/lib/systemd/system/$u" || die "$u has a Condition or Assert line"
+done
+[ ! -e "$dir/lib/torngat/apparmor.d/torngat-agent" ] && [ ! -L "$dir/lib/torngat/apparmor.d/torngat-agent" ] ||
+  die "the agent's AppArmor profile is in the base's /usr (it belongs to the platform extension)"
 # The TPM: torngatd.service is root without CAP_DAC_OVERRIDE and opens /dev/tpmrm0 through group tss
 # (SupplementaryGroups=tss). The rule that makes the device tss:tss 0660, and the group in the root's
 # template, from which a node's /etc is made: a unit whose group does not resolve does not start.
