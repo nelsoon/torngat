@@ -624,6 +624,7 @@ fn nothing_writes_where_root_programs_read() {
         "deny /var/lib/systemd/{,**} wl,",
         "deny /var/lib/torngat-seal/** rwklmx,",
         "deny /{var,var/lib}{,/} wl,",
+        "deny /run{,/} wl,",
         "deny /proc/[0-9]*/{mem,environ} rw,",
         "deny pivot_root,",
         "deny /usr/bin/kmod x,",
@@ -664,6 +665,8 @@ fn nothing_writes_where_root_programs_read() {
         "/var/lib/extensions/torngat-platform.raw",
         "/var/lib",
         "/var",
+        "/run",
+        "/run/",
     ] {
         assert!(denied(path, 'w'), "a write to {path} is not denied");
     }
@@ -794,11 +797,13 @@ fn programs_the_code_names() -> BTreeSet<String> {
                 }
             }
         }
-        for (bare, path) in [
-            ("Command::new(\"cryptsetup\")", "/usr/sbin/cryptsetup"),
-            ("Command::new(\"losetup\")", "/usr/sbin/losetup"),
-        ] {
-            if code.contains(bare) {
+        // Bare names given to Command::new: each tool with a profile, and losetup.
+        let tools = TOOLS
+            .iter()
+            .flat_map(|(_, programs)| programs.iter().copied());
+        for path in tools.chain(["/usr/sbin/losetup"]) {
+            let name = path.rsplit('/').next().unwrap();
+            if code.contains(&format!("Command::new(\"{name}\")")) {
                 programs.insert(path.to_owned());
             }
         }
@@ -1093,6 +1098,42 @@ fn the_accesses_the_loop_found_stay_allowed() {
                 );
             }
         }
+    }
+}
+
+/// What every profile denies, every permission, whatever a later allow rule says (the rules are in
+/// `rules/base`): the node's password hashes and SSH host keys (owner's decision Q222 a; the
+/// agent's profile reads `/etc` otherwise), and the controller's directory.
+const DENIED_EVERYWHERE: [&str; 9] = [
+    "/etc/shadow",
+    "/etc/shadow-",
+    "/etc/gshadow",
+    "/etc/gshadow-",
+    "/etc/ssh/ssh_host_ed25519_key",
+    "/etc/ssh/ssh_host_rsa_key",
+    "/etc/ssh/ssh_host_ecdsa_key.pub",
+    "/var/lib/torngat-controller/pki/ca.key",
+    "/var/lib/torngat-controller",
+];
+
+/// Q222 a: each path of [`DENIED_EVERYWHERE`] is denied by each of the six profiles, every
+/// permission; and the files beside the denied ones stay readable to the agent.
+#[test]
+fn every_profile_denies_the_node_s_secrets() {
+    assert!(statements(&rules("base")).contains(&"deny /etc/{shadow,gshadow}{,-} rwklmx,"));
+    assert!(statements(&rules("base")).contains(&"deny /etc/ssh/ssh_host_* rwklmx,"));
+    for (name, _) in rule_files() {
+        for path in DENIED_EVERYWHERE {
+            for perm in "rwklmx".chars() {
+                assert!(denies(&name, path, perm), "{name}: {perm} on {path}");
+            }
+        }
+    }
+    for path in ["/etc/passwd", "/etc/ssh/sshd_config", "/etc/lvm/lvm.conf"] {
+        assert!(
+            allows("agent", path, 'r') && !denies("agent", path, 'r'),
+            "{path}"
+        );
     }
 }
 

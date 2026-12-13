@@ -1013,7 +1013,10 @@ case "${*%.service}" in
   "reload-or-restart torngat-apparmor")
     echo "load $(cat "$p/torngat-agent" 2>&1)" >>"$INST/calls"
     [[ $(cat "$p/torngat-agent") == *' good' ]] ;;
-  "try-restart torngatd" | "try-restart torngat-controller") echo "restart ${2%.service}" >>"$INST/calls" ;;
+  # Q221 a: the agent always restarted (logged as "restart"), the controller program if it runs; a
+  # try-restart of the agent is logged as such, and fails the cases below.
+  "restart torngatd" | "try-restart torngat-controller") echo "restart ${2%.service}" >>"$INST/calls" ;;
+  "try-restart torngatd") echo "try-restart torngatd" >>"$INST/calls" ;;
   *) echo "unexpected: systemctl $*" >>"$INST/calls"; exit 2 ;;
 esac
 EOF
@@ -1056,7 +1059,7 @@ installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge 2026.1.0,load 2026.1.0 bad,r
   'installer, the previous profiles do not load again either: stops' \
   eval 'in_place 2026.1.0 bad; ext "$inst/new" 2026.2.0 bad'
 ok 'installer, the previous profiles do not load again either: the command to finish by hand' \
-  grep -q '^  systemctl reload-or-restart torngat-apparmor && systemctl try-restart torngatd' "$inst/err"
+  grep -q '^  systemctl reload-or-restart torngat-apparmor && systemctl restart torngatd' "$inst/err"
 ok 'installer, a stop on the profiles does not say the node may run without its extension' \
   eval '! grep -q "may run without its platform extension" "$inst/err"'
 # The recovery of a run cut short: .prev put back and merged, its profiles do not load: it stops
@@ -1065,7 +1068,7 @@ installer 1 'merge 2026.1.0,load 2026.1.0 bad,restart torngatd,restart torngat-c
   'installer, an install cut short, .prev put back whose profiles do not load: stops before the install' \
   eval 'left_as_prev 2026.1.0 bad; ext "$inst/new" 2026.2.0 good'
 ok 'installer, an install cut short, .prev put back whose profiles do not load: the command to finish by hand' \
-  eval 'grep -q "loading the AppArmor profiles of .* again failed" "$inst/err" && grep -q "^  systemctl reload-or-restart torngat-apparmor && systemctl try-restart torngatd" "$inst/err"'
+  eval 'grep -q "loading the AppArmor profiles of .* again failed" "$inst/err" && grep -q "^  systemctl reload-or-restart torngat-apparmor && systemctl restart torngatd" "$inst/err"'
 # No previous extension: the new one's profiles do not load, it is removed, nothing is merged and
 # no load is asked for nothing.
 installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge nothing,restart torngatd,restart torngat-controller' \
@@ -1224,6 +1227,11 @@ if command -v apparmor_parser >/dev/null && [ -f "$shipped/torngat-agent" ]; the
   profiles_check fail 'profile, the root device'"'"'s rule included only if it exists: refused' "$pd"
   rm -rf "$pd"; cp -a "$shipped" "$pd"; rm "$pd/rules/zfs"
   profiles_check fail 'profile, a rule file missing: refused' "$pd"
+  # Q222 a: profiles without the denial of /etc/shadow or of the SSH host keys are refused.
+  rm -rf "$pd"; cp -a "$shipped" "$pd"; sed -i '/^deny \/etc\/{shadow/d' "$pd/rules/base"
+  profiles_check fail 'profile, without the denial of /etc/shadow: refused' "$pd"
+  rm -rf "$pd"; cp -a "$shipped" "$pd"; sed -i '/^deny \/etc\/ssh\/ssh_host_/d' "$pd/rules/base"
+  profiles_check fail 'profile, without the denial of the SSH host keys: refused' "$pd"
   # No include of the root device's rule at all: refused with its own message (not a silent stop).
   rm -rf "$pd"; cp -a "$shipped" "$pd"; sed -i '/root-device/d' "$pd/torngat-agent"
   said=$(image/sysext/check-profiles.sh "$pd" 2>&1 >/dev/null || true)

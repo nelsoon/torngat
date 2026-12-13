@@ -488,6 +488,15 @@ fn the_installer_loads_the_profiles_before_it_restarts_the_agent() {
         .collect();
     assert_eq!(restarts.len(), 1, "{restarts:?}");
     assert!(restarts[0].starts_with("trap "), "{restarts:?}");
+    // Q221 a: always restarted, also when it is not running (a start refused for want of its
+    // profile), so that it runs under the profiles just loaded; the controller program only if it
+    // runs (the agent starts it on a member).
+    assert!(
+        restarts[0].contains("systemctl restart torngatd.service")
+            && !restarts[0].contains("try-restart torngatd")
+            && restarts[0].contains("systemctl try-restart torngat-controller.service"),
+        "{restarts:?}"
+    );
 }
 
 /// `torngat-install-extension` refuses an extension without the agent's profiles (#144 step 1,
@@ -536,12 +545,22 @@ fn the_installer_refuses_an_extension_without_profiles() {
     let at = |what: &str| merge[0].find(what);
     let sysext = at("restart systemd-sysext");
     let load = at("reload-or-restart torngat-apparmor");
-    let restart = at("try-restart torngatd");
+    let restart = at("systemctl restart torngatd");
     assert!(
         sysext.is_some() && load.is_some() && restart.is_some(),
         "merge_cmd merges, loads the profiles and restarts the agent: {merge:?}"
     );
     assert!(sysext < load && load < restart, "{merge:?}");
+    // Q221 a: the printed commands restart the agent whether it runs or not, as the script does.
+    for line in code
+        .iter()
+        .filter(|l| l.starts_with("merge_cmd=") || l.starts_with("load_cmd="))
+    {
+        assert!(
+            line.contains("systemctl restart torngatd") && !line.contains("try-restart torngatd"),
+            "{line}"
+        );
+    }
 }
 
 /// The os-release the image build writes (`image/mkosi.postinst.chroot`, plus the two lines mkosi
