@@ -149,6 +149,16 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   (`UNAVAILABLE` on the control endpoint, 503 on the API). For a write that is an unknown outcome,
   never a refusal: the entry may still be committed. A leader whose disk stalls keeps leading;
   only its calls answer `Unavailable`.
+- Writes are log entries, one revision each (the entry's index). A `put` or a `delete` changes one
+  key under a precondition on it (absent, at a revision); `Store::transact` (#258) changes up to
+  16 keys at once under up to 16 conditions (a key exists, is absent, is at a revision), also on
+  keys it does not write, all decided at apply against the state just before the entry: all its
+  operations or none, under one revision, and a caller told every failed condition. An apply
+  writes its entries in one synced batch, so no reader sees a part of one, and a watch gets each
+  entry's changes as one group (`Watch::next_group`; `next` gives them one by one, and a lag
+  falls between groups). A transaction is a log entry of its own version: a replica that does not
+  know the version stops rather than skip it, so a caller uses `transact` only where every member
+  reads it (none in this version outside the store; the join is the first, #258).
 - Reads are up to date by default. The leader reads behind its own read index (a quorum confirms
   it still leads, then it waits for its apply). Another replica reads the same way: the peer
   service (`crates/peer`, `Cluster.ReadIndex`) asks the leader for a read index
@@ -456,13 +466,14 @@ of the model from day one.
   Raft ids (`platform/raft/nextid`), and a record per member (`platform/raft/members/<id>`: its node,
   its kind, `controller` or `non_voting`, its state, from `adding` to `removed`, its peer address, the
   key recorded for its node, since when). Ids are never given twice, a node has at most one record
-  that is not removed, and a removed record is kept for good, unchanged; the store has single-key
-  compare-and-swap writes only, and the crate's documentation says how these hold under concurrent
-  writers. For removing a role, two more versioned values are defined:
-  a cleared mark per member record that ended, written once (`platform/raft/cleared/<id>`, how
-  and when the cluster stopped waiting for its node, and for an administrator's act the
-  fingerprint of the administrator's key; `crates/members/src/cleared.rs`), and a removal record
-  per node for `compute`, the one role without a member record
+  that is not removed, and a removed record is kept for good, unchanged; the records are written
+  by single-key compare-and-swap writes (by choice: the store's transactions are not used here),
+  and the crate's documentation says how these hold under concurrent writers. For removing a
+  role, two more versioned values are defined: a cleared mark per member record that ended,
+  written once (`platform/raft/cleared/<id>`, how and when the cluster stopped waiting for its
+  node, and for an administrator's act the fingerprint of the administrator's key;
+  `crates/members/src/cleared.rs`), and a removal record per node for `compute`, the one role
+  without a member record
   (`platform/roleremovals/<node>/compute`, its number, changed by compare-and-swap;
   `crates/members/src/removal.rs`, with the time limits and the state of a removal computed from
   them; nothing writes it yet). The leader writes the cleared marks (role removal, RR-3): each

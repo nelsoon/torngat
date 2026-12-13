@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -9,7 +11,10 @@ use torngat_store::testnet::TestNet;
 mod common;
 
 use common::{current_leader, members, open, open_unregistered, wait_leader};
-use torngat_store::{Key, Node, NodeId, Precondition, Prefix, Store, StoreError, default_config};
+use torngat_store::{
+    Key, Node, NodeId, Operation, Precondition, Prefix, Store, StoreError, Transaction,
+    default_config,
+};
 
 fn key(name: &str) -> Key {
     Key::new("compute", ["orgs", "acme", "instances", name]).unwrap()
@@ -2210,4 +2215,150 @@ fn wait_applied_is_called_only_where_allowed() {
     assert!(found.iter().any(|f| f == ALLOWED[0]), "{found:?}");
     assert!(uses("s.wait_applied(r, d)", "wait_applied"));
     assert!(!uses("wait_applied_waits", "wait_applied"));
+}
+
+/// `transact` has no gate of its own: a release before it cannot read its entry, so a caller uses
+/// it only where every member reads it (the cluster level, the caller's decision). Its callers are
+/// pinned by file: its definition (`crates/store/src/lib.rs`) and the store's tests only, none yet
+/// elsewhere; the change that adds one (the join, #258 PR 2) adds its file here by name, and
+/// nothing else.
+#[test]
+fn transact_is_called_only_where_allowed() {
+    const ALLOWED: [&str; 1] = ["crates/store/src/lib.rs"];
+    let found = files_using("transact");
+    assert!(
+        found
+            .iter()
+            .all(|f| f.starts_with("crates/store/tests/") || ALLOWED.contains(&f.as_str())),
+        "Store::transact used where the design does not allow it: {found:?}"
+    );
+    // The scan finds the definition and its tests.
+    assert!(
+        found.iter().any(|f| f == "crates/store/src/lib.rs"),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|f| f == "crates/store/tests/transactions.rs"),
+        "{found:?}"
+    );
+    assert!(uses("s.transact(t)", "transact") && uses("[`Store::transact`]", "transact"));
+    assert!(!uses("transaction", "transact") && !uses("transact_on_leader", "transact"));
+}
+
+/// The pin above holds only if a transaction entry is made nowhere else: one written straight
+/// into the log (`raft().client_write(Command::Transaction(t))`) would pass neither it nor
+/// `Transaction::check`. So the files that name the entry's variant or make a transaction are
+/// pinned too: the store, its tests, the peer transport's append check and its tests. (A struct
+/// literal or a decoded entry is not caught by a name: those are for tests and the decoders.)
+#[test]
+fn a_transaction_entry_is_made_only_where_allowed() {
+    let allowed = |f: &str| {
+        f.starts_with("crates/store/src/")
+            || f.starts_with("crates/store/tests/")
+            || f == "crates/peer/src/append.rs"
+            || f.starts_with("crates/peer/src/tests/")
+    };
+    for ident in ["Command::Transaction", "Transaction::new"] {
+        let found = files_using(ident);
+        let outside: Vec<_> = found.iter().filter(|f| !allowed(f)).collect();
+        assert!(
+            outside.is_empty(),
+            "{ident} named where the design does not allow it: {outside:?}"
+        );
+        // The scan finds the store's own uses.
+        assert!(
+            found.iter().any(|f| f.starts_with("crates/store/src/")),
+            "{ident}: {found:?}"
+        );
+    }
+    assert!(uses(
+        "s.raft().client_write(Command::Transaction(t))",
+        "Command::Transaction"
+    ));
+    assert!(uses("types::Transaction::new(c, o)", "Transaction::new"));
+    assert!(!uses("Command::TransactionX", "Command::Transaction"));
+}
+
+/// Readers never see part of a transaction (#258): each view of the state (a local view, a
+/// linearizable read of several prefixes) holds every key a transaction wrote at its revision,
+/// or the state before it, while transactions are applied as fast as they come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_during_an_apply_sees_all_of_a_transaction_or_none() {
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let done = Arc::new(AtomicBool::new(false));
+    const NAMES: [&str; 4] = ["p", "q", "r", "s"];
+    let names = NAMES;
+    // Each view: every key at one revision with one value, or none of them.
+    let whole = move |rows: Vec<(String, u64, Vec<u8>)>| {
+        let mine: Vec<_> = rows
+            .into_iter()
+            .filter(|(k, _, _)| names.iter().any(|n| *k == key(n).to_string()))
+            .collect();
+        assert!(
+            mine.is_empty()
+                || (mine.len() == names.len()
+                    && mine
+                        .iter()
+                        .all(|(_, r, v)| (r, v) == (&mine[0].1, &mine[0].2))),
+            "a view holds part of a transaction: {mine:?}"
+        );
+    };
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let (s, done) = (s.clone(), done.clone());
+        readers.push(tokio::task::spawn_blocking(move || {
+            let mut views = 0;
+            while !done.load(Ordering::SeqCst) {
+                whole(
+                    s.local_view(&[Prefix::new("compute", []).unwrap()])
+                        .unwrap()
+                        .into_stale_rows()
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v.revision, v.value))
+                        .collect(),
+                );
+                views += 1;
+            }
+            views
+        }));
+    }
+    let linear = {
+        let (s, done) = (s.clone(), done.clone());
+        tokio::spawn(async move {
+            while !done.load(Ordering::SeqCst) {
+                let (rows, _) = s
+                    .read_prefixes(&[Prefix::new("compute", []).unwrap()])
+                    .await
+                    .unwrap();
+                whole(
+                    rows.into_iter()
+                        .map(|(k, v)| (k.to_string(), v.revision, v.value))
+                        .collect(),
+                );
+            }
+        })
+    };
+    for i in 0..200u32 {
+        let v = i.to_be_bytes();
+        let ops = names
+            .iter()
+            .map(|n| Operation::Put {
+                key: key(n),
+                value: v.to_vec(),
+            })
+            .collect();
+        s.transact(Transaction::new(vec![], ops)).await.unwrap();
+    }
+    done.store(true, Ordering::SeqCst);
+    for r in readers {
+        assert!(r.await.unwrap() > 0);
+    }
+    linear.await.unwrap();
+    s.shutdown().await.unwrap();
 }
