@@ -45,6 +45,19 @@ node; without them no update can be made.
   so that nothing starts it meanwhile. `torngat-install-extension` leaves a masked daemon stopped and says so.
 - The profiles deny the node daemon the node's password hashes (`/etc/shadow`, `/etc/gshadow` and their backups), its old passwords (`/etc/security/opasswd`) and its SSH host keys.
 
+## One join at a time on a node
+
+- `torngatd join` now holds the node's state directory while it runs, as `init`, `restore` and `run` already
+  did. A second `torngatd join` on the same node stops at once ("another torngatd join (or torngatd) holds this
+  state directory: wait for it to end", exit 75) and writes nothing. Before, two joins at once could leave the
+  node with a key that does not match its certificate, and it had to be joined again with a new token.
+- `torngatd init`, `torngatd restore` and `torngatd run` started while a join runs stop the same way (exit 75)
+  and write nothing; on a node's state directory their message now also names a join
+  ([troubleshooting](troubleshooting.md)).
+- `torngatd init` on a node that is already set up still says that the directory already holds a node, whether
+  or not its `torngatd` runs.
+- Nothing to do on update.
+
 ## Controllers prepare to share the nodes' streams
 
 - Controllers of this release can serve a node's stream of changes and its heartbeats from any voting controller,
