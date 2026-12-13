@@ -440,6 +440,12 @@ pub fn told_to_join(json: Option<&[u8]>) -> bool {
 /// `Sync`), before it takes the stream from the leader: the session's other calls wait for it.
 pub const VOTER_OPEN: Duration = Duration::from_secs(5);
 
+/// The longest a voter's stream that opened may take to complete its comparison (Q218 a), before
+/// the node gives it up and takes its stream from the leader, that voter held back: a voter that
+/// accepts the stream and then sends nothing holds the node's handlers back no longer. Each new
+/// stream on a voter (a new comparison asked there) has its own.
+pub const VOTER_COMPARE: Duration = Duration::from_secs(30);
+
 /// How long a voter that gave the node no stream is not chosen again, before its random part
 /// ([`HoldBack`]).
 pub const HOLD_BACK: Duration = Duration::from_secs(60);

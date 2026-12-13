@@ -74,11 +74,15 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `GET`/`PUT /v1/platform/settings/nodestreams` (`torngat streams`; its body has an etag, the
   stored format is `NodeStreams`). The node (7d-2, `crates/agent/src/controllers.rs` `choose`,
   `HoldBack`, `after_voter`; `Voter` in `session`): after `Register` at the leader it takes its
-  stream from the marked voter its name chooses (not the session's controller, not one held
-  back; a controller's node chooses none), with that stream's heartbeats there; the leader's
+  stream from the marked voter its name chooses (not the session's controller, compared by the
+  socket address the session's connection reached; not one held back; the node of a member of
+  the store chooses none: a controller's or a standby's, from `node.json`'s member section
+  (`Follow::member`), or a node the leader told to join since the daemon started), with that
+  stream's heartbeats there; the leader's
   heartbeats then carry no stream and count for liveness. Any end of that stream but a new
-  comparison asked, or a stream that does not open within 5 s (`VOTER_OPEN`: the session's
-  `Requests` waits for it), costs only the stream: it is taken from the leader at once in the session, no hint
+  comparison asked, a stream that does not open within 5 s (`VOTER_OPEN`: the session's
+  `Requests` waits for it), or one whose comparison is not complete within 30 s of its opening
+  (`VOTER_COMPARE`, Q218 a) costs only the stream: it is taken from the leader at once in the session, no hint
   followed, the voter held back 60 to 90 s; a new comparison asked there reopens on it only
   within the node's one 15 s allowance (`QuickWait`, kept in `Kept`). The voter's stream ends
   with the session. A voter serves no stream to a member of the store (it would name itself as

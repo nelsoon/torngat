@@ -853,16 +853,15 @@ impl NodeIndex {
     /// queued once the member record is in the index (the instruction that would name this
     /// replica as that member's leader) is sent.
     pub(crate) fn take_served(&self, node: &Name, stream: u64, served: super::As) -> Take {
-        let mut st = self.shared.write();
-        if served == super::As::Follower && st.world.is_member(node) {
-            if st.sync.slots.get(node).is_some_and(|s| s.stream == stream) {
-                st.sync.slots.remove(node);
-            }
-            return Take::End(crate::leader::not_current());
-        }
+        let mut guard = self.shared.write();
+        let st = &mut *guard;
         let Some(slot) = st.sync.slots.get_mut(node).filter(|s| s.stream == stream) else {
             return Take::End(tonic::Status::aborted("replaced by a newer stream"));
         };
+        if served == super::As::Follower && st.world.is_member(node) {
+            st.sync.slots.remove(node);
+            return Take::End(crate::leader::not_current());
+        }
         if let Some(e) = slot.end.take() {
             st.sync.slots.remove(node);
             return Take::End(e);

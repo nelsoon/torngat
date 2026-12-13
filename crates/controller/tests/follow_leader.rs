@@ -324,7 +324,9 @@ impl Three {
         let ctl = Controller::new(store.clone(), self.platform.clone())
             .with_leader(leader)
             .with_uploads(uploads)
-            .with_control_protocol(speaks);
+            .with_control_protocol(speaks)
+            // Nodes are told of their membership, as in `torngatd`.
+            .with_cluster(torngat_store::ClusterUid::from_bytes([7; 16]));
         let l = tokio::net::TcpListener::bind(SocketAddr::new(ip(id), 0))
             .await
             .unwrap();
@@ -2832,6 +2834,8 @@ struct Answering {
     syncs: Arc<std::sync::atomic::AtomicU64>,
     /// `Sync` is never answered (its connection and TLS are).
     hangs: Arc<std::sync::atomic::AtomicBool>,
+    /// `Sync` is accepted (its answer's headers sent) and then sends nothing, ever.
+    stalls: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl tonic::server::NamedService for Answering {
@@ -2858,6 +2862,16 @@ impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for Answer
             if self.hangs.load(std::sync::atomic::Ordering::SeqCst) {
                 return Box::pin(std::future::pending());
             }
+            if self.stalls.load(std::sync::atomic::Ordering::SeqCst) {
+                let body = axum::body::Body::from_stream(futures::stream::pending::<
+                    Result<tonic::codegen::Bytes, std::io::Error>,
+                >());
+                let accepted = tonic::codegen::http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(tonic::body::Body::new(body))
+                    .unwrap();
+                return Box::pin(std::future::ready(Ok(accepted)));
+            }
         }
         let status = self.status.lock().unwrap().clone();
         Box::pin(std::future::ready(Ok(status.into_http())))
@@ -2881,6 +2895,7 @@ async fn answering_at(three: &Three, id: NodeId) -> Answering {
         status: Arc::new(std::sync::Mutex::new(tonic::Status::unavailable("retry"))),
         syncs: Arc::default(),
         hangs: Arc::default(),
+        stalls: Arc::default(),
     };
     let l = tokio::net::TcpListener::bind(SocketAddr::new(ip(id), 0))
         .await
@@ -3174,6 +3189,53 @@ async fn a_voter_that_never_answers_its_sync_does_not_hold_the_session() {
     a.abort();
 }
 
+/// Q218 a: a voter that accepts the node's `Sync` and then sends nothing (no `Start`, no
+/// comparison) holds the node's stream no longer than
+/// [`torngat_agent::controllers::VOTER_COMPARE`]: within it and a 5 s margin of the voter's
+/// `Sync` call the stream is at the leader, in the same session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_that_never_completes_its_comparison_sends_the_stream_to_the_leader() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let fake = answering_at(&three, v.follower).await;
+    fake.stalls.store(true, std::sync::atomic::Ordering::SeqCst);
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let cfg = three.node(&name, v.leader, dir.path()).await;
+    let a = run_node(cfg, &runtime, None);
+    until(
+        "the kept list marks the voters",
+        Duration::from_secs(20),
+        || async { kept_marks(dir.path()) },
+    )
+    .await;
+    let before = three.session_of(v.leader, &name);
+    three.member(v.leader).gate.cut();
+    until("a Sync at the voter", Duration::from_secs(20), || async {
+        fake.syncs() > 0
+    })
+    .await;
+    until("its new session", Duration::from_secs(20), || async {
+        let now = three.session_of(v.leader, &name);
+        now.is_some() && now != before
+    })
+    .await;
+    let session = three.session_of(v.leader, &name);
+    assert!(
+        !three.streams(v.leader, &name),
+        "its stream is at the voter first"
+    );
+    let bound = torngat_agent::controllers::VOTER_COMPARE + Duration::from_secs(5);
+    until("its stream at the leader", bound, || async {
+        three.streams(v.leader, &name)
+    })
+    .await;
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    assert_eq!(fake.syncs(), 1, "the voter held back");
+    a.abort();
+}
+
 /// Case 12: a follower of the release before (it refuses every call as a controller that does
 /// not lead, naming the leader) costs the node only that stream; the hint is not followed and
 /// the session goes on.
@@ -3376,6 +3438,22 @@ async fn a_stale_mark_costs_one_fall_back() {
 /// its first session on, and its voter never sees a connection of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_standbys_node_takes_its_stream_from_the_leader_and_dials_no_voter() {
+    a_members_node_dials_no_voter(true).await;
+}
+
+/// Q206 b, the leader's word: a node the daemon did not start as a member (no member section),
+/// that the leader tells to join the store while it runs (its member record written before its
+/// first session, the instruction in that session's comparison), dials no voter in its next
+/// session either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_told_to_join_takes_its_stream_from_the_leader_and_dials_no_voter() {
+    a_members_node_dials_no_voter(false).await;
+}
+
+/// The node of a non-voting member record, started as a member (`member`) or not: its next
+/// session after its list is kept takes its stream from the leader, and its voter never sees a
+/// connection of it.
+async fn a_members_node_dials_no_voter(member: bool) {
     let three = Three::form().await;
     let v = voters(&three).await;
     let name = choosing(v.follower).next().unwrap();
@@ -3394,11 +3472,27 @@ async fn a_standbys_node_takes_its_stream_from_the_leader_and_dials_no_voter() {
             .unwrap(),
         )
         .await;
+    // The leader's pinned peer key: its instruction to join names it.
+    for id in 1..=3 {
+        three
+            .write(
+                &torngat_members::pin_key(id).unwrap(),
+                torngat_members::peerkeys::encode_pin(&"ab".repeat(32)).unwrap(),
+            )
+            .await;
+    }
     let accepted = three.member(v.follower).gate.accepted();
     let dir = TempDir::new().unwrap();
     let runtime = FakeRuntime::default();
     let mut cfg = three.node(&name, v.leader, dir.path()).await;
-    cfg.follow.as_mut().unwrap().member = true;
+    cfg.follow.as_mut().unwrap().member = member;
+    let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = told.clone();
+    cfg.member = Some(Arc::new(move |json: Option<Vec<u8>>| {
+        if torngat_agent::controllers::told_to_join(json.as_deref()) {
+            t.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
     let a = on_voters(&three, &v, &name, cfg, dir.path(), &runtime).await;
     streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
     let session = session_at(&three, v.leader, &name).await;
@@ -3414,6 +3508,10 @@ async fn a_standbys_node_takes_its_stream_from_the_leader_and_dials_no_voter() {
     );
     assert!(three.streams(v.leader, &name), "its stream at the leader");
     assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    assert!(
+        told.load(std::sync::atomic::Ordering::SeqCst),
+        "the leader told it to join"
+    );
     a.abort();
 }
 
@@ -3509,6 +3607,14 @@ async fn a_followers_node_is_served_by_it_alone_once_it_takes_over() {
     let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
     streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
     hand_to(&three, v.follower).await;
+    // The bound SECURITY-NOTES states for a hand-over: one enrollment tick (5 s) of the old
+    // leader's `Requests` stream, and 2 s for its read and the scheduler.
+    until(
+        "its session at the old leader ends",
+        Duration::from_secs(5 + 2),
+        || async { three.session_of(v.leader, &name).is_none() },
+    )
+    .await;
     until(
         "its session and stream at the new leader",
         Duration::from_secs(30),

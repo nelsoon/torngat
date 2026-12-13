@@ -35,8 +35,8 @@ node; without them no update can be made.
   this release; nothing checks that for you.
 - With it on, a node keeps its connection to the leader for everything else (registration, reports, keys,
   requests) and opens a second one to the voting controller chosen from its name. When that controller cannot serve
-  it (it stops, is cut off, does not answer within 5 seconds, runs an earlier release, or the setting is turned
-  off), the node takes its stream from the leader at once, with one more comparison there, and does not choose that
+  it (it stops, is cut off, does not answer within 5 seconds, does not send all the node needs within 30
+  seconds, runs an earlier release, or the setting is turned off), the node takes its stream from the leader at once, with one more comparison there, and does not choose that
   controller again for a minute or more. Nodes that are members of the store (controllers and standby controllers)
   always take their stream from the leader, and never connect to another controller for it.
 - When leadership moves, a node's stream from a voting controller goes on until its connection to the old leader

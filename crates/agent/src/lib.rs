@@ -281,14 +281,11 @@ impl AgentError {
     /// Why this node and the controller do not speak, for the control protocol: the controller
     /// refused it with its numbers ([`torngat_proto::protocol::refused_by`]), or the node refused
     /// the controller's numbers (its `Register` answer, or a `Start`). Anything else is not.
-    pub fn control_protocol(&self) -> Option<Mismatch> {
+    /// `node`: the numbers the node spoke ([`speaks_of`]), named in a refusal by the controller.
+    pub fn control_protocol(&self, node: Speaks) -> Option<Mismatch> {
         match self {
-            AgentError::Rpc(s) => {
-                torngat_proto::protocol::refused_by(s).map(|controller| Mismatch::Gap {
-                    node: Speaks::THIS_RELEASE,
-                    controller,
-                })
-            }
+            AgentError::Rpc(s) => torngat_proto::protocol::refused_by(s)
+                .map(|controller| Mismatch::Gap { node, controller }),
             AgentError::ControlProtocol(m)
             | AgentError::Sync(sync::SyncError::ControlProtocol(m)) => Some(*m),
             _ => None,
@@ -309,6 +306,9 @@ pub struct Connector {
     addr: String,
     /// The key signs synchronously and slowly (TPM).
     slow_key: bool,
+    /// The socket address its last connection reached ([`Connector::peer`]); each address of
+    /// [`Connector::at`] has its own.
+    peer: std::sync::Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
 }
 
 impl std::fmt::Debug for Connector {
@@ -325,6 +325,7 @@ impl Connector {
     pub fn at(&self, addr: &str) -> Self {
         Self {
             addr: addr.to_owned(),
+            peer: Default::default(),
             ..self.clone()
         }
     }
@@ -332,6 +333,15 @@ impl Connector {
     /// The address it dials.
     pub fn addr(&self) -> &str {
         &self.addr
+    }
+
+    /// The socket address its last connection reached: [`Connector::addr`] as dialed, a host
+    /// name resolved (`None` before any).
+    pub fn peer(&self) -> Option<std::net::SocketAddr> {
+        *self
+            .peer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Trusts only the cluster CA and authenticates with the node key.
@@ -366,6 +376,7 @@ impl Connector {
                 .map_err(tls_err)?,
             addr,
             slow_key: cfg.key.storage() == torngat_pki::KeyStorage::Tpm,
+            peer: Default::default(),
         })
     }
 
@@ -377,6 +388,10 @@ impl Connector {
             let this = this.clone();
             async move {
                 let tcp = dial(&this.addr).await?;
+                *this
+                    .peer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = tcp.peer_addr().ok();
                 // Bounded here: tonic's connect timeout cannot end the blocking section below.
                 let handshake =
                     tokio::time::timeout(HANDSHAKE_TIMEOUT, this.tls.connect(this.name, tcp));
@@ -718,7 +733,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                 .result
                 .as_ref()
                 .err()
-                .and_then(AgentError::control_protocol)
+                .and_then(|e| e.control_protocol(speaks_of(&cfg)))
             {
                 protocol_refused = true;
                 if controllers::spaced(
@@ -1349,8 +1364,8 @@ struct Followed {
     held: controllers::HoldBack,
     /// When a voter that gave it no stream was last said.
     said_no_stream: Option<std::time::Instant>,
-    /// The leader told it, in its last comparison or change, to join the store as a member
-    /// ([`controllers::told_to_join`]).
+    /// The leader told it, in a comparison or change since the daemon started, to join the
+    /// store as a member ([`controllers::told_to_join`]).
     told: bool,
 }
 
@@ -1503,12 +1518,19 @@ impl Kept {
         self.followed().quick.at_once(asked, now)
     }
 
-    /// The voter whose stream the node of `follow` takes in the session with `session`, the
-    /// address it dialed ([`controllers::voter_of`]); `None`: the session's.
-    fn choose(&self, follow: &controllers::Follow, session: &str) -> Option<std::net::SocketAddr> {
+    /// The voter whose stream the node of `follow` takes in the session with the controller at
+    /// `session`, the socket address the session's connection reached (a host name resolved: S1
+    /// of the pre-PR review), so that the session's own controller, the leader, is never chosen
+    /// ([`controllers::voter_of`]); `None`: the session's, also when that address is not known.
+    fn choose(
+        &self,
+        follow: &controllers::Follow,
+        session: Option<std::net::SocketAddr>,
+    ) -> Option<std::net::SocketAddr> {
+        let session = session?;
         let now = std::time::Instant::now();
         let f = self.followed();
-        controllers::voter_of(follow, f.told, &f.list, session.parse().ok(), |a| {
+        controllers::voter_of(follow, f.told, &f.list, Some(session), |a| {
             f.held.held(a, now)
         })
     }
@@ -1813,7 +1835,17 @@ async fn take_stream(
 /// leader.
 struct Voter {
     addr: std::net::SocketAddr,
+    /// When its comparison must be complete ([`controllers::VOTER_COMPARE`] from the stream's
+    /// opening); `None` once it is.
+    compare_by: Option<tokio::time::Instant>,
     _heartbeat: Aborting,
+}
+
+impl Voter {
+    /// When the voter of the session, if any, must have completed its comparison.
+    fn compare_by(voter: &Option<Voter>) -> Option<tokio::time::Instant> {
+        voter.as_ref().and_then(|v| v.compare_by)
+    }
 }
 
 impl Voter {
@@ -1847,6 +1879,7 @@ impl Voter {
             stream,
             Voter {
                 addr,
+                compare_by: Some(tokio::time::Instant::now() + controllers::VOTER_COMPARE),
                 _heartbeat: heartbeat,
             },
         ))
@@ -1884,7 +1917,7 @@ fn no_stream_why(e: &AgentError) -> &'static str {
         AgentError::Rpc(s) if s.metadata().get(NOT_CURRENT).is_some() => "not current",
         AgentError::Rpc(s) if s.metadata().get(NOT_LEADER).is_some() => "not the leader",
         AgentError::Rpc(_) | AgentError::Sync(sync::SyncError::ControlProtocol(_))
-            if e.control_protocol().is_some() =>
+            if e.control_protocol(Speaks::THIS_RELEASE).is_some() =>
         {
             "control protocol refused"
         }
@@ -1986,7 +2019,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let chosen = cfg
             .follow
             .as_ref()
-            .and_then(|f| kept.choose(f, connector.addr()));
+            .and_then(|f| kept.choose(f, connector.peer()));
         // The stream is on a voter: the leader's heartbeats carry no stream (they count for
         // liveness only); that voter gets the stream's.
         let elsewhere = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(chosen.is_some()));
@@ -2064,7 +2097,13 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 // The voter's stream ended: a new one there, or the stream from the leader, in
                 // this session (#144 7d). Its handlers wait for the new comparison, as at the
                 // start of a session.
-                // The voter's connection and heartbeats end here, before any new stream.
+                // The voter's connection and heartbeats end here, before any new stream. A voter
+                // whose comparison is not complete in time is given up the same way (Q218 a).
+                if voter_ended.is_none()
+                    && Voter::compare_by(&voter).is_some_and(|by| by <= tokio::time::Instant::now())
+                {
+                    voter_ended = Some((false, "no comparison in time"));
+                }
                 if let Some((again, why)) = voter_ended.take()
                     && let Some(addr) = voter.take().map(|v| v.addr)
                 {
@@ -2078,6 +2117,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     (instances, assigned, networks, waiting) = (Vec::new(), None, None, false);
                 }
                 let mut changed = false;
+                let compare_by = Voter::compare_by(&voter);
                 tokio::select! {
                     // The stream first: retries can take a while.
                     biased;
@@ -2126,6 +2166,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         // During a comparison only the state changes; the handlers run once it is
                         // complete, and after each change.
                         let Some(lists) = synced.lists() else { continue };
+                        if let Some(v) = voter.as_mut() {
+                            v.compare_by = None;
+                        }
                         // Its comparison done: the session counts as healthy from here.
                         let first = first_set.is_none();
                         if first {
@@ -2165,9 +2208,13 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
                         });
-                        // Told to join the store: its next stream is the leader's (Q206 b).
-                        kept.followed().told =
-                            controllers::told_to_join(lists.member.as_deref());
+                        // Told to join the store: its streams are the leader's from the next
+                        // session on (Q206 b), until the daemon starts again (as a member
+                        // section read then): a comparison without the instruction (a join
+                        // cancelled, or not sent for a while) does not undo it.
+                        if controllers::told_to_join(lists.member.as_deref()) {
+                            kept.followed().told = true;
+                        }
                         if let Some(hook) = &cfg.member {
                             hook(lists.member.clone());
                         }
@@ -2181,6 +2228,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     }
                     _ = retry.tick(), if assigned.is_some() || waiting => {}
                     () = step_done.notified() => {}
+                    // The voter's comparison is late: given up at the loop's top.
+                    () = tokio::time::sleep_until(compare_by.unwrap_or_else(tokio::time::Instant::now)),
+                        if compare_by.is_some() => continue,
                     _ = fence_tick.tick(), if cfg.follow.is_some() => {
                         if let Some(f) = &cfg.follow {
                             kept.keep_fence(f, synced.state().fence(), false);
@@ -2715,7 +2765,7 @@ mod tests {
         use torngat_proto::protocol::{PROTOCOL, PROTOCOL_OLDEST, refusal};
         let three = Speaks { own: 3, oldest: 2 };
         let refused = AgentError::Rpc(refusal(three, Speaks::THIS_RELEASE));
-        let m = refused.control_protocol().unwrap();
+        let m = refused.control_protocol(Speaks::THIS_RELEASE).unwrap();
         assert_eq!(
             m,
             Mismatch::Gap {
@@ -2739,16 +2789,21 @@ mod tests {
             AgentError::Rpc(tonic::Status::failed_precondition("api_version mismatch")),
             AgentError::Tls("refused".into()),
         ] {
-            assert_eq!(plain.control_protocol(), None, "{plain}");
+            assert_eq!(
+                plain.control_protocol(Speaks::THIS_RELEASE),
+                None,
+                "{plain}"
+            );
         }
         // The node's own refusals, of the answer and of a `Start`.
         let form = Mismatch::check(Speaks::THIS_RELEASE, 1, 2).unwrap_err();
         assert_eq!(
-            AgentError::ControlProtocol(form).control_protocol(),
+            AgentError::ControlProtocol(form).control_protocol(Speaks::THIS_RELEASE),
             Some(form)
         );
         assert_eq!(
-            AgentError::Sync(sync::SyncError::ControlProtocol(form)).control_protocol(),
+            AgentError::Sync(sync::SyncError::ControlProtocol(form))
+                .control_protocol(Speaks::THIS_RELEASE),
             Some(form)
         );
     }
@@ -2774,7 +2829,6 @@ mod tests {
         );
         let word = beat_failed(&mut said, t0 + controllers::SAY_EVERY, plain).unwrap();
         assert_eq!(word, tonic::Code::PermissionDenied.description());
-        assert!(!word.contains(secret));
     }
 
     fn follow(dir: &std::path::Path) -> controllers::Follow {
@@ -3559,6 +3613,53 @@ mod tests {
         replace_private(&r.path, &big).unwrap();
         assert!(read_bounded(&r.path).is_err());
         assert!(renewed_cert(&r.cfg).is_none());
+    }
+
+    /// #144 7d-2, S1 of the pre-PR review: a session dialed by host name (as `node.json` may
+    /// name its controller) never takes its stream from its own controller, the leader, as a
+    /// voter: it is compared by the socket address the connection reached, not by the name.
+    #[tokio::test]
+    async fn a_session_dialed_by_name_never_chooses_its_own_controller_as_voter() {
+        let r = Renewing::new();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let leader = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                drop(s);
+            }
+        });
+        let c = Connector::new(&r.cfg)
+            .unwrap()
+            .at(&format!("localhost:{}", leader.port()));
+        assert!(c.connect().await.is_err(), "no TLS there");
+        // Its list marks the leader at the place this node's name chooses, and another voter.
+        let other: std::net::SocketAddr = "127.0.0.2:7443".parse().unwrap();
+        let mut entries = [other, other];
+        entries[controllers::start_of("n1", 2)] = leader;
+        let listed: Vec<String> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                format!(
+                    r#"{{"node":"ctl-{n}","id":{n},"kind":"controller","address":"{a}","streams":true}}"#,
+                    n = i + 1
+                )
+            })
+            .collect();
+        let json = format!(r#"{{"version":1,"controllers":[{}]}}"#, listed.join(","));
+        let dir = tempfile::TempDir::new().unwrap();
+        let f = controllers::Follow {
+            loopback: true,
+            ..follow(dir.path())
+        };
+        let kept = Kept::default();
+        kept.take_list(&f, Some(json.as_bytes()));
+        assert_eq!(
+            kept.choose(&f, Some(other)),
+            Some(leader),
+            "its name's voter"
+        );
+        assert_eq!(kept.choose(&f, c.peer()), None);
     }
 
     /// A controller whose kernel accepted the connection but that never answers the handshake:
