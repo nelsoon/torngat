@@ -1459,22 +1459,30 @@ async fn a_client_that_does_not_read_does_not_hold_the_end_of_a_session() {
     // The guest writes until a send is blocked for 2 s: the socket's buffers and the channel are
     // full and the relay is stuck in its send to the client.
     let mut sent = 0;
-    while guest
-        .send_timeout(vec![b'x'; 64 * 1024], Duration::from_secs(2))
-        .await
-        .is_ok()
-    {
+    loop {
+        match guest
+            .send_timeout(vec![b'x'; 64 * 1024], Duration::from_secs(2))
+            .await
+        {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) => break,
+            Err(e) => panic!("{e}"),
+        }
         sent += 1;
-        assert!(sent < 100_000, "the buffers never filled");
+        assert!(sent < 1_000, "the buffers never filled");
     }
     confirming.abort();
     three.store(leader).raft().runtime_config().elect(false);
     three.net.isolate(leader);
-    // Past the grace, one look and the close bound, with margin; the client has read nothing.
-    tokio::time::sleep(
-        grace + torngat_apiserver::LEADS_EVERY + Duration::from_secs(1) + Duration::from_secs(2),
-    )
-    .await;
+    let cut = Instant::now();
+    // The node's side is released first, within the grace and one look, whatever the client does.
+    released((typed, guest)).await;
+    // Tighter than the sibling's margin: with the release after the close bound (1 s) it comes
+    // at the grace plus that second, which this bound is under.
+    let bound = grace + torngat_apiserver::LEADS_EVERY + Duration::from_millis(250);
+    assert!(cut.elapsed() < bound, "{:?}", cut.elapsed());
+    // Past the close bound (1 s) with margin; the client has read nothing.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let (mut closed, mut ended) = (false, false);
     let reading = Instant::now();
     loop {
@@ -1500,7 +1508,6 @@ async fn a_client_that_does_not_read_does_not_hold_the_end_of_a_session() {
         !closed,
         "the close frame was still sent to a client that did not read"
     );
-    released((typed, guest)).await;
     three.shutdown().await;
 }
 
@@ -1544,7 +1551,7 @@ async fn a_console_opened_as_the_lead_comes_back_is_not_closed_at_once() {
     let up = std::time::Instant::now();
     let old = match up.checked_sub(3 * grace) {
         Some(old) => old,
-        // A process up for less than that: wait until there is such an instant.
+        // A clock started less than that ago (a machine just booted): wait until there is such an instant.
         None => {
             tokio::time::sleep(3 * grace).await;
             up
