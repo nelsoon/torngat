@@ -38,7 +38,7 @@ node; without them no update can be made.
   runs an earlier release, or the setting is turned off), the node takes its stream from the leader at once, with
   one more comparison there, and does not choose that controller again for a minute or more. Nodes that are
   members of the store (controllers and standby controllers) always take their stream from the leader.
-- Nothing to do on update: the setting starts at `leader`, and a backup carries it as any other setting.
+- Nothing to do on update: the setting starts at `leader`.
 
 ## Controllers prepare to share the nodes' streams
 
