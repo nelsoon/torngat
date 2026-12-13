@@ -26,11 +26,25 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Nodes can take their stream from any voting controller
+
+- A new setting decides where nodes take their stream of changes: `torngat streams voters` lets each node take it
+  from one voting controller chosen from its name, to spread that load over the controllers; `torngat streams
+  leader`, the default, keeps every stream on the leader. It is off until you turn it on (see [Where nodes take
+  their stream](cli.md#where-nodes-take-their-stream)). Turn it on only once every controller and every node runs
+  this release; nothing checks that for you.
+- With it on, a node keeps its connection to the leader for everything else (registration, reports, keys,
+  requests) and opens a second one to its controller. When that controller cannot serve it (it stops, is cut off,
+  runs an earlier release, or the setting is turned off), the node takes its stream from the leader at once, with
+  one more comparison there, and does not choose that controller again for a minute or more. Nodes that are
+  members of the store (controllers and standby controllers) always take their stream from the leader.
+- Nothing to do on update: the setting starts at `leader`, and a backup carries it as any other setting.
+
 ## Controllers prepare to share the nodes' streams
 
 - Controllers of this release can serve a node's stream of changes and its heartbeats from any voting controller,
   not only from the leader, to spread that load. It stays off: nothing in this release turns it on, and nodes are
-  served by the leader as before. A later release adds the setting and the node's side.
+  served by the leader as before. A later release adds the setting and the node's side (see above).
 - The list of controllers sent to nodes can mark a controller that serves streams; nodes of earlier releases
   ignore the mark, and it is not sent while the feature is off. Nothing to do on update.
 - Controllers that do not lead now keep their own copy of what nodes are sent, in memory, even while the feature

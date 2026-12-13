@@ -573,6 +573,153 @@ fn a_move_with_a_comparison_asked_is_followed_at_once_at_most_once_per_spacing()
     assert!(!quick.at_once(asked(false, true), t0 + Duration::from_secs(1)));
 }
 
+/// #144 7d-2, case 40 (Q173 a): a voter's "compare again" shares the node's one allowance with
+/// a moved leader and the leader's "compare again". The first opens a new stream on the same
+/// voter at once; a second within 15 s takes the stream from the leader; a moved leader right
+/// after is followed after the usual wait, not at once; 15 s on, at once again. Any other end of
+/// a voter's stream is a fall-back to the leader and spends nothing.
+#[test]
+fn a_followers_compare_again_shares_the_one_timer() {
+    let t0 = Instant::now();
+    let s = Duration::from_secs;
+    let mut quick = QuickWait::default();
+    assert_eq!(after_voter(false, &mut quick, t0), AfterVoter::Leader);
+    assert_eq!(
+        after_voter(true, &mut quick, t0),
+        AfterVoter::Again,
+        "spent nothing"
+    );
+    assert_eq!(after_voter(true, &mut quick, t0 + s(5)), AfterVoter::Leader);
+    assert!(
+        !quick.at_once(asked(true, false), t0 + s(10)),
+        "a move within 15 s waits as usual"
+    );
+    assert_eq!(
+        after_voter(true, &mut quick, t0 + QUICK_SPACING),
+        AfterVoter::Again
+    );
+    // A move first spends it for the voter too.
+    let mut quick = QuickWait::default();
+    assert!(quick.at_once(asked(true, false), t0));
+    assert_eq!(after_voter(true, &mut quick, t0 + s(1)), AfterVoter::Leader);
+}
+
+/// A list's JSON of the controllers at `addrs` (ids 1, 2, ...), those of `marked` marked as
+/// serving streams.
+fn marked_json(addrs: &[&str], marked: &[usize]) -> Vec<u8> {
+    let controllers: Vec<String> = addrs
+        .iter()
+        .enumerate()
+        .map(|(i, addr)| {
+            let streams = if marked.contains(&i) {
+                r#","streams":true"#
+            } else {
+                ""
+            };
+            format!(
+                r#"{{"node":"ctl-{n}","id":{n},"kind":"controller","address":"{addr}"{streams}}}"#,
+                n = i + 1
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"version":1,"controllers":[{}]}}"#,
+        controllers.join(",")
+    )
+    .into_bytes()
+}
+
+/// #144 7d-2: the node keeps each entry's mark with the list, taken from a stream and read again
+/// from its file (the JSON as sent), its own entry left out as before; a list of the release
+/// before has no mark.
+#[test]
+fn a_kept_list_keeps_its_marks() {
+    let addrs = ["192.0.2.1:7443", "192.0.2.2:7443", "192.0.2.3:7443"];
+    let json = marked_json(&addrs, &[0, 2]);
+    let marked = |list: &[Listed]| -> Vec<bool> { list.iter().map(|c| c.streams).collect() };
+    let taken = take_marked_but(&json, false, None).unwrap();
+    assert_eq!(addresses(&taken), addrs.map(a).to_vec());
+    assert_eq!(marked(&taken), vec![true, false, true]);
+    assert_eq!(take_list(&json, false).unwrap(), addrs.map(a).to_vec());
+    let but = take_marked_but(&json, false, Some("ctl-1")).unwrap();
+    assert_eq!(marked(&but), vec![false, true]);
+    let dir = tempfile::TempDir::new().unwrap();
+    write_list(dir.path(), &json).unwrap();
+    assert_eq!(read_marked_but(dir.path(), false, None), taken);
+    let old = list_json(&addrs);
+    assert!(
+        take_marked_but(&old, false, None)
+            .unwrap()
+            .iter()
+            .all(|c| !c.streams)
+    );
+}
+
+/// #144 7d-2, case 41 (pure): the voter a node takes its stream from. No mark: none (the
+/// leader's session). Among the marked entries, in the list's order, the one its name gives
+/// (`start_of` over the marked ones only): the same for one node every time, spread over the
+/// marked entries for many; none when that one is the session's controller or held back (not
+/// the next one); an entry not marked (a controller being removed, or a learner) never.
+#[test]
+fn a_node_chooses_its_voter_from_its_name() {
+    let addrs = ["192.0.2.1:7443", "192.0.2.2:7443", "192.0.2.3:7443"];
+    let free = |_: SocketAddr| false;
+    let session = "192.0.2.1:7443";
+    let none = take_marked_but(&marked_json(&addrs, &[]), false, None).unwrap();
+    assert_eq!(choose("n1", &none, "192.0.2.9:7443", free), None);
+    assert_eq!(choose("n1", &[], "192.0.2.9:7443", free), None);
+
+    // Two marked of three (the third, not marked, is never chosen).
+    let list = take_marked_but(&marked_json(&addrs, &[0, 1]), false, None).unwrap();
+    let marked = [a(addrs[0]), a(addrs[1])];
+    let mut counts = [0_usize; 2];
+    for i in 0..200 {
+        let name = format!("node-{i}");
+        let expected = marked[start_of(&name, 2)];
+        let got = choose(&name, &list, "192.0.2.9:7443", free);
+        assert_eq!(got, Some(expected), "{name}");
+        assert_eq!(choose(&name, &list, "192.0.2.9:7443", free), got, "stable");
+        assert_ne!(got, Some(a(addrs[2])), "not marked");
+        counts[start_of(&name, 2)] += 1;
+        // The session's own controller, or one held back: the leader's session, never the next.
+        let own = expected.to_string();
+        assert_eq!(
+            choose(&name, &list, &own, free),
+            None,
+            "{name}: its session's"
+        );
+        assert_eq!(
+            choose(&name, &list, "192.0.2.9:7443", |x| x == expected),
+            None,
+            "{name}: held back"
+        );
+    }
+    assert!(counts.iter().all(|c| *c > 50), "spread: {counts:?}");
+    // The session's controller is not chosen even when it is the only one marked.
+    let one = take_marked_but(&marked_json(&addrs, &[0]), false, None).unwrap();
+    assert_eq!(choose("n1", &one, session, free), None);
+}
+
+/// #144 7d-2: a voter that gave no stream is held back for 60 s and a part of 30 s drawn at
+/// random, each voter on its own; held again, its time starts over.
+#[test]
+fn a_voter_that_gave_no_stream_is_held_back() {
+    let t0 = Instant::now();
+    let (v1, v2) = (a("192.0.2.1:7443"), a("192.0.2.2:7443"));
+    let mut held = HoldBack::default();
+    assert!(!held.held(v1, t0));
+    held.hold(v1, t0, 0);
+    assert!(held.held(v1, t0 + HOLD_BACK - Duration::from_millis(1)));
+    assert!(!held.held(v1, t0 + HOLD_BACK), "no random part: 60 s");
+    assert!(!held.held(v2, t0), "each on its own");
+    held.hold(v2, t0, u64::MAX);
+    let most = HOLD_BACK + HOLD_BACK_SPREAD;
+    assert!(held.held(v2, t0 + most - Duration::from_millis(1)));
+    assert!(!held.held(v2, t0 + most));
+    held.hold(v1, t0 + Duration::from_secs(50), 0);
+    assert!(held.held(v1, t0 + Duration::from_secs(100)), "started over");
+}
+
 /// A session asks for the next one at once when it ended with a moved leader, a request for a
 /// new comparison, or both; not when it ended with neither.
 #[test]

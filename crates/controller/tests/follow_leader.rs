@@ -2657,6 +2657,18 @@ async fn node_on_voters(
     runtime: &FakeRuntime,
 ) -> tokio::task::JoinHandle<torngat_agent::Stopped> {
     let cfg = three.node(name, v.leader, dir).await;
+    on_voters(three, v, name, cfg, dir, runtime).await
+}
+
+/// [`node_on_voters`], with node `name` enrolled already (its configuration `cfg`).
+async fn on_voters(
+    three: &Three,
+    v: &Voters,
+    name: &str,
+    cfg: AgentConfig,
+    dir: &std::path::Path,
+    runtime: &FakeRuntime,
+) -> tokio::task::JoinHandle<torngat_agent::Stopped> {
     let a = run_node(cfg, runtime, None);
     until(
         "the kept list marks the voters",
@@ -2664,8 +2676,31 @@ async fn node_on_voters(
         || async { kept_marks(dir) },
     )
     .await;
+    // The session that took the list ends; the next one (a new link at the leader) chooses.
+    let before = three.session_of(v.leader, name);
     three.member(v.leader).gate.cut();
+    until(
+        "a new session at the leader",
+        Duration::from_secs(20),
+        || async {
+            let now = three.session_of(v.leader, name);
+            now.is_some() && now != before
+        },
+    )
+    .await;
     a
+}
+
+/// Waits until member `id` holds a session of `node` (its `Requests` link, opened after its
+/// stream), and gives it.
+async fn session_at(three: &Three, id: NodeId, node: &str) -> Option<u64> {
+    until(
+        &format!("{node}'s session at m{id}"),
+        Duration::from_secs(20),
+        || async { three.session_of(id, node).is_some() },
+    )
+    .await;
+    three.session_of(id, node)
 }
 
 /// Waits until member `id` serves `node`'s stream.
@@ -2736,7 +2771,8 @@ async fn a_session_is_served_by_a_comparison_on_a_follower() {
     let name = choosing(v.follower).next().unwrap();
     let dir = TempDir::new().unwrap();
     let runtime = FakeRuntime::default();
-    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    let cfg = three.node(&name, v.leader, dir.path()).await;
+    let a = on_voters(&three, &v, &name, cfg.clone(), dir.path(), &runtime).await;
     streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
     a.abort();
     until(
@@ -2748,7 +2784,6 @@ async fn a_session_is_served_by_a_comparison_on_a_follower() {
     let uid = three.instance("i1", &name).await;
     let marked = TempDir::new().unwrap();
     let marker = marked.path().join("ready");
-    let cfg = three.node(&name, v.leader, dir.path()).await;
     let a = run_node(cfg, &runtime, Some(marker.clone()));
     streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
     until("the ready marker", Duration::from_secs(20), || async {
@@ -2771,10 +2806,10 @@ async fn a_restarted_node_takes_its_stream_from_its_controller() {
     let name = choosing(v.follower).next().unwrap();
     let dir = TempDir::new().unwrap();
     let runtime = FakeRuntime::default();
-    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    let cfg = three.node(&name, v.leader, dir.path()).await;
+    let a = on_voters(&three, &v, &name, cfg.clone(), dir.path(), &runtime).await;
     streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
     a.abort();
-    let cfg = three.node(&name, v.leader, dir.path()).await;
     let a = run_node(cfg, &runtime, None);
     until(
         "a new session at the leader",
@@ -2884,8 +2919,8 @@ async fn taken_from_the_leader(
         || async { fake.syncs() > 0 },
     )
     .await;
-    let session = three.session_of(leader, node);
-    assert!(session.is_some(), "{what}: a session at the leader");
+    // Its `Requests` link at the leader opens after its stream.
+    let session = session_at(three, leader, node).await;
     streamed_by(three, leader, node, Duration::from_secs(10)).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
@@ -3141,7 +3176,8 @@ async fn a_stale_mark_costs_one_fall_back() {
     let name = choosing(v.follower).next().unwrap();
     let dir = TempDir::new().unwrap();
     let runtime = FakeRuntime::default();
-    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    let cfg = three.node(&name, v.leader, dir.path()).await;
+    let a = on_voters(&three, &v, &name, cfg.clone(), dir.path(), &runtime).await;
     streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
     a.abort();
     put_node_streams(&three, "leader").await;
@@ -3167,11 +3203,9 @@ async fn a_stale_mark_costs_one_fall_back() {
         },
     )
     .await;
-    let cfg = three.node(&name, v.leader, dir.path()).await;
     let a = run_node(cfg, &runtime, None);
     streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
-    let session = three.session_of(v.leader, &name);
-    assert!(session.is_some());
+    let session = session_at(&three, v.leader, &name).await;
     until(
         "the marks gone from the kept list",
         Duration::from_secs(20),

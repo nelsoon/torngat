@@ -67,18 +67,31 @@ impl Follow {
     }
 }
 
+/// A controller of the list as the node keeps it: its control endpoint, and whether it serves
+/// nodes their `Sync` stream though it may not lead (`ListedController::streams`, #144 7d).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listed {
+    pub address: SocketAddr,
+    pub streams: bool,
+}
+
+/// The control endpoints of `list`.
+pub fn addresses(list: &[Listed]) -> Vec<SocketAddr> {
+    list.iter().map(|c| c.address).collect()
+}
+
 /// The control endpoints of a list sent by the controller, if it passes its checks
 /// ([`torngat_api::node::ControllerList::addresses`]); why not, otherwise.
 pub fn take_list(json: &[u8], loopback: bool) -> Result<Vec<SocketAddr>, String> {
-    take_list_but(json, loopback, None)
+    take_marked_but(json, loopback, None).map(|l| addresses(&l))
 }
 
-/// [`take_list`], the entry of node `but` left out.
-pub fn take_list_but(
+/// [`take_list`] with each entry's mark, the entry of node `but` left out.
+pub fn take_marked_but(
     json: &[u8],
     loopback: bool,
     but: Option<&str>,
-) -> Result<Vec<SocketAddr>, String> {
+) -> Result<Vec<Listed>, String> {
     // The kind of a JSON error only, never its text (which can quote what was sent).
     let list: torngat_api::node::ControllerList = serde_json::from_slice(json)
         .map_err(|e| format!("not a controller list ({:?})", e.classify()))?;
@@ -88,7 +101,10 @@ pub fn take_list_but(
         .iter()
         .filter(|c| c.kind == torngat_api::node::ListedKind::Controller)
         .filter(|c| Some(c.node.as_str()) != but)
-        .map(|c| c.address)
+        .map(|c| Listed {
+            address: c.address,
+            streams: c.streams,
+        })
         .collect())
 }
 
@@ -122,10 +138,15 @@ pub fn read_list(dir: &Path, loopback: bool) -> Vec<SocketAddr> {
 
 /// [`read_list`], the entry of node `but` left out.
 pub fn read_list_but(dir: &Path, loopback: bool, but: Option<&str>) -> Vec<SocketAddr> {
+    addresses(&read_marked_but(dir, loopback, but))
+}
+
+/// [`read_list_but`], with each entry's mark: the file is the list as it was sent.
+pub fn read_marked_but(dir: &Path, loopback: bool, but: Option<&str>) -> Vec<Listed> {
     let path = dir.join(LIST_FILE);
     match read_small(&path) {
         Ok(None) => Vec::new(),
-        Ok(Some(json)) => take_list_but(&json, loopback, but).unwrap_or_else(|e| {
+        Ok(Some(json)) => take_marked_but(&json, loopback, but).unwrap_or_else(|e| {
             tracing::warn!(path = %path.display(), error = %e,
                 "the list of controllers kept here cannot be used: ignored");
             Vec::new()
@@ -335,21 +356,94 @@ impl OutOfReach {
     }
 }
 
-/// Least time between two sessions opened at once ([`QuickWait`]), because a leader moved or the
-/// controller asked for a new comparison; a closer one waits as after any other end.
+/// Least time between two sessions, or streams, opened at once ([`QuickWait`]), because a leader
+/// moved or a controller asked for a new comparison; a closer one waits as after any other end.
 pub(crate) const QUICK_SPACING: Duration = Duration::from_secs(15);
 
-/// When the node last opened a session at once, for a moved leader or for a new comparison the
-/// controller asked for: at most once per [`QUICK_SPACING`], whatever the reason (one timer for
-/// both, so a session that ended with both takes one zero wait, not one each).
+/// When the node last opened a session or a stream at once, for a moved leader or for a new
+/// comparison a controller asked for (the leader, or the voter that serves its stream, #144 7d):
+/// at most once per [`QUICK_SPACING`], whatever the reason and whichever controller (one timer
+/// for all, so a session that ended with two of them takes one zero wait, not one each; Q152 a,
+/// Q173 a).
 #[derive(Debug, Default)]
 pub struct QuickWait(Option<Instant>);
 
 impl QuickWait {
-    /// Whether the next session opens at once, after a session that `asked` for it (it ended
-    /// with a moved leader or a request for a new comparison); otherwise it waits as usual.
+    /// Whether the next session, or stream, opens at once, after one that `asked` for it (it
+    /// ended with a moved leader or a request for a new comparison); otherwise it waits as usual.
     pub fn at_once(&mut self, asked: bool, now: Instant) -> bool {
         asked && spaced(&mut self.0, now, QUICK_SPACING)
+    }
+}
+
+// ---------- the stream from a voter (#144 7d) ----------
+
+/// The controller whose `Sync` stream node `name` takes, from its list (the entry of its own
+/// controller left out): among the entries marked `streams`, in the list's order, the one at
+/// [`start_of`] (the same for one node every time, spread over the voters for many nodes).
+/// `None`, the stream on the session's controller (the leader), when no entry is marked, when the
+/// one chosen is `session` (the address the session dialed), or when it is `held` back.
+pub fn choose(
+    name: &str,
+    list: &[Listed],
+    session: &str,
+    held: impl Fn(SocketAddr) -> bool,
+) -> Option<SocketAddr> {
+    let marked: Vec<SocketAddr> = list
+        .iter()
+        .filter(|c| c.streams)
+        .map(|c| c.address)
+        .collect();
+    let chosen = *marked.get(start_of(name, marked.len()))?;
+    (chosen.to_string() != session && !held(chosen)).then_some(chosen)
+}
+
+/// How long a voter that gave the node no stream is not chosen again, before its random part
+/// ([`HoldBack`]).
+pub const HOLD_BACK: Duration = Duration::from_secs(60);
+
+/// The most the random part adds to [`HOLD_BACK`], so that the nodes of a voter that stopped do
+/// not all come back to it together.
+pub const HOLD_BACK_SPREAD: Duration = Duration::from_secs(30);
+
+/// The voters that gave the node no stream lately, each until when it is not chosen.
+#[derive(Debug, Default)]
+pub struct HoldBack(Vec<(SocketAddr, Instant)>);
+
+impl HoldBack {
+    /// Holds `addr` back from `now` for [`HOLD_BACK`] and a part of [`HOLD_BACK_SPREAD`] drawn
+    /// from `random`.
+    pub fn hold(&mut self, addr: SocketAddr, now: Instant, random: u64) {
+        self.0.retain(|(a, until)| *a != addr && *until > now);
+        let until = now + HOLD_BACK + crate::backoff::phase(HOLD_BACK_SPREAD, random);
+        self.0.push((addr, until));
+    }
+
+    /// Whether `addr` is held back at `now`.
+    pub fn held(&self, addr: SocketAddr, now: Instant) -> bool {
+        self.0.iter().any(|(a, until)| *a == addr && *until > now)
+    }
+}
+
+/// What a node does when the stream a voter serves it ends, or does not open (#144 7d).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterVoter {
+    /// A new stream on the same voter, at once.
+    Again,
+    /// The stream from the leader, at once, in the same session (Q33 a: no slow wait, no hint
+    /// followed); that voter is held back.
+    Leader,
+}
+
+/// What follows the end of a voter's stream: a new stream there only for a new comparison asked
+/// (`compare_again`: by the voter, or by the node for a gap) and only if the node's one
+/// allowance for doing something at once allows it now (Q173 a: shared with a moved leader and a
+/// leader's "compare again"); for any other reason, or with the allowance spent, the leader.
+pub fn after_voter(compare_again: bool, quick: &mut QuickWait, now: Instant) -> AfterVoter {
+    if quick.at_once(compare_again, now) {
+        AfterVoter::Again
+    } else {
+        AfterVoter::Leader
     }
 }
 
