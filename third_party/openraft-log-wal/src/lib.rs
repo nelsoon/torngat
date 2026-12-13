@@ -72,8 +72,30 @@ where
     EntryOf<C>: Clone,
 {
     closing: std::sync::Mutex<Vec<oneshot::Sender<()>>>,
+    /// Holds the drop between `closing` and the log's close, for tests.
+    #[cfg(test)]
+    gate: Gate,
     log: RwLock<RaftLog<WalTypes<C>>>,
     released: std::sync::Mutex<Vec<oneshot::Sender<()>>>,
+}
+
+/// Waits, when dropped, until the sender [`WalLogStore::hold_close`] returned is dropped.
+#[cfg(test)]
+#[derive(Default)]
+struct Gate(std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>);
+
+#[cfg(test)]
+impl Drop for Gate {
+    fn drop(&mut self) {
+        if let Some(rx) = self
+            .0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = rx.recv();
+        }
+    }
 }
 
 /// A receiver that completes (with an error) once `senders` is dropped.
@@ -121,6 +143,8 @@ where
         Ok(Self {
             inner: Arc::new(Shared {
                 closing: std::sync::Mutex::default(),
+                #[cfg(test)]
+                gate: Gate::default(),
                 log: RwLock::new(raft_log),
                 released: std::sync::Mutex::default(),
             }),
@@ -141,6 +165,20 @@ where
     /// the receiver after dropping every clone it controls.
     pub fn released(&self) -> oneshot::Receiver<()> {
         signal(&self.inner.released)
+    }
+
+    /// Makes the drop of the last clone wait, after its `closing` signals and before the log's
+    /// close, until the returned sender is dropped. For tests.
+    #[cfg(test)]
+    fn hold_close(&self) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self
+            .inner
+            .gate
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rx);
+        tx
     }
 }
 

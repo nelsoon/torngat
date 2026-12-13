@@ -193,10 +193,10 @@ async fn a_slow_close_is_not_taken_for_a_file_still_in_use() {
     let net = TestNet::default();
     let s = open(&net, dir.path(), 1)
         .await
-        .with_release_timeout(Duration::from_secs(2));
+        .with_release_timeout(Duration::from_secs(5));
     s.initialize(members(&[1])).await.unwrap();
     wait_leader(&[&s], None).await;
-    let close = Duration::from_secs(4);
+    let close = Duration::from_secs(8);
     s.stall_close(close).unwrap();
     let holder = drop_once_shut(&s, s.hold_database().unwrap());
     let started = Instant::now();
@@ -216,11 +216,11 @@ async fn a_close_past_its_limit_says_the_close_did_not_finish() {
     let net = TestNet::default();
     let s = open(&net, dir.path(), 1)
         .await
-        .with_release_timeout(Duration::from_secs(2))
+        .with_release_timeout(Duration::from_secs(5))
         .with_close_timeout(Duration::from_secs(1));
     s.initialize(members(&[1])).await.unwrap();
     wait_leader(&[&s], None).await;
-    s.stall_close(Duration::from_secs(4)).unwrap();
+    s.stall_close(Duration::from_secs(8)).unwrap();
     let holder = drop_once_shut(&s, s.hold_database().unwrap());
     let e = s.shutdown().await.unwrap_err();
     assert!(e.to_string().contains("did not finish closing"), "{e}");

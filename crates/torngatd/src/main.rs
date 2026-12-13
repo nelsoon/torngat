@@ -2789,14 +2789,15 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
     }
 }
 
-/// How long the controller's stop may take before `torngatd run` ends anyway: the servers' grace
-/// (`STOP_GRACE`, 1 s), Raft's stop and the store's two waits (for its files' holders to let go,
-/// `torngat_store::RELEASE_TIMEOUT`, then for their close, `CLOSE_TIMEOUT`: 60 s at most
-/// together), and running volume formats (seconds) alongside, with room, so that the store reports
-/// a slow close itself rather than being cut short by this limit (issue 397). Within the unit's
-/// `TimeoutStopSec` (120 s): a frozen disk (issue 160) that holds the store's stop longer still
-/// ends here, before systemd's SIGKILL. The store survives an abrupt end by design (as after a
-/// power loss).
+/// How long the controller's stop (and the agent's) may take before `torngatd run` ends anyway:
+/// the servers' grace (`STOP_GRACE`, 1 s), Raft's stop (not bounded by the store itself: a disk
+/// frozen in the middle of one of its storage calls holds it) and the store's two waits (for its
+/// files' holders to let go, `torngat_store::RELEASE_TIMEOUT`, then for their close,
+/// `CLOSE_TIMEOUT`: 60 s at most together), and running volume formats (seconds) alongside, with
+/// room, so that the store reports a slow close itself rather than being cut short by this limit
+/// (issue 397). Within the unit's `TimeoutStopSec` (120 s): a frozen disk (issue 160) that holds
+/// the store's stop longer still ends here, before systemd's SIGKILL. The store survives an
+/// abrupt end by design (as after a power loss).
 const STOP_LIMIT: Duration = Duration::from_secs(90);
 
 /// How a stop sequence ended ([`race_stop`]).

@@ -152,8 +152,10 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long [`Store::shutdown`] waits for every holder of the log and the database to let go of
-/// them (Raft's tasks, reads in flight). Longer means a holder that does not end: a leak, reported
-/// as "still in use". Their close is not counted here: see [`CLOSE_TIMEOUT`].
+/// them (Raft's tasks, reads in flight). Longer means a holder that did not end, reported as
+/// "still in use": a fault (a leak), or a disk that stalls the writes a holder is in the middle of
+/// (an apply's sync, a snapshot being built). Their close is not counted here: see
+/// [`CLOSE_TIMEOUT`].
 pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long [`Store::shutdown`] then waits for the log and the database to close: the last
@@ -1109,9 +1111,12 @@ impl Store {
     /// returns). The store answers [`StoreError::Closed`] afterwards.
     ///
     /// It waits in two steps, each with its own error (`TimedOut`): [`RELEASE_TIMEOUT`] for
-    /// every holder of the log and the database to let go ("still in use": a holder that does
-    /// not end), then [`CLOSE_TIMEOUT`] for their close ("did not finish closing": a slow or
-    /// stalled disk). A later call waits again for what had not completed.
+    /// every holder of the log and the database to let go ("still in use": a holder that did not
+    /// end, a fault or a disk that stalls its writes), then [`CLOSE_TIMEOUT`] for their close
+    /// ("did not finish closing": a slow or stalled disk). A later call waits again for what had
+    /// not completed. Raft's own stop, before these waits, is not bounded: a disk frozen in the
+    /// middle of one of Raft's storage calls holds it (issue 160); `torngatd`'s stop limit bounds
+    /// the daemon's stop as a whole.
     pub async fn shutdown(&self) -> Result<(), StoreError> {
         self.stopping.store(true, Ordering::SeqCst);
         let mut released = self.released.lock().await;
@@ -1124,15 +1129,20 @@ impl Store {
         if let Ok(sm) = self.sm() {
             sm.close();
         }
-        drop(
-            self.sm
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
+        let local = self
+            .sm
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        // When it is the last handle, its drop closes the database (a sync a slow disk makes
+        // long): away from this task, so that the waits below time the close too.
+        if let Some(local) = local {
+            tokio::task::spawn_blocking(move || drop(local));
+        }
         if let Some(r) = released.as_mut() {
             let late = if !completed_within(&mut r.held, self.release_timeout).await {
-                "log or database still in use after shutdown"
+                "log or database still in use after shutdown: a holder did not end (a fault, or \
+                 a disk that stalls its writes)"
             } else if !completed_within(&mut r.closed, self.close_timeout).await {
                 "log or database did not finish closing after shutdown: the disk is slow or \
                  stalled (nothing holds them any more)"
