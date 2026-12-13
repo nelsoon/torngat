@@ -280,6 +280,9 @@ It then makes this controller the only voter of its store, and:
   address); new members get numbers from 1000 above every number it knows;
 - takes the role `controller` and `standby-controller` away from every other node, except the standbys kept;
 - drops every join token and every node's renewal token (a node whose certificate has expired joins again);
+- drops what each node reported of its membership of the store, as a restore does (a node may have joined since, in
+  a change the recovery lost): a node is given a member role only once it has reported again to the recovered
+  controller, which it does when it connects;
 - keeps only the administrator key given;
 - starts a new history: each node compares its state again at its next connection.
 

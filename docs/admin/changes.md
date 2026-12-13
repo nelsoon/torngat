@@ -106,7 +106,8 @@ node; without them no update can be made.
   time: after a force or a forget, that node is refused a member role the same way until it reports again to an
   updated controller.
 - After a [restore](backup.md#restore), the nodes' reports from the backup are dropped: a node is given a member role
-  only once it has reported again to the restored controller (it does when it connects).
+  only once it has reported again to the restored controller (it does when it connects). `torngatd recover-store`
+  now drops them the same way ([Recover](backup.md#recover)): before, the recovered controller kept them.
 
 ## Etags are opaque tokens
 

@@ -614,7 +614,8 @@ this release does not know: it is never read as a node that holds nothing, whate
 release before this one: a node that ended a membership under an earlier release and still has its store and keys
 in `/var/lib/torngat-controller` also reports `{}` (no migration: run `torngatd member reset` there). A node that
 was reset with `torngatd member reset` reports `cleared` or `clearing`. No `membership` at all means a node of an earlier release,
-or a node that has not reported since a [restore](backup.md#restore) (the restore drops the backup's reports).
+or a node that has not reported since a [restore](backup.md#restore) or a [recovery](backup.md#recover) (both drop the
+reports the store held).
 `status.membership_time` is when the controller received that report (set by the controller, never by the node). What the
 node reports is its word, not a proof that the keys are gone from its disk; this release shows it and decides nothing
 from it.
