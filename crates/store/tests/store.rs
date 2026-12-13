@@ -171,6 +171,126 @@ async fn shutdown_releases_directory() {
     }
 }
 
+/// Hands `held` (a handle on the database) to a thread of its own that drops it once `s` has let
+/// go of its own handle, as a read in flight ending during the stop would: the close then runs on
+/// that thread, while `shutdown` waits.
+fn drop_once_shut(s: &Store, held: impl Send + 'static) -> std::thread::JoinHandle<()> {
+    let s = s.clone();
+    std::thread::spawn(move || {
+        while s.local_dump().is_ok() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(held);
+    })
+}
+
+/// A close that takes longer than the wait for the files' holders (the syncs of a slow disk,
+/// issue 397) is not reported as a file still in use: `shutdown` waits for the close and the
+/// directory opens again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_close_is_not_taken_for_a_file_still_in_use() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1)
+        .await
+        .with_release_timeout(Duration::from_secs(5));
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let close = Duration::from_secs(8);
+    s.stall_close(close).unwrap();
+    let holder = drop_once_shut(&s, s.hold_database().unwrap());
+    let started = Instant::now();
+    s.shutdown().await.unwrap();
+    assert!(started.elapsed() >= close, "{:?}", started.elapsed());
+    holder.join().unwrap();
+    net.unregister(1);
+    let s = open(&net, dir.path(), 1).await;
+    s.shutdown().await.unwrap();
+}
+
+/// A close longer than its own limit is reported as a close that did not finish (a slow disk),
+/// not as a file still in use; once the close has ended, a second `shutdown` finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_past_its_limit_says_the_close_did_not_finish() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1)
+        .await
+        .with_release_timeout(Duration::from_secs(5))
+        .with_close_timeout(Duration::from_secs(1));
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    s.stall_close(Duration::from_secs(8)).unwrap();
+    let holder = drop_once_shut(&s, s.hold_database().unwrap());
+    let e = s.shutdown().await.unwrap_err();
+    assert!(e.to_string().contains("did not finish closing"), "{e}");
+    holder.join().unwrap();
+    // The close may run on another thread than the holder's (the last handle may be Raft's), so
+    // the second call is given room to wait for it; it shares the first one's signals.
+    s.clone()
+        .with_close_timeout(Duration::from_secs(30))
+        .shutdown()
+        .await
+        .unwrap();
+    net.unregister(1);
+    let s = open(&net, dir.path(), 1).await;
+    s.shutdown().await.unwrap();
+}
+
+/// The close is timed also when the store's own handle is the last one, so that it runs at
+/// `shutdown`'s own drop of it: a close past its limit is reported, not waited out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_at_the_stores_own_last_handle_is_timed_too() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1)
+        .await
+        .with_release_timeout(Duration::from_secs(5))
+        .with_close_timeout(Duration::from_secs(1));
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let stall = Duration::from_secs(8);
+    s.stall_close(stall).unwrap();
+    // Raft stopped first, until its tasks have let go of the database: the store's own handle is
+    // then the last one.
+    s.stop_raft_as_shutdown_does().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while s.database_handles().unwrap() > 1 {
+        assert!(Instant::now() < deadline, "Raft still holds the database");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started = Instant::now();
+    let e = s.shutdown().await.unwrap_err();
+    assert!(e.to_string().contains("did not finish closing"), "{e}");
+    assert!(started.elapsed() < stall, "{:?}", started.elapsed());
+    s.clone()
+        .with_close_timeout(Duration::from_secs(30))
+        .shutdown()
+        .await
+        .unwrap();
+    net.unregister(1);
+    let s = open(&net, dir.path(), 1).await;
+    s.shutdown().await.unwrap();
+}
+
+/// A handle still held past the wait (a real leak) is reported as such; once it is dropped, a
+/// second `shutdown` finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_still_in_use_is_reported_and_a_second_shutdown_finishes() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1)
+        .await
+        .with_release_timeout(Duration::from_secs(1));
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let held = s.hold_database().unwrap();
+    let e = s.shutdown().await.unwrap_err();
+    assert!(e.to_string().contains("still in use"), "{e}");
+    drop(held);
+    s.shutdown().await.unwrap();
+}
+
 /// The store's directory lock (`torngat_store::lock`) is refused while a store holds the directory
 /// open, and taken before it was ever opened and once it has shut down; while held, the store does
 /// not open.
@@ -642,6 +762,68 @@ fn local_get_is_called_only_where_allowed() {
     let uses = |text| uses(text, "local_get");
     assert!(uses("s.local_get(&k)") && uses("[`Store::local_get`]") && uses("local_get"));
     assert!(!uses("my_local_get(") && !uses("local_get_all()") && !uses("local_getx"));
+}
+
+/// The allowance for `crates/apiserver/src/admin_keys.rs` is for one function only: its code
+/// (comments and its test module left out) calls `local_get` in `local_keys` alone, and calls
+/// `local_keys` from `KeyCache::held_here` alone.
+#[test]
+fn local_get_in_admin_keys_is_called_only_by_held_here() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let full = std::fs::read_to_string(root.join("crates/apiserver/src/admin_keys.rs")).unwrap();
+    let tests = full.find("#[cfg(test)]").unwrap();
+    // The test module is the last item of the file: nothing but it follows `#[cfg(test)]`.
+    assert!(
+        full[tests..]
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with([' ', '}']))
+            .all(|l| l == "#[cfg(test)]" || l == "mod tests {"),
+        "an item follows the test module of admin_keys.rs"
+    );
+    let text = &full[..tests];
+    let code = |t: &str| -> Vec<String> {
+        t.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(str::to_owned)
+            .collect()
+    };
+    // The body of the function `name`: from its signature to the closing brace at its indent.
+    let body = |name: &str, indent: &str| -> String {
+        let start = text
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"));
+        let end = text[start..]
+            .find(&format!("\n{indent}}}\n"))
+            .unwrap_or_else(|| panic!("no end of fn {name}"));
+        text[start..start + end].to_owned()
+    };
+    // Whole-word occurrences, not lines: two on one line count twice.
+    let calls = |lines: &[String], ident: &str| {
+        lines
+            .iter()
+            .flat_map(|l| l.match_indices(ident).map(move |(i, m)| (l, i, m.len())))
+            .filter(|&(l, i, n)| {
+                let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                !word(l[..i].chars().next_back()) && !word(l[i + n..].chars().next())
+            })
+            .count()
+    };
+
+    let local_keys = code(&body("local_keys", ""));
+    assert_eq!(calls(&local_keys, "local_get"), 1, "{local_keys:?}");
+    assert_eq!(
+        calls(&code(text), "local_get"),
+        1,
+        "`local_get` is used outside `local_keys` in admin_keys.rs"
+    );
+    // `local_keys` is named by its definition, and by `held_here`, which calls it twice.
+    let held_here = code(&body("held_here", "    "));
+    assert_eq!(calls(&held_here, "local_keys"), 2, "{held_here:?}");
+    assert_eq!(
+        calls(&code(text), "local_keys"),
+        1 + 2,
+        "`local_keys` is called outside `held_here` in admin_keys.rs"
+    );
 }
 
 /// `Store::refuse_confirmations` (test-util) makes a leader refuse its confirmations: only tests

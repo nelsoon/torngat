@@ -63,6 +63,7 @@ type Open = dyn Fn(Name, Uuid, bool) -> Boxed<Session> + Send + Sync;
 pub struct Consoles {
     read: Arc<Read>,
     open: Arc<Open>,
+    close_within: Duration,
 }
 
 impl std::fmt::Debug for Consoles {
@@ -83,7 +84,16 @@ impl Consoles {
         Self {
             read: Arc::new(move |n, u, b| Box::pin(read(n, u, b))),
             open: Arc::new(move |n, u, w| Box::pin(open(n, u, w))),
+            close_within: CLOSE_WITHIN,
         }
+    }
+
+    /// For tests: how long a session's close frame may take to go ([`CLOSE_WITHIN`] by default).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_close_within(mut self, close_within: Duration) -> Self {
+        self.close_within = close_within;
+        self
     }
 }
 
@@ -192,7 +202,9 @@ pub async fn console_session(
         .on_upgrade(move |socket| async move {
             let started = tokio::time::Instant::now();
             let since = started.into_std();
-            let (end, typed, shown) = relay(socket, session, q.mode, || leads(&st, since)).await;
+            let close_within = st.consoles.close_within;
+            let (end, typed, shown) =
+                relay(socket, session, q.mode, close_within, || leads(&st, since)).await;
             // What was typed is never logged: only how much.
             tracing::info!(
                 instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
@@ -255,14 +267,16 @@ impl Budget {
 
 /// Passes messages each way on its own until either end closes, the client is idle or `leads`
 /// says no more (looked at every [`LEADS_EVERY`]), then drops the session (the node's side
-/// closes) and closes the socket with why, within [`CLOSE_WITHIN`]; returns why and the bytes typed and shown. A session that
-/// ends because this controller no longer leads, or whose node closed it once it no longer leads
-/// (the node ends its sessions with its controller session, as at a leader change), is closed
-/// with code 1012 and [`NO_LONGER_LEADS`]: the client opens it again, at the new leader.
+/// closes) and closes the socket with why, within [`CLOSE_WITHIN`]; returns why and the bytes
+/// typed and shown. A session that ends because this controller no longer leads, or whose node
+/// closed it once it no longer leads (the node ends its sessions with its controller session, as
+/// at a leader change), is closed with code 1012 and [`NO_LONGER_LEADS`]: the client opens it
+/// again, at the new leader.
 async fn relay(
     socket: WebSocket,
     session: Session,
     mode: Mode,
+    close_within: Duration,
     leads: impl Fn() -> bool,
 ) -> (&'static str, usize, usize) {
     let (mut sink, mut stream) = socket.split();
@@ -326,6 +340,6 @@ async fn relay(
         code,
         reason: end.into(),
     }));
-    let _ = tokio::time::timeout(CLOSE_WITHIN, sink.send(close)).await;
+    let _ = tokio::time::timeout(close_within, sink.send(close)).await;
     (end, typed, shown)
 }

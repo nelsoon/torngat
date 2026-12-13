@@ -80,12 +80,14 @@ sends the client to the network address (port 8443) of the controller that leads
 work. That address is the IP address the controllers know the leader by (its peer address, which `torngat member
 list` shows) at port 8443, whatever `--api-tls` says: so with several controllers, keep each one's network listener
 on its peer address, port 8443 (or on every address, the default). The controller program logs a warning at start when
-`--api-tls` does not take that address. The machine you administer from must reach port 8443 of every controller, not
-only of the one you give it. Give the client the address of every controller ([several addresses](cli.md#connect)).
-An SSH tunnel to the loopback listener works to the controller that leads only (a controller that does not lead
-sends the client to the leader's network address, which the tunnel does not carry): `torngat member list` shows
-which one leads; after a change of leader, tunnel to the new one. `torngat` run on a controller that does not lead
-follows that redirect itself, and works when that machine reaches the leader's port 8443.
+`--api-tls` does not take that address (the warning counts `[::]` as covering IPv4 addresses too, as it does on a host
+with the usual `net.ipv6.bindv6only=0`; it does not check that setting, so on a host that sets it to 1, give the
+IPv4 address itself). The machine you administer from must reach port 8443 of every controller, not only of the one you give it.
+Give the client the address of every controller ([several addresses](cli.md#connect)). An SSH tunnel to the loopback
+listener works to the controller that leads only (a controller that does not lead sends the client to the leader's
+network address, which the tunnel does not carry, and where the limit on refused requests below applies): `torngat
+member list` shows which one leads; after a change of leader, tunnel to the new one. `torngat` run on a controller
+that does not lead follows that redirect itself, and works when that machine reaches the leader's port 8443.
 
 To move the network listener to one address, such as the controller's address on the management network, change the
 controller program's command line with a drop-in, on the controller. With several controllers, that address must be
@@ -146,15 +148,15 @@ authentications from this address") until the minute has passed, even with the a
 the same NAT or in the same /64 share that count, so a stray or hostile one there can keep you out of the network
 listener a minute at a time. While the cluster's store cannot answer (the API answers `503`), requests whose key
 cannot be checked count too, yours included; the count clears a minute after its first request, and the loopback
-listener on the controller is not limited. The way in is then the controller itself: the loopback listener (`torngat` on the
-controller, or an SSH tunnel to `127.0.0.1:8080`) has no such limit. Only programs on the controller and SSH users
+listener on the controller is not limited. The way in is then the controller that leads (`torngat member list` shows which): its loopback listener (`torngat` on
+that controller, or an SSH tunnel to `127.0.0.1:8080`) has no such limit. Only programs on the controller and SSH users
 who can open a tunnel to it reach that listener, and they still need an administrator's key.
 
 There is no limit per source on connections or on pending handshakes. One address can keep the network listener full
 (256 pending handshakes, renewed every 10 seconds as they time out, or 1024 open silent connections) and so keep every
 other client off it, you included. The refusal limit above does not help, because nothing is refused. A flood from many
-addresses (cheap with IPv6) can do the same. In both cases the way in is the controller itself: `torngat` on the
-controller, or an SSH tunnel to `127.0.0.1:8080`, which has its own budget. A limit per source is planned.
+addresses (cheap with IPv6) can do the same. In both cases the way in is the loopback listener of the controller that leads (`torngat member list` shows which):
+`torngat` on that controller, or an SSH tunnel to `127.0.0.1:8080`, which has its own budget. A limit per source is planned.
 
 ## What protects the controller
 
