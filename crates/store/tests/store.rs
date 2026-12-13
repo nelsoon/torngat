@@ -644,6 +644,68 @@ fn local_get_is_called_only_where_allowed() {
     assert!(!uses("my_local_get(") && !uses("local_get_all()") && !uses("local_getx"));
 }
 
+/// The allowance for `crates/apiserver/src/admin_keys.rs` is for one function only: its code
+/// (comments and its test module left out) calls `local_get` in `local_keys` alone, and calls
+/// `local_keys` from `KeyCache::held_here` alone.
+#[test]
+fn local_get_in_admin_keys_is_called_only_by_held_here() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let full = std::fs::read_to_string(root.join("crates/apiserver/src/admin_keys.rs")).unwrap();
+    let tests = full.find("#[cfg(test)]").unwrap();
+    // The test module is the last item of the file: nothing but it follows `#[cfg(test)]`.
+    assert!(
+        full[tests..]
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with([' ', '}']))
+            .all(|l| l == "#[cfg(test)]" || l == "mod tests {"),
+        "an item follows the test module of admin_keys.rs"
+    );
+    let text = &full[..tests];
+    let code = |t: &str| -> Vec<String> {
+        t.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(str::to_owned)
+            .collect()
+    };
+    // The body of the function `name`: from its signature to the closing brace at its indent.
+    let body = |name: &str, indent: &str| -> String {
+        let start = text
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"));
+        let end = text[start..]
+            .find(&format!("\n{indent}}}\n"))
+            .unwrap_or_else(|| panic!("no end of fn {name}"));
+        text[start..start + end].to_owned()
+    };
+    // Whole-word occurrences, not lines: two on one line count twice.
+    let calls = |lines: &[String], ident: &str| {
+        lines
+            .iter()
+            .flat_map(|l| l.match_indices(ident).map(move |(i, m)| (l, i, m.len())))
+            .filter(|&(l, i, n)| {
+                let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                !word(l[..i].chars().next_back()) && !word(l[i + n..].chars().next())
+            })
+            .count()
+    };
+
+    let local_keys = code(&body("local_keys", ""));
+    assert_eq!(calls(&local_keys, "local_get"), 1, "{local_keys:?}");
+    assert_eq!(
+        calls(&code(text), "local_get"),
+        1,
+        "`local_get` is used outside `local_keys` in admin_keys.rs"
+    );
+    // `local_keys` is named by its definition, and by `held_here`, which calls it twice.
+    let held_here = code(&body("held_here", "    "));
+    assert_eq!(calls(&held_here, "local_keys"), 2, "{held_here:?}");
+    assert_eq!(
+        calls(&code(text), "local_keys"),
+        1 + 2,
+        "`local_keys` is called outside `held_here` in admin_keys.rs"
+    );
+}
+
 /// `Store::refuse_confirmations` (test-util) makes a leader refuse its confirmations: only tests
 /// may call it. Every file that names it is its definition, a test file (under a `tests`
 /// directory), or a source file that names it only after its first `#[cfg(test)]` (its test
