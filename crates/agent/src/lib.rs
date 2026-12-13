@@ -239,9 +239,11 @@ pub struct AgentConfig {
     pub cert_path: Option<std::path::PathBuf>,
     /// How long to wait before each connection attempt ([`backoff::Policy::AGENT`]).
     pub reconnect: backoff::Policy,
-    /// Given what the controller tells this node of its membership of the store's Raft group
+    /// Given what the leader tells this node of its membership of the store's Raft group
     /// (JSON of `torngat_api::node::MemberInstruction`, `None` for nothing), after each complete
-    /// comparison and each change. The agent does nothing else with it: the daemon acts on it.
+    /// comparison and each change of a stream from the leader; never from a voter's stream. The
+    /// agent does nothing else with it but choose no voter once told to join: the daemon acts on
+    /// it.
     pub member: Option<MemberHook>,
     /// How the node follows the leader: where it keeps its list of controllers and its fence,
     /// and its own control endpoint. `None`: it dials `controller_url` alone and keeps nothing.
@@ -2215,16 +2217,18 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
                         });
-                        // Told to join the store, on a stream from the leader (a voter's word
-                        // is not taken for it): its streams are the leader's from the next
-                        // session on (Q206 b), until the agent starts again (a daemon start reads
-                        // the member section then). A comparison without the instruction (a join
-                        // cancelled, or not sent for a while) does not undo it.
+                        // Its membership of the store, on a stream from the leader only: a
+                        // voter's word is taken neither by the controller program (the hook,
+                        // which acts on it) nor for its streams (Q175 a). Told to join, its
+                        // streams are the leader's from the next session on (Q206 b), until the
+                        // agent starts again (a daemon start reads the member section then); a
+                        // comparison without the instruction (a join cancelled, or not sent for
+                        // a while) does not undo that.
                         if voter.is_none() {
                             kept.told(lists.member.as_deref());
-                        }
-                        if let Some(hook) = &cfg.member {
-                            hook(lists.member.clone());
+                            if let Some(hook) = &cfg.member {
+                                hook(lists.member.clone());
+                            }
                         }
                         // Not held, or undecodable: the networks stay as they are.
                         if let Some(n) = &lists.networks {
@@ -3685,8 +3689,8 @@ mod tests {
     }
 
     /// Q206 b: the leader's word that the node is to join the store holds for the rest of the
-    /// agent's run: a later comparison without it, or with another instruction, does not undo
-    /// it (S2 of the pre-PR review).
+    /// agent's run, until the agent starts again: a later comparison without it, or with another
+    /// instruction, does not undo it.
     #[test]
     fn a_comparison_without_the_join_instruction_keeps_told() {
         let dir = tempfile::TempDir::new().unwrap();

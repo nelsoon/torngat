@@ -426,6 +426,16 @@ impl Three {
     /// An enrolled, active compute node `name`: its agent's configuration, dialing member
     /// `first` and keeping its list and fence in `dir`.
     async fn node(&self, name: &str, first: NodeId, dir: &std::path::Path) -> AgentConfig {
+        self.node_and_identity(name, first, dir).await.0
+    }
+
+    /// [`Three::node`], and the identity it is enrolled with.
+    async fn node_and_identity(
+        &self,
+        name: &str,
+        first: NodeId,
+        dir: &std::path::Path,
+    ) -> (AgentConfig, torngat_pki::NodeIdentity) {
         let issued = self.ca.issue_node(&n(name)).unwrap();
         let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -448,7 +458,7 @@ impl Three {
             serde_json::to_vec(&o).unwrap(),
         )
         .await;
-        AgentConfig {
+        let cfg = AgentConfig {
             controller_url: format!("https://{}", self.front(first)),
             controller_name: torngat_pki::CONTROLLER_NAME.into(),
             ca_pem: self.ca.cert_pem().as_bytes().to_vec(),
@@ -470,7 +480,8 @@ impl Three {
                 member: false,
                 speaks: Speaks::THIS_RELEASE,
             }),
-        }
+        };
+        (cfg, identity)
     }
 
     /// The member whose controller holds `node`'s stream, if one does.
@@ -3512,6 +3523,190 @@ async fn a_members_node_dials_no_voter(member: bool) {
         told.load(std::sync::atomic::Ordering::SeqCst),
         "the leader told it to join"
     );
+    a.abort();
+}
+
+/// A controller in member `id`'s place that leads a store of its own (one member) with the
+/// cluster's CA and controller certificate: a voter gone wrong, as a compromised controller would
+/// be. Node `name` (enrolled with `identity`) is known there and has a non-voting member record
+/// there, so this controller's comparisons carry an instruction to join, with this controller as
+/// the leader to follow. Its own record is `ready`, not `voter`: it sends no list of controllers,
+/// and the node keeps the cluster's.
+struct Rogue {
+    ctl: Controller,
+    _store: Store,
+    _net: TestNet,
+    _dir: TempDir,
+    _serve: tokio::task::JoinHandle<()>,
+}
+
+impl Rogue {
+    async fn at(
+        three: &Three,
+        id: NodeId,
+        name: &str,
+        identity: &torngat_pki::NodeIdentity,
+    ) -> Self {
+        const ROGUE: NodeId = 7;
+        let net = TestNet::default();
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(
+            dir.path(),
+            ROGUE,
+            torngat_store::default_config(),
+            net.factory(ROGUE),
+        )
+        .await
+        .unwrap();
+        net.register(ROGUE, store.raft().clone());
+        store
+            .initialize([(ROGUE, Node::default())].into_iter().collect())
+            .await
+            .unwrap();
+        let put = |key: torngat_store::Key, value: Vec<u8>| {
+            let store = store.clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while let Err(e) = store
+                    .put(key.clone(), value.clone(), Precondition::None)
+                    .await
+                {
+                    assert!(Instant::now() < deadline, "{e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+        put(
+            keys::tpm_policy().unwrap(),
+            serde_json::to_vec(&torngat_pki::TpmPolicy { required: false }).unwrap(),
+        )
+        .await;
+        torngat_controller::sync_history::ensure_history(&store)
+            .await
+            .unwrap();
+        torngat_controller::identity::enroll(&store, &n(name), identity)
+            .await
+            .unwrap();
+        let o = json!({
+            "metadata": {"name": name, "scope": torngat_api::Scope::Platform,
+                         "uid": Uuid::now_v7(), "generation": 1},
+            "spec": {"roles": ["compute"]}, "status": {"phase": "active"}});
+        put(
+            keys::node(&n(name)).unwrap(),
+            serde_json::to_vec(&o).unwrap(),
+        )
+        .await;
+        let record = |node: String, kind, state, k: NodeId| torngat_members::Record {
+            node: n(&node),
+            kind,
+            state,
+            address: Some(peer(k)),
+            spki_sha256: "ab".repeat(32),
+            since: OffsetDateTime::now_utc(),
+            keys_sent: None,
+        };
+        let own = record(
+            format!("m{ROGUE}"),
+            MemberKind::Controller,
+            MemberState::Ready,
+            ROGUE,
+        );
+        put(member_key(ROGUE), torngat_members::encode(&own).unwrap()).await;
+        put(
+            torngat_members::pin_key(ROGUE).unwrap(),
+            torngat_members::peerkeys::encode_pin(&"ab".repeat(32)).unwrap(),
+        )
+        .await;
+        let joining = record(
+            name.to_owned(),
+            MemberKind::NonVoting,
+            MemberState::Learner,
+            9,
+        );
+        put(member_key(9), torngat_members::encode(&joining).unwrap()).await;
+        let leader = Leader::new(store.clone(), records()).with_ports(three.port, 8443);
+        let ctl = Controller::new(store.clone(), three.platform.clone())
+            .with_leader(leader)
+            .with_cluster(torngat_store::ClusterUid::from_bytes([9; 16]));
+        let l = tokio::net::TcpListener::bind(SocketAddr::new(ip(ROGUE), 0))
+            .await
+            .unwrap();
+        let back = l.local_addr().unwrap();
+        let c = ctl.clone();
+        let tls = three.tls.clone();
+        let serve = tokio::spawn(async move {
+            let _ = torngat_controller::serve(c, l, tls, Stop::never()).await;
+        });
+        three.member(id).gate.retarget(back);
+        three.member(id).gate.cut();
+        Self {
+            ctl,
+            _store: store,
+            _net: net,
+            _dir: dir,
+            _serve: serve,
+        }
+    }
+
+    fn stream_of(&self, node: &str) -> Option<u64> {
+        self.ctl.sync_stream_of(&n(node))
+    }
+}
+
+/// Only an instruction on a stream from the leader counts (Q175 a, Q206 b): a voter whose stream
+/// carries an instruction to join (here a controller of a store of its own, as a compromised one
+/// would be) reaches neither the node's member hook (the controller program, which would act on
+/// it) nor its choice of a voter: the node keeps that voter for its stream, and chooses it again
+/// in its next session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voters_instruction_to_join_is_not_taken() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let (mut cfg, identity) = three.node_and_identity(&name, v.leader, dir.path()).await;
+    let rogue = Rogue::at(&three, v.follower, &name, &identity).await;
+    let joins = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let j = joins.clone();
+    cfg.member = Some(Arc::new(move |json: Option<Vec<u8>>| {
+        if torngat_agent::controllers::told_to_join(json.as_deref()) {
+            j.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    let a = on_voters(&three, &v, &name, cfg, dir.path(), &runtime).await;
+    until(
+        "its stream at the rogue voter",
+        Duration::from_secs(20),
+        || async { rogue.stream_of(&name).is_some() },
+    )
+    .await;
+    let stream = rogue.stream_of(&name);
+    let session = three.session_of(v.leader, &name);
+    // Its comparison there (a store of a few objects) is complete well within this.
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
+        assert_eq!(rogue.stream_of(&name), stream, "its voter kept");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    assert_eq!(
+        joins.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the voter's instruction reached the member hook"
+    );
+    // Not told either: its next session chooses that voter again.
+    three.member(v.leader).gate.cut();
+    until(
+        "a new stream at the rogue voter",
+        Duration::from_secs(20),
+        || async {
+            let now = rogue.stream_of(&name);
+            now.is_some() && now != stream
+        },
+    )
+    .await;
+    assert_eq!(joins.load(std::sync::atomic::Ordering::SeqCst), 0);
     a.abort();
 }
 

@@ -78,9 +78,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   socket address the session's connection reached; not one held back; the node of a member of
   the store chooses none: a controller's or a standby's, from `node.json`'s member section
   (`Follow::member`), or a node the leader, on a stream of its own, told to join since the agent
-  started), with that
-  stream's heartbeats there; the leader's
-  heartbeats then carry no stream and count for liveness. Any end of that stream but a new
+  started; a voter's stream never reaches the member hook), with that stream's heartbeats there;
+  the leader's heartbeats then carry no stream and count for liveness. Any end of that stream but a new
   comparison asked, a stream that does not open within 5 s (`VOTER_OPEN`: the session's
   `Requests` waits for it), or one whose comparison is not complete within 30 s of its opening
   (`VOTER_COMPARE`, Q218 a) costs only the stream: it is taken from the leader at once in the session, no hint
