@@ -917,3 +917,19 @@ fn a_node_set_up_while_init_or_restore_took_the_directory_is_refused() {
         "restore: a key made"
     );
 }
+
+/// `init` on a node that is set up and whose daemon runs (it holds the state directory) is refused
+/// as a node already there (exit 1), as before #227, not as busy: stopping the daemon would not
+/// help.
+#[test]
+fn init_on_a_running_node_says_it_already_holds_a_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("torngat");
+    crate::data_root(&data).unwrap();
+    std::fs::write(data.join("node.json"), "{}").unwrap();
+    let running = crate::hold_state(&data).unwrap();
+    let e = init(&data, &init_args(dir.path()), &fake(|_, _| {})).unwrap_err();
+    assert_eq!(crate::exit_status(&*e), 1, "{e}");
+    assert!(e.to_string().contains("already holds a node"), "{e}");
+    drop(running);
+}
