@@ -7,10 +7,13 @@ Documentation=https://github.com/nelsoon/torngat
 ConditionPathExists=/var/lib/torngat/node.json
 Wants=network-online.target
 # Its local socket (torngatd.socket, stopped and restarted with it) and the ZFS module, loaded
-# before the device list below is set (torngat-zfs-load.service).
+# before the device list below is set (torngat-zfs-load.service). Its AppArmor profiles, loaded by
+# the base image's torngat-apparmor.service from this extension (#144 step 1, S1-9b): a loader that
+# failed at its start stops this one's start.
 Requires=torngatd.socket
+Requires=torngat-apparmor.service
 Wants=torngat-zfs-load.service
-After=network-online.target systemd-sysext.service torngatd.socket torngat-zfs-load.service
+After=network-online.target systemd-sysext.service torngatd.socket torngat-zfs-load.service torngat-apparmor.service
 
 [Service]
 # The node's agent. On a member of the store it starts the controller program
@@ -63,6 +66,12 @@ AmbientCapabilities=
 # helper (`torngatd tpm-helper`, its child) needs it: without it the agent cannot load the node key.
 SupplementaryGroups=tss
 NoNewPrivileges=yes
+# Its AppArmor profile (#144 step 1, S1-9b, docs/SECURITY-NOTES.md N9), without "-": when the profile
+# is not loaded the start fails (status 231), never unconfined. The tools it runs as its own children
+# go under it stacked with a profile of their own (lvm, cryptsetup, zfs, ip, nft). After a failed
+# reload the loader stays active, and this line alone holds: the agent starts under the profiles
+# the kernel kept. The ExecStartPre=+ lines run without it.
+AppArmorProfile=torngat-agent
 # No debugging calls (@debug: ptrace, perf_event_open, pidfd_getfd, ...), no BPF and no
 # process_vm_readv/writev (in @ipc, not @debug), for it and all it starts (owner's decision Q67 a):
 # a second layer beside Yama's scope 3, and CAP_SYS_ADMIN would otherwise let it load BPF
@@ -71,7 +80,7 @@ NoNewPrivileges=yes
 # other users, and an idmapped clone of a mount would show it the controller's files as its own.
 # mount(2) stays (`ip netns`), which makes no idmapped mount. Nothing it runs uses them (lvm,
 # cryptsetup, zfs (pools imported with -N, zvols only), ip and nft without their BPF commands,
-# `ip netns` (network and mount namespaces only), ovs, nvme, smartctl, systemctl, systemd-run;
+# `ip netns` (network and mount namespaces only), ovs, smartctl, systemctl, systemd-run;
 # libudev's and systemd's open_tree falls back on EPERM; QEMU runs in units of its own). A kernel
 # from 6.15 adds open_tree_attr, to be named here then.
 # A refused call fails with EPERM, the same denial (owner's decision Q68 a): a tool that probes a
@@ -123,9 +132,11 @@ ProtectKernelTunables=yes
 # writes the sysctls of routers, the egress and the metadata namespace (from a thread that entered
 # the namespace) and, on the host, only ipv6/conf/<tap>/disable_ipv6 (its taps, the DHCP port).
 # This line lets it write ANY key under /proc/sys/net in the host's namespace (route_localnet,
-# rp_filter, accept_*, ip_forward, bridge/*, netfilter/*, core/bpf_*, ...): the agent's own path
-# checks do not bind a compromised agent. S1-9b's access policy must narrow host writes to the
-# keys really written.
+# rp_filter, accept_*, ip_forward, bridge/*, netfilter/*, core/bpf_*, ...). Its AppArmor profile
+# narrows the writes to three key patterns (owner's decision Q170 a): disable_ipv6 of all, default,
+# the DHCP port and its taps, ipv4/ip_forward and ipv4/ip_unprivileged_port_start, in any namespace:
+# a path rule does not tell the host's namespace from a router's, so a compromised agent can still
+# set those on the host.
 ReadWritePaths=/proc/sys/net
 ProtectKernelModules=yes
 ProtectControlGroups=yes

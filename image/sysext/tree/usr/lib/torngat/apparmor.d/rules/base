@@ -1,0 +1,40 @@
+# In every profile of the agent's (#144 step 1, S1-9b): what any program needs to start and to
+# name things, the signals of a stop, and the denials that hold whatever else a profile allows.
+
+# The dynamic loader, shared libraries, the programs' own files.
+/usr/lib/** mr,
+/usr/{bin,sbin}/* r,
+/etc/ld.so.cache r,
+/dev/null rw,
+/dev/{u,}random r,
+# Name lookups, time.
+/etc/{passwd,group,nsswitch.conf,localtime} r,
+/usr/share/zoneinfo/** r,
+# libc, libudev and libmount read these of their own task.
+/proc/sys/kernel/{osrelease,random/boot_id} r,
+owner /proc/[0-9]*/{stat,status,maps,mounts,mountinfo,cmdline} r,
+owner /proc/[0-9]*/fd/ r,
+owner /proc/[0-9]*/task/[0-9]*/{stat,status,comm} r,
+
+# The unit's stop (KillMode=mixed: the system manager signals what is left), and the agent's kill
+# of a child that timed out.
+signal (receive) peer=unconfined,
+signal (receive) peer=torngat-agent,
+
+# The journal (standard error is a socket to it).
+network unix stream,
+network unix dgram,
+
+# Probes these tools make that the unit's bound refuses anyway: refused here without a log line.
+deny capability dac_override,
+deny capability dac_read_search,
+deny capability fowner,
+deny capability chown,
+deny capability sys_module,
+deny capability sys_ptrace,
+deny capability mknod,
+deny capability sys_nice,
+deny ptrace,
+
+# The controller's directory, whether it exists or not (its CA key, the store's files).
+deny /var/lib/torngat-controller{,/**} rwklmx,

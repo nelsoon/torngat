@@ -1,0 +1,49 @@
+# The node agent's AppArmor profiles (#144 step 1, S1-9b; docs/SECURITY-NOTES.md N9), loaded by
+# the base image's torngat-apparmor.service (/usr/lib/torngat/apparmor-load) once this extension is
+# merged, before the agent starts. torngatd.service runs the agent under torngat-agent; the agent
+# runs lvm, cryptsetup, zfs and zpool, ip and nft under torngat-agent stacked with the tool's own
+# profile (rules/agent), so that every access of the tool must pass both. Every other program the
+# agent runs stays in torngat-agent.
+#
+# No profile has an attachment (a path after its name): they are reached only by the unit's
+# AppArmorProfile= and the agent's exec rules, and a stack names its profile (an attached one would
+# be stacked on itself, without the agent's). No flags (no complain mode, no attach_disconnected).
+# Includes: only the <...> form, which the loader resolves under its --base (this directory), and
+# the root device's rule the base image writes at each boot, by its absolute path, without
+# "if exists": a missing rule fails the load and the agent does not start. A quoted relative include
+# resolves against the loader's working directory and does not load.
+abi <abi/kernel-6.12-debian13>,
+
+profile torngat-agent {
+  include <rules/base>
+  include <rules/agent>
+  include "/run/torngat-apparmor/root-device"
+}
+
+profile torngat-agent-lvm {
+  include <rules/base>
+  include <rules/lvm>
+  include "/run/torngat-apparmor/root-device"
+}
+
+profile torngat-agent-cryptsetup {
+  include <rules/base>
+  include <rules/cryptsetup>
+  include "/run/torngat-apparmor/root-device"
+}
+
+profile torngat-agent-zfs {
+  include <rules/base>
+  include <rules/zfs>
+  include "/run/torngat-apparmor/root-device"
+}
+
+profile torngat-agent-ip {
+  include <rules/base>
+  include <rules/ip>
+}
+
+profile torngat-agent-nft {
+  include <rules/base>
+  include <rules/nft>
+}

@@ -1,0 +1,143 @@
+# torngat-agent (#144 step 1, S1-9b): the node agent (torngatd run) and every program it runs as its
+# own process but the five stacked tools, which must pass these rules too.
+
+# Exactly the unit's bound (CapabilityBoundingSet=).
+capability net_admin sys_admin sys_rawio ipc_lock,
+
+# Its state directory and the lock on it.
+/var/lib/torngat/{,**} rwkl,
+# Instances: their state, the console logs of their units, QMP and console sockets.
+/var/lib/torngat-vm/{,**} rw,
+/var/lib/private/torngat-vm/{,*/} r,
+/var/lib/private/torngat-vm/*/console.log rw,
+/run/torngat-vm/{,**} rw,
+/run/torngat-vm-control/{,**} rw,
+# Its socket and ready marker; never the initrd's record of how the root was unlocked (the boot
+# check trusts it).
+/run/torngat/{,**} rw,
+deny /run/torngat/root-unlock wl,
+# The DHCP leases and the metadata table.
+/run/torngat-dhcp/{,**} rw,
+/run/torngat-meta/{,**} rw,
+# Network namespaces: the agent opens them to enter them; ip netns add and del.
+/run/netns/{,*} rw,
+
+# Block devices: the agent opens volumes itself (a header read, zeroing, the files handed to QEMU,
+# an image's staging volume). Never the root's (the rule the base image writes). No loop devices:
+# --fake-storage is for development images only.
+/dev/{sd,vd}[a-z]* rwk,
+/dev/nvme[0-9]*n[0-9]*{,p[0-9]*} rwk,
+/dev/md[0-9]* rwk,
+/dev/zd[0-9]* rwk,
+/dev/dm-[0-9]* rwk,
+/dev/{,mapper/,block/} r,
+/dev/disk/{,**} r,
+/dev/zvol/{,**} r,
+/dev/mapper/control rw,
+/dev/zfs rw,
+/dev/net/tun rw,
+# The TPM, for its helper (torngatd tpm-helper).
+/dev/tpmrm0 rw,
+
+# The node's inventory and state, the boot's.
+/sys/** r,
+/proc/{meminfo,cmdline,devices,partitions,mounts,crypto,filesystems,swaps} r,
+/proc/[0-9]*/stat r,
+/run/udev/data/** r,
+/run/systemd/tpm2-pcr-public-key.pem r,
+/usr/share/** r,
+/etc/** r,
+# Whether the seal's files exist only: one of them is the key of a provisional root.
+deny /var/lib/torngat-seal/** rwklmx,
+
+# Network sysctls (owner's decision Q170 a): read all, write only these, in any namespace (a path rule
+# does not tell a router's namespace from the host's). IPv6 off on the host's taps and DHCP port, and
+# in a router's, the egress's and the metadata namespace; forwarding and the first unprivileged port
+# in those namespaces.
+/proc/sys/net/** r,
+/proc/sys/net/ipv6/conf/{all,default,tg-dhcp,tgi*}/disable_ipv6 w,
+/proc/sys/net/ipv4/ip_forward w,
+/proc/sys/net/ipv4/ip_unprivileged_port_start w,
+
+# LVM's copies of the volume groups' metadata (the unit's ReadWritePaths=).
+/etc/lvm/{backup,archive}/{,**} rw,
+
+# The controller, image downloads, name lookups; rtnetlink. No AF_ALG (the unit has none).
+network inet stream,
+network inet6 stream,
+network inet dgram,
+network inet6 dgram,
+network netlink raw,
+# The system manager (systemctl, systemd-run: owner's decision Q76 a), the journal, Open vSwitch,
+# udev, user lookups, the resolver.
+/run/systemd/private rw,
+/run/dbus/system_bus_socket rw,
+/run/systemd/journal/{socket,stdout} rw,
+/run/systemd/userdb/{,*} rw,
+/run/systemd/resolve/** r,
+/run/openvswitch/{,*} rw,
+/run/udev/control rw,
+/var/log/journal/{,**} rm,
+/run/log/journal/{,**} rm,
+/etc/machine-id r,
+
+# The mounts of ip netns add and del, and nothing else (the same text as rules/ip).
+mount options=(rw, rshared) -> /run/netns/,
+mount options=(rw, bind) /run/netns/ -> /run/netns/,
+mount options=(rw, bind) /proc/*/ns/net -> /run/netns/*,
+umount /run/netns/*,
+umount /run/netns/,
+
+# The kill of a child that timed out, stacked or not.
+signal (send) peer=torngat-agent,
+signal (send) peer=torngat-agent//&torngat-agent-*,
+signal (send) peer=torngat-agent-*,
+
+# The five tools, each under this profile stacked with its own (owner's decision Q75 b).
+/usr/sbin/lvm pix -> &torngat-agent-lvm,
+/usr/sbin/cryptsetup pix -> &torngat-agent-cryptsetup,
+/usr/sbin/{zfs,zpool} pix -> &torngat-agent-zfs,
+/usr/sbin/ip pix -> &torngat-agent-ip,
+/usr/sbin/nft pix -> &torngat-agent-nft,
+# Every other program it runs stays here.
+/usr/bin/torngatd ix,
+/usr/sbin/blkdiscard ix,
+/usr/bin/udevadm ix,
+/usr/bin/{ovs-vsctl,ovs-ofctl} ix,
+/usr/sbin/smartctl ix,
+/usr/bin/{systemctl,systemd-run,journalctl} ix,
+/usr/sbin/sysctl ix,
+/usr/lib/torngat/{trial-boot,loader-var} ix,
+/usr/bin/{bash,dash,sh,od,true} ix,
+
+# Denied always, whatever a later edit allows.
+deny /efi/** rwklmx,
+deny /boot/** rwklmx,
+deny /root/** rwklmx,
+deny /usr/** wl,
+deny /sys/** wl,
+# /etc: every write but LVM's metadata copies (/etc/lvm/backup, /etc/lvm/archive).
+deny /etc/{[^l]*,l,l[^v]*,lv,lv[^m]*,lvm?*}{,/**} wl,
+deny /etc/lvm/{[^ab]*,a,a[^r]*,ar,ar[^c]*,arc,arc[^h]*,arch,arch[^i]*,archi,archi[^v]*,archiv,archiv[^e]*,archive?*}{,/**} wl,
+deny /etc/lvm/{b,b[^a]*,ba,ba[^c]*,bac,bac[^k]*,back,back[^u]*,backu,backu[^p]*,backup?*}{,/**} wl,
+deny /etc/lvm{,/} wl,
+# /proc/sys: every write outside the network's; under it, the keys above only (the classes below are
+# denied, the others are not allowed).
+deny /proc/sys/{[^n]*,n,n[^e]*,ne,ne[^t]*,net?*}{,/**} wl,
+deny /proc/sys/net/{core,unix,bridge,netfilter,mptcp}/** wl,
+deny /proc/sys/net/ipv4/{conf,neigh,route}/** wl,
+deny /proc/sys/net/ipv6/{neigh,route}/** wl,
+# /run/systemd: units, generators and credentials; the sockets above are connected to only.
+deny /run/systemd/{system,transient,generator,generator.early,generator.late,credentials}{,/**} wl,
+deny /run/torngat-apparmor/{,**} wl,
+deny /run/udev/rules.d/{,**} wl,
+deny /run/{sysctl.d,modprobe.d,tmpfiles.d}/{,**} wl,
+deny /var/lib/{extensions,confexts}/{,**} wl,
+deny /var/lib/systemd/{,**} wl,
+# The directories above the controller's: no rename of them.
+deny /{var,var/lib}{,/} wl,
+deny /proc/[0-9]*/{mem,environ} rw,
+deny pivot_root,
+deny /usr/sbin/modprobe x,
+deny /usr/bin/systemd-tty-ask-password-agent x,
+deny /usr/bin/{less,more,pager} x,

@@ -210,10 +210,11 @@ pub(crate) async fn nft(host: &impl Host, ns: &str, rules: &str) -> Result<(), S
 
 /// IPv6 off in namespace `ns`, `all` and `default` each tried on its own. Best effort: a host
 /// without IPv6 has no such keys, and the nft rules drop IPv6 whatever these say (defence in
-/// depth). A key the host does not have is no failure (logged at debug); any other error is
-/// logged as a warning (the key and the error) and returned.
+/// depth). A key the host does not have is no failure (logged at debug); any other error, a
+/// refusal by the agent's AppArmor profile or a namespace that is missing included, is logged as
+/// a warning (the key and the error). The callers go on; the errors are returned for the tests.
 pub(crate) async fn no_ipv6(host: &impl Host, ns: &str) -> Vec<String> {
-    // How the host's error for a missing file ends (the file, then the system's error).
+    // The host's error for a missing file: the namespace, the file, then the system's error.
     let not_found =
         std::io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error()).to_string();
     let mut failed = Vec::new();
@@ -223,8 +224,9 @@ pub(crate) async fn no_ipv6(host: &impl Host, ns: &str) -> Vec<String> {
     ] {
         match host.sysctl_in(ns, &[(key, "1")]).await {
             Ok(()) => {}
-            // No such key: a host without IPv6, nothing to turn off.
-            Err(error) if error.ends_with(&not_found) => {
+            // No such key, the key's own file and nothing else: a host without IPv6, nothing to
+            // turn off. (A namespace that is missing names its own file.)
+            Err(error) if error == format!("in {ns}: /proc/sys/net/{key}: {not_found}") => {
                 tracing::debug!(namespace = ns, key, %error, "no IPv6 to turn off");
             }
             Err(error) => {

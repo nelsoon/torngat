@@ -1,0 +1,28 @@
+# torngat-agent-zfs (#144 step 1, S1-9b): /usr/sbin/zfs and /usr/sbin/zpool, stacked on
+# torngat-agent (zfs list, get, set, inherit, create, destroy; zpool import -N, status, export). No
+# mount (pools are imported with -N, zvols only), no program, no state of the agent's, no system
+# manager, no inet network, no TPM.
+
+capability sys_admin,
+
+# The ioctls of /dev/zfs; the pools' devices are read for their labels only (the kernel opens them).
+/dev/zfs rw,
+/dev/{sd,vd}[a-z]* r,
+/dev/nvme[0-9]*n[0-9]*{,p[0-9]*} r,
+/dev/md[0-9]* r,
+/dev/dm-[0-9]* r,
+/dev/zd[0-9]* r,
+/dev/{,block/} r,
+/dev/disk/{,**} r,
+/dev/zvol/{,**} r,
+# Pool discovery, udev's events.
+/etc/zfs/** r,
+/etc/hostid r,
+/proc/sys/kernel/spl/hostid r,
+/sys/** r,
+/proc/{devices,partitions,mounts,meminfo,cmdline,filesystems} r,
+/run/udev/** r,
+network netlink raw,
+
+deny /usr/sbin/modprobe x,
+deny /dev/tpmrm0 rw,

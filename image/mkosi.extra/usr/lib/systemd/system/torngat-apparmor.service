@@ -5,8 +5,10 @@ Documentation=https://github.com/nelsoon/torngat/blob/main/docs/SECURITY-NOTES.m
 # /usr only (#144 step 1, S1-9b, owner's decisions Q70 a, Q77 a): after the merge and the root
 # device's rule, before the agent. No condition and no assertion: a unit skipped by one satisfies
 # Requires=, and the agent must not start without its profiles.
-# Wanted by nothing yet: the link from multi-user.target and the agent's Requires= on this unit
-# come with the profiles, in the platform extension's next step.
+# Started on every node, joined or not (the link in multi-user.target.wants beside this file; the
+# merge at boot starts multi-user.target again, after which this runs). The agent's unit
+# (torngatd.service, in the extension) Requires= it. With no extension merged the profile file is
+# missing and this fails: such a node has no agent either.
 Requires=torngat-apparmor-root.service
 After=torngat-apparmor-root.service systemd-sysext.service
 Before=torngatd.service

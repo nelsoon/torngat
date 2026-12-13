@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the signed `torngat-platform` system extension: torngatd plus its systemd units.
+# Builds the signed `torngat-platform` system extension: torngatd plus its systemd units and its
+# AppArmor profiles. Needs systemd-repart and apparmor_parser (Debian's apparmor package).
 #
 #   sysext/build.sh --torngatd PATH --version V --key KEY --cert CERT [--out DIR]
 #
@@ -40,6 +41,10 @@ SYSEXT_ID=torngat-platform
 SYSEXT_VERSION_ID=$version
 EXTENSION_RELOAD_MANAGER=1
 EOR
+
+# The agent's AppArmor profiles parse and compile as the node's loader compiles them (#144 step 1,
+# S1-9b, owner's decision Q145 a): an extension whose profiles would not load is not built.
+"$here/check-profiles.sh" "$tree/usr/lib/torngat/apparmor.d" >&2
 
 mkdir -p "$out"
 img=$out/torngat-platform_$version.raw

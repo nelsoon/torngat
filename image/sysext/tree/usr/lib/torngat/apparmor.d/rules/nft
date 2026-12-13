@@ -1,0 +1,12 @@
+# torngat-agent-nft (#144 step 1, S1-9b): /usr/sbin/nft -f - (rules on standard input), stacked on
+# torngat-agent, in a namespace the agent entered. Nothing else: no device, no write, no program, no
+# mount, no /run, no /var.
+
+capability net_admin,
+
+# Its only channel to the kernel.
+network netlink raw,
+# Symbolic names.
+/etc/{protocols,services} r,
+/etc/iproute2/** r,
+/usr/share/iproute2/** r,
