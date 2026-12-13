@@ -467,6 +467,18 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        "/v1/platform/settings/nodestreams",
+        Security,
+        settings::get_node_streams,
+    )
+    .add(
+        Put,
+        "/v1/platform/settings/nodestreams",
+        Security,
+        settings::put_node_streams,
+    )
+    .add(
+        Get,
         "/v1/platform/settings/images",
         Security,
         settings::get_images,
