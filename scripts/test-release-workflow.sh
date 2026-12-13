@@ -216,7 +216,7 @@ ATTEST = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
 # The files publish.sh attaches (not the host image while ATTACH_HOST_IMAGE is no), one per line.
 SUBJECTS = "dist/binaries/torngat_*_x86_64-linux-musl\ndist/image/torngat-platform_*.raw\ndist/SHA256SUMS\n"
 IMAGE_TOOLS = ("scripts/release/debian-setup.sh ca-certificates gh mkosi systemd-ukify systemd-repart erofs-utils "
-               "sbsigntool efitools binutils mtools fdisk dosfstools jq openssl cpio zstd kmod")
+               "sbsigntool efitools binutils mtools fdisk dosfstools jq openssl cpio zstd kmod apparmor")
 TOKEN = {"GH_TOKEN": "${{ github.token }}"}
 
 
