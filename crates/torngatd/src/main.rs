@@ -644,31 +644,39 @@ fn node_name(raw: &str) -> Res<Name> {
 
 /// Holds `data`, the node's state directory, for as long as the file returned is open: an
 /// exclusive `flock` on the directory itself, which `run` holds while the daemon runs (released
-/// with the process) and the node halves of the offline commands ([`offline::node_half`]) take
-/// before they read or change anything, `join` before it makes or writes a key (#227); the controller program and the controller halves take the
-/// controller's directory the same way. Refused while another process holds it.
+/// with the process), the node halves of the offline commands ([`offline::node_half`]) take before
+/// they read or change anything, and `join` before it makes or writes a key (#227, through
+/// [`hold`]); the controller program and the controller halves take the controller's directory
+/// the same way. Refused while another process holds it.
 fn hold_state(data: &Path) -> Res<std::fs::File> {
+    hold(data, STOP_FIRST)
+}
+
+/// [`hold_state`], refused with a [`Busy`] that says `busy`.
+fn hold(data: &Path, busy: &'static str) -> Res<std::fs::File> {
     let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
     match dir.try_lock() {
         Ok(()) => Ok(dir),
-        Err(std::fs::TryLockError::WouldBlock) => Err(Box::new(Busy(data.to_path_buf()))),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Box::new(Busy(data.to_path_buf(), busy))),
         Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", data.display()).into()),
     }
 }
 
-/// [`hold_state`] refused: another process holds the state directory `.0`. `torngatd` ends with
-/// [`EXIT_BUSY`] on it.
+/// What [`Busy`] says by default: the daemon or an offline command holds the directory.
+const STOP_FIRST: &str = "torngatd is running on this state directory (stop it first: \
+                          `systemctl stop torngatd torngat-controller`)";
+/// What it says to `join`: most likely another join holds it, which ends by itself.
+const WAIT_FOR_JOIN: &str =
+    "another torngatd join (or torngatd) holds this state directory: wait for it to end";
+
+/// [`hold_state`] refused: another process holds the state directory `.0`; `.1` says what to do.
+/// `torngatd` ends with [`EXIT_BUSY`] on it.
 #[derive(Debug)]
-struct Busy(PathBuf);
+struct Busy(PathBuf, &'static str);
 
 impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}: torngatd is running on this state directory (stop it first: `systemctl stop \
-             torngatd torngat-controller`)",
-            self.0.display()
-        )
+        write!(f, "{}: {}", self.0.display(), self.1)
     }
 }
 
@@ -1153,7 +1161,7 @@ async fn join(
 ) -> Res<()> {
     let name = node_name(&name)?;
     fresh(&data)?;
-    let token = std::fs::read_to_string(&token_file)?;
+    let token = zeroize::Zeroizing::new(std::fs::read_to_string(&token_file)?);
     let join_addr = host_port(&controller, join_port)?;
     let control_addr = host_port(&controller, control_port)?;
     let key_cfg = node_key::choose(tpm, &tpm_device)?;
@@ -1161,7 +1169,7 @@ async fn join(
     // One join at a time on a state directory (#227): held until the join ends, before any key
     // is made, resumed or written, and the check for a node made again under it (another join
     // may have completed since).
-    let _held = hold_state(&data)?;
+    let _held = hold(&data, WAIT_FOR_JOIN)?;
     fresh(&data)?;
     let ident = data.join("identity");
     private_dir(&ident)?;
@@ -3276,7 +3284,7 @@ mod tests {
         for s in [EXIT_BUSY, EXIT_NO_EVIDENCE] {
             assert!(!matches!(s, 0..=2 | 200..), "{s}");
         }
-        let busy = Busy(PathBuf::from("/var/lib/torngat-controller"));
+        let busy = Busy(PathBuf::from("/var/lib/torngat-controller"), STOP_FIRST);
         assert_eq!(exit_status(&busy), EXIT_BUSY);
         assert_eq!(exit_status(&kept::NoEvidence::Copy(5)), EXIT_NO_EVIDENCE);
         let store = kept::NoEvidence::Store(PathBuf::from("store"));

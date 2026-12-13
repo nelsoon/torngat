@@ -517,6 +517,8 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
     }
     crate::data_root(data)?;
     let _held = crate::hold_state(data)?;
+    // Again under it: a join or an init may have set up the node since (#227).
+    crate::fresh_node(data)?;
     let ident = data.join("identity");
     // Made here, kept here: only its record crosses.
     let token = torngat_pki::JoinToken::generate()?;

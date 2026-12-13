@@ -157,7 +157,8 @@ fn a_second_join_on_one_state_directory_is_refused_and_the_first_completes() {
             .unwrap(),
     );
     let end = Instant::now() + Duration::from_secs(30);
-    while arrived.recv_timeout(Duration::from_millis(50)).is_err() {
+    while let Err(e) = arrived.recv_timeout(Duration::from_millis(50)) {
+        assert_eq!(e, mpsc::RecvTimeoutError::Timeout, "the relay ended");
         assert!(
             first.0.try_wait().unwrap().is_none(),
             "the first join ended before it reached the controller"
@@ -175,7 +176,13 @@ fn a_second_join_on_one_state_directory_is_refused_and_the_first_completes() {
         .unwrap();
     let said = String::from_utf8_lossy(&second.stderr);
     assert_eq!(second.status.code(), Some(75), "{said}");
-    assert!(said.contains("torngatd is running"), "{said}");
+    assert!(
+        said.contains(
+            "another torngatd join (or torngatd) holds this state directory: wait for it to end"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("systemctl"), "{said}");
     assert_eq!(files(&b), before, "the second join wrote nothing");
 
     // The first goes on and completes, with the key it saved.
