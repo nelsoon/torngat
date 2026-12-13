@@ -55,27 +55,63 @@ pub(crate) enum Signal {
     Closed,
 }
 
-/// Senders dropped together with the last clone of a [`StateMachine`], after its database
-/// handles, to tell waiters the database lock is free.
+/// Senders dropped together with the last clone of a [`StateMachine`], to tell waiters that it
+/// is gone: a waiter's receiver then completes (with an error).
 #[derive(Default)]
-struct Released(Mutex<Vec<oneshot::Sender<()>>>);
+struct OnDrop(Mutex<Vec<oneshot::Sender<()>>>);
 
-/// The state machine. Cloning shares the database.
+impl OnDrop {
+    fn receiver(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(tx);
+        rx
+    }
+}
+
+/// The database and its signals, shared by every clone of a [`StateMachine`].
 ///
-/// `released` is declared last: fields drop in declaration order, so by the time the last
-/// clone drops it, that clone's database handles are gone.
-#[derive(Clone)]
-pub struct StateMachine {
+/// Fields drop in declaration order, all in the one drop of the last clone: `closing` first, so
+/// its signals fire once nothing holds the database any more and only its close remains (a sync
+/// of its journal, which a slow disk makes long); then the database handles (the close); then
+/// `released`, whose signals fire once the database is closed and its lock free.
+struct Files {
+    closing: OnDrop,
     db: Database,
     data: Keyspace,
     meta: Keyspace,
     snapshot: Keyspace,
+    /// How long the drop takes once the database handles are gone (a slow close), for tests.
+    #[cfg(feature = "test-util")]
+    close_stall: CloseStall,
+    released: OnDrop,
+}
+
+/// The state machine. Cloning shares the database.
+#[derive(Clone)]
+pub struct StateMachine {
+    files: Arc<Files>,
     snapshot_lock: Arc<Mutex<()>>,
     events: broadcast::Sender<Signal>,
     /// Until when `apply` waits before it writes (a stalled disk), for tests.
     #[cfg(feature = "test-util")]
     stall: Arc<Mutex<Option<tokio::time::Instant>>>,
-    released: Arc<Released>,
+}
+
+/// Sleeps for its duration when dropped: a close that takes that long. For tests.
+#[cfg(feature = "test-util")]
+#[derive(Default)]
+struct CloseStall(Mutex<Option<std::time::Duration>>);
+
+#[cfg(feature = "test-util")]
+impl Drop for CloseStall {
+    fn drop(&mut self) {
+        if let Some(d) = *self.0.get_mut().unwrap_or_else(PoisonError::into_inner) {
+            std::thread::sleep(d);
+        }
+    }
 }
 
 impl std::fmt::Debug for StateMachine {
@@ -94,15 +130,20 @@ impl StateMachine {
         let (data, meta, snapshot) = (ks("sm_data")?, ks("sm_meta")?, ks("sm_snapshot")?);
         let (events, _) = broadcast::channel(WATCH_BUFFER);
         Ok(Self {
-            db,
-            data,
-            meta,
-            snapshot,
+            files: Arc::new(Files {
+                closing: OnDrop::default(),
+                db,
+                data,
+                meta,
+                snapshot,
+                #[cfg(feature = "test-util")]
+                close_stall: CloseStall::default(),
+                released: OnDrop::default(),
+            }),
             snapshot_lock: Arc::default(),
             events,
             #[cfg(feature = "test-util")]
             stall: Arc::default(),
-            released: Arc::default(),
         })
     }
 
@@ -112,22 +153,41 @@ impl StateMachine {
         *self.stall.lock().unwrap_or_else(PoisonError::into_inner) = Some(until);
     }
 
+    /// Makes the drop of the last clone take `by` longer once its database handles are gone, as
+    /// a slow close would. For tests.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn stall_close(&self, by: std::time::Duration) {
+        *self
+            .files
+            .close_stall
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(by);
+    }
+
+    /// A receiver that completes once the last clone of this state machine is being dropped:
+    /// nothing holds the database any more, and its close is about to run
+    /// ([`StateMachine::released`] says when it has ended).
+    pub fn closing(&self) -> oneshot::Receiver<()> {
+        self.files.closing.receiver()
+    }
+
     /// A receiver that completes once every clone of this state machine, and every snapshot
     /// view taken from it, is dropped and the database lock is free again.
     pub fn released(&self) -> oneshot::Receiver<()> {
-        let (tx, rx) = oneshot::channel();
-        self.released
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(tx);
-        rx
+        self.files.released.receiver()
+    }
+
+    /// How many clones of this state machine there are, this one included. For tests.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn clones(&self) -> usize {
+        Arc::strong_count(&self.files)
     }
 
     /// Reads a key from local state. Callers needing linearizability must first confirm
     /// leadership through Raft (see [`crate::Store::get`]).
     pub fn get(&self, key: &Key) -> io::Result<Option<Versioned>> {
-        read(&self.db.snapshot(), &self.data, key.as_str())
+        read(&self.files.db.snapshot(), &self.files.data, key.as_str())
     }
 
     /// Lists keys under `prefix` in key order, starting after `start_after`, at most `limit`.
@@ -137,7 +197,7 @@ impl StateMachine {
         start_after: Option<&Key>,
         limit: usize,
     ) -> io::Result<Vec<(Key, Versioned)>> {
-        self.list_in(&self.db.snapshot(), prefix, start_after, limit)
+        self.list_in(&self.files.db.snapshot(), prefix, start_after, limit)
     }
 
     /// Every key under each of `prefixes` (in the order given, each in key order) and the index
@@ -147,7 +207,7 @@ impl StateMachine {
         &self,
         prefixes: &[Prefix],
     ) -> io::Result<(crate::Rows, Option<u64>)> {
-        let view = self.db.snapshot();
+        let view = self.files.db.snapshot();
         let applied = self.applied_in(&view)?;
         let mut out = Vec::new();
         for p in prefixes {
@@ -164,7 +224,7 @@ impl StateMachine {
         start_after: Option<&Key>,
         limit: usize,
     ) -> io::Result<(crate::Rows, Option<u64>)> {
-        let view = self.db.snapshot();
+        let view = self.files.db.snapshot();
         let applied = self.applied_in(&view)?;
         let rows = self.list_in(&view, prefix, start_after, limit)?;
         Ok((rows, applied))
@@ -197,7 +257,7 @@ impl StateMachine {
         if start >= end {
             return Ok(out);
         }
-        for item in view.range(&self.data, start..end) {
+        for item in view.range(&self.files.data, start..end) {
             let (k, v) = item.into_inner().map_err(io::Error::other)?;
             // Cheap byte check first: `p-x` sorts inside the range but is a different segment.
             let under = k.len() == p.len() || k.get(p.len()) == Some(&b'/');
@@ -214,9 +274,9 @@ impl StateMachine {
 
     /// Every key with its value, in key order, from one view of the local state.
     pub fn dump(&self) -> io::Result<Vec<(Key, Versioned)>> {
-        let view = self.db.snapshot();
+        let view = self.files.db.snapshot();
         let mut out = Vec::new();
-        for item in view.iter(&self.data) {
+        for item in view.iter(&self.files.data) {
             let (k, v) = item.into_inner().map_err(io::Error::other)?;
             out.push(decode_entry(&k, &v)?);
         }
@@ -234,27 +294,27 @@ impl StateMachine {
 
     /// `key` and the index of the last entry applied, from one view of the local state.
     pub(crate) fn get_applied(&self, key: &Key) -> io::Result<(Option<Versioned>, Option<u64>)> {
-        let view = self.db.snapshot();
+        let view = self.files.db.snapshot();
         let applied = self.applied_in(&view)?;
-        Ok((read(&view, &self.data, key.as_str())?, applied))
+        Ok((read(&view, &self.files.data, key.as_str())?, applied))
     }
 
     /// The index of the last entry applied in `view` (`None` before the first).
     fn applied_in<R: Readable>(&self, view: &R) -> io::Result<Option<u64>> {
-        let applied: Option<LogIdOf<TypeConfig>> = read(view, &self.meta, LAST_APPLIED_LOG)?;
+        let applied: Option<LogIdOf<TypeConfig>> = read(view, &self.files.meta, LAST_APPLIED_LOG)?;
         Ok(applied.map(|l| l.index()))
     }
 
     fn read_applied<R: Readable>(&self, view: &R) -> io::Result<SnapshotMetaOf<TypeConfig>> {
         Ok(SnapshotMetaOf::<TypeConfig> {
-            last_log_id: read(view, &self.meta, LAST_APPLIED_LOG)?,
-            last_membership: read(view, &self.meta, LAST_MEMBERSHIP)?.unwrap_or_default(),
+            last_log_id: read(view, &self.files.meta, LAST_APPLIED_LOG)?,
+            last_membership: read(view, &self.files.meta, LAST_MEMBERSHIP)?.unwrap_or_default(),
         })
     }
 
     fn encode_data<R: Readable>(&self, view: &R) -> io::Result<Vec<u8>> {
         let mut kvs = BTreeMap::<String, Versioned>::new();
-        for item in view.iter(&self.data) {
+        for item in view.iter(&self.files.data) {
             let (k, v) = item.into_inner().map_err(io::Error::other)?;
             let k = String::from_utf8(k.to_vec())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -272,14 +332,17 @@ impl StateMachine {
             .snapshot_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let current: Option<SnapshotMetaOf<TypeConfig>> =
-            read(&self.db.snapshot(), &self.snapshot, SNAPSHOT_META)?;
+        let current: Option<SnapshotMetaOf<TypeConfig>> = read(
+            &self.files.db.snapshot(),
+            &self.files.snapshot,
+            SNAPSHOT_META,
+        )?;
         if current.is_some_and(|c| c.last_log_id > meta.last_log_id) {
             return Ok(());
         }
-        let mut batch = self.db.batch().durability(Some(PersistMode::SyncAll));
-        batch.insert(&self.snapshot, SNAPSHOT_META, serialize(meta)?);
-        batch.insert(&self.snapshot, SNAPSHOT_DATA, data);
+        let mut batch = self.files.db.batch().durability(Some(PersistMode::SyncAll));
+        batch.insert(&self.files.snapshot, SNAPSHOT_META, serialize(meta)?);
+        batch.insert(&self.files.snapshot, SNAPSHOT_DATA, data);
         batch.commit().map_err(io::Error::other)
     }
 
@@ -325,27 +388,27 @@ impl StateMachine {
             .snapshot_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut batch = self.db.batch().durability(Some(PersistMode::SyncAll));
-        for item in self.data.iter() {
+        let mut batch = self.files.db.batch().durability(Some(PersistMode::SyncAll));
+        for item in self.files.data.iter() {
             let key = item.key().map_err(io::Error::other)?;
             if !std::str::from_utf8(&key).is_ok_and(|k| kvs.contains_key(k)) {
-                batch.remove(&self.data, key);
+                batch.remove(&self.files.data, key);
             }
         }
         for (k, v) in &kvs {
-            batch.insert(&self.data, k.as_str(), serialize(v)?);
+            batch.insert(&self.files.data, k.as_str(), serialize(v)?);
         }
         match &meta.last_log_id {
-            Some(id) => batch.insert(&self.meta, LAST_APPLIED_LOG, serialize(id)?),
-            None => batch.remove(&self.meta, LAST_APPLIED_LOG),
+            Some(id) => batch.insert(&self.files.meta, LAST_APPLIED_LOG, serialize(id)?),
+            None => batch.remove(&self.files.meta, LAST_APPLIED_LOG),
         }
         batch.insert(
-            &self.meta,
+            &self.files.meta,
             LAST_MEMBERSHIP,
             serialize(&meta.last_membership)?,
         );
-        batch.insert(&self.snapshot, SNAPSHOT_META, serialize(meta)?);
-        batch.insert(&self.snapshot, SNAPSHOT_DATA, data);
+        batch.insert(&self.files.snapshot, SNAPSHOT_META, serialize(meta)?);
+        batch.insert(&self.files.snapshot, SNAPSHOT_DATA, data);
         batch.commit().map_err(io::Error::other)?;
         // Watchers cannot be told what changed key by key; make them re-list.
         let _ = self.events.send(Signal::Reset);
@@ -369,7 +432,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     async fn applied_state(
         &mut self,
     ) -> io::Result<(Option<LogIdOf<TypeConfig>>, StoredMembershipOf<TypeConfig>)> {
-        let a = self.read_applied(&self.db.snapshot())?;
+        let a = self.read_applied(&self.files.db.snapshot())?;
         Ok((a.last_log_id, a.last_membership))
     }
 
@@ -458,16 +521,20 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 tokio::time::sleep_until(until).await;
             }
         }
-        let mut batch = self.db.batch().durability(Some(PersistMode::SyncAll));
+        let mut batch = self.files.db.batch().durability(Some(PersistMode::SyncAll));
         for (k, v) in &updates {
             match v {
-                Some(v) => batch.insert(&self.data, k.as_str(), serialize(v)?),
-                None => batch.remove(&self.data, k.as_str()),
+                Some(v) => batch.insert(&self.files.data, k.as_str(), serialize(v)?),
+                None => batch.remove(&self.files.data, k.as_str()),
             }
         }
-        batch.insert(&self.meta, LAST_APPLIED_LOG, serialize(&last_applied)?);
+        batch.insert(
+            &self.files.meta,
+            LAST_APPLIED_LOG,
+            serialize(&last_applied)?,
+        );
         if let Some(m) = &last_membership {
-            batch.insert(&self.meta, LAST_MEMBERSHIP, serialize(m)?);
+            batch.insert(&self.files.meta, LAST_MEMBERSHIP, serialize(m)?);
         }
         TypeConfig::spawn_blocking(move || batch.commit())
             .await?
@@ -489,7 +556,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
 
     async fn get_snapshot_builder(&mut self) -> SnapshotBuilder {
         SnapshotBuilder {
-            view: self.db.snapshot(),
+            view: self.files.db.snapshot(),
             sm: self.clone(),
         }
     }
@@ -507,14 +574,14 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> io::Result<Option<SnapshotOf<TypeConfig, Self::SnapshotData>>> {
-        let view = self.db.snapshot();
+        let view = self.files.db.snapshot();
         let Some(meta) =
-            read::<SnapshotMetaOf<TypeConfig>, _>(&view, &self.snapshot, SNAPSHOT_META)?
+            read::<SnapshotMetaOf<TypeConfig>, _>(&view, &self.files.snapshot, SNAPSHOT_META)?
         else {
             return Ok(None);
         };
         let data = view
-            .get(&self.snapshot, SNAPSHOT_DATA)
+            .get(&self.files.snapshot, SNAPSHOT_DATA)
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "snapshot data missing"))?;
         // A stored snapshot this release cannot send (made before snapshot format versions, or by
@@ -609,13 +676,13 @@ mod tests {
     use super::*;
 
     fn put_stored_snapshot(sm: &StateMachine, data: &[u8]) {
-        let mut batch = sm.db.batch().durability(Some(PersistMode::SyncAll));
+        let mut batch = sm.files.db.batch().durability(Some(PersistMode::SyncAll));
         batch.insert(
-            &sm.snapshot,
+            &sm.files.snapshot,
             SNAPSHOT_META,
             serialize(&SnapshotMetaOf::<TypeConfig>::default()).unwrap(),
         );
-        batch.insert(&sm.snapshot, SNAPSHOT_DATA, data);
+        batch.insert(&sm.files.snapshot, SNAPSHOT_DATA, data);
         batch.commit().unwrap();
     }
 
@@ -655,7 +722,10 @@ mod tests {
         let r = sm
             .install_snapshot(&meta_at(index), Cursor::new(snapshot::encode(kvs).unwrap()))
             .await;
-        let applied = sm.read_applied(&sm.db.snapshot()).unwrap().last_log_id;
+        let applied = sm
+            .read_applied(&sm.files.db.snapshot())
+            .unwrap()
+            .last_log_id;
         (r, sm.dump().unwrap().is_empty() && applied.is_none())
     }
 

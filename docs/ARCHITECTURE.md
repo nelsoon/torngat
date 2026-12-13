@@ -123,14 +123,26 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   restart waits for a later pass.
 - `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
   join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
-  then the store, within `STOP_LIMIT` or until a second signal; then it exits without dropping
-  its runtime (`exit_now`), so the agent's tasks and the tools they run are left to systemd as
-  before. A call that meets the stopping store answers `UNAVAILABLE` (`StoreError::Closed`:
-  Raft's "stopped" after `Store::shutdown` was called; Raft stopping by itself stays an internal
-  error). The agent role exits at once on a stop signal. Raft stopping by itself on a controller
-  (a storage error, a snapshot the store refuses) also stops `torngatd run`, through the same stop
-  order, with status 1 (`Store::fatal`), so that systemd starts it again; until then the store
-  answers nothing, local reads included.
+  then the store, within `STOP_LIMIT` (90 s) or until a second signal; then it exits without
+  dropping its runtime (`exit_now`), so the agent's tasks and the tools they run are left to
+  systemd as before. A call that meets the stopping store answers `UNAVAILABLE`
+  (`StoreError::Closed`: Raft's "stopped" after `Store::shutdown` was called; Raft stopping by
+  itself stays an internal error). The agent role exits at once on a stop signal. Raft stopping by
+  itself on a controller (a storage error, a snapshot the store refuses) also stops `torngatd run`,
+  through the same stop order, with status 1 (`Store::fatal`), so that systemd starts it again;
+  until then the store answers nothing, local reads included.
+- `Store::shutdown` stops Raft, then waits in two steps, each with its own error: up to
+  `RELEASE_TIMEOUT` (30 s) until nothing holds the log and the database ("still in use": a holder
+  that did not end, a fault or a disk that stalls its writes), then up to `CLOSE_TIMEOUT` (30 s)
+  for their close, the last handle's sync of pending writes ("did not finish closing": a slow or
+  stalled disk). The store's own handle is dropped on a blocking thread, so the close is timed
+  even when that handle is the last. Raft's stop itself is not bounded: a disk frozen in the
+  middle of one of Raft's storage calls holds it (#160), and the log's close may run at its end
+  (when Raft's task holds the last handle), before the close wait; in `torngatd run`,
+  `STOP_LIMIT` bounds the stop as a whole. A close past `CLOSE_TIMEOUT` goes on on its thread:
+  `torngatd restore` and `recover-store`, which drop their runtime as they end, end only once it
+  has finished (never, on a disk that does not answer); `torngatd run` ends without waiting
+  (`exit_now`).
 - Store calls are bounded (`crates/store`): a read waits at most `READ_TIMEOUT` (5 s) for the
   leader's read index and its own replica's apply, a write at most `WRITE_TIMEOUT` (10 s) to be
   committed and applied; past that, or without a quorum, they answer `StoreError::Unavailable`
