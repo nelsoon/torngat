@@ -1187,11 +1187,24 @@ impl Three {
     /// The cluster, with a fake node per controller ([`consoles`]), and a `Current` with the
     /// bounds `bounds` that the test records; instance `vm-1` placed on a node.
     async fn with_consoles(bounds: (Duration, Duration)) -> (Self, Nodes) {
+        Self::with_consoles_closing(bounds, None).await
+    }
+
+    /// As [`Self::with_consoles`], with the time a session's close frame may take set to
+    /// `close_within` if given.
+    async fn with_consoles_closing(
+        bounds: (Duration, Duration),
+        close_within: Option<Duration>,
+    ) -> (Self, Nodes) {
         let nodes: Nodes = (1..=3).map(|id| (id, Default::default())).collect();
         let dir = TempDir::new().unwrap();
+        let of = consoles(&nodes);
+        let consoles = move |id| match close_within {
+            Some(d) => of(id).with_close_within(d),
+            None => of(id),
+        };
         let cluster =
-            testing::Three::form_with(dir.path(), Listener::Network, consoles(&nodes), bounds)
-                .await;
+            testing::Three::form_with(dir.path(), Listener::Network, consoles, bounds).await;
         let three = Self { cluster, _dir: dir };
         three.instance().await;
         (three, nodes)
@@ -1435,6 +1448,85 @@ async fn a_console_on_a_cut_off_leader_ends_within_its_grace() {
     three.shutdown().await;
 }
 
+/// A client that does not read does not hold the end of a session: the node's side is released
+/// first, and the close frame gets its bound (1 s in production, 5 s here) and is then given up.
+/// The guest fills what the socket can hold, the leader is cut off, and the client reads nothing
+/// until well after the bound: what it then reads ends by EOF or an error, soon, without a close
+/// frame (a close frame with no bound would still be waiting, and be delivered, once the client
+/// reads).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_does_not_read_does_not_hold_the_end_of_a_session() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    // Longer than in production (1 s), so that the gap to the release is wide.
+    const CLOSE_WITHIN: Duration = Duration::from_secs(5);
+    let grace = Duration::from_secs(1);
+    let (three, nodes) =
+        Three::with_consoles_closing((Duration::from_millis(300), grace), Some(CLOSE_WITHIN)).await;
+    let leader = three.leader_id().await;
+    let current = three.current(leader).clone();
+    let confirming = tokio::spawn(async move {
+        loop {
+            current.record(std::time::Instant::now(), &Ok(()));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let mut ws = three.session(three.api(leader), CONSOLE).await.unwrap();
+    let (typed, guest) = nodes[&leader].last();
+    // The guest writes until a send is blocked for 2 s: the socket's buffers and the channel are
+    // full and the relay is stuck in its send to the client.
+    let mut sent = 0;
+    loop {
+        match guest
+            .send_timeout(vec![b'x'; 64 * 1024], Duration::from_secs(2))
+            .await
+        {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) => break,
+            Err(e) => panic!("{e}"),
+        }
+        sent += 1;
+        assert!(sent < 1_000, "the buffers never filled");
+    }
+    confirming.abort();
+    three.store(leader).raft().runtime_config().elect(false);
+    three.net.isolate(leader);
+    let cut = Instant::now();
+    // The node's side is released first, within the grace and one look, whatever the client does.
+    released((typed, guest)).await;
+    // The close bound is 5 s here, so a release after the close would be far over this bound.
+    let bound = grace + torngat_apiserver::LEADS_EVERY + Duration::from_secs(1);
+    assert!(cut.elapsed() < bound, "{:?}", cut.elapsed());
+    // Past the close bound with margin; the client has read nothing.
+    tokio::time::sleep(CLOSE_WITHIN + Duration::from_secs(1)).await;
+    let (mut closed, mut ended) = (false, false);
+    let reading = Instant::now();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+            Err(_) => break,
+            Ok(None | Some(Err(_))) => {
+                ended = true;
+                break;
+            }
+            Ok(Some(Ok(m))) => closed |= matches!(m, Message::Close(_)),
+        }
+    }
+    assert!(
+        ended,
+        "the session never ended: the client read to its timeout"
+    );
+    assert!(
+        reading.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        reading.elapsed()
+    );
+    assert!(
+        !closed,
+        "the close frame was still sent to a client that did not read"
+    );
+    three.shutdown().await;
+}
+
 /// PR 8b, case 23: just after a leader change the node is not served by the new leader yet: a
 /// session asked there is `503`, nothing opened; once the node is served, it opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1472,7 +1564,16 @@ async fn a_console_opened_as_the_lead_comes_back_is_not_closed_at_once() {
     let current = three.current(leader).clone();
     // What it recorded while it did not lead: a confirmation grown old, then a definite "not the
     // leader". Its replica leads now; no confirmation has run since.
-    let old = std::time::Instant::now() - 3 * grace;
+    let up = std::time::Instant::now();
+    let old = match up.checked_sub(3 * grace) {
+        Some(old) => old,
+        // A clock started less than that ago (a machine just booted): wait until there is such
+        // an instant.
+        None => {
+            tokio::time::sleep(3 * grace).await;
+            up
+        }
+    };
     current.record(old, &Ok(()));
     current.record(
         std::time::Instant::now(),
