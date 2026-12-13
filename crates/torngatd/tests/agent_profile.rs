@@ -728,10 +728,6 @@ fn every_program_the_agent_runs_has_an_exec_rule() {
     }
     // The TPM helper is the agent's own program, started through /proc/self/exe.
     programs.insert("/usr/bin/torngatd".to_owned());
-    assert!(
-        programs.contains("/usr/sbin/ip"),
-        "the scan missed /usr/sbin/ip: {programs:?}"
-    );
     // No rule names a link: it would never apply.
     for (link, _) in RESOLVED {
         for (name, text) in rule_files() {
@@ -743,6 +739,7 @@ fn every_program_the_agent_runs_has_an_exec_rule() {
     for must in [
         "/usr/sbin/lvm",
         "/usr/sbin/cryptsetup",
+        "/usr/sbin/ip",
         "/usr/sbin/nft",
         "/usr/sbin/smartctl",
     ] {
