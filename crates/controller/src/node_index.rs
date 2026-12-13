@@ -1276,7 +1276,8 @@ const FEED_CHANGES: usize = 65_536;
 /// Most bytes of values (and keys) that queue may hold.
 const FEED_BYTES: usize = 256 << 20;
 
-/// The timing of leadership confirmations: the constants above, or a test's.
+/// The timing of leadership confirmations, and how long a heartbeat waits for the index: the
+/// constants above, or a test's.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Timing {
     pub every: Duration,
@@ -1284,6 +1285,7 @@ pub(crate) struct Timing {
     pub apply: Duration,
     pub confirmed_for: Duration,
     pub grace: Duration,
+    pub heartbeat: Duration,
 }
 
 impl Default for Timing {
@@ -1294,6 +1296,7 @@ impl Default for Timing {
             apply: CONFIRM_APPLY,
             confirmed_for: CONFIRMED_FOR,
             grace: CONFIRM_GRACE,
+            heartbeat: HEARTBEAT_SYNC,
         }
     }
 }
@@ -1715,7 +1718,7 @@ impl NodeIndex {
         node: &Name,
         cert: &[u8],
     ) -> Option<Result<(), tonic::Status>> {
-        if !tokio::time::timeout(HEARTBEAT_SYNC, self.sync())
+        if !tokio::time::timeout(self.shared.timing.heartbeat, self.sync())
             .await
             .unwrap_or(false)
         {
