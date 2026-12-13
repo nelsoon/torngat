@@ -686,3 +686,36 @@ async fn a_join_cut_by_a_leader_change_spends_nothing() {
     assert!(j.identity_revision("n1").await.is_some());
     j.shutdown().await;
 }
+/// One write per join (#258), for `FinishTpmJoin`: a watch on the tokens and the identities sees
+/// the token's delete and the identity's put as one group of changes, at one revision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tpm_join_spends_its_token_and_enrolls_the_node_in_one_write() {
+    use torngat_controller::keys;
+    let _one = TPM.lock().await;
+    let Some(tcti) = tpm_env::tcti_or_skip() else {
+        return;
+    };
+    let (key, _blob) = TpmKey::create(&tcti).unwrap();
+    let key = NodeKey::Tpm(key);
+    let e = env(anchors(), true).await;
+    set_boot_policy(&e.store, &not_required()).await;
+    let text = e.token(None, HOUR, None).await;
+    let mut watch = e.store.watch_any(vec![
+        keys::join_tokens().unwrap(),
+        keys::node_identities().unwrap(),
+    ]);
+    join(&e.join, &text, &n("n2"), &key, false).await.unwrap();
+    let group = tokio::time::timeout(std::time::Duration::from_secs(10), watch.next_group())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(group.len(), 2, "{group:?}");
+    let (token, _) = torngat_pki::JoinToken::parse(&text).unwrap();
+    let tkey = keys::join_token(token.id()).unwrap();
+    let ikey = keys::node_identity(&n("n2")).unwrap();
+    let delete = group.iter().find(|ev| ev.key == tkey).unwrap();
+    let put = group.iter().find(|ev| ev.key == ikey).unwrap();
+    assert!(delete.value.is_none() && put.value.is_some(), "{group:?}");
+    assert_eq!(delete.revision, put.revision, "one revision");
+    e.store.shutdown().await.unwrap();
+}

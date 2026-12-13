@@ -26,6 +26,19 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A join is recorded whole or not at all (breaking)
+
+- Update every controller before the next join: a controller of an earlier release stops following the
+  cluster at the first join made on this one.
+- A join now uses its token and records the node in one step. A join cut by a controller stop, a change of
+  leader or a lost connection either enrolled the node and used the token, or did neither: the token still
+  works. A token is no longer used up by a join that did not enroll its node.
+- When the controller cannot tell which happened, `torngatd join` says "the join was not confirmed: run
+  `torngatd join` again; the same token works if the node was not enrolled" (`UNAVAILABLE`). Within the hour, run
+  `torngatd join` again on the node with the same token ([troubleshooting](troubleshooting.md)).
+- The message "join interrupted after the join token was used; the node may not be enrolled"
+  (`FAILED_PRECONDITION`) is gone, and so is the advice to make a new join token after it.
+
 ## The node daemon runs under AppArmor profiles (breaking)
 
 - The platform extension now ships AppArmor profiles for the node daemon and the programs it runs, and the image

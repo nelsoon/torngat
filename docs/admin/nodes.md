@@ -996,8 +996,10 @@ is down; only changes (new instances, keys, disks) wait for it.
   repeated after it was made answers `ALREADY_EXISTS`).
 - If the store stops by a fault (a disk error, data it refuses), `torngatd` stops too, with the error
   `store stopped by a fault: ...` in its log and exit status 1, and systemd starts it again. Instances keep running.
-- If a node's join is interrupted by a controller stop after its join token was used, `torngatd join` says so: the
-  node may not be enrolled. Run `torngatd join` again on it; if the token is refused, make a new join token.
+- If a node's join is cut by a controller stop or a change of leader while it is being recorded, `torngatd join`
+  says "the join was not confirmed: run `torngatd join` again; the same token works if the node was not enrolled".
+  Within the hour, run `torngatd join` again on the node with the same token: the join was recorded whole or not
+  at all, and the command finishes it either way.
 - A node cut off from the controller is usually back within two minutes of the network coming back: its connection
   survives a cut of up to about a quarter of an hour and recovers on its own. If the connection was lost meanwhile (a
   longer cut, or the controller restarted), the node's next attempt comes within 20 seconds of the network coming back.

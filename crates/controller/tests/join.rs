@@ -4,6 +4,9 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use common::{Env, env, n, set_policy};
 use torngat_agent::inventory::DiskProtection;
 use torngat_agent::join::{Enrolled, JoinError};
@@ -509,5 +512,181 @@ async fn only_the_tpm_join_answer_may_exceed_16_kib() {
         .unwrap_err();
     assert_eq!(s.code(), tonic::Code::PermissionDenied, "{s}");
     assert!(s.message().contains("unknown or expired challenge"), "{s}");
+    e.store.shutdown().await.unwrap();
+}
+/// What a join whose write was not confirmed answers (`UNAVAILABLE`).
+const NOT_CONFIRMED: &str = "the join was not confirmed: run `torngatd join` again; the same token \
+                             works if the node was not enrolled";
+
+/// The store key of the token `text`.
+fn token_key(text: &str) -> torngat_store::Key {
+    let (t, _) = JoinToken::parse(text).unwrap();
+    keys::join_token(t.id()).unwrap()
+}
+
+/// `Join` as a node sends it, with the key `key_pem` and the token `text`, through a client of
+/// this test (no deadline of its own): the controller's answer as it is.
+async fn raw_join(
+    e: &Env,
+    text: &str,
+    node: &str,
+    key_pem: &str,
+) -> Result<torngat_proto::v1::JoinResponse, tonic::Status> {
+    let (t, _) = JoinToken::parse(text).unwrap();
+    let csr = NodeKey::File(key_pem.as_bytes().to_vec()).csr().unwrap();
+    common::join_client(
+        &e.join,
+        e.ca.cert_pem().as_bytes(),
+        std::net::Ipv4Addr::LOCALHOST,
+    )
+    .await
+    .join(JoinRequest {
+        api_version: API_VERSION.into(),
+        token_id: t.id().into(),
+        token_secret: t.secret().to_vec(),
+        node_name: node.into(),
+        csr_der: csr,
+    })
+    .await
+    .map(tonic::Response::into_inner)
+}
+
+/// Whether the token `text` is there and whether `node` is enrolled, read once the store answers
+/// reads again.
+async fn token_and_identity(e: &Env, text: &str, node: &str) -> (bool, bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let token = e.store.get(&token_key(text)).await;
+        let ident = e.store.get(&keys::node_identity(&n(node)).unwrap()).await;
+        match (token, ident) {
+            (Ok(t), Ok(i)) => return (t.is_some(), i.is_some()),
+            (t, i) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the store never answered: {t:?} {i:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+/// One write per join (#258): a watch on the tokens and the identities sees the token's delete and
+/// the identity's put as one group of changes, at one revision, and the store is asked for one
+/// write. Two writes at two revisions, as before, let a cut between them (a stop, a leader change)
+/// spend the token without enrolling the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_spends_its_token_and_enrolls_the_node_in_one_write() {
+    // No passes: nothing else writes while the writes are counted.
+    let e = common::env_with(Vec::new(), false, false).await;
+    let text = e.token(None, DAY, None).await;
+    let mut watch = e.store.watch_any(vec![
+        keys::join_tokens().unwrap(),
+        keys::node_identities().unwrap(),
+    ]);
+    let (_, before) = e.store.op_counts();
+    join(&e.join, &text, &n("n2")).await.unwrap();
+    let (_, after) = e.store.op_counts();
+    assert_eq!(after - before, 1, "one write");
+    let group = tokio::time::timeout(Duration::from_secs(10), watch.next_group())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(group.len(), 2, "{group:?}");
+    let ikey = keys::node_identity(&n("n2")).unwrap();
+    let delete = group.iter().find(|ev| ev.key == token_key(&text)).unwrap();
+    let put = group.iter().find(|ev| ev.key == ikey).unwrap();
+    assert!(delete.value.is_none() && put.value.is_some(), "{group:?}");
+    assert_eq!(delete.revision, put.revision, "one revision");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A join whose write gets no answer in time (the leader's disk stalls: the entry commits but is
+/// not applied within the store's bound) is answered `UNAVAILABLE`, saying to join again with the
+/// same token, and naming no token. Once the disk is back, the token is there exactly when the
+/// node is not enrolled; joining again with the same key and token succeeds either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_not_confirmed_says_to_join_again_with_the_same_token() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    let text = e.token(None, DAY, None).await;
+    let key = fresh_key();
+    let back = tokio::time::Instant::now() + torngat_store::WRITE_TIMEOUT + Duration::from_secs(2);
+    e.store.stall_apply_until(back).unwrap();
+    let s = raw_join(&e, &text, "n2", &key).await.unwrap_err();
+    assert_eq!(s.code(), tonic::Code::Unavailable, "{s:?}");
+    assert_eq!(s.message(), NOT_CONFIRMED);
+    tokio::time::sleep_until(back).await;
+    let (token, enrolled) = token_and_identity(&e, &text, "n2").await;
+    assert_ne!(token, enrolled, "token {token}, enrolled {enrolled}");
+    join_with(&e.join, &text, &n("n2"), &key, true)
+        .await
+        .unwrap();
+    assert!(!e.token_exists(&text).await);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A node that drops its call while the join's write waits on a stalled disk: once the disk is
+/// back, the token is there exactly when the node is not enrolled, and joining again with the
+/// same key and token succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_dropped_during_its_write_leaves_the_token_or_the_node() {
+    let e = Arc::new(common::env_with(Vec::new(), false, false).await);
+    let text = e.token(None, DAY, None).await;
+    let key = fresh_key();
+    let back = tokio::time::Instant::now() + Duration::from_secs(4);
+    e.store.stall_apply_until(back).unwrap();
+    let (_, before) = e.store.op_counts();
+    let call = tokio::spawn({
+        let (e, text, key) = (e.clone(), text.clone(), key.clone());
+        async move { raw_join(&e, &text, "n2", &key).await }
+    });
+    // Dropped once the write is asked of the store.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while e.store.op_counts().1 == before {
+        assert!(tokio::time::Instant::now() < deadline, "no write asked");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    tokio::time::sleep_until(back).await;
+    let (token, enrolled) = token_and_identity(&e, &text, "n2").await;
+    assert_ne!(token, enrolled, "token {token}, enrolled {enrolled}");
+    join_with(&e.join, &text, &n("n2"), &key, true)
+        .await
+        .unwrap();
+    e.store.shutdown().await.unwrap();
+}
+
+/// Six tokens race for one name: one node is enrolled, and every losing token is still at the
+/// revision it was written at (never deleted and put back).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losing_tokens_keep_their_first_revision() {
+    let e = env(Vec::new(), false).await;
+    let mut texts = Vec::new();
+    for _ in 0..6 {
+        let t = e.token(None, DAY, None).await;
+        let revision = e.store.get(&token_key(&t)).await.unwrap().unwrap().revision;
+        texts.push((t, revision));
+    }
+    let mut tasks = Vec::new();
+    for (t, _) in &texts {
+        let (addr, t) = (e.join.clone(), t.clone());
+        tasks.push(tokio::spawn(async move {
+            join(&addr, &t, &n("same")).await.is_ok()
+        }));
+    }
+    let mut ok = 0;
+    for t in tasks {
+        ok += usize::from(t.await.unwrap());
+    }
+    assert_eq!(ok, 1);
+    let mut kept = 0;
+    for (t, revision) in &texts {
+        if let Some(v) = e.store.get(&token_key(t)).await.unwrap() {
+            assert_eq!(v.revision, *revision, "a losing token was written again");
+            kept += 1;
+        }
+    }
+    assert_eq!(kept, texts.len() - 1);
     e.store.shutdown().await.unwrap();
 }

@@ -824,8 +824,9 @@ impl Store {
     /// changes.
     ///
     /// **No gate of its own:** a release before this one cannot read the entry (a follower that
-    /// cannot stops following at it), so a caller uses it only where every member reads it (the
-    /// cluster level, decided by the caller). A test pins the files that call it.
+    /// cannot stops following at it). Its callers use it with no gate either: every member runs
+    /// a release that reads the entry (alpha: all are updated together). A test pins the files
+    /// that call it.
     pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
         txn.check()?;
         self.write(Command::Transaction(txn)).await
