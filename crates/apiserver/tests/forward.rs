@@ -1497,3 +1497,103 @@ async fn a_console_opened_as_the_lead_comes_back_is_not_closed_at_once() {
     );
     three.shutdown().await;
 }
+/// The head of the answer on `c`, read as far as its blank line.
+async fn read_head(c: &mut (impl AsyncReadExt + Unpin)) -> String {
+    let mut got = Vec::new();
+    let mut b = [0u8; 1024];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = c.read(&mut b).await.unwrap();
+            assert!(n > 0, "closed before an answer: {got:?}");
+            got.extend_from_slice(&b[..n]);
+        }
+    })
+    .await
+    .unwrap();
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+/// The head of a request with a body of 1 GiB announced, to a follower that sends the
+/// administrator on to the leader.
+fn big_head() -> String {
+    format!(
+        "PUT /v1/platform/images/i/upload/parts/1 HTTP/1.1\r\nHost: api\r\n\
+         Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+        1u64 << 30
+    )
+}
+
+/// The body of a request sent on to the leader is read and dropped after the answer, within
+/// bounds (`auth::drain`): a body that stops is let go after `DRAIN_IDLE`, and the connection
+/// ends then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_that_stops_is_dropped_after_the_idle_bound() {
+    use torngat_apiserver::auth::{DRAIN_IDLE, DRAIN_TIME};
+    let three = Three::form(Listener::Network).await;
+    let leader = three.leader_id().await;
+    let follower = three.others(leader)[0];
+    three.current(follower).catch_up().await.unwrap();
+
+    let mut c = three.connect(three.api(follower), admin()).await;
+    c.write_all(big_head().as_bytes()).await.unwrap();
+    c.write_all(&[7u8; 1024]).await.unwrap();
+    let sent = Instant::now();
+    let head = read_head(&mut c).await;
+    assert!(head.starts_with("HTTP/1.1 307"), "{head}");
+    // The connection ends once the drain has waited `DRAIN_IDLE` in vain, and well before
+    // `DRAIN_TIME`.
+    let mut b = [0u8; 64];
+    let end = tokio::time::timeout(DRAIN_TIME / 2, async {
+        loop {
+            match c.read(&mut b).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(end.is_ok(), "the connection stays open past DRAIN_TIME / 2");
+    let waited = sent.elapsed();
+    assert!(
+        waited >= DRAIN_IDLE - Duration::from_millis(500) && waited < DRAIN_IDLE * 3,
+        "{waited:?}"
+    );
+    three.shutdown().await;
+}
+
+/// A body that keeps coming is read up to `DRAIN_MAX` and no further: the sender is cut off
+/// soon after that many bytes, not allowed to send the whole 1 GiB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_that_keeps_coming_is_dropped_after_the_byte_bound() {
+    use torngat_apiserver::auth::DRAIN_MAX;
+    let three = Three::form(Listener::Network).await;
+    let leader = three.leader_id().await;
+    let follower = three.others(leader)[0];
+    three.current(follower).catch_up().await.unwrap();
+
+    let c = three.connect(three.api(follower), admin()).await;
+    let (mut rd, mut wr) = tokio::io::split(c);
+    wr.write_all(big_head().as_bytes()).await.unwrap();
+    let reader = tokio::spawn(async move { read_head(&mut rd).await });
+    let chunk = vec![7u8; 1 << 20];
+    let mut sent: u64 = 0;
+    // Sending ends in an error once the server has closed the connection; give up at twice the
+    // bound plus the room the sockets' buffers hold.
+    let cap = DRAIN_MAX * 2 + (64 << 20);
+    let cut = tokio::time::timeout(Duration::from_secs(120), async {
+        while sent < cap {
+            if wr.write_all(&chunk).await.is_err() {
+                return true;
+            }
+            sent += chunk.len() as u64;
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(cut, "the server read {sent} bytes and went on");
+    assert!(sent >= DRAIN_MAX / 2, "cut off at {sent}: too soon");
+    let head = reader.await.unwrap();
+    assert!(head.starts_with("HTTP/1.1 307"), "{head}");
+    three.shutdown().await;
+}

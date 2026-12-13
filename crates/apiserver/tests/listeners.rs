@@ -388,6 +388,26 @@ async fn the_body_of_a_request_is_not_read_before_it_is_authenticated() {
     s.store.shutdown().await.unwrap();
 }
 
+/// A refused caller's body is not drained (only the administrator's, sent on, is: `auth::drain`):
+/// the connection ends at once, with the body still coming, long before the drain's idle bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_caller_with_a_body_in_flight_is_closed_at_once() {
+    use torngat_apiserver::auth::DRAIN_IDLE;
+    for (listener, key) in [(Listener::Network, other()), (Listener::Loopback, None)] {
+        let s = server(listener).await;
+        let mut c = s.connect(key).await;
+        let head = "PUT /v1/platform/images/i/upload/parts/1 HTTP/1.1\r\nHost: api\r\n\
+                    Content-Length: 1073741824\r\n\r\n";
+        c.write_all(head.as_bytes()).await.unwrap();
+        c.write_all(&[7u8; 1024]).await.unwrap();
+        let t = Instant::now();
+        assert_eq!(read_answer(&mut c).await, "HTTP/1.1 401 Unauthorized");
+        assert!(ended(&mut c).await, "the refused connection stays open");
+        assert!(t.elapsed() < DRAIN_IDLE / 2, "{:?}", t.elapsed());
+        s.store.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_head_is_bounded_in_size() {
     let s = server(Listener::Network).await;
