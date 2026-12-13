@@ -237,6 +237,42 @@ async fn a_close_past_its_limit_says_the_close_did_not_finish() {
     s.shutdown().await.unwrap();
 }
 
+/// The close is timed also when the store's own handle is the last one, so that it runs at
+/// `shutdown`'s own drop of it: a close past its limit is reported, not waited out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_at_the_stores_own_last_handle_is_timed_too() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1)
+        .await
+        .with_release_timeout(Duration::from_secs(5))
+        .with_close_timeout(Duration::from_secs(1));
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let stall = Duration::from_secs(8);
+    s.stall_close(stall).unwrap();
+    // Raft stopped first, until its tasks have let go of the database: the store's own handle is
+    // then the last one.
+    s.stop_raft_as_shutdown_does().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while s.database_handles().unwrap() > 1 {
+        assert!(Instant::now() < deadline, "Raft still holds the database");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started = Instant::now();
+    let e = s.shutdown().await.unwrap_err();
+    assert!(e.to_string().contains("did not finish closing"), "{e}");
+    assert!(started.elapsed() < stall, "{:?}", started.elapsed());
+    s.clone()
+        .with_close_timeout(Duration::from_secs(30))
+        .shutdown()
+        .await
+        .unwrap();
+    net.unregister(1);
+    let s = open(&net, dir.path(), 1).await;
+    s.shutdown().await.unwrap();
+}
+
 /// A handle still held past the wait (a real leak) is reported as such; once it is dropped, a
 /// second `shutdown` finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

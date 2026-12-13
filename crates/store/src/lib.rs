@@ -433,6 +433,14 @@ impl Store {
         self
     }
 
+    /// How many handles on this replica's database there are, the store's own included (Raft's,
+    /// reads in flight, [`Store::hold_database`]'s). For tests.
+    #[cfg(feature = "test-util")]
+    pub fn database_handles(&self) -> Result<usize, StoreError> {
+        // Less the one `sm` makes to count them.
+        Ok(self.sm()?.clones() - 1)
+    }
+
     /// A handle on this replica's database, as a read in flight holds one: [`Store::shutdown`]
     /// waits until it is dropped. For tests.
     #[cfg(feature = "test-util")]
