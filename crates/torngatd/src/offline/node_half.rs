@@ -690,6 +690,8 @@ pub(crate) fn restore(
                 let cfg = node_key::for_controller(required, &a.tpm_device)?;
                 crate::data_root(data)?;
                 held = Some(crate::hold_state(data)?);
+                // Again under it, as `init` does (#227).
+                crate::fresh_node(data)?;
                 let (key, spki) = make_key(&ident, &cfg)?;
                 half.send(&ToHalf::Key(Box::new(key)))?;
                 made = Some((cfg, spki));

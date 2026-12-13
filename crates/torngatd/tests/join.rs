@@ -183,10 +183,13 @@ fn a_second_join_on_one_state_directory_is_refused_and_the_first_completes() {
         "{said}"
     );
     assert!(!said.contains("systemctl"), "{said}");
-    assert_eq!(files(&b), before, "the second join wrote nothing");
+    // The first is let go at once: the agent gives its TLS handshake 10 s (`TIMEOUT` in `crates/agent/src/join.rs`), and
+    // the relay holds it. The directory is read once more first: the first join writes there next.
+    let after = files(&b);
+    go.send(()).unwrap();
+    assert_eq!(after, before, "the second join wrote nothing");
 
     // The first goes on and completes, with the key it saved.
-    go.send(()).unwrap();
     let end = Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(s) = first.0.try_wait().unwrap() {

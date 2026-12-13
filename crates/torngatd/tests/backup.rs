@@ -302,7 +302,7 @@ fn backup_and_restore() {
     refused(
         torngatd(&["new-recovery-code"], &a, ""),
         "torngatd is running on this state directory (stop it first: `systemctl stop torngatd \
-         torngat-controller`)",
+         torngat-controller`), or a torngatd join is (wait for it to end)",
     );
     drop(r);
 

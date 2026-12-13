@@ -662,9 +662,10 @@ fn hold(data: &Path, busy: &'static str) -> Res<std::fs::File> {
     }
 }
 
-/// What [`Busy`] says by default: the daemon or an offline command holds the directory.
+/// What [`Busy`] says by default: the daemon, an offline command or a join holds the directory.
 const STOP_FIRST: &str = "torngatd is running on this state directory (stop it first: \
-                          `systemctl stop torngatd torngat-controller`)";
+                          `systemctl stop torngatd torngat-controller`), or a torngatd join \
+                          is (wait for it to end)";
 /// What it says to `join`: most likely another join holds it, which ends by itself.
 const WAIT_FOR_JOIN: &str =
     "another torngatd join (or torngatd) holds this state directory: wait for it to end";
@@ -923,8 +924,9 @@ const CONTROLLER_STATE: [&str; 3] = ["pki", "store", "keys"];
 /// nor 1 or 2 (any failure, a bad command line).
 pub(crate) const EXIT_RECOVERY_CUT_SHORT: u8 = 78;
 /// The exit status of `torngatd` refused because another process holds the state directory it
-/// holds itself ([`Busy`], from [`hold_state`]): every command that takes it, `run`, the
-/// controller program and the offline commands' halves included (owner's decision Q62 a). An
+/// holds itself ([`Busy`], from [`hold_state`] and [`hold`]): every command that takes it, `run`,
+/// `join`, the controller program and the offline commands' halves included (owner's decision
+/// Q62 a). An
 /// offline command whose controller half ends so still ends with 1: the node half reports the
 /// half's end as an error of its own. The agent reads it from the wipe's unit (or its child) and
 /// reports the membership `clearing` with the reason `busy` (RR-2, #240, owner's decision Q50 a).
