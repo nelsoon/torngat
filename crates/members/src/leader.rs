@@ -432,8 +432,9 @@ impl Current {
     /// that it does not lead, and either a confirmation started at or after `since` was recorded,
     /// or `since` is older than the grace. So what was recorded before `since` (a loss, or a
     /// confirmation grown old, as just after this controller takes the lead back) is not taken
-    /// for a loss until a confirmation since then had the time to come: the lead is lost at most
-    /// the grace after the later of `since` and the last confirmation. One never confirmed
+    /// for a loss until a confirmation since then had the time to come; and a loss recorded after
+    /// `since`, with no confirmation since `since` either, is deferred the same way. The lead is
+    /// lost at most the grace after the later of `since` and the last confirmation. One never confirmed
     /// (nothing records its confirmations yet, as at its start or in tests) has not lost it:
     /// whoever asks also looks at [`Leader::leading`].
     pub fn lost_since(&self, since: Instant) -> bool {

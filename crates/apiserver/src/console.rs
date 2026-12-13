@@ -255,10 +255,11 @@ impl Budget {
 
 /// Passes messages each way on its own until either end closes, the client is idle or `leads`
 /// says no more (looked at every [`LEADS_EVERY`]), then drops the session (the node's side
-/// closes) and closes the socket with why, within [`CLOSE_WITHIN`]; returns why and the bytes typed and shown. A session that
-/// ends because this controller no longer leads, or whose node closed it once it no longer leads
-/// (the node ends its sessions with its controller session, as at a leader change), is closed
-/// with code 1012 and [`NO_LONGER_LEADS`]: the client opens it again, at the new leader.
+/// closes) and closes the socket with why, within [`CLOSE_WITHIN`]; returns why and the bytes
+/// typed and shown. A session that ends because this controller no longer leads, or whose node
+/// closed it once it no longer leads (the node ends its sessions with its controller session, as
+/// at a leader change), is closed with code 1012 and [`NO_LONGER_LEADS`]: the client opens it
+/// again, at the new leader.
 async fn relay(
     socket: WebSocket,
     session: Session,
