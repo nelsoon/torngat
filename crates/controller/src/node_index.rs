@@ -2154,6 +2154,10 @@ fn held_bytes(e: &Event) -> usize {
 /// confirmation takes everything the store had queued for the watch by then (the store queues a
 /// change before it answers its writer). The queue is bounded by [`FEED_CHANGES`] and
 /// [`FEED_BYTES`]: past them it reports a lag, as the watch would.
+/// A revision's group of changes that may have been cut ([`Feed::same_revision`]).
+#[derive(Debug, PartialEq, Eq)]
+struct Cut;
+
 struct Feed {
     watch: torngat_store::Watch,
     hooks: Hooks,
@@ -2215,19 +2219,28 @@ impl Feed {
         self.watch.try_next()
     }
 
-    /// The next change already there if it is of `revision` (the rest of a transaction's group);
-    /// anything else, an error included, stays first in the queue.
-    fn same_revision(&mut self, revision: u64) -> Option<Event> {
-        if self.queue.is_empty() && !self.over {
-            let r = self.watch.try_next()?;
+    /// The next change already there if it is of `revision` (the rest of a transaction's group:
+    /// the watch gives a group whole); `Ok(None)` once the group is whole (anything else stays
+    /// first in the queue). `Err(Cut)` when the rest may be lost: the queue ran over, or an error
+    /// (a lag) comes first; the index is then rebuilt.
+    fn same_revision(&mut self, revision: u64) -> Result<Option<Event>, Cut> {
+        if self.queue.is_empty() {
+            if self.over {
+                return Err(Cut);
+            }
+            let Some(r) = self.watch.try_next() else {
+                return Ok(None);
+            };
             self.hold(r);
         }
         match self.queue.front() {
             Some(Ok(e)) if e.revision == revision => match self.try_next() {
-                Some(Ok(e)) => Some(e),
-                _ => None,
+                Some(Ok(e)) => Ok(Some(e)),
+                _ => Err(Cut),
             },
-            _ => None,
+            Some(Ok(_)) => Ok(None),
+            // Ran over while it held it, or a lag.
+            None | Some(Err(_)) => Err(Cut),
         }
     }
 
@@ -2281,7 +2294,12 @@ fn apply_event(e: Event, feed: &mut Feed, layout: &Layout, applied: u64, shared:
             touched.all |= t.all;
             touched.nodes.append(&mut t.nodes);
         }
-        next = feed.same_revision(revision);
+        next = match feed.same_revision(revision) {
+            Ok(e) => e,
+            // Part of the group may be lost: nothing is told from a part; the rebuild that
+            // follows tells every node again.
+            Err(Cut) => return,
+        };
     }
     let no_history = if touched.all {
         st.track_all(&shared.counters)

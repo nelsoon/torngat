@@ -1232,6 +1232,8 @@ async fn an_expired_certificate_is_refused_from_the_index() {
 #[derive(Debug)]
 pub(crate) struct Holds {
     pub instances_json: Vec<Vec<u8>>,
+    /// The roles it was last told (JSON of `NodeRoles`), if any.
+    pub roles: Option<Vec<u8>>,
 }
 
 /// A `Sync` stream for `node` with `cert`, run on `index` as the service runs it, for a node that
@@ -1293,8 +1295,10 @@ pub(crate) fn stream(
                 }
             }
             compared = true;
+            let lists = synced.lists().unwrap_or_default();
             let seen = Holds {
-                instances_json: synced.lists().unwrap_or_default().instances,
+                instances_json: lists.instances,
+                roles: lists.roles,
             };
             if out.send(Ok(seen)).await.is_err() {
                 return;
@@ -2475,5 +2479,128 @@ async fn a_removal_record_wakes_its_node() {
     assert!(index.sync().await);
     assert!(woken(&mut w[0]).await, "n1");
     assert!(!woken(&mut w[1]).await, "n2");
+    store.shutdown().await.unwrap();
+}
+/// The changes of one transaction reach a node whole (#258, #240 RR-6): its node record without
+/// `compute` and its removal opened in one write are told together, so the first roles the node
+/// takes after it carry the removal (the index tracks the node once the whole revision is in;
+/// tracked between the two, it would tell the roles alone under that revision, and the node,
+/// which has the revision, would never take the removal). A transaction that deletes the node
+/// record and its removal record leaves nothing of either in the index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transactions_changes_reach_a_node_whole() {
+    use torngat_members::removal::{Removal, encode_removal, removal_key};
+    use torngat_store::{Condition, Operation, Transaction};
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let index = NodeIndex::start(store.clone());
+    assert!(index.sync().await);
+    let mut rx = stream(&index, &store, "n1", cert, crate::service::STREAM_SYNC);
+    let first = rx.recv().await.unwrap().unwrap();
+    assert_eq!(
+        first
+            .roles
+            .map(|r| String::from_utf8(r).unwrap())
+            .as_deref(),
+        Some(r#"{"version":1,"roles":["compute"]}"#)
+    );
+    let key = keys::node(&n("n1")).unwrap();
+    let removal = removal_key(&n("n1"), torngat_api::node::Role::Compute).unwrap();
+    let mut record: Value = serde_json::from_slice(&node_record("n1", node_uid("n1"))).unwrap();
+    record["spec"]["roles"] = json!([]);
+    let open = encode_removal(&Removal::open(1, OffsetDateTime::UNIX_EPOCH)).unwrap();
+    store
+        .transact(Transaction::new(
+            vec![Condition::Absent {
+                key: removal.clone(),
+            }],
+            vec![
+                Operation::Put {
+                    key: key.clone(),
+                    value: serde_json::to_vec(&record).unwrap(),
+                },
+                Operation::Put {
+                    key: removal.clone(),
+                    value: open,
+                },
+            ],
+        ))
+        .await
+        .unwrap();
+    let next = rx.recv().await.unwrap().unwrap();
+    assert_eq!(
+        next.roles.map(|r| String::from_utf8(r).unwrap()).as_deref(),
+        Some(
+            r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":false}]}"#
+        )
+    );
+    // The node record and its removal record deleted in one write: the index keeps neither.
+    store
+        .transact(Transaction::new(
+            vec![Condition::Exists { key: key.clone() }],
+            vec![
+                Operation::Delete { key },
+                Operation::Delete { key: removal },
+            ],
+        ))
+        .await
+        .unwrap();
+    assert!(index.sync().await);
+    let st = index.shared.read();
+    assert_eq!(st.world.roles_of(&n("n1")), Ok(None));
+    assert!(st.world.removals.rows.is_empty(), "no removal row kept");
+    drop(st);
+    store.shutdown().await.unwrap();
+}
+/// `Feed::same_revision` gives the rest of a revision's group and nothing of the next revision
+/// (left first in the queue, in order); a group that may have been cut (the queue ran over, or a
+/// lag comes first) is told as such, so that nothing is tracked from a part of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_feed_gives_a_revisions_group_whole_and_tells_a_cut() {
+    use torngat_store::{Operation, Transaction};
+    let (_dir, store) = store().await;
+    let watch = store.watch_any(vec![keys::all_instances().unwrap()]);
+    let mut feed = Feed::new(watch, Hooks::default());
+    let rev = store
+        .transact(Transaction::new(
+            Vec::new(),
+            vec![
+                Operation::Put {
+                    key: ikey("a"),
+                    value: instance("a", None, &[]),
+                },
+                Operation::Put {
+                    key: ikey("b"),
+                    value: instance("b", None, &[]),
+                },
+            ],
+        ))
+        .await
+        .unwrap();
+    let later = store
+        .put(ikey("c"), instance("c", None, &[]), Precondition::None)
+        .await
+        .unwrap();
+    let first = feed.next().await.unwrap();
+    assert_eq!((first.revision, first.key.clone()), (rev, ikey("a")));
+    let second = feed.same_revision(rev).unwrap().unwrap();
+    assert_eq!((second.revision, second.key.clone()), (rev, ikey("b")));
+    // Wait until the next revision's change is there: it is not of the group, and stays.
+    while feed.queue.is_empty() {
+        match feed.watch.try_next() {
+            Some(r) => feed.hold(r),
+            None => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    assert_eq!(feed.same_revision(rev).unwrap(), None);
+    let third = feed.next().await.unwrap();
+    assert_eq!((third.revision, third.key), (later, ikey("c")));
+    // Cut: the queue ran over with nothing left in it, or a lag comes first.
+    feed.over = true;
+    assert_eq!(feed.same_revision(later).unwrap_err(), Cut);
+    feed.over = false;
+    feed.queue.push_back(Err(StoreError::WatchLagged));
+    assert_eq!(feed.same_revision(later).unwrap_err(), Cut);
     store.shutdown().await.unwrap();
 }
