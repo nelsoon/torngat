@@ -1396,7 +1396,8 @@ mod tests {
             .unwrap();
         let file = dir.path().join("backup");
         std::fs::write(&file, sealed).unwrap();
-        let mut answers = vec![Zeroizing::new("yes".to_owned()), code.encode().unwrap()];
+        let mut code = Some(code.encode().unwrap());
+        let mut yes = Some(Zeroizing::new("yes".to_owned()));
         // Both halves of the command, the controller's in this process (#144 step 1, S1-7b).
         let args = crate::offline::node_half::RestoreArgs {
             backup: file,
@@ -1410,7 +1411,8 @@ mod tests {
         let r = crate::offline::node_half::restore(
             data,
             &args,
-            &mut move || answers.pop().ok_or_else(|| "no more answers".into()),
+            &mut move || yes.take().ok_or_else(|| "no more answers".into()),
+            &mut move || code.take().ok_or_else(|| "no more codes".into()),
             &launch,
         );
         assert!(r.is_err() && !data.exists(), "refused, nothing written");
