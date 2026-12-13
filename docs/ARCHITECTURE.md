@@ -157,7 +157,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   guest paths. The agent reports `status.compute` (its state, the instances it keeps, the removal
   number, `swept` once a sweep found the slice empty, and what is unfinished: `units`, `state`,
   `tables`), from one read of the roles on disk, sent at once when it changes; the controller stores it
-  with the node, validated, and a restore or a recovery drops it. Nothing tells a node a removal
+  with the node, validated (one that fails is dropped, warned about once, and the rest of the
+  status is kept: none stored reads as not swept), and a restore or a recovery drops it. Nothing tells a node a removal
   forced in this release: the controller's half (the removal record version 2, the stored start
   of the force, the release of instances on `swept`) is RR-6.
 - `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
