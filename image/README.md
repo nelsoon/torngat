@@ -277,10 +277,21 @@ agent keep another way, through the system manager, see `docs/SECURITY-NOTES.md`
 checks both), so that it is set before the root is mounted and cannot be lowered after;
 `lockdown=confidentiality` on the signed command line, and no `apparmor=` or `apparmor.` option,
 `security=` or `lsm=` word, no `bootconfig` word and no `initcall_blacklist=` entry starting with
-`apparmor` or `aa_`, or `securityfs_init`, there, which could turn AppArmor off or change the LSM
+`apparmor` or `aa_`, or exactly `securityfs_init`, there, which could turn AppArmor off or change the LSM
 set or order (`check-lockdown.sh`); debugfs and tracefs not mounted (`sys-kernel-debug.mount` and
-`sys-kernel-tracing.mount` masked). The boot check waits for the
-first two and for no swap (`boot-check`). `check-usr.sh` also refuses a second line setting the ptrace
+`sys-kernel-tracing.mount` masked). For the agent's AppArmor profiles (#144 step 1, S1-9b) the image
+has the `apparmor` package (parser and library), Debian's `apparmor.service` masked (it would load
+`/etc/apparmor.d`), and two units of its own: `torngat-apparmor-root.service` (`apparmor-root`)
+writes `/run/torngat-apparmor/root-device`, the rule that denies the root's device-mapper node, and
+fails when `/` is not on the node named `root`; `torngat-apparmor.service` (`apparmor-load`), after
+it and after the extensions are merged, compiles the agent's profiles from the merged platform
+extension, then loads them, with an empty parser configuration of its own and no cache.
+`torngat-install-extension` loads them again after each merge it makes, before the agent restarts,
+and puts the previous extension back when they do not load. Nothing loads a profile yet: no
+extension ships one, and nothing starts the two units. `check-usr.sh` refuses an image without the
+masks, the library, the parser, the units or their scripts, with a condition in either unit, or
+with the agent's profile in the base. The boot check waits for the
+ptrace scope and lockdown and for no swap (`boot-check`). `check-usr.sh` also refuses a second line setting the ptrace
 scope (in `/usr` or the initrd), an initrd without `systemd-sysctl`, and debug or tracing mounts that are
 not masks. The node daemon runs as root bounded to four capabilities, in group `tss` only (the TPM's: its
 helper opens `/dev/tpmrm0`, `tss:tss` 0660, through it; `check-usr.sh` refuses an image without that udev rule or

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Loads the node agent's AppArmor profiles from the merged platform extension (#144 step 1, S1-9b;
+# torngat-apparmor.service, start and reload). Two steps: every profile of the file is compiled
+# first, without loading any, so that a profile that does not parse or compile changes nothing in
+# the kernel; then they are loaded, replacing those of the same names. A refusal by the kernel in
+# the second step can still leave some new and some old: torngat-install-extension then puts the
+# previous extension back and loads its profiles again.
+# The parser reads its own empty configuration (never /etc/apparmor/parser.conf), keeps no cache,
+# and resolves includes under the extension's directory only (--base). With no profile file (no
+# extension merged, or one without profiles) the parser fails and so does this.
+set -eu
+apparmor_parser --config-file /usr/lib/torngat/apparmor-parser.conf --skip-cache --skip-kernel-load --base /usr/lib/torngat/apparmor.d /usr/lib/torngat/apparmor.d/torngat-agent
+apparmor_parser --config-file /usr/lib/torngat/apparmor-parser.conf --skip-cache --replace --base /usr/lib/torngat/apparmor.d /usr/lib/torngat/apparmor.d/torngat-agent

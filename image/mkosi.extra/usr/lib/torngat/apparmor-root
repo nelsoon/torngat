@@ -1,0 +1,35 @@
+#!/bin/sh
+# Writes the AppArmor rule that denies the node agent the root's device (#144 step 1, S1-9b, owner's
+# decision Q73 a): /run/torngat-apparmor/root-device, which the agent's profiles include, so that a
+# rule missing fails their load and the agent does not start (torngat-apparmor-root.service).
+# The root is the device-mapper node named root that the initrd made (unlock-root). AppArmor
+# matches a device's resolved path, so one rule on /dev/dm-N holds for /dev/mapper/root and every
+# /dev/disk name of it; the number does not change during a boot (the mapping is not removed while
+# mounted). Any other device of / (not device-mapper, another name) fails, with nothing written.
+set -eu
+sys=/sys/dev/block
+out=/run/torngat-apparmor
+die() { echo "apparmor-root: $*" >&2; exit 1; }
+dev=$(mountpoint -d /) || die "cannot read the device of /"
+# MAJOR:MINOR, digits only, one colon.
+case $dev in
+  "" | *[!0-9:]* | :* | *: | *:*:*) die "the device of / is not a device number: $dev" ;;
+esac
+link=$(readlink "$sys/$dev") || die "no block device $dev in $sys"
+node=${link##*/}
+case $node in
+  dm-*) number=${node#dm-} ;;
+  *) number= ;;
+esac
+case $number in
+  "" | *[!0-9]*) die "the device of / ($dev, $node) is not a device-mapper node: the root is /dev/mapper/root" ;;
+esac
+name=$(cat "$sys/$dev/dm/name") || die "cannot read the device-mapper name of $node"
+[ "$name" = root ] || die "the device of / ($dev, $node) is the device-mapper node $name, not root"
+umask 022
+mkdir -p "$out"
+chmod 0755 "$out"
+# Written under another name, then renamed: the file is whole or absent.
+new=$out/.root-device.new
+printf 'deny /dev/%s rwklmx,  # %s\n' "$node" "$dev" >"$new" || { rm -f "$new"; die "cannot write $new"; }
+mv -f -- "$new" "$out/root-device"
