@@ -217,16 +217,21 @@ its certificate, its connection to the controllers and, on a controller or stand
   the node but never started there keeps that `failed` status once the node runs without the instance side: delete
   it or move it.
 - **A forced removal of `compute`** reaches a node with its roles, in `roles.json` (`"removals"`). The controllers of
-  this release never send one: forcing the removal of `compute` is refused
-  ([End a removal's wait](#end-a-removals-wait-from-the-controller)). A
-  node told one asks every guest on it to shut down, all at once, and gives them 120 seconds; then it stops every
-  `torngat-vm-*` unit and `torngat-vms.slice`, through systemd, whatever its own list of instances says and whether
-  or not it runs the instance side; then it checks that the kernel lists no process left in the slice. Disks,
-  volumes, pools and keys are not touched, and an instance's state on the node stays until the instance leaves the
-  node. Its log says `the removal of compute is forced: every guest is asked to shut down`, then `no process is left
-  in the VM slice: swept`, or `processes are left in the VM slice: swept again later` (tried again every 10
-  seconds). It does this again each time it is told the removal forced anew, and when `torngatd` starts again with
-  it kept. A process started in the slice by hand is stopped with it; one started outside the slice is not.
+  this release never send one: they do not force the removal of `compute`. A node told one, once it has written
+  those roles to `roles.json` (roles it cannot write start nothing), asks every guest on it to shut down, all at
+  once, and gives them 120 seconds; then it stops every `torngat-vm-*` unit and `torngat-vms.slice`, through
+  systemd, whatever its own list of instances says and whether or not it runs the instance side; then it checks
+  that the kernel lists no process left in the slice, read where systemd says the slice is. Image imports and volume
+  fills run in `torngat-images.slice` and go on. The stop also ends the short units that make a new instance's
+  files or remove a deleted one's (`torngat-vm-init-*`, `torngat-vm-forget-*`): what they did not finish is done
+  again, at the instance's next start or at a later pass. The sweep removes nothing itself: disks, volumes, pools
+  and keys are not touched, and an instance's state on the node stays until the instance leaves the node. Its log
+  says `the removal of compute is forced: every guest is asked to shut down` once each time it is told, then `no
+  process is left in the VM slice: swept`, or what it found (processes left, or a slice it cannot read) followed by
+  `swept again later`, logged again only when that changes. It tries again after 10 seconds, then waits twice as
+  long each time, up to 5 minutes. It does this again at once each time it is told the removal forced anew, and
+  when `torngatd` starts again with it kept. A process started in the slice by hand is stopped with it; one started
+  outside the slice is not.
 - **After a restart** the node decides again from the roles it keeps and the instances it has: a node with instances
   of its own starts them again when it keeps `compute`, or has no `roles.json` at all (one updated before its
   controllers: the "starts none" rule above does not apply to it). It does not when its kept roles lack `compute`
@@ -246,11 +251,11 @@ changes. It is the node's word, checked for its form only:
 
 | Field | Meaning |
 |---|---|
-| `state` | `active`: its roles hold `compute`. `held`: they do not, and it keeps the instance side (instances of its own remain, it cannot tell, or it could not empty its tables yet). `off`: no instance side and no instance |
+| `state` | `active`: its roles hold `compute`. `held`: they do not, and it keeps the instance side (instances of its own remain, it cannot tell, or it could not empty its tables yet). `off`: no instance side and no instance. A state a later release adds shows as `unknown` |
 | `instances` | how many instances it keeps state of; absent when it cannot tell |
 | `removal` | the number of the removal of `compute` in the roles it keeps |
 | `swept` | that removal is forced, and the node found no process left in `torngat-vms.slice` after stopping it |
-| `unfinished` | `units`: processes are left in the slice, or it cannot read them (tried again); `state`: it cannot tell how many instances it keeps; `tables`: the instance network's tables cannot be emptied (tried again) |
+| `unfinished` | `units`: processes are left in the slice, or it cannot read them (tried again); `state`: it cannot tell how many instances it keeps; `tables`: the instance network's tables cannot be emptied (tried again). A later release may add others |
 
 A node of an earlier release sends no `status.compute`. After a [restore](backup.md) or a recovery of the store,
 every node's report is dropped until the node reports again.

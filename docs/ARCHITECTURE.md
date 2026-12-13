@@ -142,15 +142,21 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
 - The roles also carry the removals of the node's roles (`NodeRoles.removals`, #240 RR-5): the
   role, the removal's number and whether its force has started. Roles kept that carry a removal of
   `compute` forced, after roles that did not, and every start of the agent with such roles kept,
-  begin a sweep (`crates/agent/src/sweep.rs`): a task owned by the agent's `Kept`, beside the
-  session's loop (which keeps reading the stream and is woken when a sweep ends), aborted when
-  the agent's run ends. Through systemd only (`qemu::SystemdSweep`; the agent has no `CAP_KILL`):
-  every running guest, as systemd lists the units, is asked to shut down and given 120 s
-  (`FORCED_STOP_GRACE`), then every `torngat-vm-*` unit and `torngat-vms.slice` are stopped, then
-  the slice's processes are read from the kernel (`cgroup.procs` under `/sys/fs/cgroup`). It runs
-  whether or not the agent runs its guest paths. The agent reports `status.compute` (its state, the
-  instances it keeps, the removal number, `swept` once a sweep found the slice empty, and what is
-  unfinished: `units`, `state`, `tables`), sent at once when it changes; the controller stores it
+  begin a sweep (`crates/agent/src/sweep.rs`; roles that cannot be written begin none): a task
+  owned by the agent's `Kept`, beside the session's loop (which keeps reading the stream and is
+  woken when a sweep ends), aborted when the agent's run ends. Through systemd only
+  (`qemu::SystemdSweep`; the agent has no `CAP_KILL`): every running guest, as systemd lists the
+  units, is asked to shut down and given 120 s (`FORCED_STOP_GRACE`), then every `torngat-vm-*`
+  unit (the instances' and their init and forget helpers) and `torngat-vms.slice` are stopped,
+  then the slice's processes are read from the kernel (`cgroup.procs` under `/sys/fs/cgroup`, in
+  the control group `systemctl show` names before the stop; only when the agent's own group in
+  `/proc/self/cgroup` is the host's, and a group not there is empty only when systemd says the
+  slice is stopped). A sweep that is not clean is done again after `SWEEP_RETRY` (10 s), doubled
+  up to 5 min, and at once when the node is newly told forced. The image tool (`qemu-img`) runs
+  in `torngat-images.slice`, which the sweep leaves. It runs whether or not the agent runs its
+  guest paths. The agent reports `status.compute` (its state, the instances it keeps, the removal
+  number, `swept` once a sweep found the slice empty, and what is unfinished: `units`, `state`,
+  `tables`), from one read of the roles on disk, sent at once when it changes; the controller stores it
   with the node, validated, and a restore or a recovery drops it. Nothing tells a node a removal
   forced in this release: the controller's half (the removal record version 2, the stored start
   of the force, the release of instances on `swept`) is RR-6.

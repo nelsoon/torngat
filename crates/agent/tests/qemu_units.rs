@@ -716,7 +716,8 @@ fn active(unit: &str) -> bool {
 /// RR-5 (#240), lab: the forced sweep of a removal of `compute`, through systemd and under the
 /// agent's capability bound (no `CAP_KILL`): a running guest, a `torngat-vm-*` unit whose
 /// instance the node keeps no state of, and a process in the VM slice outside any such unit are
-/// all stopped, and the kernel then lists no process in the slice. The guests' step is given a
+/// all stopped, and the kernel then lists no process in the slice, read where systemd says it
+/// is; a unit in the image tool's slice (`torngat-images.slice`) runs on. The guests' step is given a
 /// few seconds here, not its 120 s (a guest without an operating system does not power off).
 ///
 ///   cargo test -p torngat-agent --test qemu_units --no-run
@@ -741,25 +742,40 @@ async fn the_forced_sweep_empties_the_vm_slice() {
     r.start(&a, &[]).await.unwrap();
     let ghost = unit(Uuid::now_v7());
     let stray = "torngat-test-stray.service";
-    for u in [ghost.as_str(), stray] {
+    // As an image import runs (its own slice): the sweep leaves it.
+    let image = "torngat-image-test.service";
+    for (u, slice) in [
+        (ghost.as_str(), "torngat-vms.slice"),
+        (stray, "torngat-vms.slice"),
+        (image, "torngat-images.slice"),
+    ] {
         let ran = Command::new("systemd-run")
-            .args([
-                "--quiet",
-                "--collect",
-                "--unit",
-                u,
-                "--slice",
-                "torngat-vms.slice",
-            ])
+            .args(["--quiet", "--collect", "--unit", u, "--slice", slice])
             .args(["--", "/bin/sleep", "600"])
             .status()
             .unwrap();
         assert!(ran.success(), "{u}");
     }
     let all = [unit(a.metadata.uid), ghost.clone(), stray.to_owned()];
-    for u in &all {
+    for u in all.iter().map(String::as_str).chain([image]) {
         assert!(active(u), "{u} runs");
     }
+    // Where systemd puts the slices (the sweep reads the one systemd names).
+    let group = |slice: &str| {
+        let out = Command::new("systemctl")
+            .args(["show", "-P", "ControlGroup", slice])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    assert_eq!(
+        group("torngat-vms.slice"),
+        "/torngat.slice/torngat-vms.slice"
+    );
+    assert_eq!(
+        group("torngat-images.slice"),
+        "/torngat.slice/torngat-images.slice"
+    );
     assert!(sweep.left().await.unwrap() >= 3);
     let bounded = Command::new("setpriv")
         .args(["--bounding-set", AGENT_BOUND, "--inh-caps", "-all", "--"])
@@ -777,6 +793,8 @@ async fn the_forced_sweep_empties_the_vm_slice() {
         assert!(!active(u), "{u} still runs");
     }
     assert_eq!(sweep.left().await.unwrap(), 0);
+    assert!(active(image), "an image import is stopped by the sweep");
+    let _ = Command::new("systemctl").args(["stop", image]).status();
     // Its state stays (the sweep removes none); removed here, as a release would.
     r.forget(&BTreeSet::new()).await;
 }

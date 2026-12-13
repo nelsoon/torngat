@@ -48,6 +48,9 @@ deny /run/torngat/make-root{,/**} rwklmx,
 /sys/** r,
 /proc/{meminfo,cmdline,devices,partitions,mounts,crypto,filesystems,swaps} r,
 /proc/[0-9]*/stat r,
+# The forced sweep (#240 RR-5): its own control group, to read the VM slice's only in the host's
+# hierarchy (the slice's `cgroup.procs` are under /sys, above).
+owner /proc/[0-9]*/cgroup r,
 /run/udev/data/** r,
 /run/systemd/tpm2-pcr-public-key.pem r,
 /usr/share/** r,

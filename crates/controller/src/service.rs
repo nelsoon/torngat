@@ -1422,6 +1422,48 @@ mod tests {
         assert_eq!(none.compute, None);
     }
 
+    /// RR-5 (#240, round 1): a compute state a later release adds is read and kept (it refuses
+    /// no registration), and decides nothing: no code of the controller or of the API server
+    /// looks at a compute state in this release (a scan of their sources).
+    #[test]
+    fn a_later_compute_state_is_kept_and_decides_nothing() {
+        let json = br#"{"agent_version":"2026.1.0","compute":{"state":"draining","removal":3}}"#;
+        let (status, _) = serde_json::from_slice::<Report>(json)
+            .unwrap()
+            .split(OffsetDateTime::now_utc());
+        assert_eq!(status.validate(), Ok(()));
+        assert_eq!(
+            status.compute.map(|c| c.state),
+            Some(torngat_api::node::ComputeState::Unknown)
+        );
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        for dir in ["controller/src", "apiserver/src"] {
+            let mut todo = vec![crates.join(dir)];
+            while let Some(d) = todo.pop() {
+                for e in std::fs::read_dir(&d).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        todo.push(p);
+                    } else if p.extension().is_some_and(|x| x == "rs") {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+        assert!(files.len() > 10, "{files:?}");
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            // The code, not its tests (this one names the state).
+            let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+            assert!(
+                !code.contains("ComputeState"),
+                "{} looks at a compute state",
+                f.display()
+            );
+        }
+    }
+
     #[test]
     fn host_versions_are_release_versions() {
         let host = |os: &str, failed: &str| HostStatus {

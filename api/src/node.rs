@@ -998,6 +998,10 @@ pub enum ComputeState {
     Held,
     /// No guest path, and no instance kept.
     Off,
+    /// A state a later release reports: read, checked as `held` is, and it decides nothing.
+    /// Never sent by this release.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `status.compute.unfinished`: a forced removal's sweep found a process left in the VM slice,
@@ -1015,9 +1019,10 @@ pub const MAX_KEPT_INSTANCES: u64 = 20_000;
 
 impl ComputeReport {
     /// `instances` at most [`MAX_KEPT_INSTANCES`]; numbers above 0; `swept` only with `removal`
-    /// and equal to it; `active` without `removal`; `off` with no instance and nothing
-    /// unfinished but its sweep (a node without guest paths still sweeps); `unfinished` a
-    /// lowercase token.
+    /// and equal to it; `active` without `removal`; `off` with no instance, and neither of the
+    /// two unfinished tokens that contradict it (`state`, `tables`: a node without guest paths
+    /// still sweeps, and a token a later release adds passes); `unfinished` a lowercase token; a
+    /// state a later release adds ([`ComputeState::Unknown`]) as `held`.
     pub fn validate(&self) -> Result<(), InventoryError> {
         let unfinished = self.unfinished.as_deref();
         let good = self.instances.is_none_or(|n| n <= MAX_KEPT_INSTANCES)
@@ -1026,10 +1031,13 @@ impl ComputeReport {
             && unfinished.is_none_or(reason_text)
             && match self.state {
                 ComputeState::Active => self.removal.is_none(),
-                ComputeState::Held => true,
+                ComputeState::Held | ComputeState::Unknown => true,
+                // Only what contradicts `off` is refused: a token a later release adds passes.
                 ComputeState::Off => {
                     self.instances.is_none_or(|n| n == 0)
-                        && unfinished.is_none_or(|u| u == COMPUTE_UNFINISHED_UNITS)
+                        && unfinished.is_none_or(|u| {
+                            ![COMPUTE_UNFINISHED_STATE, COMPUTE_UNFINISHED_TABLES].contains(&u)
+                        })
                 }
             };
         if good {
@@ -3709,7 +3717,13 @@ mod tests {
         let later: ComputeReport =
             serde_json::from_str(r#"{"state":"held","instances":1,"cleaning":true}"#)?;
         assert_eq!(later, report(ComputeState::Held, Some(1), None, None, None));
-        assert!(serde_json::from_str::<ComputeReport>(r#"{"state":"draining"}"#).is_err());
+        // A state a later release adds is read (round 1, forward compatibility), and passes.
+        let draining: ComputeReport = serde_json::from_str(r#"{"state":"draining","removal":2}"#)?;
+        assert_eq!(
+            draining,
+            report(ComputeState::Unknown, None, Some(2), None, None)
+        );
+        assert_eq!(draining.validate(), Ok(()));
         assert!(serde_json::from_str::<ComputeReport>(r#"{"instances":1}"#).is_err());
         let text =
             r#"{"agent_version":"2026.1.0","compute":{"state":"held","instances":1,"removal":2}}"#;
@@ -3737,7 +3751,7 @@ mod tests {
     /// token (one added later passes).
     #[test]
     fn a_compute_report_passes_validate_or_is_refused() {
-        use ComputeState::{Active, Held, Off};
+        use ComputeState::{Active, Held, Off, Unknown};
         let report = |state, instances, removal, swept, unfinished: Option<&str>| ComputeReport {
             state,
             instances,
@@ -3759,6 +3773,10 @@ mod tests {
             report(Off, Some(0), Some(4), Some(4), None),
             report(Off, None, Some(4), None, Some("units")),
             report(Off, Some(0), None, None, None),
+            // Round 1: a token a later release adds passes with `off`, and so does a later state.
+            report(Off, Some(0), Some(4), None, Some("a_later_one2")),
+            report(Unknown, Some(2), Some(4), Some(4), Some("a_later_one2")),
+            report(Unknown, None, None, None, None),
         ];
         for r in good {
             assert_eq!(status(r.clone()).validate(), Ok(()), "{r:?}");
@@ -3782,6 +3800,9 @@ mod tests {
             report(Off, Some(1), None, None, None),
             report(Off, Some(0), None, None, Some("tables")),
             report(Off, Some(0), Some(2), None, Some("state")),
+            // A later state is checked as `held` is.
+            report(Unknown, Some(1), Some(3), Some(2), None),
+            report(Unknown, Some(MAX_KEPT_INSTANCES + 1), None, None, None),
         ];
         for r in bad {
             assert_eq!(

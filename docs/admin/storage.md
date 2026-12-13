@@ -210,7 +210,7 @@ POST /v1/platform/images?image_id=debian-13
 - Deleting an image deletes its volumes first; the image goes once they are gone.
 - The node checks the download against its checksum as it writes it, tells qcow2 from raw by its first bytes, and copies
   it with `qemu-img` (only qcow2 images are read by `qemu-img` before that, to find their size). qcow2 images with a backing
-  file or a data file are refused. `qemu-img` runs in a unit of its own, `torngat-image-<uid>`: no network, no
+  file or a data file are refused. `qemu-img` runs in a unit of its own, `torngat-image-<uid>` in `torngat-images.slice`: no network, no
   capabilities, a user of its own, and no device but the two volumes (the download read-only).
 - Downloads reach public addresses only: never loopback, link-local (cloud metadata), private or shared (CGNAT) ones, at
   every redirect. The node trusts the certificate authorities of its system store.

@@ -36,8 +36,12 @@ node; without them no update can be made.
 - The roles a node is told, and keeps in `/var/lib/torngat/roles.json`, can carry the removals of its roles
   (`"removals"`; the file's version stays 1). A node of the previous release ignores them. A node told that a removal
   of `compute` is forced stops every guest on it: each is asked to shut down and given 120 seconds, then systemd
-  stops every `torngat-vm-*` unit and `torngat-vms.slice`. Disks, volumes and keys are kept. The controllers of this
-  release never tell a node so: forcing the removal of `compute` is still refused.
+  stops every `torngat-vm-*` unit and `torngat-vms.slice`. That also ends the short units that make or remove an
+  instance's files on the node, which are done again later. The sweep removes nothing itself: disks, volumes and keys
+  are kept, and an instance's state on the node stays until the instance leaves the node. The controllers of this release never tell a node so: they do not
+  force the removal of `compute`.
+- Image imports and volume fills (`qemu-img`, in `torngat-image-<uid>` units) now run in a slice of their own,
+  `torngat-images.slice`, instead of `torngat-vms.slice`: stopping the instances' slice no longer stops them.
 
 ## The node daemon runs under AppArmor profiles (breaking)
 
@@ -390,8 +394,8 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - This holds for the controllers' own nodes too: an updated controller with `compute` and no instance, while a
   controller of the previous version still leads, runs no instance side until an updated controller leads.
 - A node of the previous version under an updated controller works as before.
-- Taking `compute` away never stops an instance: the node keeps the instance side until its last instance is gone,
-  and meanwhile starts none.
+- Taking `compute` away never stops an instance, unless the removal was forced: the node keeps the instance side
+  until its last instance is gone, and meanwhile starts none.
 - Going back to the previous version: nothing to undo (`roles.json` is ignored by it).
 
 ## Nodes follow the controller that leads

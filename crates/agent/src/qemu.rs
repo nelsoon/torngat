@@ -1281,6 +1281,9 @@ impl QemuRuntime {
 /// Where the kernel's control groups are (cgroup v2).
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
+/// Where the agent reads its own control group: it must be one of the host's hierarchy.
+const OWN_CGROUP: &str = "/proc/self/cgroup";
+
 /// The most control groups read under the VM slice: more is an error (the slice is not read
 /// whole, so it is not taken for empty).
 const MAX_CGROUPS: usize = 100_000;
@@ -1292,41 +1295,121 @@ const UNITS_STOP_TIMEOUT: Duration = Duration::from_secs(120);
 /// The forced sweep's steps on the node ([`crate::sweep`]), through systemd: the agent has no
 /// `CAP_KILL` and does not see the guests' processes. Every running guest, as systemd lists the
 /// units, is asked to shut down (as at the node's shutdown: [`QemuRuntime::stop_all`]); then every
-/// `torngat-vm-*` unit is stopped, then [`SLICE`]; then the processes left in the slice are read
-/// from the kernel (`cgroup.procs` of the slice's control group and every one below it).
+/// `torngat-vm-*` unit is stopped (the instances' and their helpers'), then [`SLICE`]; then the
+/// processes left in the slice are read from the kernel (`cgroup.procs` of the slice's control
+/// group and every one below it). The slice's control group is the one systemd names before the
+/// stop; derived from its name only when systemd answers that it has none.
 #[derive(Debug, Clone)]
 pub struct SystemdSweep {
     /// `systemctl`, and arguments before its own (tests).
     systemctl: Vec<String>,
     /// The root of the control groups: it must be cgroup v2 (`cgroup.controllers`).
     root: std::path::PathBuf,
+    /// The agent's own control group ([`OWN_CGROUP`]).
+    own: std::path::PathBuf,
+    /// The slice's control group as found before the last stop, until the read after it.
+    found: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>,
 }
 
 impl Default for SystemdSweep {
     fn default() -> Self {
-        Self::at(&[SYSTEMCTL], Path::new(CGROUP_ROOT))
+        Self::at(&[SYSTEMCTL], Path::new(CGROUP_ROOT), Path::new(OWN_CGROUP))
+    }
+}
+
+/// What systemd says of the VM slice.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SliceShown {
+    /// `ControlGroup`: empty when the slice is not active.
+    control_group: String,
+    /// `ActiveState`.
+    active: String,
+    /// `LoadState`.
+    load: String,
+}
+
+impl SliceShown {
+    /// systemd has no such unit loaded.
+    fn absent(&self) -> bool {
+        self.load == "not-found"
+    }
+
+    /// The slice runs nothing: inactive, or not loaded.
+    fn stopped(&self) -> bool {
+        self.active == "inactive" || self.absent()
     }
 }
 
 impl SystemdSweep {
-    /// With `systemctl` (a program and arguments before its own) and the control groups under
-    /// `root` (tests).
-    pub fn at(systemctl: &[&str], root: &Path) -> Self {
+    /// With `systemctl` (a program and arguments before its own), the control groups under
+    /// `root` and the agent's own read from `own` (tests).
+    pub fn at(systemctl: &[&str], root: &Path, own: &Path) -> Self {
         Self {
             systemctl: systemctl.iter().map(|s| (*s).to_owned()).collect(),
             root: root.to_path_buf(),
+            own: own.to_path_buf(),
+            found: Arc::default(),
         }
     }
 
-    /// `systemctl stop <unit>`, bounded by [`UNITS_STOP_TIMEOUT`].
-    async fn stop(&self, unit: &str) -> Result<(), String> {
+    /// `systemctl <args>`, bounded by [`UNITS_STOP_TIMEOUT`]: its output.
+    async fn systemctl(&self, args: &[&str]) -> Result<String, String> {
         let (program, before) = self.systemctl.split_first().ok_or("no systemctl to run")?;
-        let mut args: Vec<&str> = before.iter().map(String::as_str).collect();
-        args.extend(["stop", unit]);
-        tokio::time::timeout(UNITS_STOP_TIMEOUT, output(program, &args))
+        let mut all: Vec<&str> = before.iter().map(String::as_str).collect();
+        all.extend(args);
+        tokio::time::timeout(UNITS_STOP_TIMEOUT, output(program, &all))
             .await
-            .map_err(|_| format!("the stop of {unit} did not end in time"))?
-            .map(|_| ())
+            .map_err(|_| format!("systemctl {} did not end in time", args.join(" ")))?
+    }
+
+    /// What systemd says of [`SLICE`]: an error unless it names its active and load states.
+    async fn show_slice(&self) -> Result<SliceShown, String> {
+        let text = self
+            .systemctl(&[
+                "show",
+                "--property=ControlGroup,ActiveState,LoadState",
+                SLICE,
+            ])
+            .await?;
+        let mut shown = SliceShown::default();
+        for line in text.lines() {
+            match line.split_once('=') {
+                Some(("ControlGroup", v)) => v.clone_into(&mut shown.control_group),
+                Some(("ActiveState", v)) => v.clone_into(&mut shown.active),
+                Some(("LoadState", v)) => v.clone_into(&mut shown.load),
+                _ => {}
+            }
+        }
+        if shown.active.is_empty() || shown.load.is_empty() {
+            return Err(format!("systemd does not say whether {SLICE} runs"));
+        }
+        Ok(shown)
+    }
+
+    /// The slice's control group under [`Self::root`]: the one systemd names (`/…/SLICE`, every
+    /// part a name), or, when it names none, the one its name gives ([`slice_cgroup`]).
+    fn slice_group(&self, shown: &SliceShown) -> Result<std::path::PathBuf, String> {
+        if shown.control_group.is_empty() {
+            return Ok(self.root.join(slice_cgroup(SLICE)));
+        }
+        let rel = shown
+            .control_group
+            .strip_prefix('/')
+            .filter(|rel| {
+                let parts: Vec<&str> = rel.split('/').collect();
+                parts.last() == Some(&SLICE)
+                    && parts
+                        .iter()
+                        .all(|p| !p.is_empty() && *p != "." && *p != ".." && !p.contains('\0'))
+            })
+            .ok_or_else(|| format!("systemd names a control group for {SLICE} that is not one"))?;
+        Ok(self.root.join(rel))
+    }
+
+    /// The slice's control group, from systemd, before the stop.
+    async fn find_slice(&self) -> Result<(std::path::PathBuf, bool), String> {
+        let shown = self.show_slice().await?;
+        Ok((self.slice_group(&shown)?, shown.absent()))
     }
 }
 
@@ -1345,28 +1428,81 @@ impl crate::sweep::Sweeper for SystemdSweep {
 
     fn stop_units(&self) -> crate::sweep::Step<'_, Result<(), String>> {
         Box::pin(async move {
+            // Where the slice's processes are, while systemd still names it.
+            let found = self.find_slice().await;
+            let absent = matches!(found, Ok((_, true)));
+            *self.found.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(found.map(|(group, _)| group));
             // Every unit of the pattern systemd has loaded, whatever the node's own state says:
             // the instances' units, their sockets, and their helper units.
-            let units = self.stop(&format!("{UNIT_PREFIX}*")).await;
-            // Then the slice, with whatever else runs in it.
-            let slice = self.stop(SLICE).await;
-            units.and(slice)
+            let units = self.systemctl(&["stop", &format!("{UNIT_PREFIX}*")]).await;
+            // Then the slice, with whatever else runs in it; one systemd does not have is not
+            // stopped (and not an error).
+            let slice = if absent {
+                Ok(String::new())
+            } else {
+                self.systemctl(&["stop", SLICE]).await
+            };
+            units.and(slice).map(|_| ())
         })
     }
 
     fn left(&self) -> crate::sweep::Step<'_, std::io::Result<usize>> {
         Box::pin(async move {
-            let (root, slice) = (self.root.clone(), self.root.join(slice_cgroup(SLICE)));
-            tokio::task::spawn_blocking(move || processes_in(&root, &slice))
+            let found = self
+                .found
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let group = match found {
+                Some(found) => found,
+                None => self.find_slice().await.map(|(group, _)| group),
+            }
+            .map_err(std::io::Error::other)?;
+            // A group that is not there is empty only when systemd says the slice runs nothing.
+            let stopped = self
+                .show_slice()
                 .await
                 .map_err(std::io::Error::other)?
+                .stopped();
+            let (root, own) = (self.root.clone(), self.own.clone());
+            tokio::task::spawn_blocking(move || {
+                host_hierarchy(&root, &own)?;
+                processes_in(&root, &group, stopped)
+            })
+            .await
+            .map_err(std::io::Error::other)?
         })
     }
 }
 
+/// Whether the agent sees the host's hierarchy at `root`: its own control group (`own`, as
+/// `/proc/self/cgroup` gives it) is a cgroup v2 one (`0::/…`), not the root of a namespace (`/`)
+/// nor outside it (`/..`), and is there under `root`. Otherwise the slice would be read in some
+/// other tree, where it is not: never taken for empty.
+fn host_hierarchy(root: &Path, own: &Path) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(own)?;
+    let path = text
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .ok_or_else(|| std::io::Error::other("not in a cgroup v2 hierarchy"))?;
+    let rel = path
+        .strip_prefix('/')
+        .filter(|rel| !rel.is_empty() && !rel.split('/').any(|p| p == ".." || p.is_empty()))
+        .ok_or_else(|| {
+            std::io::Error::other("the agent's control group is a namespace's, not the host's")
+        })?;
+    if !root.join(rel).join("cgroup.procs").try_exists()? {
+        return Err(std::io::Error::other(
+            "the agent's control group is not under the hierarchy read",
+        ));
+    }
+    Ok(())
+}
+
 /// The control group of systemd slice `slice`, under the root: each `-` of its name is a level
 /// (`a-b.slice` is in `a.slice`).
-fn slice_cgroup(slice: &str) -> std::path::PathBuf {
+pub(crate) fn slice_cgroup(slice: &str) -> std::path::PathBuf {
     let stem = slice.strip_suffix(".slice").unwrap_or(slice);
     let mut path: std::path::PathBuf = stem
         .match_indices('-')
@@ -1377,15 +1513,30 @@ fn slice_cgroup(slice: &str) -> std::path::PathBuf {
 }
 
 /// How many processes are in control group `cgroup` and every one below it, from their
-/// `cgroup.procs`, under the cgroup v2 hierarchy at `root`. A group that is gone holds none (the
-/// kernel does not remove one that holds a process); `root` that is not a cgroup v2 hierarchy, a
-/// file that cannot be read, or more than [`MAX_CGROUPS`] groups is an error.
-pub(crate) fn processes_in(root: &Path, cgroup: &Path) -> std::io::Result<usize> {
+/// `cgroup.procs`, under the cgroup v2 hierarchy at `root`. `cgroup` not there holds none only
+/// when `missing_is_empty` (systemd says the slice runs nothing), else it is an error; a group
+/// below it that goes while read holds none (the kernel does not remove one that holds a
+/// process). `root` that is not a cgroup v2 hierarchy, a file that cannot be read, or more than
+/// [`MAX_CGROUPS`] groups is an error.
+pub(crate) fn processes_in(
+    root: &Path,
+    cgroup: &Path,
+    missing_is_empty: bool,
+) -> std::io::Result<usize> {
     if !root.join("cgroup.controllers").try_exists()? {
         return Err(std::io::Error::other(format!(
             "{} is not a cgroup v2 hierarchy",
             root.display()
         )));
+    }
+    if !cgroup.try_exists()? {
+        return if missing_is_empty {
+            Ok(0)
+        } else {
+            Err(std::io::Error::other(
+                "the VM slice's control group is not there, and systemd does not say it stopped",
+            ))
+        };
     }
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let (mut groups, mut found) = (vec![cgroup.to_path_buf()], 0);
@@ -1729,26 +1880,183 @@ mod tests {
     async fn the_sweep_stops_every_vm_unit_then_the_slice_through_systemd() {
         use crate::sweep::Sweeper;
         let t = tempfile::tempdir().unwrap();
-        let (script, log) = (t.path().join("systemctl"), t.path().join("asked"));
-        std::fs::write(&script, format!("echo \"$*\" >>{}\n", log.display())).unwrap();
-        let sweep = SystemdSweep::at(&["/bin/sh", script.to_str().unwrap()], t.path());
+        let (sweep, systemd) = fake_systemd(t.path());
+        systemd.shows(
+            "ControlGroup=/torngat.slice/torngat-vms.slice\nActiveState=active\nLoadState=loaded\n",
+        );
         sweep.stop_units().await.unwrap();
         assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
+            systemd.stops(),
             "stop torngat-vm-*\nstop torngat-vms.slice\n"
         );
-        // A stop that fails is said, and the slice is stopped all the same.
-        std::fs::write(
-            &script,
-            format!("echo \"$*\" >>{}\nexit 1\n", log.display()),
-        )
-        .unwrap();
-        std::fs::remove_file(&log).unwrap();
+        // A stop that fails is said, and the slice is stopped all the same (also when systemd
+        // does not say what the slice is).
+        systemd.failing();
         assert!(sweep.stop_units().await.is_err());
         assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
+            systemd.stops(),
             "stop torngat-vm-*\nstop torngat-vms.slice\n"
         );
+    }
+
+    /// A `systemctl` for tests: `show` prints what [`FakeSystemd::shows`] wrote (fails without
+    /// it), `stop` is recorded ([`FakeSystemd::stops`]) and fails after [`FakeSystemd::failing`].
+    struct FakeSystemd(std::path::PathBuf);
+
+    impl FakeSystemd {
+        fn shows(&self, text: &str) {
+            std::fs::write(self.0.join("show"), text).unwrap();
+        }
+
+        fn failing(&self) {
+            let _ = std::fs::remove_file(self.0.join("show"));
+            std::fs::write(self.0.join("fail"), "").unwrap();
+            let _ = std::fs::remove_file(self.0.join("asked"));
+        }
+
+        /// The stops asked since the last call.
+        fn stops(&self) -> String {
+            let log = self.0.join("asked");
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let _ = std::fs::remove_file(&log);
+            text
+        }
+    }
+
+    /// A sweep through a [`FakeSystemd`], with the control groups under `dir/cg` (cgroup v2) and
+    /// the agent's own group `/system.slice/torngatd.service` there.
+    fn fake_systemd(dir: &Path) -> (SystemdSweep, FakeSystemd) {
+        let script = dir.join("systemctl");
+        let d = dir.display();
+        std::fs::write(
+            &script,
+            format!(
+                "case \"$1\" in\n\
+                 show) exec cat {d}/show ;;\n\
+                 stop) echo \"$*\" >>{d}/asked; [ ! -e {d}/fail ] ;;\n\
+                 esac\n"
+            ),
+        )
+        .unwrap();
+        let root = dir.join("cg");
+        std::fs::create_dir_all(root.join("system.slice/torngatd.service")).unwrap();
+        std::fs::write(root.join("cgroup.controllers"), "cpu memory\n").unwrap();
+        std::fs::write(
+            root.join("system.slice/torngatd.service/cgroup.procs"),
+            "7\n",
+        )
+        .unwrap();
+        let own = dir.join("own");
+        std::fs::write(&own, "0::/system.slice/torngatd.service\n").unwrap();
+        let sweep = SystemdSweep::at(&["/bin/sh", script.to_str().unwrap()], &root, &own);
+        (sweep, FakeSystemd(dir.to_path_buf()))
+    }
+
+    /// Writes `procs` as the processes of control group `rel` under `root`.
+    fn cgroup(root: &Path, rel: &str, procs: &str) {
+        let d = root.join(rel);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("cgroup.procs"), procs).unwrap();
+    }
+
+    /// RR-5 (#240, round 1): the slice is read where systemd says its control group is, as found
+    /// before the stop; derived from its name only when systemd answers that it has none; and
+    /// not read at all (an error, never empty) when systemd does not answer, or names a group
+    /// that is not one.
+    #[tokio::test]
+    async fn the_slice_is_read_where_systemd_says_it_is() {
+        use crate::sweep::Sweeper;
+        let t = tempfile::tempdir().unwrap();
+        let (sweep, systemd) = fake_systemd(t.path());
+        let root = t.path().join("cg");
+        let inactive = "ControlGroup=\nActiveState=inactive\nLoadState=loaded\n";
+        // systemd's path, not the derived one.
+        systemd.shows("ControlGroup=/elsewhere.slice/torngat-vms.slice\nActiveState=active\nLoadState=loaded\n");
+        cgroup(&root, "elsewhere.slice/torngat-vms.slice", "");
+        cgroup(&root, "elsewhere.slice/torngat-vms.slice/x.scope", "41\n");
+        sweep.stop_units().await.unwrap();
+        systemd.shows("ControlGroup=/elsewhere.slice/torngat-vms.slice\nActiveState=deactivating\nLoadState=loaded\n");
+        assert_eq!(sweep.left().await.unwrap(), 1);
+        // The path found before the stop, even when systemd names none after it.
+        sweep.stop_units().await.unwrap();
+        systemd.shows(inactive);
+        assert_eq!(sweep.left().await.unwrap(), 1);
+        // No group named: the derived one.
+        cgroup(&root, "torngat.slice/torngat-vms.slice", "42\n43\n");
+        sweep.stop_units().await.unwrap();
+        assert_eq!(sweep.left().await.unwrap(), 2);
+        // systemd does not answer: not read.
+        systemd.failing();
+        let _ = sweep.stop_units().await;
+        assert!(sweep.left().await.is_err());
+        // A group that is not one.
+        for bad in [
+            "torngat.slice/torngat-vms.slice",
+            "/torngat.slice/../torngat-vms.slice",
+            "/torngat.slice//torngat-vms.slice",
+            "/torngat.slice/other.slice",
+            "/",
+        ] {
+            systemd.shows(&format!(
+                "ControlGroup={bad}\nActiveState=active\nLoadState=loaded\n"
+            ));
+            // The stops still fail here (`failing` above); what matters is the read.
+            let _ = sweep.stop_units().await;
+            assert!(sweep.left().await.is_err(), "{bad}");
+        }
+    }
+
+    /// RR-5 (#240, round 1): a slice whose group is not there is empty only when systemd says it
+    /// runs nothing (inactive, or no such unit loaded); a slice systemd has no unit of is not
+    /// stopped (no error).
+    #[tokio::test]
+    async fn a_missing_slice_is_empty_only_when_systemd_says_it_stopped() {
+        use crate::sweep::Sweeper;
+        let t = tempfile::tempdir().unwrap();
+        let (sweep, systemd) = fake_systemd(t.path());
+        let active =
+            "ControlGroup=/torngat.slice/torngat-vms.slice\nActiveState=active\nLoadState=loaded\n";
+        systemd.shows(active);
+        sweep.stop_units().await.unwrap();
+        assert!(sweep.left().await.is_err(), "active, and no group");
+        systemd.shows(active);
+        sweep.stop_units().await.unwrap();
+        systemd.shows("ControlGroup=\nActiveState=inactive\nLoadState=loaded\n");
+        assert_eq!(sweep.left().await.unwrap(), 0, "stopped");
+        systemd.stops();
+        systemd.shows("ControlGroup=\nActiveState=inactive\nLoadState=not-found\n");
+        sweep.stop_units().await.unwrap();
+        assert_eq!(systemd.stops(), "stop torngat-vm-*\n", "no slice to stop");
+        assert_eq!(sweep.left().await.unwrap(), 0, "never there");
+        // Nor what systemd does not say: not read.
+        systemd.shows("ControlGroup=\n");
+        assert!(sweep.left().await.is_err());
+    }
+
+    /// RR-5 (#240, round 1): the slice is not read unless the agent's own control group is one
+    /// of the host's hierarchy that is there under the root: not in a cgroup v2 hierarchy, at a
+    /// namespace's root or outside it, or not under the root read, it is an error (never empty).
+    #[tokio::test]
+    async fn the_slice_is_read_only_in_the_host_s_hierarchy() {
+        use crate::sweep::Sweeper;
+        let t = tempfile::tempdir().unwrap();
+        let (sweep, systemd) = fake_systemd(t.path());
+        let stopped = "ControlGroup=\nActiveState=inactive\nLoadState=loaded\n";
+        systemd.shows(stopped);
+        assert_eq!(sweep.left().await.unwrap(), 0);
+        let own = t.path().join("own");
+        for bad in [
+            "0::/\n",
+            "0::/../system.slice/torngatd.service\n",
+            "0::/system.slice/other.service\n",
+            "12:pids:/system.slice/torngatd.service\n",
+            "",
+        ] {
+            std::fs::write(&own, bad).unwrap();
+            assert!(sweep.left().await.is_err(), "{bad:?}");
+        }
+        std::fs::write(&own, "0::/system.slice/torngatd.service\n").unwrap();
+        assert_eq!(sweep.left().await.unwrap(), 0);
     }
 
     /// RR-5 (#240): the VM slice's control group, by systemd's naming (each `-` a level).
@@ -1779,21 +2087,25 @@ mod tests {
             std::fs::write(d.join("cgroup.procs"), procs).unwrap();
         };
         // Not a cgroup v2 hierarchy: an error, even with nothing there.
-        assert!(processes_in(root, &slice).is_err());
+        assert!(processes_in(root, &slice, true).is_err());
         std::fs::write(root.join("cgroup.controllers"), "cpu memory\n").unwrap();
-        assert_eq!(processes_in(root, &slice).unwrap(), 0, "gone: none");
+        assert_eq!(processes_in(root, &slice, true).unwrap(), 0, "gone: none");
+        assert!(
+            processes_in(root, &slice, false).is_err(),
+            "gone, and systemd does not say the slice stopped: not empty"
+        );
         group("", "");
         group("torngat-vm-a.service", "101\n102\n");
         group("torngat-vm-a.service/inner", "103\n");
         group("run-x.scope", "");
-        assert_eq!(processes_in(root, &slice).unwrap(), 3);
+        assert_eq!(processes_in(root, &slice, true).unwrap(), 3);
         group("torngat-vm-a.service", "");
         group("torngat-vm-a.service/inner", "");
-        assert_eq!(processes_in(root, &slice).unwrap(), 0);
+        assert_eq!(processes_in(root, &slice, true).unwrap(), 0);
         // A group whose list cannot be read.
         std::fs::remove_file(slice.join("run-x.scope/cgroup.procs")).unwrap();
         std::fs::create_dir(slice.join("run-x.scope/cgroup.procs")).unwrap();
-        assert!(processes_in(root, &slice).is_err());
+        assert!(processes_in(root, &slice, true).is_err());
     }
 
     #[test]

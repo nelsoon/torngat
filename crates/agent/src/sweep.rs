@@ -3,16 +3,18 @@
 //!
 //! - **When:** each time the node keeps roles that carry a removal of `compute` forced
 //!   ([`torngat_api::node::NodeRoles::compute_forced`]) after roles that did not, and at each
-//!   start of the agent with such roles kept ([`crate::Kept`]). A sweep that began runs to its
-//!   end in that run of the agent; told forced again meanwhile, another follows it.
+//!   start of the agent with such roles kept ([`crate::Kept`]). Only roles written to disk count:
+//!   roles that could not be written begin none. A sweep that began runs to its end in that run
+//!   of the agent; told forced again meanwhile, another follows it at once.
 //! - **Its steps** ([`Sweeper`]): every running guest is asked to shut down, all at once, and
 //!   given [`FORCED_STOP_GRACE`]; then every `torngat-vm-*` unit is stopped, then the VM slice;
 //!   then the slice's processes are read from the kernel. The units are listed from systemd, never
 //!   from the node's own list of instance state, and the agent goes through systemd for every
 //!   stop (it has no `CAP_KILL`). Disks, volumes, pools and keys are not touched.
 //! - **Its end:** the slice empty, the node reports the removal swept (`status.compute.swept`),
-//!   only while the roles it keeps still carry that removal forced; otherwise it reports
-//!   `unfinished: units` and sweeps again after [`crate::STORAGE_RETRY`].
+//!   only while the roles it keeps still carry that removal forced; otherwise (processes left, or
+//!   the slice cannot be read) it reports `unfinished: units` and sweeps again after
+//!   [`SWEEP_RETRY`], doubled at each sweep that is not clean up to [`MAX_SWEEP_RETRY`].
 //! - **Where it runs:** a task owned by what the agent keeps across its sessions, never a wait in
 //!   the session's loop, which must keep reading the stream: a session that ends does not start
 //!   the wait again. It does not depend on the node running its guest paths. The loop is woken
@@ -27,6 +29,12 @@ use std::time::Duration;
 /// (owner's decision Q233 b).
 pub const FORCED_STOP_GRACE: Duration = Duration::from_secs(120);
 
+/// The first wait before a sweep that was not clean is done again; doubled at each one that is
+/// not, up to [`MAX_SWEEP_RETRY`] (as the agent's waits on a QEMU that fails).
+pub const SWEEP_RETRY: Duration = Duration::from_secs(10);
+/// The longest wait between two sweeps.
+pub const MAX_SWEEP_RETRY: Duration = Duration::from_secs(300);
+
 /// A step of a sweep, as a future.
 pub type Step<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -37,7 +45,8 @@ pub trait Sweeper: std::fmt::Debug + Send + Sync + 'static {
     fn ask_guests(&self, grace: Duration) -> Step<'_, ()>;
     /// Stops every `torngat-vm-*` unit, then the VM slice.
     fn stop_units(&self) -> Step<'_, Result<(), String>>;
-    /// How many processes are left in the VM slice, as the kernel lists them.
+    /// How many processes are left in the VM slice, as the kernel lists them. An error is never
+    /// an empty slice.
     fn left(&self) -> Step<'_, std::io::Result<usize>>;
 }
 
@@ -59,12 +68,16 @@ struct State {
     forced: Option<u64>,
     /// How many times the node was newly told a removal forced.
     told: u64,
-    /// A sweep runs.
+    /// A sweep runs (or waits to be done again).
     running: bool,
     /// Another is to follow it: the node was newly told forced meanwhile.
     again: bool,
     /// The last sweep that ended.
     last: Option<Ended>,
+    /// The [`Self::told`] whose sweep was logged as begun: logged once each time it is told.
+    logged: Option<u64>,
+    /// What the last sweep that was not clean logged: the same again is not logged again.
+    failure: Option<String>,
 }
 
 /// The sweeps of one run of the agent: the task that sweeps, and what it found. The task is
@@ -73,12 +86,14 @@ struct State {
 pub(crate) struct Sweeps {
     sweeper: Arc<dyn Sweeper>,
     state: Arc<Mutex<State>>,
-    /// The task that sweeps, aborted when this goes.
+    /// The task that sweeps, aborted when this goes; set under the state's lock.
     task: Mutex<Option<crate::Aborting>>,
     /// What the node reports changed: its status is sent at once.
     changed: Arc<tokio::sync::Notify>,
     /// A sweep ended: the session's loop makes a pass.
     ended: Arc<tokio::sync::Notify>,
+    /// The node was newly told forced while the task waits to sweep again: it sweeps at once.
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl Sweeps {
@@ -89,18 +104,15 @@ impl Sweeps {
             task: Mutex::default(),
             changed: Arc::default(),
             ended: Arc::default(),
+            wake: Arc::default(),
         }
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        lock(&self.state)
-    }
-
     /// The kept roles now carry removal `forced` forced (`None`: none). Newly told one (none
-    /// before, or another), a sweep begins, or follows the one that runs. Needs a Tokio runtime
-    /// when it begins one.
+    /// before, or another), a sweep begins, or follows the one that runs (at once, also when it
+    /// waits to be done again). Needs a Tokio runtime when it begins one.
     pub(crate) fn note(&self, forced: Option<u64>) {
-        let mut st = self.state();
+        let mut st = lock(&self.state);
         if st.forced == forced {
             return;
         }
@@ -112,26 +124,27 @@ impl Sweeps {
         st.told += 1;
         if st.running {
             st.again = true;
+            self.wake.notify_one();
             return;
         }
         st.running = true;
-        drop(st);
         let task = tokio::spawn(sweep(
             self.sweeper.clone(),
             self.state.clone(),
-            self.changed.clone(),
-            self.ended.clone(),
+            [self.changed.clone(), self.ended.clone(), self.wake.clone()],
         ));
-        // The one it replaces ended already: it cleared `running` before it returned.
+        // Under the state's lock: the one it replaces ended already (it cleared `running`
+        // under that lock before it returned).
         *lock(&self.task) = Some(crate::Aborting(task));
+        drop(st);
     }
 
-    /// What the node reports of its sweeps: the removal swept, and whether it is unfinished. Both
-    /// only for the removal the kept roles carry forced, and only from a sweep begun since the
-    /// node was last newly told it.
-    pub(crate) fn report(&self) -> (Option<u64>, bool) {
-        let st = self.state();
-        let Some(n) = st.forced else {
+    /// What the node reports of its sweeps for removal `forced`, the one the roles it reports
+    /// carry forced: the removal swept, and whether it is unfinished. Both only when that is the
+    /// one noted, and only from a sweep begun since the node was last newly told it.
+    pub(crate) fn report(&self, forced: Option<u64>) -> (Option<u64>, bool) {
+        let st = lock(&self.state);
+        let Some(n) = forced.filter(|n| st.forced == Some(*n)) else {
             return (None, false);
         };
         match st.last {
@@ -160,38 +173,58 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Sweeps for the removal the kept roles carry forced, again after [`crate::STORAGE_RETRY`]
-/// while one does not end clean, and again at once when the node was newly told forced
-/// meanwhile; ends when one ends clean, or when the roles no longer carry a removal forced.
+/// Sweeps for the removal the kept roles carry forced: again after a wait while one does not
+/// end clean ([`SWEEP_RETRY`], doubled up to [`MAX_SWEEP_RETRY`]), and at once when the node was
+/// newly told forced meanwhile (`wake` ends the wait); ends when one ends clean, or when the
+/// roles no longer carry a removal forced. `notify`: what changed, a sweep ended, `wake`.
 async fn sweep(
     sweeper: Arc<dyn Sweeper>,
     state: Arc<Mutex<State>>,
-    changed: Arc<tokio::sync::Notify>,
-    ended: Arc<tokio::sync::Notify>,
+    notify: [Arc<tokio::sync::Notify>; 3],
 ) {
+    let [changed, ended, wake] = notify;
+    let mut wait = SWEEP_RETRY;
     loop {
-        let (number, told) = {
+        let (number, told, log) = {
             let mut st = lock(&state);
             let Some(n) = st.forced else {
                 st.running = false;
                 return;
             };
-            st.again = false;
-            (n, st.told)
+            if st.again {
+                // Newly told: the waits start again.
+                (st.again, wait) = (false, SWEEP_RETRY);
+            }
+            let told = st.told;
+            let log = st.logged.replace(told) != Some(told);
+            (n, told, log)
         };
-        let clean = once(sweeper.as_ref(), number).await;
+        let failure = once(sweeper.as_ref(), number, log).await;
         // At once, later, or no more: decided under the lock that `note` takes.
         let next = {
             let mut st = lock(&state);
+            let clean = failure.is_none();
             st.last = Some(Ended {
                 number,
                 told,
                 clean,
             });
+            match &failure {
+                Some(f) if st.failure.as_ref() != Some(f) => tracing::error!(
+                    removal = number,
+                    "{f}: swept again later (logged again when this changes)"
+                ),
+                Some(_) => tracing::debug!(removal = number, "the sweep is still not clean"),
+                None => tracing::info!(
+                    removal = number,
+                    "no process is left in the VM slice: swept"
+                ),
+            }
+            st.failure = failure;
             if st.again {
                 Some(Duration::ZERO)
             } else if !clean && st.forced.is_some() {
-                Some(crate::STORAGE_RETRY)
+                Some(wait)
             } else {
                 st.running = false;
                 None
@@ -199,46 +232,40 @@ async fn sweep(
         };
         changed.notify_one();
         ended.notify_one();
-        match next {
-            Some(wait) => tokio::time::sleep(wait).await,
-            None => return,
+        let Some(next) = next else { return };
+        if !next.is_zero() {
+            wait = (wait * 2).min(MAX_SWEEP_RETRY);
+            let until = tokio::time::Instant::now() + next;
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep_until(until) => break,
+                    // A permit left from a `note` the last sweep already followed is not a wake.
+                    () = wake.notified() => if lock(&state).again { break },
+                }
+            }
         }
     }
 }
 
-/// One sweep for removal `number`: whether the VM slice was empty after it.
-async fn once(sweeper: &dyn Sweeper, number: u64) -> bool {
-    tracing::warn!(
-        removal = number,
-        grace = ?FORCED_STOP_GRACE,
-        "the removal of compute is forced: every guest is asked to shut down, then every VM \
-         unit and the VM slice are stopped (disks are kept)"
-    );
+/// One sweep for removal `number` (logged as begun when `log`): `None` when the VM slice was
+/// empty after it, else what was found.
+async fn once(sweeper: &dyn Sweeper, number: u64, log: bool) -> Option<String> {
+    if log {
+        tracing::warn!(
+            removal = number,
+            grace = ?FORCED_STOP_GRACE,
+            "the removal of compute is forced: every guest is asked to shut down, then every VM \
+             unit and the VM slice are stopped (disks are kept)"
+        );
+    }
     sweeper.ask_guests(FORCED_STOP_GRACE).await;
     if let Err(e) = sweeper.stop_units().await {
         tracing::error!(error = %e, "the VM units cannot all be stopped");
     }
     match sweeper.left().await {
-        Ok(0) => {
-            tracing::info!(
-                removal = number,
-                "no process is left in the VM slice: swept"
-            );
-            true
-        }
-        Ok(n) => {
-            tracing::error!(
-                removal = number,
-                processes = n,
-                "processes are left in the VM slice: swept again later"
-            );
-            false
-        }
-        Err(e) => {
-            tracing::error!(removal = number, error = %e,
-                "the VM slice's processes cannot be read: swept again later");
-            false
-        }
+        Ok(0) => None,
+        Ok(n) => Some(format!("{n} processes are left in the VM slice")),
+        Err(e) => Some(format!("the VM slice's processes cannot be read ({e})")),
     }
 }
 
@@ -258,15 +285,16 @@ struct Fake {
     steps: Vec<FakeStep>,
     /// The VM units "systemd" lists.
     units: std::collections::BTreeSet<String>,
-    /// What the next reads of the slice give, before the units' count.
-    left: std::collections::VecDeque<usize>,
+    /// What the next reads of the slice give, before the units' count (`None`: an error).
+    left: std::collections::VecDeque<Option<usize>>,
     /// The guests' step waits until released.
     held: bool,
 }
 
 /// Sweeps in memory, for tests: units "systemd" lists (whatever the node's own state says),
 /// stopped by the stop step; the slice's processes are those units, unless told otherwise
-/// ([`FakeSweeper::leaving`]); the guests' step can be held ([`FakeSweeper::hold`]).
+/// ([`FakeSweeper::leaving`], [`FakeSweeper::unreadable`]); the guests' step can be held
+/// ([`FakeSweeper::hold`]).
 #[derive(Debug, Clone, Default)]
 pub struct FakeSweeper(Arc<Mutex<Fake>>, Arc<tokio::sync::Notify>);
 
@@ -280,7 +308,12 @@ impl FakeSweeper {
 
     /// The next reads of the slice give `counts`, in order.
     pub fn leaving(&self, counts: impl IntoIterator<Item = usize>) {
-        lock(&self.0).left.extend(counts);
+        lock(&self.0).left.extend(counts.into_iter().map(Some));
+    }
+
+    /// The next `times` reads of the slice fail.
+    pub fn unreadable(&self, times: usize) {
+        lock(&self.0).left.extend(std::iter::repeat_n(None, times));
     }
 
     /// The guests' step waits until [`Self::release`].
@@ -340,7 +373,11 @@ impl Sweeper for FakeSweeper {
         Box::pin(async move {
             let mut f = lock(&self.0);
             f.steps.push(FakeStep::Left);
-            Ok(f.left.pop_front().unwrap_or(f.units.len()))
+            match f.left.pop_front() {
+                Some(Some(n)) => Ok(n),
+                Some(None) => Err(std::io::Error::other("the slice cannot be read")),
+                None => Ok(f.units.len()),
+            }
         })
     }
 }

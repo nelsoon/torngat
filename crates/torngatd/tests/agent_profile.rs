@@ -1211,6 +1211,26 @@ fn every_profile_denies_the_node_s_secrets() {
     }
 }
 
+/// RR-5 (#240, round 1): what the forced sweep reads is allowed to the agent and denied by no
+/// rule: its own control group (`/proc/self/cgroup`, which AppArmor sees as `/proc/<pid>/cgroup`),
+/// and the VM slice's groups and their `cgroup.procs` under `/sys/fs/cgroup`, wherever systemd
+/// puts them; never a write there.
+#[test]
+fn the_forced_sweep_s_reads_are_allowed() {
+    for path in [
+        "/proc/4242/cgroup",
+        "/sys/fs/cgroup/cgroup.controllers",
+        "/sys/fs/cgroup/system.slice/torngatd.service/cgroup.procs",
+        "/sys/fs/cgroup/torngat.slice/torngat-vms.slice/",
+        "/sys/fs/cgroup/torngat.slice/torngat-vms.slice/cgroup.procs",
+        "/sys/fs/cgroup/torngat.slice/torngat-vms.slice/torngat-vm-x.service/cgroup.procs",
+    ] {
+        assert!(allows("agent", path, 'r'), "{path}");
+        assert!(!denies("agent", path, 'r'), "{path} denied");
+        assert!(!allows("agent", path, 'w'), "{path} writable");
+    }
+}
+
 /// Security review S2: the root's key the initrd leaves in `/run/torngat` on a machine without a
 /// TPM (`root.key`, from `make-root`) and `make-root`'s work directory are denied to the agent,
 /// every permission, although its profile allows `/run/torngat` for its socket and marker.

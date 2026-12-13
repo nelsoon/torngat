@@ -1564,29 +1564,36 @@ impl Kept {
 
     /// What the node reports of its compute side (`status.compute`): `None` until
     /// [`Self::must_restart`] first decided whether it runs its guest paths (and on an agent that
-    /// keeps no roles). Its state from that decision; the removal of `compute` in the roles kept
-    /// on disk; its sweeps ([`sweep`]); and what is unfinished, the first of: a sweep that left
+    /// keeps no roles). Its state, the removal of `compute` and its sweeps ([`sweep`]) from one
+    /// read of the roles kept on disk (`active` with them holding `compute`, else `held` while
+    /// the agent runs its guest paths or instances remain as last found, else `off`), so that the
+    /// report is whole between new roles and the next decision; and what is unfinished, the
+    /// first of: a sweep that left
     /// processes in the VM slice (`units`), instances it cannot count (`state`), tables it cannot
     /// empty (`tables`). Checked as the controller checks it: one that fails is logged and not
     /// sent, so it never refuses the rest of the status.
     fn compute_report(&self) -> Option<torngat_api::node::ComputeReport> {
         use torngat_api::node::{self as n, ComputeState};
-        let (state, instances, removal, tables) = {
+        let (state, instances, removal, forced, tables) = {
             let kept = self.roles();
             let (instances, runs) = kept.found?;
-            let state = match kept.guests? {
-                roles::Guests::Compute => ComputeState::Active,
-                _ if runs || instances != Some(0) => ComputeState::Held,
-                _ => ComputeState::Off,
+            // The state and the removal from the same roles: those on disk now, which may be
+            // newer than the last decision on the guest paths (made at the next pass).
+            let on_disk = kept.on_disk.roles();
+            let state = if on_disk.is_some_and(n::NodeRoles::compute) {
+                ComputeState::Active
+            } else if runs || instances != Some(0) {
+                ComputeState::Held
+            } else {
+                ComputeState::Off
             };
-            let removal = kept
-                .on_disk
-                .roles()
+            let removal = on_disk
                 .and_then(n::NodeRoles::compute_removal)
                 .map(|r| r.number);
-            (state, instances, removal, kept.tables)
+            let forced = on_disk.and_then(n::NodeRoles::compute_forced);
+            (state, instances, removal, forced, kept.tables)
         };
-        let (swept, units) = self.0.sweeps.report();
+        let (swept, units) = self.0.sweeps.report(forced);
         let unfinished = if units {
             Some(n::COMPUTE_UNFINISHED_UNITS)
         } else if instances.is_none() {
@@ -3324,7 +3331,7 @@ mod tests {
     }
 
     /// RR-5 (#240): `swept` only once the kernel lists no process in the slice; before that
-    /// `unfinished: units`, and the sweep is tried again (after `STORAGE_RETRY`).
+    /// `unfinished: units`, and the sweep is tried again (after `SWEEP_RETRY`).
     #[tokio::test(start_paused = true)]
     async fn swept_is_reported_only_when_the_slice_is_empty() {
         use torngat_api::node::ComputeState::Off;
@@ -3341,9 +3348,85 @@ mod tests {
         );
         let before = tokio::time::Instant::now();
         sweep_ends(&kept).await;
-        assert!(before.elapsed() >= STORAGE_RETRY, "tried again later");
+        assert!(before.elapsed() >= sweep::SWEEP_RETRY, "tried again later");
         assert_eq!(fake.sweeps(), 2);
         assert_eq!(compute_of(&kept), (Off, Some(0), Some(3), Some(3), None));
+    }
+
+    /// RR-5 (#240, round 1): a slice that cannot be read is never an empty one: no `swept`,
+    /// `unfinished: units`, the sweep done again, and `swept` once a read finds it empty.
+    #[tokio::test(start_paused = true)]
+    async fn a_slice_that_cannot_be_read_is_never_swept() {
+        use torngat_api::node::ComputeState::Off;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeSweeper::with_units(["torngat-vm-a.service"]);
+        fake.unreadable(2);
+        let kept = sweeping(&fake);
+        kept.take_roles(&follow(dir.path()), Some(FORCED));
+        assert!(!kept.must_restart(&None::<FakeRuntime>));
+        for _ in 0..2 {
+            sweep_ends(&kept).await;
+            assert_eq!(
+                compute_of(&kept),
+                (Off, Some(0), Some(3), None, Some("units".into()))
+            );
+        }
+        sweep_ends(&kept).await;
+        assert_eq!(fake.sweeps(), 3);
+        assert_eq!(compute_of(&kept), (Off, Some(0), Some(3), Some(3), None));
+    }
+
+    /// RR-5 (#240, round 1): the wait before a sweep is done again doubles at each one that is
+    /// not clean, up to `MAX_SWEEP_RETRY`; a removal newly told forced during the wait ends it at
+    /// once and starts the waits again.
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_waits_longer_each_time_and_a_new_force_wakes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let fake = FakeSweeper::default();
+        fake.unreadable(8);
+        let kept = sweeping(&fake);
+        kept.take_roles(&f, Some(FORCED));
+        sweep_ends(&kept).await;
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            let before = tokio::time::Instant::now();
+            sweep_ends(&kept).await;
+            waits.push(before.elapsed().as_secs());
+        }
+        assert_eq!(waits, [10, 20, 40, 80, 160, 300]);
+        assert_eq!(sweep::MAX_SWEEP_RETRY, Duration::from_secs(300));
+        // Waiting 300 s: newly told forced, it sweeps at once.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        kept.take_roles(&f, Some(UNFORCED));
+        kept.take_roles(&f, Some(FORCED));
+        let before = tokio::time::Instant::now();
+        sweep_ends(&kept).await;
+        assert_eq!(before.elapsed(), Duration::ZERO, "woken");
+        // The waits start again from the first.
+        let before = tokio::time::Instant::now();
+        sweep_ends(&kept).await;
+        assert_eq!(before.elapsed(), sweep::SWEEP_RETRY);
+    }
+
+    /// RR-5 (#240, round 1): the report is whole between new roles and the next decision on the
+    /// guest paths: roles that drop `compute` and carry its removal forced, taken after a
+    /// decision made with `compute`, give a report that passes its checks (not `active` with a
+    /// removal).
+    #[tokio::test(start_paused = true)]
+    async fn the_report_is_whole_between_new_roles_and_the_next_decision() {
+        use torngat_api::node::ComputeState::{Active, Held};
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let fake = FakeSweeper::default();
+        fake.hold();
+        let kept = sweeping(&fake);
+        let runtime = Some(FakeRuntime::default());
+        kept.take_roles(&f, Some(COMPUTE));
+        assert!(!kept.must_restart(&runtime));
+        assert_eq!(compute_of(&kept), (Active, Some(0), None, None, None));
+        kept.take_roles(&f, Some(FORCED));
+        assert_eq!(compute_of(&kept), (Held, Some(0), Some(3), None, None));
     }
 
     /// RR-5 (#240): a node that runs no guest path (no instance of its own as far as it knows)
