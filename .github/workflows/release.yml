@@ -85,7 +85,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: scripts/release/debian-setup.sh ca-certificates gh mkosi systemd-ukify systemd-repart erofs-utils sbsigntool efitools binutils mtools fdisk dosfstools jq openssl cpio zstd kmod
+      - run: scripts/release/debian-setup.sh ca-certificates gh mkosi systemd-ukify systemd-repart erofs-utils sbsigntool efitools binutils mtools fdisk dosfstools jq openssl cpio zstd kmod apparmor
       - env:
           GH_TOKEN: ${{ github.token }}
         run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name binaries --dir dist/binaries
@@ -117,7 +117,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: scripts/release/debian-setup.sh ca-certificates gh mkosi systemd-ukify systemd-repart erofs-utils sbsigntool efitools binutils mtools fdisk dosfstools jq openssl cpio zstd kmod
+      - run: scripts/release/debian-setup.sh ca-certificates gh mkosi systemd-ukify systemd-repart erofs-utils sbsigntool efitools binutils mtools fdisk dosfstools jq openssl cpio zstd kmod apparmor
       - env:
           GH_TOKEN: ${{ github.token }}
         run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name binaries --dir dist/binaries
