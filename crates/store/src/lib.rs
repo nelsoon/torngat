@@ -160,20 +160,28 @@ pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long [`Store::shutdown`] then waits for the log and the database to close: the last
 /// holder's drop writes what is pending and syncs it (the log, then the database's journal), and
-/// joins their workers. Longer means a slow or stalled disk, not a leak, and is reported so.
+/// joins their workers. Longer means a slow or stalled disk, not a leak, and is reported so. The
+/// log's close may instead run at the end of Raft's own stop (when Raft's task holds the last
+/// handle), before this wait begins, and Raft's stop is not bounded.
 ///
 /// Why 30 s (issue 397, owner decision Q205 a): closes measured under heavy load took 0.5 to 3 s
-/// (one sync up to 1.54 s), so 30 s is ten times the longest seen; a frozen disk (writes that
-/// waited 59 s, issue 160) is not waited out, and the caller (restore, recovery, a member start)
-/// is told that the disk is slow and can retry. Kept equal to [`RELEASE_TIMEOUT`] so that both
-/// waits together (60 s) fit in `torngatd`'s `STOP_LIMIT` with room.
+/// (one sync up to 1.54 s), so 30 s is ten times the longest seen. On a frozen disk (writes that
+/// waited 59 s, issue 160) `shutdown` returns after this wait and tells the caller that the disk
+/// is slow, but the close goes on on its own thread: a process that waits for its blocking
+/// threads as it ends (`torngatd restore` and `recover-store`, whose runtime is dropped at the
+/// end) ends only once the close has finished, and on a disk that never answers it does not end.
+/// `torngatd run` ends without dropping its runtime and is not held. Kept equal to
+/// [`RELEASE_TIMEOUT`] so that both waits together (60 s) fit in `torngatd`'s `STOP_LIMIT` with
+/// room.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Signals about the log and the database of a stopped replica, each kept until it completes.
 struct Released {
-    /// Complete once nothing holds the log, or the database, any more (their close then runs).
+    /// Complete once nothing holds the log, or the database, any more (their close then runs):
+    /// waited for up to [`RELEASE_TIMEOUT`].
     held: Vec<oneshot::Receiver<()>>,
-    /// Complete once the log, or the database, is closed and its lock free.
+    /// Complete once the log, or the database, is closed and its lock free: waited for up to
+    /// [`CLOSE_TIMEOUT`].
     closed: Vec<oneshot::Receiver<()>>,
 }
 
@@ -422,8 +430,8 @@ impl Store {
     /// This store with another bound than [`RELEASE_TIMEOUT`] for [`Store::shutdown`] (clones
     /// made before keep theirs). For tests.
     #[cfg(feature = "test-util")]
-    pub fn with_release_timeout(mut self, held: Duration) -> Self {
-        self.release_timeout = held;
+    pub fn with_release_timeout(mut self, release: Duration) -> Self {
+        self.release_timeout = release;
         self
     }
 
@@ -1139,7 +1147,13 @@ impl Store {
         // When it is the last handle, its drop closes the database (a sync a slow disk makes
         // long): away from this task, so that the waits below time the close too.
         if let Some(local) = local {
-            tokio::task::spawn_blocking(move || drop(local));
+            let close = tokio::task::spawn_blocking(move || drop(local));
+            // Not waited for here (the waits below are); a panic in the close is only logged.
+            tokio::spawn(async move {
+                if let Err(e) = close.await {
+                    tracing::error!(error = %e, "closing the store's database failed");
+                }
+            });
         }
         if let Some(r) = released.as_mut() {
             let late = if !completed_within(&mut r.held, self.release_timeout).await {

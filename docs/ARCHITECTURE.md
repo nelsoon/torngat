@@ -137,8 +137,12 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   for their close, the last handle's sync of pending writes ("did not finish closing": a slow or
   stalled disk). The store's own handle is dropped on a blocking thread, so the close is timed
   even when that handle is the last. Raft's stop itself is not bounded: a disk frozen in the
-  middle of one of Raft's storage calls holds it (#160); in `torngatd run`, `STOP_LIMIT` bounds
-  the stop as a whole.
+  middle of one of Raft's storage calls holds it (#160), and the log's close may run at its end
+  (when Raft's task holds the last handle), before the close wait; in `torngatd run`,
+  `STOP_LIMIT` bounds the stop as a whole. A close past `CLOSE_TIMEOUT` goes on on its thread:
+  `torngatd restore` and `recover-store`, which drop their runtime as they end, end only once it
+  has finished (never, on a disk that does not answer); `torngatd run` ends without waiting
+  (`exit_now`).
 - Store calls are bounded (`crates/store`): a read waits at most `READ_TIMEOUT` (5 s) for the
   leader's read index and its own replica's apply, a write at most `WRITE_TIMEOUT` (10 s) to be
   committed and applied; past that, or without a quorum, they answer `StoreError::Unavailable`
