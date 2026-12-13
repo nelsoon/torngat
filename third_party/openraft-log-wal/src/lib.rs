@@ -62,15 +62,28 @@ where
 
 /// State shared by every clone of a [`WalLogStore`].
 ///
-/// `log` is declared before `released`, so the log (whose drop joins the flush worker and
-/// then releases the directory lock) is gone before the release signals fire.
+/// Fields drop in declaration order: `closing` first, so its signals fire once
+/// no clone is left and only the log's close remains; then `log` (whose drop
+/// writes what is pending, syncs it, joins the flush worker and releases the
+/// directory lock); then `released`, whose signals fire once that is done.
 struct Shared<C>
 where
     C: RaftTypeConfig,
     EntryOf<C>: Clone,
 {
+    closing: std::sync::Mutex<Vec<oneshot::Sender<()>>>,
     log: RwLock<RaftLog<WalTypes<C>>>,
     released: std::sync::Mutex<Vec<oneshot::Sender<()>>>,
+}
+
+/// A receiver that completes (with an error) once `senders` is dropped.
+fn signal(senders: &std::sync::Mutex<Vec<oneshot::Sender<()>>>) -> oneshot::Receiver<()> {
+    let (tx, rx) = oneshot::channel();
+    senders
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(tx);
+    rx
 }
 
 impl<C> Debug for Shared<C>
@@ -107,6 +120,7 @@ where
 
         Ok(Self {
             inner: Arc::new(Shared {
+                closing: std::sync::Mutex::default(),
                 log: RwLock::new(raft_log),
                 released: std::sync::Mutex::default(),
             }),
@@ -114,17 +128,19 @@ where
     }
 
     /// A receiver that completes (with an error, as its sender is dropped) once the last clone
+    /// of this store is being dropped: nothing holds the log any more, and its close (pending
+    /// records written and synced, the flush worker joined) is about to run. [`Self::released`]
+    /// says when the close has ended.
+    pub fn closing(&self) -> oneshot::Receiver<()> {
+        signal(&self.inner.closing)
+    }
+
+    /// A receiver that completes (with an error, as its sender is dropped) once the last clone
     /// of this store is gone and the log has released its directory lock. Dropping a store
     /// does not wait for this, so a caller that wants to reopen the directory at once waits on
     /// the receiver after dropping every clone it controls.
     pub fn released(&self) -> oneshot::Receiver<()> {
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .released
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(tx);
-        rx
+        signal(&self.inner.released)
     }
 }
 

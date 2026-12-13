@@ -8,3 +8,6 @@ Local changes:
 - range_boundary: saturating_add instead of `+ 1` to avoid overflow at u64::MAX.
 - WalLogStore::released: a signal that fires once the last clone is dropped and the directory
   lock is released, so a caller can reopen the directory without polling.
+- WalLogStore::closing: a signal that fires once the last clone is being dropped, before the
+  log's close (pending records synced, flush worker joined), to tell a store that holds no clone
+  any more from one whose close is slow.

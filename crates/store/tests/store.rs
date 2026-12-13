@@ -193,16 +193,45 @@ async fn a_slow_close_is_not_taken_for_a_file_still_in_use() {
     let net = TestNet::default();
     let s = open(&net, dir.path(), 1)
         .await
-        .with_release_timeout(Duration::from_secs(1));
+        .with_release_timeout(Duration::from_secs(2));
     s.initialize(members(&[1])).await.unwrap();
     wait_leader(&[&s], None).await;
-    let close = Duration::from_secs(3);
+    let close = Duration::from_secs(4);
     s.stall_close(close).unwrap();
     let holder = drop_once_shut(&s, s.hold_database().unwrap());
     let started = Instant::now();
     s.shutdown().await.unwrap();
     assert!(started.elapsed() >= close, "{:?}", started.elapsed());
     holder.join().unwrap();
+    net.unregister(1);
+    let s = open(&net, dir.path(), 1).await;
+    s.shutdown().await.unwrap();
+}
+
+/// A close longer than its own limit is reported as a close that did not finish (a slow disk),
+/// not as a file still in use; once the close has ended, a second `shutdown` finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_past_its_limit_says_the_close_did_not_finish() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1)
+        .await
+        .with_release_timeout(Duration::from_secs(2))
+        .with_close_timeout(Duration::from_secs(1));
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    s.stall_close(Duration::from_secs(4)).unwrap();
+    let holder = drop_once_shut(&s, s.hold_database().unwrap());
+    let e = s.shutdown().await.unwrap_err();
+    assert!(e.to_string().contains("did not finish closing"), "{e}");
+    holder.join().unwrap();
+    // The close may run on another thread than the holder's (the last handle may be Raft's), so
+    // the second call is given room to wait for it; it shares the first one's signals.
+    s.clone()
+        .with_close_timeout(Duration::from_secs(30))
+        .shutdown()
+        .await
+        .unwrap();
     net.unregister(1);
     let s = open(&net, dir.path(), 1).await;
     s.shutdown().await.unwrap();

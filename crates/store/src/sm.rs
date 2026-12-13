@@ -55,17 +55,31 @@ pub(crate) enum Signal {
     Closed,
 }
 
-/// Senders dropped together with the last clone of a [`StateMachine`], after its database
-/// handles, to tell waiters the database lock is free.
+/// Senders dropped together with the last clone of a [`StateMachine`], to tell waiters that it
+/// is gone: a waiter's receiver then completes (with an error).
 #[derive(Default)]
-struct Released(Mutex<Vec<oneshot::Sender<()>>>);
+struct OnDrop(Mutex<Vec<oneshot::Sender<()>>>);
+
+impl OnDrop {
+    fn receiver(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(tx);
+        rx
+    }
+}
 
 /// The state machine. Cloning shares the database.
 ///
-/// `released` is declared last: fields drop in declaration order, so by the time the last
-/// clone drops it, that clone's database handles are gone.
+/// Fields drop in declaration order. `closing` is declared first: once the last clone drops it,
+/// nothing holds the database any more and only its close remains (a sync of its journal, which
+/// a slow disk makes long). `released` is declared last: by the time the last clone drops it,
+/// that clone's database handles are gone and the database is closed.
 #[derive(Clone)]
 pub struct StateMachine {
+    closing: Arc<OnDrop>,
     db: Database,
     data: Keyspace,
     meta: Keyspace,
@@ -79,7 +93,7 @@ pub struct StateMachine {
     /// close), for tests. Declared after them and before `released`.
     #[cfg(feature = "test-util")]
     close_stall: Arc<CloseStall>,
-    released: Arc<Released>,
+    released: Arc<OnDrop>,
 }
 
 /// Sleeps for its duration when dropped: a close that takes that long. For tests.
@@ -112,6 +126,7 @@ impl StateMachine {
         let (data, meta, snapshot) = (ks("sm_data")?, ks("sm_meta")?, ks("sm_snapshot")?);
         let (events, _) = broadcast::channel(WATCH_BUFFER);
         Ok(Self {
+            closing: Arc::default(),
             db,
             data,
             meta,
@@ -144,15 +159,16 @@ impl StateMachine {
     }
 
     /// A receiver that completes once every clone of this state machine, and every snapshot
+    /// view taken from it, is being dropped: nothing holds the database any more, and its close
+    /// has begun or is about to ([`StateMachine::released`] says when it has ended).
+    pub fn closing(&self) -> oneshot::Receiver<()> {
+        self.closing.receiver()
+    }
+
+    /// A receiver that completes once every clone of this state machine, and every snapshot
     /// view taken from it, is dropped and the database lock is free again.
     pub fn released(&self) -> oneshot::Receiver<()> {
-        let (tx, rx) = oneshot::channel();
-        self.released
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(tx);
-        rx
+        self.released.receiver()
     }
 
     /// Reads a key from local state. Callers needing linearizability must first confirm

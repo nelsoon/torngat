@@ -151,13 +151,53 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// write waits for what a read waits for, then for two fsyncs.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long [`Store::shutdown`] waits for the log and the database to be released.
-const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long [`Store::shutdown`] waits for every holder of the log and the database to let go of
+/// them (Raft's tasks, reads in flight). Longer means a holder that does not end: a leak, reported
+/// as "still in use". Their close is not counted here: see [`CLOSE_TIMEOUT`].
+pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Signals that the log and the database of a stopped replica are released.
+/// How long [`Store::shutdown`] then waits for the log and the database to close: the last
+/// holder's drop writes what is pending and syncs it (the log, then the database's journal), and
+/// joins their workers. Longer means a slow or stalled disk, not a leak, and is reported so.
+///
+/// Why 30 s (issue 397, owner decision Q205 a): closes measured under heavy load took 0.5 to 3 s
+/// (one sync up to 1.54 s), so 30 s is ten times the longest seen; a frozen disk (writes that
+/// waited 59 s, issue 160) is not waited out, and the caller (restore, recovery, a member start)
+/// is told that the disk is slow and can retry. Kept equal to [`RELEASE_TIMEOUT`] so that both
+/// waits together (60 s) fit in `torngatd`'s `STOP_LIMIT` with room.
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Signals about the log and the database of a stopped replica, each kept until it completes.
 struct Released {
-    sm: Option<oneshot::Receiver<()>>,
-    log: Option<oneshot::Receiver<()>>,
+    /// Complete once nothing holds the log, or the database, any more (their close then runs).
+    held: Vec<oneshot::Receiver<()>>,
+    /// Complete once the log, or the database, is closed and its lock free.
+    closed: Vec<oneshot::Receiver<()>>,
+}
+
+/// Waits until every receiver in `rxs` has completed, removing each one that has, or `limit` of
+/// wall time has passed; whether they all completed. Wall time: under a paused or accelerated test
+/// clock a tokio timeout would expire early.
+async fn completed_within(rxs: &mut Vec<oneshot::Receiver<()>>, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        let wait = async {
+            while let Some(rx) = rxs.last_mut() {
+                // A receiver completes (with an error) once its sender is dropped: the signal.
+                let _ = rx.await;
+                rxs.pop();
+            }
+        };
+        if tokio::time::timeout(Duration::from_millis(100), wait)
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+    }
 }
 
 /// A store replica.
@@ -174,8 +214,10 @@ pub struct Store {
     /// [`READ_TIMEOUT`] and [`WRITE_TIMEOUT`]; tests may shorten them ([`Store::with_timeouts`]).
     read_timeout: Duration,
     write_timeout: Duration,
-    /// [`RELEASE_TIMEOUT`]; tests may shorten it ([`Store::with_release_timeout`]).
+    /// [`RELEASE_TIMEOUT`] and [`CLOSE_TIMEOUT`]; tests may shorten them
+    /// ([`Store::with_release_timeout`], [`Store::with_close_timeout`]).
     release_timeout: Duration,
+    close_timeout: Duration,
     /// Reads and writes asked of this store (all its clones), for tests.
     #[cfg(feature = "test-util")]
     ops: Arc<OpCounts>,
@@ -334,8 +376,8 @@ impl Store {
         let log = WalLogStore::<TypeConfig>::open(log_dir)?;
         let sm = sm::StateMachine::open(dir.join("sm"))?;
         let released = Released {
-            sm: Some(sm.released()),
-            log: Some(log.released()),
+            held: vec![sm.closing(), log.closing()],
+            closed: vec![sm.released(), log.released()],
         };
         let local = sm.clone();
         let raft = openraft::Raft::new(id, config, network, log, sm)
@@ -350,6 +392,7 @@ impl Store {
             read_timeout: READ_TIMEOUT,
             write_timeout: WRITE_TIMEOUT,
             release_timeout: RELEASE_TIMEOUT,
+            close_timeout: CLOSE_TIMEOUT,
             #[cfg(feature = "test-util")]
             ops: Arc::default(),
             #[cfg(feature = "test-util")]
@@ -379,6 +422,14 @@ impl Store {
     #[cfg(feature = "test-util")]
     pub fn with_release_timeout(mut self, held: Duration) -> Self {
         self.release_timeout = held;
+        self
+    }
+
+    /// This store with another bound than [`CLOSE_TIMEOUT`] for [`Store::shutdown`] (clones made
+    /// before keep theirs). For tests.
+    #[cfg(feature = "test-util")]
+    pub fn with_close_timeout(mut self, close: Duration) -> Self {
+        self.close_timeout = close;
         self
     }
 
@@ -1048,6 +1099,11 @@ impl Store {
     /// released, so the directory can be reopened immediately, provided every other clone of
     /// this `Store` has finished its calls (a read in flight keeps the database open until it
     /// returns). The store answers [`StoreError::Closed`] afterwards.
+    ///
+    /// It waits in two steps, each with its own error (`TimedOut`): [`RELEASE_TIMEOUT`] for
+    /// every holder of the log and the database to let go ("still in use": a holder that does
+    /// not end), then [`CLOSE_TIMEOUT`] for their close ("did not finish closing": a slow or
+    /// stalled disk). A later call waits again for what had not completed.
     pub async fn shutdown(&self) -> Result<(), StoreError> {
         self.stopping.store(true, Ordering::SeqCst);
         let mut released = self.released.lock().await;
@@ -1067,36 +1123,20 @@ impl Store {
                 .take(),
         );
         if let Some(r) = released.as_mut() {
-            // A receiver completes (with an error) once its sender is dropped with the last
-            // handle, which is the signal. The deadline is wall time: under a paused or
-            // accelerated test clock a tokio timeout would expire early.
-            let deadline = Instant::now() + self.release_timeout;
-            loop {
-                let wait = async {
-                    if let Some(rx) = r.sm.as_mut() {
-                        let _ = rx.await;
-                        r.sm = None;
-                    }
-                    if let Some(rx) = r.log.as_mut() {
-                        let _ = rx.await;
-                        r.log = None;
-                    }
-                };
-                if tokio::time::timeout(Duration::from_millis(100), wait)
-                    .await
-                    .is_ok()
-                {
-                    *released = None;
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    stopped?;
-                    return Err(StoreError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "log or database still in use after shutdown",
-                    )));
-                }
-            }
+            let late = if !completed_within(&mut r.held, self.release_timeout).await {
+                "log or database still in use after shutdown"
+            } else if !completed_within(&mut r.closed, self.close_timeout).await {
+                "log or database did not finish closing after shutdown: the disk is slow or \
+                 stalled (nothing holds them any more)"
+            } else {
+                *released = None;
+                return stopped;
+            };
+            stopped?;
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                late,
+            )));
         }
         stopped
     }

@@ -123,11 +123,14 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   restart waits for a later pass.
 - `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
   join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
-  then the store, within `STOP_LIMIT` or until a second signal; then it exits without dropping
+  then the store, within `STOP_LIMIT` (90 s) or until a second signal; then it exits without dropping
   its runtime (`exit_now`), so the agent's tasks and the tools they run are left to systemd as
   before. A call that meets the stopping store answers `UNAVAILABLE` (`StoreError::Closed`:
   Raft's "stopped" after `Store::shutdown` was called; Raft stopping by itself stays an internal
-  error). The agent role exits at once on a stop signal. Raft stopping by itself on a controller
+  error). `Store::shutdown` waits in two steps, each with its own error: up to `RELEASE_TIMEOUT`
+  (30 s) until nothing holds the log and the database ("still in use": a leak), then up to
+  `CLOSE_TIMEOUT` (30 s) for their close, the last handle's sync of pending writes ("did not
+  finish closing": a slow or stalled disk). The agent role exits at once on a stop signal. Raft stopping by itself on a controller
   (a storage error, a snapshot the store refuses) also stops `torngatd run`, through the same stop
   order, with status 1 (`Store::fatal`), so that systemd starts it again; until then the store
   answers nothing, local reads included.

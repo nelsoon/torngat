@@ -2790,10 +2790,14 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 }
 
 /// How long the controller's stop may take before `torngatd run` ends anyway: the servers' grace
-/// (`STOP_GRACE`, 1 s), Raft's stop and the store's wait for its files to be released (30 s at
-/// most), and running volume formats (seconds) alongside, with room. Within the unit's
-/// `TimeoutStopSec`. The store survives an abrupt end by design (as after a power loss).
-const STOP_LIMIT: Duration = Duration::from_secs(60);
+/// (`STOP_GRACE`, 1 s), Raft's stop and the store's two waits (for its files' holders to let go,
+/// `torngat_store::RELEASE_TIMEOUT`, then for their close, `CLOSE_TIMEOUT`: 60 s at most
+/// together), and running volume formats (seconds) alongside, with room, so that the store reports
+/// a slow close itself rather than being cut short by this limit (issue 397). Within the unit's
+/// `TimeoutStopSec` (120 s): a frozen disk (issue 160) that holds the store's stop longer still
+/// ends here, before systemd's SIGKILL. The store survives an abrupt end by design (as after a
+/// power loss).
+const STOP_LIMIT: Duration = Duration::from_secs(90);
 
 /// How a stop sequence ended ([`race_stop`]).
 #[derive(Debug, PartialEq)]
@@ -3820,6 +3824,14 @@ mod tests {
             let timeout = timeout.unwrap();
             assert!(STOP_LIMIT + torngat_controller::STOP_GRACE < Duration::from_secs(timeout));
         }
+    }
+
+    /// The store's two waits at its stop fit in [`STOP_LIMIT`] after the servers' grace (issue
+    /// 397), so that a slow close is reported by the store and not cut short.
+    #[test]
+    fn the_stores_shutdown_waits_fit_in_the_stop_limit() {
+        let store = torngat_store::RELEASE_TIMEOUT + torngat_store::CLOSE_TIMEOUT;
+        assert!(torngat_controller::STOP_GRACE + store < STOP_LIMIT);
     }
 
     /// `torngatd controller ARGS`'s API listeners, or the parse error.
