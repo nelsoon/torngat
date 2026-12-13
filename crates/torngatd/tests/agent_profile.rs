@@ -1212,9 +1212,10 @@ fn every_profile_denies_the_node_s_secrets() {
 }
 
 /// RR-5 (#240, round 1): what the forced sweep reads is allowed to the agent and denied by no
-/// rule: its own control group (`/proc/self/cgroup`, which AppArmor sees as `/proc/<pid>/cgroup`),
-/// and the VM slice's groups and their `cgroup.procs` under `/sys/fs/cgroup`, wherever systemd
-/// puts them; never a write there.
+/// rule: its own control group (`/proc/self/cgroup`, which AppArmor sees as `/proc/<pid>/cgroup`;
+/// the rule cannot say "self only", so it allows the control group path of any process root
+/// owns), and the VM slice's groups and their `cgroup.procs` under `/sys/fs/cgroup`, wherever
+/// systemd puts them (readable already through `/sys/** r`); never a write there.
 #[test]
 fn the_forced_sweep_s_reads_are_allowed() {
     for path in [

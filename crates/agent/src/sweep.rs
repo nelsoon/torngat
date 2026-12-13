@@ -128,15 +128,16 @@ impl Sweeps {
             return;
         }
         st.running = true;
+        // Not spawned under the std mutex; `running` is set, so no other `note` spawns meanwhile.
+        drop(st);
         let task = tokio::spawn(sweep(
             self.sweeper.clone(),
             self.state.clone(),
             [self.changed.clone(), self.ended.clone(), self.wake.clone()],
         ));
-        // Under the state's lock: the one it replaces ended already (it cleared `running`
-        // under that lock before it returned).
+        // The task it replaces cleared `running` under the state's lock, after its last step: it
+        // may not have returned yet, but aborting it now stops no work in progress.
         *lock(&self.task) = Some(crate::Aborting(task));
-        drop(st);
     }
 
     /// What the node reports of its sweeps for removal `forced`, the one the roles it reports
@@ -213,6 +214,11 @@ async fn sweep(
                 Some(f) if st.failure.as_ref() != Some(f) => tracing::error!(
                     removal = number,
                     "{f}: swept again later (logged again when this changes)"
+                ),
+                // The same as before, but the first sweep since the node was newly told forced.
+                Some(f) if log => tracing::warn!(
+                    removal = number,
+                    "{f}, as before: swept again later (logged again when this changes)"
                 ),
                 Some(_) => tracing::debug!(removal = number, "the sweep is still not clean"),
                 None => tracing::info!(

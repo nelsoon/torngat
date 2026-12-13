@@ -1467,12 +1467,14 @@ impl Kept {
     /// carry a removal of `compute` forced, after roles that did not, begin a sweep of the
     /// node's guests ([`sweep`]), which runs beside the session: this never waits for it.
     fn take_roles(&self, follow: &controllers::Follow, json: Option<&[u8]>) {
-        self.take(follow, json);
-        self.roles_kept();
+        // Only roles on disk that changed are followed (at the handler's rate otherwise).
+        if self.take(follow, json) {
+            self.roles_kept();
+        }
     }
 
-    /// [`Self::take_roles`], but for what follows the roles kept.
-    fn take(&self, follow: &controllers::Follow, json: Option<&[u8]>) {
+    /// [`Self::take_roles`], but for what follows the roles kept: whether new roles were written.
+    fn take(&self, follow: &controllers::Follow, json: Option<&[u8]>) -> bool {
         let mut kept = self.roles();
         let Some(json) = json else {
             if kept.on_disk.roles().is_none() && !kept.none_sent {
@@ -1482,26 +1484,29 @@ impl Kept {
                      role, so it runs no guest path unless it still has instances)"
                 );
             }
-            return;
+            return false;
         };
         if kept.seen.as_deref() == Some(json) {
-            return;
+            return false;
         }
+        let mut written = false;
         match roles::take(json) {
             Ok(taken) if kept.on_disk.roles() != Some(&taken) => {
                 if let Err(e) = blocking(|| roles::write(&follow.dir, &taken)) {
                     tracing::error!(error = %e, "the node's roles sent cannot be kept: tried again");
                     kept.unkept = Some(taken);
-                    return;
+                    return false;
                 }
                 tracing::info!(roles = ?taken.roles, "the node's roles are kept");
                 kept.on_disk = roles::OnDisk::Roles(taken);
                 kept.unkept = None;
+                written = true;
             }
             Ok(_) => kept.unkept = None,
             Err(e) => tracing::error!(error = %e, "the node's roles sent are not taken"),
         }
         kept.seen = Some(json.to_vec());
+        written
     }
 
     /// Whether the agent must start again: whether the node is to run its guest paths, by the
@@ -1568,10 +1573,9 @@ impl Kept {
     /// read of the roles kept on disk (`active` with them holding `compute`, else `held` while
     /// the agent runs its guest paths or instances remain as last found, else `off`), so that the
     /// report is whole between new roles and the next decision; and what is unfinished, the
-    /// first of: a sweep that left
-    /// processes in the VM slice (`units`), instances it cannot count (`state`), tables it cannot
-    /// empty (`tables`). Checked as the controller checks it: one that fails is logged and not
-    /// sent, so it never refuses the rest of the status.
+    /// first of: a sweep that left processes in the VM slice (`units`), instances it cannot count
+    /// (`state`), tables it cannot empty (`tables`). Checked as the controller checks it: one
+    /// that fails is logged and not sent, so it never refuses the rest of the status.
     fn compute_report(&self) -> Option<torngat_api::node::ComputeReport> {
         use torngat_api::node::{self as n, ComputeState};
         let (state, instances, removal, forced, tables) = {
@@ -1879,8 +1883,9 @@ async fn report(
 
 /// Keeps the controller's copy of the node's status current, from what the session registered
 /// (`last`): the host status at once and every [`HOST_EVERY`], and as soon as the membership or
-/// the compute report changes; the inventory at once (the session registers without asking the disks, which can take
-/// a while), then every [`INVENTORY_EVERY`]. Only a status that changed is sent.
+/// the compute report changes; the inventory at once (the session registers without asking the
+/// disks, which can take a while), then every [`INVENTORY_EVERY`]. Only a status that changed is
+/// sent.
 async fn refresh_inventory(
     mut client: ControlClient<Channel>,
     mut last: torngat_api::node::NodeStatus,
@@ -3407,6 +3412,29 @@ mod tests {
         let before = tokio::time::Instant::now();
         sweep_ends(&kept).await;
         assert_eq!(before.elapsed(), sweep::SWEEP_RETRY);
+    }
+
+    /// RR-5 (#240, round 2): roles taken again unchanged (as each message of the controller
+    /// brings them) do not wake the status loop (`refresh_inventory`); new roles on disk do.
+    #[tokio::test(start_paused = true)]
+    async fn unchanged_roles_do_not_wake_the_status_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let kept = sweeping(&FakeSweeper::default());
+        let woken = async || {
+            tokio::time::timeout(Duration::from_secs(1), kept.0.sweeps.changed())
+                .await
+                .is_ok()
+        };
+        kept.take_roles(&f, Some(COMPUTE));
+        assert!(woken().await, "new roles");
+        for _ in 0..3 {
+            kept.take_roles(&f, Some(COMPUTE));
+        }
+        kept.take_roles(&f, None);
+        assert!(!woken().await, "the same roles again");
+        kept.take_roles(&f, Some(NONE));
+        assert!(woken().await, "new roles");
     }
 
     /// RR-5 (#240, round 1): the report is whole between new roles and the next decision on the

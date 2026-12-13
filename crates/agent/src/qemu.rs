@@ -1989,9 +1989,16 @@ mod tests {
         systemd.failing();
         let _ = sweep.stop_units().await;
         assert!(sweep.left().await.is_err());
-        // A group that is not one.
+        // A group that is not one. The second would resolve to a group that is there (with two
+        // processes): refused for its `..`, not because nothing is found.
+        let through = "/elsewhere.slice/../torngat.slice/torngat-vms.slice";
+        assert_eq!(
+            processes_in(&root, &root.join(&through[1..]), false).unwrap(),
+            2
+        );
         for bad in [
             "torngat.slice/torngat-vms.slice",
+            through,
             "/torngat.slice/../torngat-vms.slice",
             "/torngat.slice//torngat-vms.slice",
             "/torngat.slice/other.slice",

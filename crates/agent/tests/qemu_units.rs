@@ -793,7 +793,10 @@ async fn the_forced_sweep_empties_the_vm_slice() {
         assert!(!active(u), "{u} still runs");
     }
     assert_eq!(sweep.left().await.unwrap(), 0);
-    assert!(active(image), "an image import is stopped by the sweep");
+    assert!(
+        active(image),
+        "the sweep stopped the image import: it must run on"
+    );
     let _ = Command::new("systemctl").args(["stop", image]).status();
     // Its state stays (the sweep removes none); removed here, as a release would.
     r.forget(&BTreeSet::new()).await;

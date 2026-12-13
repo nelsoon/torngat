@@ -665,15 +665,15 @@ pub struct NodeRoles {
 
 /// A removal of one of a node's roles, as the node is told it ([`NodeRoles::removals`]): the
 /// role, the removal's number, and whether its force has started. A node is told nothing of a
-/// force that waits, nor of its time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// force that waits, nor of its time. Written as it is; read only through `known_removals`
+/// (which skips a role this release does not know), so it has no `Deserialize` of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RemovalTold {
     pub role: Role,
     /// The removal's number (from 1), as its record has it.
     pub number: u64,
     /// The force of this removal has started. For `compute` the node then stops every guest on
-    /// it, through systemd. Read as `false` when absent.
-    #[serde(default)]
+    /// it, through systemd. Read as `false` when absent (`known_removals`).
     pub forced: bool,
 }
 

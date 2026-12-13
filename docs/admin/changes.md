@@ -38,8 +38,8 @@ node; without them no update can be made.
   of `compute` is forced stops every guest on it: each is asked to shut down and given 120 seconds, then systemd
   stops every `torngat-vm-*` unit and `torngat-vms.slice`. That also ends the short units that make or remove an
   instance's files on the node, which are done again later. The sweep removes nothing itself: disks, volumes and keys
-  are kept, and an instance's state on the node stays until the instance leaves the node. The controllers of this release never tell a node so: they do not
-  force the removal of `compute`.
+  are kept, and an instance's state on the node stays until the instance leaves the node. The controllers of this
+  release never tell a node so: they do not force the removal of `compute`.
 - Image imports and volume fills (`qemu-img`, in `torngat-image-<uid>` units) now run in a slice of their own,
   `torngat-images.slice`, instead of `torngat-vms.slice`: stopping the instances' slice no longer stops them.
 
