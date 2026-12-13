@@ -1,22 +1,62 @@
 //! A line the operator types that must not be shown: the recovery code of `restore` (#349).
 
 use std::io::BufRead;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 
+use rustix::termios::{LocalModes, OptionalActions, Termios, isatty, tcgetattr, tcsetattr};
 use zeroize::Zeroizing;
 
 use crate::Res;
 
-/// Reads a line from `input`, whose file is `term`.
+/// Reads a line from `input`, whose file is `term`. When `term` is a terminal, its echo is off
+/// while the line is read (the newline alone is shown) and its settings are put back after, read
+/// or not; from a pipe or a file the line is read as is.
+///
+/// A stop signal while it reads (Ctrl-C) ends the process as before, with the echo still off:
+/// bash puts its terminal back for a job a signal ended (checked), otherwise `stty echo` does.
 pub(crate) fn read_hidden(term: impl AsFd, input: &mut impl BufRead) -> Res<Zeroizing<String>> {
-    let _ = term;
+    let term = term.as_fd();
+    let _echo_off = if isatty(term) {
+        Some(EchoOff::new(term)?)
+    } else {
+        None
+    };
     let mut s = Zeroizing::new(String::with_capacity(256));
     input.read_line(&mut s)?;
     Ok(s)
 }
 
+/// A terminal's echo turned off, and its settings as they were before, put back on drop.
+struct EchoOff<'a> {
+    term: BorrowedFd<'a>,
+    before: Termios,
+}
+
+impl<'a> EchoOff<'a> {
+    fn new(term: BorrowedFd<'a>) -> Res<Self> {
+        let before = tcgetattr(term)?;
+        let mut quiet = before.clone();
+        quiet.local_modes.remove(LocalModes::ECHO);
+        quiet.local_modes.insert(LocalModes::ECHONL);
+        tcsetattr(term, OptionalActions::Now, &quiet)?;
+        Ok(Self { term, before })
+    }
+}
+
+impl Drop for EchoOff<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = tcsetattr(self.term, OptionalActions::Now, &self.before) {
+            eprintln!(
+                "warning: the terminal's settings could not be put back ({e}): run `stty sane`"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
     use std::fs::File;
     use std::io::{BufReader, Read, Write};
     use std::time::{Duration, Instant};

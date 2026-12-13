@@ -282,7 +282,7 @@ enum Cmd {
     /// Set this machine up as the one controller of the cluster a backup was made of: on an empty
     /// state directory, or in place on a stopped node of that cluster (its name, key, volumes and
     /// instances kept; its copy of the store set aside). Every membership of the backup ends. Asks
-    /// for the recovery code.
+    /// for the recovery code, not shown as it is typed.
     Restore {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
