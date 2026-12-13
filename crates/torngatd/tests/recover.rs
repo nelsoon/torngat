@@ -816,6 +816,60 @@ fn a_second_recovery_has_nothing_to_recover() {
     assert!(trees(&lost.data) == before, "a refusal changed the node");
 }
 
+/// A recovery drops what each node reported of its membership and when it was stored, as a restore
+/// does (#240, owner's decisions Q120 b, Q190 a): a report stored before the recovery may predate
+/// a join, so after it a report is believed only if it was stored after it. The rest of the record
+/// is kept, and a record without a report byte for byte; until its node reports again, the member
+/// gate refuses it.
+#[test]
+fn a_recovery_drops_the_nodes_membership_reports() {
+    let reported = serde_json::to_vec(&serde_json::json!({
+        "metadata": {"name": "r6", "scope": {"kind": "platform"}},
+        "spec": {"roles": ["compute"]},
+        "status": {
+            "phase": "active",
+            "agent_version": "2026.12.0",
+            "membership": {},
+            "membership_time": "2026-12-11T10:00:00Z"
+        },
+    }))
+    .unwrap();
+    let plain = node_row("r7", &["compute"]);
+    let rows = [(node_key("r6"), reported), plain.clone()];
+    let lost = Lost::with(async |stores, _| {
+        for (k, v) in rows {
+            stores[0].put(k, v, Precondition::None).await.unwrap();
+        }
+    });
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(ok, "{out}");
+    let (r6, r7, members) = lost.read(async |s| {
+        let get = async |n: &str| s.get(&node_key(n)).await.unwrap().unwrap().value;
+        (
+            get("r6").await,
+            get("r7").await,
+            torngat_members::read(s).await.unwrap(),
+        )
+    });
+    let r6: torngat_api::node::Node = serde_json::from_slice(&r6).unwrap();
+    assert_eq!(r6.status.membership, None, "the report dropped");
+    assert_eq!(r6.status.membership_time, None, "its time dropped");
+    assert_eq!(r6.status.agent_version.as_deref(), Some("2026.12.0"));
+    assert_eq!(
+        r6.spec.roles,
+        [torngat_api::node::Role::Compute].into_iter().collect()
+    );
+    assert_eq!(r7, plain.1, "kept byte for byte");
+    let m = match torngat_members::admit::gate(&r6, &members) {
+        Err(torngat_members::admit::Refusal::Precondition(m)) => m,
+        other => format!("not refused as a precondition: {other:?}"),
+    };
+    assert!(
+        m.contains("node r6 does not report its membership of the store"),
+        "{m}"
+    );
+}
+
 /// The roles and members are taken from what the store holds once its whole log is applied, not
 /// from what it had applied when the command read it: entries `n1` appended while cut off from the
 /// others (never committed, so not applied before the recovery) give a node `n9` the role
