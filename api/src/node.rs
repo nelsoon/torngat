@@ -1102,8 +1102,10 @@ pub enum ComputeState {
     Held,
     /// No guest path, and no instance kept.
     Off,
-    /// A state a later release reports: read, checked as `held` is, and it decides nothing.
-    /// Never sent by this release.
+    /// A state a later release reports: read, and checked as `held` is. The state itself decides
+    /// nothing: it is not `off`, so it ends no removal `done`, while the report's `removal` and
+    /// `swept` are read as from any state (a `swept` of a removal whose force started releases
+    /// its instances). Never sent by this release.
     #[serde(other)]
     Unknown,
 }

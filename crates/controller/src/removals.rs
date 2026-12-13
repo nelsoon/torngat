@@ -219,30 +219,32 @@ impl Held {
 }
 
 /// One pass of the leader over the removals of `compute` (#240 RR-6), at `now` (spec 4.6). Reads
-/// the node records, the removal records and, when a node lacks `compute`, the instances, in one
-/// linearizable view; then, for each node, after a confirmation of the leadership before each
-/// write:
+/// the node records and the removal records in one linearizable read and, when a node lacks
+/// `compute`, the instances in a second one; then, for each node, after a confirmation of the
+/// leadership before each write:
 ///
 /// 1. opens a removal (number plus 1) where the role is absent, none is open, and an instance is
-///    assigned to the node, or, with no record at all, the node reports its compute side not
-///    `off` (a repair: a role taken away before this release, a restore, an instance placed by a
-///    pass that read the roles before);
+///    assigned to the node or the node reports its compute side not `off` (a repair: a role
+///    taken away before this release, a restore, an instance placed by a pass that read the
+///    roles before, or after an end); in one transaction conditioned on the node record as read,
+///    so that no record is left for a node deleted meanwhile;
 /// 2. ends one `cancelled` where the role is back and it has no force (a repair: the API gives
 ///    the role back and cancels in one write);
 /// 3. takes off the node each instance wanted stopped and reported stopped at its current
 ///    generation, one compare-and-swap each; its volumes stay where they are;
-/// 4. starts a due force: `force_started`, written once by compare-and-swap on the record as
+/// 4. ends an unstarted one `done` when no instance is assigned to the node and the node reports
+///    that number with its compute side `off` (before a due force starts: nothing is left to
+///    force);
+/// 5. starts a due force: `force_started`, written once by compare-and-swap on the record as
 ///    read again (a change or a withdrawal that landed first wins);
-/// 5. after a started force, only on the node's report `swept` of that removal's number (stored
+/// 6. after a started force, only on the node's report `swept` of that removal's number (stored
 ///    by `Register` after `validate()`), takes every instance off the node, then ends it
-///    `forced`;
-/// 6. ends an unstarted one `done` when no instance is assigned to the node and the node reports
-///    that number with its compute side `off`.
+///    `forced`.
 ///
 /// Nothing is taken off a node that does not report (a silent node keeps its instances). A
 /// record that cannot be read decides nothing for its node, nor does a node record that cannot
-/// be read; an instance that does not decode may be on any node, and no removal ends `done`
-/// while one is there. `failed` is never written: it is computed for display.
+/// be read; an instance that does not decode may be on any node, and no removal ends, `done` or
+/// `forced`, while one is there. `failed` is never written: it is computed for display.
 pub async fn compute_once(
     store: &Store,
     now: OffsetDateTime,
@@ -259,14 +261,14 @@ pub async fn compute_once(
         if k.has_prefix(&nodes_prefix) {
             nodes.insert(k, v);
         } else if let Some(n) = removal::compute_node_of(&k) {
-            records.insert(n, removal::decode_removal(&v.value));
+            records.insert(n, (v.revision, removal::decode_removal(&v.value)));
         }
     }
     let mut undecided = BTreeMap::new();
-    let mut nodes: Vec<Node> = nodes
+    let mut nodes: Vec<(Node, u64)> = nodes
         .into_iter()
         .filter_map(|(k, v)| match serde_json::from_slice::<Node>(&v.value) {
-            Ok(n) => Some(n),
+            Ok(n) => Some((n, v.revision)),
             Err(_) => {
                 if let Some(name) = k
                     .as_str()
@@ -281,11 +283,11 @@ pub async fn compute_once(
         })
         .collect();
     // Only nodes without `compute`, and records not over, have anything to do.
-    nodes.retain(|n| {
+    nodes.retain(|(n, _)| {
         !n.spec.roles.contains(&Role::Compute)
             || records
                 .get(&n.metadata.name)
-                .is_some_and(|r| r.as_ref().map_or(true, |r| !r.is_over()))
+                .is_some_and(|(_, r)| r.as_ref().map_or(true, |r| !r.is_over()))
     });
     if nodes.is_empty() {
         finish_refused(undecided);
@@ -293,12 +295,12 @@ pub async fn compute_once(
     }
     let (instances, unreadable) = read_instances(store, &nodes).await?;
     let mut steps = Vec::new();
-    for node in &nodes {
+    for (node, revision) in &nodes {
         let name = &node.metadata.name;
         let record = match records.remove(name) {
             None => None,
-            Some(Ok(r)) => Some(r),
-            Some(Err(_)) => {
+            Some((rev, Ok(r))) => Some((rev, r)),
+            Some((_, Err(_))) => {
                 undecided.insert(
                     name.clone(),
                     "its removal record of compute cannot be read".to_owned(),
@@ -307,20 +309,27 @@ pub async fn compute_once(
             }
         };
         let held = instances.get(name).map(Vec::as_slice).unwrap_or_default();
-        let r = one_node(store, node, record, held, unreadable, now, &mut steps).await;
-        if let Err(e) = r {
-            match e {
-                ReconcileError::NotLeader => return Err(e),
-                e => {
-                    undecided.insert(name.clone(), e.to_string());
-                }
+        let at = Read {
+            node,
+            revision: *revision,
+            record,
+            held,
+            unreadable,
+        };
+        match one_node(store, at, now, &mut steps).await {
+            Ok(None) => {}
+            Ok(Some(why)) => {
+                undecided.insert(name.clone(), why.to_owned());
+            }
+            Err(ReconcileError::NotLeader) => return Err(ReconcileError::NotLeader),
+            Err(e) => {
+                undecided.insert(name.clone(), e.to_string());
             }
         }
     }
     finish_refused(undecided);
     Ok(steps)
 }
-
 /// Logs each node newly undecided (or for another reason), and keeps the set until the next pass.
 fn finish_refused(undecided: BTreeMap<Name, String>) {
     let mut last = COMPUTE_REFUSED
@@ -339,14 +348,17 @@ fn finish_refused(undecided: BTreeMap<Name, String>) {
 /// on any node). Read only when one of them lacks `compute`.
 async fn read_instances(
     store: &Store,
-    nodes: &[Node],
+    nodes: &[(Node, u64)],
 ) -> Result<(BTreeMap<Name, Vec<Held>>, bool), ReconcileError> {
     let mut by_node: BTreeMap<Name, Vec<Held>> = BTreeMap::new();
-    if nodes.iter().all(|n| n.spec.roles.contains(&Role::Compute)) {
+    if nodes
+        .iter()
+        .all(|(n, _)| n.spec.roles.contains(&Role::Compute))
+    {
         return Ok((by_node, false));
     }
     let wanted: std::collections::BTreeSet<&Name> =
-        nodes.iter().map(|n| &n.metadata.name).collect();
+        nodes.iter().map(|(n, _)| &n.metadata.name).collect();
     let (rows, _) = store
         .read_prefixes(&[crate::keys::all_instances()?])
         .await
@@ -368,21 +380,35 @@ async fn read_instances(
     Ok((by_node, unreadable))
 }
 
-/// The steps of [`compute_once`] for one node, its removal record `record` (`None`: none) and the
-/// instances assigned to it (`held`).
+/// What [`compute_once`] read of one node: its record and that record's revision, its removal
+/// record of `compute` with its revision (`None`: none), the instances assigned to it, and
+/// whether any instance does not decode (it may be on this node).
+struct Read<'a> {
+    node: &'a Node,
+    revision: u64,
+    record: Option<(u64, Removal)>,
+    held: &'a [Held],
+    unreadable: bool,
+}
+
+/// The steps of [`compute_once`] for one node. `Some(why)` when nothing can be decided for it.
 async fn one_node(
     store: &Store,
-    node: &Node,
-    record: Option<Removal>,
-    held: &[Held],
-    unreadable: bool,
+    at: Read<'_>,
     now: OffsetDateTime,
     steps: &mut Vec<ComputeStep>,
-) -> Result<(), ReconcileError> {
+) -> Result<Option<&'static str>, ReconcileError> {
+    let Read {
+        node,
+        revision,
+        record,
+        held,
+        unreadable,
+    } = at;
     let name = &node.metadata.name;
     let report = node.status.compute.as_ref();
     let has_role = node.spec.roles.contains(&Role::Compute);
-    let open = record.as_ref().filter(|r| !r.is_over());
+    let open = record.as_ref().map(|(_, r)| r).filter(|r| !r.is_over());
     if has_role {
         // 2. The role is back: a removal without a force is cancelled (the API does it in the
         // same write as the role; this repairs one left open).
@@ -407,37 +433,30 @@ async fn one_node(
                 steps.push(ComputeStep::Cancelled(name.clone(), number));
             }
         }
-        return Ok(());
+        return Ok(None);
     }
-    // 1. Open one where something is still there.
+    // 1. Open one where something is still there (spec 4.6.1: an instance assigned, or a report
+    // that is not `off`).
     let reports_held = report.is_some_and(|c| c.state != torngat_api::node::ComputeState::Off);
     let r = match open {
         Some(r) => r.clone(),
-        None if !held.is_empty() || (record.is_none() && reports_held) => {
-            let number = record.as_ref().map_or(Some(1), |l| l.number.checked_add(1));
-            let Some(number) = number else {
-                return Ok(());
+        None if !held.is_empty() || reports_held => {
+            let last = record.as_ref().map(|(_, r)| r);
+            let Some(number) = last.map_or(Some(1), |l| l.number.checked_add(1)) else {
+                return Ok(Some("its removal numbers of compute are exhausted"));
             };
+            let o = Removal::open(number, now);
             confirm(store).await?;
-            let opened = removal::change(store, name, Role::Compute, |last| match last {
-                None if number == 1 => Some(Removal::open(1, now)),
-                Some(l) if l.is_over() && l.number.checked_add(1) == Some(number) => {
-                    Some(Removal::open(number, now))
-                }
-                _ => None,
-            })
-            .await?;
-            match opened {
-                Some(o) if o.number == number && !o.is_over() => {
-                    tracing::info!(node = %name, number, instances = held.len(),
-                        "removal of compute opened: the role is absent and the node still holds something");
-                    steps.push(ComputeStep::Opened(name.clone(), number));
-                    o
-                }
-                _ => return Ok(()),
+            if !open_with_node(store, node, revision, record.as_ref(), &o).await? {
+                // Its node record or its removal record changed meanwhile: the next round.
+                return Ok(None);
             }
+            tracing::info!(node = %name, number, instances = held.len(),
+                "removal of compute opened: the role is absent and the node still holds something");
+            steps.push(ComputeStep::Opened(name.clone(), number));
+            o
         }
-        None => return Ok(()),
+        None => return Ok(None),
     };
     let number = r.number;
     // 3. Stopped instances leave the node.
@@ -445,7 +464,7 @@ async fn one_node(
     for h in held.iter().filter(|h| h.stopped()) {
         if !take_off(store, h, false).await? {
             // Changed meanwhile: the next round goes on from what is there.
-            return Ok(());
+            return Ok(None);
         }
         left -= 1;
         tracing::info!(node = %name, number, instance = h.key.as_str(),
@@ -455,56 +474,100 @@ async fn one_node(
             h.key.as_str().to_owned(),
         ));
     }
-    // 4. A due force starts; what it releases waits for the node's report, at a later round.
-    if r.force_due(now) {
-        confirm(store).await?;
-        let started = removal::change(store, name, Role::Compute, |last| {
-            let l = last.filter(|l| l.number == number && l.force_due(now))?;
-            Some(Removal {
-                force_started: Some(now),
-                ..l.clone()
-            })
-        })
-        .await?;
-        if let Some(s) = started.filter(|s| s.number == number && s.force_started == Some(now)) {
-            let by = s.by.map_or_else(|| "none".to_owned(), |f| f.to_string());
-            tracing::info!(node = %name, number, %by,
-                "the force of a removal of compute started: the node stops every guest on it");
-            steps.push(ComputeStep::Started(name.clone(), number));
-        }
-        return Ok(());
-    }
     let reported = report.and_then(|c| c.removal) == Some(number);
-    if r.force_started.is_some() {
-        // 5. Only on the node's own report that it swept for this removal.
-        if report.and_then(|c| c.swept) != Some(number) {
-            return Ok(());
+    if r.force_started.is_none() {
+        // 4. Done once nothing is assigned and the node reports this removal with nothing kept,
+        // also with a force due (nothing is left for it). A force read from version 1 (no due
+        // moment) cannot end so: it waits for a request or a withdrawal.
+        let v1_force = r.forced.is_some() && r.force_at.is_none();
+        let off = report.is_some_and(|c| c.state == torngat_api::node::ComputeState::Off);
+        if left == 0 && !unreadable && reported && off && !v1_force {
+            end(store, name, number, End::Done, now, steps).await?;
+            return Ok(None);
         }
-        for h in held.iter().filter(|h| !h.stopped()) {
-            if !take_off(store, h, true).await? {
-                // Changed meanwhile: the next round goes on from what is there.
-                return Ok(());
+        // 5. A due force starts; what it releases waits for the node's report, at a later round.
+        if r.force_due(now) {
+            confirm(store).await?;
+            let started = removal::change(store, name, Role::Compute, |last| {
+                let l = last.filter(|l| l.number == number && l.force_due(now))?;
+                Some(Removal {
+                    force_started: Some(now),
+                    ..l.clone()
+                })
+            })
+            .await?;
+            if let Some(s) = started.filter(|s| s.number == number && s.force_started == Some(now))
+            {
+                let by = s.by.map_or_else(|| "none".to_owned(), |f| f.to_string());
+                tracing::info!(node = %name, number, %by,
+                    "the force of a removal of compute started: the node stops every guest on it");
+                steps.push(ComputeStep::Started(name.clone(), number));
             }
-            tracing::info!(node = %name, number, instance = h.key.as_str(),
-                "instance taken off a node after the force of its compute removal");
-            steps.push(ComputeStep::TakenOff(
-                name.clone(),
-                h.key.as_str().to_owned(),
-            ));
         }
-        return end(store, name, number, End::Forced, now, steps).await;
+        return Ok(None);
     }
-    // 6. Done once nothing is assigned and the node reports this removal with nothing kept. A
-    // force read from version 1 (no due moment) cannot end so: it waits for a request or a
-    // withdrawal.
-    let v1_force = r.forced.is_some() && r.force_at.is_none();
-    let off = report.is_some_and(|c| c.state == torngat_api::node::ComputeState::Off);
-    if left == 0 && !unreadable && reported && off && !v1_force {
-        return end(store, name, number, End::Done, now, steps).await;
+    // 6. Only on the node's own report that it swept for this removal.
+    if report.and_then(|c| c.swept) != Some(number) {
+        return Ok(None);
     }
-    Ok(())
+    for h in held.iter().filter(|h| !h.stopped()) {
+        if !take_off(store, h, true).await? {
+            // Changed meanwhile: the next round goes on from what is there.
+            return Ok(None);
+        }
+        tracing::info!(node = %name, number, instance = h.key.as_str(),
+            "instance taken off a node after the force of its compute removal");
+        steps.push(ComputeStep::TakenOff(
+            name.clone(),
+            h.key.as_str().to_owned(),
+        ));
+    }
+    // An instance that does not decode may still be on the node: it ends nothing, as for `done`.
+    if unreadable {
+        return Ok(None);
+    }
+    end(store, name, number, End::Forced, now, steps).await?;
+    Ok(None)
 }
 
+/// Writes `open`, a new removal of `compute` on `node`, in one transaction conditioned on the node
+/// record at `revision` (as read: still without the role, not deleted) and on the removal record
+/// as read (`last`: at its revision, or absent). Whether it was written (`false`: one of them
+/// changed meanwhile). An answer of unknown outcome is an error: the next round reads again.
+async fn open_with_node(
+    store: &Store,
+    node: &Node,
+    revision: u64,
+    last: Option<&(u64, Removal)>,
+    open: &Removal,
+) -> Result<bool, ReconcileError> {
+    use torngat_store::{Condition, Operation, Transaction};
+    let name = &node.metadata.name;
+    let key = removal::removal_key(name, Role::Compute)?;
+    let value = removal::next_value(&key, last.map(|(_, r)| r), open)?;
+    let record = match last {
+        Some((rev, _)) => Condition::Revision {
+            key: key.clone(),
+            revision: *rev,
+        },
+        None => Condition::Absent { key: key.clone() },
+    };
+    let txn = Transaction::new(
+        vec![
+            Condition::Revision {
+                key: crate::keys::node(name)?,
+                revision,
+            },
+            record,
+        ],
+        vec![Operation::Put { key, value }],
+    );
+    match store.transact(txn).await {
+        Ok(_) => Ok(true),
+        Err(StoreError::ConditionFailed { .. }) => Ok(false),
+        Err(e) => Err(crate::membership::not_leader(e)),
+    }
+}
 /// Takes instance `h` off its node ([`Held::released`]), after a confirmation of the leadership,
 /// by compare-and-swap on the revision read. Whether it was written (`false`: it changed since,
 /// for the next round).
@@ -1049,6 +1112,156 @@ mod tests {
         node(&s, "n1", &["compute"], Value::Null).await;
         assert!(compute_once(&s, at(9)).await.unwrap().is_empty());
         assert!(record(&s, "n1").await.unwrap().force_waits());
+        s.shutdown().await.unwrap();
+    }
+
+    /// A due force with nothing left to force: the removal ends `done` (the node reports that
+    /// removal `off` and no instance is assigned), and the force never starts (step 4 before 5).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_due_force_with_nothing_left_ends_done() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], report("off", Some(1), None)).await;
+        write(&s, "n1", waiting()).await;
+        let steps = compute_once(&s, at(100)).await.unwrap();
+        assert_eq!(steps, vec![ComputeStep::Ended(n("n1"), 1, End::Done)]);
+        let r = record(&s, "n1").await.unwrap();
+        assert_eq!(
+            (r.force_started, r.ended),
+            (None, Some((at(100), End::Done)))
+        );
+        s.shutdown().await.unwrap();
+    }
+
+    /// A node whose report is not `off` after its removal ended gets a new one (spec 4.6.1): the
+    /// record that ended does not stop the repair.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_report_that_is_not_off_opens_a_removal_after_one_ended() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], report("held", None, None)).await;
+        write(
+            &s,
+            "n1",
+            Removal {
+                ended: Some((at(1), End::Done)),
+                ..Removal::open(1, at(0))
+            },
+        )
+        .await;
+        let steps = compute_once(&s, at(5)).await.unwrap();
+        assert_eq!(steps, vec![ComputeStep::Opened(n("n1"), 2)]);
+        assert_eq!(record(&s, "n1").await, Some(Removal::open(2, at(5))));
+        s.shutdown().await.unwrap();
+    }
+
+    /// The repair's open is conditioned on the node record as read: a node record deleted (or
+    /// changed) since gets no removal record, so none is left for a node that is gone; as read,
+    /// it is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_is_never_opened_for_a_node_deleted_meanwhile() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], report("held", None, None)).await;
+        let key = crate::keys::node(&n("n1")).unwrap();
+        let read = s.get(&key).await.unwrap().unwrap();
+        let rec: Node = serde_json::from_slice(&read.value).unwrap();
+        let open = Removal::open(1, at(1));
+        s.delete(key.clone(), Precondition::None).await.unwrap();
+        assert!(
+            !open_with_node(&s, &rec, read.revision, None, &open)
+                .await
+                .unwrap()
+        );
+        assert_eq!(record(&s, "n1").await, None);
+        node(&s, "n1", &[], report("held", None, None)).await;
+        let read = s.get(&key).await.unwrap().unwrap();
+        assert!(
+            open_with_node(&s, &rec, read.revision, None, &open)
+                .await
+                .unwrap()
+        );
+        assert_eq!(record(&s, "n1").await, Some(open));
+        s.shutdown().await.unwrap();
+    }
+
+    /// An instance that does not decode may be on the node: after a started force and the node's
+    /// `swept`, the instances that decode are taken off, but the removal does not end `forced`
+    /// while one does not decode (as it does not end `done`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_undecodable_instance_ends_no_forced_removal() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], report("held", Some(1), None)).await;
+        instance(&s, "vm", Some("n1"), "running", "running", 2, json!({})).await;
+        s.put(
+            crate::keys::instance(&scope(), &n("bad")).unwrap(),
+            b"{".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+        write(&s, "n1", waiting()).await;
+        compute_once(&s, at(100)).await.unwrap();
+        node(&s, "n1", &[], report("held", Some(1), Some(1))).await;
+        let steps = compute_once(&s, at(200)).await.unwrap();
+        assert_eq!(taken(&steps), 1, "{steps:?}");
+        assert!(!record(&s, "n1").await.unwrap().is_over());
+        s.shutdown().await.unwrap();
+    }
+
+    /// Removal numbers that cannot grow decide nothing, with that reason (not "cannot be read").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exhausted_removal_numbers_open_nothing_and_say_why() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], report("held", None, None)).await;
+        let key = crate::keys::node(&n("n1")).unwrap();
+        let v = s.get(&key).await.unwrap().unwrap();
+        let rec: Node = serde_json::from_slice(&v.value).unwrap();
+        let last = Removal {
+            ended: Some((at(1), End::Done)),
+            ..Removal::open(u64::MAX, at(0))
+        };
+        let mut steps = Vec::new();
+        let at_read = Read {
+            node: &rec,
+            revision: v.revision,
+            record: Some((1, last)),
+            held: &[],
+            unreadable: false,
+        };
+        let why = one_node(&s, at_read, at(5), &mut steps).await.unwrap();
+        assert_eq!(why, Some("its removal numbers of compute are exhausted"));
+        assert!(steps.is_empty());
+        s.shutdown().await.unwrap();
+    }
+
+    /// A compute state a later release adds (here `draining`, read as `unknown`) decides nothing
+    /// by itself: with `removal` and `swept` of the removal, a normal removal never ends `done`
+    /// on it (only `off` ends one); after a started force it releases the instances, since
+    /// `swept` does, not the state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_compute_state_ends_no_removal_and_swept_still_releases() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], report("draining", Some(1), Some(1))).await;
+        write(&s, "n1", Removal::open(1, at(0))).await;
+        for now in [10, 86_400] {
+            assert!(compute_once(&s, at(now)).await.unwrap().is_empty());
+        }
+        assert!(!record(&s, "n1").await.unwrap().is_over());
+        instance(&s, "vm", Some("n1"), "running", "running", 2, json!({})).await;
+        write(
+            &s,
+            "n1",
+            Removal::open(1, at(0))
+                .with_force(at(86_400), None, Duration::ZERO)
+                .unwrap(),
+        )
+        .await;
+        let steps = compute_once(&s, at(86_401)).await.unwrap();
+        assert_eq!(steps, vec![ComputeStep::Started(n("n1"), 1)]);
+        let steps = compute_once(&s, at(86_402)).await.unwrap();
+        assert_eq!(taken(&steps), 1, "{steps:?}");
+        assert_eq!(
+            steps.last(),
+            Some(&ComputeStep::Ended(n("n1"), 1, End::Forced))
+        );
         s.shutdown().await.unwrap();
     }
 }
