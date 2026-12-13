@@ -682,3 +682,108 @@ async fn an_endpoint_that_does_not_pass_on_refuses_as_before() {
         .unwrap();
     j.shutdown().await;
 }
+
+/// What a join's answer says of the store, once every member has applied what was committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// Enrolled: the token gone, the identity there.
+    Enrolled,
+    /// "retry": nothing written, the token there and no identity.
+    NotEnrolled,
+    /// Not confirmed: either of the two.
+    Either,
+}
+
+fn outcome(r: &Result<Enrolled, JoinError>) -> Outcome {
+    match r {
+        Ok(_) => Outcome::Enrolled,
+        Err(JoinError::Refused(m)) if m == "retry" => Outcome::NotEnrolled,
+        Err(JoinError::Refused(m))
+            if m == "the join was not confirmed: run `torngatd join` again; the same token \
+                    works if the node was not enrolled" =>
+        {
+            Outcome::Either
+        }
+        Err(e) => panic!("unexpected answer: {e}"),
+    }
+}
+
+/// One write per join (#258) across leader changes: leadership moves while a join's write is in
+/// flight (the leader's disk stalls, so the write waits there; the handover starts once the
+/// leader's store was asked for the write), repeated, and once before the join. On every member,
+/// once it has applied what was committed: the token is there exactly when the node is not
+/// enrolled, and the state is the one the answer says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_member() {
+    let j = Joins::form().await;
+    // Rounds whose write was proposed before the handover met it: answered not confirmed, or
+    // enrolled although leadership moved after the write was asked.
+    let mut proposed = 0;
+    for round in 0..6 {
+        let node = format!("r{round}");
+        let text = j.token(None).await;
+        let (token, _) = JoinToken::parse(&text).unwrap();
+        let tkey = keys::join_token(token.id()).unwrap();
+        let ikey = keys::node_identity(&n(&node)).unwrap();
+        let leader = j.leader_id().await;
+        let next = j.others(leader)[0];
+        // Round 0: the handover comes before the join, which the old leader passes on to the new
+        // one; the stall below (on the old leader, now a follower) is not exercised there.
+        if round == 0 {
+            j.hand(leader, next).await;
+        }
+        j.store(leader)
+            .stall_apply_until(Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        let before = j.store(leader).op_counts().1;
+        let call = tokio::spawn({
+            let (addr, text, node) = (j.addr(leader), text.clone(), node.clone());
+            async move { join_with(&addr, &text, &node, &fresh_key(), false).await }
+        });
+        if round > 0 {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while j.store(leader).op_counts().1 == before {
+                assert!(Instant::now() < deadline, "round {round}: no write asked");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            j.hand(leader, next).await;
+        }
+        let answer = call.await.unwrap();
+        let expected = outcome(&answer);
+        let mut enrolled_here = false;
+        // Written after the join: a member that has it has applied whatever the join committed.
+        let marker = torngat_store::Key::new("test", ["marker", &round.to_string()]).unwrap();
+        j.write(&marker, Vec::new()).await;
+        for id in 1..=3 {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let rows = loop {
+                let rows = j.store(id).local_dump().unwrap();
+                if rows.iter().any(|(k, _)| *k == marker) {
+                    break rows;
+                }
+                assert!(Instant::now() < deadline, "m{id} never applied the marker");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let has = |key: &torngat_store::Key| rows.iter().any(|(k, _)| k == key);
+            let (token, enrolled) = (has(&tkey), has(&ikey));
+            let what =
+                format!("round {round}, m{id}: {expected:?}, token {token}, enrolled {enrolled}");
+            assert_ne!(token, enrolled, "{what}");
+            enrolled_here = enrolled;
+            match expected {
+                Outcome::Enrolled => assert!(enrolled, "{what}"),
+                Outcome::NotEnrolled => assert!(token, "{what}"),
+                Outcome::Either => {}
+            }
+        }
+        if round > 0 && (expected == Outcome::Either || enrolled_here) {
+            proposed += 1;
+        }
+    }
+    assert!(
+        proposed > 0,
+        "no round had its write proposed before the handover (every one was answered retry, \
+         nothing written): the handover never met a proposed write"
+    );
+    j.shutdown().await;
+}
