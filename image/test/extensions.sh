@@ -64,8 +64,8 @@
 #    ran or not (on a node not set up its start is skipped, and the restart is still asked for). One
 #    without profiles is not installed and ours is put back (Q168 a); so is one whose profiles do not
 #    load, after which ours's are loaded again and the agent is restarted under them. With the agent
-#    masked for maintenance (Q227 b) an install completes, the agent is not started and the
-#    installer says so; once unmasked it starts.
+#    masked and stopped for maintenance in the documented order (Q227 b), a start is refused; an
+#    install completes, the agent is not started and the installer says so; once unmasked it starts.
 #
 #   SSH_KEY=KEY CERT=FILE KEY=FILE image/test/extensions.sh IMAGE
 #   KEY: the private key of CERT (a development key: --dev builds make it in their key directory),
@@ -683,14 +683,22 @@ guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "
 [ "$(agent_tried)" != "$before" ] || fail "ours again: the agent was not restarted"
 under_profiles "ours, installed again"
 echo "ok: an install restarts the agent, the six profiles in enforce mode"
-# Masked for maintenance, as the admin procedures do (Q227 b): installed, not started, said so.
-guest "systemctl mask --runtime torngatd" >/dev/null 2>&1 || fail "masked: the mask failed"
+# Masked and stopped for maintenance, in the documented order (Q227 b, docs/admin/nodes.md): a start
+# is refused until the unmask; an install completes, says so and does not try to start the agent.
 masked_fail() { guest "systemctl unmask --runtime torngatd"; cat "$work/out" >&2; fail "masked: $1"; }
-before=$(agent_tried)
+guest "systemctl mask --runtime torngatd && systemctl stop torngatd torngat-controller" >"$work/out" 2>&1 ||
+  masked_fail "the mask and stop failed"
+[ "$(guest 'systemctl is-active torngatd' 2>/dev/null)" = inactive ] || masked_fail "the agent still runs"
+guest "systemctl start torngatd" >"$work/out" 2>&1 && masked_fail "a start was not refused"
+grep -qF 'Unit torngatd.service is masked' "$work/out" || masked_fail "a start was refused, but not for the mask"
+echo "ok: masked and stopped in the documented order, a start of the agent is refused"
 guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || masked_fail "not installed"
-grep -qF 'torngatd is masked for maintenance: not restarted' "$work/out" && ! grep -qi 'failed to restart' "$work/out" ||
+# A restart tried on a masked unit fails with systemd's "Unit torngatd.service is masked" (and leaves
+# no trace in the unit's timestamps): its absence is what shows the installer did not try.
+grep -qF 'torngatd is masked for maintenance: not restarted' "$work/out" && ! grep -qF 'is masked.' "$work/out" ||
   masked_fail "unexpected outcome"
-[ "$(agent_tried)" = "$before" ] || masked_fail "the agent was started"
+[ "$(guest 'systemctl is-active torngatd' 2>/dev/null)" = inactive ] || masked_fail "the agent runs"
+before=$(agent_tried)
 guest "systemctl unmask --runtime torngatd && systemctl start torngatd" || fail "masked: the unmask and start failed"
 [ "$(agent_tried)" != "$before" ] || fail "masked: the agent was not started once unmasked"
 merged && under_profiles "masked, then unmasked"
@@ -708,7 +716,8 @@ for n in noprofiles badprofiles; do
   under_profiles "$n refused"
   echo "ok: an extension $( [ $n = noprofiles ] && echo without profiles || echo whose profiles do not load) is not installed; ours is put back, its profiles loaded, the agent restarted"
 done
-guest "journalctl -u torngat-apparmor -b --no-pager -o cat | grep -q 'not a rule\|syntax error'" ||
+# The parser's refusal names the broken file (rules/nft, where "not a rule" was added).
+guest "journalctl -u torngat-apparmor -b --no-pager -o cat | grep -qE 'rules/nft.*syntax error|syntax error.*rules/nft'" ||
   fail "badprofiles: the loader did not refuse its rules"
 no_failed_units
 done_with

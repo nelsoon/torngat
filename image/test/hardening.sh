@@ -19,9 +19,10 @@
 # Environment: NODE (required), SSH_PORT (default 22), SSH_KEY (required), BOOT_WAIT (seconds,
 # scenario reboot, default 900). Scenario reboot writes a file in the node's /etc/sysctl.d, reboots
 # the node and removes the file after: run it only against a test machine. ZFS_DISK (scenario
-# stacks, optional): a disk of the node, its first 16 MiB zero (refused otherwise), on which root
-# makes a pool (the operator's part: the profile refuses the agent a write to a whole disk) that is
-# imported, given a volume and exported under the zfs tools' stack; its start is written over.
+# stacks, optional): a disk of the node by its /dev/disk/by-id path, its first 16 MiB zero (both
+# refused otherwise), on which root makes a pool (the operator's part: the profile refuses the agent
+# a write to a whole disk) that is imported, given a volume and exported under the zfs tools' stack;
+# its start is written over.
 set -euo pipefail
 port=${SSH_PORT:-22}
 wait_boot=${BOOT_WAIT:-900}
@@ -478,30 +479,33 @@ scenario_stacks() {
     probe_refuses "refuse the agent's state to zpool" "Permission denied" 'zpool list -H >/dev/null' \
       'o=$(zpool import -d /var/lib/torngat 2>&1); echo "$o"; case $o in *"Permission denied"*) exit 1 ;; esac'
     if [ -n "${ZFS_DISK:-}" ]; then
-      # Only a disk whose first 16 MiB are zero (as the agent formats nothing else).
+      # A /dev/disk/by-id path (the agent finds pools there, below), its first 16 MiB zero (as the
+      # agent formats nothing else).
+      case $ZFS_DISK in /dev/disk/by-id/?*) ;; *) fail "ZFS_DISK $ZFS_DISK: not a /dev/disk/by-id path" ;; esac
       guest "cmp -s -n 16777216 $ZFS_DISK /dev/zero" || fail "ZFS_DISK $ZFS_DISK: its first 16 MiB are not zero"
       # The pool made by root and exported, as an operator makes one (a whole disk is written: the
       # profile refuses that to the agent, the control); then what the agent does, under its zfs
       # tools' stack (aa-exec, one command each: the agent's rules run no shell): the import from
       # the agent's search directory, a volume made and destroyed, the export. The label of zpool
-      # started by the probe read from a root shell while it runs.
-      local zpool_out zstack="torngat-agent//&torngat-agent-zfs"
+      # started by the probe read from a root shell while it runs. Whatever fails, root destroys the
+      # pool and clears its labels (a destroyed pool keeps them), then the disk's start.
+      local c zpool_out zstack="torngat-agent//&torngat-agent-zfs"
+      local zclean="{ zpool list -H l0-stacks >/dev/null 2>&1 || zpool import -N -d /dev/disk/by-id -o cachefile=none l0-stacks; } &&
+        zpool destroy -f l0-stacks && for p in $ZFS_DISK-part*; do zpool labelclear -f \$p; done; wipefs -q -a $ZFS_DISK &&
+        dd if=/dev/zero of=$ZFS_DISK bs=1M count=16 status=none"
       zpool_out=$(guest "$(as_label "$zstack" "zpool create -o cachefile=none l0-stacks $ZFS_DISK")" 2>&1) &&
-        { guest "zpool destroy -f l0-stacks"; fail "the zfs tools' stack made a pool on a whole disk"; }
+        { guest "$zclean"; fail "the zfs tools' stack made a pool on a whole disk"; }
       [[ $zpool_out == *"Error preparing/labeling disk"* ]] || fail "zpool create under the stack failed, but not on the disk: $zpool_out"
       guest "zpool create -o cachefile=none l0-stacks $ZFS_DISK && zpool export l0-stacks" || fail "root could not make the pool"
       for c in "zpool import -N -d /dev/disk/by-id -o cachefile=none l0-stacks" "zfs create -V 64M l0-stacks/v" \
         "zfs destroy l0-stacks/v" "zpool export l0-stacks"; do
         zpool_out=$(guest "$(as_label "$zstack" "$c")" 2>&1) && continue
-        guest "zpool import -N -d /dev/disk/by-id l0-stacks 2>/dev/null; zpool destroy -f l0-stacks 2>/dev/null; true"
+        guest "$zclean"
         fail "under the zfs tools' stack, $c failed: $zpool_out"
       done
       got=$(label /usr/sbin/zpool events -f)
-      [[ $got == *torngat-agent-zfs* ]] || fail "zpool started by the probe is not stacked with torngat-agent-zfs: $got"
-      # Root destroys the pool and clears its labels (a destroyed pool keeps them), then the disk's start.
-      guest "zpool import -N -d /dev/disk/by-id -o cachefile=none l0-stacks && zpool destroy l0-stacks &&
-        for p in $ZFS_DISK-part*; do zpool labelclear -f \$p; done; wipefs -q -a $ZFS_DISK &&
-        dd if=/dev/zero of=$ZFS_DISK bs=1M count=16 status=none" || fail "root could not destroy the pool"
+      [[ $got == *torngat-agent-zfs* ]] || { guest "$zclean"; fail "zpool started by the probe is not stacked with torngat-agent-zfs: $got"; }
+      guest "$zclean" || fail "root could not destroy the pool"
       ok "a pool on $ZFS_DISK: not made by the zfs tools' stack (root makes it), imported, given a volume and exported under it"
     fi
   else
