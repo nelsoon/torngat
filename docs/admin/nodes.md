@@ -241,7 +241,8 @@ Its files are in `/var/lib/torngat-controller`; the agent never opens them.
 
 - Start a node with `systemctl start torngatd`: the agent starts the controller program when the node holds a copy of
   the store. Do not enable or start `torngat-controller` yourself.
-- Restart the controller program alone with `systemctl restart torngat-controller`. Restarting `torngatd` does not
+- Restart the controller program alone with `systemctl restart torngat-controller`, only while the agent runs, never
+  while it is masked (a procedure below has the controller stopped on purpose). Restarting `torngatd` does not
   restart it.
 - Before a command that works on the store with the controller stopped (`member reset`, `recover-store`, `restore` in
   place, `new-recovery-code`, `set-admin-key`, `set-controller`), mask the agent, then stop both:

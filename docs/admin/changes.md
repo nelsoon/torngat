@@ -302,7 +302,9 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - Logs: the controller's are in `journalctl -u torngat-controller`, the agent's in `journalctl -u torngatd`.
 - Commands run with the controller stopped (`torngatd member reset`, `recover-store`, `restore`, `new-recovery-code`,
   `set-admin-key`): stop both, `systemctl stop torngatd torngat-controller`, then `systemctl start torngatd`
-  after (it starts the controller program). Run them as root, as before.
+  after (it starts the controller program). Run them as root, as before. Since the release whose agent runs
+  under AppArmor profiles, mask the agent first and unmask it before the start
+  ([The two programs of a node](nodes.md#the-two-programs-of-a-node)).
 - `init`, `restore`, `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` do their work in
   `/var/lib/torngat-controller` as the user `torngat-controller`, under the controller program's restrictions; nothing
   to type differently. They refuse while any process of that user runs, and take no `--data` other than

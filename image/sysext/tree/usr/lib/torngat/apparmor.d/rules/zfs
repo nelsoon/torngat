@@ -27,7 +27,8 @@ network netlink raw,
 # zpool signals its own threads (#144 S1-9b: an import finds no pool without it, seen on the lab
 # 2026-12-13). Peers are matched against the whole label: only this stack, so not the agent itself;
 # rules/agent takes them. No set=: the kernel logs no line for this refusal (N9), so which signals
-# are sent was not seen, and a guessed set could break an import again.
+# are sent was not seen, and a guessed set could break an import again. Narrow it with set= once the
+# signals are seen.
 signal (send, receive) peer=torngat-agent//&torngat-agent-zfs,
 
 deny /usr/bin/kmod x,

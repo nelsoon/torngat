@@ -115,7 +115,7 @@ signal (send) peer=torngat-agent,
 signal (send) peer=torngat-agent//&torngat-agent-*,
 signal (send) peer=torngat-agent-*,
 # The agent's half of the zfs tools' stack takes the signals zpool sends its own threads (#144 S1-9b,
-# rules/zfs).
+# rules/zfs; narrow it with set= once the signals are seen).
 signal (receive) peer=torngat-agent//&torngat-agent-zfs,
 
 # The five tools, each under this profile stacked with its own (owner's decision Q75 b).
