@@ -1102,26 +1102,50 @@ fn the_accesses_the_loop_found_stay_allowed() {
 }
 
 /// What every profile denies, every permission, whatever a later allow rule says (the rules are in
-/// `rules/base`): the node's password hashes and SSH host keys (owner's decision Q222 a; the
-/// agent's profile reads `/etc` otherwise), and the controller's directory.
-const DENIED_EVERYWHERE: [&str; 9] = [
+/// `rules/base`): the node's password hashes with their backups, the old passwords `pam_pwhistory`
+/// keeps and the SSH host keys (owner's decision Q222 a; the agent's profile reads `/etc`
+/// otherwise), and the controller's directory.
+const DENIED_EVERYWHERE: [&str; 16] = [
     "/etc/shadow",
     "/etc/shadow-",
+    "/etc/shadow.bak",
+    "/etc/shadow~",
     "/etc/gshadow",
     "/etc/gshadow-",
+    "/etc/gshadow.old",
+    "/etc/nshadow",
+    "/etc/security/opasswd",
+    "/etc/security/opasswd.old",
     "/etc/ssh/ssh_host_ed25519_key",
     "/etc/ssh/ssh_host_rsa_key",
     "/etc/ssh/ssh_host_ecdsa_key.pub",
     "/var/lib/torngat-controller/pki/ca.key",
     "/var/lib/torngat-controller",
+    "/etc/ssh/ssh_host_ed25519_key-cert.pub",
+];
+
+/// The denials of [`DENIED_EVERYWHERE`] as `rules/base` writes them; `sysext/check-profiles.sh`
+/// refuses profiles without any one of these lines.
+const SECRET_DENIALS: [&str; 4] = [
+    "deny /etc/{shadow,gshadow}* rwklmx,",
+    "deny /etc/nshadow rwklmx,",
+    "deny /etc/security/opasswd* rwklmx,",
+    "deny /etc/ssh/ssh_host_* rwklmx,",
 ];
 
 /// Q222 a: each path of [`DENIED_EVERYWHERE`] is denied by each of the six profiles, every
 /// permission; and the files beside the denied ones stay readable to the agent.
 #[test]
 fn every_profile_denies_the_node_s_secrets() {
-    assert!(statements(&rules("base")).contains(&"deny /etc/{shadow,gshadow}{,-} rwklmx,"));
-    assert!(statements(&rules("base")).contains(&"deny /etc/ssh/ssh_host_* rwklmx,"));
+    let base = rules("base");
+    let check = std::fs::read_to_string(repo("image/sysext/check-profiles.sh")).unwrap();
+    for want in SECRET_DENIALS {
+        assert!(statements(&base).contains(&want), "rules/base: {want}");
+        assert!(
+            check.contains(&format!("'{want}'")),
+            "check-profiles.sh requires {want}"
+        );
+    }
     for (name, _) in rule_files() {
         for path in DENIED_EVERYWHERE {
             for perm in "rwklmx".chars() {
@@ -1129,7 +1153,12 @@ fn every_profile_denies_the_node_s_secrets() {
             }
         }
     }
-    for path in ["/etc/passwd", "/etc/ssh/sshd_config", "/etc/lvm/lvm.conf"] {
+    for path in [
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/ssh/sshd_config",
+        "/etc/lvm/lvm.conf",
+    ] {
         assert!(
             allows("agent", path, 'r') && !denies("agent", path, 'r'),
             "{path}"

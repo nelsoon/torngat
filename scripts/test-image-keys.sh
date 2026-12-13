@@ -1227,11 +1227,17 @@ if command -v apparmor_parser >/dev/null && [ -f "$shipped/torngat-agent" ]; the
   profiles_check fail 'profile, the root device'"'"'s rule included only if it exists: refused' "$pd"
   rm -rf "$pd"; cp -a "$shipped" "$pd"; rm "$pd/rules/zfs"
   profiles_check fail 'profile, a rule file missing: refused' "$pd"
-  # Q222 a: profiles without the denial of /etc/shadow or of the SSH host keys are refused.
-  rm -rf "$pd"; cp -a "$shipped" "$pd"; sed -i '/^deny \/etc\/{shadow/d' "$pd/rules/base"
-  profiles_check fail 'profile, without the denial of /etc/shadow: refused' "$pd"
-  rm -rf "$pd"; cp -a "$shipped" "$pd"; sed -i '/^deny \/etc\/ssh\/ssh_host_/d' "$pd/rules/base"
-  profiles_check fail 'profile, without the denial of the SSH host keys: refused' "$pd"
+  # Q222 a: profiles without one of the denials of the password hashes (with their backups), the
+  # old passwords or the SSH host keys are refused, and so is the narrower rule of before.
+  for want in 'deny /etc/{shadow,gshadow}* rwklmx,' 'deny /etc/nshadow rwklmx,' \
+    'deny /etc/security/opasswd* rwklmx,' 'deny /etc/ssh/ssh_host_* rwklmx,'; do
+    ok "profile, rules/base has: $want" grep -qxF -- "$want" "$shipped/rules/base"
+    rm -rf "$pd"; cp -a "$shipped" "$pd"; grep -vxF -- "$want" "$shipped/rules/base" >"$pd/rules/base"
+    profiles_check fail "profile, without: $want: refused" "$pd"
+  done
+  rm -rf "$pd"; cp -a "$shipped" "$pd"
+  sed -i 's|^deny /etc/{shadow,gshadow}\* rwklmx,$|deny /etc/{shadow,gshadow}{,-} rwklmx,|' "$pd/rules/base"
+  profiles_check fail 'profile, the password hashes denied without their backups: refused' "$pd"
   # No include of the root device's rule at all: refused with its own message (not a silent stop).
   rm -rf "$pd"; cp -a "$shipped" "$pd"; sed -i '/root-device/d' "$pd/torngat-agent"
   said=$(image/sysext/check-profiles.sh "$pd" 2>&1 >/dev/null || true)

@@ -563,6 +563,28 @@ fn the_installer_refuses_an_extension_without_profiles() {
     }
 }
 
+/// The administrator's guide quotes the command the installer prints for a merge by hand as it is
+/// printed (a table cell, so `|` is written `\|`): an operator runs what the guide says.
+#[test]
+fn the_guide_quotes_the_installer_s_merge_command() {
+    let script =
+        std::fs::read_to_string(repo("image/mkosi.extra/usr/sbin/torngat-install-extension"))
+            .unwrap();
+    let merge: Vec<&str> = script
+        .lines()
+        .filter_map(|l| l.strip_prefix("merge_cmd=\""))
+        .collect();
+    assert_eq!(merge.len(), 1, "{merge:?}");
+    let merge = merge[0].strip_suffix('"').unwrap();
+    assert!(!merge.contains('$'), "merge_cmd is a fixed text: {merge}");
+    let guide = std::fs::read_to_string(repo("docs/admin/troubleshooting.md")).unwrap();
+    let quoted = format!(" && {}`", merge.replace('|', "\\|"));
+    assert!(
+        guide.contains(&quoted),
+        "docs/admin/troubleshooting.md does not quote the printed command: {merge}"
+    );
+}
+
 /// The os-release the image build writes (`image/mkosi.postinst.chroot`, plus the two lines mkosi
 /// adds) states the layout `check` requires, in the form it accepts: if the build stops writing
 /// `TORNGAT_LAYOUT=1` (or writes it quoted, twice, or with another value), no real image can be
