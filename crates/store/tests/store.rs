@@ -1712,6 +1712,10 @@ async fn leadership_is_handed_to_the_voter_named() {
     let stores = replicas(&net, &dirs, &config).await;
     stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
     let voters = &stores[..3];
+    // A leader just elected refuses a membership change until its first entry is committed
+    // (`UncommittedLeaderLog`) and while no quorum has answered it yet (`LeaseExpired`); a
+    // committed write is both.
+    put_on_leader(voters, None, key("elected"), b"1").await;
     let (leader, _) = leader_and_others(voters, None).await;
     leader
         .raft()
