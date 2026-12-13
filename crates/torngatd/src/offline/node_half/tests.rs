@@ -872,3 +872,48 @@ fn what_init_refuses_before_the_key_leaves_nothing() {
     init(&data, &args, &launch).unwrap();
     assert_eq!(crate::node_config(&data).unwrap().role, Role::Controller);
 }
+
+/// `init` and a `restore` on an empty state directory check again for a node under the lock
+/// (#227): a node half set up by another command between their first check and the lock (its
+/// `identity/`) is refused as a partial setup, and no key is made.
+#[test]
+fn a_node_set_up_while_init_or_restore_took_the_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("torngat");
+    crate::tests::set_up_meanwhile(false);
+    let e = init(&data, &init_args(dir.path()), &fake(|_, _| {}))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        crate::tests::set_up_ran(),
+        "init did not take it with hold_fresh: {e}"
+    );
+    assert!(e.contains("holds a partial setup"), "init: {e}");
+    assert!(!data.join("identity/node.key").exists(), "init: a key made");
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("torngat");
+    crate::tests::set_up_meanwhile(false);
+    // Asks for the key, then reads until the node half ends (it is not to get one).
+    let ask_key = fake(|i, o| {
+        let _ = wire::send(
+            o,
+            &FromHalf::MakeKey {
+                tpm_required: false,
+            },
+        );
+        while let Ok(Some(_)) = wire::read::<ToHalf>(i) {}
+    });
+    let e = restore(&data, &restore_args(), &mut no, &ask_key)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        crate::tests::set_up_ran(),
+        "restore did not take it with hold_fresh: {e}"
+    );
+    assert!(e.contains("holds a partial setup"), "restore: {e}");
+    assert!(
+        !data.join("identity/node.key").exists(),
+        "restore: a key made"
+    );
+}

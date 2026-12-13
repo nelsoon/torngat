@@ -516,9 +516,7 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
         tpm_ca.push('\n');
     }
     crate::data_root(data)?;
-    let _held = crate::hold_state(data)?;
-    // Again under it: a join or an init may have set up the node since (#227).
-    crate::fresh_node(data)?;
+    let _held = crate::hold_fresh(data, crate::STOP_FIRST, crate::fresh_node)?;
     let ident = data.join("identity");
     // Made here, kept here: only its record crosses.
     let token = torngat_pki::JoinToken::generate()?;
@@ -689,9 +687,11 @@ pub(crate) fn restore(
             Heard::MakeKey(required) if start_node.is_none() && made.is_none() => {
                 let cfg = node_key::for_controller(required, &a.tpm_device)?;
                 crate::data_root(data)?;
-                held = Some(crate::hold_state(data)?);
-                // Again under it, as `init` does (#227).
-                crate::fresh_node(data)?;
+                held = Some(crate::hold_fresh(
+                    data,
+                    crate::STOP_FIRST,
+                    crate::fresh_node,
+                )?);
                 let (key, spki) = make_key(&ident, &cfg)?;
                 half.send(&ToHalf::Key(Box::new(key)))?;
                 made = Some((cfg, spki));
