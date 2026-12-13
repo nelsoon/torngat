@@ -12,11 +12,12 @@
 //!   a join without one, or whose proof fails, is refused; the key is recorded in the identity.
 //!
 //! Order matters. Everything that can be checked without side effects is checked before the token
-//! is consumed: a malformed or unproven request never burns a token. Then:
-//! 1. the token is deleted with a compare-and-swap on the revision that was checked (single use,
-//!    even under concurrent joins);
-//! 2. the identity record is created only if absent (a name is enrolled at most once). If another
-//!    join took the name in between, the token is put back.
+//! is consumed: a malformed or unproven request never burns a token. Then one write
+//! ([`enroll_in_one_write`]), all of it or none: the token is deleted at the revision that was
+//! checked (single use, even under concurrent joins) and the identity record is created, on
+//! condition that the name has neither an identity nor a node record (a name is enrolled at most
+//! once). A join cut at any point enrolled its node and spent its token, or did neither; one that
+//! lost its name to another in between leaves its token as it was.
 //!
 //! Retries: a node whose join committed but whose response was lost calls `ResumeJoin` with the
 //! same key. Within [`RETRY_WINDOW`] of enrollment, a CSR for exactly the enrolled key gets a fresh
@@ -45,9 +46,11 @@ use torngat_proto::v1::{
     JoinRequest, JoinResponse, RenewWithTokenRequest, ResumeJoinRequest, TpmChallenge,
     TpmJoinAnswer, TpmJoinRequest,
 };
-use torngat_store::{Cached, Key, Precondition, Store, StoreError, Versioned};
+use torngat_store::{
+    Cached, Condition, Key, Operation, Precondition, Store, StoreError, Transaction,
+};
 
-use crate::identity::{self, EnrollError, ResignError};
+use crate::identity::{self, ResignError};
 use crate::keys;
 use crate::service::{RENEWAL_INTERVAL, internal, store_err};
 
@@ -82,7 +85,8 @@ struct PendingJoin {
     node: Name,
     csr_der: Vec<u8>,
     token_key: Key,
-    token: Versioned,
+    /// The token's revision when it was checked: the join's write is conditional on it.
+    token_revision: u64,
     token_rec: JoinTokenRecord,
     ek_sha256: String,
     expires: Instant,
@@ -241,13 +245,14 @@ impl JoinService {
         }
     }
 
-    /// The token, if it admits `node` with `secret` now; and the name must be free.
+    /// The token (its key, the revision read, its record), if it admits `node` with `secret` now;
+    /// and the name must be free.
     async fn check_token(
         &self,
         token_id: &str,
         secret: &[u8],
         node: &Name,
-    ) -> Result<(Key, Versioned, JoinTokenRecord), Status> {
+    ) -> Result<(Key, u64, JoinTokenRecord), Status> {
         if !torngat_pki::token::valid_id(token_id) {
             return Err(denied());
         }
@@ -266,40 +271,7 @@ impl JoinService {
         {
             return Err(Status::already_exists("node name is already in use"));
         }
-        Ok((tkey, tv, rec))
-    }
-
-    /// Consumes the token (single use) and records the identity; puts the token back if the name
-    /// was taken in between.
-    async fn consume_and_enroll(
-        &self,
-        tkey: Key,
-        tv: Versioned,
-        token_id: &str,
-        node: &Name,
-        ident: &NodeIdentity,
-    ) -> Result<(), Status> {
-        match self
-            .store
-            .delete(tkey.clone(), Precondition::Revision(tv.revision))
-            .await
-        {
-            Ok(_) => {}
-            // Someone else used it in the meantime.
-            Err(StoreError::PreconditionFailed { .. }) => return Err(denied()),
-            Err(e) => return Err(delete_failed(token_id, node, e)),
-        }
-        match identity::enroll(&self.store, node, ident).await {
-            Ok(_) => Ok(()),
-            Err(EnrollError::AlreadyEnrolled) => {
-                // Lost a race for the name: the token enrolled nothing, give it back.
-                if let Err(e) = self.store.put(tkey, tv.value, Precondition::Absent).await {
-                    tracing::warn!(error = %e, token = %token_id, "could not restore join token");
-                }
-                Err(Status::already_exists("node name is already in use"))
-            }
-            Err(e) => Err(enroll_failed(token_id, node, e)),
-        }
+        Ok((tkey, tv.revision, rec))
     }
 
     /// Signs a node certificate, only while this controller is the confirmed leader (leader-only
@@ -313,51 +285,81 @@ impl JoinService {
     }
 }
 
-/// The answer when deleting the token failed with `e`: if the delete may have been committed the
-/// token may be spent ([`interrupted`]), otherwise the usual answer for a store error.
-fn delete_failed(token_id: &str, node: &Name, e: StoreError) -> Status {
-    if may_have_committed(&e) {
-        interrupted(token_id, node, &e)
-    } else {
-        store_err(e)
-    }
+/// Spends the join token at `tkey` and records `ident` as `node`'s identity, in one write: both or
+/// neither. Its conditions: the token is still at `revision` (the one that was checked: not used,
+/// deleted or changed since), and the name has neither an identity nor a node record (a name is
+/// enrolled at most once; [`JoinService::check_token`] read both, and this makes it hold at the
+/// write). A join that lost its name in between leaves its token as it was. How each failure is
+/// answered: [`write_failed`].
+async fn enroll_in_one_write(
+    store: &Store,
+    tkey: Key,
+    revision: u64,
+    token_id: &str,
+    node: &Name,
+    ident: &NodeIdentity,
+) -> Result<(), Status> {
+    let ikey = keys::node_identity(node).map_err(internal)?;
+    let nkey = keys::node(node).map_err(internal)?;
+    let value = serde_json::to_vec(ident).map_err(internal)?;
+    // The token's condition first: `write_failed` reads the positions.
+    let txn = Transaction::new(
+        vec![
+            Condition::Revision {
+                key: tkey.clone(),
+                revision,
+            },
+            Condition::Absent { key: ikey.clone() },
+            Condition::Absent { key: nkey },
+        ],
+        vec![
+            Operation::Delete { key: tkey },
+            Operation::Put { key: ikey, value },
+        ],
+    );
+    store
+        .transact(txn)
+        .await
+        .map(drop)
+        .map_err(|e| write_failed(token_id, node, e))
 }
 
-/// The answer when recording the identity failed after the token was spent. An encoding error
-/// wrote nothing: internal, as before. A store error may have left the node enrolled or not (the
-/// controller stopped, or the store failed, in between; the write may still have been
-/// committed): say what to do.
-fn enroll_failed(token_id: &str, node: &Name, e: EnrollError) -> Status {
+/// Position of the token's condition in [`enroll_in_one_write`]'s write; the name's follow it.
+const TOKEN_CONDITION: usize = 0;
+
+/// The answer when the join's one write ([`enroll_in_one_write`]) failed with `e`.
+/// - A failed condition is definite, nothing was written. The token's (alone or with others):
+///   the token was used, deleted or changed since it was checked, [`denied`]. Only the name's:
+///   another join or a registration took it, and the token is untouched.
+/// - `Closed`, `Raft`, `Io`, `Unavailable`: the stop, the failure or the store's deadline can
+///   come after the entry was appended or committed, or the answer be lost: [`not_confirmed`].
+/// - Anything else as any store error ([`store_err`]): `NotLeader` is answered before anything
+///   is proposed ("retry"); an invalid or oversized write is a fault of this code (internal).
+fn write_failed(token_id: &str, node: &Name, e: StoreError) -> Status {
     match e {
-        EnrollError::Encoding(e) => internal(e),
-        EnrollError::Store(e) => interrupted(token_id, node, &e),
-        EnrollError::AlreadyEnrolled => Status::already_exists("node name is already in use"),
+        StoreError::ConditionFailed { failed }
+            if !failed.is_empty() && failed.iter().all(|f| f.position != TOKEN_CONDITION) =>
+        {
+            Status::already_exists("node name is already in use")
+        }
+        StoreError::ConditionFailed { .. } => denied(),
+        StoreError::Closed | StoreError::Raft(_) | StoreError::Io(_) | StoreError::Unavailable => {
+            not_confirmed(token_id, node, &e)
+        }
+        e => store_err(e),
     }
 }
 
-/// Whether a write that answered `e` may nevertheless have been committed. `Closed`, `Raft`,
-/// `Io` and `Unavailable` are ambiguous: the stop, the failure or the store's deadline can come
-/// after the entry was appended or committed, or the answer be lost. `NotLeader`,
-/// `PreconditionFailed`, `ValueTooLarge` and `WatchLagged` are answered before anything is
-/// proposed (or are not write errors): nothing was written.
-fn may_have_committed(e: &StoreError) -> bool {
-    matches!(
-        e,
-        StoreError::Closed | StoreError::Raft(_) | StoreError::Io(_) | StoreError::Unavailable
-    )
-}
-
-/// A join interrupted after its token was spent: the node may or may not be enrolled (the write
-/// may have been committed although the store answered an error). Logged with the token's id
-/// (never the token), and answered with what the operator must do. Not a code that looks worth
-/// retrying by itself: joining again resumes the join if the identity was recorded, and a token
-/// that is refused then needs a new one.
-fn interrupted(token_id: &str, node: &Name, e: &StoreError) -> Status {
+/// A join whose one write may or may not have been committed: the node is enrolled and its token
+/// spent, or neither. Logged at warn with the token's id and the node (never the token), and
+/// answered `UNAVAILABLE` with what to do: running `torngatd join` again resumes the join if the
+/// node was enrolled, and joins with the same token if it was not.
+fn not_confirmed(token_id: &str, node: &Name, e: &StoreError) -> Status {
     tracing::warn!(error = %e, token = %token_id, %node,
-        "join interrupted after its token was used: the node may not be enrolled");
-    Status::failed_precondition(
-        "join interrupted after the join token was used; the node may not be enrolled: run \
-         `torngatd join` again on it, and if the token is refused, make a new join token",
+        "join not confirmed: the node was enrolled and its token spent, or neither");
+    Status::unavailable(
+        "the join was not confirmed: run `torngatd join` again; the same token works if the \
+         node was not enrolled",
     )
 }
 
@@ -462,7 +464,7 @@ impl Join for JoinService {
                 "this cluster requires boot proof, which needs a TPM-held node key",
             ));
         }
-        let (tkey, tv, rec) = self
+        let (tkey, revision, rec) = self
             .check_token(&r.token_id, &r.token_secret, &node)
             .await?;
         if rec.ek_sha256.is_some() {
@@ -472,8 +474,7 @@ impl Join for JoinService {
         }
         let issued = self.issue(&r.csr_der, &node).await?;
         let ident = issued.identity(KeyStorage::File).map_err(internal)?;
-        self.consume_and_enroll(tkey, tv, &rec.id, &node, &ident)
-            .await?;
+        enroll_in_one_write(&self.store, tkey, revision, &rec.id, &node, &ident).await?;
         tracing::info!(%node, token = %rec.id, ?peer, key = "file", "node enrolled");
         Ok(response(issued))
     }
@@ -553,7 +554,7 @@ impl Join for JoinService {
         check_version(&r.api_version)?;
         let node = node_name(r.node_name)?;
         let spki = csr_spki(&r.csr_der)?;
-        let (tkey, tv, rec) = self
+        let (tkey, revision, rec) = self
             .check_token(&r.token_id, &r.token_secret, &node)
             .await?;
         check_root_disk(self.policy().await?.required, r.root_disk)?;
@@ -588,7 +589,7 @@ impl Join for JoinService {
                     node,
                     csr_der: r.csr_der,
                     token_key: tkey,
-                    token: tv,
+                    token_revision: revision,
                     token_rec: rec,
                     ek_sha256: ek.spki_sha256,
                     expires: now + CHALLENGE_TTL,
@@ -631,9 +632,10 @@ impl Join for JoinService {
         let mut ident = issued.identity(KeyStorage::Tpm).map_err(internal)?;
         ident.ek_sha256 = Some(pending.ek_sha256.clone());
         ident.ak_sha256 = boot.as_ref().map(|(ak, _)| ak.clone());
-        self.consume_and_enroll(
+        enroll_in_one_write(
+            &self.store,
             pending.token_key,
-            pending.token,
+            pending.token_revision,
             &pending.token_rec.id,
             &pending.node,
             &ident,
@@ -708,23 +710,30 @@ pub async fn expire_join_tokens_once(store: &Store) -> Result<usize, StoreError>
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use torngat_pki::Ca;
 
-    /// A join interrupted after its token was spent (the controller stopped between the two
-    /// writes) is answered with what to do: run `torngatd join` again, and make a new token if it
-    /// is refused. It does not claim the node is not enrolled, and never holds the token.
+    /// A join whose one write may or may not have been committed (the controller stopped, the
+    /// store failed or did not answer in time) is answered `UNAVAILABLE` with what to do: run
+    /// `torngatd join` again, with the same token. It does not claim the node is or is not
+    /// enrolled, and never holds the token or its id.
     #[test]
-    fn an_interrupted_join_says_to_join_again_and_maybe_make_a_new_token() {
+    fn a_join_whose_write_may_have_been_committed_is_answered_not_confirmed() {
         let node = Name::new("n1").unwrap();
-        for e in [StoreError::Closed, StoreError::Raft("raft stopped".into())] {
-            let s = interrupted("tok-1", &node, &e);
-            assert_eq!(s.code(), tonic::Code::FailedPrecondition, "{e}");
-            assert!(
-                s.message().contains("run `torngatd join` again")
-                    && s.message().contains("make a new join token"),
-                "{}",
-                s.message()
+        for e in [
+            StoreError::Closed,
+            StoreError::Raft("raft stopped".into()),
+            StoreError::Io(std::io::Error::other("disk")),
+            StoreError::Unavailable,
+        ] {
+            let what = e.to_string();
+            let s = write_failed("tok-1", &node, e);
+            assert_eq!(s.code(), tonic::Code::Unavailable, "{what}");
+            assert_eq!(
+                s.message(),
+                "the join was not confirmed: run `torngatd join` again; the same token works if \
+                 the node was not enrolled",
+                "{what}"
             );
-            assert!(!s.message().contains("is not enrolled"), "{}", s.message());
             assert!(!s.message().contains("tok-1"), "{}", s.message());
         }
     }
@@ -769,29 +778,145 @@ mod tests {
         }
     }
 
-    /// An error that proves nothing was written keeps its usual answer; one that may have come
-    /// after the commit says what to do, without the token. An encoding failure is internal.
+    /// The answer to each failed condition of the join's write, by position: the token's (0),
+    /// alone or with the name's, is "invalid join token"; only the name's (1: identity, 2: node
+    /// record) is "node name is already in use". `NotLeader` is "retry" (nothing was proposed);
+    /// an invalid or oversized write is internal.
     #[test]
-    fn a_failed_token_delete_or_enrolment_is_answered_by_whether_it_may_have_been_committed() {
+    fn a_failed_join_write_is_answered_by_its_failed_conditions_or_its_unknown_outcome() {
         let node = Name::new("n1").unwrap();
-        for e in [
-            StoreError::Closed,
-            StoreError::Raft("raft stopped".into()),
-            StoreError::Io(std::io::Error::other("disk")),
-            StoreError::Unavailable,
-        ] {
-            let s = delete_failed("tok-1", &node, e);
-            assert_eq!(s.code(), tonic::Code::FailedPrecondition);
-            assert!(s.message().contains("run `torngatd join` again"));
-            assert!(!s.message().contains("tok-1"), "{}", s.message());
+        let failed = |positions: &[usize]| {
+            let failed = positions
+                .iter()
+                .map(|&position| torngat_store::FailedCondition {
+                    position,
+                    current: None,
+                })
+                .collect();
+            write_failed("tok-1", &node, StoreError::ConditionFailed { failed })
+        };
+        for p in [&[0][..], &[0, 1], &[0, 2], &[0, 1, 2]] {
+            let s = failed(p);
+            assert_eq!(s.code(), tonic::Code::PermissionDenied, "{p:?}");
+            assert_eq!(s.message(), "invalid join token", "{p:?}");
         }
-        let s = delete_failed("tok-1", &node, StoreError::NotLeader { leader: None });
+        for p in [&[1][..], &[2], &[1, 2]] {
+            let s = failed(p);
+            assert_eq!(s.code(), tonic::Code::AlreadyExists, "{p:?}");
+            assert_eq!(s.message(), "node name is already in use", "{p:?}");
+        }
+        let s = write_failed("tok-1", &node, StoreError::NotLeader { leader: None });
         assert_eq!(s.code(), tonic::Code::Unavailable);
-        let s = enroll_failed("tok-1", &node, EnrollError::Encoding("bad".into()));
-        assert_eq!(s.code(), tonic::Code::Internal);
-        assert_eq!(s.message(), "internal error");
-        let s = enroll_failed("tok-1", &node, EnrollError::Store(StoreError::Closed));
-        assert_eq!(s.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(s.message(), "retry");
+        for e in [
+            StoreError::InvalidTransaction("a key twice".into()),
+            StoreError::TransactionTooLarge,
+        ] {
+            let s = write_failed("tok-1", &node, e);
+            assert_eq!(s.code(), tonic::Code::Internal);
+            assert_eq!(s.message(), "internal error");
+        }
+    }
+
+    /// A join token (any bytes: the write checks only its revision) and the identity a join for
+    /// `node` would record, in `store`; the token's key and revision.
+    async fn token_and_identity(store: &Store, node: &Name) -> (Key, u64, NodeIdentity) {
+        let tkey = keys::join_token("0123456789abcdef").unwrap();
+        let revision = store
+            .put(tkey.clone(), b"token".to_vec(), Precondition::Absent)
+            .await
+            .unwrap();
+        let key = torngat_pki::ca::node_key().unwrap();
+        let csr = rcgen::CertificateParams::new(Vec::<String>::new())
+            .unwrap()
+            .serialize_request(&key)
+            .unwrap()
+            .der()
+            .to_vec();
+        let ca = Ca::generate().unwrap();
+        let ident = ca
+            .sign_node_csr(&csr, node)
+            .unwrap()
+            .identity(KeyStorage::File)
+            .unwrap();
+        (tkey, revision, ident)
+    }
+
+    /// A node record of the name made between the join's check and its write (a registration):
+    /// the join is refused, nothing is enrolled and the token is still at its revision.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_record_made_after_the_check_refuses_the_join_and_keeps_the_token() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let node = Name::new("n1").unwrap();
+        let (tkey, revision, ident) = token_and_identity(&store, &node).await;
+        store
+            .put(
+                keys::node(&node).unwrap(),
+                b"{}".to_vec(),
+                Precondition::Absent,
+            )
+            .await
+            .unwrap();
+        let s = enroll_in_one_write(&store, tkey.clone(), revision, "tok-1", &node, &ident)
+            .await
+            .unwrap_err();
+        assert_eq!(s.code(), tonic::Code::AlreadyExists);
+        assert_eq!(s.message(), "node name is already in use");
+        assert_eq!(store.get(&tkey).await.unwrap().unwrap().revision, revision);
+        let ikey = keys::node_identity(&node).unwrap();
+        assert!(store.get(&ikey).await.unwrap().is_none());
+        store.shutdown().await.unwrap();
+    }
+
+    /// An identity of the name recorded between the join's check and its write (another join):
+    /// the join is refused and the token is still at its revision; once the token changed too,
+    /// the token's answer wins. A join whose conditions hold spends the token and records the
+    /// identity.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_identity_made_after_the_check_refuses_the_join_and_keeps_the_token() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let node = Name::new("n1").unwrap();
+        let (tkey, revision, ident) = token_and_identity(&store, &node).await;
+        let ikey = keys::node_identity(&node).unwrap();
+        let other = store
+            .put(ikey.clone(), b"{}".to_vec(), Precondition::Absent)
+            .await
+            .unwrap();
+        let s = enroll_in_one_write(&store, tkey.clone(), revision, "tok-1", &node, &ident)
+            .await
+            .unwrap_err();
+        assert_eq!(s.code(), tonic::Code::AlreadyExists);
+        assert_eq!(s.message(), "node name is already in use");
+        assert_eq!(store.get(&tkey).await.unwrap().unwrap().revision, revision);
+        assert_eq!(store.get(&ikey).await.unwrap().unwrap().revision, other);
+        // The token changed since it was checked, and the name is taken: the token's answer.
+        let changed = store
+            .put(
+                tkey.clone(),
+                b"token".to_vec(),
+                Precondition::Revision(revision),
+            )
+            .await
+            .unwrap();
+        let s = enroll_in_one_write(&store, tkey.clone(), revision, "tok-1", &node, &ident)
+            .await
+            .unwrap_err();
+        assert_eq!(s.code(), tonic::Code::PermissionDenied);
+        // The name free again: the token at the revision checked is spent and the node enrolled.
+        store
+            .delete(ikey.clone(), Precondition::None)
+            .await
+            .unwrap();
+        enroll_in_one_write(&store, tkey.clone(), changed, "tok-1", &node, &ident)
+            .await
+            .unwrap();
+        assert!(store.get(&tkey).await.unwrap().is_none());
+        let v = store.get(&ikey).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<NodeIdentity>(&v.value).unwrap(),
+            ident
+        );
+        store.shutdown().await.unwrap();
     }
 
     fn ip(s: &str) -> Source {
