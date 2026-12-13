@@ -12,6 +12,10 @@
 //!   none of a later leader than the vote that sends them;
 //! - a `Put` value of at most the store's [`MAX_VALUE_LEN`] (the store's own writes never exceed
 //!   it; its `apply` does not check entries already committed, which it must apply as they are);
+//! - a transaction that keeps the rules of its version (`Transaction::check`): a version this
+//!   release knows (one it does not would stop this replica when applied), within its limits,
+//!   with an operation and no key twice in a list (one that breaks them would be applied as
+//!   nothing). A transaction's lists are also bounded while decoding, by the store's own type;
 //! - a membership entry with a voter in each configuration;
 //! - no log id that contradicts this replica's commit: of a later leader at or below its index
 //!   (openraft 0.10.1 takes any index below its commit as present without comparing its log id,
@@ -29,7 +33,10 @@ use openraft::raft::AppendEntriesRequest;
 use serde::Deserialize;
 use serde::de::{Deserializer, Error as _, SeqAccess, Visitor};
 use tonic::Status;
-use torngat_store::{Command, MAX_PAYLOAD_ENTRIES, MAX_VALUE_LEN, TypeConfig};
+use torngat_store::types::LIST_OVER_LIMIT;
+use torngat_store::{
+    Command, MAX_CONDITIONS, MAX_OPERATIONS, MAX_PAYLOAD_ENTRIES, MAX_VALUE_LEN, TypeConfig,
+};
 
 use crate::Form;
 use crate::wire::{EntryWire, membership_refusal};
@@ -83,7 +90,12 @@ pub(crate) fn decode(form: Form, body: &[u8]) -> Result<AppendEntriesRequest<Typ
         Form::MsgpackOpenraft0_10 => rmp_serde::from_slice::<Wire>(body),
     };
     let w = decoded.map_err(|e| {
-        if e.to_string().contains(TOO_MANY) {
+        if e.to_string().contains(LIST_OVER_LIMIT) {
+            Status::invalid_argument(format!(
+                "a transaction of more than {MAX_CONDITIONS} conditions or {MAX_OPERATIONS} \
+                 operations"
+            ))
+        } else if e.to_string().contains(TOO_MANY) {
             Status::invalid_argument(format!(
                 "an append of more than {MAX_PAYLOAD_ENTRIES} entries"
             ))
@@ -150,6 +162,13 @@ pub(crate) fn check(
                 return Err(Status::invalid_argument(format!(
                     "a value of more than {MAX_VALUE_LEN} bytes"
                 )));
+            }
+            EntryPayload::Normal(Command::Transaction(t)) => {
+                if let Err(e) = t.check() {
+                    return Err(Status::invalid_argument(format!(
+                        "a transaction entry: {e}"
+                    )));
+                }
             }
             EntryPayload::Membership(m) if has_no_voter(m.get_joint_config()) => {
                 return Err(refused("a membership with a configuration of no voter"));
