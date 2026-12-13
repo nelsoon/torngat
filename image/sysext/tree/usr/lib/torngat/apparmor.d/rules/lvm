@@ -14,7 +14,7 @@ capability sys_admin ipc_lock,
 /dev/disk/{,**} r,
 # Configuration, metadata copies, locks, udev's records.
 /etc/lvm/** r,
-/etc/lvm/{backup,archive}/{,**} rw,
+/etc/lvm/{backup,archive}/{,**} rwkl,
 /run/lvm/{,**} rwk,
 /run/lock/lvm/{,**} rwk,
 /run/udev/** r,
@@ -23,5 +23,5 @@ capability sys_admin ipc_lock,
 
 # It tries to load device-mapper targets (it cannot); the TPM's descriptor it inherits is closed at
 # its start.
-deny /usr/sbin/modprobe x,
+deny /usr/bin/kmod x,
 deny /dev/tpmrm0 rw,

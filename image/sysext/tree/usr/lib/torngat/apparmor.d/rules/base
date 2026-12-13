@@ -6,12 +6,16 @@
 /usr/{bin,sbin}/* r,
 /etc/ld.so.cache r,
 /dev/null rw,
+# The directories of /dev, not their files: LVM's device scan lists them all. /run itself:
+# cryptsetup opens its lock directory relative to it.
+/dev/{,**/} r,
+/run/ r,
 /dev/{u,}random r,
 # Name lookups, time.
 /etc/{passwd,group,nsswitch.conf,localtime} r,
 /usr/share/zoneinfo/** r,
 # libc, libudev and libmount read these of their own task.
-/proc/sys/kernel/{osrelease,random/boot_id} r,
+/proc/sys/kernel/{osrelease,random/boot_id,ngroups_max,cap_last_cap} r,
 owner /proc/[0-9]*/{stat,status,maps,mounts,mountinfo,cmdline} r,
 owner /proc/[0-9]*/fd/ r,
 owner /proc/[0-9]*/task/[0-9]*/{stat,status,comm} r,

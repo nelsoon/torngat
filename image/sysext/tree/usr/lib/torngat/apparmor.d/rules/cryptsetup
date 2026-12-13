@@ -18,7 +18,7 @@ capability sys_admin ipc_lock,
 /run/cryptsetup/{,**} rwk,
 /run/udev/** r,
 /sys/** r,
-/proc/{devices,meminfo,crypto,cmdline} r,
+/proc/{devices,meminfo,crypto,cmdline,filesystems} r,
 /proc/sys/crypto/fips_enabled r,
 /etc/ssl/openssl.cnf r,
 

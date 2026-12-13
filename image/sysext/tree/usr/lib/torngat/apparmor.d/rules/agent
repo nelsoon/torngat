@@ -8,7 +8,9 @@ capability net_admin sys_admin sys_rawio ipc_lock,
 /var/lib/torngat/{,**} rwkl,
 # Instances: their state, the console logs of their units, QMP and console sockets.
 /var/lib/torngat-vm/{,**} rw,
-/var/lib/private/torngat-vm/{,*/} r,
+/var/lib/private/torngat-vm/ r,
+# An instance's directory: read, and removed once its own user emptied it (rmdir needs w).
+/var/lib/private/torngat-vm/*/ rw,
 /var/lib/private/torngat-vm/*/console.log rw,
 /run/torngat-vm/{,**} rw,
 /run/torngat-vm-control/{,**} rw,
@@ -47,6 +49,8 @@ deny /run/torngat/root-unlock wl,
 /run/systemd/tpm2-pcr-public-key.pem r,
 /usr/share/** r,
 /etc/** r,
+# smartctl's drive database.
+/var/lib/smartmontools/{,**} r,
 # Whether the seal's files exist only: one of them is the key of a provisional root.
 deny /var/lib/torngat-seal/** rwklmx,
 
@@ -60,7 +64,18 @@ deny /var/lib/torngat-seal/** rwklmx,
 /proc/sys/net/ipv4/ip_unprivileged_port_start w,
 
 # LVM's copies of the volume groups' metadata (the unit's ReadWritePaths=).
-/etc/lvm/{backup,archive}/{,**} rw,
+/etc/lvm/{backup,archive}/{,**} rwkl,
+# What the stacked tools use, which this profile must allow too (both labels of a stack check each
+# access; seen in the loop): LVM's and cryptsetup's locks and runtime files, udev's records, the
+# FIPS switch libcrypt reads, ZFS's host id.
+/run/lvm/{,**} rwk,
+/run/lock/lvm/{,**} rwk,
+/run/cryptsetup/{,**} rwk,
+/run/udev/** r,
+/proc/sys/crypto/fips_enabled r,
+/proc/sys/kernel/spl/hostid r,
+# The boot helpers (trial-boot, loader-var) try the controlling terminal; the agent has none.
+deny /dev/tty rw,
 
 # The controller, image downloads, name lookups; rtnetlink. No AF_ALG (the unit has none).
 network inet stream,
@@ -101,7 +116,7 @@ signal (send) peer=torngat-agent-*,
 /usr/sbin/lvm pix -> &torngat-agent-lvm,
 /usr/sbin/cryptsetup pix -> &torngat-agent-cryptsetup,
 /usr/sbin/{zfs,zpool} pix -> &torngat-agent-zfs,
-/usr/sbin/ip pix -> &torngat-agent-ip,
+/usr/bin/ip pix -> &torngat-agent-ip,
 /usr/sbin/nft pix -> &torngat-agent-nft,
 # Every other program it runs stays here.
 /usr/bin/torngatd ix,
@@ -142,6 +157,6 @@ deny /var/lib/systemd/{,**} wl,
 deny /{var,var/lib}{,/} wl,
 deny /proc/[0-9]*/{mem,environ} rw,
 deny pivot_root,
-deny /usr/sbin/modprobe x,
+deny /usr/bin/kmod x,
 deny /usr/bin/systemd-tty-ask-password-agent x,
 deny /usr/bin/{less,more,pager} x,

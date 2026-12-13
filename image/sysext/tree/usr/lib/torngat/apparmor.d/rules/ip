@@ -1,4 +1,4 @@
-# torngat-agent-ip (#144 step 1, S1-9b): /usr/sbin/ip, stacked on torngat-agent, in the host's
+# torngat-agent-ip (#144 step 1, S1-9b): /usr/bin/ip (the file /usr/sbin/ip links to), stacked on torngat-agent, in the host's
 # namespace or one the agent entered; never ip netns exec (it has no exec rule and no other mount),
 # never ip -n. No program, no block device, no state of the agent's, no system manager, no TPM, no
 # write under /proc/sys.
@@ -28,5 +28,7 @@ umount /run/netns/*,
 # Names.
 /etc/iproute2/** r,
 /usr/share/iproute2/** r,
+# ip netns add looks for sysfs and the namespace file system.
+/proc/filesystems r,
 /sys/class/net/{,**} r,
 /sys/devices/** r,
