@@ -746,7 +746,7 @@ pub(crate) struct ComputeChange {
 /// either way.
 async fn compute_change(st: &AppState, n: &Name, had: bool) -> Result<ComputeChange, ApiError> {
     use torngat_members::removal::{self, End, Removal};
-    let key = removal::removal_key(n, Role::Compute).map_err(crate::members::member_err)?;
+    let key = removal_record_key(n)?;
     let unreadable = || {
         ApiError::FailedPrecondition(format!(
             "the removal record {} cannot be read: nothing is decided from it",
@@ -1023,20 +1023,7 @@ async fn on_node(st: &AppState, n: &Name) -> Result<Vec<&'static str>, ApiError>
     found.extend(waits);
     // A removal of `compute` that is not over (D5): its instances and its node's report are
     // waited for, or its force; a record that cannot be read is not decided from.
-    let key = torngat_members::removal::removal_key(n, Role::Compute)
-        .map_err(crate::members::member_err)?;
-    let compute = match st.store.get(&key).await? {
-        None => None,
-        Some(v) => match torngat_members::removal::decode_removal(&v.value) {
-            Ok(r) if r.is_over() => None,
-            Ok(_) => Some(
-                "a removal of compute that is not over (see `torngat node removals`: it ends once \
-                 no instance is on the node and the node reports it, or by its force)",
-            ),
-            Err(_) => Some("a removal of compute that cannot be told (its record cannot be read)"),
-        },
-    };
-    found.extend(compute);
+    found.extend(compute_removal_over(st, n).await?.err());
     Ok(found)
 }
 
@@ -1101,19 +1088,30 @@ fn still_has(n: &Name, left: &[&str]) -> ApiError {
 /// The last step of [`delete_node`], in one write (#240 RR-6, owner's decision Q246 c): the node's
 /// identity (it is revoked), its boot record, its record and its removal record of `compute` are
 /// deleted together, on the conditions that the node record is still at `node` (the revision of
-/// the decommission write, or later while it stays decommissioned; `None`: absent) and the
-/// identity as read (exists or absent). A delete of an absent key writes nothing. Sent again after
-/// a first that committed, its node condition fails and it writes nothing.
+/// the decommission write, or later while it stays decommissioned; `None`: absent), the identity
+/// as read (exists or absent) and the removal record as read (at `removal`, an ended one; `None`:
+/// absent), so that one opened since (the leader's repair) is never deleted. A delete of an absent
+/// key writes nothing. Sent again after a first that committed, its node condition fails and it
+/// writes nothing.
 fn deletion(
     n: &Name,
     key: Key,
     node: Option<u64>,
     identity: Key,
     enrolled: bool,
+    removal: Option<u64>,
 ) -> Result<torngat_store::Transaction, ApiError> {
     use torngat_store::{Condition, Operation};
-    let removal = torngat_members::removal::removal_key(n, Role::Compute)
-        .map_err(crate::members::member_err)?;
+    let record = removal_record_key(n)?;
+    let removal = match removal {
+        Some(revision) => Condition::Revision {
+            key: record.clone(),
+            revision,
+        },
+        None => Condition::Absent {
+            key: record.clone(),
+        },
+    };
     let node = match node {
         Some(revision) => Condition::Revision {
             key: key.clone(),
@@ -1131,16 +1129,40 @@ fn deletion(
         }
     };
     Ok(torngat_store::Transaction::new(
-        vec![node, ident],
+        vec![node, ident, removal],
         vec![
             Operation::Delete { key: identity },
             Operation::Delete {
                 key: boot_record_key(n)?,
             },
             Operation::Delete { key },
-            Operation::Delete { key: removal },
+            Operation::Delete { key: record },
         ],
     ))
+}
+
+/// The key of node `n`'s removal record of `compute`.
+fn removal_record_key(n: &Name) -> Result<Key, ApiError> {
+    torngat_members::removal::removal_key(n, Role::Compute).map_err(crate::members::member_err)
+}
+
+/// Node `n`'s removal record of `compute`: its revision if it ended (`None`: there is none), or
+/// what keeps the node (one not over, or one that cannot be read: not decided from).
+async fn compute_removal_over(
+    st: &AppState,
+    n: &Name,
+) -> Result<Result<Option<u64>, &'static str>, ApiError> {
+    let Some(v) = st.store.get(&removal_record_key(n)?).await? else {
+        return Ok(Ok(None));
+    };
+    Ok(match torngat_members::removal::decode_removal(&v.value) {
+        Ok(r) if r.is_over() => Ok(Some(v.revision)),
+        Ok(_) => Err(
+            "a removal of compute that is not over (see `torngat node removals`: it ends once no \
+             instance is on the node and the node reports it, or by its force)",
+        ),
+        Err(_) => Err("a removal of compute that cannot be told (its record cannot be read)"),
+    })
 }
 
 /// Sends [`deletion`], read again after a failed condition while the node stays decommissioned
@@ -1154,7 +1176,10 @@ async fn delete_in_one_write(
     mut enrolled: bool,
 ) -> Result<(), ApiError> {
     for _ in 0..5 {
-        let txn = deletion(n, key.clone(), node, identity.clone(), enrolled)?;
+        let removal = compute_removal_over(st, n)
+            .await?
+            .map_err(|left| still_has(n, &[left]))?;
+        let txn = deletion(n, key.clone(), node, identity.clone(), enrolled, removal)?;
         match st.store.transact(txn).await {
             Ok(_) => return Ok(()),
             Err(StoreError::ConditionFailed { .. }) => {}
@@ -1392,6 +1417,32 @@ mod tests {
         let stored = st.store.get(&key).await.unwrap().unwrap();
         assert_eq!((stored.revision, stored.value), (first, taken));
         assert_eq!(removal::decode_removal(&after.value).unwrap().number, 1);
+        st.store.shutdown().await.unwrap();
+    }
+
+    /// A removal of `compute` opened between the deletion's read and its write (the leader's
+    /// repair) fails the deletion's condition on the record: nothing is deleted, neither the node
+    /// nor the open record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_opened_since_the_read_is_never_deleted_with_its_node() {
+        let (_dir, st, key, value, rev) = node(json!([])).await;
+        let identity = identity_key(&n1()).unwrap();
+        let txn = deletion(&n1(), key.clone(), Some(rev), identity, false, None).unwrap();
+        let now = OffsetDateTime::now_utc();
+        removal::change(&st.store, &n1(), Role::Compute, |_| {
+            Some(Removal::open(1, now))
+        })
+        .await
+        .unwrap();
+        let r = st.store.transact(txn).await;
+        assert!(
+            matches!(r, Err(StoreError::ConditionFailed { ref failed }) if failed.len() == 1),
+            "{r:?}"
+        );
+        let stored = st.store.get(&key).await.unwrap().unwrap();
+        assert_eq!((stored.revision, stored.value), (rev, value));
+        let k = removal::removal_key(&n1(), Role::Compute).unwrap();
+        assert!(st.store.get(&k).await.unwrap().is_some());
         st.store.shutdown().await.unwrap();
     }
 }

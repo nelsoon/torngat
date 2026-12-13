@@ -197,7 +197,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   operations or none, under one revision, and a caller told every failed condition. An apply
   writes its entries in one synced batch, so no reader sees a part of one, and a watch gets each
   entry's changes as one group (`Watch::next_group`; `next` gives them one by one, and a lag
-  falls between groups). A transaction is a log entry of its own version: a replica that does not
+  falls between groups; the node index applies a revision's changes whole before it tells any node
+  of them, so a node never gets two contents under one revision). A transaction is a log entry of its own version: a replica that does not
   know the version stops rather than skip it. Its callers outside the store are the join
   (its token's delete and the node's identity in one write, #258) and the API server's change of
   `compute` in a node's roles and its node deletion (the node record and its removal record in one

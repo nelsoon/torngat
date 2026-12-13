@@ -259,7 +259,7 @@ pub async fn compute_once(
         if k.has_prefix(&nodes_prefix) {
             nodes.insert(k, v);
         } else if let Some(n) = removal::compute_node_of(&k) {
-            records.insert(n, v);
+            records.insert(n, removal::decode_removal(&v.value));
         }
     }
     let mut undecided = BTreeMap::new();
@@ -285,7 +285,7 @@ pub async fn compute_once(
         !n.spec.roles.contains(&Role::Compute)
             || records
                 .get(&n.metadata.name)
-                .is_some_and(|v| removal::decode_removal(&v.value).map_or(true, |r| !r.is_over()))
+                .is_some_and(|r| r.as_ref().map_or(true, |r| !r.is_over()))
     });
     if nodes.is_empty() {
         finish_refused(undecided);
@@ -295,7 +295,7 @@ pub async fn compute_once(
     let mut steps = Vec::new();
     for node in &nodes {
         let name = &node.metadata.name;
-        let record = match records.get(name).map(|v| removal::decode_removal(&v.value)) {
+        let record = match records.remove(name) {
             None => None,
             Some(Ok(r)) => Some(r),
             Some(Err(_)) => {

@@ -2215,6 +2215,22 @@ impl Feed {
         self.watch.try_next()
     }
 
+    /// The next change already there if it is of `revision` (the rest of a transaction's group);
+    /// anything else, an error included, stays first in the queue.
+    fn same_revision(&mut self, revision: u64) -> Option<Event> {
+        if self.queue.is_empty() && !self.over {
+            let r = self.watch.try_next()?;
+            self.hold(r);
+        }
+        match self.queue.front() {
+            Some(Ok(e)) if e.revision == revision => match self.try_next() {
+                Some(Ok(e)) => Some(e),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// [`Feed::try_next`], but only a change at or below the revision `upto`: one above it is
     /// left first in the queue, in its order (a read's comparison at its own index, 7d).
     fn try_next_upto(&mut self, upto: u64) -> Option<Result<Event, StoreError>> {
@@ -2237,24 +2253,35 @@ impl Feed {
     }
 }
 
-/// Applies a change that the read at `applied` does not hold: to the index, then to what is
-/// placed on the nodes it touches (`sync`), under one lock.
-fn apply_event(e: Event, layout: &Layout, applied: u64, shared: &Shared) {
-    if e.revision <= applied || shared.hooks.deaf() || shared.hooks.dropped(&e.key) {
-        return;
-    }
+/// Applies a change that the read at `applied` does not hold, with the other changes of its
+/// revision already in `feed` (a transaction's, #258: one revision, given as a group): to the
+/// index, then, once the whole revision is in, to what is placed on the nodes they touch
+/// (`sync`), under one lock. Tracking a node between two changes of one revision would give it two
+/// contents under that one revision (its roles, told before their removal record of `compute` was
+/// in), and a node that has the revision would never take the second.
+fn apply_event(e: Event, feed: &mut Feed, layout: &Layout, applied: u64, shared: &Shared) {
+    let revision = e.revision;
     let mut st = shared.write();
-    let mut touched = st.world.apply(
-        layout,
-        &e.key,
-        e.value.as_deref().map(Vec::as_slice),
-        e.revision,
-    );
-    if let Some(n) = touched.node_gone.take() {
-        st.node_removed(&n);
-    }
-    if touched.history {
-        st.end_all();
+    let mut touched = Touched::default();
+    let mut next = Some(e);
+    while let Some(e) = next.take() {
+        if e.revision > applied && !shared.hooks.deaf() && !shared.hooks.dropped(&e.key) {
+            let mut t = st.world.apply(
+                layout,
+                &e.key,
+                e.value.as_deref().map(Vec::as_slice),
+                e.revision,
+            );
+            if let Some(n) = t.node_gone.take() {
+                st.node_removed(&n);
+            }
+            if t.history {
+                st.end_all();
+            }
+            touched.all |= t.all;
+            touched.nodes.append(&mut t.nodes);
+        }
+        next = feed.same_revision(revision);
     }
     let no_history = if touched.all {
         st.track_all(&shared.counters)
@@ -2285,7 +2312,7 @@ fn drain_upto(feed: &mut Feed, layout: &Layout, applied: u64, shared: &Shared, u
     loop {
         match feed.try_next_upto(upto) {
             None => return Next::Go,
-            Some(Ok(e)) => apply_event(e, layout, applied, shared),
+            Some(Ok(e)) => apply_event(e, feed, layout, applied, shared),
             Some(Err(StoreError::Closed)) => return Next::Stop,
             Some(Err(e)) => {
                 tracing::info!(error = %e, "the node index is rebuilt");
@@ -2643,7 +2670,7 @@ async fn run(
                     shared.announce();
                 }
                 e = feed.next(), if !shared.hooks.hold_pump() => match e {
-                    Ok(e) => apply_event(e, &layout, applied, &shared),
+                    Ok(e) => apply_event(e, &mut feed, &layout, applied, &shared),
                     Err(StoreError::Closed) => break Next::Stop,
                     Err(e) => {
                         tracing::info!(error = %e, "the node index is rebuilt");
