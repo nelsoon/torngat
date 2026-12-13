@@ -21,8 +21,9 @@ rule=/run/torngat-apparmor/root-device
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp -a "$dir" "$tmp/apparmor.d"
-# Every line that names the rule is the plain include, and there is one at least.
-lines=$(grep -rhF -- "$rule" "$tmp/apparmor.d" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sort -u)
+# Every line that names the rule is the plain include, and there is one at least (none found is not
+# a grep failure that would stop the script before its message).
+lines=$({ grep -rhF -- "$rule" "$tmp/apparmor.d" || true; } | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sort -u)
 [ "$lines" = "include \"$rule\"" ] || die "the root device's rule must be included as: include \"$rule\" (found: ${lines:-nothing})"
 printf 'deny /dev/dm-1 rwklmx,  # 254:1\n' >"$tmp/root-device"
 : >"$tmp/parser.conf"

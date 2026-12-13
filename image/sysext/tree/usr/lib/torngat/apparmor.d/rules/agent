@@ -18,11 +18,14 @@ capability net_admin sys_admin sys_rawio ipc_lock,
 # check trusts it).
 /run/torngat/{,**} rw,
 deny /run/torngat/root-unlock wl,
+# The root's key the initrd leaves there on a machine without a TPM, and make-root's work directory.
+deny /run/torngat/root.key rwklmx,
+deny /run/torngat/make-root{,/**} rwklmx,
 # The DHCP leases and the metadata table.
 /run/torngat-dhcp/{,**} rw,
 /run/torngat-meta/{,**} rw,
 # Network namespaces: the agent opens them to enter them; ip netns add and del (and its lock, k).
-/run/netns/{,*} rwk,
+/run/netns/{,?*} rwk,
 
 # Block devices: the agent opens volumes itself (a header read, zeroing, the files handed to QEMU,
 # an image's staging volume). Never the root's (the rule the base image writes). No loop devices:
@@ -104,8 +107,8 @@ network netlink raw,
 # namespace's nsfs file, named /disconnected/, bound on its file; del unmounts that file.)
 mount options=(rw, rshared) -> /run/netns/,
 mount options=(rw, rbind) /run/netns/ -> /run/netns/,
-mount options=(rw, bind) /disconnected/ -> /run/netns/*,
-umount /run/netns/*,
+mount options=(rw, bind) /disconnected/ -> /run/netns/?*,
+umount /run/netns/?*,
 
 # The kill of a child that timed out, stacked or not.
 signal (send) peer=torngat-agent,
@@ -126,8 +129,9 @@ signal (send) peer=torngat-agent-*,
 /usr/sbin/smartctl ix,
 /usr/bin/{systemctl,systemd-run,journalctl} ix,
 /usr/sbin/sysctl ix,
+# The boot helpers (host updates), their interpreter and what loader-var runs.
 /usr/lib/torngat/{trial-boot,loader-var} ix,
-/usr/bin/{bash,dash,sh,od,true} ix,
+/usr/bin/{bash,od,tr} ix,
 
 # Denied always, whatever a later edit allows.
 deny /efi/** rwklmx,

@@ -33,8 +33,8 @@ refresh() {
 # an extension built for another OS version (ID, VERSION_ID), which would leave nothing merged: the
 # install compares this with the version it put in place.
 merged_version() { sed -n 's/^SYSEXT_VERSION_ID=//p' /usr/lib/extension-release.d/extension-release.torngat-platform 2>/dev/null || true; }
-# Whether the merged extension has the agent's AppArmor profiles: their file is a regular file (not a
-# link, not a directory) and not empty.
+# Whether the merged extension has the agent's AppArmor profiles: their file is a regular file or a
+# link to one ([ -f ] follows links; not a directory), and not empty.
 has_profiles() { [ -f /usr/lib/torngat/apparmor.d/torngat-agent ] && [ -s /usr/lib/torngat/apparmor.d/torngat-agent ]; }
 # Loads the merged extension's AppArmor profiles for the agent (torngat-apparmor.service reloaded,
 # which does not restart the agent; #144 step 1, S1-9b, owner's decision Q142 a). With no platform
