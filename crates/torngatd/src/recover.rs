@@ -21,7 +21,8 @@
 //!    only then is phase `forced` recorded in `recover.json`.
 //! 5. The copy is started alone with no network, leads, and is fixed up through Raft: the recovery
 //!    record first (once it is written, the whole log is applied: the keys and the roles are
-//!    checked again), the members, the roles, the tokens, the administrator key, a new history
+//!    checked again), the members, the roles, the tokens, the nodes' membership reports and
+//!    renewal tokens dropped (as a restore drops them, #240), the administrator key, a new history
 //!    last. It is stopped and synced.
 //! 6. A name for the original's directory under `replaced/` is recorded in phase `forced`, the
 //!    directory is made, and phase `swap` is recorded; the original `store/` and `member/` are
@@ -1286,10 +1287,10 @@ fn roles_to_take(
 }
 
 /// Step 5 of the module, on the forced store, which leads alone: each write a compare-and-swap,
-/// in this order: the recovery record, the members, the roles, the tokens, the administrator key,
-/// a new history. Once the recovery record is written, the copy's whole log is applied: the keys
-/// and the roles are checked again on what it holds then. What
-/// [`torngat_members::recovery::recover`] made and the roles taken.
+/// in this order: the recovery record, the members, the roles, the tokens, the nodes' membership
+/// reports and renewal tokens dropped, the administrator key, a new history. Once the recovery
+/// record is written, the copy's whole log is applied: the keys and the roles are checked again on
+/// what it holds then. What [`torngat_members::recovery::recover`] made and the roles taken.
 async fn fix_up(
     store: &Store,
     own_ca: &str,
@@ -1350,13 +1351,15 @@ async fn fix_up(
     for (k, v) in tokens {
         store.delete(k, Precondition::Revision(v.revision)).await?;
     }
-    let (identities, _) = store.read_prefixes(&[keys::node_identities()?]).await?;
-    for (k, v) in identities {
-        let without = crate::backup::without_renewal_token(
-            &k,
-            v.value.clone(),
-            ("this store", "the recovery"),
-        )?;
+    // What a restore drops of the rows it keeps, dropped here too (#240, Q190 a): the nodes'
+    // membership reports and their times, read after the roles are written, and the renewal
+    // tokens.
+    let (rows, _) = store
+        .read_prefixes(&[keys::nodes()?, keys::node_identities()?])
+        .await?;
+    for (k, v) in rows {
+        let without =
+            crate::backup::kept_value(&k, v.value.clone(), ("this store", "the recovery"))?;
         if without != v.value {
             store
                 .put(k, without, Precondition::Revision(v.revision))

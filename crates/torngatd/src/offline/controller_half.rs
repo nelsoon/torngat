@@ -476,6 +476,9 @@ mod tests {
             "role_holders_in",
             "set_roles",
             "without_renewal_token",
+            // What the recovery drops as the restore does (#240).
+            "kept_value",
+            "without_membership_report",
             // `restore` (S1-7b).
             "restore_half",
             "decode",
