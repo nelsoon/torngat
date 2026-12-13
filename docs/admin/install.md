@@ -80,10 +80,13 @@ sends the client to the network address (port 8443) of the controller that leads
 work. That address is the IP address the controllers know the leader by (its peer address, which `torngat member
 list` shows) at port 8443, whatever `--api-tls` says: so with several controllers, keep each one's network listener
 on its peer address, port 8443 (or on every address, the default). The controller program logs a warning at start when
-`--api-tls` does not take that address. The machine you administer from must reach port 8443 of every controller, not
+`--api-tls` does not take that address (it takes `[::]` to cover IPv4 addresses too, as on a host with the usual
+`net.ipv6.bindv6only=0`; it does not check that setting, so on a host that sets it to 1, give the IPv4 address
+itself). The machine you administer from must reach port 8443 of every controller, not
 only of the one you give it. Give the client the address of every controller ([several addresses](cli.md#connect)).
 An SSH tunnel to the loopback listener works to the controller that leads only (a controller that does not lead
-sends the client to the leader's network address, which the tunnel does not carry): `torngat member list` shows
+sends the client to the leader's network address, which the tunnel does not carry, and where the limit on refused
+requests below applies): `torngat member list` shows
 which one leads; after a change of leader, tunnel to the new one. `torngat` run on a controller that does not lead
 follows that redirect itself, and works when that machine reaches the leader's port 8443.
 
