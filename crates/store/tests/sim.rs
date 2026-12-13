@@ -2,7 +2,9 @@
 //!
 //! Each seed builds a 3- or 5-voter cluster on a paused-time runtime, drives it with concurrent
 //! clients (compare-and-swap counters and blind writes; reads on the leader, and on any replica,
-//! learners included, behind the leader's read index; views of a replica's local state) while a
+//! learners included, behind the leader's read index; views of a replica's local state; and, from
+//! a client of their own beside each, transactions: tickets redeemed once, accounts whose total
+//! is kept, writes guarded by a key they do not write, transactions bound to fail) while a
 //! nemesis partitions, isolates, crashes and restarts nodes, stalls a replica's disk and injects
 //! message loss and delay, and a membership nemesis adds learners, promotes, demotes, removes and
 //! replaces members and moves leadership; then it stops every node, forces a copy of one voter
@@ -42,8 +44,8 @@ use tokio::task::JoinHandle;
 use torngat_store::nonet::NoNetwork;
 use torngat_store::testnet::{SplitMix64, TestNet};
 use torngat_store::{
-    Key, Node, NodeId, Precondition, Prefix, Store, StoreError, TypeConfig, Versioned,
-    force_single_voter, summary,
+    Condition, Key, Node, NodeId, Operation, Precondition, Prefix, Store, StoreError, Transaction,
+    TypeConfig, Versioned, force_single_voter, summary,
 };
 
 /// Virtual time a client waits for a write or read before calling the outcome unknown.
@@ -68,6 +70,18 @@ const SPARES: u64 = 3;
 const MEMBERSHIP_STEPS: usize = 10;
 /// Virtual time the membership nemesis waits for a change before calling its outcome unknown.
 const MEMBERSHIP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Steps of each transaction client.
+const TXN_OPS: usize = 40;
+/// Accounts made together by one transaction, and the balance each starts with: their sum is
+/// kept by every transfer.
+const ACCOUNTS: usize = 3;
+const START_BALANCE: u64 = 100;
+/// Keys that guarded writes are conditioned on, and that clients rewrite, delete and create
+/// again.
+const GUARDS: usize = 2;
+/// A seed for each transaction client's streams, from its plain client's seed: no draw of the
+/// seed's master stream is taken, so every other schedule stays what it was.
+const TXN_STREAM: u64 = 0x7A11;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -153,6 +167,36 @@ struct Write {
     invoke: u64,
     done: u64,
     outcome: Outcome,
+    /// For an operation of a transaction, its index in [`History::txns`]: all the operations of
+    /// one transaction share its outcome and its revision.
+    txn: Option<usize>,
+}
+
+/// A condition of a transaction, on a key named apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cond {
+    Exists,
+    Absent,
+    Revision(u64),
+}
+
+/// A transaction asked of a node ([`Client::transact`]); each operation is also a [`Write`].
+#[derive(Debug, Clone)]
+struct Txn {
+    what: &'static str,
+    conds: Vec<(String, Cond)>,
+    /// Key and value written; `None` is a delete.
+    ops: Vec<(String, Option<Vec<u8>>)>,
+    outcome: Outcome,
+}
+
+impl Txn {
+    /// Whether it wrote `value` (`None`: deleted) under `key`.
+    fn has(&self, key: &str, value: Option<&[u8]>) -> bool {
+        self.ops
+            .iter()
+            .any(|(k, v)| k == key && v.as_deref() == value)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +235,8 @@ struct History {
     locals: Vec<Local>,
     /// Membership changes, in the order made (one at a time).
     changes: Vec<Change>,
+    /// Transactions, in the order they returned.
+    txns: Vec<Txn>,
 }
 
 /// What a node is in the latest committed membership.
@@ -276,7 +322,9 @@ struct Ev {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Item {
-    Event(Ev),
+    /// The changes of one log entry ([`torngat_store::Watch::next_group`]): one revision, in key
+    /// order; a `put` or a `delete` makes a group of one.
+    Group(Vec<Ev>),
     /// The stream restarted: lagged, snapshot installed, or the replica restarted.
     Reset,
 }
@@ -431,12 +479,16 @@ impl Sim {
         lock(&log).push(Item::Reset);
         let handle = tokio::spawn(async move {
             loop {
-                let item = match watch.next().await {
-                    Ok(e) => Item::Event(Ev {
-                        revision: e.revision,
-                        key: e.key.as_str().strip_prefix("sim/").unwrap().to_owned(),
-                        value: e.value.map(|v| v.as_ref().clone()),
-                    }),
+                let item = match watch.next_group().await {
+                    Ok(g) => Item::Group(
+                        g.into_iter()
+                            .map(|e| Ev {
+                                revision: e.revision,
+                                key: e.key.as_str().strip_prefix("sim/").unwrap().to_owned(),
+                                value: e.value.map(|v| v.as_ref().clone()),
+                            })
+                            .collect(),
+                    ),
                     Err(StoreError::WatchLagged) => Item::Reset,
                     Err(StoreError::Closed) => break,
                     Err(e) => panic!("watch: {e}"),
@@ -629,6 +681,81 @@ impl Client {
             invoke,
             done,
             outcome,
+            txn: None,
+        });
+        Some(outcome)
+    }
+
+    /// One transaction attempt. `None` if the chosen node is down and nothing was sent. Recorded
+    /// whatever its outcome, with each operation as a write.
+    async fn transact(
+        &mut self,
+        what: &'static str,
+        conds: Vec<(String, Cond)>,
+        ops: Vec<(String, Option<Vec<u8>>)>,
+    ) -> Option<Outcome> {
+        let store = self.target()?;
+        let t = Transaction::new(
+            conds
+                .iter()
+                .map(|(name, c)| {
+                    let key = key(name);
+                    match c {
+                        Cond::Exists => Condition::Exists { key },
+                        Cond::Absent => Condition::Absent { key },
+                        Cond::Revision(revision) => Condition::Revision {
+                            key,
+                            revision: *revision,
+                        },
+                    }
+                })
+                .collect(),
+            ops.iter()
+                .map(|(name, value)| match value {
+                    Some(v) => Operation::Put {
+                        key: key(name),
+                        value: v.clone(),
+                    },
+                    None => Operation::Delete { key: key(name) },
+                })
+                .collect(),
+        );
+        let invoke = self.sim.tick();
+        let result = tokio::time::timeout(CLIENT_TIMEOUT, store.transact(t)).await;
+        let done = self.sim.tick();
+        let outcome = match result {
+            Ok(Ok(rev)) => Outcome::Acked(rev),
+            Ok(Err(StoreError::ConditionFailed { .. })) => Outcome::Failed,
+            Ok(Err(StoreError::NotLeader { leader })) => {
+                self.reroute(leader);
+                Outcome::Failed
+            }
+            Ok(Err(e @ (StoreError::InvalidTransaction(_) | StoreError::TransactionTooLarge))) => {
+                unreachable!("sim transactions keep the rules: {e}")
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.reroute(None);
+                Outcome::Unknown
+            }
+        };
+        let mut hist = lock(&self.sim.hist);
+        let txn = Some(hist.txns.len());
+        for (name, value) in &ops {
+            hist.writes.push(Write {
+                key: name.clone(),
+                node: store.id(),
+                value: value.clone(),
+                invoke,
+                done,
+                outcome,
+                txn,
+            });
+        }
+        hist.txns.push(Txn {
+            what,
+            conds,
+            ops,
+            outcome,
         });
         Some(outcome)
     }
@@ -789,6 +916,167 @@ impl Client {
         }
         self.intents
     }
+
+    /// The transaction workload of a client of its own (its streams seeded apart, see
+    /// [`TXN_STREAM`]), on keys no plain client writes:
+    /// - tickets (the join's shape): `tkt-<client>-<step>` made with a value of its own if
+    ///   absent; a redeem reads one, then in one transaction, on condition that it is still at the
+    ///   revision read and that its `rdm` key is absent, deletes it and puts its value under a
+    ///   new `rdm-<client>-<step>`;
+    /// - accounts: one transaction makes all [`ACCOUNTS`] if all are absent (clients race, one
+    ///   wins); a transfer reads two and writes both under their two revisions;
+    /// - guarded writes (#181's placement): a guard `grd-<g>` that clients rewrite, delete and
+    ///   make again; a guarded write reads it, then puts `plc-<client>-<step>` naming the guard,
+    ///   its revision and value, on the one condition that the guard is at that revision;
+    /// - doomed transactions: a condition that cannot hold (a key never written exists) among
+    ///   true ones, with puts that must never be seen anywhere.
+    async fn run_txns(mut self) -> Vec<String> {
+        let mut tickets: Vec<String> = Vec::new();
+        for i in 0..TXN_OPS {
+            // Always the same draws per step, so a seed fixes the plan.
+            let (roll, a, b) = (
+                self.plan.below(12),
+                self.plan.next_u64(),
+                self.plan.next_u64(),
+            );
+            let think = 5 + self.plan.below(80);
+            let tag = format!("{}-{i}", self.id);
+            match roll {
+                0 | 1 => {
+                    self.intents.push("ticket".into());
+                    let name = format!("tkt-{tag}");
+                    let value = Some(format!("t{tag}").into_bytes());
+                    if self.write(&name, value, Precondition::Absent).await != Some(Outcome::Failed)
+                    {
+                        tickets.push(name);
+                    }
+                }
+                2 | 3 if tickets.is_empty() => self.intents.push("no ticket".into()),
+                2 | 3 => {
+                    self.intents.push("redeem".into());
+                    let t = tickets[(a % tickets.len() as u64) as usize].clone();
+                    match self.read(&t).await {
+                        Some(Some((rev, value))) => {
+                            let rdm = format!("rdm-{tag}");
+                            let conds = vec![
+                                (t.clone(), Cond::Revision(rev)),
+                                (rdm.clone(), Cond::Absent),
+                            ];
+                            let ops = vec![(t.clone(), None), (rdm, Some(value))];
+                            if let Some(Outcome::Acked(_)) =
+                                self.transact("redeem", conds, ops).await
+                            {
+                                tickets.retain(|n| *n != t);
+                            }
+                        }
+                        Some(None) => tickets.retain(|n| *n != t),
+                        None => {}
+                    }
+                }
+                4 | 5 => {
+                    self.intents.push("transfer".into());
+                    self.transfer(&tag, a, b).await;
+                }
+                6 | 7 => {
+                    let name = format!("grd-{}", a % GUARDS as u64);
+                    let value = Some(format!("g{tag}").into_bytes());
+                    let (what, value, precondition) = match b % 3 {
+                        0 => ("rewrite", value, Precondition::None),
+                        1 => ("delete", None, Precondition::None),
+                        _ => ("create", value, Precondition::Absent),
+                    };
+                    self.intents.push(format!("guard {what}"));
+                    self.write(&name, value, precondition).await;
+                }
+                8 | 9 => {
+                    self.intents.push("guarded".into());
+                    let g = a % GUARDS as u64;
+                    let guard = format!("grd-{g}");
+                    if let Some(Some((rev, value))) = self.read(&guard).await {
+                        let mut placed = format!("{g}:{rev}:").into_bytes();
+                        placed.extend(value);
+                        let ops = vec![(format!("plc-{tag}"), Some(placed))];
+                        self.transact("guarded", vec![(guard, Cond::Revision(rev))], ops)
+                            .await;
+                    }
+                }
+                _ => {
+                    self.intents.push("doomed".into());
+                    let conds = vec![
+                        (format!("doom-{tag}-p"), Cond::Absent),
+                        ("never".to_owned(), Cond::Exists),
+                        (format!("doom-{tag}-q"), Cond::Absent),
+                    ];
+                    let ops = ["p", "q"]
+                        .map(|s| {
+                            (
+                                format!("doom-{tag}-{s}"),
+                                Some(format!("d{tag}").into_bytes()),
+                            )
+                        })
+                        .into();
+                    self.transact("doomed", conds, ops).await;
+                }
+            }
+            if self.rng.below(4) == 0 {
+                self.local_view();
+            }
+            tokio::time::sleep(Duration::from_millis(think)).await;
+        }
+        self.intents
+    }
+
+    /// A transfer between two accounts drawn from `a` and `b`, of an amount drawn from `b`, under
+    /// the revisions read; or, while the accounts are not there, the transaction that makes them
+    /// all if all are absent.
+    async fn transfer(&mut self, tag: &str, a: u64, b: u64) {
+        let n = ACCOUNTS as u64;
+        let from = account_name((a % n) as usize);
+        let to = account_name(((a % n + 1 + b % (n - 1)) % n) as usize);
+        let (Some(f), Some(t)) = (self.read(&from).await, self.read(&to).await) else {
+            return;
+        };
+        let (Some((rf, vf)), Some((rt, vt))) = (f, t) else {
+            let conds = (0..ACCOUNTS)
+                .map(|k| (account_name(k), Cond::Absent))
+                .collect();
+            let ops = (0..ACCOUNTS)
+                .map(|k| {
+                    (
+                        account_name(k),
+                        Some(format!("{START_BALANCE}:{tag}").into_bytes()),
+                    )
+                })
+                .collect();
+            self.transact("accounts", conds, ops).await;
+            return;
+        };
+        let (bf, bt) = (balance(&vf), balance(&vt));
+        let amount = (1 + (b >> 8) % 10).min(bf);
+        let ops = vec![
+            (
+                from.clone(),
+                Some(format!("{}:{tag}", bf - amount).into_bytes()),
+            ),
+            (
+                to.clone(),
+                Some(format!("{}:{tag}", bt + amount).into_bytes()),
+            ),
+        ];
+        let conds = vec![(from, Cond::Revision(rf)), (to, Cond::Revision(rt))];
+        self.transact("transfer", conds, ops).await;
+    }
+}
+
+fn account_name(i: usize) -> String {
+    format!("acct-{i}")
+}
+
+/// An account's value is `<balance>:<tag of the transaction that wrote it>`.
+fn balance(value: &[u8]) -> u64 {
+    let text = std::str::from_utf8(value).expect("account value is text");
+    let (b, _) = text.split_once(':').expect("account value has a tag");
+    b.parse().expect("account balance is a number")
 }
 
 // ---------------------------------------------------------------- nemesis
@@ -1275,8 +1563,15 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
     let nemesis_seed = master.next_u64();
     let client_count = 2 + master.below(3);
     let nemesis_task = tokio::spawn(nemesis(sim.clone(), SplitMix64::new(nemesis_seed)));
+    let client_seeds: Vec<u64> = (0..client_count).map(|_| master.next_u64()).collect();
     let client_tasks: Vec<_> = (0..client_count)
-        .map(|i| tokio::spawn(Client::new(i, master.next_u64(), sim.clone()).run()))
+        .zip(&client_seeds)
+        .map(|(i, s)| tokio::spawn(Client::new(i, *s, sim.clone()).run()))
+        .collect();
+    // Beside each client, one of transactions, on streams of its own.
+    let txn_tasks: Vec<_> = (0..client_count)
+        .zip(&client_seeds)
+        .map(|(i, s)| tokio::spawn(Client::new(i, s ^ TXN_STREAM, sim.clone()).run_txns()))
         .collect();
     // Drawn after everything else, so the other schedules stay what they were for each seed.
     let membership_task = tokio::spawn(membership_nemesis(
@@ -1285,7 +1580,7 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
         spares.clone(),
     ));
     let mut intents = Vec::new();
-    for t in client_tasks {
+    for t in client_tasks.into_iter().chain(txn_tasks) {
         intents.push(t.await.unwrap());
     }
     nemesis_task.await.unwrap();
@@ -1389,7 +1684,22 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
     check_membership(seed, &hist, &Members::uniform(&voters), &fin, &seen);
 
     let schedule = lock(&sim.schedule).clone();
-    let count = |f: fn(&Outcome) -> bool| hist.writes.iter().filter(|w| f(&w.outcome)).count();
+    // Single writes, as before transactions; transactions apart.
+    let count = |f: fn(&Outcome) -> bool| {
+        hist.writes
+            .iter()
+            .filter(|w| w.txn.is_none() && f(&w.outcome))
+            .count()
+    };
+    let mut txns: BTreeMap<&str, [usize; 3]> = BTreeMap::new();
+    for t in &hist.txns {
+        let i = match t.outcome {
+            Outcome::Acked(_) => 0,
+            Outcome::Failed => 1,
+            Outcome::Unknown => 2,
+        };
+        txns.entry(t.what).or_default()[i] += 1;
+    }
     let acked = count(|o| matches!(o, Outcome::Acked(_)));
     let failed = count(|o| *o == Outcome::Failed);
     let unknown = count(|o| *o == Outcome::Unknown);
@@ -1414,7 +1724,8 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
          {views:?}, faults {faults:?}, watch streams/resets {resets}, last term {term}, snapshot \
          index per member {snapshots:?}, last revision {barrier_rev}; membership changes acked \
          {} failed {} unknown {}, final voters {:?} learners {:?}, outside {outside:?}, \
-         messages refused {refused}; recovery {recovered:?}",
+         messages refused {refused}; recovery {recovered:?}; transactions acked/failed/unknown \
+         {txns:?}",
         voters.len(),
         virtual_start.elapsed().as_secs_f64(),
         hist.reads.len(),
@@ -1665,6 +1976,11 @@ fn check_recovered(
             state.get(name)
         );
     }
+
+    // 11 to 14: it applied its whole log, up to `last`; only its entries up to `durable` are
+    // surely the cluster's. No change is known from other sources yet.
+    let what = format!("the forced copy of {survivor}");
+    Txns::new(seed, hist).check_state(seed, &what, &state_of(dump), last, durable, &Known::new());
 }
 
 // ---------------------------------------------------------------- invariants
@@ -1708,19 +2024,23 @@ impl Completed {
 ///    superseded by a later write or delete (acknowledged or unknown) that explains the state.
 /// 3. Counters: acked increments <= final value <= acked + unknown; on each replica's watch
 ///    stream values between resets rise by exactly one.
-/// 4. Revisions: acknowledged revisions are unique and follow real-time order; linearizable
-///    reads never go behind an acknowledged write that completed before they began, nor behind
-///    what a read of the same key that completed before they began returned (a revision of an
-///    unknown write included); watchers saw each acknowledged write at its revision, and
-///    replicas agree on every revision's event.
-/// 5. Watch streams: revisions strictly increase between resets, and no acknowledged write
-///    inside a segment's revision range is missing from it.
+/// 4. Revisions: an acknowledged revision is one single write's or one transaction's (whose
+///    operations share it), and revisions follow real-time order; linearizable reads never go
+///    behind an acknowledged write that completed before they began, nor behind what a read of
+///    the same key that completed before they began returned (a revision of an unknown write
+///    included); watchers saw each acknowledged write at its revision, a single write's in a
+///    group of its own, and replicas agree on every revision's group (one revision each, never
+///    empty).
+/// 5. Watch streams (groups, [`torngat_store::Watch::next_group`]): revisions strictly increase
+///    from group to group between resets, and no acknowledged put inside a segment's revision
+///    range is missing from it.
 /// 6. Local views: no row's revision is above the view's applied index, each row was written
 ///    (an acknowledged write at that revision, or an unknown one with that value), each view is
 ///    the state as of its applied index (no change any watcher saw is missing from it, and none
 ///    after it is in it), and a replica's applied index never goes back. Also against every
 ///    revision known from any source (watchers, acknowledged writes, reads, other views, the
-///    final state), on which all sources must agree: no known change at or below the view's
+///    final state), on which all sources must agree (several keys at one revision only as the
+///    changes of one transaction): no known change at or below the view's
 ///    applied index is missing from it (a put may be missing only if a delete of unknown
 ///    outcome, invoked before the view was taken, could have followed it). A view may be
 ///    behind by any amount: the store bounds its staleness only in its callers (not yet).
@@ -1826,12 +2146,17 @@ fn check(
         );
     }
 
-    // 4. Revisions.
-    let mut seen_revs = BTreeSet::new();
-    for (w, r) in &acked {
+    // 4. Revisions. A revision is one log entry's: the operations of one transaction share it,
+    // nothing else does.
+    let mut seen_revs: BTreeMap<u64, (bool, usize)> = BTreeMap::new();
+    for (i, w) in hist.writes.iter().enumerate() {
+        let Outcome::Acked(r) = w.outcome else {
+            continue;
+        };
+        let entry = w.txn.map_or((false, i), |t| (true, t));
         ensure!(
             seed,
-            seen_revs.insert(*r),
+            *seen_revs.entry(r).or_insert(entry) == entry,
             "revision {r} acknowledged twice (second: {w:?})"
         );
     }
@@ -1938,24 +2263,45 @@ fn check(
             );
         }
     }
-    let acked_by_rev: BTreeMap<u64, &Write> = acked.iter().map(|(w, r)| (*r, *w)).collect();
-    let mut by_rev: BTreeMap<u64, &Ev> = BTreeMap::new();
+    // The acknowledged writes at each revision: one single write, or the operations of one
+    // transaction.
+    let mut acked_by_rev: BTreeMap<u64, Vec<&Write>> = BTreeMap::new();
+    for (w, r) in &acked {
+        acked_by_rev.entry(*r).or_default().push(*w);
+    }
+    // Each revision's group, on which every replica's watcher agrees.
+    let mut by_rev: BTreeMap<u64, &Vec<Ev>> = BTreeMap::new();
     for (id, log) in logs {
         for item in log {
-            let Item::Event(ev) = item else { continue };
-            let prev = by_rev.entry(ev.revision).or_insert(ev);
+            let Item::Group(group) = item else { continue };
+            let Some(first) = group.first() else {
+                panic!("sim seed {seed}: invariant violated: replica {id}: an empty group");
+            };
+            let revision = first.revision;
             ensure!(
                 seed,
-                **prev == *ev,
-                "replicas disagree about revision {} (replica {id}): {prev:?} vs {ev:?}",
-                ev.revision
+                group.iter().all(|e| e.revision == revision),
+                "replica {id}: a group of several revisions: {group:?}"
             );
-            if let Some(w) = acked_by_rev.get(&ev.revision) {
+            let prev = by_rev.entry(revision).or_insert(group);
+            ensure!(
+                seed,
+                **prev == *group,
+                "replicas disagree about revision {revision} (replica {id}): {prev:?} vs {group:?}"
+            );
+            if let Some(ws) = acked_by_rev.get(&revision) {
+                for ev in group {
+                    ensure!(
+                        seed,
+                        ws.iter().any(|w| ev.key == w.key && ev.value == w.value),
+                        "acked write {ws:?} at {revision} appeared as {ev:?}"
+                    );
+                }
+                // A single write's group holds its one change.
                 ensure!(
                     seed,
-                    ev.key == w.key && ev.value == w.value,
-                    "acked write {w:?} at {} appeared as {ev:?}",
-                    ev.revision
+                    ws.iter().any(|w| w.txn.is_some()) || group.len() == 1,
+                    "the single write {ws:?} at {revision} appeared as the group {group:?}"
                 );
             }
         }
@@ -1965,11 +2311,13 @@ fn check(
     // agree, above): a change seen at a revision is in every view whose applied index is at or
     // above it, unless a later one replaced it there.
     let mut changes: BTreeMap<&str, BTreeMap<u64, &Option<Vec<u8>>>> = BTreeMap::new();
-    for (rev, ev) in &by_rev {
-        changes
-            .entry(ev.key.as_str())
-            .or_default()
-            .insert(*rev, &ev.value);
+    for (rev, group) in &by_rev {
+        for ev in group.iter() {
+            changes
+                .entry(ev.key.as_str())
+                .or_default()
+                .insert(*rev, &ev.value);
+        }
     }
     let mut applied_before: BTreeMap<NodeId, u64> = BTreeMap::new();
     for l in &hist.locals {
@@ -2020,9 +2368,11 @@ fn check(
     }
 
     // 6, against every revision known from any source. First, the sources agree.
-    let watched = by_rev
-        .iter()
-        .map(|(rev, ev)| (*rev, ev.key.as_str(), ev.value.as_ref(), "a watcher"));
+    let watched = by_rev.iter().flat_map(|(rev, group)| {
+        group
+            .iter()
+            .map(|ev| (*rev, ev.key.as_str(), ev.value.as_ref(), "a watcher"))
+    });
     let written = acked
         .iter()
         .map(|(w, rev)| (*rev, w.key.as_str(), w.value.as_ref(), "a write"));
@@ -2038,18 +2388,31 @@ fn check(
     let last = fin
         .iter()
         .map(|(name, (rev, value))| (*rev, name.as_str(), Some(*value), "the final state"));
-    let mut facts: BTreeMap<u64, (&str, Option<&Vec<u8>>)> = BTreeMap::new();
+    // Several keys at one revision only as the changes of one transaction (invariant 14: no other
+    // write has its revision).
+    let tx = Txns::new(seed, hist);
+    let mut facts: BTreeMap<u64, BTreeMap<&str, Option<&Vec<u8>>>> = BTreeMap::new();
     for (rev, key, value, source) in watched.chain(written).chain(read).chain(viewed).chain(last) {
-        let prev = facts.entry(rev).or_insert((key, value));
+        let at = facts.entry(rev).or_default();
+        let prev = *at.entry(key).or_insert(value);
         ensure!(
             seed,
-            *prev == (key, value),
+            prev == value,
             "{source} shows revision {rev} as {key} = {value:?}, elsewhere {prev:?}"
+        );
+        ensure!(
+            seed,
+            at.len() == 1
+                || tx.one_transaction(rev, at.iter().map(|(k, v)| (*k, v.map(Vec::as_slice)))),
+            "{source} shows revision {rev} as {key} = {value:?}, elsewhere {at:?}, which no one \
+             transaction wrote"
         );
     }
     let mut known: BTreeMap<&str, BTreeMap<u64, Option<&Vec<u8>>>> = BTreeMap::new();
-    for (rev, (key, value)) in &facts {
-        known.entry(key).or_default().insert(*rev, *value);
+    for (rev, at) in &facts {
+        for (key, value) in at {
+            known.entry(key).or_default().insert(*rev, *value);
+        }
     }
     // A delete of `name` of unknown outcome (and revision) invoked before `at`.
     let unknown_delete = |name: &str, at: u64| {
@@ -2086,16 +2449,23 @@ fn check(
     }
 
     // 3 and 5. Watch streams, split into segments at every reset.
-    let acked_puts: BTreeMap<u64, &Write> = acked_by_rev
+    let acked_puts: BTreeMap<u64, Vec<&Write>> = acked_by_rev
         .iter()
-        .filter(|(_, w)| w.value.is_some())
-        .map(|(r, w)| (*r, *w))
+        .map(|(r, ws)| {
+            (
+                *r,
+                ws.iter().copied().filter(|w| w.value.is_some()).collect(),
+            )
+        })
         .collect();
     for (id, log) in logs {
         for seg in segments(log).iter().filter(|s| !s.is_empty()) {
             check_segment(seed, *id, seg, &acked_puts);
         }
     }
+
+    // 11 to 14: transactions.
+    tx.check(seed, &by_rev, logs, dumps, &known);
 }
 
 /// Verifies the membership changes, panicking with the seed on the first violation:
@@ -2206,53 +2576,438 @@ fn check_membership(
     }
 }
 
-/// The events of a replica's watch stream, one slice per stretch between resets.
-fn segments(log: &[Item]) -> Vec<Vec<&Ev>> {
+/// The groups of a replica's watch stream, one slice per stretch between resets.
+fn segments(log: &[Item]) -> Vec<Vec<&Vec<Ev>>> {
     let mut out = vec![Vec::new()];
     for item in log {
         match item {
             Item::Reset => out.push(Vec::new()),
-            Item::Event(e) => out.last_mut().unwrap().push(e),
+            Item::Group(g) => out.last_mut().unwrap().push(g),
         }
     }
     out
 }
 
-/// Checks one gap-free stretch of a replica's watch stream.
-fn check_segment(seed: u64, replica: NodeId, seg: &[&Ev], acked_puts: &BTreeMap<u64, &Write>) {
+/// Checks one gap-free stretch of a replica's watch stream (its groups are of one revision each
+/// and not empty, checked with the agreement of replicas).
+fn check_segment(
+    seed: u64,
+    replica: NodeId,
+    seg: &[&Vec<Ev>],
+    acked_puts: &BTreeMap<u64, Vec<&Write>>,
+) {
     let mut last_rev = 0;
     let mut counters: BTreeMap<&str, u64> = BTreeMap::new();
-    for ev in seg {
+    for group in seg {
+        let revision = group[0].revision;
         ensure!(
             seed,
-            ev.revision > last_rev,
-            "replica {replica}: revision {} after {last_rev} on the watch stream",
-            ev.revision
+            revision > last_rev,
+            "replica {replica}: revision {revision} after {last_rev} on the watch stream"
         );
-        last_rev = ev.revision;
-        if is_counter(&ev.key) {
-            let v = parse_ctr(ev.value.as_ref().expect("counters are never deleted"));
-            if let Some(prev) = counters.insert(&ev.key, v) {
-                ensure!(
-                    seed,
-                    v == prev + 1,
-                    "replica {replica}: counter {} went {prev} -> {v} (lost or doubled update)",
-                    ev.key
-                );
+        last_rev = revision;
+        for ev in group.iter() {
+            if is_counter(&ev.key) {
+                let v = parse_ctr(ev.value.as_ref().expect("counters are never deleted"));
+                if let Some(prev) = counters.insert(&ev.key, v) {
+                    ensure!(
+                        seed,
+                        v == prev + 1,
+                        "replica {replica}: counter {} went {prev} -> {v} (lost or doubled update)",
+                        ev.key
+                    );
+                }
             }
         }
     }
-    let (lo, hi) = (seg[0].revision, last_rev);
-    let present: BTreeSet<u64> = seg.iter().map(|e| e.revision).collect();
-    for (rev, w) in acked_puts.range(lo..=hi) {
-        ensure!(
-            seed,
-            present.contains(rev),
-            "replica {replica}: acked write {w:?} at {rev} missing from a watch segment {lo}..{hi}"
-        );
+    let (lo, hi) = (seg[0][0].revision, last_rev);
+    let present: BTreeSet<(u64, &str)> = seg
+        .iter()
+        .flat_map(|g| g.iter().map(|e| (e.revision, e.key.as_str())))
+        .collect();
+    for (rev, ws) in acked_puts.range(lo..=hi) {
+        for w in ws {
+            ensure!(
+                seed,
+                present.contains(&(*rev, w.key.as_str())),
+                "replica {replica}: acked write {w:?} at {rev} missing from a watch segment {lo}..{hi}"
+            );
+        }
     }
 }
 
+// ---------------------------------------------------------------- transactions
+
+/// A replica's rows by name: revision and value.
+type State<'a> = BTreeMap<&'a str, (u64, &'a [u8])>;
+/// Every change known at each revision of each key, from any source (see invariant 6).
+type Known<'a> = BTreeMap<&'a str, BTreeMap<u64, Option<&'a Vec<u8>>>>;
+/// A key and what a write left there (`None`: deleted).
+type KeyChange<'a> = (&'a str, Option<&'a [u8]>);
+
+fn state_of(dump: &Dump) -> State<'_> {
+    dump.iter()
+        .filter_map(|(k, v)| {
+            Some((
+                k.as_str().strip_prefix("sim/")?,
+                (v.revision, v.value.as_slice()),
+            ))
+        })
+        .collect()
+}
+
+/// A change that only a transaction makes: a put under a key only transactions write, or a
+/// delete (a redeem's, of a ticket).
+fn only_a_transactions(key: &str, value: Option<&[u8]>) -> bool {
+    ["rdm-", "acct-", "plc-", "doom-"]
+        .iter()
+        .any(|p| key.starts_with(p))
+        || (key.starts_with("tkt-") && value.is_none())
+}
+
+/// The transactions of a history, for invariants 11 to 14:
+///
+/// 11. All or nothing: a revision's changes (a watch group, the rows of a state at one
+///     revision) are one single write's or all of one transaction's, nothing more and nothing
+///     less; a change only a transaction makes comes with the rest of its transaction; an
+///     acknowledged transaction at or below a state's applied index (for a forced copy, at or
+///     below its durable index) is there whole, or later writes explain each of its keys; no
+///     value of a failed transaction, nor of one bound to fail, is seen anywhere.
+/// 12. Tickets: a ticket's value is in at most one place, a ticket or a redemption, and in
+///     exactly one once its creation was acknowledged at or below a state's index; at most one
+///     redeem of a ticket is acknowledged.
+/// 13. Accounts: the accounts are all there or none, and their balances add up to what they
+///     started with.
+/// 14. Conditions: on every replica's watch stream, a transaction's conditions held against the
+///     last change of each key before its group in the same gap-free stretch (a revision
+///     condition must find its change there when the revision is within the stretch); a
+///     guarded write names a write of its guard at that revision, and no change of the guard is
+///     known between that revision and the guarded write's.
+struct Txns<'h> {
+    hist: &'h History,
+    /// Which transaction put each value under each key: a transaction's values carry its client
+    /// and step, so one names it.
+    owners: BTreeMap<(&'h str, &'h [u8]), usize>,
+}
+
+impl<'h> Txns<'h> {
+    fn new(seed: u64, hist: &'h History) -> Self {
+        let mut owners = BTreeMap::new();
+        for (i, t) in hist.txns.iter().enumerate() {
+            for (k, v) in &t.ops {
+                if let Some(v) = v {
+                    let prev = owners.insert((k.as_str(), v.as_slice()), i);
+                    assert!(
+                        prev.is_none(),
+                        "sim seed {seed}: harness: {k} = {v:?} put twice"
+                    );
+                }
+            }
+        }
+        Self { hist, owners }
+    }
+
+    /// The transaction that put `value` under `key`.
+    fn owner(&self, key: &str, value: Option<&[u8]>) -> Option<&'h Txn> {
+        let i = self.owners.get(&(key, value?))?;
+        Some(&self.hist.txns[*i])
+    }
+
+    /// The transaction whose changes these are, if one could have made them at `rev`: none of
+    /// them is not one of its, it did not fail, and, if acknowledged, at `rev`.
+    fn one_transaction<'a>(
+        &self,
+        rev: u64,
+        changes: impl Iterator<Item = KeyChange<'a>> + Clone,
+    ) -> bool {
+        let Some(t) = changes.clone().find_map(|(k, v)| self.owner(k, v)) else {
+            return false;
+        };
+        let at = match t.outcome {
+            Outcome::Acked(r) => r == rev,
+            Outcome::Unknown => true,
+            Outcome::Failed => false,
+        };
+        at && changes.into_iter().all(|(k, v)| t.has(k, v))
+    }
+
+    /// 11 on one revision's changes, and the transaction they are (`None`: a single write).
+    fn revision<'a>(
+        &self,
+        seed: u64,
+        what: &str,
+        rev: u64,
+        changes: &[KeyChange<'a>],
+    ) -> Option<&'h Txn> {
+        let Some(t) = changes.iter().find_map(|(k, v)| self.owner(k, *v)) else {
+            ensure!(
+                seed,
+                changes.len() == 1 && !only_a_transactions(changes[0].0, changes[0].1),
+                "{what} at {rev}: {changes:?}, which neither a single write nor a transaction made"
+            );
+            return None;
+        };
+        ensure!(
+            seed,
+            t.what != "doomed" && t.outcome != Outcome::Failed,
+            "{what} at {rev}: {changes:?}, of a transaction that did not apply: {t:?}"
+        );
+        if let Outcome::Acked(r) = t.outcome {
+            ensure!(
+                seed,
+                r == rev,
+                "{what} at {rev}: {t:?} was acknowledged at {r}"
+            );
+        }
+        Some(t)
+    }
+
+    /// The state holds `t` as applied at `rev`, or later writes explain its keys: a put is there
+    /// at `rev` or later (the keys transactions put are never deleted), a delete is absent or
+    /// written again later.
+    fn whole(&self, seed: u64, what: &str, rows: &State, t: &Txn, rev: u64) {
+        for (k, v) in &t.ops {
+            let explained = match (rows.get(k.as_str()), v) {
+                (Some((r, got)), Some(v)) => *r > rev || (*r == rev && *got == v.as_slice()),
+                (Some((r, _)), None) => *r > rev,
+                (None, v) => v.is_none(),
+            };
+            ensure!(
+                seed,
+                explained,
+                "{what} holds {k} as {:?}, not all of {t:?} at {rev}",
+                rows.get(k.as_str())
+            );
+        }
+    }
+
+    /// 11 to 14 on a replica's state that holds every entry up to `asof` and no other, its
+    /// entries up to `durable` the cluster's own (a forced copy's tail may be another leader's).
+    fn check_state(
+        &self,
+        seed: u64,
+        what: &str,
+        rows: &State,
+        asof: u64,
+        durable: u64,
+        known: &Known,
+    ) {
+        let upto = asof.min(durable);
+        // 11.
+        let mut at: BTreeMap<u64, Vec<KeyChange>> = BTreeMap::new();
+        for (k, (r, v)) in rows {
+            at.entry(*r).or_default().push((k, Some(*v)));
+        }
+        // Rows at one revision are its puts (its deletes leave none).
+        for (rev, changes) in &at {
+            if let Some(t) = self.revision(seed, what, *rev, changes) {
+                self.whole(seed, what, rows, t, *rev);
+            }
+        }
+        for t in &self.hist.txns {
+            if let Outcome::Acked(r) = t.outcome
+                && r <= upto
+            {
+                self.whole(seed, what, rows, t, r);
+            }
+        }
+
+        // 12.
+        let mut places: BTreeMap<&[u8], usize> = BTreeMap::new();
+        for (k, (_, v)) in rows {
+            if k.starts_with("tkt-") || k.starts_with("rdm-") {
+                *places.entry(v).or_default() += 1;
+            }
+        }
+        for (v, n) in &places {
+            ensure!(seed, *n == 1, "{what}: the ticket {v:?} is in {n} places");
+        }
+        for w in &self.hist.writes {
+            if let (None, Outcome::Acked(r), Some(v)) = (w.txn, w.outcome, &w.value)
+                && w.key.starts_with("tkt-")
+                && r <= upto
+            {
+                ensure!(
+                    seed,
+                    places.contains_key(v.as_slice()),
+                    "{what}: the ticket {} made at {r} is nowhere",
+                    w.key
+                );
+            }
+        }
+
+        // 13.
+        let accounts: Vec<u64> = (0..ACCOUNTS)
+            .filter_map(|i| rows.get(account_name(i).as_str()).map(|(_, v)| balance(v)))
+            .collect();
+        ensure!(
+            seed,
+            accounts.is_empty()
+                || (accounts.len() == ACCOUNTS
+                    && accounts.iter().sum::<u64>() == ACCOUNTS as u64 * START_BALANCE),
+            "{what}: the accounts hold {accounts:?}"
+        );
+
+        // 14, guarded writes.
+        for (k, (p, v)) in rows {
+            if !k.starts_with("plc-") || *p > durable {
+                continue;
+            }
+            let text = std::str::from_utf8(v).expect("a placement is text");
+            let mut parts = text.splitn(3, ':');
+            let (g, r, gv) = (parts.next(), parts.next(), parts.next());
+            let (Some(g), Some(Ok(r)), Some(gv)) = (g, r.map(str::parse::<u64>), gv) else {
+                panic!("sim seed {seed}: harness: a placement {text:?}");
+            };
+            let guard = format!("grd-{g}");
+            ensure!(
+                seed,
+                r < *p,
+                "{what}: {k} at {p} names {guard} at {r}, not before it"
+            );
+            let wrote = self.hist.writes.iter().any(|w| {
+                w.key == guard
+                    && w.value.as_deref() == Some(gv.as_bytes())
+                    && match w.outcome {
+                        Outcome::Acked(wr) => wr == r,
+                        Outcome::Unknown => true,
+                        Outcome::Failed => false,
+                    }
+            });
+            ensure!(
+                seed,
+                wrote,
+                "{what}: {k} at {p} names {guard} = {gv:?} at {r}, which no write of it was"
+            );
+            let changed = self.hist.writes.iter().find(|w| {
+                w.key == guard && matches!(w.outcome, Outcome::Acked(wr) if r < wr && wr < *p)
+            });
+            ensure!(
+                seed,
+                changed.is_none(),
+                "{what}: {k} at {p} was guarded by {guard} at {r}, which {changed:?} changed between"
+            );
+            if let Some(changes) = known.get(guard.as_str()) {
+                let between: Vec<_> = changes.range(r + 1..*p).collect();
+                ensure!(
+                    seed,
+                    between.is_empty(),
+                    "{what}: {k} at {p} was guarded by {guard} at {r}, which changed between: \
+                     {between:?}"
+                );
+                if let Some(seen) = changes.get(&r) {
+                    ensure!(
+                        seed,
+                        seen.map(Vec::as_slice) == Some(gv.as_bytes()),
+                        "{what}: {k} at {p} names {guard} = {gv:?} at {r}, known there as {seen:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 11 to 14 on the watch streams and on every state of the run.
+    fn check(
+        &self,
+        seed: u64,
+        by_rev: &BTreeMap<u64, &Vec<Ev>>,
+        logs: &BTreeMap<NodeId, Vec<Item>>,
+        dumps: &BTreeMap<NodeId, Dump>,
+        known: &Known,
+    ) {
+        // 11 and 12 on the outcomes.
+        let mut redeemed: BTreeMap<&str, Vec<&Txn>> = BTreeMap::new();
+        for t in &self.hist.txns {
+            ensure!(
+                seed,
+                t.what != "doomed" || !matches!(t.outcome, Outcome::Acked(_)),
+                "a transaction bound to fail was acknowledged: {t:?}"
+            );
+            if t.what == "redeem" && matches!(t.outcome, Outcome::Acked(_)) {
+                redeemed.entry(t.conds[0].0.as_str()).or_default().push(t);
+            }
+        }
+        for (ticket, ts) in &redeemed {
+            ensure!(
+                seed,
+                ts.len() == 1,
+                "{ticket} was redeemed {} times: {ts:?}",
+                ts.len()
+            );
+        }
+
+        // 11 on the groups: all of one transaction, nothing else.
+        for (rev, group) in by_rev {
+            let changes: Vec<_> = group
+                .iter()
+                .map(|e| (e.key.as_str(), e.value.as_deref()))
+                .collect();
+            if let Some(t) = self.revision(seed, "a watch group", *rev, &changes) {
+                let mut ops: Vec<_> = t
+                    .ops
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_deref()))
+                    .collect();
+                ops.sort();
+                ensure!(
+                    seed,
+                    ops == changes,
+                    "the watch group at {rev} is {changes:?}, its transaction wrote {ops:?}"
+                );
+            }
+        }
+
+        // 14 on each gap-free stretch of each replica's watch stream.
+        for (id, log) in logs {
+            for seg in segments(log).iter().filter(|s| !s.is_empty()) {
+                let lo = seg[0][0].revision;
+                let mut last: BTreeMap<&str, (u64, bool)> = BTreeMap::new();
+                for group in seg {
+                    let rev = group[0].revision;
+                    // The group itself was checked once for all replicas, above.
+                    let owner = group
+                        .iter()
+                        .find_map(|e| self.owner(&e.key, e.value.as_deref()));
+                    if let Some(t) = owner {
+                        for (k, c) in &t.conds {
+                            let held = match (last.get(k.as_str()), c) {
+                                (Some((_, there)), Cond::Exists) => *there,
+                                (Some((_, there)), Cond::Absent) => !*there,
+                                (Some((r, there)), Cond::Revision(want)) => *there && r == want,
+                                (None, Cond::Revision(want)) => *want < lo,
+                                (None, _) => true,
+                            };
+                            ensure!(
+                                seed,
+                                held,
+                                "replica {id}: {t:?} applied at {rev} though {k} was {:?} there",
+                                last.get(k.as_str())
+                            );
+                        }
+                    }
+                    for e in group.iter() {
+                        last.insert(e.key.as_str(), (rev, e.value.is_some()));
+                    }
+                }
+            }
+        }
+
+        // 11 to 14 on every final state and every local view.
+        for (id, dump) in dumps {
+            let what = format!("the final state of member {id}");
+            self.check_state(seed, &what, &state_of(dump), u64::MAX, u64::MAX, known);
+        }
+        for l in &self.hist.locals {
+            let what = format!("a local view of replica {} at {:?}", l.replica, l.applied);
+            let rows = l
+                .rows
+                .iter()
+                .map(|(k, r, v)| (k.as_str(), (*r, v.as_slice())))
+                .collect();
+            self.check_state(seed, &what, &rows, l.applied.unwrap_or(0), u64::MAX, known);
+        }
+    }
+}
 // ---------------------------------------------------------------- entry points
 
 fn run_in_runtime(seed: u64, config: fn() -> Config) -> Report {
