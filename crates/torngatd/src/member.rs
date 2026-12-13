@@ -1157,20 +1157,20 @@ fn switch(data: &Path, id: NodeId, cluster: &str, keys_held: bool) -> Res<bool> 
 }
 
 /// On a node whose role is the controller's, the instructions that count are those that end its
-/// membership, in its own cluster: a leave of its own id or a later one, which the controller
-/// sends only once every record of the node is removed, and a join for a later id (ids only grow
-/// in a cluster: the one held is over, as for a member that does not vote, [`act`]; [`ends`]). The cluster's first controller
-/// is no exception. Its `node.json` is written back from disk with the role of an agent and no
-/// section, before anything is wiped (then the controller program is stopped and its directory
-/// emptied, as a plain node's: [`wipe`]). Only when the
-/// list of controllers it keeps names another controller ([`crate::listed_controller`], the
-/// address its agent then takes when `node.json` has none): as a plain node it dials its list, and
-/// nothing else without a `controller` address. Without one such a leave or join is refused with an
+/// membership, in its own cluster: a leave of its own id or a later one, which the controller sends
+/// only once every record of the node is removed, and a join for a later id (ids only grow in a
+/// cluster: the one held is over, as for a member that does not vote, [`act`]; [`ends`]). The
+/// cluster's first controller is no exception. Its `node.json` is written back from disk with the
+/// role of an agent and no section, before anything is wiped (then the controller program is
+/// stopped and its directory emptied, as a plain node's: [`wipe`]). Only when the list of
+/// controllers it keeps names another controller ([`crate::listed_controller`], the address its
+/// agent takes when `node.json` has no `controller` address): this is checked whatever `node.json`
+/// holds, a `controller` address included. Without such a name a leave or join is refused with an
 /// error, and tried again (the list comes in the same stream as the instruction). It is also
 /// refused, and tried again, while the leave guard does not allow it (`guard`,
 /// [`crate::meeting::Guard::allows`]: no evidence yet that its membership ended, from its replica
-/// or the leader; the agent reads it from the controller program's report).
-/// Anything else changes nothing.
+/// or the leader; the agent reads it from the controller program's report). Anything else changes
+/// nothing.
 pub(crate) fn act_as_controller(
     data: &Path,
     i: &MemberInstruction,
