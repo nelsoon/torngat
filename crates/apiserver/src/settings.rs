@@ -4,7 +4,10 @@ use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use torngat_api::Etag;
-use torngat_api::settings::{BootSettings, ImageSettings, LevelHold, LevelSettings, TpmSettings};
+use torngat_api::settings::{
+    BootSettings, ImageSettings, LevelHold, LevelSettings, NodeStreams, NodeStreamsSettings,
+    StreamsFrom, TpmSettings,
+};
 use torngat_members::level::{self, LevelError, Stored};
 use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_KEY, TpmPolicy};
 use torngat_store::{Key, Precondition, StoreError};
@@ -129,6 +132,78 @@ pub async fn put_boot(
         "boot policy changed"
     );
     Ok(Json(boot_settings(policy, etag(st.cluster, rev))))
+}
+
+/// Where nodes take their `Sync` stream (#144 7d), as the controllers' node index reads it
+/// (`torngat_controller::keys::node_streams`; this crate does not depend on the controller's, so
+/// the key is named here too, and a test on each side pins it).
+fn node_streams_key() -> Result<Key, ApiError> {
+    Key::new("platform", ["settings", "nodestreams"]).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+/// The setting and the etag of its record (that of revision 0: no record yet, which reads
+/// `leader`). A stored value that does not decode is an error, never read as a value.
+async fn node_streams(st: &AppState) -> Result<NodeStreamsSettings, ApiError> {
+    let (streams, etag) = match st.store.get(&node_streams_key()?).await? {
+        Some(v) => (
+            NodeStreams::decode(&v.value)
+                .map_err(|e| {
+                    ApiError::Internal(format!(
+                        "the stored node streams setting is unreadable: {e}"
+                    ))
+                })?
+                .streams,
+            etag(st.cluster, v.revision),
+        ),
+        None => (StreamsFrom::Leader, etag(st.cluster, 0)),
+    };
+    Ok(NodeStreamsSettings {
+        streams,
+        etag: Some(etag),
+    })
+}
+
+pub async fn get_node_streams(
+    State(st): State<AppState>,
+) -> Result<Json<NodeStreamsSettings>, ApiError> {
+    Ok(Json(node_streams(&st).await?))
+}
+
+/// Replaces the setting, stored as the versioned record the controllers read ([`NodeStreams`]).
+/// Only its form is checked: not the cluster level (Q151 a). With an `etag` (as `GET` gives it),
+/// only if the setting has not changed since, otherwise `409`; without one, unconditionally (it
+/// also replaces a stored value that does not decode).
+pub async fn put_node_streams(
+    State(st): State<AppState>,
+    b: Result<Json<NodeStreamsSettings>, JsonRejection>,
+) -> Result<Json<NodeStreamsSettings>, ApiError> {
+    let req = body(b)?;
+    let precondition = match &req.etag {
+        None => Precondition::None,
+        Some(e) => match etag_position(st.cluster, e)? {
+            0 => Precondition::Absent,
+            rev => Precondition::Revision(rev),
+        },
+    };
+    let rev = st
+        .store
+        .put(
+            node_streams_key()?,
+            serde_json::to_vec(&NodeStreams::new(req.streams))?,
+            precondition,
+        )
+        .await
+        .map_err(|e| match e {
+            StoreError::PreconditionFailed { .. } => ApiError::Aborted(
+                "the node streams setting changed; read it again and retry".into(),
+            ),
+            e => e.into(),
+        })?;
+    tracing::info!(streams = ?req.streams, "where nodes take their stream changed");
+    Ok(Json(NodeStreamsSettings {
+        streams: req.streams,
+        etag: Some(etag(st.cluster, rev)),
+    }))
 }
 
 fn images_key() -> Result<Key, ApiError> {

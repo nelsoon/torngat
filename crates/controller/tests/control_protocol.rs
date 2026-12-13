@@ -811,7 +811,7 @@ async fn a_session_with_a_controller_of_no_common_number_ends_before_its_first_h
         assert!(ended.first_set.is_none());
         let err = ended.result.unwrap_err();
         let m = err
-            .control_protocol()
+            .control_protocol(Speaks::THIS_RELEASE)
             .expect("a refusal for the control protocol");
         assert_eq!(
             matches!(m, torngat_proto::protocol::Mismatch::Form(_)),
@@ -855,7 +855,7 @@ async fn a_start_of_no_common_number_ends_the_session_and_is_said_once() {
     assert!(ended.first_set.is_none());
     let err = ended.result.unwrap_err();
     let m = err
-        .control_protocol()
+        .control_protocol(Speaks::THIS_RELEASE)
         .expect("a refusal for the control protocol");
     assert!(m.node_is_older(), "{m}");
     let generic: Vec<_> = log()

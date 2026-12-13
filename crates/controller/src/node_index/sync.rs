@@ -844,10 +844,24 @@ impl NodeIndex {
 
     /// The next message of a stream, or why it ends.
     pub(crate) fn take(&self, node: &Name, stream: u64) -> Take {
-        let mut st = self.shared.write();
+        self.take_served(node, stream, super::As::Leader)
+    }
+
+    /// [`NodeIndex::take`], for a stream this replica serves as `served`. One it serves as a
+    /// member that does not lead ends, as not current, once `node` is a member of the store
+    /// (#144 7d-2, Q175 a): checked under the lock the message is taken under, so that no message
+    /// queued once the member record is in the index (the instruction that would name this
+    /// replica as that member's leader) is sent.
+    pub(crate) fn take_served(&self, node: &Name, stream: u64, served: super::As) -> Take {
+        let mut guard = self.shared.write();
+        let st = &mut *guard;
         let Some(slot) = st.sync.slots.get_mut(node).filter(|s| s.stream == stream) else {
             return Take::End(tonic::Status::aborted("replaced by a newer stream"));
         };
+        if served == super::As::Follower && st.world.is_member(node) {
+            st.sync.slots.remove(node);
+            return Take::End(crate::leader::not_current());
+        }
         if let Some(e) = slot.end.take() {
             st.sync.slots.remove(node);
             return Take::End(e);
@@ -913,6 +927,26 @@ impl NodeIndex {
     /// The counters of the sync side.
     pub(crate) fn counters(&self) -> &Counters {
         &self.shared.counters
+    }
+
+    /// The number of `node`'s open stream on this controller, if it has one (tests, here and in
+    /// the crate's integration tests: which controller serves a node's stream).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn stream_of(&self, node: &Name) -> Option<u64> {
+        self.shared.read().sync.slots.get(node).map(|s| s.stream)
+    }
+
+    /// Ends `node`'s open stream on this controller with `status`, as its task would end it
+    /// (tests in the crate's integration tests: a stream that ends with a given answer). Whether
+    /// it had one.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn end_stream_of(&self, node: &Name, status: tonic::Status) -> bool {
+        let mut st = self.shared.write();
+        st.sync
+            .slots
+            .get_mut(node)
+            .map(|slot| slot.ended(status))
+            .is_some()
     }
 
     /// The `seq` of the last message of `node`'s open stream, if no change is queued on it (none

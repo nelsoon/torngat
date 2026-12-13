@@ -103,6 +103,10 @@ enum Command {
     /// The cluster level, and the hold that keeps it from rising
     #[command(subcommand)]
     Level(LevelCmd),
+    /// Where nodes take their stream of changes: from the leader only, or also from the other
+    /// voting controllers
+    #[command(subcommand)]
+    Streams(StreamsCmd),
     /// Boot proof: whether nodes must prove what they booted, and the Secure Boot certificates
     /// accepted
     #[command(subcommand)]
@@ -198,6 +202,16 @@ enum LevelCmd {
     Hold,
     /// Let the level rise again, once every member runs a higher release
     Unhold,
+}
+
+#[derive(Subcommand, Debug)]
+enum StreamsCmd {
+    /// Show where nodes take their stream of changes
+    Show,
+    /// Nodes take their stream from the leader only (the default)
+    Leader,
+    /// Nodes may take their stream from any voting controller, chosen from their name
+    Voters,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1282,6 +1296,26 @@ async fn level(c: &Client, cmd: &LevelCmd) -> Result<(), String> {
     Ok(())
 }
 
+/// `streams show`, `streams leader`, `streams voters`: the answer is the setting as stored after.
+async fn streams(c: &Client, cmd: &StreamsCmd) -> Result<(), String> {
+    const PATH: &str = "/v1/platform/settings/nodestreams";
+    let out = match cmd {
+        StreamsCmd::Show => c.request("GET", PATH, None).await?,
+        StreamsCmd::Leader | StreamsCmd::Voters => {
+            let streams = if matches!(cmd, StreamsCmd::Voters) {
+                "voters"
+            } else {
+                "leader"
+            };
+            let body = json!({ "streams": streams });
+            c.request("PUT", PATH, Some(body.to_string().into_bytes()))
+                .await?
+        }
+    };
+    print_json(&parse(&out)?);
+    Ok(())
+}
+
 /// Prints the client's version and, if the server answers, the server's.
 async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
@@ -1624,6 +1658,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
             patch_spec(c, &path, |spec| spec["host_version"] = json!(version)).await
         }
         Command::Level(cmd) => level(c, cmd).await,
+        Command::Streams(cmd) => streams(c, cmd).await,
         Command::Boot(BootCmd::Show) => {
             print_boot(&parse(&c.request("GET", BOOT_SETTING, None).await?)?);
             Ok(())
@@ -3133,6 +3168,31 @@ mod tests {
             Command::Level(LevelCmd::Unhold)
         ));
         for bad in [&["level"][..], &["level", "set"], &["level", "hold", "now"]] {
+            let mut v = vec!["torngat"];
+            v.extend_from_slice(bad);
+            assert!(Cli::try_parse_from(v).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn streams_commands() {
+        assert!(matches!(
+            parsed(&["streams", "show"]),
+            Command::Streams(StreamsCmd::Show)
+        ));
+        assert!(matches!(
+            parsed(&["streams", "leader"]),
+            Command::Streams(StreamsCmd::Leader)
+        ));
+        assert!(matches!(
+            parsed(&["streams", "voters"]),
+            Command::Streams(StreamsCmd::Voters)
+        ));
+        for bad in [
+            &["streams"][..],
+            &["streams", "all"],
+            &["streams", "voters", "now"],
+        ] {
             let mut v = vec!["torngat"];
             v.extend_from_slice(bad);
             assert!(Cli::try_parse_from(v).is_err(), "{bad:?}");

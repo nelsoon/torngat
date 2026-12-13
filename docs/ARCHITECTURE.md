@@ -49,7 +49,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
 - Desired state and durable status go through Raft (3 or 5 voters; 1 on a single node). Liveness
   and metrics are soft state kept in memory.
 - Agents connect out to the controller that leads and keep one connection (with HTTP/2 keepalive:
-  a ping every 5 s, 5 s for its answer). Each keeps the list of controllers the leader sends it
+  a ping every 5 s, 5 s for its answer), and a second one to the voter that serves their `Sync`
+  stream while the setting below is `voters`. Each keeps the list of controllers the leader sends it
   (`Sync` kind `CONTROLLERS`, `<data>/controllers.json`) and tries in a round: its own endpoint on a
   controller, the controller of its last comparison, its list from a place taken from its name, its
   `node.json` address. A controller that does not lead refuses every control call before its
@@ -69,8 +70,25 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   the controller ends it naming the leader (`sync_service::end_lost`), even if by then it could
   serve it as a follower; one served as a follower goes on when it takes over. The gate takes the
   call from its exact path `/<service>/<method>`. The list sent to nodes marks the
-  voters that serve streams (`ListedController.streams`). The node side, and the API route that
-  sets the setting, are 7d-2; a `Sync` stream it ends because it no longer leads
+  voters that serve streams (`ListedController.streams`). Administrators set the setting through
+  `GET`/`PUT /v1/platform/settings/nodestreams` (`torngat streams`; its body has an etag, the
+  stored format is `NodeStreams`). The node (7d-2, `crates/agent/src/controllers.rs` `choose`,
+  `HoldBack`, `after_voter`; `Voter` in `session`): after `Register` at the leader it takes its
+  stream from the marked voter its name chooses (not the session's controller, compared by the
+  socket address the session's connection reached; not one held back; the node of a member of
+  the store chooses none: a controller's or a standby's, from `node.json`'s member section
+  (`Follow::member`), or a node the leader, on a stream of its own, told to join since the agent
+  started; a voter's stream never reaches the member hook), with that stream's heartbeats there;
+  the leader's heartbeats then carry no stream and count for liveness. Any end of that stream but a new
+  comparison asked, a stream that does not open within 5 s (`VOTER_OPEN`: the session's
+  `Requests` waits for it), or one whose comparison is not complete within 30 s of its opening
+  (`VOTER_COMPARE`, Q218 a) costs only the stream: it is taken from the leader at once in the session, no hint
+  followed, the voter held back 60 to 90 s; a new comparison asked there reopens on it only
+  within the node's one 15 s allowance (`QuickWait`, kept in `Kept`). The voter's stream ends
+  with the session. A voter serves no stream to a member of the store (it would name itself as
+  that member's leader; `World::is_member`, checked again as each message is taken,
+  `take_served`). A `Sync` stream a controller ends because it no
+  longer leads
   ends with the same refusal, after waiting at most the store's longest election timeout (1.2 s)
   for a leader it can name (or to be confirmed as the leader again). The agent dials that hint
   next and never keeps it (`crates/agent/src/controllers.rs`); a hinted leader that cannot serve

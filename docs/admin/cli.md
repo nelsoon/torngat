@@ -221,6 +221,25 @@ to go back to the previous release, and `level unhold` lets it rise again once e
 print the level as stored afterwards. The level itself cannot be set: the controller that leads raises it, and never
 lowers it (see [The cluster level](changes.md#the-cluster-level)). Only an administrator can use these commands.
 
+## Where nodes take their stream
+
+```sh
+torngat streams show
+torngat streams voters
+torngat streams leader
+```
+
+Each node gets the changes meant for it over one stream. `streams show` prints where nodes take it:
+`{"streams": "leader", "etag": "..."}`. With `leader`, the default, every stream comes from the controller that
+leads. `streams voters` lets each node take its stream from one voting controller chosen from its name, which
+spreads that load over the controllers; the node still registers, reports and asks for keys at the leader, and its
+stream goes back to the leader by itself whenever the chosen controller cannot serve it. `streams leader` brings
+every stream back to the leader: each node compares once more with the leader. Both print the setting as stored
+afterwards. Turn `voters` on only once every controller and every node runs a release that has this command; the
+setting is not checked against the [cluster level](#cluster-level). Only an administrator can use these commands.
+The API takes the same setting at `/v1/platform/settings/nodestreams`; send back the `etag` that `GET` gave to make
+the change only if nobody changed it since.
+
 ## Members of the store
 
 ```sh

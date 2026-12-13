@@ -877,7 +877,8 @@ async fn follow(
             }
             View::Ready(now) => loop {
                 open.served = now;
-                match cx.index.take(me, stream) {
+                // The member check again under the lock each message is taken under (Q175 a).
+                match cx.index.take_served(me, stream, now) {
                     Take::Msg(m) => {
                         if !out.send(m).await {
                             // A message was taken and is lost: the node must compare again.

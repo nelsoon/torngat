@@ -78,6 +78,13 @@ impl Synced {
         Self::default()
     }
 
+    /// Speaks the control protocol numbers `speaks` from now on (tests: a node of another
+    /// release; [`crate::controllers::Follow::speaks`]).
+    #[doc(hidden)]
+    pub fn set_speaks(&mut self, speaks: Speaks) {
+        self.state.set_speaks(speaks);
+    }
+
     /// The state machine, for tests and the load tool.
     pub fn state(&self) -> &SyncState {
         &self.state
@@ -116,9 +123,9 @@ impl Synced {
                     Vec::new()
                 },
                 // First page only: judged by the controller that serves this stream.
-                protocol: if i == 0 { Speaks::THIS_RELEASE.own } else { 0 },
+                protocol: if i == 0 { self.state.speaks().own } else { 0 },
                 protocol_oldest: if i == 0 {
-                    Speaks::THIS_RELEASE.oldest
+                    self.state.speaks().oldest
                 } else {
                     0
                 },

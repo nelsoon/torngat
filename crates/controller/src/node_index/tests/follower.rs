@@ -1535,6 +1535,311 @@ async fn with_the_setting_off_nothing_is_refused_as_not_current() {
     store.shutdown().await.unwrap();
 }
 
+/// Whether `s` is the refusal of a member that does not lead and is not current for the call
+/// (`UNAVAILABLE`, `torngat-not-current`, never the not-leader marker).
+fn is_not_current(s: &tonic::Status) -> bool {
+    s.code() == tonic::Code::Unavailable
+        && s.metadata()
+            .get(torngat_proto::leader::NOT_CURRENT)
+            .is_some()
+        && s.metadata()
+            .get(torngat_proto::leader::NOT_LEADER)
+            .is_none()
+}
+
+/// Member record `id`, of node `name`, of `kind` and in `state`.
+async fn put_member(
+    store: &Store,
+    id: u64,
+    name: &str,
+    kind: torngat_api::node::MemberKind,
+    state: torngat_api::node::MemberState,
+) {
+    let record = torngat_members::Record {
+        node: n(name),
+        kind,
+        state,
+        address: Some(std::net::SocketAddr::from(([192, 0, 2, 9], 7445))),
+        spki_sha256: "cd".repeat(32),
+        since: time::OffsetDateTime::UNIX_EPOCH,
+        keys_sent: None,
+    };
+    store
+        .put(
+            torngat_members::record_key(id).unwrap(),
+            torngat_members::encode(&record).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+}
+
+/// Case 44 (#144 7d-2, Q175 a): a member that does not lead serves no stream, and answers no
+/// heartbeat, of a node that has a current member record, of either kind: it would name itself
+/// as the leader a joining member must follow (#391). The call is refused as not current, and a
+/// stream open when the record appears ends so; the node takes its stream from the leader. A
+/// removed record is no member: the node is served again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_serves_no_stream_to_a_member() {
+    use torngat_api::node::{MemberKind, MemberState};
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let (_faults, _reads, index) = follower(&store, Faults::default()).await;
+    assert!(index.sync().await);
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        cert.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    rx.recv().await.unwrap().unwrap();
+    // A standby being added: its open stream ends as not current.
+    put_member(&store, 7, "n1", MemberKind::NonVoting, MemberState::Adding).await;
+    let end = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.expect("an end") {
+                Ok(_) => {}
+                Err(e) => return e,
+            }
+        }
+    })
+    .await
+    .expect("ends once the record is in the index");
+    assert!(is_not_current(&end), "{end:?}");
+    // Its heartbeat and a new stream are refused so too, for each kind and current state.
+    for (kind, state) in [
+        (MemberKind::NonVoting, MemberState::Learner),
+        (MemberKind::Controller, MemberState::Adding),
+        (MemberKind::Controller, MemberState::Ready),
+        (MemberKind::Controller, MemberState::Voter),
+        (MemberKind::Controller, MemberState::Removing),
+    ] {
+        put_member(&store, 7, "n1", kind, state).await;
+        let r = crate::service::heartbeat_check(&index, &store, &n("n1"), &cert).await;
+        assert!(
+            r.as_ref().is_err_and(is_not_current),
+            "{kind:?} {state:?}: {r:?}"
+        );
+        let mut rx = stream(
+            &index,
+            &store,
+            "n1",
+            cert.clone(),
+            crate::service::STREAM_SYNC,
+        );
+        let first = rx.recv().await.unwrap();
+        assert!(
+            first.as_ref().is_err_and(is_not_current),
+            "{kind:?} {state:?}: {first:?}"
+        );
+    }
+    // Removed: no member any more, served again.
+    put_member(
+        &store,
+        7,
+        "n1",
+        MemberKind::Controller,
+        MemberState::Removed,
+    )
+    .await;
+    crate::service::heartbeat_check(&index, &store, &n("n1"), &cert)
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+}
+
+/// Q175 a under the lock a message is taken under (round 1, S1): a member record that reaches
+/// the index while a follower's stream drains its queue ends that stream as not current at the
+/// next message taken: nothing queued is sent once the record is in the index (on a cluster, the
+/// member instruction that names this replica as the member's leader is queued then; here an
+/// instance placed on the node just before the record stands for it). The same queue taken as
+/// the leader's stream holds that message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_record_written_while_a_stream_drains_sends_nothing_more() {
+    use crate::node_index::{As, Take};
+    use torngat_api::node::{MemberKind, MemberState};
+    use torngat_proto::v1::sync_down::Msg;
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let (_faults, _reads, index) = follower(&store, Faults::default()).await;
+    assert!(index.sync().await);
+    let kinds: Vec<i32> = torngat_proto::sync::KNOWN_KINDS
+        .iter()
+        .map(|k| *k as i32)
+        .collect();
+    // Two streams of the node, one after the other, each compared, then the record.
+    for served in [As::Leader, As::Follower] {
+        let (tx, _rx) = mpsc::channel(crate::sync_service::SEND_QUEUE);
+        let opened = index
+            .open_stream(&n("n1"), &cert, (&[], &kinds), &[], tx.downgrade())
+            .unwrap();
+        let plan =
+            crate::sync_plan::plan(&opened.wanted, &[], &opened.declared, opened.compared).unwrap();
+        let _answer = index
+            .answer(&n("n1"), opened.stream, &[], plan, false, opened.compared)
+            .unwrap();
+        while let Take::Msg(_) = index.take(&n("n1"), opened.stream) {}
+        // Queued while the stream drains: a change for the node, then the record.
+        let name = if served == As::Leader {
+            "i-leader"
+        } else {
+            "i-follower"
+        };
+        store
+            .put(
+                ikey(name),
+                instance(name, Some("n1"), &[]),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        put_member(&store, 7, "n1", MemberKind::NonVoting, MemberState::Adding).await;
+        assert!(index.sync().await);
+        match index.take_served(&n("n1"), opened.stream, served) {
+            Take::Msg(d) if served == As::Leader => {
+                assert!(matches!(d.msg, Some(Msg::Put(_))), "{d:?}");
+            }
+            Take::End(e) if served == As::Follower => assert!(is_not_current(&e), "{e:?}"),
+            t => panic!("{served:?}: {t:?}"),
+        }
+        // Back to no member for the next stream.
+        put_member(&store, 7, "n1", MemberKind::NonVoting, MemberState::Removed).await;
+        assert!(index.sync().await);
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// Round 2 (security should 2): the follow loop takes each message as the stream was served
+/// (`take_served` with the served kind at its call site in `sync_service::follow`). A follower's
+/// stream blocked on its full transport when its node becomes a member sends nothing more of
+/// its queue than the transport held and the one message in flight; it ends as not current.
+/// Taken as the leader's (the call site reverted to `take`), the whole queue would go out first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followers_stream_blocked_when_its_node_becomes_a_member_sends_nothing_more() {
+    use crate::sync_service::SEND_QUEUE;
+    use torngat_api::node::{MemberKind, MemberState};
+    use torngat_proto::v1::sync_down::Msg;
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let (_faults, _reads, index) = follower(&store, Faults::default()).await;
+    assert!(index.sync().await);
+    let (tx, mut down) = mpsc::channel(SEND_QUEUE);
+    let mut synced = torngat_agent::Synced::new();
+    let pages: Vec<Result<torngat_proto::v1::SyncUp, tonic::Status>> =
+        synced.open().into_iter().map(Ok).collect();
+    tokio::spawn(crate::sync_service::run(
+        crate::sync_service::SyncCtx {
+            first_sync: crate::service::STREAM_SYNC,
+            // The transport stays full while the record is written.
+            send_wait: Duration::from_secs(60),
+            ..crate::sync_service::SyncCtx::new(index.clone(), store.clone())
+        },
+        n("n1"),
+        cert,
+        tokio_stream::iter(pages),
+        tx,
+    ));
+    // Its comparison.
+    loop {
+        let d = down.recv().await.unwrap().unwrap();
+        if matches!(d.msg, Some(Msg::Compared(_))) {
+            break;
+        }
+    }
+    // More changes than the transport holds: the loop blocks on it.
+    let queued = 3 * SEND_QUEUE;
+    for i in 0..queued {
+        let name = format!("q{i}");
+        store
+            .put(
+                ikey(&name),
+                instance(&name, Some("n1"), &[]),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(index.sync().await);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while down.len() < SEND_QUEUE {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the transport full");
+    put_member(&store, 7, "n1", MemberKind::NonVoting, MemberState::Adding).await;
+    assert!(index.sync().await);
+    let mut puts = 0;
+    let end = loop {
+        match down.recv().await.expect("an end") {
+            Ok(d) if matches!(d.msg, Some(Msg::Put(_))) => puts += 1,
+            Ok(_) => {}
+            Err(e) => break e,
+        }
+    };
+    assert!(is_not_current(&end), "{end:?}");
+    assert!(
+        puts <= SEND_QUEUE + 1,
+        "{puts} of {queued} sent after the record"
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// Round 2 (security should 1): a member record that does not decode could be any node's, so a
+/// controller that does not lead takes every node for a member while one is stored: it refuses
+/// each node's stream and heartbeat as not current (`members.bad > 0`); the node takes its stream
+/// from the leader. Once the record decodes again, the node is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undecodable_member_record_makes_every_node_a_member_for_a_follower() {
+    use torngat_api::node::{MemberKind, MemberState};
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let (_faults, _reads, index) = follower(&store, Faults::default()).await;
+    assert!(index.sync().await);
+    crate::service::heartbeat_check(&index, &store, &n("n1"), &cert)
+        .await
+        .unwrap();
+    store
+        .put(
+            torngat_members::record_key(9).unwrap(),
+            b"not a member record".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(index.sync().await);
+    let r = crate::service::heartbeat_check(&index, &store, &n("n1"), &cert).await;
+    assert!(r.as_ref().is_err_and(is_not_current), "{r:?}");
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        cert.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    let first = rx.recv().await.unwrap();
+    assert!(first.as_ref().is_err_and(is_not_current), "{first:?}");
+    // Repaired (a record of another node that decodes): served again.
+    put_member(
+        &store,
+        9,
+        "n2",
+        MemberKind::Controller,
+        MemberState::Removed,
+    )
+    .await;
+    assert!(index.sync().await);
+    crate::service::heartbeat_check(&index, &store, &n("n1"), &cert)
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+}
+
 /// Case 20: a leader deposed while the setting is `voters` ends the streams it served as the
 /// leader with the refusal of a controller that does not lead (naming the leader), as before 7d:
 /// never as not current.

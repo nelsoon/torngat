@@ -239,9 +239,11 @@ pub struct AgentConfig {
     pub cert_path: Option<std::path::PathBuf>,
     /// How long to wait before each connection attempt ([`backoff::Policy::AGENT`]).
     pub reconnect: backoff::Policy,
-    /// Given what the controller tells this node of its membership of the store's Raft group
+    /// Given what the leader tells this node of its membership of the store's Raft group
     /// (JSON of `torngat_api::node::MemberInstruction`, `None` for nothing), after each complete
-    /// comparison and each change. The agent does nothing else with it: the daemon acts on it.
+    /// comparison and each change of a stream from the leader; never from a voter's stream. The
+    /// agent does nothing else with it but choose no voter once told to join: the daemon acts on
+    /// it.
     pub member: Option<MemberHook>,
     /// How the node follows the leader: where it keeps its list of controllers and its fence,
     /// and its own control endpoint. `None`: it dials `controller_url` alone and keeps nothing.
@@ -281,14 +283,11 @@ impl AgentError {
     /// Why this node and the controller do not speak, for the control protocol: the controller
     /// refused it with its numbers ([`torngat_proto::protocol::refused_by`]), or the node refused
     /// the controller's numbers (its `Register` answer, or a `Start`). Anything else is not.
-    pub fn control_protocol(&self) -> Option<Mismatch> {
+    /// `node`: the numbers the node spoke ([`speaks_of`]), named in a refusal by the controller.
+    pub fn control_protocol(&self, node: Speaks) -> Option<Mismatch> {
         match self {
-            AgentError::Rpc(s) => {
-                torngat_proto::protocol::refused_by(s).map(|controller| Mismatch::Gap {
-                    node: Speaks::THIS_RELEASE,
-                    controller,
-                })
-            }
+            AgentError::Rpc(s) => torngat_proto::protocol::refused_by(s)
+                .map(|controller| Mismatch::Gap { node, controller }),
             AgentError::ControlProtocol(m)
             | AgentError::Sync(sync::SyncError::ControlProtocol(m)) => Some(*m),
             _ => None,
@@ -309,6 +308,9 @@ pub struct Connector {
     addr: String,
     /// The key signs synchronously and slowly (TPM).
     slow_key: bool,
+    /// The socket address its last connection reached ([`Connector::peer`]); each address of
+    /// [`Connector::at`] has its own.
+    peer: std::sync::Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
 }
 
 impl std::fmt::Debug for Connector {
@@ -325,6 +327,7 @@ impl Connector {
     pub fn at(&self, addr: &str) -> Self {
         Self {
             addr: addr.to_owned(),
+            peer: Default::default(),
             ..self.clone()
         }
     }
@@ -332,6 +335,15 @@ impl Connector {
     /// The address it dials.
     pub fn addr(&self) -> &str {
         &self.addr
+    }
+
+    /// The socket address its last connection reached: [`Connector::addr`] as dialed, a host
+    /// name resolved (`None` before any).
+    pub fn peer(&self) -> Option<std::net::SocketAddr> {
+        *self
+            .peer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Trusts only the cluster CA and authenticates with the node key.
@@ -366,6 +378,7 @@ impl Connector {
                 .map_err(tls_err)?,
             addr,
             slow_key: cfg.key.storage() == torngat_pki::KeyStorage::Tpm,
+            peer: Default::default(),
         })
     }
 
@@ -377,6 +390,10 @@ impl Connector {
             let this = this.clone();
             async move {
                 let tcp = dial(&this.addr).await?;
+                *this
+                    .peer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = tcp.peer_addr().ok();
                 // Bounded here: tonic's connect timeout cannot end the blocking section below.
                 let handshake =
                     tokio::time::timeout(HANDSHAKE_TIMEOUT, this.tls.connect(this.name, tcp));
@@ -609,7 +626,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut waits = backoff::Backoff::new(cfg.reconnect);
     // What the node kept of its controllers and of its roles in an earlier run.
     if let Some(f) = &cfg.follow {
-        kept.set_list(controllers::read_list_but(&f.dir, f.loopback, f.but()));
+        kept.set_list(controllers::read_marked_but(&f.dir, f.loopback, f.but()));
         kept.0
             .synced
             .lock()
@@ -630,8 +647,6 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut moved: Option<std::net::SocketAddr> = None;
     // How long the last session lasted after its first comparison.
     let mut held = None;
-    // When a session was last opened at once, for either reason.
-    let mut quick = controllers::QuickWait::default();
     let mut compare_again = false;
     // The certificate file as it was before the last attempt.
     let mut before = cert_stamp(&cfg);
@@ -640,9 +655,10 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut said_refused: Option<std::time::Instant> = None;
     loop {
         // A moved leader or a new comparison the controller asked for: at once, at most once per
-        // [`controllers::QUICK_SPACING`] for both together; otherwise after the usual wait. A
-        // round refused for the control protocol waits [`backoff::Policy::refused`] more.
-        let wait = if quick.at_once(
+        // [`controllers::QUICK_SPACING`] for both together, and a voter's new stream at once in a
+        // session (#144 7d); otherwise after the usual wait. A round refused for the control
+        // protocol waits [`backoff::Policy::refused`] more.
+        let wait = if kept.quick_at_once(
             controllers::asked(moved.is_some(), compare_again),
             std::time::Instant::now(),
         ) {
@@ -719,7 +735,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                 .result
                 .as_ref()
                 .err()
-                .and_then(AgentError::control_protocol)
+                .and_then(|e| e.control_protocol(speaks_of(&cfg)))
             {
                 protocol_refused = true;
                 if controllers::spaced(
@@ -1335,14 +1351,25 @@ impl KeptRoles {
 /// What the node keeps of its controllers across sessions.
 #[derive(Debug, Default)]
 struct Followed {
-    /// Its list, checked.
-    list: Vec<std::net::SocketAddr>,
+    /// Its list, checked, with each entry's mark (a voter that serves streams, #144 7d).
+    list: Vec<controllers::Listed>,
     /// The list's JSON last looked at (taken or not), so that each one is looked at once.
     seen: Option<Vec<u8>>,
-    /// The controller of its last complete comparison.
+    /// The controller of its last complete comparison: always the leader's session's, never a
+    /// voter that served the stream.
     last: Option<String>,
     /// The fence last written, and when.
     fence: Option<(controllers::Fence, std::time::Instant)>,
+    /// When it last opened a session or a stream at once, whatever the reason (Q152 a, Q173 a).
+    quick: controllers::QuickWait,
+    /// The voters that gave it no stream lately.
+    held: controllers::HoldBack,
+    /// When a voter that gave it no stream was last said.
+    said_no_stream: Option<std::time::Instant>,
+    /// The leader told it, in a comparison or change of a stream from the leader since the agent
+    /// started (the daemon started, or the agent ran again for a change of its guest paths), to
+    /// join the store as a member ([`controllers::told_to_join`]).
+    told: bool,
 }
 
 impl Default for Kept {
@@ -1481,11 +1508,68 @@ impl Kept {
 
     /// The list of controllers it keeps.
     fn list(&self) -> Vec<std::net::SocketAddr> {
-        self.followed().list.clone()
+        controllers::addresses(&self.followed().list)
     }
 
-    fn set_list(&self, list: Vec<std::net::SocketAddr>) {
+    fn set_list(&self, list: Vec<controllers::Listed>) {
         self.followed().list = list;
+    }
+
+    /// Whether a session or a stream opens at once, after one that `asked` for it: at most once
+    /// per [`controllers::QUICK_SPACING`] for every reason together.
+    fn quick_at_once(&self, asked: bool, now: std::time::Instant) -> bool {
+        self.followed().quick.at_once(asked, now)
+    }
+
+    /// The voter whose stream the node of `follow` takes in the session with the controller at
+    /// `session`, the socket address the session's connection reached (a host name resolved: S1
+    /// of the pre-PR review), so that the session's own controller, the leader, is never chosen
+    /// ([`controllers::voter_of`]); `None`: the session's, also when that address is not known.
+    fn choose(
+        &self,
+        follow: &controllers::Follow,
+        session: Option<std::net::SocketAddr>,
+    ) -> Option<std::net::SocketAddr> {
+        let session = session?;
+        let now = std::time::Instant::now();
+        let f = self.followed();
+        controllers::voter_of(follow, f.told, &f.list, session, |a| f.held.held(a, now))
+    }
+
+    /// Takes the member instruction of a stream from the leader (`json`): one that tells the node
+    /// to join sets [`Followed::told`] for good; none, or another, leaves it as it is.
+    fn told(&self, json: Option<&[u8]>) {
+        if controllers::told_to_join(json) {
+            self.followed().told = true;
+        }
+    }
+
+    /// What follows the end of the stream of the voter at `addr` ([`controllers::after_voter`]);
+    /// held back when its stream is taken from the leader, and said at most once a minute (`why`:
+    /// a marker or a status code, the node's own reason, never a message from the wire).
+    fn after_voter(
+        &self,
+        addr: std::net::SocketAddr,
+        compare_again: bool,
+        why: &str,
+    ) -> controllers::AfterVoter {
+        let now = std::time::Instant::now();
+        let mut f = self.followed();
+        let next = controllers::after_voter(compare_again, &mut f.quick, now);
+        match next {
+            controllers::AfterVoter::Again => tracing::info!(controller = %addr,
+                "the voter that serves this node's stream asked for a new comparison: a new \
+                 stream there"),
+            controllers::AfterVoter::Leader => {
+                f.held.hold(addr, now, backoff::spread_seed());
+                if controllers::spaced(&mut f.said_no_stream, now, controllers::SAY_EVERY) {
+                    tracing::warn!(controller = %addr, why,
+                        "the voter chosen gives this node no stream: it is taken from the leader, \
+                         and that voter is not chosen again for a minute or more");
+                }
+            }
+        }
+        next
     }
 
     /// The controller of its last complete comparison.
@@ -1506,7 +1590,7 @@ impl Kept {
         if self.followed().seen.as_deref() == Some(json) {
             return;
         }
-        let list = match controllers::take_list_but(json, follow.loopback, follow.but()) {
+        let list = match controllers::take_marked_but(json, follow.loopback, follow.but()) {
             Ok(list) => list,
             Err(e) => {
                 self.followed().seen = Some(json.to_vec());
@@ -1607,14 +1691,22 @@ impl Kept {
     }
 }
 
-/// A `Register` of the node's status (`json`), with this release's control protocol numbers.
-fn register_request(json: Vec<u8>) -> RegisterRequest {
+/// A `Register` of the node's status (`json`), with the control protocol numbers it speaks.
+fn register_request(json: Vec<u8>, speaks: Speaks) -> RegisterRequest {
     RegisterRequest {
         api_version: API_VERSION.into(),
         node_status_json: json,
-        protocol: Speaks::THIS_RELEASE.own,
-        protocol_oldest: Speaks::THIS_RELEASE.oldest,
+        protocol: speaks.own,
+        protocol_oldest: speaks.oldest,
     }
+}
+
+/// The control protocol numbers the node of `cfg` speaks: this release's, unless a test says
+/// others ([`controllers::Follow::speaks`]).
+fn speaks_of(cfg: &AgentConfig) -> Speaks {
+    cfg.follow
+        .as_ref()
+        .map_or(Speaks::THIS_RELEASE, |f| f.speaks)
 }
 
 /// Sends `now` when it differs from what the controller has (`last`), which it then becomes. A
@@ -1624,6 +1716,7 @@ async fn report(
     last: &mut torngat_api::node::NodeStatus,
     now: torngat_api::node::NodeStatus,
     kept: &Kept,
+    speaks: Speaks,
 ) {
     if now == *last {
         return;
@@ -1631,7 +1724,7 @@ async fn report(
     match serde_json::to_vec(&now) {
         Err(e) => tracing::error!(error = %e, "cannot encode the inventory"),
         Ok(json) => {
-            let r = client.register(register_request(json)).await;
+            let r = client.register(register_request(json, speaks)).await;
             match r {
                 Ok(_) => {
                     kept.reported(&now);
@@ -1658,6 +1751,7 @@ async fn refresh_inventory(
     // [`HOST_EVERY`] from the start, whatever that point.
     let mut full_look = tokio::time::Instant::now();
     let mut next_look = backoff::phase(INVENTORY_EVERY, backoff::spread_seed());
+    let speaks = speaks_of(&cfg);
     loop {
         // First, and alone: it is quick, and a full look waits for the disks. The controller key
         // ids too: they change once, when the daemon has taken the keys.
@@ -1680,7 +1774,7 @@ async fn refresh_inventory(
                 membership,
                 ..last.clone()
             };
-            report(&mut client, &mut last, now, &kept).await;
+            report(&mut client, &mut last, now, &kept, speaks).await;
         }
         if tokio::time::Instant::now() >= full_look {
             full_look = tokio::time::Instant::now() + next_look;
@@ -1690,7 +1784,7 @@ async fn refresh_inventory(
             // A renewed certificate is reported within one look.
             now.held_certificate_expire_time = held_expiry(&cfg);
             now.host = host;
-            report(&mut client, &mut last, now, &kept).await;
+            report(&mut client, &mut last, now, &kept, speaks).await;
         }
         kept.0
             .looks
@@ -1700,6 +1794,148 @@ async fn refresh_inventory(
             () = tokio::time::sleep(HOST_EVERY) => {}
             () = inventory::changed() => {}
         }
+    }
+}
+
+/// Opens the `Sync` stream on `client`, its inventory first.
+async fn open_stream(
+    client: &mut ControlClient<Channel>,
+    synced: &mut Synced,
+) -> Result<tonic::Streaming<torngat_proto::v1::SyncDown>, AgentError> {
+    let pages = synced.open();
+    Ok(client.sync(tokio_stream::iter(pages)).await?.into_inner())
+}
+
+/// The node's stream on the voter at `to`; on the session's connection (`client`, the leader)
+/// when there is none or it gives no stream, that voter then held back. `elsewhere`, whether the
+/// leader's heartbeats leave the stream out, follows.
+async fn take_stream(
+    connector: &Connector,
+    kept: &Kept,
+    client: &mut ControlClient<Channel>,
+    synced: &mut Synced,
+    to: Option<std::net::SocketAddr>,
+    elsewhere: &std::sync::atomic::AtomicBool,
+) -> Result<(tonic::Streaming<torngat_proto::v1::SyncDown>, Option<Voter>), AgentError> {
+    if let Some(addr) = to {
+        // Bounded, as a stream that does not open: the session's `Requests` waits for it.
+        let opened = tokio::time::timeout(
+            controllers::VOTER_OPEN,
+            Voter::open(connector, addr, synced),
+        )
+        .await;
+        let why = match opened {
+            Ok(Ok((stream, voter))) => {
+                elsewhere.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok((stream, Some(voter)));
+            }
+            Ok(Err(e)) => no_stream_why(&e),
+            Err(_) => "no answer in time",
+        };
+        kept.after_voter(addr, false, why);
+    }
+    elsewhere.store(false, std::sync::atomic::Ordering::SeqCst);
+    Ok((open_stream(client, synced).await?, None))
+}
+
+/// The voter that serves the node's stream in a session with the leader (#144 7d): its address,
+/// and the task that sends it that stream's heartbeats. Both end with the session (and the
+/// connection with the stream): no stream is taken from a voter without a session with the
+/// leader.
+struct Voter {
+    addr: std::net::SocketAddr,
+    /// When its comparison must be complete ([`controllers::VOTER_COMPARE`] from the stream's
+    /// opening); `None` once it is.
+    compare_by: Option<tokio::time::Instant>,
+    _heartbeat: Aborting,
+}
+
+impl Voter {
+    /// When the voter of the session, if any, must have completed its comparison.
+    fn compare_by(voter: &Option<Voter>) -> Option<tokio::time::Instant> {
+        voter.as_ref().and_then(|v| v.compare_by)
+    }
+
+    /// Dials the voter at `addr` with the session's checks of a controller (`connector`) and
+    /// opens the node's stream there, with its heartbeats. A refused or failed heartbeat there
+    /// is logged and changes nothing: it gives no hint, and only the stream's end counts.
+    async fn open(
+        connector: &Connector,
+        addr: std::net::SocketAddr,
+        synced: &mut Synced,
+    ) -> Result<(tonic::Streaming<torngat_proto::v1::SyncDown>, Voter), AgentError> {
+        let mut client = connector.at(&addr.to_string()).connect().await?;
+        let stream = open_stream(&mut client, synced).await?;
+        let beat = synced.heartbeats();
+        let phase = backoff::phase(HEARTBEAT_EVERY, backoff::spread_seed());
+        let heartbeat = Aborting(tokio::spawn(async move {
+            tokio::time::sleep(phase).await;
+            let mut said = None;
+            loop {
+                if let Err(e) = client.heartbeat(beat()).await
+                    && let Some(why) = beat_failed(&mut said, std::time::Instant::now(), e)
+                {
+                    tracing::warn!(controller = %addr, why,
+                        "heartbeat to the voter that serves this node's stream failed");
+                }
+                tokio::time::sleep(HEARTBEAT_EVERY).await;
+            }
+        }));
+        tracing::info!(controller = %addr, "this node's stream is taken from a voter");
+        Ok((
+            stream,
+            Voter {
+                addr,
+                compare_by: Some(tokio::time::Instant::now() + controllers::VOTER_COMPARE),
+                _heartbeat: heartbeat,
+            },
+        ))
+    }
+}
+
+/// What the node says of a heartbeat to its voter that failed with `e`: its fixed word
+/// ([`no_stream_why`], never the controller's text), at most once per
+/// [`controllers::SAY_EVERY`] (`said`: when it last said one); `None`: nothing now.
+fn beat_failed(
+    said: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    e: tonic::Status,
+) -> Option<&'static str> {
+    controllers::spaced(said, now, controllers::SAY_EVERY)
+        .then(|| no_stream_why(&AgentError::Rpc(e)))
+}
+
+/// The next message of the session's stream (`None` only while the next one opens).
+async fn next_down(
+    stream: &mut Option<tonic::Streaming<torngat_proto::v1::SyncDown>>,
+) -> Result<Option<torngat_proto::v1::SyncDown>, tonic::Status> {
+    match stream {
+        Some(s) => s.message().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Why a voter gave no stream, as the node says it: a fixed word for each reason (the marker of
+/// a controller that is not current or does not lead, the control protocol's refusal, the status
+/// code, the kind of message refused). Never a text the controller sent.
+fn no_stream_why(e: &AgentError) -> &'static str {
+    use torngat_proto::leader::{NOT_CURRENT, NOT_LEADER};
+    match e {
+        AgentError::Rpc(s) if s.metadata().get(NOT_CURRENT).is_some() => "not current",
+        AgentError::Rpc(s) if s.metadata().get(NOT_LEADER).is_some() => "not the leader",
+        // Whether it is a refusal for the protocol only: the node's numbers named in it do not
+        // matter here.
+        AgentError::Rpc(_) | AgentError::Sync(sync::SyncError::ControlProtocol(_))
+            if e.control_protocol(Speaks::THIS_RELEASE).is_some() =>
+        {
+            "control protocol refused"
+        }
+        AgentError::Rpc(s) => s.code().description(),
+        AgentError::Sync(sync::SyncError::CompareAgain { .. }) => "a message out of order",
+        AgentError::Sync(sync::SyncError::BelowFence { .. }) => "a comparison below the fence",
+        AgentError::Sync(_) => "a message refused",
+        AgentError::Transport(_) => "cannot be reached",
+        _ => "failed",
     }
 }
 
@@ -1739,6 +1975,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     // What the node holds from the controller, kept across sessions.
     let mut synced = kept.0.synced.lock().await;
     let synced = &mut *synced;
+    let speaks = speaks_of(cfg);
+    synced.set_speaks(speaks);
     let result = async {
         let step_done = importer.notifier();
         storage.new_session();
@@ -1757,7 +1995,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 .unwrap_or_default(),
         };
         let answer = client
-            .register(register_request(serde_json::to_vec(&status)?))
+            .register(register_request(serde_json::to_vec(&status)?, speaks))
             .await?
             .into_inner();
         // The controller's control protocol numbers, judged before anything else of the session
@@ -1767,7 +2005,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             own: answer.protocol,
             oldest: answer.protocol_oldest,
         };
-        let spoken = Mismatch::check(Speaks::THIS_RELEASE, theirs.own, theirs.oldest)
+        let spoken = Mismatch::check(speaks, theirs.own, theirs.oldest)
             .map_err(AgentError::ControlProtocol)?;
         tracing::info!(controller = %connector.addr(), session = spoken, speaks = %theirs,
             "control protocol of this session (what this controller speaks)");
@@ -1785,6 +2023,16 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             cfg.clone(),
         )));
 
+        // The voter whose stream the node takes (#144 7d), chosen from its kept list; `None`:
+        // this session's controller, the leader.
+        let chosen = cfg
+            .follow
+            .as_ref()
+            .and_then(|f| kept.choose(f, connector.peer()));
+        // The stream is on a voter: the leader's heartbeats carry no stream (they count for
+        // liveness only); that voter gets the stream's.
+        let elsewhere = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(chosen.is_some()));
+
         let mut hb = client.clone();
         // Heartbeats keep going through transient errors (e.g. a controller leader change).
         // The first at a random point of the period (the registration counts as one), so that nodes
@@ -1793,10 +2041,16 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let beat = synced.heartbeats();
         let phase = backoff::phase(HEARTBEAT_EVERY, backoff::spread_seed());
         let refused = refused_beat.clone();
+        let away = elsewhere.clone();
         let _heartbeat = Aborting(tokio::spawn(async move {
             tokio::time::sleep(phase).await;
             loop {
-                let sent = hb.heartbeat(beat()).await;
+                let request = if away.load(std::sync::atomic::Ordering::SeqCst) {
+                    HeartbeatRequest::default()
+                } else {
+                    beat()
+                };
+                let sent = hb.heartbeat(request).await;
                 refused.note(&sent, loopback);
                 if let Err(e) = sent {
                     tracing::warn!(error = %e, "heartbeat failed");
@@ -1805,12 +2059,14 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             }
         }));
 
-        // The inventory: what the node holds, by id and revision.
-        let pages = synced.open();
-        let mut stream = client
-            .sync(tokio_stream::iter(pages))
-            .await?
-            .into_inner();
+        // The inventory: what the node holds, by id and revision; on the voter chosen, else (or
+        // when that voter gives no stream) on this session's connection.
+        let (stream, mut voter) =
+            take_stream(connector, kept, &mut client, synced, chosen, &elsewhere).await?;
+        // `None` only while the next one opens: the one that ended is dropped first.
+        let mut stream = Some(stream);
+        // How the voter's stream ended, to be acted on before the next message.
+        let mut voter_ended: Option<(bool, &'static str)> = None;
         // What the controller asks: answered alongside the sync stream.
         let (answers, answers_rx) = tokio::sync::mpsc::channel(4);
         let client_for_requests = client.clone();
@@ -1847,18 +2103,52 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let mut guests = metadata::Guests::default();
         let result = async {
             loop {
+                // The voter's stream ended: a new one there, or the stream from the leader, in
+                // this session (#144 7d). Its handlers wait for the new comparison, as at the
+                // start of a session.
+                // The voter's connection and heartbeats end here, before any new stream. A voter
+                // whose comparison is not complete in time is given up the same way (Q218 a).
+                if voter_ended.is_none()
+                    && Voter::compare_by(&voter).is_some_and(|by| by <= tokio::time::Instant::now())
+                {
+                    voter_ended = Some((false, "no comparison in time"));
+                }
+                if let Some((again, why)) = voter_ended.take()
+                    && let Some(addr) = voter.take().map(|v| v.addr)
+                {
+                    let again = kept.after_voter(addr, again, why) == controllers::AfterVoter::Again;
+                    let to = again.then_some(addr);
+                    // The voter's stream too (also one the node refused a message of).
+                    stream = None;
+                    let (s, v) =
+                        take_stream(connector, kept, &mut client, synced, to, &elsewhere).await?;
+                    (stream, voter) = (Some(s), v);
+                    (instances, assigned, networks, waiting) = (Vec::new(), None, None, false);
+                }
                 let mut changed = false;
+                let compare_by = Voter::compare_by(&voter);
                 tokio::select! {
                     // The stream first: retries can take a while.
                     biased;
-                    down = stream.message() => {
+                    down = next_down(&mut stream) => {
+                        // On a voter's stream, any end costs only that stream: a new one, there
+                        // or from the leader (Q33 a), never the session.
                         let down = match down {
                             Ok(Some(d)) => d,
                             // Ended without a status (the controller could not even queue its
                             // "compare again"): a new comparison, as asked.
+                            Ok(None) if voter.is_some() => {
+                                voter_ended = Some((true, "ended with no status"));
+                                continue;
+                            }
                             Ok(None) => {
                                 compare_again = true;
                                 return Ok(());
+                            }
+                            Err(s) if voter.is_some() => {
+                                let again = synced::is_compare_again(&s);
+                                voter_ended = Some((again, no_stream_why(&AgentError::Rpc(s))));
+                                continue;
                             }
                             Err(s) => {
                                 compare_again = synced::is_compare_again(&s);
@@ -1868,17 +2158,26 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         if let Err(e) = synced.apply(down) {
                             // A refused message changes nothing; a new stream compares again.
                             // A message out of order is the node asking for that at once.
-                            compare_again = matches!(e, sync::SyncError::CompareAgain { .. });
+                            let again = matches!(e, sync::SyncError::CompareAgain { .. });
                             // A `Start` refused for the control protocol is said by the round,
-                            // at most once a minute.
+                            // at most once a minute (on a voter's stream, with its end).
                             if !matches!(e, sync::SyncError::ControlProtocol(_)) {
                                 tracing::error!(error = %e, "a message from the controller is refused: the stream ends");
                             }
-                            return Err(AgentError::Sync(e));
+                            let e = AgentError::Sync(e);
+                            if voter.is_some() {
+                                voter_ended = Some((again, no_stream_why(&e)));
+                                continue;
+                            }
+                            compare_again = again;
+                            return Err(e);
                         }
                         // During a comparison only the state changes; the handlers run once it is
                         // complete, and after each change.
                         let Some(lists) = synced.lists() else { continue };
+                        if let Some(v) = voter.as_mut() {
+                            v.compare_by = None;
+                        }
                         // Its comparison done: the session counts as healthy from here.
                         let first = first_set.is_none();
                         if first {
@@ -1918,8 +2217,18 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
                         });
-                        if let Some(hook) = &cfg.member {
-                            hook(lists.member.clone());
+                        // Its membership of the store, on a stream from the leader only: a
+                        // voter's word is taken neither by the controller program (the hook,
+                        // which acts on it) nor for its streams (Q175 a). Told to join, its
+                        // streams are the leader's from the next session on (Q206 b), until the
+                        // agent starts again (a daemon start reads the member section then); a
+                        // comparison without the instruction (a join cancelled, or not sent for
+                        // a while) does not undo that.
+                        if voter.is_none() {
+                            kept.told(lists.member.as_deref());
+                            if let Some(hook) = &cfg.member {
+                                hook(lists.member.clone());
+                            }
                         }
                         // Not held, or undecodable: the networks stay as they are.
                         if let Some(n) = &lists.networks {
@@ -1931,6 +2240,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     }
                     _ = retry.tick(), if assigned.is_some() || waiting => {}
                     () = step_done.notified() => {}
+                    // The voter's comparison is late: given up at the loop's top.
+                    () = tokio::time::sleep_until(compare_by.unwrap_or_else(tokio::time::Instant::now)),
+                        if compare_by.is_some() => continue,
                     _ = fence_tick.tick(), if cfg.follow.is_some() => {
                         if let Some(f) = &cfg.follow {
                             kept.keep_fence(f, synced.state().fence(), false);
@@ -2465,7 +2777,7 @@ mod tests {
         use torngat_proto::protocol::{PROTOCOL, PROTOCOL_OLDEST, refusal};
         let three = Speaks { own: 3, oldest: 2 };
         let refused = AgentError::Rpc(refusal(three, Speaks::THIS_RELEASE));
-        let m = refused.control_protocol().unwrap();
+        let m = refused.control_protocol(Speaks::THIS_RELEASE).unwrap();
         assert_eq!(
             m,
             Mismatch::Gap {
@@ -2489,18 +2801,47 @@ mod tests {
             AgentError::Rpc(tonic::Status::failed_precondition("api_version mismatch")),
             AgentError::Tls("refused".into()),
         ] {
-            assert_eq!(plain.control_protocol(), None, "{plain}");
+            assert_eq!(
+                plain.control_protocol(Speaks::THIS_RELEASE),
+                None,
+                "{plain}"
+            );
         }
         // The node's own refusals, of the answer and of a `Start`.
         let form = Mismatch::check(Speaks::THIS_RELEASE, 1, 2).unwrap_err();
         assert_eq!(
-            AgentError::ControlProtocol(form).control_protocol(),
+            AgentError::ControlProtocol(form).control_protocol(Speaks::THIS_RELEASE),
             Some(form)
         );
         assert_eq!(
-            AgentError::Sync(sync::SyncError::ControlProtocol(form)).control_protocol(),
+            AgentError::Sync(sync::SyncError::ControlProtocol(form))
+                .control_protocol(Speaks::THIS_RELEASE),
             Some(form)
         );
+    }
+
+    /// #144 7d-2 (SECURITY-NOTES, the node's side): a heartbeat to the voter that fails is said
+    /// at most once a minute, in a fixed word; the controller's text never reaches the log.
+    #[test]
+    fn a_failed_heartbeat_to_the_voter_is_said_once_a_minute_in_a_fixed_word() {
+        let t0 = std::time::Instant::now();
+        let secret = "text from the controller 0xdeadbeef";
+        let mut said = None;
+        let mut marked = tonic::Status::unavailable(secret);
+        marked
+            .metadata_mut()
+            .insert(torngat_proto::leader::NOT_CURRENT, "1".parse().unwrap());
+        assert_eq!(beat_failed(&mut said, t0, marked), Some("not current"));
+        let plain = tonic::Status::permission_denied(secret);
+        let within = t0 + controllers::SAY_EVERY - std::time::Duration::from_millis(1);
+        assert_eq!(
+            beat_failed(&mut said, within, plain.clone()),
+            None,
+            "within a minute"
+        );
+        let word = beat_failed(&mut said, t0 + controllers::SAY_EVERY, plain).unwrap();
+        assert_eq!(word, tonic::Code::PermissionDenied.description());
+        assert!(!word.contains(secret));
     }
 
     fn follow(dir: &std::path::Path) -> controllers::Follow {
@@ -2509,6 +2850,8 @@ mod tests {
             dir: dir.to_path_buf(),
             own: None,
             loopback: false,
+            member: false,
+            speaks: Speaks::THIS_RELEASE,
         }
     }
 
@@ -3283,6 +3626,90 @@ mod tests {
         replace_private(&r.path, &big).unwrap();
         assert!(read_bounded(&r.path).is_err());
         assert!(renewed_cert(&r.cfg).is_none());
+    }
+
+    /// #144 7d-2, S1 of the pre-PR review: a session dialed by host name (as `node.json` may
+    /// name its controller) never takes its stream from its own controller, the leader, as a
+    /// voter: it is compared by the socket address the connection reached, not by the name.
+    #[tokio::test]
+    async fn a_session_dialed_by_name_never_chooses_its_own_controller_as_voter() {
+        let r = Renewing::new();
+        // The leader listens at the first address `localhost` resolves to here (127.0.0.1, or
+        // ::1 on a host that names only that), which a dial of the name tries first.
+        let first = tokio::net::lookup_host("localhost:0")
+            .await
+            .unwrap()
+            .next()
+            .unwrap();
+        let l = tokio::net::TcpListener::bind(first).await.unwrap();
+        let leader = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                drop(s);
+            }
+        });
+        let c = Connector::new(&r.cfg)
+            .unwrap()
+            .at(&format!("localhost:{}", leader.port()));
+        assert!(c.connect().await.is_err(), "no TLS there");
+        assert_eq!(c.peer(), Some(leader), "the name reached the leader");
+        // Its list marks the leader at the place this node's name chooses, and another voter.
+        let other: std::net::SocketAddr = "127.0.0.2:7443".parse().unwrap();
+        let mut entries = [other, other];
+        entries[controllers::start_of("n1", 2)] = leader;
+        let listed: Vec<String> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                format!(
+                    r#"{{"node":"ctl-{n}","id":{n},"kind":"controller","address":"{a}","streams":true}}"#,
+                    n = i + 1
+                )
+            })
+            .collect();
+        let json = format!(r#"{{"version":1,"controllers":[{}]}}"#, listed.join(","));
+        let dir = tempfile::TempDir::new().unwrap();
+        let f = controllers::Follow {
+            loopback: true,
+            ..follow(dir.path())
+        };
+        let kept = Kept::default();
+        kept.take_list(&f, Some(json.as_bytes()));
+        assert_eq!(
+            kept.choose(&f, Some(other)),
+            Some(leader),
+            "its name's voter"
+        );
+        assert_eq!(kept.choose(&f, c.peer()), None);
+        assert_eq!(
+            kept.choose(&f, None),
+            None,
+            "the session's address not known"
+        );
+    }
+
+    /// Q206 b: the leader's word that the node is to join the store holds for the rest of the
+    /// agent's run, until the agent starts again: a later comparison without it, or with another
+    /// instruction, does not undo it.
+    #[test]
+    fn a_comparison_without_the_join_instruction_keeps_told() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let f = follow(dir.path());
+        let kept = Kept::default();
+        let json = br#"{"version":1,"controllers":[{"node":"ctl-1","id":1,"kind":"controller","address":"192.0.2.1:7443","streams":true}]}"#;
+        kept.take_list(&f, Some(json));
+        let session: std::net::SocketAddr = "192.0.2.9:7443".parse().unwrap();
+        assert!(kept.choose(&f, Some(session)).is_some(), "not told");
+        kept.told(None);
+        let leave = br#"{"id":4,"cluster_uid":"abababababababababababababababab","kind":"non_voting","action":"leave"}"#;
+        kept.told(Some(leave));
+        assert!(kept.choose(&f, Some(session)).is_some(), "not told yet");
+        let join = br#"{"id":4,"cluster_uid":"abababababababababababababababab","kind":"non_voting","action":"join"}"#;
+        kept.told(Some(join));
+        assert_eq!(kept.choose(&f, Some(session)), None, "told");
+        kept.told(None);
+        kept.told(Some(leave));
+        assert_eq!(kept.choose(&f, Some(session)), None, "still told");
     }
 
     /// A controller whose kernel accepted the connection but that never answers the handshake:

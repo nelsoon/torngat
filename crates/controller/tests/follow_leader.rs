@@ -324,7 +324,9 @@ impl Three {
         let ctl = Controller::new(store.clone(), self.platform.clone())
             .with_leader(leader)
             .with_uploads(uploads)
-            .with_control_protocol(speaks);
+            .with_control_protocol(speaks)
+            // Nodes are told of their membership, as in `torngatd`.
+            .with_cluster(torngat_store::ClusterUid::from_bytes([7; 16]));
         let l = tokio::net::TcpListener::bind(SocketAddr::new(ip(id), 0))
             .await
             .unwrap();
@@ -424,6 +426,16 @@ impl Three {
     /// An enrolled, active compute node `name`: its agent's configuration, dialing member
     /// `first` and keeping its list and fence in `dir`.
     async fn node(&self, name: &str, first: NodeId, dir: &std::path::Path) -> AgentConfig {
+        self.node_and_identity(name, first, dir).await.0
+    }
+
+    /// [`Three::node`], and the identity it is enrolled with.
+    async fn node_and_identity(
+        &self,
+        name: &str,
+        first: NodeId,
+        dir: &std::path::Path,
+    ) -> (AgentConfig, torngat_pki::NodeIdentity) {
         let issued = self.ca.issue_node(&n(name)).unwrap();
         let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -446,7 +458,7 @@ impl Three {
             serde_json::to_vec(&o).unwrap(),
         )
         .await;
-        AgentConfig {
+        let cfg = AgentConfig {
             controller_url: format!("https://{}", self.front(first)),
             controller_name: torngat_pki::CONTROLLER_NAME.into(),
             ca_pem: self.ca.cert_pem().as_bytes().to_vec(),
@@ -465,8 +477,11 @@ impl Three {
                 dir: dir.to_path_buf(),
                 own: None,
                 loopback: true,
+                member: false,
+                speaks: Speaks::THIS_RELEASE,
             }),
-        }
+        };
+        (cfg, identity)
     }
 
     /// The member whose controller holds `node`'s stream, if one does.
@@ -713,6 +728,20 @@ async fn a_controller_that_does_not_lead_refuses_every_call_and_names_the_leader
 /// network and records its follower half each second (as `torngatd` wires a voter), and the
 /// setting is `voters`. The recorders run while the handles are held.
 async fn streams_from_voters(three: &Three) -> Vec<AbortOnDrop> {
+    let recorders = recorders(three);
+    three
+        .write(
+            &keys::node_streams().unwrap(),
+            br#"{"version":1,"streams":"voters"}"#.to_vec(),
+        )
+        .await;
+    recorders
+}
+
+/// Each member's `Current` taking read indexes of the leader over the in-process Raft network,
+/// its follower half recorded each second, while the handles are held ([`streams_from_voters`]
+/// without the setting).
+fn recorders(three: &Three) -> Vec<AbortOnDrop> {
     let all: BTreeMap<NodeId, Store> = three
         .members
         .iter()
@@ -733,12 +762,6 @@ async fn streams_from_voters(three: &Three) -> Vec<AbortOnDrop> {
             ),
         )));
     }
-    three
-        .write(
-            &keys::node_streams().unwrap(),
-            br#"{"version":1,"streams":"voters"}"#.to_vec(),
-        )
-        .await;
     recorders
 }
 
@@ -1659,6 +1682,17 @@ async fn a_stream_ended_by_a_leader_that_knew_no_successor_names_it_once_known()
 /// `serve_tls` marks a connection whose client proved a stored key), its consoles reached through
 /// its controller's links, whether it leads as its controller sees it.
 async fn api_of(three: &Three, id: NodeId) -> SocketAddr {
+    let app = api_app(three, id);
+    let l = tokio::net::TcpListener::bind(SocketAddr::new(ip(id), 0))
+        .await
+        .unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(axum::serve(l, app).into_future());
+    addr
+}
+
+/// The router of [`api_of`], every request the administrator's.
+fn api_app(three: &Three, id: NodeId) -> axum::Router {
     use torngat_apiserver::{ConsoleError, ConsoleSession, Consoles};
     let m = three.member(id);
     let links = m.ctl.links.clone();
@@ -1701,14 +1735,7 @@ async fn api_of(three: &Three, id: NodeId) -> SocketAddr {
         current: m.ctl.current.clone(),
         runs: torngat_apiserver::Runs::Services,
     };
-    let app = torngat_apiserver::router(state)
-        .layer(axum::Extension(torngat_apiserver::testing::admin()));
-    let l = tokio::net::TcpListener::bind(SocketAddr::new(ip(id), 0))
-        .await
-        .unwrap();
-    let addr = l.local_addr().unwrap();
-    tokio::spawn(axum::serve(l, app).into_future());
-    addr
+    torngat_apiserver::router(state).layer(axum::Extension(torngat_apiserver::testing::admin()))
 }
 
 type Ws =
@@ -2530,4 +2557,1301 @@ async fn an_upload_left_on_another_controller_fails_with_a_plain_message() {
         failed.status.message.as_deref(),
         Some("the upload could not be read")
     );
+}
+
+// ---------- #144 7d-2: the node takes its stream from a voter ----------
+
+/// Sets where nodes take their stream (`leader` or `voters`) through the API's route, at the
+/// leader, again while leadership moves.
+async fn put_node_streams(three: &Three, streams: &str) {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let leader = three.leader_id_but(&[]).await;
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/v1/platform/settings/nodestreams")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({ "streams": streams }).to_string(),
+            ))
+            .unwrap();
+        let status = api_app(three, leader).oneshot(req).await.unwrap().status();
+        if status == StatusCode::OK {
+            return;
+        }
+        assert!(
+            status != StatusCode::NOT_FOUND && status != StatusCode::METHOD_NOT_ALLOWED,
+            "the setting's route answers {status}"
+        );
+        assert!(Instant::now() < deadline, "the setting not taken: {status}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Node names whose choice among the three voters marked in the list (in Raft id order) is
+/// member `id` (`start_of`, as the node chooses).
+fn choosing(id: NodeId) -> impl Iterator<Item = String> {
+    (0..)
+        .map(|i| format!("v{i}"))
+        .filter(move |name| torngat_agent::controllers::start_of(name, 3) + 1 == id as usize)
+}
+
+/// Whether the list kept in `dir` marks a controller that serves streams.
+fn kept_marks(dir: &std::path::Path) -> bool {
+    std::fs::read(dir.join(torngat_agent::controllers::LIST_FILE))
+        .ok()
+        .and_then(|j| serde_json::from_slice::<ControllerList>(&j).ok())
+        .is_some_and(|l| l.controllers.iter().any(|c| c.streams))
+}
+
+/// The setting `voters`, set through the API, with every member's follower half recorded; the
+/// leader, and a follower that serves streams (a probe node's heartbeat is answered there).
+struct Voters {
+    leader: NodeId,
+    follower: NodeId,
+    _recorders: Vec<AbortOnDrop>,
+    _probe: TempDir,
+}
+
+async fn voters(three: &Three) -> Voters {
+    let recorders = recorders(three);
+    // The API's administrator ([`api_app`]'s requests) is one whose key the store holds.
+    torngat_apiserver::testing::write_admin_key(&three.leader().await).await;
+    put_node_streams(three, "voters").await;
+    let leader = three.leader_id_but(&[]).await;
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let probe = TempDir::new().unwrap();
+    raw_client(three, "probe", follower, probe.path()).await;
+    Voters {
+        leader,
+        follower,
+        _recorders: recorders,
+        _probe: probe,
+    }
+}
+
+impl Three {
+    /// Whether member `id` serves `node`'s `Sync` stream now.
+    fn streams(&self, id: NodeId, node: &str) -> bool {
+        self.member(id).ctl.sync_stream_of(&n(node)).is_some()
+    }
+
+    /// The session of `node` with member `id` (its `Requests` link, a new one per session).
+    fn session_of(&self, id: NodeId, node: &str) -> Option<u64> {
+        self.member(id).ctl.links.stream_of(&n(node))
+    }
+}
+
+/// Node `name`'s agent, keeping its list and fence in `dir`, its ready marker at `ready`.
+fn run_node(
+    cfg: AgentConfig,
+    runtime: &FakeRuntime,
+    ready: Option<std::path::PathBuf>,
+) -> tokio::task::JoinHandle<torngat_agent::Stopped> {
+    tokio::spawn(torngat_agent::run_with(
+        cfg,
+        runtime.clone(),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+        torngat_agent::import::QemuImg::default(),
+        torngat_agent::net::Off,
+        ready,
+    ))
+}
+
+/// Node `name`'s agent, first dialing the leader: once it keeps the list that marks the voters
+/// (sent in its first comparison, whose session chose with no list yet), its session is cut once,
+/// so that the next one chooses from the list.
+async fn node_on_voters(
+    three: &Three,
+    v: &Voters,
+    name: &str,
+    dir: &std::path::Path,
+    runtime: &FakeRuntime,
+) -> tokio::task::JoinHandle<torngat_agent::Stopped> {
+    let cfg = three.node(name, v.leader, dir).await;
+    on_voters(three, v, name, cfg, dir, runtime).await
+}
+
+/// [`node_on_voters`], with node `name` enrolled already (its configuration `cfg`).
+async fn on_voters(
+    three: &Three,
+    v: &Voters,
+    name: &str,
+    cfg: AgentConfig,
+    dir: &std::path::Path,
+    runtime: &FakeRuntime,
+) -> tokio::task::JoinHandle<torngat_agent::Stopped> {
+    let a = run_node(cfg, runtime, None);
+    until(
+        "the kept list marks the voters",
+        Duration::from_secs(20),
+        || async { kept_marks(dir) },
+    )
+    .await;
+    // The session that took the list ends; the next one (a new link at the leader) chooses.
+    let before = three.session_of(v.leader, name);
+    three.member(v.leader).gate.cut();
+    until(
+        "a new session at the leader",
+        Duration::from_secs(20),
+        || async {
+            let now = three.session_of(v.leader, name);
+            now.is_some() && now != before
+        },
+    )
+    .await;
+    a
+}
+
+/// Waits until member `id` holds a session of `node` (its `Requests` link, opened after its
+/// stream), and gives it.
+async fn session_at(three: &Three, id: NodeId, node: &str) -> Option<u64> {
+    until(
+        &format!("{node}'s session at m{id}"),
+        Duration::from_secs(20),
+        || async { three.session_of(id, node).is_some() },
+    )
+    .await;
+    three.session_of(id, node)
+}
+
+/// Waits until member `id` serves `node`'s stream.
+async fn streamed_by(three: &Three, id: NodeId, node: &str, within: Duration) {
+    until(&format!("{node}'s stream on m{id}"), within, || async {
+        three.streams(id, node)
+    })
+    .await;
+}
+
+/// A node's stream on the voter its name chooses: that voter serves it, the leader holds its
+/// session and no stream of it; an instance placed on it reaches its runtime (served through the
+/// voter's stream).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_takes_its_stream_from_its_voter() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    assert!(
+        !three.streams(v.leader, &name),
+        "the leader holds no stream"
+    );
+    assert!(three.session_of(v.leader, &name).is_some(), "its session");
+    let uid = three.instance("i1", &name).await;
+    until("the instance runs", Duration::from_secs(20), || {
+        running(&runtime, uid)
+    })
+    .await;
+    assert!(three.streams(v.follower, &name));
+    a.abort();
+}
+
+/// Case 38: while its stream is on a voter, the leader still counts the node live from its
+/// heartbeats (which carry no stream there), and the voter never does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leader_keeps_a_node_live_whose_stream_is_elsewhere() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    let session = three.session_of(v.leader, &name);
+    // Longer than liveness lasts without a heartbeat.
+    let until_t = Instant::now() + torngat_controller::LIVENESS_TIMEOUT + Duration::from_secs(2);
+    while Instant::now() < until_t {
+        assert!(three.member(v.leader).ctl.live.is_live(&n(&name)));
+        assert!(!three.member(v.follower).ctl.live.is_live(&n(&name)));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(three.streams(v.follower, &name), "the stream stayed");
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    a.abort();
+}
+
+/// Cases 39 and 28: a node started again with a kept list that marks the voters takes its
+/// stream from its voter in its first session; that comparison counts as served: the ready marker
+/// is written, and the node runs what it is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_is_served_by_a_comparison_on_a_follower() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let cfg = three.node(&name, v.leader, dir.path()).await;
+    let a = on_voters(&three, &v, &name, cfg.clone(), dir.path(), &runtime).await;
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    a.abort();
+    until(
+        "the stream ends with the node",
+        Duration::from_secs(20),
+        || async { !three.streams(v.follower, &name) },
+    )
+    .await;
+    let uid = three.instance("i1", &name).await;
+    let marked = TempDir::new().unwrap();
+    let marker = marked.path().join("ready");
+    let a = run_node(cfg, &runtime, Some(marker.clone()));
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    until("the ready marker", Duration::from_secs(20), || async {
+        marker.exists()
+    })
+    .await;
+    until("the instance runs", Duration::from_secs(20), || {
+        running(&runtime, uid)
+    })
+    .await;
+    assert!(!three.streams(v.leader, &name));
+    a.abort();
+}
+
+/// Case 28: a node restarted takes its stream from its voter again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_node_takes_its_stream_from_its_controller() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let cfg = three.node(&name, v.leader, dir.path()).await;
+    let a = on_voters(&three, &v, &name, cfg.clone(), dir.path(), &runtime).await;
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    a.abort();
+    let a = run_node(cfg, &runtime, None);
+    until(
+        "a new session at the leader",
+        Duration::from_secs(20),
+        || async { three.session_of(v.leader, &name).is_some() },
+    )
+    .await;
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    assert!(!three.streams(v.leader, &name));
+    a.abort();
+}
+
+/// A control service that answers every call with what `status` gives (a fake controller, as
+/// [`torngat_controller::serve_pointing`] is one), counting the `Sync` calls it got.
+#[derive(Clone)]
+struct Answering {
+    status: Arc<std::sync::Mutex<tonic::Status>>,
+    syncs: Arc<std::sync::atomic::AtomicU64>,
+    /// `Sync` is never answered (its connection and TLS are).
+    hangs: Arc<std::sync::atomic::AtomicBool>,
+    /// `Sync` is accepted (its answer's headers sent) and then sends nothing, ever.
+    stalls: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl tonic::server::NamedService for Answering {
+    const NAME: &'static str = torngat_proto::v1::control_server::SERVICE_NAME;
+}
+
+impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for Answering {
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+        if req.uri().path().ends_with("/Sync") {
+            self.syncs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.hangs.load(std::sync::atomic::Ordering::SeqCst) {
+                return Box::pin(std::future::pending());
+            }
+            if self.stalls.load(std::sync::atomic::Ordering::SeqCst) {
+                let body = axum::body::Body::from_stream(futures::stream::pending::<
+                    Result<tonic::codegen::Bytes, std::io::Error>,
+                >());
+                let accepted = tonic::codegen::http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(tonic::body::Body::new(body))
+                    .unwrap();
+                return Box::pin(std::future::ready(Ok(accepted)));
+            }
+        }
+        let status = self.status.lock().unwrap().clone();
+        Box::pin(std::future::ready(Ok(status.into_http())))
+    }
+}
+
+impl Answering {
+    fn syncs(&self) -> u64 {
+        self.syncs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn answer(&self, status: tonic::Status) {
+        *self.status.lock().unwrap() = status;
+    }
+}
+
+/// A fake controller in member `id`'s place: its gate relays new connections to an
+/// [`Answering`] service, with the controllers' TLS.
+async fn answering_at(three: &Three, id: NodeId) -> Answering {
+    let fake = Answering {
+        status: Arc::new(std::sync::Mutex::new(tonic::Status::unavailable("retry"))),
+        syncs: Arc::default(),
+        hangs: Arc::default(),
+        stalls: Arc::default(),
+    };
+    let l = tokio::net::TcpListener::bind(SocketAddr::new(ip(id), 0))
+        .await
+        .unwrap();
+    let back = l.local_addr().unwrap();
+    let config = torngat_controller::tls::server_config(
+        three.tls.cert.clone(),
+        Some(&three.tls.client_ca_pem),
+    )
+    .unwrap();
+    let incoming =
+        torngat_controller::tls::incoming(l, config, torngat_controller::CONTROL_HANDSHAKES);
+    let service = fake.clone();
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    three.member(id).gate.retarget(back);
+    three.member(id).gate.cut();
+    fake
+}
+
+/// `status` marked `key: 1`.
+fn marked(mut status: tonic::Status, key: &'static str) -> tonic::Status {
+    status
+        .metadata_mut()
+        .insert(key, tonic::metadata::MetadataValue::from_static("1"));
+    status
+}
+
+/// Waits until `node`'s stream is on member `leader` after the fake follower `fake` got its
+/// `Sync` call: the session that asked there goes on (the same `Requests` link at the leader,
+/// for 3 s), and the next session does not dial that follower again (held back).
+async fn taken_from_the_leader(
+    three: &Three,
+    leader: NodeId,
+    node: &str,
+    fake: &Answering,
+    what: &str,
+) {
+    until(
+        &format!("{what}: a Sync at the follower"),
+        Duration::from_secs(20),
+        || async { fake.syncs() > 0 },
+    )
+    .await;
+    // Its `Requests` link at the leader opens after its stream.
+    let session = session_at(three, leader, node).await;
+    streamed_by(three, leader, node, Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        three.session_of(leader, node),
+        session,
+        "{what}: the session goes on"
+    );
+    assert!(three.streams(leader, node), "{what}");
+    // A new session: the follower is held back, the stream stays on the leader.
+    let syncs = fake.syncs();
+    three.member(leader).gate.cut();
+    until(
+        &format!("{what}: a new session"),
+        Duration::from_secs(20),
+        || async {
+            three
+                .session_of(leader, node)
+                .is_some_and(|s| Some(s) != session)
+                && three.streams(leader, node)
+        },
+    )
+    .await;
+    assert_eq!(fake.syncs(), syncs, "{what}: the follower is held back");
+}
+
+/// Cases 34, 24 and 12 (Q33 a): a follower that gives no stream, whatever it answers to `Sync`,
+/// costs the node only that stream: it is taken from the leader at once in the same session, no
+/// hint is followed, no slow wait, and that follower is not chosen again by the next session.
+/// One row per answer, a new node each (the fake follower stands in the place of a real one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_that_gives_no_stream_costs_only_that_stream() {
+    use torngat_proto::leader::{NOT_CURRENT, RETRY_AFTER};
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let fake = answering_at(&three, v.follower).await;
+    let hinted = hinted_to_the_third(&three, &v);
+    let mut busy = tonic::Status::resource_exhausted("too many streams");
+    busy.metadata_mut()
+        .insert(RETRY_AFTER, "1000".parse().unwrap());
+    let rows: Vec<(&str, tonic::Status)> = vec![
+        (
+            "not current",
+            marked(tonic::Status::unavailable("not current"), NOT_CURRENT),
+        ),
+        ("not the leader, with a hint", hinted),
+        (
+            "register first",
+            tonic::Status::failed_precondition("register first"),
+        ),
+        ("retry, unmarked", tonic::Status::unavailable("retry")),
+        ("its limit", busy),
+        (
+            "refused",
+            tonic::Status::permission_denied("not this node's key"),
+        ),
+        (
+            "no protocol number in common",
+            torngat_proto::protocol::refusal(
+                Speaks::checked(900, 900).unwrap(),
+                Speaks::THIS_RELEASE,
+            ),
+        ),
+    ];
+    for ((what, status), name) in rows.into_iter().zip(choosing(v.follower)) {
+        fake.answer(status);
+        fake.syncs.store(0, std::sync::atomic::Ordering::SeqCst);
+        let dir = TempDir::new().unwrap();
+        let runtime = FakeRuntime::default();
+        let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+        taken_from_the_leader(&three, v.leader, &name, &fake, what).await;
+        a.abort();
+    }
+    // A follower that refuses the connection.
+    let name = choosing(v.follower).nth(7).unwrap();
+    three.member(v.follower).gate.set(Mode::Closed);
+    let accepted = three.member(v.follower).gate.accepted();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    until("the follower dialed", Duration::from_secs(20), || async {
+        three.member(v.follower).gate.accepted() > accepted
+    })
+    .await;
+    streamed_by(&three, v.leader, &name, Duration::from_secs(10)).await;
+    a.abort();
+}
+
+/// The refusal of a controller that does not lead, naming the member of `three` that is neither
+/// `v`'s leader nor its follower.
+fn hinted_to_the_third(three: &Three, v: &Voters) -> tonic::Status {
+    let third = (1..=3)
+        .find(|id| *id != v.leader && *id != v.follower)
+        .unwrap();
+    let mut hinted = tonic::Status::unavailable("not the leader");
+    hinted
+        .metadata_mut()
+        .insert(NOT_LEADER, "1".parse().unwrap());
+    hinted
+        .metadata_mut()
+        .insert(LEADER, format!("m{third}").parse().unwrap());
+    hinted.metadata_mut().insert(
+        LEADER_ADDRESS,
+        three.front(third).to_string().parse().unwrap(),
+    );
+    hinted
+}
+
+/// Round 1, S3 (cases 35 and 36 on a compared stream): a voter's stream, compared and serving an
+/// instance, that ends with a refusal naming another leader (not followed), `PERMISSION_DENIED`
+/// or a plain `UNAVAILABLE` is taken from the leader at once in the same session; the instance
+/// keeps running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compared_voter_stream_that_ends_is_taken_from_the_leader() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let rows: Vec<(&str, tonic::Status)> = vec![
+        (
+            "not the leader, with a hint",
+            hinted_to_the_third(&three, &v),
+        ),
+        (
+            "refused",
+            tonic::Status::permission_denied("not this node's key"),
+        ),
+        ("retry, unmarked", tonic::Status::unavailable("retry")),
+    ];
+    for ((row, status), name) in rows.into_iter().zip(choosing(v.follower)) {
+        let dir = TempDir::new().unwrap();
+        let runtime = FakeRuntime::default();
+        let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+        streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+        let uid = three.instance(&format!("i-{name}"), &name).await;
+        until("the instance runs", Duration::from_secs(20), || {
+            running(&runtime, uid)
+        })
+        .await;
+        let session = session_at(&three, v.leader, &name).await;
+        assert!(
+            three
+                .member(v.follower)
+                .ctl
+                .end_sync_stream_of(&n(&name), status),
+            "{row}"
+        );
+        streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
+        assert_eq!(
+            three.session_of(v.leader, &name),
+            session,
+            "{row}: one session"
+        );
+        assert!(running(&runtime, uid).await, "{row}: still running");
+        a.abort();
+    }
+}
+
+/// Round 1, S3 (case 40 on a compared stream, Q173 a): a voter that asks for a new comparison
+/// gets a new stream at once, there, in the same session; a second request within 15 s finds the
+/// node's one allowance spent: the stream is taken from the leader. The instance keeps running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voters_compare_again_reopens_there_once_per_allowance() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    let uid = three.instance("i1", &name).await;
+    until("the instance runs", Duration::from_secs(20), || {
+        running(&runtime, uid)
+    })
+    .await;
+    let session = session_at(&three, v.leader, &name).await;
+    let voter = &three.member(v.follower).ctl;
+    let first = voter.sync_stream_of(&n(&name));
+    let asked = Instant::now();
+    let compare_again = || tonic::Status::aborted("compare again");
+    assert!(voter.end_sync_stream_of(&n(&name), compare_again()));
+    until(
+        "a new stream on the same voter",
+        Duration::from_secs(10),
+        || async {
+            let now = voter.sync_stream_of(&n(&name));
+            now.is_some() && now != first
+        },
+    )
+    .await;
+    assert!(!three.streams(v.leader, &name), "not on the leader");
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    // The second, within the 15 s of the first: the leader.
+    assert!(voter.end_sync_stream_of(&n(&name), compare_again()));
+    streamed_by(&three, v.leader, &name, Duration::from_secs(10)).await;
+    assert!(
+        asked.elapsed() < Duration::from_secs(15),
+        "within the allowance's spacing: {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    assert!(running(&runtime, uid).await, "still running");
+    a.abort();
+}
+
+/// Round 1, S2: a voter that takes the connection and its TLS but never answers `Sync` holds the
+/// session back no longer than [`torngat_agent::controllers::VOTER_OPEN`]. The node's first
+/// session has no list yet, so chooses no voter; it is cut once the list is kept, and the next
+/// session, the first to choose the voter, has its `Requests` link and its stream at the leader
+/// within `VOTER_OPEN` and a 3 s margin of the voter's `Sync` call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_that_never_answers_its_sync_does_not_hold_the_session() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let fake = answering_at(&three, v.follower).await;
+    fake.hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let cfg = three.node(&name, v.leader, dir.path()).await;
+    let a = run_node(cfg, &runtime, None);
+    until(
+        "the kept list marks the voters",
+        Duration::from_secs(20),
+        || async { kept_marks(dir.path()) },
+    )
+    .await;
+    let before = three.session_of(v.leader, &name);
+    three.member(v.leader).gate.cut();
+    until("a Sync at the voter", Duration::from_secs(20), || async {
+        fake.syncs() > 0
+    })
+    .await;
+    let bound = torngat_agent::controllers::VOTER_OPEN + Duration::from_secs(3);
+    until(
+        "its next session and stream at the leader",
+        bound,
+        || async {
+            let now = three.session_of(v.leader, &name);
+            now.is_some() && now != before && three.streams(v.leader, &name)
+        },
+    )
+    .await;
+    a.abort();
+}
+
+/// Q218 a: a voter that accepts the node's `Sync` and then sends nothing (no `Start`, no
+/// comparison) holds the node's stream no longer than
+/// [`torngat_agent::controllers::VOTER_COMPARE`]: within it and a 5 s margin of the voter's
+/// `Sync` call the stream is at the leader, in the same session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_that_never_completes_its_comparison_sends_the_stream_to_the_leader() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let fake = answering_at(&three, v.follower).await;
+    fake.stalls.store(true, std::sync::atomic::Ordering::SeqCst);
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let cfg = three.node(&name, v.leader, dir.path()).await;
+    let a = run_node(cfg, &runtime, None);
+    until(
+        "the kept list marks the voters",
+        Duration::from_secs(20),
+        || async { kept_marks(dir.path()) },
+    )
+    .await;
+    let before = three.session_of(v.leader, &name);
+    three.member(v.leader).gate.cut();
+    until("a Sync at the voter", Duration::from_secs(20), || async {
+        fake.syncs() > 0
+    })
+    .await;
+    until("its new session", Duration::from_secs(20), || async {
+        let now = three.session_of(v.leader, &name);
+        now.is_some() && now != before
+    })
+    .await;
+    let session = three.session_of(v.leader, &name);
+    assert!(
+        !three.streams(v.leader, &name),
+        "its stream is at the voter first"
+    );
+    let bound = torngat_agent::controllers::VOTER_COMPARE + Duration::from_secs(5);
+    until("its stream at the leader", bound, || async {
+        three.streams(v.leader, &name)
+    })
+    .await;
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    assert_eq!(fake.syncs(), 1, "the voter held back");
+    a.abort();
+}
+
+/// Case 12: a follower of the release before (it refuses every call as a controller that does
+/// not lead, naming the leader) costs the node only that stream; the hint is not followed and
+/// the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_of_the_earlier_release_sends_the_stream_to_the_leader() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let fake = answering_at(&three, v.follower).await;
+    let mut old = tonic::Status::unavailable("not the leader");
+    old.metadata_mut().insert(NOT_LEADER, "1".parse().unwrap());
+    old.metadata_mut()
+        .insert(LEADER, format!("m{}", v.leader).parse().unwrap());
+    old.metadata_mut().insert(
+        LEADER_ADDRESS,
+        three.front(v.leader).to_string().parse().unwrap(),
+    );
+    fake.answer(old);
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    taken_from_the_leader(&three, v.leader, &name, &fake, "an earlier release").await;
+    a.abort();
+}
+
+/// Cases 35, 36 and 4: a follower's stream that ends after its comparison, whatever the reason
+/// (its connection lost, a follower that goes silent), is taken from the leader in the same
+/// session; what the node runs keeps running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followers_stream_that_ends_is_taken_from_the_leader() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    for (row, name) in ["cut", "silent"].into_iter().zip(choosing(v.follower)) {
+        let dir = TempDir::new().unwrap();
+        let runtime = FakeRuntime::default();
+        let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+        streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+        let uid = three.instance(&format!("i-{row}"), &name).await;
+        until("the instance runs", Duration::from_secs(20), || {
+            running(&runtime, uid)
+        })
+        .await;
+        let session = three.session_of(v.leader, &name);
+        match row {
+            "cut" => three.member(v.follower).gate.cut(),
+            _ => three.member(v.follower).gate.set(Mode::Frozen),
+        }
+        streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
+        assert_eq!(
+            three.session_of(v.leader, &name),
+            session,
+            "{row}: one session"
+        );
+        assert!(running(&runtime, uid).await, "{row}: still running");
+        three.member(v.follower).gate.set(Mode::Open);
+        a.abort();
+    }
+}
+
+/// Case 37: heartbeats the follower refuses (it knows no leader: not current) drop nothing: the
+/// stream stays there while the follower waits, and is taken from the leader only once the
+/// follower ends it (its copy lost, 10 s); no hint is followed, the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followers_refused_heartbeat_drops_nothing_and_gives_no_hint() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    let session = three.session_of(v.leader, &name);
+    // Cut from the others: past 3 s its copy is not fresh, its heartbeats are refused as not
+    // current, and its stream waits until 10 s.
+    three.net.isolate(v.follower);
+    let cut = Instant::now();
+    while cut.elapsed() < Duration::from_secs(8) {
+        assert!(
+            !three.streams(v.leader, &name),
+            "taken from the leader {:?} after the cut",
+            cut.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    a.abort();
+}
+
+/// Case 5: the follower's stream ends with the node's session at the leader, and none is opened
+/// there while the node reaches the follower only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_without_its_leader_takes_no_stream() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    three.member(v.leader).gate.set(Mode::Closed);
+    until(
+        "the stream ends with the session",
+        Duration::from_secs(20),
+        || async { !three.streams(v.follower, &name) },
+    )
+    .await;
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(5) {
+        assert!(
+            !three.streams(v.follower, &name),
+            "a stream without a leader"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    three.member(v.leader).gate.set(Mode::Open);
+    streamed_by(&three, v.follower, &name, Duration::from_secs(30)).await;
+    a.abort();
+}
+
+/// Case 8: the setting turned back to `leader` through the API: the follower ends the stream it
+/// served, the node takes it from the leader in the same session, and the list it keeps loses
+/// its marks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_the_setting_off_brings_streams_back() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    let session = three.session_of(v.leader, &name);
+    put_node_streams(&three, "leader").await;
+    streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    until(
+        "the marks gone from the kept list",
+        Duration::from_secs(20),
+        || async { !kept_marks(dir.path()) },
+    )
+    .await;
+    a.abort();
+}
+
+/// Case 42: a node started with a kept list that marks a voter that no longer serves streams (the
+/// setting turned off while it was down) falls back once: refused with a hint it does not
+/// follow, it takes its stream from the leader, whose comparison sends a list with no mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_mark_costs_one_fall_back() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let cfg = three.node(&name, v.leader, dir.path()).await;
+    let a = on_voters(&three, &v, &name, cfg.clone(), dir.path(), &runtime).await;
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    a.abort();
+    put_node_streams(&three, "leader").await;
+    assert!(kept_marks(dir.path()), "the stale mark kept");
+    // The follower refuses as before 7d once its copy has the setting.
+    let probe = TempDir::new().unwrap();
+    let c = torngat_agent::Connector::new(&three.node("probe2", v.leader, probe.path()).await)
+        .unwrap()
+        .at(&three.front(v.follower).to_string())
+        .connect()
+        .await
+        .unwrap();
+    until(
+        "the follower refuses as before 7d",
+        Duration::from_secs(20),
+        || {
+            let mut c = c.clone();
+            async move {
+                c.heartbeat(torngat_proto::v1::HeartbeatRequest::default())
+                    .await
+                    .is_err_and(|s| s.metadata().get(NOT_LEADER).is_some())
+            }
+        },
+    )
+    .await;
+    let a = run_node(cfg, &runtime, None);
+    streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
+    let session = session_at(&three, v.leader, &name).await;
+    until(
+        "the marks gone from the kept list",
+        Duration::from_secs(20),
+        || async { !kept_marks(dir.path()) },
+    )
+    .await;
+    assert!(!three.streams(v.follower, &name));
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    a.abort();
+}
+
+/// Q206 b: a standby's node (its agent told it is a member, as `torngatd` tells it from the
+/// member section, and given no own endpoint, so its list keeps every entry) dials no voter for
+/// its stream, though its list marks the one its name chooses: its stream is at the leader from
+/// its first session on, and its voter never sees a connection of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standbys_node_takes_its_stream_from_the_leader_and_dials_no_voter() {
+    a_members_node_dials_no_voter(true).await;
+}
+
+/// Q206 b, the leader's word: a node the daemon did not start as a member (no member section),
+/// that the leader tells to join the store while it runs (its member record written before its
+/// first session, the instruction in that session's comparison), dials no voter in its next
+/// session either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_told_to_join_takes_its_stream_from_the_leader_and_dials_no_voter() {
+    a_members_node_dials_no_voter(false).await;
+}
+
+/// The node of a non-voting member record, started as a member (`member`) or not: its next
+/// session after its list is kept takes its stream from the leader, and its voter never sees a
+/// connection of it.
+async fn a_members_node_dials_no_voter(member: bool) {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    three
+        .write(
+            &member_key(9),
+            torngat_members::encode(&torngat_members::Record {
+                node: n(&name),
+                kind: MemberKind::NonVoting,
+                state: MemberState::Learner,
+                address: Some(peer(9)),
+                spki_sha256: "cd".repeat(32),
+                since: OffsetDateTime::now_utc(),
+                keys_sent: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    // The leader's pinned peer key: its instruction to join names it.
+    for id in 1..=3 {
+        three
+            .write(
+                &torngat_members::pin_key(id).unwrap(),
+                torngat_members::peerkeys::encode_pin(&"ab".repeat(32)).unwrap(),
+            )
+            .await;
+    }
+    let accepted = three.member(v.follower).gate.accepted();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let mut cfg = three.node(&name, v.leader, dir.path()).await;
+    cfg.follow.as_mut().unwrap().member = member;
+    let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = told.clone();
+    cfg.member = Some(Arc::new(move |json: Option<Vec<u8>>| {
+        if torngat_agent::controllers::told_to_join(json.as_deref()) {
+            t.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    let a = on_voters(&three, &v, &name, cfg, dir.path(), &runtime).await;
+    streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
+    let session = session_at(&three, v.leader, &name).await;
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
+        assert!(!three.streams(v.follower, &name), "a stream on its voter");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        three.member(v.follower).gate.accepted(),
+        accepted,
+        "its voter was dialed"
+    );
+    assert!(three.streams(v.leader, &name), "its stream at the leader");
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    assert!(
+        told.load(std::sync::atomic::Ordering::SeqCst),
+        "the leader told it to join"
+    );
+    a.abort();
+}
+
+/// A controller in member `id`'s place that leads a store of its own (one member) with the
+/// cluster's CA and controller certificate: a voter gone wrong, as a compromised controller would
+/// be. Node `name` (enrolled with `identity`) is known there and has a non-voting member record
+/// there, so this controller's comparisons carry an instruction to join, with this controller as
+/// the leader to follow. Its own record is `ready`, not `voter`: it sends no list of controllers,
+/// and the node keeps the cluster's.
+struct Rogue {
+    ctl: Controller,
+    _store: Store,
+    _net: TestNet,
+    _dir: TempDir,
+    _serve: tokio::task::JoinHandle<()>,
+}
+
+impl Rogue {
+    async fn at(
+        three: &Three,
+        id: NodeId,
+        name: &str,
+        identity: &torngat_pki::NodeIdentity,
+    ) -> Self {
+        const ROGUE: NodeId = 7;
+        let net = TestNet::default();
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(
+            dir.path(),
+            ROGUE,
+            torngat_store::default_config(),
+            net.factory(ROGUE),
+        )
+        .await
+        .unwrap();
+        net.register(ROGUE, store.raft().clone());
+        store
+            .initialize([(ROGUE, Node::default())].into_iter().collect())
+            .await
+            .unwrap();
+        let put = |key: torngat_store::Key, value: Vec<u8>| {
+            let store = store.clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while let Err(e) = store
+                    .put(key.clone(), value.clone(), Precondition::None)
+                    .await
+                {
+                    assert!(Instant::now() < deadline, "{e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+        put(
+            keys::tpm_policy().unwrap(),
+            serde_json::to_vec(&torngat_pki::TpmPolicy { required: false }).unwrap(),
+        )
+        .await;
+        torngat_controller::sync_history::ensure_history(&store)
+            .await
+            .unwrap();
+        torngat_controller::identity::enroll(&store, &n(name), identity)
+            .await
+            .unwrap();
+        let o = json!({
+            "metadata": {"name": name, "scope": torngat_api::Scope::Platform,
+                         "uid": Uuid::now_v7(), "generation": 1},
+            "spec": {"roles": ["compute"]}, "status": {"phase": "active"}});
+        put(
+            keys::node(&n(name)).unwrap(),
+            serde_json::to_vec(&o).unwrap(),
+        )
+        .await;
+        let record = |node: String, kind, state, k: NodeId| torngat_members::Record {
+            node: n(&node),
+            kind,
+            state,
+            address: Some(peer(k)),
+            spki_sha256: "ab".repeat(32),
+            since: OffsetDateTime::now_utc(),
+            keys_sent: None,
+        };
+        let own = record(
+            format!("m{ROGUE}"),
+            MemberKind::Controller,
+            MemberState::Ready,
+            ROGUE,
+        );
+        put(member_key(ROGUE), torngat_members::encode(&own).unwrap()).await;
+        put(
+            torngat_members::pin_key(ROGUE).unwrap(),
+            torngat_members::peerkeys::encode_pin(&"ab".repeat(32)).unwrap(),
+        )
+        .await;
+        let joining = record(
+            name.to_owned(),
+            MemberKind::NonVoting,
+            MemberState::Learner,
+            9,
+        );
+        put(member_key(9), torngat_members::encode(&joining).unwrap()).await;
+        let leader = Leader::new(store.clone(), records()).with_ports(three.port, 8443);
+        let ctl = Controller::new(store.clone(), three.platform.clone())
+            .with_leader(leader)
+            .with_cluster(torngat_store::ClusterUid::from_bytes([9; 16]));
+        let l = tokio::net::TcpListener::bind(SocketAddr::new(ip(ROGUE), 0))
+            .await
+            .unwrap();
+        let back = l.local_addr().unwrap();
+        let c = ctl.clone();
+        let tls = three.tls.clone();
+        let serve = tokio::spawn(async move {
+            let _ = torngat_controller::serve(c, l, tls, Stop::never()).await;
+        });
+        three.member(id).gate.retarget(back);
+        three.member(id).gate.cut();
+        Self {
+            ctl,
+            _store: store,
+            _net: net,
+            _dir: dir,
+            _serve: serve,
+        }
+    }
+
+    fn stream_of(&self, node: &str) -> Option<u64> {
+        self.ctl.sync_stream_of(&n(node))
+    }
+}
+
+/// Only an instruction on a stream from the leader counts (Q175 a, Q206 b): a voter whose stream
+/// carries an instruction to join (here a controller of a store of its own, as a compromised one
+/// would be) reaches neither the node's member hook (the controller program, which would act on
+/// it) nor its choice of a voter: the node keeps that voter for its stream, and chooses it again
+/// in its next session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voters_instruction_to_join_is_not_taken() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let (mut cfg, identity) = three.node_and_identity(&name, v.leader, dir.path()).await;
+    let rogue = Rogue::at(&three, v.follower, &name, &identity).await;
+    let joins = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let j = joins.clone();
+    cfg.member = Some(Arc::new(move |json: Option<Vec<u8>>| {
+        if torngat_agent::controllers::told_to_join(json.as_deref()) {
+            j.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    let a = on_voters(&three, &v, &name, cfg, dir.path(), &runtime).await;
+    until(
+        "its stream at the rogue voter",
+        Duration::from_secs(20),
+        || async { rogue.stream_of(&name).is_some() },
+    )
+    .await;
+    let stream = rogue.stream_of(&name);
+    let session = three.session_of(v.leader, &name);
+    // Its comparison there (a store of a few objects) is complete well within this.
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
+        assert_eq!(rogue.stream_of(&name), stream, "its voter kept");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    assert_eq!(
+        joins.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the voter's instruction reached the member hook"
+    );
+    // Not told either: its next session chooses that voter again.
+    three.member(v.leader).gate.cut();
+    until(
+        "a new stream at the rogue voter",
+        Duration::from_secs(20),
+        || async {
+            let now = rogue.stream_of(&name);
+            now.is_some() && now != stream
+        },
+    )
+    .await;
+    assert_eq!(joins.load(std::sync::atomic::Ordering::SeqCst), 0);
+    a.abort();
+}
+
+/// Q203 b: a node one number older than its voter (the node at "none", the release before
+/// numbers, through the agent's seam; the voter at 2, which also speaks 1; the leader of this
+/// release, which serves it) is refused its `Sync` there for the protocol, and takes its stream
+/// from the leader at once in the same session: no 60 s wait, no hang, no stream on the voter.
+/// The voter's refusal is for the numbers (its marker, seen by another node at "none" first).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_that_shares_no_number_with_the_node_sends_its_stream_to_the_leader() {
+    let mut three = Three::form().await;
+    // The voter restarted before the setting is turned on, so that it is current by the time the
+    // node dials it (`voters` waits until it serves): its refusal is then for the numbers alone.
+    let leader = three.leader_id_but(&[]).await;
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let next = Speaks { own: 2, oldest: 1 };
+    three.restart_speaking(follower, next).await;
+    let v = voters(&three).await;
+    assert_eq!(v.follower, follower, "the leader moved");
+    // The voter judges the numbers: another node at "none" is refused there for them alone (the
+    // refusal's marker names the voter's numbers), not for being behind or not leading.
+    let probe = TempDir::new().unwrap();
+    let other = three.node("probe-none", v.leader, probe.path()).await;
+    let refused = sync_at(&three, v.follower, &other, Speaks::NONE).await;
+    assert_eq!(
+        torngat_proto::protocol::refused_by(&refused),
+        Some(next),
+        "{refused:?}"
+    );
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let mut cfg = three.node(&name, v.leader, dir.path()).await;
+    cfg.follow.as_mut().unwrap().speaks = Speaks::NONE;
+    let accepted = three.member(v.follower).gate.accepted();
+    let a = on_voters(&three, &v, &name, cfg.clone(), dir.path(), &runtime).await;
+    streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
+    assert!(
+        three.member(v.follower).gate.accepted() > accepted,
+        "its voter was dialed"
+    );
+    let session = session_at(&three, v.leader, &name).await;
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
+        assert!(!three.streams(v.follower, &name), "a stream on its voter");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    // Its voter's door is now shut to it for a while: it refused this node's stream (a refused
+    // `Sync` holds the node back there), and served it nothing.
+    let held = sync_at(&three, v.follower, &cfg, Speaks::NONE).await;
+    assert_eq!(held.code(), tonic::Code::ResourceExhausted, "{held:?}");
+    a.abort();
+}
+
+/// What member `id` answers a `Sync` opened by the node of `cfg` speaking `speaks`: its refusal
+/// (the test fails if it serves a stream).
+async fn sync_at(three: &Three, id: NodeId, cfg: &AgentConfig, speaks: Speaks) -> tonic::Status {
+    let mut c = torngat_agent::Connector::new(cfg)
+        .unwrap()
+        .at(&three.front(id).to_string())
+        .connect()
+        .await
+        .unwrap();
+    let mut synced = torngat_agent::Synced::new();
+    synced.set_speaks(speaks);
+    async {
+        c.sync(tokio_stream::iter(synced.open()))
+            .await?
+            .into_inner()
+            .message()
+            .await
+    }
+    .await
+    .expect_err("a stream served")
+}
+
+/// Case 2, the node's half: the follower that serves a node's stream takes over, and the node's
+/// next session is with it, its stream there too: one connection. What ends the session with the
+/// old leader today: its `Requests` stream's enrollment check reads the store, which that replica
+/// no longer leads, and ends the stream as "retry" with no hint, within one enrollment tick (5 s)
+/// plus the store's read bound: about 5 s after a hand-over, up to about 10 s for a leader cut
+/// off that still takes itself for the leader. The node's next round dials the old leader first,
+/// is refused with the new leader's name, and follows it. This test checks the hand-over case
+/// only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followers_node_is_served_by_it_alone_once_it_takes_over() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    hand_to(&three, v.follower).await;
+    // The bound SECURITY-NOTES states for a hand-over: one enrollment tick (5 s) of the old
+    // leader's `Requests` stream, and 2 s for its read and the scheduler.
+    until(
+        "its session at the old leader ends",
+        Duration::from_secs(5 + 2),
+        || async { three.session_of(v.leader, &name).is_none() },
+    )
+    .await;
+    until(
+        "its session and stream at the new leader",
+        Duration::from_secs(30),
+        || async {
+            three.session_of(v.follower, &name).is_some() && three.streams(v.follower, &name)
+        },
+    )
+    .await;
+    assert!(!three.streams(v.leader, &name));
+    a.abort();
+}
+
+/// Case 7: what the node reports to the leader comes back to it through the follower's stream
+/// once replicated: its instance, started, is reported running and keeps running (nothing is
+/// stopped or started again while the report comes back).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_is_read_back_through_a_follower() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
+    let uid = three.instance("i1", &name).await;
+    until("the instance runs", Duration::from_secs(20), || {
+        running(&runtime, uid)
+    })
+    .await;
+    let key = keys::instance(&scope(), &n("i1")).unwrap();
+    until("reported running", Duration::from_secs(20), || async {
+        let Ok(Some(v)) = three.leader().await.get(&key).await else {
+            return false;
+        };
+        let o: serde_json::Value = serde_json::from_slice(&v.value).unwrap();
+        o["status"]["phase"] == "running"
+    })
+    .await;
+    let starts = runtime.starts(uid);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(runtime.starts(uid), starts, "not started again");
+    assert!(running(&runtime, uid).await);
+    assert!(three.streams(v.follower, &name));
+    a.abort();
 }

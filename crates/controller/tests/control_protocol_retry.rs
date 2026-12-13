@@ -162,6 +162,8 @@ async fn a_node_refused_for_its_number_waits_says_it_once_and_stops_nothing() {
         dir: dir.path().to_path_buf(),
         own: None,
         loopback: true,
+        member: false,
+        speaks: torngat_proto::protocol::Speaks::THIS_RELEASE,
     });
     let ready = dir.path().join("ready");
     let agent = tokio::spawn(torngat_agent::run_with(

@@ -96,6 +96,8 @@ fn keeping(cfg: &AgentConfig, name: &str, dir: &std::path::Path) -> AgentConfig 
             dir: dir.to_path_buf(),
             own: None,
             loopback: true,
+            member: false,
+            speaks: torngat_proto::protocol::Speaks::THIS_RELEASE,
         }),
         ..cfg.clone()
     }
