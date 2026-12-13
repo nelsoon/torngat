@@ -1818,9 +1818,17 @@ impl Voter {
         let phase = backoff::phase(HEARTBEAT_EVERY, backoff::spread_seed());
         let heartbeat = Aborting(tokio::spawn(async move {
             tokio::time::sleep(phase).await;
+            // Said at most once a minute, in a fixed word: never the controller's text.
+            let mut said = None;
             loop {
-                if let Err(e) = client.heartbeat(beat()).await {
-                    tracing::warn!(error = %e, controller = %addr,
+                if let Err(e) = client.heartbeat(beat()).await
+                    && controllers::spaced(
+                        &mut said,
+                        std::time::Instant::now(),
+                        controllers::SAY_EVERY,
+                    )
+                {
+                    tracing::warn!(controller = %addr, why = no_stream_why(&AgentError::Rpc(e)),
                         "heartbeat to the voter that serves this node's stream failed");
                 }
                 tokio::time::sleep(HEARTBEAT_EVERY).await;

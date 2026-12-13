@@ -3132,8 +3132,10 @@ async fn a_voters_compare_again_reopens_there_once_per_allowance() {
 }
 
 /// Round 1, S2: a voter that takes the connection and its TLS but never answers `Sync` holds the
-/// session back no longer than [`torngat_agent::controllers::VOTER_OPEN`]: then the stream is
-/// taken from the leader, and the session's `Requests` reaches the leader.
+/// session back no longer than [`torngat_agent::controllers::VOTER_OPEN`]. The node's first
+/// session has no list yet, so chooses no voter; it is cut once the list is kept, and the next
+/// session, the first to choose the voter, has its `Requests` link and its stream at the leader
+/// within `VOTER_OPEN` and a 3 s margin of the voter's `Sync` call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_voter_that_never_answers_its_sync_does_not_hold_the_session() {
     let three = Three::form().await;
@@ -3366,11 +3368,57 @@ async fn a_stale_mark_costs_one_fall_back() {
     a.abort();
 }
 
+/// Round 2 (SECURITY-NOTES Limits): a standby's node (its agent given no own endpoint, so its
+/// list keeps every entry) chooses its voter as any node does, is refused as a member (Q175 a),
+/// and takes its stream from the leader in the same session; that voter, held back, gives it no
+/// stream after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standbys_node_is_refused_by_its_voter_and_takes_its_stream_from_the_leader() {
+    let three = Three::form().await;
+    let v = voters(&three).await;
+    let name = choosing(v.follower).next().unwrap();
+    three
+        .write(
+            &member_key(9),
+            torngat_members::encode(&torngat_members::Record {
+                node: n(&name),
+                kind: MemberKind::NonVoting,
+                state: MemberState::Learner,
+                address: Some(peer(9)),
+                spki_sha256: "cd".repeat(32),
+                since: OffsetDateTime::now_utc(),
+                keys_sent: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    let accepted = three.member(v.follower).gate.accepted();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
+    assert!(
+        three.member(v.follower).gate.accepted() > accepted,
+        "its voter was dialed"
+    );
+    let session = session_at(&three, v.leader, &name).await;
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
+        assert!(!three.streams(v.follower, &name), "a stream on its voter");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    a.abort();
+}
+
 /// Case 2, the node's half: the follower that serves a node's stream takes over, and the node's
 /// next session is with it, its stream there too: one connection. What ends the session with the
-/// old leader today: its `Requests` stream's enrollment check (every 5 s) reads the store, which
-/// that replica no longer leads, and ends the stream as "retry" with no hint; the node's next
-/// round dials the old leader first, is refused with the new leader's name, and follows it.
+/// old leader today: its `Requests` stream's enrollment check reads the store, which that replica
+/// no longer leads, and ends the stream as "retry" with no hint, within one enrollment tick (5 s)
+/// plus the store's read bound: about 5 s after a hand-over, up to about 10 s for a leader cut
+/// off that still takes itself for the leader. The node's next round dials the old leader first,
+/// is refused with the new leader's name, and follows it. This test checks the hand-over case
+/// only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_followers_node_is_served_by_it_alone_once_it_takes_over() {
     let three = Three::form().await;
