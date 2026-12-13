@@ -26,9 +26,10 @@ fn standby(node: &str, state: MemberState) -> Record {
     record(node, MemberKind::NonVoting, state)
 }
 
-/// The counter, member 1 (a controller voter, the first controller as stored) and `others`.
+/// The counter, member 1 (a controller voter) and `others`; no first controller stored (the
+/// planning never reads it).
 fn members(others: &[(NodeId, Record)]) -> Members {
-    with_first(others, Some(Some(1)))
+    with_first(others, None)
 }
 
 /// Voter 1, `learners`, settled, everyone matched up to the last log 100, the learners heard from

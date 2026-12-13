@@ -8,16 +8,16 @@
 mod common;
 
 use std::io::Read;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 static KEY: std::sync::LazyLock<(String, String)> = std::sync::LazyLock::new(common::admin_key);
 
+/// A port kept bound by this test binary until it exits (see `common::free`).
 fn free() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
+    common::free().to_string()
 }
 
 /// A first controller set up by `init` in `dir/a`.

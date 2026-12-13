@@ -206,7 +206,7 @@ async fn the_group_view_shows_each_member_as_the_leader_sees_it() {
     let s1 = open(&net, dirs[0].path(), 1).await;
     let s2 = open(&net, dirs[1].path(), 2).await;
     s1.initialize(members(&[1])).await.unwrap();
-    wait_leader(&[&s1], None).await;
+    settle(std::slice::from_ref(&s1)).await;
     s1.raft()
         .add_learner(2, Node::default(), true)
         .await
@@ -437,6 +437,7 @@ async fn snapshot_install_resets_watchers() {
         stores.push(s);
     }
     stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    settle(&stores).await;
     let leader_id = wait_leader(&stores.iter().collect::<Vec<_>>(), None).await;
     let leader = stores.iter().find(|s| s.id() == leader_id).unwrap();
     let follower = stores.iter().find(|s| s.id() != leader_id).unwrap();
@@ -507,6 +508,7 @@ async fn local_get_may_be_behind_and_says_how_far() {
         stores.push(open(&net, d.path(), i as NodeId + 1).await);
     }
     stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    settle(&stores).await;
     let all: Vec<&Store> = stores.iter().collect();
     let leader_id = wait_leader(&all, None).await;
     let leader = *all.iter().find(|s| s.id() == leader_id).unwrap();
@@ -701,6 +703,7 @@ async fn a_cut_off_node_does_not_raise_its_term() {
         stores.push(open(&net, d.path(), i as NodeId + 1).await);
     }
     stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    settle(&stores).await;
     let all: Vec<&Store> = stores.iter().collect();
     let leader_id = wait_leader(&all, None).await;
     let leader = *all.iter().find(|s| s.id() == leader_id).unwrap();
@@ -955,6 +958,7 @@ async fn confirm_leader_only_on_the_leader() {
         stores.push(open(&net, d.path(), i as NodeId + 1).await);
     }
     stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    settle(&stores).await;
     let leader_id = wait_leader(&stores.iter().collect::<Vec<_>>(), None).await;
     let leader = stores.iter().find(|s| s.id() == leader_id).unwrap();
     leader
@@ -1051,6 +1055,14 @@ async fn put_on_leader(stores: &[Store], exclude: Option<NodeId>, k: Key, v: &[u
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Returns once the leader of `stores` has committed an entry of its own term. A leader just
+/// elected takes no membership change before then (`UncommittedLeaderLog`), and under load it
+/// may lose the election's aftermath to another one and answer `NotLeader { leader: None }`
+/// to its first write: `wait_leader` alone is not "ready to be acted on".
+async fn settle(stores: &[Store]) {
+    put_on_leader(stores, None, key("settled"), b"1").await;
 }
 
 /// A read through a read index, on any replica, sees every write acknowledged before it began:
@@ -1232,7 +1244,7 @@ async fn a_write_on_a_stalled_disk_is_unavailable_in_time_and_commits_later() {
     let bound = Duration::from_millis(400);
     let s = open(&net, dir.path(), 1).await.with_timeouts(bound, bound);
     s.initialize(members(&[1])).await.unwrap();
-    wait_leader(&[&s], None).await;
+    settle(std::slice::from_ref(&s)).await;
     let before = s
         .put(key("d"), b"1".to_vec(), Precondition::None)
         .await
@@ -1645,7 +1657,7 @@ async fn voters_change_only_from_the_membership_read() {
     let stores = replicas(&net, &dirs, &default_config()).await;
     let s1 = &stores[0];
     s1.initialize(members(&[1])).await.unwrap();
-    wait_leader(&[s1], None).await;
+    settle(&stores[..1]).await;
     for id in [2, 3] {
         s1.raft()
             .add_learner(id, Node::default(), true)
