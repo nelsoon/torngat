@@ -1013,9 +1013,17 @@ case "${*%.service}" in
   "reload-or-restart torngat-apparmor")
     echo "load $(cat "$p/torngat-agent" 2>&1)" >>"$INST/calls"
     [[ $(cat "$p/torngat-agent") == *' good' ]] ;;
+  # Q227 b: the agent masked for maintenance when $INST/var/masked exists (as systemctl says it).
+  "show -P LoadState torngatd") if [ -e "$INST/var/masked" ]; then echo masked; else echo loaded; fi ;;
+  "restart torngatd") if [ -e "$INST/var/masked" ]; then
+      echo "Failed to restart torngatd.service: Unit torngatd.service is masked." >&2
+      echo "restart refused: masked" >>"$INST/calls"
+      exit 1
+    fi
+    echo "restart torngatd" >>"$INST/calls" ;;
   # Q221 a: the agent always restarted (logged as "restart"), the controller program if it runs; a
   # try-restart of the agent is logged as such, and fails the cases below.
-  "restart torngatd" | "try-restart torngat-controller") echo "restart ${2%.service}" >>"$INST/calls" ;;
+  "try-restart torngat-controller") echo "restart ${2%.service}" >>"$INST/calls" ;;
   "try-restart torngatd") echo "try-restart torngatd" >>"$INST/calls" ;;
   *) echo "unexpected: systemctl $*" >>"$INST/calls"; exit 2 ;;
 esac
@@ -1028,6 +1036,8 @@ ext() { # FILE VERSION PROFILES [merges=no]
 }
 in_place() { ext "$inst/var/lib/extensions/torngat-platform.raw" "$@"; }
 left_as_prev() { ext "$inst/var/lib/extensions/torngat-platform.prev" "$@"; }
+# The start of the printed load (Q179 a, Q227 b): the profiles, then the agent unless it is masked.
+printed_load='  systemctl reload-or-restart torngat-apparmor && if [ "$(systemctl show -P LoadState torngatd)" = masked ]; then '
 # installer WANT-EXIT WANT-CALLS LABEL SETUP...: SETUP (in a fresh tree) writes $inst/new and what is
 # in place, then the install of $inst/new; its exit status and the stand-in's log, one line a step.
 installer() {
@@ -1059,7 +1069,7 @@ installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge 2026.1.0,load 2026.1.0 bad,r
   'installer, the previous profiles do not load again either: stops' \
   eval 'in_place 2026.1.0 bad; ext "$inst/new" 2026.2.0 bad'
 ok 'installer, the previous profiles do not load again either: the command to finish by hand' \
-  grep -q '^  systemctl reload-or-restart torngat-apparmor && systemctl restart torngatd' "$inst/err"
+  grep -qF -- "$printed_load" "$inst/err"
 ok 'installer, a stop on the profiles does not say the node may run without its extension' \
   eval '! grep -q "may run without its platform extension" "$inst/err"'
 # The recovery of a run cut short: .prev put back and merged, its profiles do not load: it stops
@@ -1068,7 +1078,7 @@ installer 1 'merge 2026.1.0,load 2026.1.0 bad,restart torngatd,restart torngat-c
   'installer, an install cut short, .prev put back whose profiles do not load: stops before the install' \
   eval 'left_as_prev 2026.1.0 bad; ext "$inst/new" 2026.2.0 good'
 ok 'installer, an install cut short, .prev put back whose profiles do not load: the command to finish by hand' \
-  eval 'grep -q "loading the AppArmor profiles of .* again failed" "$inst/err" && grep -q "^  systemctl reload-or-restart torngat-apparmor && systemctl restart torngatd" "$inst/err"'
+  eval 'grep -q "loading the AppArmor profiles of .* again failed" "$inst/err" && grep -qF -- "$printed_load" "$inst/err"'
 # No previous extension: the new one's profiles do not load, it is removed, nothing is merged and
 # no load is asked for nothing.
 installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge nothing,restart torngatd,restart torngat-controller' \
@@ -1103,6 +1113,22 @@ ok 'installer, an install cut short whose .prev has no profiles: the warning' \
 installer 0 'merge 2026.2.0,load 2026.2.0 good,restart torngatd,restart torngat-controller' \
   'installer, the first extension with profiles over one without: installed' \
   eval 'in_place 2026.1.0 none; ext "$inst/new" 2026.2.0 good'
+# The agent masked for maintenance (owner's decision Q227 b): the install completes, the agent is not
+# restarted and the installer says so, the controller program's try-restart still asked; the same
+# after a refusal.
+installer 0 'merge 2026.2.0,load 2026.2.0 good,restart torngat-controller' \
+  'installer, the agent masked: installed, not restarted, exit 0' \
+  eval 'touch "$inst/var/masked"; in_place 2026.1.0 good; ext "$inst/new" 2026.2.0 good'
+ok 'installer, the agent masked: said so, with how it starts' \
+  eval 'grep -q "torngatd is masked for maintenance: not restarted" "$inst/err" && grep -qF "systemctl unmask --runtime torngatd" "$inst/err" && ! grep -q "is masked\.$" "$inst/err"'
+installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge 2026.1.0,load 2026.1.0 good,restart torngat-controller' \
+  'installer, the agent masked, the new profiles do not load: the previous one back, not restarted, exit 1' \
+  eval 'touch "$inst/var/masked"; in_place 2026.1.0 good; ext "$inst/new" 2026.2.0 bad'
+ok 'installer, the agent masked after a refusal: said so' grep -q 'torngatd is masked for maintenance' "$inst/err"
+installer 0 'merge 2026.2.0,load 2026.2.0 good,restart torngatd,restart torngat-controller' \
+  'installer, the agent not masked: no mask message' \
+  eval 'in_place 2026.1.0 good; ext "$inst/new" 2026.2.0 good'
+ok 'installer, the agent not masked: no mask message' eval '! grep -q "masked" "$inst/err"'
 # The commands printed for a merge by hand (owner's decision Q179 a) load the profiles before the
 # agent's restart, go on when the merged extension has none, and stop when they do not load. Run
 # here as printed, with the stand-ins, after the files a stop left.
@@ -1110,12 +1136,13 @@ installer 1 '' 'installer, a .prev beside another file in place: stops with the 
   eval 'in_place 2026.1.0 good; left_as_prev 2026.0.9 good; ext "$inst/new" 2026.2.0 good'
 hand_merge=$(grep -o 'systemctl reset-failed systemd-sysext.*' "$inst/err" | head -1)
 ok 'installer, the printed merge found' test -n "$hand_merge"
-merged_by_hand() { # PROFILES: the calls of the printed merge, with PROFILES in place
-  rm -rf "$inst/usr/lib/extension-release.d" "$inst/usr/lib/torngat/apparmor.d" "$inst/calls"
+merged_by_hand() { # PROFILES [masked]: the calls of the printed merge, with PROFILES in place
+  rm -rf "$inst/usr/lib/extension-release.d" "$inst/usr/lib/torngat/apparmor.d" "$inst/calls" "$inst/var/masked"
   mkdir -p "$inst/usr/lib/extension-release.d"
   touch "$inst/calls"
+  [ -z "${2:-}" ] || touch "$inst/var/masked"
   in_place 2026.1.0 "$1"
-  INST=$inst PATH=$inst/bin:$PATH sh -c "$hand_merge" 2>/dev/null || true
+  INST=$inst PATH=$inst/bin:$PATH sh -c "$hand_merge" >"$inst/hand.out" 2>&1 || echo "failed" >>"$inst/calls"
   paste -sd, "$inst/calls"
 }
 report 'merge 2026.1.0,load 2026.1.0 good,restart torngatd,restart torngat-controller' "$(merged_by_hand good)" \
@@ -1124,8 +1151,26 @@ for kind in none link; do
   report 'merge 2026.1.0,restart torngatd,restart torngat-controller' "$(merged_by_hand $kind)" \
     "installer, the printed merge, an extension without profiles ($kind): no load, the restarts"
 done
-report 'merge 2026.1.0,load 2026.1.0 bad' "$(merged_by_hand bad)" \
+report 'merge 2026.1.0,load 2026.1.0 bad,failed' "$(merged_by_hand bad)" \
   'installer, the printed merge, profiles that do not load: stops before the restarts'
+# Q227 b: the printed merge with the agent masked: no failure, the agent left masked, said so.
+report 'merge 2026.1.0,load 2026.1.0 good,restart torngat-controller' "$(merged_by_hand good masked)" \
+  'installer, the printed merge, the agent masked: loaded, the agent not restarted, no failure'
+ok 'installer, the printed merge, the agent masked: said so' grep -q 'torngatd is masked for maintenance' "$inst/hand.out"
+# And the printed load (a stop on the profiles), run as printed with the agent masked.
+installer 1 'merge 2026.2.0,load 2026.2.0 bad,merge 2026.1.0,load 2026.1.0 bad,restart torngatd,restart torngat-controller' \
+  'installer, the previous profiles do not load again either (for the printed load)' \
+  eval 'in_place 2026.1.0 bad; ext "$inst/new" 2026.2.0 bad'
+hand_load=$(grep -o '^  systemctl reload-or-restart torngat-apparmor.*' "$inst/err" | head -1)
+ok 'installer, the printed load found' test -n "$hand_load"
+in_place 2026.1.0 good
+INST=$inst PATH=$inst/bin:$PATH systemctl restart systemd-sysext # merged, as the stop leaves it
+: >"$inst/calls"; touch "$inst/var/masked"
+INST=$inst PATH=$inst/bin:$PATH sh -c "$hand_load" >"$inst/hand.out" 2>&1 || echo "failed" >>"$inst/calls"
+report 'load 2026.1.0 good,restart torngat-controller' "$(paste -sd, "$inst/calls")" \
+  'installer, the printed load, the agent masked: loaded, the agent not restarted, no failure'
+ok 'installer, the printed load, the agent masked: said so' grep -q 'torngatd is masked for maintenance' "$inst/hand.out"
+rm -f "$inst/var/masked"
 
 # apparmor-root (#144 step 1, S1-9b, owner's decision Q73 a): the rule that denies the agent the
 # root's device, from the device of / (a stand-in mountpoint), with /sys/dev/block and its output

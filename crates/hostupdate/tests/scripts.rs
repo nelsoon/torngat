@@ -477,25 +477,50 @@ fn the_installer_loads_the_profiles_before_it_restarts_the_agent() {
         "merges without a load of the profiles right after: {without_load:?}"
     );
     assert_eq!((install, then_load), (1, 2), "the three merges");
+    // The agent's restart: one line, in `restart_agent`, which only the exit trap calls. Printed
+    // commands (`*_cmd=`) and messages (`echo`) are not code that restarts anything.
+    let runs = |l: &&&str| {
+        let printed = l
+            .split_once('=')
+            .is_some_and(|(k, _)| k.ends_with("_cmd") && !k.contains(' '));
+        !printed && !l.starts_with("echo ")
+    };
     let restarts: Vec<&&str> = code
         .iter()
-        .filter(|l| {
-            let printed = l
-                .split_once('=')
-                .is_some_and(|(k, _)| k.ends_with("_cmd") && !k.contains(' '));
-            !printed && l.contains("restart") && l.contains("torngatd")
-        })
+        .filter(|l| runs(l) && l.contains("restart torngatd"))
         .collect();
-    assert_eq!(restarts.len(), 1, "{restarts:?}");
-    assert!(restarts[0].starts_with("trap "), "{restarts:?}");
+    assert_eq!(restarts, [&"systemctl restart torngatd.service || true"]);
+    let calls: Vec<&&str> = code
+        .iter()
+        .filter(|l| runs(l) && l.contains("restart_agent"))
+        .collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(*calls[0], "restart_agent() {", "{calls:?}");
+    let trap = calls[1];
+    assert!(trap.starts_with("trap "), "{calls:?}");
     // Q221 a: always restarted, also when it is not running (a start refused for want of its
     // profile), so that it runs under the profiles just loaded; the controller program only if it
     // runs (the agent starts it on a member).
     assert!(
-        restarts[0].contains("systemctl restart torngatd.service")
-            && !restarts[0].contains("try-restart torngatd")
-            && restarts[0].contains("systemctl try-restart torngat-controller.service"),
-        "{restarts:?}"
+        trap.contains("restart_agent;")
+            && !trap.contains("try-restart torngatd")
+            && trap.contains("systemctl try-restart torngat-controller.service"),
+        "{trap}"
+    );
+    // Q227 b: but not when it is masked for maintenance (the test is in restart_agent, before the
+    // restart; what it does is in scripts/test-image-keys.sh).
+    let body: Vec<&&str> = code
+        .iter()
+        .skip_while(|l| **l != "restart_agent() {")
+        .take_while(|l| **l != "}")
+        .collect();
+    let masked = body
+        .iter()
+        .position(|l| l.contains("show -P LoadState torngatd.service") && l.contains("= masked"));
+    let restart = body.iter().position(|l| l.contains("restart torngatd"));
+    assert!(
+        masked.is_some() && masked < restart,
+        "restart_agent: {body:?}"
     );
 }
 
@@ -575,8 +600,13 @@ fn the_guide_quotes_the_installer_s_merge_command() {
         .filter_map(|l| l.strip_prefix("merge_cmd=\""))
         .collect();
     assert_eq!(merge.len(), 1, "{merge:?}");
-    let merge = merge[0].strip_suffix('"').unwrap();
-    assert!(!merge.contains('$'), "merge_cmd is a fixed text: {merge}");
+    let raw = merge[0].strip_suffix('"').unwrap();
+    // A fixed text: no `$` but an escaped one (`\$`, printed as `$`, Q227 b's mask test).
+    assert!(
+        !raw.replace("\\$", "").contains('$'),
+        "merge_cmd is a fixed text: {raw}"
+    );
+    let merge = raw.replace("\\$", "$").replace("\\\"", "\"");
     let guide = std::fs::read_to_string(repo("docs/admin/troubleshooting.md")).unwrap();
     let quoted = format!(" && {}`", merge.replace('|', "\\|"));
     assert!(
