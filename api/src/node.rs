@@ -3744,11 +3744,13 @@ mod tests {
         Ok(())
     }
 
-    /// RR-5 (#240): the compute report is validated with the rest of the status, and a report
-    /// that fails refuses the whole status (`BadCompute`): numbers above 0 and `instances`
-    /// bounded; `swept` only with `removal` and equal to it; `active` without a removal; `off`
-    /// with no instance and nothing unfinished but its sweep's units; `unfinished` a lowercase
-    /// token (one added later passes).
+    /// RR-5 (#240): the compute report is validated with the rest of the status, and
+    /// `NodeStatus::validate` refuses a status whose report fails (`BadCompute`). `Register`
+    /// checks the report first and drops it alone when it fails (owner's decision Q262 a), so a
+    /// node's other status is still stored. The checks: numbers above 0 and `instances` bounded;
+    /// `swept` only with `removal` and equal to it; `active` without a removal; `off` with no
+    /// instance and neither `state` nor `tables` unfinished; `unfinished` a lowercase token (one
+    /// added later passes); a later state checked as `held` is.
     #[test]
     fn a_compute_report_passes_validate_or_is_refused() {
         use ComputeState::{Active, Held, Off, Unknown};

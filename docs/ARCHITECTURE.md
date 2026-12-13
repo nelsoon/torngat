@@ -156,11 +156,13 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   in `torngat-images.slice`, which the sweep leaves. It runs whether or not the agent runs its
   guest paths. The agent reports `status.compute` (its state, the instances it keeps, the removal
   number, `swept` once a sweep found the slice empty, and what is unfinished: `units`, `state`,
-  `tables`), from one read of the roles on disk, sent at once when it changes; the controller stores it
-  with the node, validated (one that fails is dropped, warned about once, and the rest of the
-  status is kept: none stored reads as not swept), and a restore or a recovery drops it. Nothing tells a node a removal
-  forced in this release: the controller's half (the removal record version 2, the stored start
-  of the force, the release of instances on `swept`) is RR-6.
+  `tables`), from one read of the roles on disk, sent at once when it changes. The controller
+  stores it with the node, validated: a report that decodes but fails its checks is dropped,
+  warned about once, and the rest of the status is kept (none stored reads as not swept); a
+  status that does not decode at all (a wrong type, for example) still refuses the whole
+  `Register` as a malformed node status. A restore or a recovery drops it. Nothing tells a node
+  a removal forced in this release: the controller's half (the removal record version 2, the
+  stored start of the force, the release of instances on `swept`) is RR-6.
 - `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
   join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
   then the store, within `STOP_LIMIT` (90 s) or until a second signal; then it exits without
@@ -836,7 +838,10 @@ One executable, two programs:
   the node is at or after it, or it is ahead of the leader's clock); the leader's removal pass
   and the member gate read it from there (RR-3, above). A restore drops every report and its
   time: a node reports again to the restored controller before it can be made a member. A
-  restore and a recovery drop the compute report (`status.compute`) the same way.
+  restore and a recovery drop the compute report (`status.compute`) the same way. At
+  `Register`, a compute report that decodes but fails its checks is dropped alone (the rest of
+  the status is kept); a status that does not decode at all (a wrong type, for example) still
+  refuses the whole `Register` as a malformed node status.
 - Where S1-7 stands (S1-7a and S1-7b, `crates/torngatd/src/offline.rs`): `init`, `restore`,
   `new-recovery-code`, `set-admin-key`, `recover-store` and `member reset` run in two halves. The node half, the
   process the operator starts as root, holds the node's directory, `node.json` and the terminal,

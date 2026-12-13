@@ -247,8 +247,10 @@ its certificate, its connection to the controllers and, on a controller or stand
   ([changes](changes.md#a-node-runs-instances-only-with-compute-breaking)).
 
 `torngat node get` shows what the node reports of its instance side in `status.compute`, sent again as soon as it
-changes. It is the node's word, checked for its form only. One that fails the check is not stored (the rest of the
-node's status is), and the controller's log says `compute report not accepted: dropped` with the node's name:
+changes. It is the node's word, checked for its form only. One that decodes but fails the check is not stored (the
+rest of the node's status is), and the controller's log says `compute report not accepted: dropped` with the node's
+name. A status that does not decode at all (a wrong type, for example) is still refused whole, as a malformed node
+status:
 
 | Field | Meaning |
 |---|---|
