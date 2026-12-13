@@ -106,6 +106,22 @@ pub struct Controller {
     /// The control protocol numbers this controller speaks (this release's, unless a test builds
     /// a controller of another number: [`Controller::with_control_protocol`]).
     control_protocol: torngat_proto::protocol::Speaks,
+    /// The node index of the control service serving it, once one does (tests only:
+    /// [`Controller::sync_stream_of`]).
+    #[cfg(any(test, feature = "test-util"))]
+    served_index: ServedIndex,
+}
+
+/// The node index of a controller's control service, set when the service starts (tests only).
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Clone, Default)]
+struct ServedIndex(Arc<std::sync::OnceLock<node_index::NodeIndex>>);
+
+#[cfg(any(test, feature = "test-util"))]
+impl std::fmt::Debug for ServedIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ServedIndex")
+    }
 }
 
 impl Controller {
@@ -121,8 +137,35 @@ impl Controller {
             leader: leader::Leader::unnamed(store.clone()),
             current: leader::Current::new(store.clone()),
             control_protocol: torngat_proto::protocol::Speaks::THIS_RELEASE,
+            #[cfg(any(test, feature = "test-util"))]
+            served_index: ServedIndex::default(),
             store,
         }
+    }
+
+    /// The number of `node`'s open `Sync` stream on this controller, if it serves one (tests:
+    /// which controller serves a node's stream).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn sync_stream_of(&self, node: &Name) -> Option<u64> {
+        self.served_index.0.get()?.stream_of(node)
+    }
+
+    /// Ends `node`'s open `Sync` stream on this controller with `status`, as the controller would
+    /// end it (tests: a stream that ends with a given answer). Whether it served one.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn end_sync_stream_of(&self, node: &Name, status: tonic::Status) -> bool {
+        self.served_index
+            .0
+            .get()
+            .is_some_and(|index| index.end_stream_of(node, status))
+    }
+
+    /// Notes the node index of the control service that serves this controller (tests). Only the
+    /// first is kept: a second control service on the same controller (no test makes one) would
+    /// not be seen by [`Controller::sync_stream_of`] nor [`Controller::end_sync_stream_of`].
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn note_index(&self, index: &node_index::NodeIndex) {
+        let _ = self.served_index.0.set(index.clone());
     }
 
     /// Speaks the control protocol numbers `speaks` instead of this release's: for tests of a

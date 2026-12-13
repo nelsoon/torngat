@@ -133,7 +133,8 @@ pub(crate) struct Held;
 pub(crate) enum View {
     /// Being built or rebuilt: wait to be woken.
     Wait,
-    /// The index cannot be used: end the stream.
+    /// The index cannot be used, or this replica, as a member that does not lead, serves this node
+    /// no stream (a member of the store, #144 7d-2): end the stream.
     Unavailable,
     /// The node's identity no longer admits its certificate: end the stream with this.
     Refused(tonic::Status),
@@ -1318,6 +1319,20 @@ impl World {
     fn registered(&self, node: &Name) -> bool {
         keys::node(node).is_ok_and(|k| self.nodes.rows.contains_key(&k))
     }
+
+    /// Whether `node` is a member of the store's Raft group: it has a current member record, of
+    /// either kind, or some member record does not decode (it could be its: in doubt, a member).
+    /// A member that does not lead serves such a node no stream (#144 7d-2, Q175 a): what a node
+    /// is told of its membership names the controller that serves its stream as its leader
+    /// ([`World::member_of`]).
+    fn is_member(&self, node: &Name) -> bool {
+        self.members.bad > 0
+            || self
+                .members_of
+                .get(node)
+                .filter_map(|k| self.members.ok(k))
+                .any(|m| m.record.is_current())
+    }
 }
 
 /// An instance's row. It is decoded as the full read decodes it (from the stored bytes, so that
@@ -1950,6 +1965,10 @@ impl NodeIndex {
         match self.may(&st) {
             View::Ready(served) => match st.world.admits(node, cert) {
                 Err(s) => View::Refused(s),
+                // A member that does not lead serves a member of the store no stream (Q175 a):
+                // it ends as when this replica no longer serves (as not current, for a stream it
+                // served as a member that does not lead).
+                Ok(()) if served == As::Follower && st.world.is_member(node) => View::Unavailable,
                 Ok(()) => View::Ready(served),
             },
             other => other,
@@ -2033,7 +2052,10 @@ impl NodeIndex {
             return None;
         };
         Some(st.world.admits(node, cert).and_then(|()| {
-            if !registered || st.world.registered(node) {
+            if served == As::Follower && st.world.is_member(node) {
+                // A member of the store takes its stream from the leader (Q175 a).
+                Err(crate::leader::not_current())
+            } else if !registered || st.world.registered(node) {
                 Ok(served)
             } else {
                 Err(tonic::Status::failed_precondition("register first"))

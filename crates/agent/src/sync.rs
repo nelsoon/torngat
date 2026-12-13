@@ -181,6 +181,8 @@ pub struct SyncState {
     skipped: u64,
     /// The history last acted on and the highest revision acted on in it.
     fence: Option<crate::controllers::Fence>,
+    /// The control protocol numbers the node speaks ([`crate::controllers::Follow::speaks`]).
+    speaks: Speaks,
 }
 
 impl Default for SyncState {
@@ -204,7 +206,18 @@ impl SyncState {
             digest: [0; 16],
             skipped: 0,
             fence: None,
+            speaks: Speaks::THIS_RELEASE,
         }
+    }
+
+    /// The control protocol numbers the node speaks: this release's unless a test says others.
+    pub(crate) fn speaks(&self) -> Speaks {
+        self.speaks
+    }
+
+    /// Speaks `speaks` from now on (tests: a node of another release).
+    pub(crate) fn set_speaks(&mut self, speaks: Speaks) {
+        self.speaks = speaks;
     }
 
     /// The fence the node kept (on disk) from an earlier run.
@@ -285,7 +298,7 @@ impl SyncState {
                 if st.stream == 0 {
                     return Err(SyncError::Protocol("a stream number of 0"));
                 }
-                Mismatch::check(Speaks::THIS_RELEASE, st.protocol, st.protocol_oldest)
+                Mismatch::check(self.speaks, st.protocol, st.protocol_oldest)
                     .map_err(SyncError::ControlProtocol)?;
                 // As the controller decides it: another history, or none yet while holding
                 // something (a first comparison that was cut).

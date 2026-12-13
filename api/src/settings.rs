@@ -162,6 +162,18 @@ impl NodeStreams {
     }
 }
 
+/// Body of `GET` and `PUT /v1/platform/settings/nodestreams` (#144 7d): where nodes take their
+/// `Sync` stream. What is stored is [`NodeStreams`]; its format version is not part of this body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeStreamsSettings {
+    pub streams: StreamsFrom,
+    /// The setting's version, as `GET` gives it. Sent back with `PUT`, the change is made only if
+    /// the setting has not changed since (`409` otherwise); left out, it is made whatever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<crate::Etag>,
+}
+
 /// 64 lowercase hex digits.
 pub fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -250,6 +262,42 @@ mod tests {
             "",
         ] {
             assert!(NodeStreams::decode(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    /// #144 7d-2 (Q174 b): the API's body of the setting, apart from what is stored: `streams` and
+    /// an optional etag, no format version, unknown fields refused.
+    #[test]
+    fn node_streams_settings_on_the_wire() {
+        let etag = crate::Etag(r#""7""#.into());
+        let both = NodeStreamsSettings {
+            streams: StreamsFrom::Voters,
+            etag: Some(etag),
+        };
+        let json = r#"{"streams":"voters","etag":"\"7\""}"#;
+        assert_eq!(serde_json::to_string(&both).ok().as_deref(), Some(json));
+        assert_eq!(
+            serde_json::from_str::<NodeStreamsSettings>(json).ok(),
+            Some(both)
+        );
+        let plain = NodeStreamsSettings {
+            streams: StreamsFrom::Leader,
+            etag: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).ok().as_deref(),
+            Some(r#"{"streams":"leader"}"#)
+        );
+        for bad in [
+            r#"{"version":1,"streams":"voters"}"#,
+            r#"{"streams":"all"}"#,
+            r#"{"etag":"\"7\""}"#,
+            r#"{}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<NodeStreamsSettings>(bad).is_err(),
+                "{bad}"
+            );
         }
     }
 
