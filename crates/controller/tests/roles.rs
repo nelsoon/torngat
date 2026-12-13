@@ -676,6 +676,160 @@ async fn compute_given_back_while_the_tables_cannot_be_emptied_starts_instances(
     assert!(!datapath.0.lock().unwrap().cleared);
 }
 
+/// What node `node` reported of its compute side, as stored.
+async fn stored_compute(e: &Env, node: &str) -> Option<torngat_api::node::ComputeReport> {
+    stored(e, node).await.status.compute
+}
+
+/// Waits until node `node`'s stored compute report is `want`.
+async fn reports_compute(e: &Env, node: &str, want: torngat_api::node::ComputeReport) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let got = stored_compute(e, node).await;
+        if got.as_ref() == Some(&want) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{node} reports {got:?}, not {want:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A compute report of `state`, `instances` and `unfinished` (no removal).
+fn compute_report(
+    state: torngat_api::node::ComputeState,
+    instances: u64,
+    unfinished: Option<&str>,
+) -> torngat_api::node::ComputeReport {
+    torngat_api::node::ComputeReport {
+        state,
+        instances: Some(instances),
+        removal: None,
+        swept: None,
+        unfinished: unfinished.map(str::to_owned),
+    }
+}
+
+/// RR-5 (#240): a forced sweep is a task beside the session, never a wait in its loop, which
+/// keeps reading the stream: while the guests' step holds (as its 120 s would), the node takes
+/// the roles the controller sends, and reports what it runs. The node here starts with roles kept
+/// that carry a removal of `compute` forced (no controller of this release tells it one: that is
+/// RR-6), so it sweeps from its start, as after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_does_not_hold_the_session_s_loop() {
+    use torngat_api::node::ComputeState::Off;
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
+    std::fs::write(
+        data.path().join(torngat_agent::roles::ROLES_FILE),
+        r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":true}]}"#,
+    )
+    .unwrap();
+    let sweeper = torngat_agent::FakeSweeper::with_units(["torngat-vm-a.service"]);
+    sweeper.hold();
+    let agent = tokio::spawn(torngat_agent::run_kept(
+        torngat_agent::Kept::with_sweeper(std::sync::Arc::new(sweeper.clone())),
+        cfg.clone(),
+        None::<FakeRuntime>,
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+        torngat_agent::import::QemuImg::default(),
+        torngat_agent::net::Off,
+    ));
+    e.wait_active("n2").await;
+    // The roles of its record (none) are taken, then a change of them, during the sweep.
+    keeps(data.path(), &told(&[])).await;
+    let (s, v) = set_roles(&api, "n2", json!(["storage"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    keeps(data.path(), &told(&["storage"])).await;
+    reports_compute(&e, "n2", compute_report(Off, 0, None)).await;
+    assert_eq!(
+        sweeper.steps(),
+        [torngat_agent::sweep::FakeStep::Ask(
+            torngat_agent::sweep::FORCED_STOP_GRACE
+        )],
+        "still in its guests' step"
+    );
+    // Released, it runs to its end in this run of the agent.
+    sweeper.release();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !sweeper.units().is_empty() {
+        assert!(Instant::now() < deadline, "the sweep never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!agent.is_finished());
+    agent.abort();
+    e.store.shutdown().await.unwrap();
+}
+
+/// RR-5 (#240): tables that cannot be emptied keep the node's part of the removal of `compute`
+/// in progress: once its last instance is gone it reports them unfinished (held, no instance,
+/// `unfinished: tables`), keeps its guest paths and tries again; emptied, the agent starts again
+/// without them and the node reports itself off, with nothing unfinished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tables_that_cannot_be_emptied_keep_the_removal_in_progress() {
+    use torngat_api::node::ComputeState::{Active, Held, Off};
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
+    let first = start(&cfg, None::<FakeRuntime>);
+    e.wait_active("n2").await;
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ends(first).await, Stopped::Roles);
+    let runtime = FakeRuntime::default();
+    let datapath = Recording::failing(u32::MAX);
+    let second = tokio::spawn(torngat_agent::run_with(
+        cfg.clone(),
+        Some(runtime.clone()),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+        torngat_agent::import::QemuImg::default(),
+        datapath.clone(),
+        None,
+    ));
+    create_instance(&api, "vm-1").await;
+    in_phase(&api, "vm-1", "running").await;
+    reports_compute(&e, "n2", compute_report(Active, 1, None)).await;
+    let mut node = stored(&e, "n2").await;
+    node.spec.roles.clear();
+    e.store
+        .put(
+            torngat_controller::keys::node(&n("n2")).unwrap(),
+            serde_json::to_vec(&node).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    keeps(data.path(), &told(&[])).await;
+    reports_compute(&e, "n2", compute_report(Held, 1, None)).await;
+    let (s, v) = call(&api, "DELETE", &format!("{BASE}/vm-1"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    reports_compute(&e, "n2", compute_report(Held, 0, Some("tables"))).await;
+    assert!(!second.is_finished(), "its guest paths are kept");
+    // The tables can be emptied again: at its next try the agent starts again without them.
+    datapath.0.lock().unwrap().fails = 0;
+    assert_eq!(
+        ends_within(
+            second,
+            Duration::from_secs(15) + torngat_agent::STORAGE_RETRY
+        )
+        .await,
+        Stopped::Roles
+    );
+    let third = start(&cfg, None::<FakeRuntime>);
+    reports_compute(&e, "n2", compute_report(Off, 0, None)).await;
+    third.abort();
+    e.store.shutdown().await.unwrap();
+}
+
 /// Runs the agent of a node with `compute` and an instance on `datapath`, then removes its
 /// `compute` and its instance, and waits for the agent to end for its roles.
 async fn last_instance_gone(datapath: Recording) -> Recording {

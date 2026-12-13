@@ -26,6 +26,19 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A node reports its instance side, and can stop every guest on it
+
+- The node's status has `status.compute`: whether it runs the instance side and why, how many instances it keeps,
+  the removal of `compute` it is told of, and what it could not finish (for example its tables): see
+  [What a node runs from its roles](nodes.md#what-a-node-runs-from-its-roles). A controller of the previous release
+  ignores the field; a node of the previous release sends none. A restore and a recovery of the store drop it, as
+  they drop the membership reports.
+- The roles a node is told, and keeps in `/var/lib/torngat/roles.json`, can carry the removals of its roles
+  (`"removals"`; the file's version stays 1). A node of the previous release ignores them. A node told that a removal
+  of `compute` is forced stops every guest on it: each is asked to shut down and given 120 seconds, then systemd
+  stops every `torngat-vm-*` unit and `torngat-vms.slice`. Disks, volumes and keys are kept. The controllers of this
+  release never tell a node so: forcing the removal of `compute` is still refused.
+
 ## The node daemon runs under AppArmor profiles (breaking)
 
 - The platform extension now ships AppArmor profiles for the node daemon and the programs it runs, and the image

@@ -642,32 +642,66 @@ impl ControllerList {
 /// A small JSON value with a format version. As in [`ControllerList`], fields this release does
 /// not know are ignored, and so is a role name it does not know (a later release may add some):
 /// a node does not run what it does not know.
+///
+/// It also carries the removals of the node's roles ([`NodeRoles::removals`], #240 RR-5), from
+/// the node's record and its removal record alone, never from what a node reports. Absent, and
+/// then not written, when there is none: roles without a removal are written as before, and a
+/// node of the previous release ignores the field. The version stays 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeRoles {
     /// [`NodeRoles::VERSION`].
     pub version: u32,
     #[serde(deserialize_with = "known_roles")]
     pub roles: BTreeSet<Role>,
+    /// The removals of its roles the node is told of. An entry for a role name this release does
+    /// not know is left out.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "known_removals"
+    )]
+    pub removals: Vec<RemovalTold>,
+}
+
+/// A removal of one of a node's roles, as the node is told it ([`NodeRoles::removals`]): the
+/// role, the removal's number, and whether its force has started. A node is told nothing of a
+/// force that waits, nor of its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalTold {
+    pub role: Role,
+    /// The removal's number (from 1), as its record has it.
+    pub number: u64,
+    /// The force of this removal has started. For `compute` the node then stops every guest on
+    /// it, through systemd. Read as `false` when absent.
+    #[serde(default)]
+    pub forced: bool,
 }
 
 impl NodeRoles {
     /// The only format version.
     pub const VERSION: u32 = 1;
 
-    /// Most role names read; more refuse the value.
+    /// Most role names read, and most removals; more refuse the value.
     pub const MAX: usize = 64;
 
-    /// `roles`, in this format.
+    /// `roles`, in this format, with no removal.
     pub fn new(roles: BTreeSet<Role>) -> Self {
         Self {
             version: Self::VERSION,
             roles,
+            removals: Vec::new(),
         }
     }
 
-    /// Checks what a node acts on: this version only.
+    /// Checks what a node acts on: this version only; at most one removal per role, each with a
+    /// number above 0 and of a role the node is not told it holds.
     pub fn validate(&self) -> Result<(), InventoryError> {
-        if self.version == Self::VERSION {
+        let mut seen = BTreeSet::new();
+        let removals = self
+            .removals
+            .iter()
+            .all(|r| r.number > 0 && !self.roles.contains(&r.role) && seen.insert(r.role));
+        if self.version == Self::VERSION && removals {
             Ok(())
         } else {
             Err(InventoryError::BadNodeRoles)
@@ -678,6 +712,54 @@ impl NodeRoles {
     pub fn compute(&self) -> bool {
         self.roles.contains(&Role::Compute)
     }
+
+    /// The removal of `compute` the node is told of, if any.
+    pub fn compute_removal(&self) -> Option<&RemovalTold> {
+        self.removals.iter().find(|r| r.role == Role::Compute)
+    }
+
+    /// The number of the removal of `compute` whose force has started, if any: the node sweeps
+    /// its guests for it.
+    pub fn compute_forced(&self) -> Option<u64> {
+        self.compute_removal()
+            .filter(|r| r.forced)
+            .map(|r| r.number)
+    }
+}
+
+/// The removals of a list, those of a role name this release does not know left out; at most
+/// [`NodeRoles::MAX`] entries.
+fn known_removals<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RemovalTold>, D::Error> {
+    /// An entry as sent, its role as text.
+    #[derive(Deserialize)]
+    struct Sent {
+        role: String,
+        number: u64,
+        #[serde(default)]
+        forced: bool,
+    }
+    let sent: Vec<Sent> = Vec::deserialize(d)?;
+    if sent.len() > NodeRoles::MAX {
+        return Err(serde::de::Error::custom("too many removals"));
+    }
+    Ok(sent
+        .into_iter()
+        .filter_map(|s| {
+            Some(RemovalTold {
+                role: role_named(&s.role)?,
+                number: s.number,
+                forced: s.forced,
+            })
+        })
+        .collect())
+}
+
+/// The role of `name`, if this release knows it.
+fn role_named(name: &str) -> Option<Role> {
+    use serde::de::IntoDeserializer;
+    let name: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+        name.into_deserializer();
+    Role::deserialize(name).ok()
 }
 
 /// The roles of a list of names, those this release does not know left out; at most
@@ -687,15 +769,7 @@ fn known_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<Role>,
     if names.len() > NodeRoles::MAX {
         return Err(serde::de::Error::custom("too many roles"));
     }
-    use serde::de::IntoDeserializer;
-    Ok(names
-        .iter()
-        .filter_map(|n| {
-            let name: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
-                n.as_str().into_deserializer();
-            Role::deserialize(name).ok()
-        })
-        .collect())
+    Ok(names.iter().filter_map(|n| role_named(n)).collect())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -878,11 +952,92 @@ pub struct NodeStatus {
         with = "time::serde::rfc3339::option"
     )]
     pub membership_time: Option<time::OffsetDateTime>,
+    /// What the node runs and keeps of its compute side, and its part in a removal of `compute`,
+    /// as the node reports it (untrusted, validated: #240 RR-5). Absent: a node of an earlier
+    /// release, or one that has not decided yet whether it runs its guest paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<ComputeReport>,
     /// The removals of the node's roles that are not over. Server-set: computed at each read from
     /// the member records, their cleared marks and [`NodeStatus::membership`], never taken from
     /// the agent nor stored with the node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub role_removals: Vec<RoleRemoval>,
+}
+
+/// What a node reports of its compute side (`status.compute`, #240 RR-5). Fields this release does
+/// not know are skipped (a later release's).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeReport {
+    /// Whether it runs its guest paths, and why.
+    pub state: ComputeState,
+    /// How many instances it keeps state of on the node; absent when it cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<u64>,
+    /// The number of the removal of `compute` in the roles it keeps, forced or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<u64>,
+    /// The number of a forced removal whose sweep, begun since the node was last told that
+    /// removal forced, found the VM slice empty, in this run of its agent; reported only while
+    /// the roles it keeps carry that removal forced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swept: Option<u64>,
+    /// What it could not finish: one of the `COMPUTE_UNFINISHED_*` tokens (the first that holds,
+    /// in that order); a lowercase token, so that one added later reads here too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfinished: Option<String>,
+}
+
+/// `status.compute.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeState {
+    /// Its kept roles hold `compute`.
+    Active,
+    /// They do not, and it keeps its guest paths: instances of its own remain, it cannot tell
+    /// whether any does, or a cleanup is not finished.
+    Held,
+    /// No guest path, and no instance kept.
+    Off,
+}
+
+/// `status.compute.unfinished`: a forced removal's sweep found a process left in the VM slice,
+/// or could not tell (the node tries again).
+pub const COMPUTE_UNFINISHED_UNITS: &str = "units";
+/// `status.compute.unfinished`: the node cannot tell how many instances it keeps state of.
+pub const COMPUTE_UNFINISHED_STATE: &str = "state";
+/// `status.compute.unfinished`: the instance network's tables cannot be emptied before the node
+/// drops its guest paths (it tries again).
+pub const COMPUTE_UNFINISHED_TABLES: &str = "tables";
+
+/// Most instances a node may report it keeps: as many as one kind of the sync holds
+/// (`MAX_OBJECTS_PER_KIND` of the control protocol, pinned equal there).
+pub const MAX_KEPT_INSTANCES: u64 = 20_000;
+
+impl ComputeReport {
+    /// `instances` at most [`MAX_KEPT_INSTANCES`]; numbers above 0; `swept` only with `removal`
+    /// and equal to it; `active` without `removal`; `off` with no instance and nothing
+    /// unfinished but its sweep (a node without guest paths still sweeps); `unfinished` a
+    /// lowercase token.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        let unfinished = self.unfinished.as_deref();
+        let good = self.instances.is_none_or(|n| n <= MAX_KEPT_INSTANCES)
+            && self.removal.is_none_or(|n| n > 0)
+            && self.swept.is_none_or(|n| self.removal == Some(n))
+            && unfinished.is_none_or(reason_text)
+            && match self.state {
+                ComputeState::Active => self.removal.is_none(),
+                ComputeState::Held => true,
+                ComputeState::Off => {
+                    self.instances.is_none_or(|n| n == 0)
+                        && unfinished.is_none_or(|u| u == COMPUTE_UNFINISHED_UNITS)
+                }
+            };
+        if good {
+            Ok(())
+        } else {
+            Err(InventoryError::BadCompute)
+        }
+    }
 }
 
 /// `status.controller_refusal`: a recovery of the store (`torngatd recover-store`) was cut short
@@ -1475,6 +1630,11 @@ pub enum InventoryError {
          uid, an id above 0 and a lowercase token"
     )]
     BadMembership,
+    #[error(
+        "the compute report is not a known state with bounded numbers above 0, a swept removal \
+         that is its removal, and a lowercase token for what is unfinished"
+    )]
+    BadCompute,
 }
 
 /// True if `s` is short and free of control characters (safe to store, index and log).
@@ -1511,6 +1671,9 @@ impl NodeStatus {
         }
         if let Some(m) = &self.membership {
             m.validate()?;
+        }
+        if let Some(c) = &self.compute {
+            c.validate()?;
         }
         self.inventory.validate()
     }
@@ -3374,5 +3537,258 @@ mod tests {
         assert!(serde_json::from_str::<NodeRoles>(r#"{"version":1}"#).is_err());
         assert!(serde_json::from_str::<NodeRoles>(r#"{"version":1,"roles":"compute"}"#).is_err());
         Ok(())
+    }
+
+    /// RR-5 (#240): a node's roles with the removals it is told of, on the wire (the `ROLES`
+    /// object; the node's `roles.json` is pinned in the agent): known answers, only ever added to.
+    /// Version 1 still; `forced` written always and read as `false` when absent; an entry of a
+    /// role this release does not know left out, a later release's field skipped; validated: at
+    /// most one removal per role, a number above 0, not of a role the node holds; too many
+    /// entries refuse the value.
+    #[test]
+    fn the_roles_with_removals_known_answers() -> Result<(), Box<dyn std::error::Error>> {
+        let removal = |number, forced| RemovalTold {
+            role: Role::Compute,
+            number,
+            forced,
+        };
+        let with = |roles: &[Role], removals: Vec<RemovalTold>| NodeRoles {
+            removals,
+            ..NodeRoles::new(roles.iter().copied().collect())
+        };
+        let known = [
+            (
+                r#"{"version":1,"roles":["storage"],"removals":[{"role":"compute","number":3,"forced":true}]}"#,
+                with(&[Role::Storage], vec![removal(3, true)]),
+            ),
+            (
+                r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":false}]}"#,
+                with(&[], vec![removal(1, false)]),
+            ),
+        ];
+        for (text, roles) in &known {
+            assert_eq!(serde_json::from_str::<NodeRoles>(text)?, *roles, "{text}");
+            assert_eq!(serde_json::to_string(roles)?, *text);
+            assert_eq!(roles.validate(), Ok(()), "{text}");
+        }
+        assert_eq!(known[0].1.compute_forced(), Some(3));
+        assert_eq!(known[1].1.compute_forced(), None);
+        assert_eq!(known[1].1.compute_removal(), Some(&removal(1, false)));
+        assert_eq!(NodeRoles::new(BTreeSet::new()).compute_removal(), None);
+        // No removal: written as before, without the field.
+        assert_eq!(
+            serde_json::to_string(&with(&[Role::Storage], vec![]))?,
+            r#"{"version":1,"roles":["storage"]}"#
+        );
+        // `forced` absent: not forced.
+        let plain: NodeRoles = serde_json::from_str(
+            r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":2}]}"#,
+        )?;
+        assert_eq!(plain, with(&[], vec![removal(2, false)]));
+        // A role this release does not know, and a later field: left out.
+        let later: NodeRoles = serde_json::from_str(
+            r#"{"version":1,"roles":[],"removals":[{"role":"dpu","number":4,"forced":true},{"role":"compute","number":2,"forced":true,"since":"x"}]}"#,
+        )?;
+        assert_eq!(later, with(&[], vec![removal(2, true)]));
+        // Refused by `validate`: the node keeps what it has.
+        let bad = [
+            with(&[], vec![removal(0, true)]),
+            with(&[Role::Compute], vec![removal(2, true)]),
+            with(&[], vec![removal(2, true), removal(3, false)]),
+        ];
+        for b in bad {
+            assert_eq!(b.validate(), Err(InventoryError::BadNodeRoles), "{b:?}");
+        }
+        // Not of their form: refused when read.
+        for text in [
+            r#"{"version":1,"roles":[],"removals":[{"role":"compute"}]}"#,
+            r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":-1}]}"#,
+            r#"{"version":1,"roles":[],"removals":{"role":"compute","number":1}}"#,
+        ] {
+            assert!(serde_json::from_str::<NodeRoles>(text).is_err(), "{text}");
+        }
+        let many = serde_json::json!({
+            "version": 1,
+            "roles": [],
+            "removals": vec![serde_json::json!({"role": "dpu", "number": 1}); NodeRoles::MAX + 1],
+        })
+        .to_string();
+        assert!(serde_json::from_str::<NodeRoles>(&many).is_err());
+        Ok(())
+    }
+
+    /// RR-5 (#240): roles with removals, as a node of the previous release reads them: its
+    /// `NodeRoles` (version and roles; unknown fields ignored) takes the roles and skips the
+    /// removals.
+    #[test]
+    fn roles_with_removals_are_read_by_the_previous_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        /// `NodeRoles` as the previous release has it.
+        #[derive(Deserialize)]
+        struct Previous {
+            version: u32,
+            roles: Vec<String>,
+        }
+        let text = r#"{"version":1,"roles":["storage"],"removals":[{"role":"compute","number":3,"forced":true}]}"#;
+        let old: Previous = serde_json::from_str(text)?;
+        assert_eq!((old.version, old.roles), (1, vec!["storage".to_owned()]));
+        Ok(())
+    }
+
+    /// RR-5 (#240): roles written by the previous release (no removals, the same version) are
+    /// read by this one as roles with no removal, and written back the same.
+    #[test]
+    fn roles_of_the_previous_release_are_read_with_no_removal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let text = r#"{"version":1,"roles":["compute","storage"]}"#;
+        let roles: NodeRoles = serde_json::from_str(text)?;
+        assert!(roles.removals.is_empty());
+        assert_eq!(roles.compute_removal(), None);
+        assert_eq!(roles.validate(), Ok(()));
+        assert_eq!(serde_json::to_string(&roles)?, text);
+        Ok(())
+    }
+
+    /// RR-5 (#240): what a node reports of its compute side, on the wire: absent by default and
+    /// then not written; known answers, read and written as they are (only ever added to); the
+    /// state and unfinished tokens pinned; a later release's field skipped; and a status with it
+    /// read by a controller of the previous release, which skips the field.
+    #[test]
+    fn the_compute_report_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let without: NodeStatus = serde_json::from_str(r#"{"agent_version":"2026.1.0"}"#)?;
+        assert_eq!(without.compute, None);
+        assert!(!serde_json::to_string(&without)?.contains("compute"));
+        let report = |state, instances, removal, swept, unfinished: Option<&str>| ComputeReport {
+            state,
+            instances,
+            removal,
+            swept,
+            unfinished: unfinished.map(str::to_owned),
+        };
+        let known = [
+            (
+                r#"{"state":"active","instances":2}"#,
+                report(ComputeState::Active, Some(2), None, None, None),
+            ),
+            (
+                r#"{"state":"held","instances":2,"removal":3,"swept":3,"unfinished":"tables"}"#,
+                report(
+                    ComputeState::Held,
+                    Some(2),
+                    Some(3),
+                    Some(3),
+                    Some("tables"),
+                ),
+            ),
+            (
+                r#"{"state":"held","removal":3,"unfinished":"state"}"#,
+                report(ComputeState::Held, None, Some(3), None, Some("state")),
+            ),
+            (
+                r#"{"state":"off","instances":0,"removal":3,"unfinished":"units"}"#,
+                report(ComputeState::Off, Some(0), Some(3), None, Some("units")),
+            ),
+            (
+                r#"{"state":"off","instances":0,"removal":3,"swept":3}"#,
+                report(ComputeState::Off, Some(0), Some(3), Some(3), None),
+            ),
+        ];
+        for (text, r) in &known {
+            assert_eq!(serde_json::from_str::<ComputeReport>(text)?, *r, "{text}");
+            assert_eq!(serde_json::to_string(r)?, *text);
+            assert_eq!(r.validate(), Ok(()), "{text}");
+        }
+        assert_eq!(
+            [
+                COMPUTE_UNFINISHED_UNITS,
+                COMPUTE_UNFINISHED_STATE,
+                COMPUTE_UNFINISHED_TABLES
+            ],
+            ["units", "state", "tables"]
+        );
+        let later: ComputeReport =
+            serde_json::from_str(r#"{"state":"held","instances":1,"cleaning":true}"#)?;
+        assert_eq!(later, report(ComputeState::Held, Some(1), None, None, None));
+        assert!(serde_json::from_str::<ComputeReport>(r#"{"state":"draining"}"#).is_err());
+        assert!(serde_json::from_str::<ComputeReport>(r#"{"instances":1}"#).is_err());
+        let text =
+            r#"{"agent_version":"2026.1.0","compute":{"state":"held","instances":1,"removal":2}}"#;
+        let with: NodeStatus = serde_json::from_str(text)?;
+        assert_eq!(
+            with.compute,
+            Some(report(ComputeState::Held, Some(1), Some(2), None, None))
+        );
+        assert_eq!(with.validate(), Ok(()));
+        /// The status as the previous release reads it (unknown fields skipped).
+        #[derive(Deserialize)]
+        struct Previous {
+            #[serde(default)]
+            agent_version: Option<String>,
+        }
+        let old: Previous = serde_json::from_str(text)?;
+        assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
+        Ok(())
+    }
+
+    /// RR-5 (#240): the compute report is validated with the rest of the status, and a report
+    /// that fails refuses the whole status (`BadCompute`): numbers above 0 and `instances`
+    /// bounded; `swept` only with `removal` and equal to it; `active` without a removal; `off`
+    /// with no instance and nothing unfinished but its sweep's units; `unfinished` a lowercase
+    /// token (one added later passes).
+    #[test]
+    fn a_compute_report_passes_validate_or_is_refused() {
+        use ComputeState::{Active, Held, Off};
+        let report = |state, instances, removal, swept, unfinished: Option<&str>| ComputeReport {
+            state,
+            instances,
+            removal,
+            swept,
+            unfinished: unfinished.map(str::to_owned),
+        };
+        let status = |c: ComputeReport| NodeStatus {
+            compute: Some(c),
+            ..Default::default()
+        };
+        let good = [
+            report(Active, Some(0), None, None, None),
+            report(Active, None, None, None, Some("state")),
+            report(Active, Some(MAX_KEPT_INSTANCES), None, None, None),
+            report(Held, Some(3), Some(1), Some(1), Some("tables")),
+            report(Held, None, Some(7), None, Some("units")),
+            report(Held, Some(0), None, None, Some("a_later_one2")),
+            report(Off, Some(0), Some(4), Some(4), None),
+            report(Off, None, Some(4), None, Some("units")),
+            report(Off, Some(0), None, None, None),
+        ];
+        for r in good {
+            assert_eq!(status(r.clone()).validate(), Ok(()), "{r:?}");
+        }
+        let bad = [
+            report(Active, Some(MAX_KEPT_INSTANCES + 1), None, None, None),
+            report(Active, Some(1), Some(2), None, None),
+            report(Held, Some(1), Some(0), None, None),
+            report(Held, Some(1), None, Some(2), None),
+            report(Held, Some(1), Some(3), Some(2), None),
+            report(Held, Some(1), None, None, Some("")),
+            report(Held, Some(1), None, None, Some("Units")),
+            report(Held, Some(1), None, None, Some("units\u{1b}[2J")),
+            report(
+                Held,
+                Some(1),
+                None,
+                None,
+                Some(&"u".repeat(MAX_REASON_LEN + 1)),
+            ),
+            report(Off, Some(1), None, None, None),
+            report(Off, Some(0), None, None, Some("tables")),
+            report(Off, Some(0), Some(2), None, Some("state")),
+        ];
+        for r in bad {
+            assert_eq!(
+                status(r.clone()).validate(),
+                Err(InventoryError::BadCompute),
+                "{r:?}"
+            );
+        }
     }
 }

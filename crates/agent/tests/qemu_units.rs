@@ -699,3 +699,84 @@ async fn a_deleted_instance_s_state_is_removed_under_the_agent_s_bound() {
         assert!(state(u).exists(), "{u} removed");
     }
 }
+
+/// Set in the copy of [`the_forced_sweep_empties_the_vm_slice`] that sweeps under the agent's
+/// bound.
+const SWEEP: &str = "TORNGAT_TEST_SWEEP";
+
+/// Whether systemd has `unit` active.
+fn active(unit: &str) -> bool {
+    let out = Command::new("systemctl")
+        .args(["is-active", "--quiet", unit])
+        .status()
+        .unwrap();
+    out.success()
+}
+
+/// RR-5 (#240), lab: the forced sweep of a removal of `compute`, through systemd and under the
+/// agent's capability bound (no `CAP_KILL`): a running guest, a `torngat-vm-*` unit whose
+/// instance the node keeps no state of, and a process in the VM slice outside any such unit are
+/// all stopped, and the kernel then lists no process in the slice. The guests' step is given a
+/// few seconds here, not its 120 s (a guest without an operating system does not power off).
+///
+///   cargo test -p torngat-agent --test qemu_units --no-run
+///   sudo <binary> --ignored --exact the_forced_sweep_empties_the_vm_slice --test-threads=1
+#[tokio::test]
+#[ignore = "needs a node with KVM"]
+async fn the_forced_sweep_empties_the_vm_slice() {
+    use torngat_agent::sweep::Sweeper;
+    let sweep = qemu::SystemdSweep::default();
+    if std::env::var(SWEEP).is_ok() {
+        sweep.ask_guests(std::time::Duration::from_secs(5)).await;
+        sweep.stop_units().await.unwrap();
+        assert_eq!(
+            sweep.left().await.unwrap(),
+            0,
+            "processes left in the slice"
+        );
+        return;
+    }
+    let r = rt();
+    let a = inst("a");
+    r.start(&a, &[]).await.unwrap();
+    let ghost = unit(Uuid::now_v7());
+    let stray = "torngat-test-stray.service";
+    for u in [ghost.as_str(), stray] {
+        let ran = Command::new("systemd-run")
+            .args([
+                "--quiet",
+                "--collect",
+                "--unit",
+                u,
+                "--slice",
+                "torngat-vms.slice",
+            ])
+            .args(["--", "/bin/sleep", "600"])
+            .status()
+            .unwrap();
+        assert!(ran.success(), "{u}");
+    }
+    let all = [unit(a.metadata.uid), ghost.clone(), stray.to_owned()];
+    for u in &all {
+        assert!(active(u), "{u} runs");
+    }
+    assert!(sweep.left().await.unwrap() >= 3);
+    let bounded = Command::new("setpriv")
+        .args(["--bounding-set", AGENT_BOUND, "--inh-caps", "-all", "--"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "the_forced_sweep_empties_the_vm_slice",
+        ])
+        .env(SWEEP, "1")
+        .status()
+        .unwrap();
+    assert!(bounded.success(), "the sweep under the agent's bound");
+    for u in &all {
+        assert!(!active(u), "{u} still runs");
+    }
+    assert_eq!(sweep.left().await.unwrap(), 0);
+    // Its state stays (the sweep removes none); removed here, as a release would.
+    r.forget(&BTreeSet::new()).await;
+}

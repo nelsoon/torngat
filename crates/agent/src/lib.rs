@@ -31,6 +31,7 @@ pub mod router;
 pub mod runtime;
 pub mod stage;
 pub mod storage;
+pub mod sweep;
 pub mod sync;
 pub mod synced;
 #[cfg(feature = "tpm")]
@@ -54,6 +55,7 @@ use uuid::Uuid;
 pub use runtime::{Disk, FakeRuntime, Runtime};
 use storage::{Crypt, Drivers};
 pub use storage::{Disks, Storage};
+pub use sweep::{FakeSweeper, Sweeper};
 pub use synced::Synced;
 
 /// How often a session sends a heartbeat; the first one at a random point of the first period.
@@ -600,17 +602,31 @@ pub async fn run<R: Runtime, D: Drivers, C: Crypt>(
 /// [`Stopped::Roles`] once whether the node is to run its guest paths ([`roles::guests`]) is not
 /// whether `runtime` runs them.
 pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: net::Network>(
+    cfg: AgentConfig,
+    runtime: R,
+    drivers: D,
+    crypt: C,
+    tool: T,
+    network: N,
+    ready_file: Option<std::path::PathBuf>,
+) -> Stopped {
+    let kept = Kept::new("/".into(), ready_file);
+    run_kept(kept, cfg, runtime, drivers, crypt, tool, network).await
+}
+
+/// [`run_with`], keeping what lasts across its sessions in `kept`, a new one (tests: its sweeper,
+/// [`Kept::with_sweeper`]).
+pub async fn run_kept<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: net::Network>(
+    kept: Kept,
     mut cfg: AgentConfig,
     runtime: R,
     drivers: D,
     crypt: C,
     tool: T,
     mut network: N,
-    ready_file: Option<std::path::PathBuf>,
 ) -> Stopped {
     // Before anything else, so no early return leaves a marker of an earlier run: it says nothing
     // about this one.
-    let kept = Kept::new("/".into(), ready_file);
     kept.clear_ready();
     let setup = Connector::new(&cfg).and_then(|c| Ok((c, cluster_uid(&cfg.ca_pem)?)));
     let (mut connector, cluster) = match setup {
@@ -1266,7 +1282,8 @@ async fn keep_certificate_renewed(mut client: ControlClient<Channel>, cfg: Agent
 /// avoid repeating itself.
 type Reported = BTreeMap<Uuid, (String, u64, String)>;
 
-/// A task that ends with the session, however the session ends.
+/// A task that ends with what holds it (the session, or the agent's run), however that ends.
+#[derive(Debug)]
 struct Aborting(tokio::task::JoinHandle<()>);
 
 impl Drop for Aborting {
@@ -1313,6 +1330,9 @@ struct KeptState {
     controllers: std::sync::Mutex<Followed>,
     /// What the node keeps of its roles ([`roles`]).
     roles: std::sync::Mutex<KeptRoles>,
+    /// The forced sweeps of its guests, for a removal of `compute` ([`sweep`]): a task of this
+    /// run of the agent, whatever its sessions do.
+    sweeps: sweep::Sweeps,
 }
 
 /// What the node keeps of its roles across sessions.
@@ -1329,6 +1349,12 @@ struct KeptRoles {
     /// The last roles taken that could not be written (a full or read-only disk), until roles
     /// are written or match those on disk.
     unkept: Option<torngat_api::node::NodeRoles>,
+    /// What [`Kept::must_restart`] last found besides [`Self::guests`]: how many instances the
+    /// node keeps state of (`None`: it cannot tell), and whether the agent runs its guest paths.
+    found: Option<(Option<usize>, bool)>,
+    /// The instance network's tables could not be emptied for a restart that drops the guest
+    /// paths ([`left`]); cleared once no such restart waits.
+    tables: bool,
 }
 
 impl KeptRoles {
@@ -1389,7 +1415,25 @@ impl Kept {
         Self::new(host_root, Some(ready))
     }
 
+    /// Like [`Kept::default`], sweeping a node's guests with `sweeper` instead of systemd
+    /// ([`sweep`]; tests).
+    pub fn with_sweeper(sweeper: std::sync::Arc<dyn Sweeper>) -> Self {
+        Self::with("/".into(), None, sweeper)
+    }
+
     fn new(host_root: std::path::PathBuf, ready: Option<std::path::PathBuf>) -> Self {
+        Self::with(
+            host_root,
+            ready,
+            std::sync::Arc::new(qemu::SystemdSweep::default()),
+        )
+    }
+
+    fn with(
+        host_root: std::path::PathBuf,
+        ready: Option<std::path::PathBuf>,
+        sweeper: std::sync::Arc<dyn Sweeper>,
+    ) -> Self {
         Self(std::sync::Arc::new(KeptState {
             disks: Default::default(),
             host: Default::default(),
@@ -1401,6 +1445,7 @@ impl Kept {
             synced: Default::default(),
             controllers: Default::default(),
             roles: Default::default(),
+            sweeps: sweep::Sweeps::new(sweeper),
         }))
     }
 
@@ -1418,8 +1463,16 @@ impl Kept {
     /// the next message, and meanwhile kept aside: without `compute` they hold the node's starts
     /// ([`KeptRoles::holds`]), and they never decide its guest paths. `None` (none sent) keeps the
     /// roles it has; with
-    /// none kept either, the controller is of an earlier release (warned once).
+    /// none kept either, the controller is of an earlier release (warned once). Roles kept that
+    /// carry a removal of `compute` forced, after roles that did not, begin a sweep of the
+    /// node's guests ([`sweep`]), which runs beside the session: this never waits for it.
     fn take_roles(&self, follow: &controllers::Follow, json: Option<&[u8]>) {
+        self.take(follow, json);
+        self.roles_kept();
+    }
+
+    /// [`Self::take_roles`], but for what follows the roles kept.
+    fn take(&self, follow: &controllers::Follow, json: Option<&[u8]>) {
         let mut kept = self.roles();
         let Some(json) = json else {
             if kept.on_disk.roles().is_none() && !kept.none_sent {
@@ -1472,6 +1525,13 @@ impl Kept {
             }
         }
         let restart = now.run() != runtime.guests();
+        let found = Some((instances.as_ref().ok().copied(), runtime.guests()));
+        // No restart waits: no table waits to be emptied for one.
+        let tables = kept.tables && restart;
+        if changed || kept.found != found || kept.tables != tables {
+            (kept.found, kept.tables) = (found, tables);
+            self.0.sweeps.note_changed();
+        }
         // Once per change: asked again at each pass while the restart waits (`left`).
         if restart && changed {
             tracing::warn!(
@@ -1483,9 +1543,83 @@ impl Kept {
         restart
     }
 
-    /// Reads the roles kept in `dir`, as the agent starts.
+    /// Reads the roles kept in `dir`, as the agent starts: roles that carry a removal of
+    /// `compute` forced begin a sweep of the node's guests before anything is reported of it.
     fn load_roles(&self, dir: &std::path::Path) {
         self.roles().on_disk = roles::load(dir);
+        self.roles_kept();
+    }
+
+    /// What follows the roles kept: the sweeps follow the removal of `compute` they carry forced
+    /// ([`sweep`]), and the node's compute report is sent again if it changed.
+    fn roles_kept(&self) {
+        let forced = self
+            .roles()
+            .on_disk
+            .roles()
+            .and_then(torngat_api::node::NodeRoles::compute_forced);
+        self.0.sweeps.note(forced);
+        self.0.sweeps.note_changed();
+    }
+
+    /// What the node reports of its compute side (`status.compute`): `None` until
+    /// [`Self::must_restart`] first decided whether it runs its guest paths (and on an agent that
+    /// keeps no roles). Its state from that decision; the removal of `compute` in the roles kept
+    /// on disk; its sweeps ([`sweep`]); and what is unfinished, the first of: a sweep that left
+    /// processes in the VM slice (`units`), instances it cannot count (`state`), tables it cannot
+    /// empty (`tables`). Checked as the controller checks it: one that fails is logged and not
+    /// sent, so it never refuses the rest of the status.
+    fn compute_report(&self) -> Option<torngat_api::node::ComputeReport> {
+        use torngat_api::node::{self as n, ComputeState};
+        let (state, instances, removal, tables) = {
+            let kept = self.roles();
+            let (instances, runs) = kept.found?;
+            let state = match kept.guests? {
+                roles::Guests::Compute => ComputeState::Active,
+                _ if runs || instances != Some(0) => ComputeState::Held,
+                _ => ComputeState::Off,
+            };
+            let removal = kept
+                .on_disk
+                .roles()
+                .and_then(n::NodeRoles::compute_removal)
+                .map(|r| r.number);
+            (state, instances, removal, kept.tables)
+        };
+        let (swept, units) = self.0.sweeps.report();
+        let unfinished = if units {
+            Some(n::COMPUTE_UNFINISHED_UNITS)
+        } else if instances.is_none() {
+            Some(n::COMPUTE_UNFINISHED_STATE)
+        } else if tables {
+            Some(n::COMPUTE_UNFINISHED_TABLES)
+        } else {
+            None
+        };
+        let report = n::ComputeReport {
+            state,
+            instances: instances.and_then(|i| u64::try_from(i).ok()),
+            removal,
+            swept,
+            unfinished: unfinished.map(str::to_owned),
+        };
+        match report.validate() {
+            Ok(()) => Some(report),
+            Err(e) => {
+                tracing::error!(error = %e, ?report, "the compute report is not sent");
+                None
+            }
+        }
+    }
+
+    /// Notes whether the instance network's tables could be emptied for a restart ([`left`]).
+    fn tables_left(&self, emptied: bool) {
+        let mut kept = self.roles();
+        if kept.tables == emptied {
+            kept.tables = !emptied;
+            drop(kept);
+            self.0.sweeps.note_changed();
+        }
     }
 
     /// The node starts no instance ([`KeptRoles::holds`]): chiefly while its guest paths run only
@@ -1737,8 +1871,8 @@ async fn report(
 }
 
 /// Keeps the controller's copy of the node's status current, from what the session registered
-/// (`last`): the host status at once and every [`HOST_EVERY`], and as soon as the membership
-/// changes; the inventory at once (the session registers without asking the disks, which can take
+/// (`last`): the host status at once and every [`HOST_EVERY`], and as soon as the membership or
+/// the compute report changes; the inventory at once (the session registers without asking the disks, which can take
 /// a while), then every [`INVENTORY_EVERY`]. Only a status that changed is sent.
 async fn refresh_inventory(
     mut client: ControlClient<Channel>,
@@ -1760,11 +1894,13 @@ async fn refresh_inventory(
         let runs = inventory::runs_controller();
         let refusal = inventory::controller_refusal().map(str::to_owned);
         let membership = inventory::membership();
+        let compute = kept.compute_report();
         if host != last.host
             || keys != last.controller_keys
             || runs != last.runs_controller
             || refusal != last.controller_refusal
             || membership != last.membership
+            || compute != last.compute
         {
             let now = torngat_api::node::NodeStatus {
                 host: host.clone(),
@@ -1772,6 +1908,7 @@ async fn refresh_inventory(
                 runs_controller: runs,
                 controller_refusal: refusal,
                 membership,
+                compute: compute.clone(),
                 ..last.clone()
             };
             report(&mut client, &mut last, now, &kept, speaks).await;
@@ -1784,15 +1921,18 @@ async fn refresh_inventory(
             // A renewed certificate is reported within one look.
             now.held_certificate_expire_time = held_expiry(&cfg);
             now.host = host;
+            now.compute = compute;
             report(&mut client, &mut last, now, &kept, speaks).await;
         }
         kept.0
             .looks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // The membership is sent at once when it changes (`inventory::set_membership`).
+        // The membership is sent at once when it changes (`inventory::set_membership`), and so
+        // is the compute report (`Kept::compute_report`).
         tokio::select! {
             () = tokio::time::sleep(HOST_EVERY) => {}
             () = inventory::changed() => {}
+            () = kept.0.sweeps.changed() => {}
         }
     }
 }
@@ -1984,6 +2124,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let mut status = inventory::collect(env!("CARGO_PKG_VERSION"));
         status.inventory.devices = kept.disks();
         status.held_certificate_expire_time = held_expiry(cfg);
+        status.compute = kept.compute_report();
         // The host status last reported, as the disks: a reconnect (a controller restarted) sends
         // what the controller had, and the refresh sends only what changed since. The very first
         // session reads it, for a few seconds at most, and otherwise registers without it once.
@@ -2091,6 +2232,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         fence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // What the controller wants here: instances, and storage (`None` while left alone).
         let mut instances: Vec<Instance> = vec![];
+        // `instances` are those of a complete comparison (none yet, or none since a new stream).
+        let mut known = false;
         let mut assigned: Option<storage::Assigned> = None;
         // The node's networks; `None` until told, or while the controller cannot read them.
         let mut networks: Option<torngat_api::network::NodeNetworks> = None;
@@ -2123,7 +2266,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     let (s, v) =
                         take_stream(connector, kept, &mut client, synced, to, &elsewhere).await?;
                     (stream, voter) = (Some(s), v);
-                    (instances, assigned, networks, waiting) = (Vec::new(), None, None, false);
+                    (instances, assigned, networks, waiting, known) =
+                        (Vec::new(), None, None, false, false);
                 }
                 let mut changed = false;
                 let compare_by = Voter::compare_by(&voter);
@@ -2198,7 +2342,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             // `leaving` follows the latest decision: one that no longer drops
                             // the guest paths (`compute` given back) releases its hold.
                             leaving = kept.must_restart(runtime);
-                            if leaving && left(network).await {
+                            if leaving && left(network, kept).await {
                                 roles_changed = true;
                                 return Ok(());
                             }
@@ -2213,7 +2357,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             .iter()
                             .map(|b| serde_json::from_slice::<Instance>(b))
                             .collect::<Result<Vec<_>, _>>()?;
-                        changed = true;
+                        (changed, known) = (true, true);
                         assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
                         });
@@ -2240,6 +2384,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     }
                     _ = retry.tick(), if assigned.is_some() || waiting => {}
                     () = step_done.notified() => {}
+                    // A forced sweep ended ([`sweep`]): the instances are looked at again, if the
+                    // node knows which are assigned to it.
+                    () = kept.0.sweeps.ended() => changed = known,
                     // The voter's comparison is late: given up at the loop's top.
                     () = tokio::time::sleep_until(compare_by.unwrap_or_else(tokio::time::Instant::now)),
                         if compare_by.is_some() => continue,
@@ -2299,7 +2446,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     network.apply(&instances, n, &guests).await;
                 }
                 if restart {
-                    if left(network).await {
+                    if left(network, kept).await {
                         roles_changed = true;
                         return Ok(());
                     }
@@ -2336,9 +2483,10 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
 /// Whether the session may end for a restart that changes the node's guest paths: the tables of
 /// its datapath are emptied first ([`net::Network::clear`]; nothing to empty when it gains them),
 /// so that no instance's data stays once it stops running them. A failure is logged and the
-/// restart waits for a later pass; the node starts nothing meanwhile.
-async fn left<N: net::Network>(network: &mut N) -> bool {
-    match network.clear().await {
+/// restart waits for a later pass; the node starts nothing meanwhile, and reports the tables
+/// unfinished (`status.compute.unfinished`) until they are emptied or no restart waits.
+async fn left<N: net::Network>(network: &mut N, kept: &Kept) -> bool {
+    let emptied = match network.clear().await {
         Ok(()) => true,
         Err(e) => {
             tracing::error!(error = %e,
@@ -2346,7 +2494,9 @@ async fn left<N: net::Network>(network: &mut N) -> bool {
                  and tries again");
             false
         }
-    }
+    };
+    kept.tables_left(emptied);
+    emptied
 }
 
 /// Answers the controller's requests, one at a time, until the stream ends (which ends the
@@ -3070,6 +3220,225 @@ mod tests {
         kept.take_roles(&f, Some(COMPUTE));
         assert!(!kept.must_restart(&runtime));
         assert!(!kept.holds_starts(), "`compute` given back");
+    }
+
+    /// Roles that carry the removal of `compute` number 3, its force started.
+    const FORCED: &[u8] =
+        br#"{"version":1,"roles":[],"removals":[{"role":"compute","number":3,"forced":true}]}"#;
+    /// The same removal, its force not started (or withdrawn).
+    const UNFORCED: &[u8] =
+        br#"{"version":1,"roles":[],"removals":[{"role":"compute","number":3,"forced":false}]}"#;
+
+    /// What the agent keeps, sweeping with `fake`.
+    fn sweeping(fake: &FakeSweeper) -> Kept {
+        Kept::with_sweeper(std::sync::Arc::new(fake.clone()))
+    }
+
+    /// Waits until a sweep of `kept` ends (at most 10 minutes of the test's clock).
+    async fn sweep_ends(kept: &Kept) {
+        tokio::time::timeout(Duration::from_secs(600), kept.0.sweeps.ended())
+            .await
+            .unwrap();
+    }
+
+    /// What `kept` reports of its compute side: (state, instances, removal, swept, unfinished).
+    fn compute_of(
+        kept: &Kept,
+    ) -> (
+        torngat_api::node::ComputeState,
+        Option<u64>,
+        Option<u64>,
+        Option<u64>,
+        Option<String>,
+    ) {
+        let r = kept.compute_report().unwrap();
+        (r.state, r.instances, r.removal, r.swept, r.unfinished)
+    }
+
+    /// RR-5 (#240): the sweep stops the VMs systemd lists, not those of the node's own list of
+    /// instance state: a unit whose instance the node keeps no state of is stopped too, and the
+    /// removal is reported swept once the slice is empty.
+    #[tokio::test(start_paused = true)]
+    async fn the_sweep_stops_a_vm_its_state_list_does_not_have() {
+        use torngat_api::node::ComputeState::Held;
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let runtime = Some(FakeRuntime::default());
+        let inst = started(runtime.as_ref().unwrap()).await;
+        let other = Uuid::now_v7();
+        assert!(!runtime.as_ref().unwrap().keeps_state(other));
+        let units = [qemu::unit(inst.metadata.uid), qemu::unit(other)];
+        let fake = FakeSweeper::with_units(units.iter().map(String::as_str));
+        let kept = sweeping(&fake);
+        kept.take_roles(&f, Some(FORCED));
+        assert!(
+            !kept.must_restart(&runtime),
+            "an instance: guest paths kept"
+        );
+        sweep_ends(&kept).await;
+        assert!(fake.units().is_empty(), "both stopped: {:?}", fake.units());
+        assert_eq!(
+            compute_of(&kept),
+            (Held, Some(1), Some(3), Some(3), None),
+            "its state stays: only the controller releases it"
+        );
+        assert!(runtime.as_ref().unwrap().keeps_state(inst.metadata.uid));
+    }
+
+    /// RR-5 (#240, owner's decision Q233 b): every guest is asked first and given 120 s (a pinned
+    /// constant), then the units and the slice are stopped, then the slice is read.
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_stop_gives_each_guest_120_s_then_stops_the_units() {
+        use sweep::FakeStep::{Ask, Left, Stop};
+        assert_eq!(sweep::FORCED_STOP_GRACE, Duration::from_secs(120));
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeSweeper::with_units(["torngat-vm-a.service", "torngat-vm-b.service"]);
+        let kept = sweeping(&fake);
+        kept.take_roles(&follow(dir.path()), Some(FORCED));
+        sweep_ends(&kept).await;
+        assert_eq!(fake.steps(), [Ask(Duration::from_secs(120)), Stop, Left]);
+    }
+
+    /// RR-5 (#240): taking roles that carry a removal forced begins the sweep and returns at once:
+    /// the session's loop goes on (other roles are taken) while the guests' 120 s run.
+    #[tokio::test(start_paused = true)]
+    async fn roles_that_begin_a_sweep_do_not_wait_for_it() {
+        use sweep::FakeStep::Ask;
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let fake = FakeSweeper::with_units(["torngat-vm-a.service"]);
+        fake.hold();
+        let kept = sweeping(&fake);
+        kept.take_roles(&f, Some(FORCED));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(fake.steps(), [Ask(sweep::FORCED_STOP_GRACE)], "it runs");
+        kept.take_roles(&f, Some(NONE));
+        assert_eq!(roles::read(dir.path()), roles::take(NONE).ok());
+        assert_eq!(fake.steps().len(), 1, "still in its guests' step");
+        fake.release();
+        sweep_ends(&kept).await;
+        assert!(
+            fake.units().is_empty(),
+            "a sweep that began runs to its end"
+        );
+    }
+
+    /// RR-5 (#240): `swept` only once the kernel lists no process in the slice; before that
+    /// `unfinished: units`, and the sweep is tried again (after `STORAGE_RETRY`).
+    #[tokio::test(start_paused = true)]
+    async fn swept_is_reported_only_when_the_slice_is_empty() {
+        use torngat_api::node::ComputeState::Off;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeSweeper::with_units(["torngat-vm-a.service"]);
+        fake.leaving([2]);
+        let kept = sweeping(&fake);
+        kept.take_roles(&follow(dir.path()), Some(FORCED));
+        assert!(!kept.must_restart(&None::<FakeRuntime>));
+        sweep_ends(&kept).await;
+        assert_eq!(
+            compute_of(&kept),
+            (Off, Some(0), Some(3), None, Some("units".into()))
+        );
+        let before = tokio::time::Instant::now();
+        sweep_ends(&kept).await;
+        assert!(before.elapsed() >= STORAGE_RETRY, "tried again later");
+        assert_eq!(fake.sweeps(), 2);
+        assert_eq!(compute_of(&kept), (Off, Some(0), Some(3), Some(3), None));
+    }
+
+    /// RR-5 (#240): a node that runs no guest path (no instance of its own as far as it knows)
+    /// still sweeps through systemd when told a removal forced, then reports it swept.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_without_guest_paths_still_sweeps() {
+        use torngat_api::node::ComputeState::Off;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeSweeper::with_units(["torngat-vm-a.service"]);
+        let kept = sweeping(&fake);
+        let none = None::<FakeRuntime>;
+        kept.take_roles(&follow(dir.path()), Some(FORCED));
+        assert!(!kept.must_restart(&none), "no guest path, none to run");
+        sweep_ends(&kept).await;
+        assert!(fake.units().is_empty());
+        assert_eq!(compute_of(&kept), (Off, Some(0), Some(3), Some(3), None));
+    }
+
+    /// RR-5 (#240): the node sweeps each time it is newly told a removal forced (after roles that
+    /// did not carry it forced), and again when the agent starts with such roles kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_told_forced_again_sweeps_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let fake = FakeSweeper::default();
+        let kept = sweeping(&fake);
+        kept.take_roles(&f, Some(FORCED));
+        sweep_ends(&kept).await;
+        assert_eq!(fake.sweeps(), 1);
+        // The same roles in another form: not newly told.
+        let spaced =
+            br#"{"version":1,"roles":[ ],"removals":[{"role":"compute","number":3,"forced":true}]}"#;
+        kept.take_roles(&f, Some(spaced));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(fake.sweeps(), 1);
+        kept.take_roles(&f, Some(UNFORCED));
+        kept.take_roles(&f, Some(FORCED));
+        sweep_ends(&kept).await;
+        assert_eq!(fake.sweeps(), 2, "newly told: swept again");
+        // The agent started again, with the roles kept: it sweeps before it reports.
+        let again = sweeping(&fake);
+        again.load_roles(dir.path());
+        sweep_ends(&again).await;
+        assert_eq!(fake.sweeps(), 3);
+    }
+
+    /// RR-5 (#240): `swept` is reported only while the roles kept carry that removal forced, and
+    /// only from a sweep begun since the node was last newly told it.
+    #[tokio::test(start_paused = true)]
+    async fn swept_is_not_reported_for_a_removal_not_forced() {
+        use torngat_api::node::ComputeState::Off;
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let fake = FakeSweeper::default();
+        let kept = sweeping(&fake);
+        assert!(!kept.must_restart(&None::<FakeRuntime>));
+        kept.take_roles(&f, Some(FORCED));
+        sweep_ends(&kept).await;
+        assert_eq!(compute_of(&kept).3, Some(3));
+        // No longer forced: the removal is reported, not swept.
+        kept.take_roles(&f, Some(UNFORCED));
+        assert_eq!(compute_of(&kept), (Off, Some(0), Some(3), None, None));
+        // Forced again: not swept until the new sweep ends.
+        fake.hold();
+        kept.take_roles(&f, Some(FORCED));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(compute_of(&kept).3, None, "an earlier sweep does not count");
+        // Unforced while that sweep runs: it ends, and reports nothing swept.
+        kept.take_roles(&f, Some(UNFORCED));
+        fake.release();
+        sweep_ends(&kept).await;
+        assert_eq!(compute_of(&kept), (Off, Some(0), Some(3), None, None));
+    }
+
+    /// RR-5 (#240): roles that carry a removal of `compute` not forced, or `compute` itself,
+    /// begin no sweep; the removal is reported.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_swept_for_a_removal_that_is_not_forced() {
+        use torngat_api::node::ComputeState::{Active, Off};
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let fake = FakeSweeper::with_units(["torngat-vm-a.service"]);
+        let kept = sweeping(&fake);
+        kept.take_roles(&f, Some(UNFORCED));
+        assert!(!kept.must_restart(&None::<FakeRuntime>));
+        tokio::time::sleep(sweep::FORCED_STOP_GRACE * 2).await;
+        assert!(fake.steps().is_empty(), "{:?}", fake.steps());
+        assert_eq!(compute_of(&kept), (Off, Some(0), Some(3), None, None));
+        let runtime = Some(FakeRuntime::default());
+        kept.take_roles(&f, Some(COMPUTE));
+        assert!(!kept.must_restart(&runtime));
+        tokio::time::sleep(sweep::FORCED_STOP_GRACE * 2).await;
+        assert!(fake.steps().is_empty());
+        assert_eq!(compute_of(&kept), (Active, Some(0), None, None, None));
+        assert_eq!(fake.units(), ["torngat-vm-a.service"]);
     }
 
     /// A restart is asked for again until the agent runs what its roles say: it is decided from

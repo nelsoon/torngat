@@ -17,6 +17,9 @@
 //!   imports, its identity, its connection and its membership) runs whatever the roles.
 //! - **A change** of whether it runs them (new roles kept, or its last instance gone) ends the
 //!   agent ([`crate::Stopped::Roles`]); the daemon starts it again, which decides again.
+//! - **Removals** (`NodeRoles::removals`, kept in the same file): roles kept that carry a removal
+//!   of `compute` whose force has started begin a sweep of the node's guests ([`crate::sweep`]),
+//!   whatever its guest paths; nothing else of the agent follows a removal.
 
 use std::path::Path;
 
@@ -170,6 +173,41 @@ mod tests {
             Some(NodeRoles::new([Role::Controller].into()))
         );
         assert!(!compute(dir.path()));
+    }
+
+    /// RR-5 (#240): the file with the removals the node is told of (`NodeRoles` version 1 with
+    /// `removals`): a known answer, only ever added to. Written and read back the same; it gives
+    /// no `compute`, and the removal forced is what the node sweeps for. A file of the previous
+    /// release (no removals) still reads, with none.
+    #[test]
+    fn the_roles_file_with_removals_known_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = r#"{"version":1,"roles":["storage"],"removals":[{"role":"compute","number":3,"forced":true}]}"#;
+        let roles = take(text.as_bytes()).unwrap();
+        write(dir.path(), &roles).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(ROLES_FILE)).unwrap(),
+            text
+        );
+        let back = read(dir.path()).unwrap();
+        assert_eq!(back, roles);
+        assert!(!back.compute());
+        assert_eq!(back.compute_forced(), Some(3));
+        std::fs::write(
+            dir.path().join(ROLES_FILE),
+            r#"{"version":1,"roles":["storage"]}"#,
+        )
+        .unwrap();
+        let previous = read(dir.path()).unwrap();
+        assert!(previous.removals.is_empty());
+        assert_eq!(previous.compute_forced(), None);
+        // A file whose removals fail their checks is not used (no `compute`, nothing swept).
+        std::fs::write(
+            dir.path().join(ROLES_FILE),
+            r#"{"version":1,"roles":["compute"],"removals":[{"role":"compute","number":3,"forced":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(load(dir.path()), OnDisk::Unusable);
     }
 
     /// No guest path without `compute` and without an instance; with either, the guest paths.

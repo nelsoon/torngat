@@ -1278,6 +1278,148 @@ impl QemuRuntime {
     }
 }
 
+/// Where the kernel's control groups are (cgroup v2).
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// The most control groups read under the VM slice: more is an error (the slice is not read
+/// whole, so it is not taken for empty).
+const MAX_CGROUPS: usize = 100_000;
+
+/// The longest the stop of the VM units, or of the slice, may take before the sweep reads the
+/// slice anyway (systemd kills a unit [`KILL_AFTER`] after its stop began).
+const UNITS_STOP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The forced sweep's steps on the node ([`crate::sweep`]), through systemd: the agent has no
+/// `CAP_KILL` and does not see the guests' processes. Every running guest, as systemd lists the
+/// units, is asked to shut down (as at the node's shutdown: [`QemuRuntime::stop_all`]); then every
+/// `torngat-vm-*` unit is stopped, then [`SLICE`]; then the processes left in the slice are read
+/// from the kernel (`cgroup.procs` of the slice's control group and every one below it).
+#[derive(Debug, Clone)]
+pub struct SystemdSweep {
+    /// `systemctl`, and arguments before its own (tests).
+    systemctl: Vec<String>,
+    /// The root of the control groups: it must be cgroup v2 (`cgroup.controllers`).
+    root: std::path::PathBuf,
+}
+
+impl Default for SystemdSweep {
+    fn default() -> Self {
+        Self::at(&[SYSTEMCTL], Path::new(CGROUP_ROOT))
+    }
+}
+
+impl SystemdSweep {
+    /// With `systemctl` (a program and arguments before its own) and the control groups under
+    /// `root` (tests).
+    pub fn at(systemctl: &[&str], root: &Path) -> Self {
+        Self {
+            systemctl: systemctl.iter().map(|s| (*s).to_owned()).collect(),
+            root: root.to_path_buf(),
+        }
+    }
+
+    /// `systemctl stop <unit>`, bounded by [`UNITS_STOP_TIMEOUT`].
+    async fn stop(&self, unit: &str) -> Result<(), String> {
+        let (program, before) = self.systemctl.split_first().ok_or("no systemctl to run")?;
+        let mut args: Vec<&str> = before.iter().map(String::as_str).collect();
+        args.extend(["stop", unit]);
+        tokio::time::timeout(UNITS_STOP_TIMEOUT, output(program, &args))
+            .await
+            .map_err(|_| format!("the stop of {unit} did not end in time"))?
+            .map(|_| ())
+    }
+}
+
+impl crate::sweep::Sweeper for SystemdSweep {
+    fn ask_guests(&self, grace: Duration) -> crate::sweep::Step<'_, ()> {
+        Box::pin(async move {
+            let rt = QemuRuntime::new(QemuConfig {
+                stop_timeout: grace,
+                ..Default::default()
+            });
+            for (instance, e) in rt.stop_all().await {
+                tracing::warn!(%instance, reason = %e, "a guest did not shut down: its unit is stopped");
+            }
+        })
+    }
+
+    fn stop_units(&self) -> crate::sweep::Step<'_, Result<(), String>> {
+        Box::pin(async move {
+            // Every unit of the pattern systemd has loaded, whatever the node's own state says:
+            // the instances' units, their sockets, and their helper units.
+            let units = self.stop(&format!("{UNIT_PREFIX}*")).await;
+            // Then the slice, with whatever else runs in it.
+            let slice = self.stop(SLICE).await;
+            units.and(slice)
+        })
+    }
+
+    fn left(&self) -> crate::sweep::Step<'_, std::io::Result<usize>> {
+        Box::pin(async move {
+            let (root, slice) = (self.root.clone(), self.root.join(slice_cgroup(SLICE)));
+            tokio::task::spawn_blocking(move || processes_in(&root, &slice))
+                .await
+                .map_err(std::io::Error::other)?
+        })
+    }
+}
+
+/// The control group of systemd slice `slice`, under the root: each `-` of its name is a level
+/// (`a-b.slice` is in `a.slice`).
+fn slice_cgroup(slice: &str) -> std::path::PathBuf {
+    let stem = slice.strip_suffix(".slice").unwrap_or(slice);
+    let mut path: std::path::PathBuf = stem
+        .match_indices('-')
+        .map(|(i, _)| format!("{}.slice", &stem[..i]))
+        .collect();
+    path.push(slice);
+    path
+}
+
+/// How many processes are in control group `cgroup` and every one below it, from their
+/// `cgroup.procs`, under the cgroup v2 hierarchy at `root`. A group that is gone holds none (the
+/// kernel does not remove one that holds a process); `root` that is not a cgroup v2 hierarchy, a
+/// file that cannot be read, or more than [`MAX_CGROUPS`] groups is an error.
+pub(crate) fn processes_in(root: &Path, cgroup: &Path) -> std::io::Result<usize> {
+    if !root.join("cgroup.controllers").try_exists()? {
+        return Err(std::io::Error::other(format!(
+            "{} is not a cgroup v2 hierarchy",
+            root.display()
+        )));
+    }
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let (mut groups, mut found) = (vec![cgroup.to_path_buf()], 0);
+    let mut seen = 0;
+    while let Some(group) = groups.pop() {
+        seen += 1;
+        if seen > MAX_CGROUPS {
+            return Err(std::io::Error::other(
+                "too many control groups in the VM slice",
+            ));
+        }
+        match std::fs::read_to_string(group.join("cgroup.procs")) {
+            Ok(procs) => found += procs.lines().filter(|l| !l.trim().is_empty()).count(),
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e),
+        }
+        let entries = match std::fs::read_dir(&group) {
+            Ok(entries) => entries,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        for e in entries {
+            let e = e?;
+            match e.file_type() {
+                Ok(t) if t.is_dir() => groups.push(e.path()),
+                Ok(_) => {}
+                Err(e) if gone(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(found)
+}
+
 impl Runtime for QemuRuntime {
     fn kind(&self) -> Option<RuntimeKind> {
         Some(RuntimeKind::Qemu)
@@ -1579,6 +1721,80 @@ fn parse_units(out: &str) -> Vec<Uuid> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// RR-5 (#240): the sweep stops the VM units by systemd's pattern, then the slice, without
+    /// looking at the node's own list of instance state (here: none at all), through `systemctl`
+    /// (a script that records what it is asked).
+    #[tokio::test]
+    async fn the_sweep_stops_every_vm_unit_then_the_slice_through_systemd() {
+        use crate::sweep::Sweeper;
+        let t = tempfile::tempdir().unwrap();
+        let (script, log) = (t.path().join("systemctl"), t.path().join("asked"));
+        std::fs::write(&script, format!("echo \"$*\" >>{}\n", log.display())).unwrap();
+        let sweep = SystemdSweep::at(&["/bin/sh", script.to_str().unwrap()], t.path());
+        sweep.stop_units().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "stop torngat-vm-*\nstop torngat-vms.slice\n"
+        );
+        // A stop that fails is said, and the slice is stopped all the same.
+        std::fs::write(
+            &script,
+            format!("echo \"$*\" >>{}\nexit 1\n", log.display()),
+        )
+        .unwrap();
+        std::fs::remove_file(&log).unwrap();
+        assert!(sweep.stop_units().await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "stop torngat-vm-*\nstop torngat-vms.slice\n"
+        );
+    }
+
+    /// RR-5 (#240): the VM slice's control group, by systemd's naming (each `-` a level).
+    #[test]
+    fn the_vm_slice_is_under_its_parent_slice() {
+        assert_eq!(
+            slice_cgroup(SLICE),
+            Path::new("torngat.slice/torngat-vms.slice")
+        );
+        assert_eq!(
+            slice_cgroup("a-b-c.slice"),
+            Path::new("a.slice/a-b.slice/a-b-c.slice")
+        );
+        assert_eq!(slice_cgroup("system.slice"), Path::new("system.slice"));
+    }
+
+    /// RR-5 (#240): the processes of the slice are those of its group and of every group below
+    /// it; a group that is gone holds none; a root that is not cgroup v2, or a group that cannot
+    /// be read, is an error (never "empty").
+    #[test]
+    fn the_processes_left_in_the_slice_are_read_from_every_group_below_it() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let slice = root.join(slice_cgroup(SLICE));
+        let group = |rel: &str, procs: &str| {
+            let d = slice.join(rel);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("cgroup.procs"), procs).unwrap();
+        };
+        // Not a cgroup v2 hierarchy: an error, even with nothing there.
+        assert!(processes_in(root, &slice).is_err());
+        std::fs::write(root.join("cgroup.controllers"), "cpu memory\n").unwrap();
+        assert_eq!(processes_in(root, &slice).unwrap(), 0, "gone: none");
+        group("", "");
+        group("torngat-vm-a.service", "101\n102\n");
+        group("torngat-vm-a.service/inner", "103\n");
+        group("run-x.scope", "");
+        assert_eq!(processes_in(root, &slice).unwrap(), 3);
+        group("torngat-vm-a.service", "");
+        group("torngat-vm-a.service/inner", "");
+        assert_eq!(processes_in(root, &slice).unwrap(), 0);
+        // A group whose list cannot be read.
+        std::fs::remove_file(slice.join("run-x.scope/cgroup.procs")).unwrap();
+        std::fs::create_dir(slice.join("run-x.scope/cgroup.procs")).unwrap();
+        assert!(processes_in(root, &slice).is_err());
+    }
 
     #[test]
     fn state_of_instances_no_longer_here_goes() {

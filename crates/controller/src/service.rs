@@ -155,6 +155,8 @@ struct Report {
     controller_refusal: Option<String>,
     #[serde(default)]
     membership: Option<torngat_api::node::MembershipReport>,
+    #[serde(default)]
+    compute: Option<torngat_api::node::ComputeReport>,
     // decides-nothing: begin
     #[serde(default)]
     host: Option<Box<serde_json::value::RawValue>>,
@@ -196,6 +198,10 @@ impl Report {
             // Untrusted, validated with the rest: stored in the caller's own node record and read
             // from there only, by the leader's removal pass and the member gate (role removal).
             membership: self.membership,
+            // Untrusted, validated with the rest (#240 RR-5): stored in the caller's own node
+            // record. Nothing in this release decides from it; the removal of `compute` reads it
+            // there (RR-6).
+            compute: self.compute,
             // Server-set: computed at each read by the API, never stored.
             role_removals: Vec::new(),
             // decides-nothing: begin
@@ -1382,6 +1388,38 @@ mod tests {
         }
         let s = store_err(StoreError::Raft("raft stopped".into()));
         assert_eq!(s.code(), tonic::Code::Internal);
+    }
+
+    /// RR-5 (#240): the most instances a node may report it keeps is what one kind of the sync
+    /// holds (the API crate cannot name the protocol's constant).
+    #[test]
+    fn the_kept_instances_bound_is_the_syncs() {
+        assert_eq!(
+            usize::try_from(torngat_api::node::MAX_KEPT_INSTANCES).unwrap(),
+            torngat_proto::sync::MAX_OBJECTS_PER_KIND
+        );
+    }
+
+    /// RR-5 (#240): a node's compute report is decoded from its registration and kept with the
+    /// rest of its status as sent (untrusted: `register` validates it with the rest).
+    #[test]
+    fn a_compute_report_is_kept_from_the_registration() {
+        let json = br#"{"agent_version":"2026.1.0","compute":{"state":"held","instances":2,"removal":3,"swept":3}}"#;
+        let (status, _) = serde_json::from_slice::<Report>(json)
+            .unwrap()
+            .split(OffsetDateTime::now_utc());
+        let want = torngat_api::node::ComputeReport {
+            state: torngat_api::node::ComputeState::Held,
+            instances: Some(2),
+            removal: Some(3),
+            swept: Some(3),
+            unfinished: None,
+        };
+        assert_eq!(status.compute, Some(want));
+        let (none, _) = serde_json::from_slice::<Report>(br#"{"agent_version":"2026.1.0"}"#)
+            .unwrap()
+            .split(OffsetDateTime::now_utc());
+        assert_eq!(none.compute, None);
     }
 
     #[test]
