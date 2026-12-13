@@ -38,7 +38,10 @@ node; without them no update can be made.
   it (it stops, is cut off, does not answer within 5 seconds, runs an earlier release, or the setting is turned
   off), the node takes its stream from the leader at once, with one more comparison there, and does not choose that
   controller again for a minute or more. Nodes that are members of the store (controllers and standby controllers)
-  always take their stream from the leader.
+  always take their stream from the leader, and never connect to another controller for it.
+- When leadership moves, a node's stream from a voting controller goes on until its connection to the old leader
+  ends: about 5 seconds after a hand-over, up to about 10 seconds when the old leader was cut off from the others.
+  The node then connects to the new leader and chooses its voting controller again.
 - Nothing to do on update: the setting starts at `leader`.
 
 ## Controllers prepare to share the nodes' streams

@@ -38,6 +38,8 @@ fn follow(dir: &Path) -> Follow {
         dir: dir.to_path_buf(),
         own: None,
         loopback: false,
+        member: false,
+        speaks: torngat_proto::protocol::Speaks::THIS_RELEASE,
     }
 }
 
@@ -709,22 +711,53 @@ fn a_node_chooses_its_voter_from_its_name() {
     );
 }
 
-/// Round 1, S4: a node whose list leaves its own entry out (a controller's: a
-/// member of the store) chooses no voter, whatever its list marks; another node of the same list
-/// does.
+/// Round 1, S4 and Q206 b: a member of the store chooses no voter, whatever its list marks: a
+/// node the daemon says is one (a controller's or a standby's member section), one whose list
+/// leaves its own entry out (a controller's), or one the leader told to join since; another node
+/// of the same list does.
 #[test]
 fn a_members_node_chooses_no_voter() {
     let addrs = ["192.0.2.1:7443", "192.0.2.2:7443"];
     let list = take_marked_but(&marked_json(&addrs, &[0, 1]), false, None).unwrap();
     let dir = tempfile::TempDir::new().unwrap();
-    let mut f = follow(dir.path());
     let free = |_: SocketAddr| false;
+    let f = follow(dir.path());
     assert!(
-        voter_of(&f, &list, None, free).is_some(),
+        voter_of(&f, false, &list, None, free).is_some(),
         "a node of no member"
     );
-    f.own = Some("192.0.2.7:7443".into());
-    assert_eq!(voter_of(&f, &list, None, free), None);
+    assert_eq!(voter_of(&f, true, &list, None, free), None, "told to join");
+    let standby = Follow {
+        member: true,
+        ..follow(dir.path())
+    };
+    assert_eq!(
+        voter_of(&standby, false, &list, None, free),
+        None,
+        "a standby's"
+    );
+    let controller = Follow {
+        own: Some("192.0.2.7:7443".into()),
+        ..follow(dir.path())
+    };
+    assert_eq!(voter_of(&controller, false, &list, None, free), None);
+}
+
+/// Q206 b: the member instruction the leader sends tells the node it is a member when it says
+/// `join`, or when it does not decode (in doubt); `leave`, or none, does not.
+#[test]
+fn a_join_instruction_makes_the_node_a_member() {
+    let instruction = |action: &str| {
+        format!(
+            r#"{{"id":4,"cluster_uid":"{}","kind":"non_voting","action":"{action}"}}"#,
+            "ab".repeat(16)
+        )
+        .into_bytes()
+    };
+    assert!(told_to_join(Some(&instruction("join"))));
+    assert!(!told_to_join(Some(&instruction("leave"))));
+    assert!(!told_to_join(None));
+    assert!(told_to_join(Some(b"not an instruction")));
 }
 
 /// #144 7d-2: a voter that gave no stream is held back for 60 s and a part of 30 s drawn at

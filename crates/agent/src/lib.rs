@@ -1349,6 +1349,9 @@ struct Followed {
     held: controllers::HoldBack,
     /// When a voter that gave it no stream was last said.
     said_no_stream: Option<std::time::Instant>,
+    /// The leader told it, in its last comparison or change, to join the store as a member
+    /// ([`controllers::told_to_join`]).
+    told: bool,
 }
 
 impl Default for Kept {
@@ -1505,7 +1508,7 @@ impl Kept {
     fn choose(&self, follow: &controllers::Follow, session: &str) -> Option<std::net::SocketAddr> {
         let now = std::time::Instant::now();
         let f = self.followed();
-        controllers::voter_of(follow, &f.list, session.parse().ok(), |a| {
+        controllers::voter_of(follow, f.told, &f.list, session.parse().ok(), |a| {
             f.held.held(a, now)
         })
     }
@@ -1657,14 +1660,22 @@ impl Kept {
     }
 }
 
-/// A `Register` of the node's status (`json`), with this release's control protocol numbers.
-fn register_request(json: Vec<u8>) -> RegisterRequest {
+/// A `Register` of the node's status (`json`), with the control protocol numbers it speaks.
+fn register_request(json: Vec<u8>, speaks: Speaks) -> RegisterRequest {
     RegisterRequest {
         api_version: API_VERSION.into(),
         node_status_json: json,
-        protocol: Speaks::THIS_RELEASE.own,
-        protocol_oldest: Speaks::THIS_RELEASE.oldest,
+        protocol: speaks.own,
+        protocol_oldest: speaks.oldest,
     }
+}
+
+/// The control protocol numbers the node of `cfg` speaks: this release's, unless a test says
+/// others ([`controllers::Follow::speaks`]).
+fn speaks_of(cfg: &AgentConfig) -> Speaks {
+    cfg.follow
+        .as_ref()
+        .map_or(Speaks::THIS_RELEASE, |f| f.speaks)
 }
 
 /// Sends `now` when it differs from what the controller has (`last`), which it then becomes. A
@@ -1674,6 +1685,7 @@ async fn report(
     last: &mut torngat_api::node::NodeStatus,
     now: torngat_api::node::NodeStatus,
     kept: &Kept,
+    speaks: Speaks,
 ) {
     if now == *last {
         return;
@@ -1681,7 +1693,7 @@ async fn report(
     match serde_json::to_vec(&now) {
         Err(e) => tracing::error!(error = %e, "cannot encode the inventory"),
         Ok(json) => {
-            let r = client.register(register_request(json)).await;
+            let r = client.register(register_request(json, speaks)).await;
             match r {
                 Ok(_) => {
                     kept.reported(&now);
@@ -1708,6 +1720,7 @@ async fn refresh_inventory(
     // [`HOST_EVERY`] from the start, whatever that point.
     let mut full_look = tokio::time::Instant::now();
     let mut next_look = backoff::phase(INVENTORY_EVERY, backoff::spread_seed());
+    let speaks = speaks_of(&cfg);
     loop {
         // First, and alone: it is quick, and a full look waits for the disks. The controller key
         // ids too: they change once, when the daemon has taken the keys.
@@ -1730,7 +1743,7 @@ async fn refresh_inventory(
                 membership,
                 ..last.clone()
             };
-            report(&mut client, &mut last, now, &kept).await;
+            report(&mut client, &mut last, now, &kept, speaks).await;
         }
         if tokio::time::Instant::now() >= full_look {
             full_look = tokio::time::Instant::now() + next_look;
@@ -1740,7 +1753,7 @@ async fn refresh_inventory(
             // A renewed certificate is reported within one look.
             now.held_certificate_expire_time = held_expiry(&cfg);
             now.host = host;
-            report(&mut client, &mut last, now, &kept).await;
+            report(&mut client, &mut last, now, &kept, speaks).await;
         }
         kept.0
             .looks
@@ -1818,17 +1831,12 @@ impl Voter {
         let phase = backoff::phase(HEARTBEAT_EVERY, backoff::spread_seed());
         let heartbeat = Aborting(tokio::spawn(async move {
             tokio::time::sleep(phase).await;
-            // Said at most once a minute, in a fixed word: never the controller's text.
             let mut said = None;
             loop {
                 if let Err(e) = client.heartbeat(beat()).await
-                    && controllers::spaced(
-                        &mut said,
-                        std::time::Instant::now(),
-                        controllers::SAY_EVERY,
-                    )
+                    && let Some(why) = beat_failed(&mut said, std::time::Instant::now(), e)
                 {
-                    tracing::warn!(controller = %addr, why = no_stream_why(&AgentError::Rpc(e)),
+                    tracing::warn!(controller = %addr, why,
                         "heartbeat to the voter that serves this node's stream failed");
                 }
                 tokio::time::sleep(HEARTBEAT_EVERY).await;
@@ -1843,6 +1851,18 @@ impl Voter {
             },
         ))
     }
+}
+
+/// What the node says of a heartbeat to its voter that failed with `e`: its fixed word
+/// ([`no_stream_why`], never the controller's text), at most once per
+/// [`controllers::SAY_EVERY`] (`said`: when it last said one); `None`: nothing now.
+fn beat_failed(
+    said: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    e: tonic::Status,
+) -> Option<&'static str> {
+    controllers::spaced(said, now, controllers::SAY_EVERY)
+        .then(|| no_stream_why(&AgentError::Rpc(e)))
 }
 
 /// The next message of the session's stream (`None` only while the next one opens).
@@ -1913,6 +1933,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     // What the node holds from the controller, kept across sessions.
     let mut synced = kept.0.synced.lock().await;
     let synced = &mut *synced;
+    let speaks = speaks_of(cfg);
+    synced.set_speaks(speaks);
     let result = async {
         let step_done = importer.notifier();
         storage.new_session();
@@ -1931,7 +1953,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 .unwrap_or_default(),
         };
         let answer = client
-            .register(register_request(serde_json::to_vec(&status)?))
+            .register(register_request(serde_json::to_vec(&status)?, speaks))
             .await?
             .into_inner();
         // The controller's control protocol numbers, judged before anything else of the session
@@ -1941,7 +1963,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             own: answer.protocol,
             oldest: answer.protocol_oldest,
         };
-        let spoken = Mismatch::check(Speaks::THIS_RELEASE, theirs.own, theirs.oldest)
+        let spoken = Mismatch::check(speaks, theirs.own, theirs.oldest)
             .map_err(AgentError::ControlProtocol)?;
         tracing::info!(controller = %connector.addr(), session = spoken, speaks = %theirs,
             "control protocol of this session (what this controller speaks)");
@@ -2143,6 +2165,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
                         });
+                        // Told to join the store: its next stream is the leader's (Q206 b).
+                        kept.followed().told =
+                            controllers::told_to_join(lists.member.as_deref());
                         if let Some(hook) = &cfg.member {
                             hook(lists.member.clone());
                         }
@@ -2728,12 +2753,38 @@ mod tests {
         );
     }
 
+    /// #144 7d-2 (SECURITY-NOTES, the node's side): a heartbeat to the voter that fails is said
+    /// at most once a minute, in a fixed word; the controller's text never reaches the log.
+    #[test]
+    fn a_failed_heartbeat_to_the_voter_is_said_once_a_minute_in_a_fixed_word() {
+        let t0 = std::time::Instant::now();
+        let secret = "text from the controller 0xdeadbeef";
+        let mut said = None;
+        let mut marked = tonic::Status::unavailable(secret);
+        marked
+            .metadata_mut()
+            .insert(torngat_proto::leader::NOT_CURRENT, "1".parse().unwrap());
+        assert_eq!(beat_failed(&mut said, t0, marked), Some("not current"));
+        let plain = tonic::Status::permission_denied(secret);
+        let within = t0 + controllers::SAY_EVERY - std::time::Duration::from_millis(1);
+        assert_eq!(
+            beat_failed(&mut said, within, plain.clone()),
+            None,
+            "within a minute"
+        );
+        let word = beat_failed(&mut said, t0 + controllers::SAY_EVERY, plain).unwrap();
+        assert_eq!(word, tonic::Code::PermissionDenied.description());
+        assert!(!word.contains(secret));
+    }
+
     fn follow(dir: &std::path::Path) -> controllers::Follow {
         controllers::Follow {
             node: "n1".into(),
             dir: dir.to_path_buf(),
             own: None,
             loopback: false,
+            member: false,
+            speaks: Speaks::THIS_RELEASE,
         }
     }
 

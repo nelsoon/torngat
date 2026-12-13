@@ -465,6 +465,8 @@ impl Three {
                 dir: dir.to_path_buf(),
                 own: None,
                 loopback: true,
+                member: false,
+                speaks: Speaks::THIS_RELEASE,
             }),
         }
     }
@@ -3368,12 +3370,12 @@ async fn a_stale_mark_costs_one_fall_back() {
     a.abort();
 }
 
-/// Round 2 (SECURITY-NOTES Limits): a standby's node (its agent given no own endpoint, so its
-/// list keeps every entry) chooses its voter as any node does, is refused as a member (Q175 a),
-/// and takes its stream from the leader in the same session; that voter, held back, gives it no
-/// stream after.
+/// Q206 b: a standby's node (its agent told it is a member, as `torngatd` tells it from the
+/// member section, and given no own endpoint, so its list keeps every entry) dials no voter for
+/// its stream, though its list marks the one its name chooses: its stream is at the leader from
+/// its first session on, and its voter never sees a connection of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_standbys_node_is_refused_by_its_voter_and_takes_its_stream_from_the_leader() {
+async fn a_standbys_node_takes_its_stream_from_the_leader_and_dials_no_voter() {
     let three = Three::form().await;
     let v = voters(&three).await;
     let name = choosing(v.follower).next().unwrap();
@@ -3395,7 +3397,59 @@ async fn a_standbys_node_is_refused_by_its_voter_and_takes_its_stream_from_the_l
     let accepted = three.member(v.follower).gate.accepted();
     let dir = TempDir::new().unwrap();
     let runtime = FakeRuntime::default();
-    let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
+    let mut cfg = three.node(&name, v.leader, dir.path()).await;
+    cfg.follow.as_mut().unwrap().member = true;
+    let a = on_voters(&three, &v, &name, cfg, dir.path(), &runtime).await;
+    streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
+    let session = session_at(&three, v.leader, &name).await;
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
+        assert!(!three.streams(v.follower, &name), "a stream on its voter");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        three.member(v.follower).gate.accepted(),
+        accepted,
+        "its voter was dialed"
+    );
+    assert!(three.streams(v.leader, &name), "its stream at the leader");
+    assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    a.abort();
+}
+
+/// Q203 b: a node one number older than its voter (the node at "none", the release before
+/// numbers, through the agent's seam; the voter at 2, which also speaks 1; the leader of this
+/// release, which serves it) is refused its `Sync` there for the protocol, and takes its stream
+/// from the leader at once in the same session: no 60 s wait, no hang, no stream on the voter.
+/// The voter's refusal is for the numbers (its marker, seen by another node at "none" first).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_that_shares_no_number_with_the_node_sends_its_stream_to_the_leader() {
+    let mut three = Three::form().await;
+    // The voter restarted before the setting is turned on, so that it is current by the time the
+    // node dials it (`voters` waits until it serves): its refusal is then for the numbers alone.
+    let leader = three.leader_id_but(&[]).await;
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let next = Speaks { own: 2, oldest: 1 };
+    three.restart_speaking(follower, next).await;
+    let v = voters(&three).await;
+    assert_eq!(v.follower, follower, "the leader moved");
+    // The voter judges the numbers: another node at "none" is refused there for them alone (the
+    // refusal's marker names the voter's numbers), not for being behind or not leading.
+    let probe = TempDir::new().unwrap();
+    let other = three.node("probe-none", v.leader, probe.path()).await;
+    let refused = sync_at(&three, v.follower, &other, Speaks::NONE).await;
+    assert_eq!(
+        torngat_proto::protocol::refused_by(&refused),
+        Some(next),
+        "{refused:?}"
+    );
+    let name = choosing(v.follower).next().unwrap();
+    let dir = TempDir::new().unwrap();
+    let runtime = FakeRuntime::default();
+    let mut cfg = three.node(&name, v.leader, dir.path()).await;
+    cfg.follow.as_mut().unwrap().speaks = Speaks::NONE;
+    let accepted = three.member(v.follower).gate.accepted();
+    let a = on_voters(&three, &v, &name, cfg.clone(), dir.path(), &runtime).await;
     streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
     assert!(
         three.member(v.follower).gate.accepted() > accepted,
@@ -3408,7 +3462,33 @@ async fn a_standbys_node_is_refused_by_its_voter_and_takes_its_stream_from_the_l
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(three.session_of(v.leader, &name), session, "one session");
+    // Its voter's door is now shut to it for a while: it refused this node's stream (a refused
+    // `Sync` holds the node back there), and served it nothing.
+    let held = sync_at(&three, v.follower, &cfg, Speaks::NONE).await;
+    assert_eq!(held.code(), tonic::Code::ResourceExhausted, "{held:?}");
     a.abort();
+}
+
+/// What member `id` answers a `Sync` opened by the node of `cfg` speaking `speaks`: its refusal
+/// (the test fails if it serves a stream).
+async fn sync_at(three: &Three, id: NodeId, cfg: &AgentConfig, speaks: Speaks) -> tonic::Status {
+    let mut c = torngat_agent::Connector::new(cfg)
+        .unwrap()
+        .at(&three.front(id).to_string())
+        .connect()
+        .await
+        .unwrap();
+    let mut synced = torngat_agent::Synced::new();
+    synced.set_speaks(speaks);
+    async {
+        c.sync(tokio_stream::iter(synced.open()))
+            .await?
+            .into_inner()
+            .message()
+            .await
+    }
+    .await
+    .expect_err("a stream served")
 }
 
 /// Case 2, the node's half: the follower that serves a node's stream takes over, and the node's

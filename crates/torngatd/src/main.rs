@@ -1227,6 +1227,22 @@ fn listed_controller(cfg: &NodeConfig, data: &Path) -> Res<SocketAddr> {
         })
 }
 
+/// What the agent of the node of `cfg` knows of its membership of the store: on a controller,
+/// its own control endpoint (`control`, dialed first); on a controller or a standby (a member
+/// section), that it is a member, so that it takes its stream from the leader and dials no voter
+/// for it (#144 7d-2, Q206 b).
+fn follow_as_member(
+    f: &mut torngat_agent::controllers::Follow,
+    cfg: &NodeConfig,
+    control: SocketAddr,
+) -> Res<()> {
+    if cfg.role == Role::Controller {
+        f.own = Some(own_endpoint(control));
+    }
+    f.member = member::of(cfg)?.is_some();
+    Ok(())
+}
+
 /// The control endpoint where this node's own controller listens, as its agent dials it:
 /// loopback if it listens on all addresses.
 fn own_endpoint(control: SocketAddr) -> String {
@@ -1341,6 +1357,8 @@ fn agent_config(
             dir: ident.parent().unwrap_or(ident).to_path_buf(),
             own: None,
             loopback: false,
+            member: false,
+            speaks: torngat_agent::controllers::Speaks::THIS_RELEASE,
         }),
     })
 }
@@ -1536,10 +1554,8 @@ async fn run(
     private_dir(&ident)?;
 
     let mut agent_cfg = agent_config(&ident, &cfg, controller_url(&cfg, &data, control)?)?;
-    if cfg.role == Role::Controller
-        && let Some(f) = agent_cfg.follow.as_mut()
-    {
-        f.own = Some(own_endpoint(control));
+    if let Some(f) = agent_cfg.follow.as_mut() {
+        follow_as_member(f, &cfg, control)?;
     }
     let instructions = member_instructions(&mut agent_cfg);
     let member = member::of(&cfg)?.map(|m| m.id);
@@ -4222,6 +4238,54 @@ mod tests {
             cleared_member: None,
         };
         std::fs::write(data.join("node.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    }
+
+    /// #144 7d-2, Q206 b: the agent of a controller and of a standby is told it is a member of the
+    /// store (so it dials no voter for its stream); a controller's also gets its own endpoint; a
+    /// node with no member section is neither.
+    #[test]
+    fn the_agent_of_a_controller_or_a_standby_takes_its_stream_from_the_leader() {
+        use torngat_api::node::MemberKind;
+        let uid = torngat_store::ClusterUid::from_bytes([7; 16]);
+        let control: SocketAddr = "0.0.0.0:7443".parse().unwrap();
+        let node = |role, member| NodeConfig {
+            role,
+            name: Name::new("n1").unwrap(),
+            controller: Some("192.0.2.1:7443".into()),
+            key: KeyConfig::default(),
+            member,
+            cleared_member: None,
+        };
+        let follow = || torngat_agent::controllers::Follow {
+            node: "n1".into(),
+            dir: std::path::PathBuf::from("/nonexistent"),
+            own: None,
+            loopback: false,
+            member: false,
+            speaks: torngat_agent::controllers::Speaks::THIS_RELEASE,
+        };
+        let standby = member::MemberConfig {
+            kind: MemberKind::NonVoting,
+            ..member::MemberConfig::controller(2, uid)
+        };
+        let cases = [
+            (
+                node(
+                    Role::Controller,
+                    Some(member::MemberConfig::controller(1, uid)),
+                ),
+                true,
+                true,
+            ),
+            (node(Role::Agent, Some(standby)), true, false),
+            (node(Role::Agent, None), false, false),
+        ];
+        for (cfg, member, own) in cases {
+            let mut f = follow();
+            follow_as_member(&mut f, &cfg, control).unwrap();
+            assert_eq!(f.member, member, "{cfg:?}");
+            assert_eq!(f.own.is_some(), own, "{cfg:?}");
+        }
     }
 
     /// The non-test code of a source file: what comes before its test module, if it has one.

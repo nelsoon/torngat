@@ -35,6 +35,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use torngat_proto::leader::{LEADER, LEADER_ADDRESS, NOT_LEADER, RETRY_AFTER};
+/// The control protocol numbers a node speaks ([`Follow::speaks`]).
+pub use torngat_proto::protocol::Speaks;
 
 /// The list's file, in the node's data directory.
 pub const LIST_FILE: &str = "controllers.json";
@@ -55,6 +57,14 @@ pub struct Follow {
     /// Loopback addresses are taken in a list and a hint: only for tests that run every
     /// controller on one machine. `false` in `torngatd`.
     pub loopback: bool,
+    /// This node is a member of the store, a controller or a standby (`node.json` has a member
+    /// section when the daemon starts): it takes its stream from the leader and never dials a
+    /// voter for it (Q175 a, Q206 b).
+    pub member: bool,
+    /// The control protocol numbers the node speaks: [`Speaks::THIS_RELEASE`] in `torngatd`;
+    /// another only in tests, for a node of another release (Q203 b).
+    #[doc(hidden)]
+    pub speaks: Speaks,
 }
 
 // ---------- the list ----------
@@ -399,19 +409,31 @@ pub fn choose(
     (Some(chosen) != session && !held(chosen)).then_some(chosen)
 }
 
-/// [`choose`] for the node of `follow`; none at all on a node whose list leaves its own entry
-/// out ([`Follow::but`]: a controller's), which is a member of the store and takes
-/// its stream from the leader (Q175 a: a voter would refuse it).
+/// [`choose`] for the node of `follow`; none at all on a member of the store (Q175 a: a voter
+/// would refuse it; Q206 b: it does not dial one): a node the daemon said is one
+/// ([`Follow::member`]), whose list leaves its own entry out ([`Follow::but`]: a controller's), or
+/// that the leader `told` to join as one since the daemon started ([`told_to_join`]).
 pub fn voter_of(
     follow: &Follow,
+    told: bool,
     list: &[Listed],
     session: Option<SocketAddr>,
     held: impl Fn(SocketAddr) -> bool,
 ) -> Option<SocketAddr> {
-    if follow.but().is_some() {
+    if follow.member || told || follow.but().is_some() {
         return None;
     }
     choose(&follow.node, list, session, held)
+}
+
+/// Whether the member instruction the leader sends the node (`json`, none when it sends none)
+/// tells it to join the store as a member: it then takes its stream from the leader. One that
+/// does not decode counts as one (in doubt, a member).
+pub fn told_to_join(json: Option<&[u8]>) -> bool {
+    json.is_some_and(|j| {
+        serde_json::from_slice::<torngat_api::node::MemberInstruction>(j)
+            .map_or(true, |i| i.action == torngat_api::node::MemberAction::Join)
+    })
 }
 
 /// The longest a node waits for a voter's stream to open (its connection, TLS and the answer to
