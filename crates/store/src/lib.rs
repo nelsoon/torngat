@@ -485,6 +485,12 @@ impl Store {
     /// store stops. For tests.
     #[cfg(feature = "test-util")]
     pub async fn stop_raft_as_shutdown_does(&self) -> Result<(), StoreError> {
+        self.stop_raft().await
+    }
+
+    /// The first step of [`Store::shutdown`]: marks the store as stopping (its calls answer
+    /// [`StoreError::Closed`] from now on), then stops Raft.
+    async fn stop_raft(&self) -> Result<(), StoreError> {
         self.stopping.store(true, Ordering::SeqCst);
         self.raft
             .shutdown()
@@ -1118,13 +1124,9 @@ impl Store {
     /// middle of one of Raft's storage calls holds it (issue 160); `torngatd`'s stop limit bounds
     /// the daemon's stop as a whole.
     pub async fn shutdown(&self) -> Result<(), StoreError> {
-        self.stopping.store(true, Ordering::SeqCst);
         let mut released = self.released.lock().await;
-        let stopped = self
-            .raft
-            .shutdown()
-            .await
-            .map_err(|e| StoreError::Raft(e.to_string()));
+        // A call that waited for the lock finds the store marked as stopping already.
+        let stopped = self.stop_raft().await;
         // Only now: entries applied while Raft was stopping must reach watchers first.
         if let Ok(sm) = self.sm() {
             sm.close();
