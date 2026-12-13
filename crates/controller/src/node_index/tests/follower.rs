@@ -1650,6 +1650,68 @@ async fn a_follower_serves_no_stream_to_a_member() {
     store.shutdown().await.unwrap();
 }
 
+/// Q175 a under the lock a message is taken under (round 1, S1): a member record that reaches
+/// the index while a follower's stream drains its queue ends that stream as not current at the
+/// next message taken: nothing queued is sent once the record is in the index (on a cluster, the
+/// member instruction that names this replica as the member's leader is queued then; here an
+/// instance placed on the node just before the record stands for it). The same queue taken as
+/// the leader's stream holds that message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_record_written_while_a_stream_drains_sends_nothing_more() {
+    use crate::node_index::{As, Take};
+    use torngat_api::node::{MemberKind, MemberState};
+    use torngat_proto::v1::sync_down::Msg;
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let (_faults, _reads, index) = follower(&store, Faults::default()).await;
+    assert!(index.sync().await);
+    let kinds: Vec<i32> = torngat_proto::sync::KNOWN_KINDS
+        .iter()
+        .map(|k| *k as i32)
+        .collect();
+    // Two streams of the node, one after the other, each compared, then the record.
+    for served in [As::Leader, As::Follower] {
+        let (tx, _rx) = mpsc::channel(crate::sync_service::SEND_QUEUE);
+        let opened = index
+            .open_stream(&n("n1"), &cert, (&[], &kinds), &[], tx.downgrade())
+            .unwrap();
+        let plan =
+            crate::sync_plan::plan(&opened.wanted, &[], &opened.declared, opened.compared).unwrap();
+        let _answer = index
+            .answer(&n("n1"), opened.stream, &[], plan, false, opened.compared)
+            .unwrap();
+        while let Take::Msg(_) = index.take(&n("n1"), opened.stream) {}
+        // Queued while the stream drains: a change for the node, then the record.
+        let name = if served == As::Leader {
+            "i-leader"
+        } else {
+            "i-follower"
+        };
+        store
+            .put(
+                ikey(name),
+                instance(name, Some("n1"), &[]),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        put_member(&store, 7, "n1", MemberKind::NonVoting, MemberState::Adding).await;
+        assert!(index.sync().await);
+        match index.take_served(&n("n1"), opened.stream, served) {
+            Take::Msg(d) if served == As::Leader => {
+                assert!(matches!(d.msg, Some(Msg::Put(_))), "{d:?}");
+            }
+            Take::End(e) if served == As::Follower => assert!(is_not_current(&e), "{e:?}"),
+            t => panic!("{served:?}: {t:?}"),
+        }
+        // Back to no member for the next stream.
+        put_member(&store, 7, "n1", MemberKind::NonVoting, MemberState::Removed).await;
+        assert!(index.sync().await);
+    }
+    store.shutdown().await.unwrap();
+}
+
 /// Case 20: a leader deposed while the setting is `voters` ends the streams it served as the
 /// leader with the refusal of a controller that does not lead (naming the leader), as before 7d:
 /// never as not current.

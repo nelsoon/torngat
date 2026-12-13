@@ -150,7 +150,19 @@ impl Controller {
         self.served_index.0.get()?.stream_of(node)
     }
 
-    /// Notes the node index of the control service that serves this controller (tests).
+    /// Ends `node`'s open `Sync` stream on this controller with `status`, as the controller would
+    /// end it (tests: a stream that ends with a given answer). Whether it served one.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn end_sync_stream_of(&self, node: &Name, status: tonic::Status) -> bool {
+        self.served_index
+            .0
+            .get()
+            .is_some_and(|index| index.end_stream_of(node, status))
+    }
+
+    /// Notes the node index of the control service that serves this controller (tests). Only the
+    /// first is kept: a second control service on the same controller (no test makes one) would
+    /// not be seen by [`Controller::sync_stream_of`] nor [`Controller::end_sync_stream_of`].
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn note_index(&self, index: &node_index::NodeIndex) {
         let _ = self.served_index.0.set(index.clone());
