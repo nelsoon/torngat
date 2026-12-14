@@ -28,9 +28,11 @@
 //! - [`Watch::ask`] (on every member, #141): after a sample with no working leader, one round of
 //!   `Cluster.Leader` to the voters this replica knows ([`torngat_peer::leader`]); a leader a
 //!   majority of them name, which its records do not hold, is introduced to its listeners. After
-//!   [`Timing::no_leader`] without a working leader, no agreed leader and no sign that the whole
-//!   cluster has none, the member cannot catch up by itself ([`Watch::cannot_catch_up`]), logged
-//!   at error once a minute. [`naming`] (on every controller's peer listener) answers the call.
+//!   [`Timing::no_leader`] without a working leader and no agreed leader, the last round's answers
+//!   decide the report ([`Watch::report`], Q273 b): some voter named a leader, or none answered,
+//!   and the member cannot catch up by itself, logged at error once a minute; every answer
+//!   `NONE`, and the cluster has no leader, logged at warn. [`naming`] (on every controller's peer
+//!   listener) answers the call.
 //! - [`lineage`] (on every controller): reads the recovery record. On the forced controller,
 //!   while it leads and the record is active, it calls every old voter still `waiting`, every
 //!   [`Timing::round`] (every [`Timing::slow_round`] after [`Timing::slow_after`]); the first
@@ -151,7 +153,40 @@ pub(crate) struct Watch {
     rounds: Mutex<Rounds>,
     /// How many times it logged that it cannot catch up ([`Watch::tell_stuck`]; tests).
     stuck_lines: std::sync::atomic::AtomicUsize,
+    /// How many times it logged that the controllers it reaches have no leader (tests).
+    no_leader_lines: std::sync::atomic::AtomicUsize,
+    /// The text of the last line saying that it cannot catch up (tests).
+    last_stuck_line: Mutex<Option<&'static str>>,
 }
+
+/// Why a member cannot catch up by itself (#141, Q273 b), from the last round's answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stuck {
+    /// Some voter it knows named a leader, but no majority agreed on one, or the one agreed on
+    /// was dropped.
+    Named,
+    /// No voter it knows answered.
+    Unanswered,
+}
+
+/// What the rounds of a replica without a working leader say for its report (#141, Q273 b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Report {
+    /// It cannot catch up by itself.
+    Stuck(Stuck),
+    /// Every voter that answered has no leader: nothing to catch up to.
+    NoLeader,
+}
+
+/// The warn line of [`Report::NoLeader`].
+const NO_LEADER_LINE: &str = "the controllers this member reaches have no leader";
+/// The error line of [`Stuck::Named`].
+const NAMED_LINE: &str = "fewer than a majority of the controllers this member knows name a \
+     leader: it cannot catch up by itself; see the admin guide, 'A controller that was away too long'";
+/// The error line of [`Stuck::Unanswered`].
+const UNANSWERED_LINE: &str = "no known controller answered: this member cannot catch up by \
+     itself; check the network to the controllers it knows first, then see the admin guide, 'A \
+     controller that was away too long'";
 
 /// What a replica's rounds of `Cluster.Leader` gave (#141, [`Watch::ask`]).
 #[derive(Debug, Default)]
@@ -214,6 +249,8 @@ impl Watch {
             seen: Mutex::default(),
             rounds: Mutex::default(),
             stuck_lines: std::sync::atomic::AtomicUsize::new(0),
+            no_leader_lines: std::sync::atomic::AtomicUsize::new(0),
+            last_stuck_line: Mutex::default(),
         });
         let w = watch.clone();
         tokio::spawn(async move {
@@ -403,30 +440,60 @@ impl Watch {
         rounds.last = tally;
     }
 
-    /// Whether this replica cannot catch up by itself (#141): no working leader confirmed for
-    /// [`Timing::no_leader`], no refusal of it as removed noted, no round in that time agreed on
-    /// a leader (known or introduced), and the last round was not one where a majority of the
-    /// voters it knows answered and every answer was that they have no leader (the cluster has
-    /// none: nothing to catch up to). False again at the first confirmed read or agreed leader.
-    pub(crate) fn cannot_catch_up(&self) -> bool {
+    /// Why this replica cannot catch up by itself, if it cannot ([`Watch::report`]; tests).
+    #[cfg(test)]
+    pub(crate) fn stuck(&self) -> Option<Stuck> {
+        match self.report() {
+            Some(Report::Stuck(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// What this replica reports (Q273 b), once it has had no working leader for
+    /// [`Timing::no_leader`], no refusal of it as removed is noted and no round in that time agreed
+    /// on a leader (known or introduced; a dropped one is none), from the last round's answers:
+    /// every one `NONE`, whatever their number, is [`Report::NoLeader`]; some voter naming a leader
+    /// is [`Stuck::Named`]; no answer, or no round, is [`Stuck::Unanswered`].
+    fn report(&self) -> Option<Report> {
         if self.refused.load(std::sync::atomic::Ordering::SeqCst)
             || self.without_leader() < self.timing.no_leader
         {
-            return false;
+            return None;
         }
         let rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
-        let agreed_lately = rounds
+        if rounds
             .agreed
-            .is_some_and(|t| t.elapsed() < self.timing.no_leader);
-        !agreed_lately && !rounds.last.as_ref().is_some_and(|t| t.no_leader)
+            .is_some_and(|t| t.elapsed() < self.timing.no_leader)
+        {
+            return None;
+        }
+        Some(match &rounds.last {
+            Some(t) if t.no_leader => Report::NoLeader,
+            Some(t) if t.answered > 0 => Report::Stuck(Stuck::Named),
+            _ => Report::Stuck(Stuck::Unanswered),
+        })
     }
 
-    /// Logs at error, at most once per [`Timing::slow_round`], that this replica cannot catch up
-    /// by itself ([`Watch::cannot_catch_up`]), with the voters it knows, asked and that answered.
+    /// Logs, at most once per [`Timing::slow_round`], what [`Watch::report`] says: at error that
+    /// this replica cannot catch up by itself, with why ([`Stuck`]) and the voters it knows, asked
+    /// and that answered; at warn that the controllers it reaches have no leader.
     fn tell_stuck(&self) {
-        if !self.cannot_catch_up() {
-            return;
-        }
+        let line = match self.report() {
+            None => return,
+            Some(Report::NoLeader) => {
+                let own = self.wired.store.id();
+                let mut rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
+                if rounds.noted.due(own, "no leader", self.timing.slow_round) {
+                    drop(rounds);
+                    self.no_leader_lines
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tracing::warn!("{NO_LEADER_LINE}");
+                }
+                return;
+            }
+            Some(Report::Stuck(Stuck::Named)) => NAMED_LINE,
+            Some(Report::Stuck(Stuck::Unanswered)) => UNANSWERED_LINE,
+        };
         let known = self.committed().0.len();
         let own = self.wired.store.id();
         let mut rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
@@ -443,13 +510,11 @@ impl Watch {
         drop(rounds);
         self.stuck_lines
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        tracing::error!(
-            known,
-            asked,
-            answered,
-            "fewer than a majority of the controllers this member knows name a leader: it cannot \
-             catch up by itself; see the admin guide, 'A controller that was away too long'"
-        );
+        *self
+            .last_stuck_line
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(line);
+        tracing::error!(known, asked, answered, "{line}");
     }
 
     /// What this replica answers to `Cluster.Leader` (#141): from a read behind the leader's read

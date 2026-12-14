@@ -132,11 +132,15 @@ fn a_leader_is_agreed_only_by_a_majority_of_the_known_voters() {
         let t = count(&voters(3), 1, &[(2, Said::Leads), (3, follows(2))], &held);
         assert_eq!(t.agreed, None, "{held:?}");
     }
-    // A majority answered, every answer `NONE`: the cluster has no leader. Not when fewer
-    // answered.
+    // Every answer `NONE`, whatever their number (Q273 b): the voters it reaches have no leader.
+    // Not with no answer, nor when one names a leader.
     let t = count(&voters(3), 1, &[(2, Said::None), (3, Said::None)], &records);
     assert!(t.no_leader && t.agreed.is_none());
     let t = count(&voters(3), 1, &[(2, Said::None)], &records);
+    assert!(t.no_leader);
+    let t = count(&voters(3), 1, &[], &records);
+    assert!(!t.no_leader);
+    let t = count(&voters(3), 1, &[(2, Said::None), (3, follows(9))], &records);
     assert!(!t.no_leader);
     // Four voters (as a joint membership of {1, 2, 3} and {1, 2, 3, 4} counts them): two of the
     // three others are not enough.
@@ -706,6 +710,145 @@ async fn an_introduction_lasts_while_the_records_hold_its_leader_but_do_not_let_
             Taken::Dropped(_)
         ));
         r.wired.store.shutdown().await.unwrap();
+    }
+}
+
+/// Fix round 2: what a round's agreed leader becomes when the records hold its id
+/// ([`crate::leader::judge`] through [`Wired::take_agreed`]). The replica's records: 1 (itself,
+/// the only voter of its Raft), 2, 3 `removed` and 4 `removing`, each pinned with its own key; 9
+/// unpinned (a learner's record). Known only when the records take it; introduced while its record
+/// does not let it lead yet; dropped for a record pinned with another key, ended (removed,
+/// removing), a key pinned for another id, and a later record of its node (then the records take
+/// the node under that later id, not this one, even while this id still votes here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agreed_leader_with_a_record_here_is_judged_by_that_record() {
+    let c = Cluster::new();
+    let r = replica(&c).await;
+    let now = OffsetDateTime::now_utc();
+    let d = Cred::new(&c.ca, "m9", now);
+    r.put_record(9, &d, MemberState::Learner, false).await;
+    // Leader `id` of `node`'s node, with `key`'s key.
+    let of = |id: NodeId, node: &Cred, key: &Cred| Named {
+        id,
+        at: Recorded {
+            node: node.node.clone(),
+            address: SocketAddr::new(ip(id as u8), 7445),
+            spki_sha256: key.spki(),
+        },
+    };
+    let dropped = |t: &Taken| matches!(t, Taken::Dropped(_));
+    let other_key = Cred::new(&c.ca, "m2", now);
+    let cases: Vec<(&str, Named, bool)> = vec![
+        (
+            "a record pinned with another key",
+            of(2, &r.creds[&2], &other_key),
+            true,
+        ),
+        ("a removed record", of(3, &r.creds[&3], &r.creds[&3]), true),
+        ("a removing record", of(4, &r.creds[&4], &r.creds[&4]), true),
+        ("a key pinned for another id", of(9, &d, &r.creds[&2]), true),
+    ];
+    for (case, leader, _) in &cases {
+        let t = r.wired.take_agreed(leader);
+        assert!(dropped(&t), "{case}: {t:?}");
+    }
+    assert_eq!(
+        r.wired.take_agreed(&of(9, &d, &d)),
+        Taken::Introduced(true),
+        "an unpinned record"
+    );
+    assert_eq!(
+        r.wired.take_agreed(&of(1, &r.creds[&1], &r.creds[&1])),
+        Taken::Known,
+        "the records take it"
+    );
+    // A later record of the node: of a member that does not vote here, then of one that does.
+    r.put_record(5, &Cred::new(&c.ca, "m2", now), MemberState::Learner, true)
+        .await;
+    let t = r.wired.take_agreed(&of(2, &r.creds[&2], &r.creds[&2]));
+    assert!(dropped(&t), "a later record of the node: {t:?}");
+    r.put_record(6, &Cred::new(&c.ca, "m1", now), MemberState::Learner, true)
+        .await;
+    let t = r.wired.take_agreed(&of(1, &r.creds[&1], &r.creds[&1]));
+    assert!(dropped(&t), "a later record of a voter's node: {t:?}");
+    r.wired.store.shutdown().await.unwrap();
+}
+
+/// Fix round 2: the live end of an introduction once the records take its leader. Member 9, a
+/// controller pinned with its key, is a learner of member 1's Raft and introduced on member 1: its
+/// appends come through the introduction (a vote does not). Made a voter there, the records take
+/// it: the introduction ends, and the gate takes its calls through its record (a vote included).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_introduction_ends_once_its_leader_is_made_a_voter_here() {
+    let mut c = Cluster::new();
+    c.add(1, Kind::Controller).await;
+    c.add(9, Kind::Controller).await;
+    c.start(1, None).await;
+    lead_alone(c.store(1)).await;
+    c.start(
+        9,
+        Some(crate::auth::Bootstrap {
+            leader: c.record(1),
+        }),
+    )
+    .await;
+    c.store(1)
+        .raft()
+        .add_learner(9, Node::default(), true)
+        .await
+        .unwrap();
+    let store1 = c.store(1).clone();
+    let gate = c.authority(&store1);
+    let certs = chain(&c.ca, &c.creds[&9].issued);
+    c.introductions.hold(c.record(9), Instant::now());
+    assert_eq!(gate.admit(Some(&certs), Call::Append).map(|c| c.id), Ok(9));
+    assert_eq!(
+        gate.admit(Some(&certs), Call::Vote),
+        Err(Refusal::NotAllowed)
+    );
+    assert_eq!(c.introductions.held(), Some(c.record(9)));
+    store1
+        .raft()
+        .change_membership(
+            openraft::ChangeMembers::AddVoterIds(std::collections::BTreeSet::from([9])),
+            false,
+        )
+        .await
+        .unwrap();
+    until("9 votes on member 1", || {
+        crate::leader::votes_here(&store1, 9)
+    })
+    .await;
+    assert_eq!(gate.admit(Some(&certs), Call::Append).map(|c| c.id), Ok(9));
+    assert_eq!(c.introductions.held(), None);
+    assert_eq!(gate.admit(Some(&certs), Call::Vote).map(|c| c.id), Ok(9));
+    c.stop_all().await;
+}
+
+/// Fix round 2, parity with [`crate::leader::judge`]: an introduction ends once its key is pinned
+/// for another record here, with or without a record of its own id.
+#[test]
+fn an_introduction_ends_once_its_key_is_pinned_for_another_record() {
+    let slot = Introductions::with_life(Duration::from_secs(60));
+    let t0 = Instant::now();
+    let e = record(10, Kind::Controller);
+    let other = Member {
+        id: 11,
+        node: name("m11"),
+        ..e.clone()
+    };
+    let unpinned_own = Member {
+        spki_sha256: String::new(),
+        ..e.clone()
+    };
+    for records in [vec![other.clone()], vec![unpinned_own, other.clone()]] {
+        assert!(slot.hold(e.clone(), t0));
+        assert_eq!(
+            slot.current(&records, &LeftOut::default(), |_| false, t0),
+            None,
+            "{records:?}"
+        );
+        assert_eq!(slot.held(), None);
     }
 }
 

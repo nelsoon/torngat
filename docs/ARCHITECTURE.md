@@ -677,10 +677,13 @@ of the model from day one.
   Q153 a). It is held in memory for 60 s from the last round that agreed on it (a sample without a leader takes at
   most about 31 s), and may send only appends and snapshots, under its own id, until the records take it; it ends
   too when its record is another node's or key's, or ended, and when a round agrees on another leader (one the
-  records take, or one dropped). When fewer than that majority can answer (one of three voters replaced while it
-  was away, or down), the member cannot catch up by itself: after 60 s without a working leader it logs so at
-  error once a minute, and the operator takes its role away and gives it back (docs/admin/nodes.md, "A controller
-  that was away too long").
+  records take, or one dropped). After 60 s without a working leader, and with no agreed leader (a dropped one
+  is none) in that time, the last round's answers decide what the member reports, once a minute (Q273 b): some
+  voter named a leader but too few agreed (one of three voters replaced while it was away, or down), or none
+  answered, and it cannot catch up by itself, logged at error (the second line says to check the network first),
+  and the operator takes its role away and gives it back (docs/admin/nodes.md, "A controller that was away too
+  long"); every answer `NONE`, whatever their number, and the cluster has no leader, logged at warn, with no
+  repair.
 - Removal of a voter: one rule (`torngat_members::voter_removal`), checked by the API when the role is taken
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a

@@ -2254,7 +2254,24 @@ async fn an_old_side_that_removed_the_recovered_controller_refuses_it_as_removed
 impl Member {
     /// Whether its replica cannot catch up by itself now.
     fn stuck(&self) -> bool {
-        self.watch().cannot_catch_up()
+        self.watch().stuck().is_some()
+    }
+
+    /// Why its replica cannot catch up by itself now, if it cannot.
+    fn stuck_kind(&self) -> Option<crate::meeting::Stuck> {
+        self.watch().stuck()
+    }
+
+    /// The text of the last line its replica logged that it cannot catch up.
+    fn last_stuck_line(&self) -> Option<&'static str> {
+        *self.watch().last_stuck_line.lock().unwrap()
+    }
+
+    /// How many times its replica logged that the controllers it reaches have no leader.
+    fn no_leader_lines(&self) -> usize {
+        self.watch()
+            .no_leader_lines
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// How many times its replica logged that it cannot catch up.
@@ -2369,6 +2386,14 @@ async fn with_one_of_its_two_known_voters_down_it_waits_and_then_catches_up() {
     t.start(1).await;
     within("it cannot catch up", || t.m[0].stuck()).await;
     within("logged", || t.m[0].stuck_lines() >= 1).await;
+    // Q273 b: c2 names c4, alone of the three c1 knows.
+    assert_eq!(t.m[0].stuck_kind(), Some(crate::meeting::Stuck::Named));
+    assert!(
+        t.m[0]
+            .last_stuck_line()
+            .unwrap()
+            .starts_with("fewer than a majority")
+    );
     assert_eq!(t.m[0].wired().introduced(), None);
     assert!(t.m[0].applied() < last);
     t.start(3).await;
@@ -2395,6 +2420,8 @@ async fn with_one_known_voter_replaced_it_does_not_repair_itself() {
     t.start(1).await;
     within("it cannot catch up", || t.m[0].stuck()).await;
     within("logged", || t.m[0].stuck_lines() >= 1).await;
+    // Q273 b: c2 names a leader, alone of the three c1 knows (c3 is gone).
+    assert_eq!(t.m[0].stuck_kind(), Some(crate::meeting::Stuck::Named));
     // Its own log replayed by now; nothing after it comes.
     let before = t.m[0].applied();
     tokio::time::sleep(Q.no_leader * 3).await;
@@ -2424,7 +2451,10 @@ async fn a_cluster_with_no_leader_is_not_one_this_member_cannot_catch_up() {
         t.m[i].stop().await;
     }
     t.start(4).await;
-    tokio::time::sleep(Q.no_leader * 2).await;
+    within("the line that they have no leader", || {
+        t.m[3].no_leader_lines() >= 1
+    })
+    .await;
     let end = Instant::now() + Q.no_leader * 4;
     while Instant::now() < end {
         assert!(!t.m[3].stuck());
@@ -2559,7 +2589,65 @@ async fn a_leader_dropped_by_the_screen_leaves_the_member_unable_to_catch_up() {
     t.start(1).await;
     within("it cannot catch up", || t.m[0].stuck()).await;
     within("logged", || t.m[0].stuck_lines() >= 1).await;
+    assert_eq!(t.m[0].stuck_kind(), Some(crate::meeting::Stuck::Named));
     assert_eq!(t.m[0].wired().introduced(), None);
     assert!(t.m[0].applied() < last);
+    t.stop().await;
+}
+
+// ---------- #141, Q273 b: what the answers say ----------
+
+/// Q273 b, case 2: answers came and every one was `NONE`, whatever their number. Here the standby
+/// knows all six voters, three of them down: the three up have no leader and say so, fewer than
+/// a majority of six. Not "cannot catch up": the warn line that the controllers it reaches have no
+/// leader, and no error line. Before: fewer than a majority answering `NONE` read as stuck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voters_that_all_answer_none_are_a_cluster_without_a_leader_whatever_their_number() {
+    let mut t = Three::form().await;
+    t.standby(4, &[1, 2, 3]).await;
+    t.join(5, &[1, 2, 3]).await;
+    t.join(6, &[1, 2, 3, 5]).await;
+    t.join(7, &[1, 2, 3, 5, 6]).await;
+    let last = put(&t.stores(&[1, 2, 3, 5, 6, 7]), "six-voters").await;
+    applied(t.m[3].store(), last).await;
+    for i in [4, 5, 6] {
+        t.m[i].stop().await;
+    }
+    within("the line that they have no leader", || {
+        t.m[3].no_leader_lines() >= 1
+    })
+    .await;
+    let end = Instant::now() + torngat_store::READ_TIMEOUT * 2;
+    while Instant::now() < end {
+        assert!(!t.m[3].stuck());
+        tokio::time::sleep(Q.sample).await;
+    }
+    assert_eq!(t.m[3].stuck_lines(), 0);
+    t.stop().await;
+}
+
+/// Q273 b, case 3: no controller it knows answers (all of them down here). It cannot catch up,
+/// and its line says that no known controller answered (the network first).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_known_controller_answering_is_one_it_cannot_catch_up() {
+    let mut t = Three::form().await;
+    for i in 0..3 {
+        t.m[i].stop().await;
+    }
+    t.start(1).await;
+    within("it cannot catch up, unanswered", || {
+        t.m[0].stuck_kind() == Some(crate::meeting::Stuck::Unanswered)
+    })
+    .await;
+    within("logged", || t.m[0].stuck_lines() >= 1).await;
+    assert!(
+        t.m[0]
+            .last_stuck_line()
+            .unwrap()
+            .starts_with("no known controller answered"),
+        "{:?}",
+        t.m[0].last_stuck_line()
+    );
+    assert_eq!(t.m[0].no_leader_lines(), 0);
     t.stop().await;
 }

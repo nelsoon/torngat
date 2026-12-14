@@ -191,8 +191,8 @@ pub struct Tally {
     pub answered: usize,
     /// The leader `needed` of them named the same, if one was.
     pub agreed: Option<Named>,
-    /// `needed` voters or more answered, and every answer was `NONE`: the cluster has no leader
-    /// now, and nothing is behind.
+    /// At least one voter answered, and every answer was `NONE`, whatever their number (Q273 b):
+    /// the voters this replica reaches have no leader now.
     pub no_leader: bool,
     /// Ids two answers named with another node, address or key (a voter lags or lies).
     pub disagreeing: Vec<NodeId>,
@@ -270,7 +270,7 @@ pub fn count(
             .into_iter()
             .find(|(_, votes)| *votes >= needed)
             .map(|(n, _)| n),
-        no_leader: answered >= needed && nones == answered,
+        no_leader: answered > 0 && nones == answered,
         disagreeing,
     }
 }
@@ -328,9 +328,10 @@ pub async fn round(wired: &Wired, wait: Duration) -> Option<Tally> {
     })
 }
 
-/// The voters a round counts in `membership` (this replica's committed one): both sets of a joint
-/// membership, each voter once. For an addition the union is the incoming set, which owns the
-/// cluster once the change ends; for a removal, the outgoing one.
+/// The voters a round counts in `membership` (this replica's committed one): the union of both
+/// sets of a joint membership, each voter once. During an addition that union is the incoming set
+/// (a superset of the outgoing one), which owns the cluster once the change ends; during a
+/// removal, the outgoing set.
 pub fn voters_of(membership: &openraft::Membership<NodeId, torngat_store::Node>) -> Vec<NodeId> {
     membership.voter_ids().collect()
 }
@@ -419,22 +420,23 @@ pub(crate) fn judge(
     }
     let me = leader.member();
     if crate::auth::takes_named(&me, &records, &left_out, votes) {
-        if records
-            .iter()
-            .any(|m| m.id != me.id && torngat_pki::digest_eq(&m.spki_sha256, &me.spki_sha256))
-        {
+        if pinned_for_another(&me, &records) {
             return Err("its key is pinned for another member record here");
         }
         return Ok(Judged::Introduce);
     }
-    let known = records.by_id(me.id).is_some_and(|m| {
-        m.node == me.node
-            && !m.removed
-            && m.kind == Kind::Controller
-            && !m.spki_sha256.is_empty()
-            && torngat_pki::digest_eq(&m.spki_sha256, &me.spki_sha256)
-            && votes
-    });
+    // The records take it under this id only while no later record of its node is there (they
+    // would take the node under that one).
+    let later = records.iter().any(|m| m.node == me.node && m.id > me.id);
+    let known = !later
+        && records.by_id(me.id).is_some_and(|m| {
+            m.node == me.node
+                && !m.removed
+                && m.kind == Kind::Controller
+                && !m.spki_sha256.is_empty()
+                && torngat_pki::digest_eq(&m.spki_sha256, &me.spki_sha256)
+                && votes
+        });
     if known {
         Ok(Judged::Known)
     } else {
@@ -442,10 +444,17 @@ pub(crate) fn judge(
     }
 }
 
+/// Whether `leader`'s key is pinned for a record of another id among `records`.
+fn pinned_for_another(leader: &Member, records: &[Member]) -> bool {
+    records
+        .iter()
+        .any(|m| m.id != leader.id && torngat_pki::digest_eq(&m.spki_sha256, &leader.spki_sha256))
+}
+
 /// What a round's agreed leader became ([`Wired::take_agreed`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Taken {
-    /// Its id has a record here: the records decide (a held introduction ends).
+    /// The records take it: they decide (a held introduction ends).
     Known,
     /// Held as the introduction: `true` when it replaced none or another one, `false` when it
     /// renewed the one held.
@@ -496,8 +505,9 @@ impl Introductions {
     /// life lasts and the bootstrap rule would take it as a named leader (`auth::takes_named`,
     /// Q153 a: no record of its id; or its node's record, neither removed nor removing, unpinned or
     /// pinned with its key, while the id is not a voter here or the record is not a controller's).
-    /// It ends for good at the end of its life, once the records take it, and once they hold its
-    /// id for another node or key, ended, or a later record of its node. While a record cannot be
+    /// It ends for good at the end of its life, once the records take it, once they hold its id
+    /// for another node or key, ended, or a later record of its node, and once its key is pinned
+    /// for a record of another id (as [`judge`] drops it). While a record cannot be
     /// read, none is introduced, and it is judged again once it can.
     pub(crate) fn current(
         &self,
@@ -511,8 +521,9 @@ impl Introductions {
         if left_out.unreadable && now < *until {
             return None;
         }
-        let lasts =
-            now < *until && crate::auth::takes_named(leader, records, left_out, votes(leader.id));
+        let lasts = now < *until
+            && crate::auth::takes_named(leader, records, left_out, votes(leader.id))
+            && !pinned_for_another(leader, records);
         if !lasts {
             *held = None;
             return None;
