@@ -327,12 +327,7 @@ async fn give_compute(e: &Env, node: &str) {
 async fn instance_lifecycle_through_agent() {
     let e = env().await;
     let runtime = FakeRuntime::default();
-    tokio::spawn(torngat_agent::run(
-        agent_cfg(&e, "n1").await,
-        runtime.clone(),
-        torngat_agent::storage::NoDriver,
-        torngat_agent::storage::FakeCrypt::default(),
-    ));
+    let _agent = agent(agent_cfg(&e, "n1").await, &runtime);
     give_compute(&e, "n1").await;
 
     // Node registers with inventory; identity comes from its certificate.
@@ -438,12 +433,7 @@ async fn instance_lifecycle_through_agent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agents_cannot_impersonate_or_touch_others() {
     let e = env().await;
-    tokio::spawn(torngat_agent::run(
-        agent_cfg(&e, "n1").await,
-        FakeRuntime::default(),
-        torngat_agent::storage::NoDriver,
-        torngat_agent::storage::FakeCrypt::default(),
-    ));
+    let _agent = agent(agent_cfg(&e, "n1").await, &FakeRuntime::default());
     give_compute(&e, "n1").await;
     eventually(&e.api, "/v1/platform/nodes/n1", "node n1", |v| {
         v["status"]["phase"] == "active"
@@ -575,17 +565,27 @@ async fn operations_complete_without_a_node_or_after_delete() {
     e.store.shutdown().await.unwrap();
 }
 
-/// An agent for `cfg` on `runtime`, with no storage.
+/// An agent for `cfg` on `runtime`, with no storage, started again when the roles it keeps change
+/// (`Stopped::Roles`), as `torngatd` does: a node given `compute` takes it up that way.
 fn agent(
     cfg: AgentConfig,
     runtime: &FakeRuntime,
 ) -> tokio::task::JoinHandle<torngat_agent::Stopped> {
-    tokio::spawn(torngat_agent::run(
-        cfg,
-        runtime.clone(),
-        torngat_agent::storage::NoDriver,
-        torngat_agent::storage::FakeCrypt::default(),
-    ))
+    let runtime = runtime.clone();
+    tokio::spawn(async move {
+        loop {
+            let stopped = torngat_agent::run(
+                cfg.clone(),
+                runtime.clone(),
+                torngat_agent::storage::NoDriver,
+                torngat_agent::storage::FakeCrypt::default(),
+            )
+            .await;
+            if stopped != torngat_agent::Stopped::Roles {
+                return stopped;
+            }
+        }
+    })
 }
 
 /// The delete of a running instance through the API and the real agent. While its node does not
@@ -775,7 +775,13 @@ async fn an_instance_deleted_before_its_node_got_it_is_never_started() {
         .await
         .unwrap();
     let runtime = FakeRuntime::default();
-    let _agent = agent(agent_cfg(&e, "n1").await, &runtime);
+    // Not given `compute`, and its agent run as before #167 PR 6 (keeping no roles): what is
+    // checked is the delete, not the placement.
+    let cfg = AgentConfig {
+        follow: None,
+        ..agent_cfg(&e, "n1").await
+    };
+    let _agent = agent(cfg, &runtime);
     let deadline = Instant::now() + Duration::from_secs(15);
     while e.store.get(&key).await.unwrap().is_some() {
         assert!(Instant::now() < deadline, "never removed");
@@ -818,12 +824,7 @@ async fn console_sessions_through_agent() {
     use futures::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
     let e = env().await;
-    tokio::spawn(torngat_agent::run(
-        agent_cfg(&e, "n1").await,
-        FakeRuntime::default(),
-        torngat_agent::storage::NoDriver,
-        torngat_agent::storage::FakeCrypt::default(),
-    ));
+    let _agent = agent(agent_cfg(&e, "n1").await, &FakeRuntime::default());
     give_compute(&e, "n1").await;
     let (s, op) = call(
         &e.api,

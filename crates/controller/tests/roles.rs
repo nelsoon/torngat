@@ -52,14 +52,12 @@ async fn call(
 /// A node that really joined (token, CSR, certificate) and runs an agent on `runtime`.
 async fn join_and_run(e: &Env, name: &str, runtime: FakeRuntime) -> AgentConfig {
     let cfg = joined(e, name).await;
-    // As `torngatd` runs it, keeping its roles: it reports its compute side, without which its
-    // `compute` takes no instance (#167 PR 6).
-    tokio::spawn(torngat_agent::run(
-        common::keeping(e, cfg.clone(), name),
-        runtime,
-        torngat_agent::storage::NoDriver,
-        torngat_agent::storage::FakeCrypt::default(),
-    ));
+    // As `torngatd` runs it, keeping its roles and started again when they change: it reports
+    // its compute side, without which its `compute` takes no instance (#167 PR 6).
+    let kept = common::keeping(e, cfg.clone(), name);
+    tokio::spawn(async move {
+        while start(&kept, runtime.clone()).await.ok() == Some(Stopped::Roles) {}
+    });
     e.wait_active(name).await;
     cfg
 }

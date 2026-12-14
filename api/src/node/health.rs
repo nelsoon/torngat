@@ -378,13 +378,7 @@ impl Node {
         if !set.state.is_eligible() {
             return set;
         }
-        match self.health_of(role) {
-            Some(h) if h.state == HealthState::Ready => set,
-            _ => EffectivePlacement {
-                state: Placement::Ineligible,
-                from: Some(PlacementFrom::Health),
-            },
-        }
+        derived(set, self.health_of(role).as_ref())
     }
 
     /// Whether the scheduler may place a new instance on this node, from its record alone: it
@@ -393,6 +387,18 @@ impl Node {
     pub fn takes_instances(&self) -> bool {
         self.spec.roles.contains(&Role::Compute)
             && self.placement_of(Role::Compute).state.is_eligible()
+    }
+}
+
+/// Row 3 of the effective placement: what an administrator set (`set`), closed from the role's
+/// `health` unless it is `ready`.
+fn derived(set: EffectivePlacement, health: Option<&RoleHealth>) -> EffectivePlacement {
+    if !set.state.is_eligible() || health.is_some_and(|h| h.state == HealthState::Ready) {
+        return set;
+    }
+    EffectivePlacement {
+        state: Placement::Ineligible,
+        from: Some(PlacementFrom::Health),
     }
 }
 
@@ -409,7 +415,8 @@ pub fn roles_view(node: &Node) -> Vec<RoleStatus> {
             listed.then(|| RoleStatus {
                 role,
                 placement: (role == Role::Compute).then(|| {
-                    let effective = node.placement_of(role);
+                    // The health above, not computed a second time.
+                    let effective = derived(node.spec.placement_of(role), health.as_ref());
                     let reason = match effective.from {
                         Some(PlacementFrom::Health) => Some(
                             health
