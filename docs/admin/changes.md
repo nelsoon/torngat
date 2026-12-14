@@ -50,9 +50,11 @@ node; without them no update can be made.
 - A node's labels can now be set: `torngat node set-labels`, or `labels` in `PATCH /v1/platform/nodes/{node}`, which
   refused them before. Nothing decides from them yet.
 - While you update the controllers, a join served by a controller of the previous version ignores registrations:
-  the node joins with the roles for new nodes and no label, and its registration stays (delete it). Update every
-  controller before you register nodes.
-- Going back to the previous version: registrations stay in the cluster and are ignored; labels set on nodes stay.
+  the node joins with the roles for new nodes and no label, its registration stays beside it (delete it), and a token
+  not bound to the name joins it. The rule of the token bound to the name holds only once every controller runs this
+  release. Update every controller before you register nodes.
+- Going back to the previous version: registrations stay in the cluster and are ignored, and a token not bound to a
+  registered name joins it again; labels set on nodes stay.
 
 ## A join makes the node's record (breaking)
 

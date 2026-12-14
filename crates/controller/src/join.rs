@@ -465,9 +465,9 @@ impl std::fmt::Display for Given {
 /// lost its name in between leaves its token as it was. A setting or a registration changed in
 /// between is read again and the write tried again, at most [`READING_TRIES`] times in all, and
 /// for a token not bound to the name the registration alone is read once more after the last: a
-/// registration made in between refuses a token that is not
-/// `bound` to the name (Q253 b) however often it changed. How each failure is answered:
-/// [`write_failed`]. Returns what the node was given.
+/// registration made in between refuses a token that is not `bound` to the name (Q253 b) however
+/// often it changed. How each failure is answered: [`write_failed`]. Returns what the node was
+/// given.
 pub(crate) async fn enroll_in_one_write(
     store: &Store,
     tkey: Key,
@@ -629,7 +629,9 @@ fn only_readings_failed(e: &StoreError) -> bool {
 ///   the token was used, deleted or changed since it was checked, [`denied`]. Otherwise the
 ///   name's (with the setup's or the registration's or not): another join took it, and the token
 ///   is untouched. Only the setup's or the registration's (they kept changing): `ABORTED`, retry;
-///   the token is untouched.
+///   the token is untouched. A token bound to the name can get `ABORTED` when its registration
+///   became unreadable after the last try (the read after it is only for an unbound token); its
+///   retry then answers `FAILED_PRECONDITION` ([`Registration::admits`]).
 /// - `Closed`, `Raft`, `Io`, `Unavailable`: the stop, the failure or the store's deadline can
 ///   come after the entry was appended or committed, or the answer be lost: [`not_confirmed`].
 /// - Anything else as any store error ([`store_err`]): `NotLeader` is answered before anything
@@ -1914,20 +1916,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_registration_that_cannot_be_read_refuses_the_join() {
         let (_dir, store) = crate::node_index::tests::store().await;
-        let at = r#""create_time":"2026-12-14T10:00:00Z""#;
+        let stored = |version: u32, serial: Option<&str>| {
+            serde_json::json!({"version": version, "roles": [], "labels": {}, "ek_sha256": null,
+                "serial": serial, "bmc_address": null, "create_time": "2026-12-14T10:00:00Z"})
+            .to_string()
+        };
         for (name, value) in [
-            (
-                "n1",
-                format!(
-                    r#"{{"version":2,"roles":[],"labels":{{}},"ek_sha256":null,"serial":null,"bmc_address":null,{at}}}"#
-                ),
-            ),
-            (
-                "n2",
-                format!(
-                    r#"{{"version":1,"roles":[],"labels":{{}},"ek_sha256":null,"serial":"s1","bmc_address":null,{at}}}"#
-                ),
-            ),
+            ("n1", stored(2, None)),
+            ("n2", stored(1, Some("s1"))),
             ("n3", "not json".to_owned()),
         ] {
             let node = Name::new(name).unwrap();
@@ -1959,9 +1955,9 @@ mod tests {
     /// keys, the join, which reads and uses it up; the API's registrations, which write, list and
     /// delete it for an administrator; the type in `api/`, which names it in its documentation;
     /// the restore (`crates/torngatd/src/backup.rs`), which leaves out the registration of the
-    /// name it enrolls. Nothing a node sends (`Register`, its reports, its streams) reads or changes it. A source
-    /// check: a signal, not a proof (a key built from parts would pass it; a prefix reader such as
-    /// the backup sees every key).
+    /// name it enrolls. Nothing a node sends (`Register`, its reports, its streams) reads or
+    /// changes it. A source check: a signal, not a proof (a key built from parts would pass it;
+    /// the backup, a prefix reader, copies every key, this one included, without naming it).
     #[test]
     fn a_registration_is_named_only_by_the_join_and_the_api() {
         const ALLOWED: [&str; 5] = [

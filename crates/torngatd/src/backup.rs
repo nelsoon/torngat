@@ -959,7 +959,10 @@ pub(crate) async fn fill(
     // backup was made) is not restored, never left beside the node (#167).
     let registration = keys::node_registration(name)?;
     for (k, v) in rows {
-        if restored(&k, &me)? && k != registration {
+        if k == registration {
+            tracing::info!(node = %name,
+                "the registration of the node is not restored: this node is enrolled");
+        } else if restored(&k, &me)? {
             let v = kept_value(&k, v, ("the backup", "the restore"))?;
             store.put(k, v, Precondition::Absent).await?;
         }
