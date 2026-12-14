@@ -516,19 +516,27 @@ impl Introductions {
         votes: impl FnOnce(NodeId) -> bool,
         now: Instant,
     ) -> Option<Member> {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let (leader, until) = held.as_ref()?;
-        if left_out.unreadable && now < *until {
+        // `votes` reads the store: it is called with the lock released.
+        let (leader, until) = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        if left_out.unreadable && now < until {
             return None;
         }
-        let lasts = now < *until
-            && crate::auth::takes_named(leader, records, left_out, votes(leader.id))
-            && !pinned_for_another(leader, records);
+        let lasts = now < until
+            && crate::auth::takes_named(&leader, records, left_out, votes(leader.id))
+            && !pinned_for_another(&leader, records);
         if !lasts {
-            *held = None;
+            // Ends the one judged: an introduction held again meanwhile is judged on its own.
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            if held.as_ref() == Some(&(leader, until)) {
+                *held = None;
+            }
             return None;
         }
-        Some(leader.clone())
+        Some(leader)
     }
 
     /// Whether `ip` is the address of the leader introduced at `now` ([`Introductions::current`],

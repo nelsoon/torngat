@@ -28,10 +28,11 @@
 //! - [`Watch::ask`] (on every member, #141): after a sample with no working leader, one round of
 //!   `Cluster.Leader` to the voters this replica knows ([`torngat_peer::leader`]); a leader a
 //!   majority of them name, which its records do not hold, is introduced to its listeners. After
-//!   [`Timing::no_leader`] without a working leader and no agreed leader, the last round's answers
-//!   decide the report ([`Watch::report`], Q273 b): some voter named a leader, or none answered,
-//!   and the member cannot catch up by itself, logged at error once a minute; every answer
-//!   `NONE`, and the cluster has no leader, logged at warn. [`naming`] (on every controller's peer
+//!   [`Timing::no_leader`] without a working leader and no agreed leader, the round of the last
+//!   failed sample decides the report ([`Watch::report`], Q273 b); a sample that made none
+//!   reports nothing. Some voter named a leader, none gave an answer it can use, or none could be
+//!   asked: the member cannot catch up by itself, logged at error once a minute. Every answer
+//!   `NONE`: the cluster has no leader, logged at warn. [`naming`] (on every controller's peer
 //!   listener) answers the call.
 //! - [`lineage`] (on every controller): reads the recovery record. On the forced controller,
 //!   while it leads and the record is active, it calls every old voter still `waiting`, every
@@ -165,8 +166,10 @@ pub(crate) enum Stuck {
     /// Some voter it knows named a leader, but no majority agreed on one, or the one agreed on
     /// was dropped.
     Named,
-    /// No voter it knows answered.
+    /// Voters were asked, and none gave an answer it can use.
     Unanswered,
+    /// No voter could be asked: none it knows is askable, or its records cannot be read.
+    Unasked,
 }
 
 /// What the rounds of a replica without a working leader say for its report (#141, Q273 b).
@@ -181,20 +184,52 @@ enum Report {
 /// The warn line of [`Report::NoLeader`].
 const NO_LEADER_LINE: &str = "the controllers this member reaches have no leader";
 /// The error line of [`Stuck::Named`].
-const NAMED_LINE: &str = "fewer than a majority of the controllers this member knows name a \
-     leader: it cannot catch up by itself; see the admin guide, 'A controller that was away too long'";
+const NAMED_LINE: &str = "no leader a majority of the controllers this member knows name could \
+     be taken: it cannot catch up by itself; see the admin guide, 'A controller that was away too \
+     long'";
 /// The error line of [`Stuck::Unanswered`].
-const UNANSWERED_LINE: &str = "no known controller answered: this member cannot catch up by \
-     itself; check the network to the controllers it knows first, then see the admin guide, 'A \
-     controller that was away too long'";
+const UNANSWERED_LINE: &str = "no controller this member knows gave an answer it can use: it \
+     cannot catch up by itself; check the network to the controllers it knows first, then see the \
+     admin guide, 'A controller that was away too long'";
+/// The error line of [`Stuck::Unasked`].
+const UNASKED_LINE: &str = "this member has no controller it knows that it can ask, or cannot \
+     read its records: it cannot catch up by itself; see the admin guide, 'A controller that was \
+     away too long'";
+
+/// What the last sample's round of `Cluster.Leader` was (#141, [`Watch::ask`]).
+#[derive(Debug, Default)]
+enum Last {
+    /// No round since the last read made: that read was made, or the sample's read failed for
+    /// another cause than a leader (a store error, no randomness, a member not asked), or this
+    /// replica is noted refused. Nothing to report.
+    #[default]
+    None,
+    /// A round was due, and no voter could be asked ([`Stuck::Unasked`]).
+    Unasked,
+    /// The round made.
+    Made(Tally),
+}
+
+impl Last {
+    /// What this round says for [`Watch::report`], once one is due.
+    fn report(&self) -> Option<Report> {
+        Some(match self {
+            Last::None => return None,
+            Last::Unasked => Report::Stuck(Stuck::Unasked),
+            Last::Made(t) if t.no_leader => Report::NoLeader,
+            Last::Made(t) if t.answered > 0 => Report::Stuck(Stuck::Named),
+            Last::Made(_) => Report::Stuck(Stuck::Unanswered),
+        })
+    }
+}
 
 /// What a replica's rounds of `Cluster.Leader` gave (#141, [`Watch::ask`]).
 #[derive(Debug, Default)]
 struct Rounds {
     /// When a round last agreed on a leader, known here or introduced.
     agreed: Option<Instant>,
-    /// The last round's tally; `None` when the last sample made no round (no one to ask).
-    last: Option<Tally>,
+    /// The last failed sample's round; a report is made only from it ([`Watch::report`]).
+    last: Last,
     /// The lines already logged, at most once per [`Timing::slow_round`] per member and cause.
     noted: Noted,
 }
@@ -335,6 +370,11 @@ impl Watch {
             }
         })?;
         *self.working.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        // A read made: no round of an earlier sample is reported once it fails again.
+        self.rounds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last = Last::None;
         let rows = torngat_members::raft_prefix()
             .ok()
             .and_then(|p| read.read_prefixes(&[p]).ok());
@@ -398,6 +438,10 @@ impl Watch {
     /// listeners, unless it is dropped. Answers are never kept from one round to the next.
     async fn ask(&self, failed: &torngat_peer::read::ReadError) {
         if !self.asks_after(failed) {
+            self.rounds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last = Last::None;
             return;
         }
         let tally = torngat_peer::leader::round(&self.wired, self.timing.call).await;
@@ -437,7 +481,7 @@ impl Watch {
         if matches!(taken, Some((_, Taken::Known | Taken::Introduced(_)))) {
             rounds.agreed = Some(Instant::now());
         }
-        rounds.last = tally;
+        rounds.last = tally.map_or(Last::Unasked, Last::Made);
     }
 
     /// Why this replica cannot catch up by itself, if it cannot ([`Watch::report`]; tests).
@@ -451,9 +495,10 @@ impl Watch {
 
     /// What this replica reports (Q273 b), once it has had no working leader for
     /// [`Timing::no_leader`], no refusal of it as removed is noted and no round in that time agreed
-    /// on a leader (known or introduced; a dropped one is none), from the last round's answers:
-    /// every one `NONE`, whatever their number, is [`Report::NoLeader`]; some voter naming a leader
-    /// is [`Stuck::Named`]; no answer, or no round, is [`Stuck::Unanswered`].
+    /// on a leader (known or introduced; a dropped one is none), from the round of the last
+    /// failed sample only ([`Last`]): none made, nothing; every answer `NONE`, whatever their
+    /// number, is [`Report::NoLeader`]; some voter naming a leader is [`Stuck::Named`]; no answer it
+    /// can use is [`Stuck::Unanswered`]; no voter to ask is [`Stuck::Unasked`].
     fn report(&self) -> Option<Report> {
         if self.refused.load(std::sync::atomic::Ordering::SeqCst)
             || self.without_leader() < self.timing.no_leader
@@ -467,11 +512,7 @@ impl Watch {
         {
             return None;
         }
-        Some(match &rounds.last {
-            Some(t) if t.no_leader => Report::NoLeader,
-            Some(t) if t.answered > 0 => Report::Stuck(Stuck::Named),
-            _ => Report::Stuck(Stuck::Unanswered),
-        })
+        rounds.last.report()
     }
 
     /// Logs, at most once per [`Timing::slow_round`], what [`Watch::report`] says: at error that
@@ -493,14 +534,15 @@ impl Watch {
             }
             Some(Report::Stuck(Stuck::Named)) => NAMED_LINE,
             Some(Report::Stuck(Stuck::Unanswered)) => UNANSWERED_LINE,
+            Some(Report::Stuck(Stuck::Unasked)) => UNASKED_LINE,
         };
         let known = self.committed().0.len();
         let own = self.wired.store.id();
         let mut rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
-        let (asked, answered) = rounds
-            .last
-            .as_ref()
-            .map_or((0, 0), |t| (t.asked, t.answered));
+        let (asked, answered) = match &rounds.last {
+            Last::Made(t) => (t.asked, t.answered),
+            _ => (0, 0),
+        };
         if !rounds
             .noted
             .due(own, "cannot catch up", self.timing.slow_round)

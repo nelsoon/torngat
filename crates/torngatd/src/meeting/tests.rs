@@ -2392,7 +2392,7 @@ async fn with_one_of_its_two_known_voters_down_it_waits_and_then_catches_up() {
         t.m[0]
             .last_stuck_line()
             .unwrap()
-            .starts_with("fewer than a majority")
+            .starts_with("no leader a majority")
     );
     assert_eq!(t.m[0].wired().introduced(), None);
     assert!(t.m[0].applied() < last);
@@ -2627,7 +2627,7 @@ async fn voters_that_all_answer_none_are_a_cluster_without_a_leader_whatever_the
 }
 
 /// Q273 b, case 3: no controller it knows answers (all of them down here). It cannot catch up,
-/// and its line says that no known controller answered (the network first).
+/// and its line says that no known controller gave an answer it can use (the network first).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_known_controller_answering_is_one_it_cannot_catch_up() {
     let mut t = Three::form().await;
@@ -2644,10 +2644,66 @@ async fn no_known_controller_answering_is_one_it_cannot_catch_up() {
         t.m[0]
             .last_stuck_line()
             .unwrap()
-            .starts_with("no known controller answered"),
+            .starts_with("no controller this member knows gave an answer"),
         "{:?}",
         t.m[0].last_stuck_line()
     );
     assert_eq!(t.m[0].no_leader_lines(), 0);
     t.stop().await;
+}
+
+/// Fix round 3, S1: a member behind a leader it knows (here its apply held back past
+/// `no_leader`, so its reads behind the leader end in `Store(Unavailable)`) makes no round, and
+/// reports nothing from an earlier round or from none: no "cannot catch up" line. Before: the
+/// report ran after every failed sample and read no round as no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_behind_a_leader_it_knows_reports_no_stuck_line() {
+    let t = Three::form().await;
+    let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+    let f = (1..=3).find(|i| *i != l).unwrap() as usize - 1;
+    let stall = Q.no_leader * 8;
+    t.m[f]
+        .store()
+        .stall_apply_until(tokio::time::Instant::now() + stall)
+        .unwrap();
+    let last = put(&t.stores(&[l]), "while-stalled").await;
+    let end = Instant::now() + stall;
+    while Instant::now() < end {
+        assert_eq!(
+            t.m[f].stuck_lines(),
+            0,
+            "a stuck line while behind a known leader"
+        );
+        assert_eq!(t.m[f].stuck_kind(), None);
+        tokio::time::sleep(Q.sample).await;
+    }
+    applied(t.m[f].store(), last).await;
+    assert_eq!(t.m[f].stuck_lines(), 0);
+    t.stop().await;
+}
+
+/// Fix round 3, S1 and N2: what the last failed sample's round says. No round made in it, nothing
+/// (before: read as no answer); a round due with no voter to ask, its own kind (before:
+/// [`Stuck::Unanswered`], "check the network"); answers skipped as unusable are no answer.
+#[test]
+fn a_report_comes_only_from_a_round_made_in_the_sample() {
+    use torngat_peer::leader::Tally;
+    let made = |answered, no_leader| {
+        Last::Made(Tally {
+            total: 3,
+            needed: 2,
+            asked: 2,
+            answered,
+            no_leader,
+            ..Tally::default()
+        })
+    };
+    assert_eq!(Last::None.report(), None);
+    assert_eq!(Last::Unasked.report(), Some(Report::Stuck(Stuck::Unasked)));
+    assert_eq!(made(2, true).report(), Some(Report::NoLeader));
+    assert_eq!(made(1, false).report(), Some(Report::Stuck(Stuck::Named)));
+    assert_eq!(
+        made(0, false).report(),
+        Some(Report::Stuck(Stuck::Unanswered))
+    );
 }

@@ -666,7 +666,7 @@ of the model from day one.
 - A member that was away (#141, `torngat_peer::leader`, `Watch::ask` in `crates/torngatd/src/meeting.rs`): a
   replica that missed the whole addition of a controller refuses that controller (its records do not hold it),
   so when that controller leads, the replica asks, at each 10 s sample without a working leader, every voter of
-  its committed membership it holds as a controller (`Cluster.Leader`, over the dialer's kept connection to each)
+  its committed membership (the union of both sets of a joint one) it holds as a controller (`Cluster.Leader`, over the dialer's kept connection to each)
   which leader it follows; only a controller that votes in its own committed membership names one, from a read
   behind its leader's read index. A leader the replica's records do not take (its record a controller's, pinned
   with its key, and its id a voter here) is introduced only when more than half of those voters (the replica
@@ -678,9 +678,11 @@ of the model from day one.
   most about 31 s), and may send only appends and snapshots, under its own id, until the records take it; it ends
   too when its record is another node's or key's, or ended, and when a round agrees on another leader (one the
   records take, or one dropped). After 60 s without a working leader, and with no agreed leader (a dropped one
-  is none) in that time, the last round's answers decide what the member reports, once a minute (Q273 b): some
-  voter named a leader but too few agreed (one of three voters replaced while it was away, or down), or none
-  answered, and it cannot catch up by itself, logged at error (the second line says to check the network first),
+  is none) in that time, the round of the last sample decides what the member reports, once a minute (Q273 b; a
+  sample whose read failed for another cause, such as a store error, makes no round and reports nothing): some
+  voter named a leader but none a majority named could be taken (one of three voters replaced while it was away,
+  or down, or a leader its records refuse), none gave an answer it can use, or none could be asked, and it cannot
+  catch up by itself, logged at error (the second line says to check the network first),
   and the operator takes its role away and gives it back (docs/admin/nodes.md, "A controller that was away too
   long"); every answer `NONE`, whatever their number, and the cluster has no leader, logged at warn, with no
   repair.

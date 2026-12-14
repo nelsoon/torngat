@@ -738,17 +738,16 @@ async fn an_agreed_leader_with_a_record_here_is_judged_by_that_record() {
     };
     let dropped = |t: &Taken| matches!(t, Taken::Dropped(_));
     let other_key = Cred::new(&c.ca, "m2", now);
-    let cases: Vec<(&str, Named, bool)> = vec![
+    let cases: Vec<(&str, Named)> = vec![
         (
             "a record pinned with another key",
             of(2, &r.creds[&2], &other_key),
-            true,
         ),
-        ("a removed record", of(3, &r.creds[&3], &r.creds[&3]), true),
-        ("a removing record", of(4, &r.creds[&4], &r.creds[&4]), true),
-        ("a key pinned for another id", of(9, &d, &r.creds[&2]), true),
+        ("a removed record", of(3, &r.creds[&3], &r.creds[&3])),
+        ("a removing record", of(4, &r.creds[&4], &r.creds[&4])),
+        ("a key pinned for another id", of(9, &d, &r.creds[&2])),
     ];
-    for (case, leader, _) in &cases {
+    for (case, leader) in &cases {
         let t = r.wired.take_agreed(leader);
         assert!(dropped(&t), "{case}: {t:?}");
     }
@@ -1097,4 +1096,26 @@ async fn the_leader_is_named_only_to_a_member_and_only_by_a_voter_asked_at_its_p
     c.change(1, |m| m.spki_sha256 = other);
     assert!(ask(1).await.is_err());
     c.stop_all().await;
+}
+
+/// Fix round 3, senior N4: an introduction lasts while its id's record here, pinned with its key,
+/// is a standby's, even while that id votes here (Q153 a: the records do not let it lead); it ends
+/// once that record is a controller's.
+#[test]
+fn an_introduction_lasts_over_a_pinned_voting_standby_record() {
+    let slot = Introductions::with_life(Duration::from_secs(60));
+    let t0 = Instant::now();
+    let e = record(10, Kind::Controller);
+    let standby = vec![record(10, Kind::Standby)];
+    assert!(slot.hold(e.clone(), t0));
+    assert_eq!(
+        slot.current(&standby, &LeftOut::default(), |_| true, t0),
+        Some(e.clone())
+    );
+    assert_eq!(slot.held(), Some(e.clone()));
+    assert_eq!(
+        slot.current(std::slice::from_ref(&e), &LeftOut::default(), |_| true, t0),
+        None
+    );
+    assert_eq!(slot.held(), None);
 }

@@ -427,24 +427,32 @@ up, still controllers, and to name the same leader. In a cluster of three contro
 it was away is enough to stop it: of the three it knows, only one is left to answer, and one of three is not more than
 half. This is on purpose: a single controller never decides alone which leader a returning member takes.
 
-After a minute without a leader, its log says which of three cases it is in, once a minute, with how many
-controllers it knows (`known`), asked (`asked`) and answered (`answered`). Meanwhile `torngat member list`, on the
-leader, shows it far `BEHIND`, with a `LAST CONTACT` that keeps growing.
+After a minute without a leader, its log says which case it is in, once a minute, with how many controllers it
+knows (`known`), asked (`asked`) and answered (`answered`). Meanwhile `torngat member list`, on the leader, shows it
+far `BEHIND`, with a `LAST CONTACT` that keeps growing. Before acting on one of the error lines, first check that
+more than half of the controllers are up and have a leader (`torngat member list` answers); during a loss of
+majority do nothing to this member.
 
-- At error: `fewer than a majority of the controllers this member knows name a leader: it cannot catch up by
+- At error: `no leader a majority of the controllers this member knows name could be taken: it cannot catch up by
   itself; see the admin guide, 'A controller that was away too long'`. Some of the controllers it knows name a
-  leader, but too few of them to take it. If some of the controllers it knows are only down for now, start them
-  again: it catches up by itself once more than half of them are back, and the line stops. If they were replaced,
-  repair it by hand (below).
-- At error: `no known controller answered: this member cannot catch up by itself; check the network to the
-  controllers it knows first, then see the admin guide, 'A controller that was away too long'`. None of the
-  controllers it knows answered. Check the network first: from this node, the peer addresses (port 7445) of the
-  controllers it knew. If they are reachable and simply gone (all of them replaced while it was away), repair it by
-  hand (below).
+  leader, but too few of them to take it; or more than half of them name one, and this member's own records refuse
+  it (its record there is for another node or key, or ended). In that second case, check that leader's record with
+  `torngat member list` on the leader. If some of the controllers it knows are only down for now, start them again:
+  it catches up by itself once more than half of them are back, and the line stops. If they were replaced, repair
+  it by hand (below).
+- At error: `no controller this member knows gave an answer it can use: it cannot catch up by itself; check the
+  network to the controllers it knows first, then see the admin guide, 'A controller that was away too long'`. None
+  of the controllers it knows answered, or none answered in a way it can use. Check the network first: from this
+  node, the peer addresses (port 7445) of the controllers it knew. If they are reachable and simply gone (all of
+  them replaced while it was away), repair it by hand (below).
+- At error: `this member has no controller it knows that it can ask, or cannot read its records: it cannot catch
+  up by itself; see the admin guide, 'A controller that was away too long'`. Its copy of the store names no other
+  controller it could ask, or a record in it cannot be read. Repair it by hand (below).
 - At warn: `the controllers this member reaches have no leader`. The controllers it reaches answered, and none of
-  them has a leader: the cluster itself has none now (it lost its majority), and there is nothing to catch up to.
-  Check that the other controllers are up and that they reach each other. Do not repair this member, and never run
-  `torngatd member reset` while the cluster has lost its majority: it would drop a copy the cluster may need.
+  them has a leader: the cluster itself has none now (it lost its majority), or the only ones it reaches have none,
+  and there is nothing to catch up to. Check that the other controllers are up and that they reach each other. Do
+  not repair this member, and never run `torngatd member reset` while the cluster has lost its majority: it would
+  drop a copy the cluster may need.
 
 To repair it by hand:
 
