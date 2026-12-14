@@ -211,7 +211,7 @@ check(sum(k == "ATTACH_HOST_IMAGE" for _, k, _ in walk(w)) == 1, "ATTACH_HOST_IM
 # BASH_ENV or LD_PRELOAD, services, another upload path or run id) is a difference.
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 UPLOAD = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
-TOOLCHAIN = "dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc"
+TOOLCHAIN = "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31"
 ATTEST = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
 # The files publish.sh attaches (not the host image while ATTACH_HOST_IMAGE is no), one per line.
 SUBJECTS = "dist/binaries/torngat_*_x86_64-linux-musl\ndist/image/torngat-platform_*.raw\ndist/SHA256SUMS\n"
@@ -351,12 +351,12 @@ mutant 'the word secrets in a comment' 's|^  # The only job that can read|  # se
 mutant 'a ${{ }} in a run script' 's|--out dist/image --dev$|--out ${{ github.token }} --dev|'
 mutant 'environment release on the dry run' 's|^  image-dry-run:$|&\n    environment: release|'
 mutant 'pull_request_target trigger' 's|^  pull_request:$|  pull_request_target:|'
-mutant 'an action pinned to a tag' 's|dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc|dtolnay/rust-toolchain@v1|'
-mutant 'an action at a SHA not pinned elsewhere' 's|rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc|rust-toolchain@0123456789abcdef0123456789abcdef01234567|'
+mutant 'an action pinned to a tag' 's|dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31|dtolnay/rust-toolchain@v1|'
+mutant 'an action at a SHA not pinned elsewhere' 's|rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31|rust-toolchain@0123456789abcdef0123456789abcdef01234567|'
 mutant 'a cache setting' 's|^          targets: x86_64-unknown-linux-musl$|&\n          cache: true|'
-mutant 'a plain actions/cache step' 's|^      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc.*|      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
-mutant 'an actions/cache/restore step' 's|^      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc.*|      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
-mutant 'an actions/cache/save step' 's|^      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc.*|      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
+mutant 'a plain actions/cache step' 's|^      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31.*|      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
+mutant 'an actions/cache/restore step' 's|^      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31.*|      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
+mutant 'an actions/cache/save step' 's|^      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31.*|      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
 mutant 'actions/cache named in a comment' 's|^      - run: scripts/release/build-image.sh .* --dev$|& # actions/cache|'
 mutant 'a wider permission on publish' '/^  publish:$/,/^    steps:$/s|^      actions: read$|      actions: write|'
 mutant 'image job on every event' '0,/^    if: github.event_name == .push. && github.ref_type == .tag.$/s//    if: always()/'
