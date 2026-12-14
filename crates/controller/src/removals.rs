@@ -229,11 +229,11 @@ impl Held {
 /// leadership before each write:
 ///
 /// 1. opens a removal (number plus 1) where the role is absent, none is open, and an instance is
-///    assigned to the node or the node reports its compute side not `off`, of no removal or of
-///    another than the one that ended last (a repair: a role taken away before this release, a
-///    restore, an instance placed by a pass that read the roles before, or after an end); in one
-///    transaction conditioned on the node record as read, so that no record is left for a node
-///    deleted meanwhile;
+///    assigned to the node or the node reports its compute side not `off`, keeping instances or
+///    unable to count them, of no removal or of another than the one that ended last (a repair:
+///    a role taken away before this release, a restore, an instance placed by a pass that read
+///    the roles before, or after an end); in one transaction conditioned on the node record as
+///    read, so that no record is left for a node deleted meanwhile;
 /// 2. ends one `cancelled` where the role is back and it has no force (a repair: the API gives
 ///    the role back and cancels in one write);
 /// 3. takes off the node each instance wanted stopped and reported stopped at its current
