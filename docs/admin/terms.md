@@ -60,6 +60,11 @@ leader needs, votes, and can lead. A node with it is a *controller*. `torngatd i
 node with it is a *standby controller*, shortened to *standby*. The two differ in what the node may do: a controller
 votes and can lead, a standby only keeps a copy. See [Standby controllers](nodes.md#standby-controllers).
 
+<a id="placement"></a>**Eligible, ineligible** (a node's placement): whether new work goes to a node (new instances and
+image imports) or to its `compute` role (new instances). An administrator sets it (`torngat node ineligible`,
+`torngat node eligible`); `eligible` is the default. It stops and moves nothing already on the node, and the role's goes
+with the role. See [Stop placing work on a node or on compute](nodes.md#stop-placing-work-on-a-node-or-on-compute).
+
 <a id="automatic-setup"></a>**Automatic setup**: the roles an administrator sets for new nodes
 (`torngat new-nodes set-roles`). A node receives them once, when it joins; changing the setting later changes no node
 that has already joined. Only `compute`, `storage` and `gateway`. See [Give roles to new nodes

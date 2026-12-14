@@ -1475,3 +1475,43 @@ async fn a_report_cannot_set_labels() {
     );
     e.store.shutdown().await.unwrap();
 }
+
+/// #167 PR 5: a node's placement is an administrator's only. What its agent reports at
+/// `Register`, with placement fields at any level, changes neither the node's nor the role's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_report_cannot_change_a_placement() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = join_and_run(&e, "n2", FakeRuntime::default()).await;
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let uri = "/v1/platform/nodes/n2";
+    // With the etag, read again while the node's own reports move it.
+    for _ in 0..4 {
+        let (_, cur) = call(&api, "GET", uri, None).await;
+        let mut spec = cur["spec"].clone();
+        spec["placement"] = json!("ineligible");
+        spec["role_placement"] = json!({"compute": "ineligible"});
+        let body = json!({"etag": cur["metadata"]["etag"], "spec": spec});
+        if call(&api, "PATCH", uri, Some(body)).await.0 != StatusCode::CONFLICT {
+            break;
+        }
+    }
+    let before = stored(&e, "n2").await;
+    assert!(!before.spec.takes_instances(), "{:?}", before.spec);
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    for status in [
+        json!({"agent_version": "9.9.9", "placement": "eligible"}),
+        json!({"agent_version": "9.9.9", "role_placement": {}}),
+        json!({"agent_version": "9.9.9", "spec": {"roles": ["compute"]}}),
+        json!({"agent_version": "9.9.9"}),
+    ] {
+        // Accepted or refused, the report changes no placement.
+        let _ = register(&mut c, status.clone()).await;
+        assert_eq!(stored(&e, "n2").await.spec, before.spec, "{status}");
+    }
+    several_passes().await;
+    assert_eq!(stored(&e, "n2").await.spec, before.spec);
+    e.store.shutdown().await.unwrap();
+}

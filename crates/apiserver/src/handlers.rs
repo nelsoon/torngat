@@ -5,17 +5,18 @@ use std::sync::PoisonError;
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus};
 use torngat_api::meta::Cell;
-use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Role};
+use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Placement, Role};
 use torngat_api::operation::Operation;
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
 use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
+use crate::auth::ClientKey;
 use crate::crud::{CAS_RETRIES, Kind, Update};
 use crate::revision::{check_etag, etag};
 use crate::{ApiError, AppState};
@@ -602,25 +603,28 @@ const NODES: Kind = Kind {
     path: "nodes",
 };
 
-/// Changes a node's roles and target host version, the only parts of its spec that an
-/// administrator sets here, and its labels (#167, owner's decision Q254 b; checked as every
-/// object's, read by nothing in this release). They come from this call alone, never from what
-/// the node reports. A node being removed takes no change.
+/// Changes a node's roles, target host version and placement (#167 PR 5), the only parts of its
+/// spec that an administrator sets here, and its labels (#167, owner's decision Q254 b; checked
+/// as every object's, read by nothing in this release). They come from this call alone, never
+/// from what the node reports. A node being removed takes no change.
 pub async fn update_node(
     State(st): State<AppState>,
     Path(node): Path<String>,
-    b: Result<Json<Update<NodeSpec>>, JsonRejection>,
+    Extension(by): Extension<ClientKey>,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
-    let mut upd = body(b)?;
+    let mut upd = node_update(body(b)?)?;
     // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
     // strict reader): it is read here, once, and the spec checked and stored has no target.
     let mut clears = false;
-    if let Some(spec) = upd.spec_mut()
-        && spec.host_version.as_deref() == Some("")
-    {
-        spec.host_version = None;
-        clears = true;
+    if let Some(spec) = upd.spec_mut() {
+        if spec.host_version.as_deref() == Some("") {
+            spec.host_version = None;
+            clears = true;
+        }
+        // A role's entry `eligible` is no entry.
+        spec.role_placement.retain(|_, p| !p.is_eligible());
     }
     let has_etag = upd.has_etag();
     // The target before and after, when a check let a change of it through; logged once the
@@ -632,6 +636,11 @@ pub async fn update_node(
     // What a change of `compute` writes with the node record, decided by the check of each
     // attempt (#240 RR-6): the removal record, in the same write.
     let compute = std::sync::Mutex::new(None::<ComputeChange>);
+    // The placement of the node and of `compute` (absent: the node does not hold it) after a
+    // change of either, for the log. `check` resets it: `update_writing` calls `check` on every
+    // attempt or on none (an attempt whose stored spec differs from the first's is aborted), so
+    // what is left is the last attempt's.
+    let placed = std::sync::Mutex::new(None::<(Placement, Option<Placement>)>);
     let check = async |old: Node, new: NodeSpec| {
         if let Ok(mut b) = before.lock() {
             *b = Some(old.spec.clone());
@@ -639,15 +648,18 @@ pub async fn update_node(
         if let Ok(mut c) = compute.lock() {
             *c = None;
         }
+        if let Ok(mut p) = placed.lock() {
+            *p = None;
+        }
         if old.status.phase == NodePhase::Decommissioned {
             return Err(ApiError::FailedPrecondition(format!(
                 "node {} is being removed",
                 old.metadata.name
             )));
         }
-        if (&old.spec.profile, old.spec.unschedulable) != (&new.profile, new.unschedulable) {
+        if old.spec.profile != new.profile {
             return Err(ApiError::InvalidArgument(
-                "only the roles and the host version of a node can change".into(),
+                "only the roles, the host version and the placement of a node can change".into(),
             ));
         }
         // Leaving the target out never clears it: a request that sets only the roles must not
@@ -681,6 +693,15 @@ pub async fn update_node(
                 *c = Some((old.spec.host_version.clone(), new.host_version.clone()));
             }
         }
+        if placement_change(&old.spec, &new, has_etag, &old.metadata.name)?
+            && let Ok(mut p) = placed.lock()
+        {
+            let compute = new.roles.contains(&Role::Compute).then(|| {
+                let own = new.role_placement.get(&Role::Compute);
+                own.copied().unwrap_or_default()
+            });
+            *p = Some((new.placement, compute));
+        }
         // Taking `compute` away is accepted with instances on the node (owner's decision Q28 a):
         // its removal opens in the same write, and the leader's pass does the rest. Giving it
         // back cancels a removal without a force, in the same write; it is refused while a force
@@ -702,11 +723,21 @@ pub async fn update_node(
     let write = async |key: Key, value: Vec<u8>, rev: u64| {
         // A change of labels alone is not seen by `check`: the phase is read here, in the value
         // written on condition of `rev` (its status is the one read there).
-        if serde_json::from_slice::<Node>(&value)?.status.phase == NodePhase::Decommissioned {
+        let mut written: Node = serde_json::from_slice(&value)?;
+        if written.status.phase == NodePhase::Decommissioned {
             return Err(ApiError::FailedPrecondition(format!(
                 "node {n} is being removed"
             )));
         }
+        // The entry of a role this update takes away goes in this write, the one that opens the
+        // role's removal (Q264): the check let it through only as stored. On a change of labels
+        // alone it drops nothing while the stored record keeps the invariant (an entry only for a
+        // role held).
+        let value = if written.spec.drop_unheld_placements() {
+            serde_json::to_vec(&written)?
+        } else {
+            value
+        };
         let change = compute.lock().ok().and_then(|mut c| c.take());
         match change {
             None => Ok(st.store.put(key, value, Precondition::Revision(rev)).await),
@@ -716,10 +747,21 @@ pub async fn update_node(
     let Json(mut node) = NODES
         .update_writing(&st, &Scope::Platform, &n, upd, check, write)
         .await?;
+    // As written (`write` dropped the same entries).
+    node.spec.drop_unheld_placements();
+    // Logged once written, before `follow_roles`: an update it keeps with an error is logged
+    // too, and one it undoes is logged again by it ("node update undone").
     let change = changed.into_inner().unwrap_or_else(PoisonError::into_inner);
     if let Some((old, new)) = change {
         let text = |v: Option<String>| v.unwrap_or_else(|| "none".into());
         tracing::info!(node = %n, old = %text(old), new = %text(new), "host target changed");
+    }
+    if let Some((node_placement, compute)) =
+        placed.into_inner().unwrap_or_else(PoisonError::into_inner)
+    {
+        tracing::info!(node = %n, placement = node_placement.name(),
+            compute = compute.map(Placement::name), by = %crate::admin_keys::caller(&by),
+            "placement changed");
     }
     // The member record follows the roles written (and any written since).
     let undo = before
@@ -732,6 +774,65 @@ pub async fn update_node(
     let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
     with_server_status(&st, &mut node, &members, &mut None).await?;
     Ok(Json(node))
+}
+
+/// The body of a node update, read as every update's (strict reader) once the forms of
+/// `eligible` the stored spec never holds are taken out (owner's decision Q277 c):
+/// `"placement": "eligible"` and an empty `"role_placement"` read as the field left out.
+fn node_update(mut v: serde_json::Value) -> Result<Update<NodeSpec>, ApiError> {
+    if let Some(spec) = v.get_mut("spec").and_then(serde_json::Value::as_object_mut) {
+        if spec.get("placement").and_then(serde_json::Value::as_str) == Some("eligible") {
+            spec.remove("placement");
+        }
+        if spec
+            .get("role_placement")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+        {
+            spec.remove("role_placement");
+        }
+    }
+    serde_json::from_value(v)
+        .map_err(|e| ApiError::InvalidArgument(format!("invalid request body: {e}")))
+}
+
+/// The placement rules of a node update (#167 PR 5; owner's decisions Q257 a, Q264, the
+/// owner's variant): an entry only for a role the stored record holds (so a role given in the
+/// same update takes none); one for a role this update takes away only as it is stored (the
+/// server drops it in the write that takes the role away); a change of the node's placement or
+/// of an entry, the two specs compared on the roles of `new`, only with the etag, so that a blind
+/// update never reopens a node. Whether the placement changes (the server's drop is not a change).
+fn placement_change(
+    old: &NodeSpec,
+    new: &NodeSpec,
+    has_etag: bool,
+    n: &Name,
+) -> Result<bool, ApiError> {
+    for (role, p) in &new.role_placement {
+        let role_name = role.name();
+        if !old.roles.contains(role) {
+            return Err(ApiError::FailedPrecondition(format!(
+                "node {n} does not hold {role_name}: a placement is set only for a role the node \
+                 holds (give the role first, then set its placement)"
+            )));
+        }
+        if !new.roles.contains(role) && old.role_placement.get(role) != Some(p) {
+            return Err(ApiError::InvalidArgument(format!(
+                "this update takes {role_name} away from node {n}: its placement goes with the \
+                 role and is not changed in the same update"
+            )));
+        }
+    }
+    let changed = old.placement != new.placement
+        || old.placements_within(&new.roles) != new.placements_within(&new.roles);
+    if changed && !has_etag {
+        return Err(ApiError::FailedPrecondition(
+            "this body leaves out or changes the node's placement (or its compute's), which \
+             would reopen or close it: send the spec back as read, or send the etag"
+                .into(),
+        ));
+    }
+    Ok(changed)
 }
 
 /// What a change of `compute` in a node's roles writes with its node record (#240 RR-6, spec 4.6):
@@ -1063,14 +1164,15 @@ pub(crate) fn identity_key(n: &Name) -> Result<Key, ApiError> {
     store_key("platform", &["nodeidentities", n.as_str()])
 }
 
-/// Puts back a node's phase and `unschedulable` after a refused removal, if it is still as the
-/// removal left it (its agent's reports keep the phase, so they are retried over).
+/// Puts back a node's phase and placement after a refused removal, if it is still as the removal
+/// left it (its agent's reports keep the phase, so they are retried over; an update takes no
+/// change of a node being removed).
 ///
 /// Known (#167): a removal of a `joining` node puts back `joining`. If the node's first `Register`
 /// landed while it was `decommissioned` (which `Register` keeps), the node is left `joining` though
 /// it registered, and its heartbeats are refused "register first" until its next `Register` makes
 /// it `active`.
-async fn undecommission(store: torngat_store::Store, key: Key, before: (NodePhase, bool)) {
+async fn undecommission(store: torngat_store::Store, key: Key, before: (NodePhase, Placement)) {
     for _ in 0..5 {
         let cur = match store.get(&key).await {
             Ok(Some(cur)) => cur,
@@ -1081,10 +1183,16 @@ async fn undecommission(store: torngat_store::Store, key: Key, before: (NodePhas
         let Ok(mut node) = serde_json::from_slice::<Node>(&cur.value) else {
             break;
         };
-        if node.status.phase != NodePhase::Decommissioned || !node.spec.unschedulable {
+        // The placement half of this guard is always met today: a removal makes the node
+        // `ineligible` with its phase, and an update refuses a decommissioned node, so nothing
+        // makes it eligible in between. It stays as the flag's guard did, so that only what this
+        // removal left is put back if that ever changes.
+        if node.status.phase != NodePhase::Decommissioned
+            || node.spec.placement != Placement::Ineligible
+        {
             return;
         }
-        (node.status.phase, node.spec.unschedulable) = before;
+        (node.status.phase, node.spec.placement) = before;
         let Ok(v) = serde_json::to_vec(&node) else {
             break;
         };
@@ -1245,7 +1353,7 @@ async fn delete_in_one_write(
 }
 
 /// The last step of a node's removal ([`delete_in_one_write`]). `decommissioned`: the revision
-/// of its decommission and the phase and `unschedulable` from before it (`None`: not
+/// of its decommission and the phase and placement from before it (`None`: not
 /// decommissioned here). If it fails in any way (a removal of `compute` opened since the last
 /// check, a node that kept changing, an error), the node is put back as it was. After an answer
 /// of unknown outcome the deletion may have been written: a node record that is gone is left so.
@@ -1253,7 +1361,7 @@ async fn finish_removal(
     st: &AppState,
     n: &Name,
     key: Key,
-    decommissioned: Option<(u64, (NodePhase, bool))>,
+    decommissioned: Option<(u64, (NodePhase, Placement))>,
     identity: Key,
     enrolled: bool,
 ) -> Result<(), ApiError> {
@@ -1281,9 +1389,9 @@ async fn remove_node(
     let mut decommissioned = None;
     if let Some(c) = &cur {
         let mut node: Node = decode(&st, c.clone())?;
-        let was = (node.status.phase, node.spec.unschedulable);
+        let was = (node.status.phase, node.spec.placement);
         node.status.phase = NodePhase::Decommissioned;
-        node.spec.unschedulable = true;
+        node.spec.placement = Placement::Ineligible;
         node.metadata.etag = None;
         st.store
             .put(
@@ -1516,9 +1624,9 @@ mod tests {
     async fn a_deletion_that_fails_after_the_decommission_puts_the_node_back() {
         let (_dir, st, key, value, _) = node(json!([])).await;
         let mut was: Node = serde_json::from_slice(&value).unwrap();
-        let before = (was.status.phase, was.spec.unschedulable);
+        let before = (was.status.phase, was.spec.placement);
         was.status.phase = NodePhase::Decommissioned;
-        was.spec.unschedulable = true;
+        was.spec.placement = Placement::Ineligible;
         let rev = st
             .store
             .put(
@@ -1550,7 +1658,7 @@ mod tests {
         );
         let now: Node =
             serde_json::from_slice(&st.store.get(&key).await.unwrap().unwrap().value).unwrap();
-        assert_eq!((now.status.phase, now.spec.unschedulable), before);
+        assert_eq!((now.status.phase, now.spec.placement), before);
         let k = removal::removal_key(&n1(), Role::Compute).unwrap();
         assert!(st.store.get(&k).await.unwrap().is_some());
         st.store.shutdown().await.unwrap();
@@ -1590,9 +1698,9 @@ mod tests {
     async fn a_node_changed_since_its_decommission_is_not_deleted_nor_put_back() {
         let (_dir, st, key, value, _) = node(json!([])).await;
         let mut was: Node = serde_json::from_slice(&value).unwrap();
-        let before = (was.status.phase, was.spec.unschedulable);
+        let before = (was.status.phase, was.spec.placement);
         was.status.phase = NodePhase::Decommissioned;
-        was.spec.unschedulable = true;
+        was.spec.placement = Placement::Ineligible;
         let rev = st
             .store
             .put(
