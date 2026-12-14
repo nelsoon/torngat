@@ -368,7 +368,8 @@ async fn a_new_node_runs_its_guest_paths_once_it_is_told_compute() {
 
 /// `compute` lost with an instance on the node (the scheduler's race with an administrator, or a
 /// hostile leader of the node's cluster): written straight to the store, past the API's check.
-/// The node keeps the roles and its guest paths while the instance is there: it stops nothing and
+/// The leader's removal pass opens its removal (#240 RR-6), told to the node with its roles. The
+/// node keeps the roles and its guest paths while the instance is there: it stops nothing and
 /// runs on. Once the instance is deleted and gone, its agent ends, to start again without them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn roles_without_compute_stop_no_instance() {
@@ -399,7 +400,13 @@ async fn roles_without_compute_stop_no_instance() {
         )
         .await
         .unwrap();
-    keeps(data.path(), &told(&[])).await;
+    // The leader's removal pass opens removal 1 (an instance is assigned to the node), told
+    // with the roles.
+    keeps(
+        data.path(),
+        r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":false}]}"#,
+    )
+    .await;
     several_passes().await;
     assert!(
         !second.is_finished(),
@@ -441,6 +448,29 @@ async fn power(api: &axum::Router, id: &str, state: &str) {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// Puts instance `id` of `acme/web` on `node`, `scheduled`, in the store itself, as the
+/// scheduler's race would.
+async fn put_on(e: &Env, id: &str, node: &str) {
+    let scope = torngat_api::Scope::Project {
+        org: n("acme"),
+        project: n("web"),
+    };
+    let key = torngat_controller::keys::instance(&scope, &n(id)).unwrap();
+    let mut vm: torngat_api::compute::Instance =
+        serde_json::from_slice(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
+    vm.status.node = Some(n(node));
+    vm.status.phase = torngat_api::compute::InstancePhase::Scheduled;
+    vm.metadata.etag = None;
+    e.store
+        .put(
+            key,
+            serde_json::to_vec(&vm).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
 }
 
 /// Waits until instance `id` is gone.
@@ -504,25 +534,8 @@ async fn a_node_whose_compute_is_being_removed_starts_no_instance() {
     let why = "this node's compute role is being removed";
     // Placed on the node all the same (as the scheduler's race would), the node does not start
     // it, and says why; nor one placed on it now.
-    let scope = torngat_api::Scope::Project {
-        org: n("acme"),
-        project: n("web"),
-    };
     for id in ["vm-2", "vm-3"] {
-        let key = torngat_controller::keys::instance(&scope, &n(id)).unwrap();
-        let mut vm: torngat_api::compute::Instance =
-            serde_json::from_slice(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
-        vm.status.node = Some(n("n2"));
-        vm.status.phase = torngat_api::compute::InstancePhase::Scheduled;
-        vm.metadata.etag = None;
-        e.store
-            .put(
-                key,
-                serde_json::to_vec(&vm).unwrap(),
-                torngat_store::Precondition::None,
-            )
-            .await
-            .unwrap();
+        put_on(&e, id, "n2").await;
         let vm = in_phase(&api, id, "failed").await;
         assert!(
             vm["status"]["message"].as_str().unwrap().contains(why),
@@ -555,7 +568,9 @@ async fn a_node_whose_compute_is_being_removed_starts_no_instance() {
 }
 
 /// `compute` given back to a node that held its starts: an instance it did not start (reported
-/// failed) is started and reported running, without the agent starting again.
+/// failed) is started and reported running, without the agent starting again. (The stopped one is
+/// taken off the node by the leader's removal pass, #240 RR-6; turned on, it is placed nowhere,
+/// so it is put back on the node as the scheduler's race would, to be held there.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compute_given_back_starts_what_was_held() {
     let e = env(Vec::new(), false).await;
@@ -586,9 +601,28 @@ async fn compute_given_back_starts_what_was_held() {
         )
         .await
         .unwrap();
-    keeps(data.path(), &told(&[])).await;
+    keeps(
+        data.path(),
+        r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":false}]}"#,
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while on_node(&api, "vm-2").await.is_some() {
+        assert!(Instant::now() < deadline, "vm-2 was never taken off n2");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     power(&api, "vm-2", "running").await;
-    in_phase(&api, "vm-2", "failed").await;
+    several_passes().await;
+    assert_eq!(on_node(&api, "vm-2").await, None, "no node has compute");
+    put_on(&e, "vm-2", "n2").await;
+    let vm = in_phase(&api, "vm-2", "failed").await;
+    assert!(
+        vm["status"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("this node's compute role is being removed"),
+        "{vm}"
+    );
     assert_eq!(runtime.running().await.len(), 1);
 
     let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;

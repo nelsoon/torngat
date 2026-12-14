@@ -226,8 +226,9 @@ impl Held {
 /// 1. opens a removal (number plus 1) where the role is absent, none is open, and an instance is
 ///    assigned to the node or the node reports its compute side not `off`, of no removal or of
 ///    another than the one that ended last (a repair: a role taken away before this release, a
-///    restore, an instance placed by a pass that read the roles before, or after an end); in one transaction conditioned on the node record as read,
-///    so that no record is left for a node deleted meanwhile;
+///    restore, an instance placed by a pass that read the roles before, or after an end); in one
+///    transaction conditioned on the node record as read, so that no record is left for a node
+///    deleted meanwhile;
 /// 2. ends one `cancelled` where the role is back and it has no force (a repair: the API gives
 ///    the role back and cancels in one write);
 /// 3. takes off the node each instance wanted stopped and reported stopped at its current
@@ -440,7 +441,10 @@ async fn one_node(
     // 1. Open one where something is still there (spec 4.6.1: an instance assigned, or a report
     // that is not `off`). A report of the removal that ended last is not one: it is that
     // removal's, stored before the node took its end (a `forced` end leaves it `held` with
-    // `swept`); a report of another number, or of none, is.
+    // `swept`); a report of another number, or of none, is. The limit: after an end, a stale
+    // report of that number that is not `off` opens nothing unless an instance is assigned to
+    // the node, so an instance still running there that the store no longer assigns to it is
+    // not repaired by it.
     let last_number = record.as_ref().map(|(_, r)| r.number);
     let reports_held = report.is_some_and(|c| {
         c.state != torngat_api::node::ComputeState::Off
