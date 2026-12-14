@@ -603,7 +603,9 @@ const NODES: Kind = Kind {
 };
 
 /// Changes a node's roles and target host version, the only parts of its spec that an
-/// administrator sets here. They come from this call alone, never from what the node reports.
+/// administrator sets here, and its labels (#167, owner's decision Q254 b; checked as every
+/// object's, read by nothing in this release). They come from this call alone, never from what
+/// the node reports. A node being removed takes no change.
 pub async fn update_node(
     State(st): State<AppState>,
     Path(node): Path<String>,
@@ -611,11 +613,6 @@ pub async fn update_node(
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
     let mut upd = body(b)?;
-    if upd.sets_labels() {
-        return Err(ApiError::InvalidArgument(
-            "only the roles and the host version of a node can change".into(),
-        ));
-    }
     // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
     // strict reader): it is read here, once, and the spec checked and stored has no target.
     let mut clears = false;
@@ -703,6 +700,13 @@ pub async fn update_node(
         crate::members::check_roles(&st, &old, &new).await
     };
     let write = async |key: Key, value: Vec<u8>, rev: u64| {
+        // A change of labels alone is not seen by `check`: the phase is read here, in the value
+        // written on condition of `rev` (its status is the one read there).
+        if serde_json::from_slice::<Node>(&value)?.status.phase == NodePhase::Decommissioned {
+            return Err(ApiError::FailedPrecondition(format!(
+                "node {n} is being removed"
+            )));
+        }
         let change = compute.lock().ok().and_then(|mut c| c.take());
         match change {
             None => Ok(st.store.put(key, value, Precondition::Revision(rev)).await),

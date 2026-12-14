@@ -65,18 +65,26 @@ async fn join_and_run(e: &Env, name: &str, runtime: FakeRuntime) -> AgentConfig 
 /// The configuration of a node that really joined (token, CSR, certificate); no agent runs yet.
 async fn joined(e: &Env, name: &str) -> AgentConfig {
     let text = e.token(None, DAY, None).await;
+    joined_with(e, name, &text).await.unwrap()
+}
+
+/// [`joined`], with the join token `text`: the join's refusal, if it is refused.
+async fn joined_with(
+    e: &Env,
+    name: &str,
+    text: &str,
+) -> Result<AgentConfig, torngat_agent::join::JoinError> {
     let key = torngat_pki::ca::node_key().unwrap().serialize_pem();
     let creds = torngat_agent::join::join(
         &e.join,
-        &text,
+        text,
         &n(name),
         &NodeKey::File(key.as_bytes().to_vec()),
         false,
         torngat_agent::inventory::DiskProtection::NoMarker,
     )
-    .await
-    .unwrap();
-    AgentConfig {
+    .await?;
+    Ok(AgentConfig {
         controller_url: format!("https://{}", e.control),
         controller_name: torngat_pki::CONTROLLER_NAME.into(),
         ca_pem: creds.ca_pem.into_bytes(),
@@ -86,7 +94,7 @@ async fn joined(e: &Env, name: &str) -> AgentConfig {
         reconnect: torngat_agent::backoff::Policy::AGENT,
         member: None,
         follow: None,
-    }
+    })
 }
 
 /// `cfg` as `torngatd` runs its agent: it keeps its roles (and its list and fence) in `dir`.
@@ -1327,6 +1335,143 @@ async fn a_role_given_at_the_join_opens_no_removal() {
             .as_array()
             .is_none_or(|a| a.is_empty()),
         "{v}"
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+/// Registers `node` in advance through the API (#74, #167) with `roles` and `labels`.
+async fn register_in_advance(api: &axum::Router, node: &str, roles: Value, labels: Value) {
+    let uri = format!("/v1/platform/nodeRegistrations?node_registration_id={node}");
+    let body = json!({"roles": roles, "labels": labels});
+    let (s, v) = call(api, "POST", &uri, Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// Whether `node` has a registration in advance.
+async fn is_registered(e: &Env, node: &str) -> bool {
+    let key = torngat_controller::keys::node_registration(&n(node)).unwrap();
+    e.store.get(&key).await.unwrap().is_some()
+}
+
+/// #74, #167 (owner's decision Q250 a): a node registered in advance joins, with a token bound
+/// to its name, with the roles and labels of its registration in its record from the join's
+/// write, which uses the registration up; the automatic setup does not decide its roles. Once it
+/// registers an instance is placed and started there with no other administrator call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_registered_in_advance_joins_with_its_roles_and_labels() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    set_new_nodes(&api, json!(["storage"])).await;
+    register_in_advance(&api, "n2", json!(["compute"]), json!({"rack": "r12"})).await;
+    let text = e.token(Some("n2"), DAY, None).await;
+    let cfg = joined_with(&e, "n2", &text).await.unwrap();
+    let node = stored(&e, "n2").await;
+    assert_eq!(node.spec.roles, [Role::Compute].into());
+    assert_eq!(node.metadata.labels, [("rack".into(), "r12".into())].into());
+    assert_eq!(node.status.phase, torngat_api::node::NodePhase::Joining);
+    assert!(!is_registered(&e, "n2").await, "used up");
+    assert!(!e.token_exists(&text).await);
+
+    let runtime = FakeRuntime::default();
+    start(&cfg, runtime.clone());
+    e.wait_active("n2").await;
+    create_instance(&api, "vm-1").await;
+    placed_on(&api, "vm-1", "n2").await;
+    runs_one(&runtime).await;
+    let node = stored(&e, "n2").await;
+    assert_eq!(node.spec.roles, [Role::Compute].into());
+    assert_eq!(node.metadata.labels, [("rack".into(), "r12".into())].into());
+    e.store.shutdown().await.unwrap();
+}
+
+/// #167, case 12 (owner's decision Q253 b): a registered name joins only with a token whose
+/// record names it. A token with no name, or one bound to another name, is refused as any token
+/// problem ("invalid join token") and is not spent; nothing is enrolled and the registration
+/// stays. A token bound to the name joins. A name that is not registered still joins with a
+/// token that has no name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registered_name_is_joined_only_with_a_token_bound_to_it() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    register_in_advance(&api, "n2", json!(["compute"]), json!({})).await;
+    for bound in [None, Some("n3")] {
+        let text = e.token(bound, DAY, None).await;
+        let err = joined_with(&e, "n2", &text).await.err().unwrap();
+        assert!(
+            matches!(&err, torngat_agent::join::JoinError::Refused(m) if m == "invalid join token"),
+            "{bound:?}: {err}"
+        );
+        assert!(e.token_exists(&text).await, "{bound:?}: spent");
+        let identity = torngat_controller::keys::node_identity(&n("n2")).unwrap();
+        assert!(e.store.get(&identity).await.unwrap().is_none());
+        assert!(is_registered(&e, "n2").await);
+    }
+    let text = e.token(Some("n2"), DAY, None).await;
+    joined_with(&e, "n2", &text).await.unwrap();
+    assert_eq!(stored(&e, "n2").await.spec.roles, [Role::Compute].into());
+    assert!(!is_registered(&e, "n2").await);
+    joined(&e, "n4").await;
+    assert!(stored(&e, "n4").await.spec.roles.is_empty());
+    e.store.shutdown().await.unwrap();
+}
+
+/// #167, case 5: a registration is used up by the join of its name; a node of that name removed
+/// and joined again inherits nothing of it: the automatic setup decides its roles, it has no
+/// label, and a token with no name joins it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_node_of_a_removed_nodes_name_inherits_no_registration() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    register_in_advance(&api, "n2", json!(["compute"]), json!({"rack": "r12"})).await;
+    let text = e.token(Some("n2"), DAY, None).await;
+    joined_with(&e, "n2", &text).await.unwrap();
+    assert_eq!(stored(&e, "n2").await.spec.roles, [Role::Compute].into());
+    let (s, v) = call(&api, "DELETE", "/v1/platform/nodes/n2", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    set_new_nodes(&api, json!(["storage"])).await;
+    joined(&e, "n2").await;
+    let node = stored(&e, "n2").await;
+    assert_eq!(node.spec.roles, [Role::Storage].into());
+    assert!(
+        node.metadata.labels.is_empty(),
+        "{:?}",
+        node.metadata.labels
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+/// #167 (owner's decision Q254 b): a node's labels are an administrator's only. What its agent
+/// reports at `Register`, labels and metadata included, changes none of them, nor its spec.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_cannot_set_labels() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = join_and_run(&e, "n2", FakeRuntime::default()).await;
+    let body = Some(json!({"labels": {"rack": "r1"}}));
+    let (s, v) = call(&api, "PATCH", "/v1/platform/nodes/n2", body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let before = stored(&e, "n2").await;
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    for status in [
+        json!({"agent_version": "9.9.9", "labels": {"rack": "r9"}}),
+        json!({"agent_version": "9.9.9", "metadata": {"labels": {"rack": "r9"}}}),
+        json!({"agent_version": "9.9.9"}),
+    ] {
+        // Accepted or refused, the report changes no label.
+        let _ = register(&mut c, status).await;
+        let node = stored(&e, "n2").await;
+        assert_eq!(node.metadata.labels, before.metadata.labels);
+        assert_eq!(node.spec, before.spec);
+    }
+    several_passes().await;
+    assert_eq!(
+        stored(&e, "n2").await.metadata.labels,
+        [("rack".into(), "r1".into())].into()
     );
     e.store.shutdown().await.unwrap();
 }

@@ -130,7 +130,10 @@ The cluster is then as it was at the backup:
   Use the latest backup.
 - Volumes made since then are unknown, and their keys are gone: their data is lost.
 - A node that joined since then must join again: on it, stop `torngatd`, remove `node.json` and `identity` from
-  `/var/lib/torngat`, and use a new token. One that was removed since then is accepted again.
+  `/var/lib/torngat`, and use a new token. One that was removed since then is accepted again. A node that was
+  [registered in advance](nodes.md#register-a-node-in-advance) and joined since then comes back as a registration, so
+  its next join needs a token made for its name (or delete the registration first); the node you restore on is the
+  exception: its registration is not restored.
 - The keys of volumes deleted since then come back. Delete old backups that you no longer need.
 - Join tokens do not come back: make new ones. Nodes' renewal tokens do not come back either: a node whose
   certificate has expired joins again.
