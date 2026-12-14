@@ -135,6 +135,7 @@ pub async fn members_once(
     *last = undecided;
     Ok(written)
 }
+
 // ---------- compute (#240 RR-6) ----------
 
 /// What an instance released by a started force says when it waits nowhere (owner's decision
@@ -149,6 +150,10 @@ pub const WAITS_MESSAGE: &str = "its disks are kept; it starts again when the no
 /// why: logged when new (or with another reason), as [`REFUSED`].
 static COMPUTE_REFUSED: std::sync::Mutex<BTreeMap<Name, String>> =
     std::sync::Mutex::new(BTreeMap::new());
+
+/// The instances that could not be written to be taken off their node, each logged at warn once.
+static UNWRITABLE: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// What the compute pass did, for its callers and tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,6 +338,7 @@ pub async fn compute_once(
     finish_refused(undecided);
     Ok(steps)
 }
+
 /// Logs each node newly undecided (or for another reason), and keeps the set until the next pass.
 fn finish_refused(undecided: BTreeMap<Name, String>) {
     let mut last = COMPUTE_REFUSED
@@ -444,10 +450,13 @@ async fn one_node(
     // `swept`); a report of another number, or of none, is. The limit: after an end, a stale
     // report of that number that is not `off` opens nothing unless an instance is assigned to
     // the node, so an instance still running there that the store no longer assigns to it is
-    // not repaired by it.
+    // not repaired by it. Nor is a report that keeps no instance (`instances: 0`, as a node that
+    // still runs its guest paths after a `forced` end until its agent starts again without them):
+    // only one that keeps instances, or cannot count them, is a reason (spec 4.6.1, narrowed).
     let last_number = record.as_ref().map(|(_, r)| r.number);
     let reports_held = report.is_some_and(|c| {
         c.state != torngat_api::node::ComputeState::Off
+            && c.instances != Some(0)
             && (last_number.is_none() || c.removal != last_number)
     });
     let r = match open {
@@ -587,6 +596,7 @@ async fn open_with_node(
         Err(e) => Err(crate::membership::not_leader(e)),
     }
 }
+
 /// Takes each of `hs` off node `name` ([`take_off`]), each logged with `why` and listed in
 /// `steps`, in order. How many (`None`: one changed meanwhile, and the rest waits for the next
 /// round).
@@ -619,6 +629,16 @@ async fn take_all_off<'a>(
 /// for the next round).
 async fn take_off(store: &Store, h: &Held, forced: bool) -> Result<bool, ReconcileError> {
     let Ok(value) = serde_json::to_vec(&h.released(forced)) else {
+        let new = UNWRITABLE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(h.key.as_str().to_owned());
+        if new {
+            tracing::warn!(
+                instance = h.key.as_str(),
+                "an instance cannot be written to be taken off its node: it stays there"
+            );
+        }
         return Ok(false);
     };
     confirm(store).await?;
@@ -657,6 +677,7 @@ async fn end(
     }
     Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1422,6 +1443,37 @@ mod tests {
             assert!(steps.is_empty(), "{name}: {steps:?}");
             assert_eq!(get_instance(&s, &vm).await.status.node, Some(n(name)));
         }
+        s.shutdown().await.unwrap();
+    }
+
+    /// After a `forced` end the node is told roles with no removal; until its agent starts again
+    /// without guest paths it reports `held`, of no removal, keeping 0 instances. That report
+    /// opens nothing: only a report that keeps instances, or cannot count them, is a reason to
+    /// open one (spec 4.6.1, narrowed).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_report_that_keeps_no_instance_opens_nothing_after_a_forced_end() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], report("held", Some(1), None)).await;
+        instance(&s, "vm", Some("n1"), "running", "running", 2, json!({})).await;
+        write(&s, "n1", waiting()).await;
+        compute_once(&s, at(100)).await.unwrap();
+        node(&s, "n1", &[], report("held", Some(1), Some(1))).await;
+        let steps = compute_once(&s, at(200)).await.unwrap();
+        assert_eq!(
+            steps.last(),
+            Some(&ComputeStep::Ended(n("n1"), 1, End::Forced))
+        );
+        let guest_paths_left = json!({"state": "held", "instances": 0});
+        node(&s, "n1", &[], guest_paths_left).await;
+        for now in [300, 400] {
+            let steps = compute_once(&s, at(now)).await.unwrap();
+            assert!(steps.is_empty(), "{steps:?}");
+        }
+        assert_eq!(record(&s, "n1").await.unwrap().number, 1);
+        // One that keeps an instance still opens the next (spec 4.6.1).
+        node(&s, "n1", &[], json!({"state": "held", "instances": 1})).await;
+        let steps = compute_once(&s, at(500)).await.unwrap();
+        assert_eq!(steps, vec![ComputeStep::Opened(n("n1"), 2)]);
         s.shutdown().await.unwrap();
     }
 }
