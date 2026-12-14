@@ -303,37 +303,46 @@ fn new_nodes_key() -> Result<Key, torngat_store::KeyError> {
 struct Setup {
     roles: BTreeSet<Role>,
     condition: Condition,
+    /// Why the stored value could not be read, if it could not: it then gives no role.
+    unreadable: Option<String>,
 }
 
 impl Setup {
-    /// Reads the setting for `node`'s join. Absent: no role. A value that cannot be read (another
-    /// version or shape, a role that makes a member of the store) gives no role and is logged: a
-    /// guess is never made (logged only when `first`: once per join, not per try). Either way the
-    /// write is conditional on the value as read.
-    async fn read(store: &Store, node: &Name, first: bool) -> Result<Self, Status> {
+    /// Reads the setting for a join. Absent: no role. A value that cannot be read (another version
+    /// or shape, a role that makes a member of the store) gives no role, never a guess, and keeps
+    /// why ([`Setup::log`]). Either way the write is conditional on the value as read.
+    async fn read(store: &Store) -> Result<Self, Status> {
         let key = new_nodes_key().map_err(internal)?;
         Ok(match store.get(&key).await.map_err(store_err)? {
             None => Self {
                 roles: BTreeSet::new(),
                 condition: Condition::Absent { key },
+                unreadable: None,
             },
-            Some(v) => Self {
-                roles: match NewNodes::decode(&v.value) {
-                    Ok(s) => s.roles().clone(),
-                    Err(error) => {
-                        if first {
-                            tracing::error!(%node, %error,
-                                "the setting for new nodes cannot be read: the node joins with no role");
-                        }
-                        BTreeSet::new()
-                    }
-                },
-                condition: Condition::Revision {
-                    key,
-                    revision: v.revision,
-                },
-            },
+            Some(v) => {
+                let (roles, unreadable) = match NewNodes::decode(&v.value) {
+                    Ok(s) => (s.roles().clone(), None),
+                    Err(error) => (BTreeSet::new(), Some(error)),
+                };
+                Self {
+                    roles,
+                    condition: Condition::Revision {
+                        key,
+                        revision: v.revision,
+                    },
+                    unreadable,
+                }
+            }
         })
+    }
+
+    /// Logs, for `node`'s join, a value that could not be read. Called once per join, for the
+    /// reading of the try that ends it.
+    fn log(&self, node: &Name) {
+        if let Some(error) = &self.unreadable {
+            tracing::error!(%node, %error,
+                "the setting for new nodes cannot be read: the node joins with no role");
+        }
     }
 }
 
@@ -372,13 +381,20 @@ async fn enroll_with(
     let mut tries = 0;
     loop {
         tries += 1;
-        let setup = Setup::read(store, node, tries == 1).await?;
+        let setup = Setup::read(store).await?;
         between().await;
         let txn = enrollment(&tkey, revision, node, ident, &setup)?;
         match store.transact(txn).await {
-            Ok(_) => return Ok(setup.roles),
             Err(e) if tries < SETUP_TRIES && only_setup_failed(&e) => {}
-            Err(e) => return Err(write_failed(token_id, node, e)),
+            done => {
+                // Only a join that wrote this reading, or may have: a refused one gives nothing.
+                if done.as_ref().map_or_else(may_be_committed, |_| true) {
+                    setup.log(node);
+                }
+                return done
+                    .map(|_| setup.roles)
+                    .map_err(|e| write_failed(token_id, node, e));
+            }
         }
     }
 }
@@ -432,6 +448,15 @@ const SETUP_CONDITION: usize = 3;
 /// How many times a join reads the setup and tries its write when only the setup changed.
 const SETUP_TRIES: usize = 3;
 
+/// The write's outcome is not known: the stop, the failure or the store's deadline can come after
+/// the entry was appended or committed, or the answer be lost ([`not_confirmed`]).
+fn may_be_committed(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::Closed | StoreError::Raft(_) | StoreError::Io(_) | StoreError::Unavailable
+    )
+}
+
 /// The write failed only because the setup changed since it was read.
 fn only_setup_failed(e: &StoreError) -> bool {
     matches!(e, StoreError::ConditionFailed { failed }
@@ -468,9 +493,7 @@ fn write_failed(token_id: &str, node: &Name, e: StoreError) -> Status {
             Status::already_exists("node name is already in use")
         }
         StoreError::ConditionFailed { .. } => denied(),
-        StoreError::Closed | StoreError::Raft(_) | StoreError::Io(_) | StoreError::Unavailable => {
-            not_confirmed(token_id, node, &e)
-        }
+        e if may_be_committed(&e) => not_confirmed(token_id, node, &e),
         e => store_err(e),
     }
 }
@@ -1091,7 +1114,7 @@ mod tests {
             if let Some(b) = before {
                 put_setup(&store, b).await;
             }
-            let stale = Setup::read(&store, &node, true).await.unwrap();
+            let stale = Setup::read(&store).await.unwrap();
             put_setup(&store, after).await;
             let txn = enrollment(&tkey, revision, &node, &ident, &stale).unwrap();
             let e = store.transact(txn).await.unwrap_err();

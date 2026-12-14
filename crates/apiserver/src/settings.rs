@@ -246,7 +246,7 @@ pub async fn put_new_nodes(
     b: Result<Json<NewNodesSettings>, JsonRejection>,
 ) -> Result<Json<NewNodesSettings>, ApiError> {
     let req = body(b)?;
-    let setting = NewNodes::new(req.roles.clone()).map_err(ApiError::InvalidArgument)?;
+    let setting = NewNodes::new(req.roles).map_err(ApiError::InvalidArgument)?;
     let precondition = precondition(&st, req.etag.as_ref())?;
     let rev = st
         .store
@@ -262,10 +262,10 @@ pub async fn put_new_nodes(
             ),
             e => e.into(),
         })?;
-    let names: Vec<&str> = req.roles.iter().map(|r| r.name()).collect();
+    let names: Vec<&str> = setting.roles().iter().map(|r| r.name()).collect();
     tracing::info!(roles = ?names, "the roles new nodes receive at their join changed");
     Ok(Json(NewNodesSettings {
-        roles: req.roles,
+        roles: setting.roles().clone(),
         etag: Some(etag(st.cluster, rev)),
     }))
 }

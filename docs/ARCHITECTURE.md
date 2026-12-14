@@ -130,13 +130,15 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   by an administrator through `PUT /v1/platform/settings/newnodes`) names the roles a new node
   receives: `compute`, `storage`, `gateway`, never a member role (Q251 a). It is read in the join's
   write only, and that write is conditional on it as read (at its revision, or absent; a change in
-  between makes the join read it again, three times at most, then answer `ABORTED`), so nothing
+  between makes the join read it again and write again, three tries in all, then answer
+  `ABORTED`), so nothing
   reads it for a node that has a record and an administrator's later change is never undone. A
   value that cannot be read gives no role and is logged. No removal record is made at a join: the
-  role is in the record's first value. `Register` makes no record (a node with an identity and none is refused
-  "node is not enrolled", and its heartbeat "register first"; it can still open `Sync` on the
-  leader and renew its certificate until its identity is deleted, gaining nothing new) and turns
-  either phase into `active`, keeping the spec. Before that nothing is placed on the node, it gets
+  role is in the record's first value. `Register` makes no record (a node with an identity and
+  none is refused "node is not enrolled", and its heartbeat "register first"; it can still open
+  `Sync` on the leader and renew its certificate until its identity is deleted, gaining nothing
+  new) and turns either phase into `active`, keeping the spec. Before that nothing is placed on
+  the node, it gets
   no volume key, no host target and no member role, and its heartbeat is refused. On the leader,
   `Sync` (`stream_caller`) authenticates only, so a `joining` node that skips `Register` gets the
   objects any node without a role gets: its roles; its networks (`networks_of`: every egress
