@@ -1192,7 +1192,7 @@ mod tests {
         instance(&s, "vm", Some("n1"), "running", "running", 2, json!({})).await;
         s.put(
             crate::keys::instance(&scope(), &n("bad")).unwrap(),
-            b"{".to_vec(),
+            b"not json".to_vec(),
             Precondition::None,
         )
         .await

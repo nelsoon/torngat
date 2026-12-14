@@ -2547,12 +2547,14 @@ async fn a_transactions_changes_reach_a_node_whole() {
         .await
         .unwrap();
     assert!(index.sync().await);
-    let st = index.shared.read();
-    assert_eq!(st.world.roles_of(&n("n1")), Ok(None));
-    assert!(st.world.removals.rows.is_empty(), "no removal row kept");
-    drop(st);
+    {
+        let st = index.shared.read();
+        assert_eq!(st.world.roles_of(&n("n1")), Ok(None));
+        assert!(st.world.removals.rows.is_empty(), "no removal row kept");
+    }
     store.shutdown().await.unwrap();
 }
+
 /// `Feed::same_revision` gives the rest of a revision's group and nothing of the next revision
 /// (left first in the queue, in order); a group that may have been cut (the queue ran over, or a
 /// lag comes first) is told as such, so that nothing is tracked from a part of it.
