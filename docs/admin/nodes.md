@@ -26,6 +26,10 @@ torngatd join --name n2 --controller <controller> --token-file <file>
 systemctl start torngatd
 ```
 
+Once `torngatd join` is done the node is listed, with no role, in phase `joining`; it becomes `active` when
+`torngatd` first connects to the controller ([Roles](#roles)). A node that never connects stays `joining` until you
+[remove it](#remove-a-node).
+
 A token works for one node. By default nodes must hold their key in a TPM that the controller can
 trust, in one of two ways:
 
@@ -153,9 +157,13 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 | `controller` | on the first controller, set by `torngatd init`: it changes nothing there. On another node, the node becomes a controller: it receives a copy of the store and the keys a leader needs, then votes ([More controllers](#more-controllers)) |
 | `storage`, `gateway` | names with no effect today |
 
-**A node that joins has no role.** It shows in `torngat node list` once it has connected, and no instance is placed on it
-until you give it `compute`. A node without `compute` still receives image imports, and volumes and their keys on a
-storage pool that an administrator created on it, but runs no instance ([What a node runs from its
+**A node that joins has no role.** It shows in `torngat node list` as soon as its join is done, in phase `joining`,
+and becomes `active` when it first connects. Nothing is placed on a `joining` node, and it is not counted as
+connected, even if you give it roles already. You can give it `compute`, `storage` or `gateway` then; `controller`
+and `standby-controller` are refused until it is `active`. Taking `compute` away from a `joining` node removes the
+role at once: nothing can have been placed there, so no [removal of compute](#take-compute-away-from-a-node) opens.
+No instance is placed on an `active` node until you give it `compute`. A node without `compute` still receives image imports, and volumes
+and their keys on a storage pool that an administrator created on it, but runs no instance ([What a node runs from its
 roles](#what-a-node-runs-from-its-roles)):
 
 ```sh
@@ -189,7 +197,8 @@ torngat node withdraw-force n2                       # changed your mind before 
 torngat node set-roles n2 compute,storage            # give it back: the removal is cancelled
 ```
 
-Taking `compute` away opens a removal of compute on the node, in the same write as the roles: it has a number (1, then
+Taking `compute` away opens a removal of compute on the node (except on a node still `joining`, where the role just
+goes), in the same write as the roles: it has a number (1, then
 one more for each removal of that node), and `torngat node get` and `torngat node removals` show it with the instances
 that still hold the node (`org/project/name`, and whether each has a disk on the node).
 
@@ -938,7 +947,8 @@ one is refused (`FAILED_PRECONDITION`), and one with an old etag fails with a co
 else made in between is not overwritten; read the node again and retry. A version that is not `year.release.revision` (a four-digit year, the release from 1, the revision from 0, no
 leading zeros) is refused, and so is any change to a node that is being removed. Only an administrator sets it: a node
 cannot set, change or clear its own target or another's, whatever it reports. A node can only read its own target,
-never another's; a node that is not registered yet, or is being removed or failed, gets no answer. Each change of the
+never another's; a node that has not connected since its join (phase `joining`), or is being removed or failed, gets
+no answer. Each change of the
 target is written to the controller's log with the node's name, the old and the new version (`none` for no target);
 the log does not say who made it, because the API has one administrator token.
 
@@ -1046,7 +1056,7 @@ DELETE /v1/platform/nodes/<name>
   to the node as you last read it (409 if it changed: its agent reports often, read it again).
 - On the machine itself nothing changes: `torngatd` keeps trying to connect and is refused. Stop it, and wipe the disks
   if the machine leaves (its volumes are encrypted, their keys were only in the cluster). To join it again, remove
-  `node.json` and `identity` from `/var/lib/torngat` and use a new token.
+  the file `node.json` and the directory `identity/` from `/var/lib/torngat` and use a new token.
 - Restoring a backup made before the removal brings its identity back: remove it again.
 - A lost node (dead, its pools and instances cannot be emptied) cannot be removed yet.
 

@@ -2606,3 +2606,173 @@ async fn the_feed_gives_a_revisions_group_whole_and_tells_a_cut() {
     assert_eq!(feed.same_revision(later).unwrap_err(), Cut);
     store.shutdown().await.unwrap();
 }
+
+/// Whether the index holds `name`'s identity and its node record (whether or not each decodes).
+fn identity_and_record(index: &NodeIndex, name: &Name) -> (bool, bool) {
+    let st = index.shared.read();
+    (
+        st.world
+            .identities
+            .rows
+            .contains_key(&keys::node_identity(name).unwrap()),
+        st.world.nodes.rows.contains_key(&keys::node(name).unwrap()),
+    )
+}
+
+/// #167 (owner's decision Q263 a): the join's one write puts the identity and the node record
+/// under one revision, and the index applies a revision whole, so neither the leader's index nor
+/// the index of a voter that serves streams ever holds a joined node's identity without its
+/// record: no heartbeat and no stream is checked between the two. Polled while the joins are
+/// written, and checked after each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_reaches_the_node_index_whole() {
+    use std::sync::atomic::AtomicBool;
+    let (_dir, store) = store().await;
+    let leader = NodeIndex::start(store.clone());
+    let (_faults, _reads, voter) = follower::follower(&store, Faults::default()).await;
+    assert!(leader.sync().await);
+    assert!(voter.sync().await);
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let names: Vec<Name> = (0..20).map(|i| n(&format!("j{i}"))).collect();
+    let done = AtomicBool::new(false);
+    let writes = async {
+        for name in &names {
+            let token = torngat_pki::JoinToken::generate().unwrap();
+            let tkey = keys::join_token(token.id()).unwrap();
+            let revision = store
+                .put(tkey.clone(), b"{}".to_vec(), Precondition::Absent)
+                .await
+                .unwrap();
+            let ident = ca
+                .issue_node(name)
+                .unwrap()
+                .identity(torngat_pki::KeyStorage::File)
+                .unwrap();
+            crate::join::enroll_in_one_write(&store, tkey, revision, token.id(), name, &ident)
+                .await
+                .unwrap();
+            for (index, which) in [(&leader, "the leader's"), (&voter, "a voter's")] {
+                assert!(index.sync().await, "{which}");
+                assert_eq!(
+                    identity_and_record(index, name),
+                    (true, true),
+                    "{name}: {which} index"
+                );
+            }
+        }
+        done.store(true, SeqCst);
+    };
+    let polls = async {
+        while !done.load(SeqCst) {
+            for (index, which) in [(&leader, "the leader's"), (&voter, "a voter's")] {
+                for name in &names {
+                    let (identity, record) = identity_and_record(index, name);
+                    assert!(
+                        !identity || record,
+                        "{name}: {which} index holds the identity without the record"
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::join!(writes, polls);
+    store.shutdown().await.unwrap();
+}
+
+/// Owner's decision Q272 b: a heartbeat is answered only for a node that registered. A node
+/// record in phase `joining` (its join made it) or `provisioning` (the first node's, made by
+/// `init`) is refused "register first", as one with no record, from the leader's index, from a
+/// voter's and from the store when the index cannot tell; once its first `Register` made it
+/// `active`, every path admits it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_node_s_heartbeat_is_refused_until_it_registers() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let faults = Arc::new(Faults::default());
+    let leader = NodeIndex::start_faulty(store.clone(), faults.clone());
+    let (_f, _reads, voter) = follower::follower(&store, Faults::default()).await;
+    let n1 = n("n1");
+    let got =
+        |r: Result<As, tonic::Status>| r.map(drop).map_err(|s| (s.code(), s.message().to_owned()));
+    for phase in ["joining", "provisioning", "active"] {
+        let mut record: Value = serde_json::from_slice(&node_record("n1", node_uid("n1"))).unwrap();
+        record["status"]["phase"] = json!(phase);
+        store
+            .put(
+                keys::node(&n1).unwrap(),
+                serde_json::to_vec(&record).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        let want = if phase == "active" {
+            Ok(())
+        } else {
+            Err((tonic::Code::FailedPrecondition, "register first".to_owned()))
+        };
+        assert!(leader.sync().await, "{phase}");
+        let r = crate::service::heartbeat_check(&leader, &store, &n1, &cert).await;
+        assert_eq!(got(r), want, "{phase}: the leader's index");
+        assert!(voter.sync().await, "{phase}");
+        let r = crate::service::heartbeat_check(&voter, &store, &n1, &cert).await;
+        assert_eq!(got(r), want, "{phase}: a voter's index");
+        // The leader's index cannot tell: the store is read, and answers the same.
+        let r = from_the_store(phase, &leader, &faults, &store, &n1, &cert).await;
+        assert_eq!(got(r), want, "{phase}: the store");
+        faults.not_leader.store(false, SeqCst);
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// `heartbeat_check` of `node` once `index` (started with `faults`) can no longer tell, as a
+/// leader whose confirmation fails: its answer, after a read of `store`. `what` names the case in
+/// the failure messages.
+async fn from_the_store(
+    what: &str,
+    index: &NodeIndex,
+    faults: &Faults,
+    store: &Store,
+    node: &Name,
+    cert: &[u8],
+) -> Result<As, tonic::Status> {
+    faults.not_leader.store(true, SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while index.heartbeat(node, cert).await.is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: still answered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (reads, _) = store.op_counts();
+    let r = crate::service::heartbeat_check(index, store, node, cert).await;
+    assert!(store.op_counts().0 > reads, "{what}: the store was read");
+    r
+}
+
+/// A node record that does not decode has no phase to read: it counts as registered, as any record
+/// did before Q272 b, on both paths alike (the index's `World::registered` and the store's read in
+/// `heartbeat_check`), so the two never answer a heartbeat differently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undecodable_node_record_counts_as_registered_on_both_paths() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let n1 = n("n1");
+    for value in ["{not json", r#"{"status":{"phase":"later"}}"#] {
+        store
+            .put(keys::node(&n1).unwrap(), value.into(), Precondition::None)
+            .await
+            .unwrap();
+        let faults = Arc::new(Faults::default());
+        let index = NodeIndex::start_faulty(store.clone(), faults.clone());
+        assert!(index.sync().await, "{value}");
+        let r = crate::service::heartbeat_check(&index, &store, &n1, &cert).await;
+        assert!(r.is_ok(), "{value}: the index: {r:?}");
+        let r = from_the_store(value, &index, &faults, &store, &n1, &cert).await;
+        assert!(r.is_ok(), "{value}: the store: {r:?}");
+    }
+    store.shutdown().await.unwrap();
+}

@@ -184,9 +184,10 @@ impl Api {
         }
     }
 
-    /// Gives node `name` the role `compute`, once it exists (a node that joined has no role): the
-    /// controller places nothing on a node before. Waits up to `wait` for the node to register;
-    /// reads and writes again if the node changed in between (its registrations change it).
+    /// Gives node `name` the role `compute`, once its record exists (its join makes it, with no
+    /// role): the controller places nothing on a node before, nor before the node's first
+    /// registration makes it `active`. Waits up to `wait` for the record; reads and writes again if
+    /// the node changed in between (its registrations change it).
     pub async fn give_compute(&self, name: &str, wait: Duration) -> Result<(), ApiError> {
         let path = format!("/v1/platform/nodes/{name}");
         let deadline = Instant::now() + wait;

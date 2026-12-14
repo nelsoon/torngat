@@ -625,7 +625,7 @@ async fn a_renewal_through_a_follower_shares_its_minute() {
     join_with(&j.addr(leader), &text, "n1", &key.serialize_pem(), false)
         .await
         .unwrap();
-    // Its node record, as the controller makes it once the node registers.
+    // Its node record, as the node's first `Register` leaves it (the join made it `joining`).
     let node = serde_json::json!({
         "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform,
                      "uid": uuid::Uuid::now_v7(), "generation": 1},
@@ -769,6 +769,11 @@ async fn a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_mem
             let what =
                 format!("round {round}, m{id}: {expected:?}, token {token}, enrolled {enrolled}");
             assert_ne!(token, enrolled, "{what}");
+            assert_eq!(
+                has(&keys::node(&n(&node)).unwrap()),
+                enrolled,
+                "{what}: the node record"
+            );
             enrolled_here = enrolled;
             match expected {
                 Outcome::Enrolled => assert!(enrolled, "{what}"),

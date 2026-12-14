@@ -1103,3 +1103,70 @@ async fn a_node_without_the_kind_is_sent_no_roles() {
     }
     e.store.shutdown().await.unwrap();
 }
+
+/// A join makes the node's record (#167, owner's decision Q263 a): no role, phase `joining`,
+/// listed by the API before the node ever connects. Its first `Register` makes it `active` and
+/// keeps the spec an administrator set in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_node_is_joining_until_its_first_registration() {
+    use torngat_api::node::NodePhase;
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = joined(&e, "n2").await;
+    let node = stored(&e, "n2").await;
+    assert_eq!(node.status.phase, NodePhase::Joining);
+    assert!(node.spec.roles.is_empty());
+    let (s, v) = call(&api, "GET", "/v1/platform/nodes/n2", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"]["phase"], "joining", "{v}");
+
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(stored(&e, "n2").await.status.phase, NodePhase::Joining);
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    register(&mut c, json!({"agent_version": "9.9.9"}))
+        .await
+        .unwrap();
+    let node = stored(&e, "n2").await;
+    assert_eq!(node.status.phase, NodePhase::Active);
+    assert_eq!(node.spec.roles, [Role::Compute].into());
+    e.store.shutdown().await.unwrap();
+}
+
+/// Nothing serves a `joining` node (#167): given `compute` before it registers, it gets no
+/// instance and no host target, and its heartbeat is refused "register first" (owner's decision
+/// Q272 b), so it is not counted live. Its volume keys and the controller keys are refused by the
+/// same phase (`identity::in_service`, `controller_keys::eligible`: `active` only; their tests in
+/// `storage.rs` and `identity.rs`). Once it registers, the instance is placed there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_placed_on_a_joining_node() {
+    use torngat_proto::v1::{HeartbeatRequest, HostTargetRequest};
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = joined(&e, "n2").await;
+    assert_eq!(
+        stored(&e, "n2").await.status.phase,
+        torngat_api::node::NodePhase::Joining
+    );
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    create_instance(&api, "vm-1").await;
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    let s = c.heartbeat(HeartbeatRequest::default()).await.unwrap_err();
+    assert_eq!(
+        (s.code(), s.message()),
+        (tonic::Code::FailedPrecondition, "register first")
+    );
+    let s = c.get_host_target(HostTargetRequest {}).await.unwrap_err();
+    assert_eq!(s.code(), tonic::Code::FailedPrecondition, "{s:?}");
+    several_passes().await;
+    assert_eq!(on_node(&api, "vm-1").await, None);
+
+    let runtime = FakeRuntime::default();
+    start(&cfg, runtime.clone());
+    e.wait_active("n2").await;
+    placed_on(&api, "vm-1", "n2").await;
+    e.store.shutdown().await.unwrap();
+}
