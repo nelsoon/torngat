@@ -26,7 +26,8 @@ torngatd join --name n2 --controller <controller> --token-file <file>
 systemctl start torngatd
 ```
 
-Once `torngatd join` is done the node is listed, with no role, in phase `joining`; it becomes `active` when
+Once `torngatd join` is done the node is listed, in phase `joining`, with no role or with the roles you set for new
+nodes ([Give roles to new nodes automatically](#give-roles-to-new-nodes-automatically)); it becomes `active` when
 `torngatd` first connects to the controller ([Roles](#roles)). A node that never connects stays `joining` until you
 [remove it](#remove-a-node).
 
@@ -64,6 +65,7 @@ The answer's `token` is what the node needs: write it to a file only root can re
 |---|---|
 | List nodes | `GET /v1/platform/nodes` |
 | Set a node's roles or target host version | `PATCH /v1/platform/nodes/{node}` ([Roles](#roles), [Target host version](#target-host-version)) |
+| Roles new nodes receive | `GET`, `PUT /v1/platform/settings/newnodes` ([Give roles to new nodes automatically](#give-roles-to-new-nodes-automatically)) |
 | List, revoke tokens | `GET /v1/platform/joinTokens`, `DELETE /v1/platform/joinTokens/{id}` |
 | Renewal token for a node whose certificate expired | `POST /v1/platform/nodes/{node}:renewalToken` ([below](#a-node-whose-certificate-has-expired)) |
 | Allow nodes without a TPM | `PUT /v1/platform/settings/tpm` with `{"required": false}` (weaker) |
@@ -157,7 +159,8 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 | `controller` | on the first controller, set by `torngatd init`: it changes nothing there. On another node, the node becomes a controller: it receives a copy of the store and the keys a leader needs, then votes ([More controllers](#more-controllers)) |
 | `storage`, `gateway` | names with no effect today |
 
-**A node that joins has no role.** It shows in `torngat node list` as soon as its join is done, in phase `joining`,
+**A node that joins has no role**, unless you set roles for new nodes ([below](#give-roles-to-new-nodes-automatically)).
+It shows in `torngat node list` as soon as its join is done, in phase `joining`,
 and becomes `active` when it first connects. Nothing is placed on a `joining` node, and it is not counted as
 connected, even if you give it roles already. You can give it `compute`, `storage` or `gateway` then; `controller`
 and `standby-controller` are refused until it is `active`. Taking `compute` away from a `joining` node removes the
@@ -186,6 +189,42 @@ Adding roles and removing the other roles are not refused either. The scheduler 
 places every pending instance of that pass from that reading, and a pass is not bounded in time. So after you remove
 `compute`, the pass that was running can still place **any number** of instances (with their volumes) on the node.
 Nothing is lost: the removal lists them, and they are part of it like the others.
+
+### Give roles to new nodes automatically
+
+You can set the roles every node receives when it joins, so that a new machine takes instances without a
+`set-roles` of its own:
+
+```sh
+torngat new-nodes show                      # {"roles": [], "etag": "..."}: no role, the default
+torngat new-nodes set-roles compute         # every node that joins from now on gets compute
+torngat new-nodes set-roles compute,storage
+torngat new-nodes set-roles none            # back to no role
+```
+
+- **Only at the join.** A node receives these roles in the same step as its join, and never afterwards. Changing the
+  setting changes no node that has already joined, and a node whose roles you change keeps your change: restarting
+  it, or a change of the controller that leads, never gives the roles back. A node that is
+  [removed](#remove-a-node) and joins again is a new node and receives them again.
+- **Only `compute`, `storage` and `gateway`.** `controller` and `standby-controller` are refused: give them to a node
+  once it is `active`, with `torngat node set-roles`. `storage` and `gateway` have no effect today.
+- **A node that receives `compute` this way** takes instances as soon as it is `active`, with no other step of yours.
+  So while the setting holds `compute`, **a join token is worth that role**: the machine that joins with it runs
+  tenants' instances and receives the keys of their volumes. Make tokens [for one node](#add-a-node) (`node`), short
+  lived, and for its TPM where you can.
+- **A machine that must not get these roles** (a future controller, for example): set the roles for new nodes to
+  `none` before it joins, or take the roles away with `torngat node set-roles <node> none` while it is still `joining`
+  (nothing is placed on a `joining` node).
+- If the setting changes while a node joins, the join uses the new value. If it keeps changing, the join is refused
+  with "the setting for new nodes changed during the join: retry" and its token is kept: run `torngatd join` again.
+- The controller logs each join with the roles the node received (`roles=compute, from the automatic setup`, or
+  `roles=none`). If the stored setting cannot be read (written by another release, for example), nodes join with no
+  role and the controller logs an error; `torngat new-nodes show` then fails, and `torngat new-nodes set-roles`
+  replaces the value.
+
+The API takes the same setting at `/v1/platform/settings/newnodes`: `{"roles": ["compute"]}`. Send back the `etag`
+that `GET` gave to make the change only if nobody changed it since (`409` otherwise). Only an administrator can read
+or change it.
 
 ### Take compute away from a node
 

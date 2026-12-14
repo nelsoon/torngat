@@ -1,6 +1,10 @@
 //! Platform settings (`/v1/platform/settings/...`).
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
+
+use crate::node::Role;
 
 /// Body of `GET` and `PUT /v1/platform/settings/tpm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +178,73 @@ pub struct NodeStreamsSettings {
     pub etag: Option<crate::Etag>,
 }
 
+/// The roles a new node receives at its join (#167, automatic setup), as stored at
+/// `platform/settings/newnodes`: `{"version":1,"roles":["compute"]}`. Absent, or with no role: a
+/// new node gets none. Only `compute`, `storage` and `gateway`: a role that makes a member of the
+/// store is never given this way. A value of another version or shape, or that holds such a role,
+/// is refused ([`NewNodes::decode`]), never read as something else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewNodes {
+    /// [`NewNodes::VERSION`].
+    pub version: u32,
+    pub roles: BTreeSet<Role>,
+}
+
+impl NewNodes {
+    /// The only format version.
+    pub const VERSION: u32 = 1;
+
+    /// The setting `roles`, in this version; refused if one of them makes a member of the store
+    /// (owner's decision Q251 a).
+    pub fn new(roles: BTreeSet<Role>) -> Result<Self, String> {
+        if let Some(r) = roles.iter().find(|r| r.member_kind().is_some()) {
+            return Err(format!(
+                "{} cannot be given to new nodes: give it to a node once it is active",
+                r.name()
+            ));
+        }
+        Ok(Self {
+            version: Self::VERSION,
+            roles,
+        })
+    }
+
+    /// A stored value: only of this version and shape, each role once and none that makes a
+    /// member of the store.
+    pub fn decode(value: &[u8]) -> Result<Self, String> {
+        /// As stored, before the roles are checked: a role twice is refused, not merged.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Stored {
+            version: u32,
+            roles: Vec<Role>,
+        }
+        let s: Stored = serde_json::from_slice(value).map_err(|e| format!("{:?}", e.classify()))?;
+        if s.version != Self::VERSION {
+            return Err(format!("version {} is not {}", s.version, Self::VERSION));
+        }
+        let listed = s.roles.len();
+        let roles: BTreeSet<Role> = s.roles.into_iter().collect();
+        if roles.len() != listed {
+            return Err("a role is listed twice".into());
+        }
+        Self::new(roles)
+    }
+}
+
+/// Body of `GET` and `PUT /v1/platform/settings/newnodes` (#167): the roles a new node receives
+/// at its join. What is stored is [`NewNodes`]; its format version is not part of this body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewNodesSettings {
+    pub roles: BTreeSet<Role>,
+    /// The setting's version, as `GET` gives it. Sent back with `PUT`, the change is made only if
+    /// the setting has not changed since (`409` otherwise); left out, it is made whatever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<crate::Etag>,
+}
+
 /// 64 lowercase hex digits.
 pub fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -296,6 +367,78 @@ mod tests {
         ] {
             assert!(
                 serde_json::from_str::<NodeStreamsSettings>(bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// #167: the stored form of `platform/settings/newnodes` pinned (known answer, only ever added
+    /// to); another version, a role that makes a member of the store, an unknown role, a role
+    /// twice, a missing or an unknown field is refused, never read as something else.
+    #[test]
+    fn the_new_nodes_setting_known_answer() {
+        for (bytes, roles) in [
+            (r#"{"version":1,"roles":[]}"#, vec![]),
+            (r#"{"version":1,"roles":["compute"]}"#, vec![Role::Compute]),
+            (
+                r#"{"version":1,"roles":["compute","storage","gateway"]}"#,
+                vec![Role::Compute, Role::Storage, Role::Gateway],
+            ),
+        ] {
+            let roles: BTreeSet<Role> = roles.into_iter().collect();
+            let setting = NewNodes::new(roles.clone());
+            assert_eq!(setting.as_ref().map(|s| &s.roles), Ok(&roles));
+            assert_eq!(NewNodes::decode(bytes.as_bytes()), setting);
+            let stored = setting.ok().and_then(|s| serde_json::to_string(&s).ok());
+            assert_eq!(stored.as_deref(), Some(bytes));
+        }
+        for bad in [
+            r#"{"version":2,"roles":["compute"]}"#,
+            r#"{"version":0,"roles":[]}"#,
+            r#"{"version":1,"roles":["controller"]}"#,
+            r#"{"version":1,"roles":["compute","standby-controller"]}"#,
+            r#"{"version":1,"roles":["worker"]}"#,
+            r#"{"version":1,"roles":["Compute"]}"#,
+            r#"{"version":1,"roles":["compute","compute"]}"#,
+            r#"{"version":1,"roles":"compute"}"#,
+            r#"{"version":1}"#,
+            r#"{"roles":["compute"]}"#,
+            r#"{"version":1,"roles":[],"labels":{}}"#,
+            r#"["compute"]"#,
+            "",
+        ] {
+            assert!(NewNodes::decode(bad.as_bytes()).is_err(), "{bad}");
+        }
+        for member in [Role::Controller, Role::StandbyController] {
+            assert!(
+                NewNodes::new([Role::Compute, member].into()).is_err(),
+                "{member:?}"
+            );
+        }
+    }
+
+    /// #167: the API's body of the setting, apart from what is stored: `roles` and an optional
+    /// etag, no format version, unknown fields and unknown role names refused.
+    #[test]
+    fn new_nodes_settings_on_the_wire() {
+        let both = NewNodesSettings {
+            roles: [Role::Compute].into(),
+            etag: Some(crate::Etag(r#""7""#.into())),
+        };
+        let json = r#"{"roles":["compute"],"etag":"\"7\""}"#;
+        assert_eq!(serde_json::to_string(&both).ok().as_deref(), Some(json));
+        assert_eq!(
+            serde_json::from_str::<NewNodesSettings>(json).ok(),
+            Some(both)
+        );
+        for bad in [
+            r#"{"version":1,"roles":["compute"]}"#,
+            r#"{"roles":["worker"]}"#,
+            r#"{"roles":"compute"}"#,
+            r#"{}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<NewNodesSettings>(bad).is_err(),
                 "{bad}"
             );
         }

@@ -123,9 +123,17 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   rule: the control number is agreed per session; the peer protocol number
   (`torngat_peer::PEER_PROTOCOL`) follows the cluster level; the local protocol
   (`torngat_local::PROTOCOL`) is matched exactly between one node's agent and controller program.
-- A node's record is made by the one write of its join (#167, owner's decision Q263 a), with no
-  role and in phase `joining`; the first node's by `torngatd init`, with the roles chosen there, in
-  phase `provisioning`. `Register` makes no record (a node with an identity and none is refused
+- A node's record is made by the one write of its join (#167, owner's decision Q263 a), in phase
+  `joining`, with the roles of the automatic setup or none; the first node's by `torngatd init`,
+  with the roles chosen there, in phase `provisioning`. The automatic setup
+  (`platform/settings/newnodes`, `torngat_api::settings::NewNodes`, versioned, strict reader; set
+  by an administrator through `PUT /v1/platform/settings/newnodes`) names the roles a new node
+  receives: `compute`, `storage`, `gateway`, never a member role (Q251 a). It is read in the join's
+  write only, and that write is conditional on it as read (at its revision, or absent; a change in
+  between makes the join read it again, three times at most, then answer `ABORTED`), so nothing
+  reads it for a node that has a record and an administrator's later change is never undone. A
+  value that cannot be read gives no role and is logged. No removal record is made at a join: the
+  role is in the record's first value. `Register` makes no record (a node with an identity and none is refused
   "node is not enrolled", and its heartbeat "register first"; it can still open `Sync` on the
   leader and renew its certificate until its identity is deleted, gaining nothing new) and turns
   either phase into `active`, keeping the spec. Before that nothing is placed on the node, it gets
@@ -217,7 +225,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   of them, so a node never gets two contents under one revision, and tells nothing from a group its
   queue may have cut: a rebuild follows). A transaction is a log entry of its own version: a replica that does not
   know the version stops rather than skip it. Its callers outside the store are the join
-  (its token's delete, the node's identity and the node's record in one write, #258, #167) and
+  (its token's delete, the node's identity and the node's record in one write, conditioned on the
+  automatic setup as read, #258, #167) and
   the API server's change of `compute` in a node's roles and its node deletion (the node record and its removal record in one
   write, #240 RR-6) and the leader's repair open of a removal of `compute` (conditioned on the
   node record as read), with no gate: the operator must update every controller to a release that

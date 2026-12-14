@@ -240,6 +240,21 @@ setting is not checked against the [cluster level](#cluster-level). Only an admi
 The API takes the same setting at `/v1/platform/settings/nodestreams`; send back the `etag` that `GET` gave to make
 the change only if nobody changed it since.
 
+## Roles of new nodes
+
+```sh
+torngat new-nodes show
+torngat new-nodes set-roles compute     # or compute,storage; none: no role
+```
+
+`new-nodes show` prints the roles every node receives when it joins: `{"roles": ["compute"], "etag": "..."}`; by
+default none. `new-nodes set-roles` replaces them, among `compute`, `storage` and `gateway` (`controller` and
+`standby-controller` are refused), and prints the setting as stored afterwards. Only nodes that join afterwards
+receive them: a node already listed keeps its roles. While it holds `compute`, a join token is worth that role (see
+[Give roles to new nodes automatically](nodes.md#give-roles-to-new-nodes-automatically)). Only an administrator can
+use these commands. The API takes the same setting at `/v1/platform/settings/newnodes`; send back the `etag` that `GET`
+gave to make the change only if nobody changed it since.
+
 ## Members of the store
 
 ```sh

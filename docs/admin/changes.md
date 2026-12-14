@@ -26,6 +26,18 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Roles for new nodes
+
+- `torngat new-nodes set-roles compute` (or `compute,storage`, `gateway`, `none`) sets the roles every node receives
+  when it joins; `torngat new-nodes show` prints them. By default a new node receives none, as before. `controller`
+  and `standby-controller` are refused. See [Give roles to new nodes
+  automatically](nodes.md#give-roles-to-new-nodes-automatically).
+- A node receives them once, in its join. Nodes already listed are not changed, and a role you take away from a node
+  is never given back by the setting.
+- While the setting holds `compute`, a join token is worth that role: make tokens for one node and short-lived.
+- Going back to the previous version: the setting stays in the cluster and is ignored, and new nodes join with no
+  role again.
+
 ## A join makes the node's record (breaking)
 
 - A node is listed in `torngat node list` as soon as `torngatd join` is done, with no role and in phase `joining`,
