@@ -19,6 +19,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tonic::Status;
 use torngat_api::image::{Image, ImageFormat, ImagePhase, image_of, image_volume, staging_volume};
+use torngat_api::node::Node;
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::{
     GIB, MAX_VOLUME_GIB, StoragePool, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeType,
@@ -28,7 +29,7 @@ use torngat_store::{Precondition, Store, StoreError};
 use uuid::Uuid;
 
 use crate::disks::{changed, delete_volume, new_volume};
-use crate::scheduler::ScheduleError;
+use crate::scheduler::{ScheduleError, list_all};
 use crate::storage::{PlaceError, all, get, modify, place_volume, rounded, unreadable, usable};
 use crate::{Controller, keys};
 
@@ -97,10 +98,21 @@ pub async fn images_once(ctl: &Controller) -> Result<usize, ScheduleError> {
     let images = all::<Image>(store, &keys::all_images()?)
         .await?
         .ok_or_else(unreadable)?;
+    // A new import goes only to a node whose own placement is `eligible` (#167; that of `compute`
+    // does not close imports). A node record that cannot be read closes its node.
+    let open: BTreeSet<Name> = list_all(store, &keys::nodes()?)
+        .await?
+        .into_iter()
+        .filter_map(|(_, v)| serde_json::from_slice::<Node>(&v.value).ok())
+        .filter(|n| n.spec.placement.is_eligible())
+        .map(|n| n.metadata.name)
+        .collect();
+    // The pools a new import may go to (they are read for nothing else).
     let pools: BTreeMap<Name, StoragePool> = all::<StoragePool>(store, &keys::storage_pools()?)
         .await?
         .ok_or_else(unreadable)?
         .into_iter()
+        .filter(|(p, _)| open.contains(&p.spec.node))
         .map(|(p, _)| (p.metadata.name.clone(), p))
         .collect();
     let types: BTreeMap<Name, VolumeType> = all::<VolumeType>(store, &keys::volume_types()?)

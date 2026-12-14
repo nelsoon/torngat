@@ -337,7 +337,7 @@ async fn replace(st: &AppState, keys: &AdminKeys, revision: u64) -> Result<(), A
 
 /// The fingerprint of the key the request was made with, for the log ([`crate::auth`] let it in:
 /// it has one).
-fn caller(k: &ClientKey) -> String {
+pub(crate) fn caller(k: &ClientKey) -> String {
     k.0.map_or_else(|| "none".to_owned(), |fp| fp.to_string())
 }
 
