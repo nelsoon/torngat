@@ -688,8 +688,13 @@ pub async fn update_node(
         // its removal opens in the same write, and the leader's pass does the rest. Giving it
         // back cancels a removal without a force, in the same write; it is refused while a force
         // waits or once it started (Q248 a).
+        // A node still `joining` (joined, never registered, #167) can have nothing placed on it
+        // (the scheduler wants `active`, it gets no volume key): `compute` taken away from it
+        // opens no removal, the role just goes. The write is conditioned on the node as read, so
+        // a first `Register` in between makes it read again and decide again.
         let had = old.spec.roles.contains(&Role::Compute);
-        if had != new.roles.contains(&Role::Compute) {
+        let joining = old.status.phase == NodePhase::Joining;
+        if had != new.roles.contains(&Role::Compute) && !(had && joining) {
             let change = compute_change(&st, &old.metadata.name, had).await?;
             if let Ok(mut c) = compute.lock() {
                 *c = Some(change);
@@ -1056,6 +1061,11 @@ pub(crate) fn identity_key(n: &Name) -> Result<Key, ApiError> {
 
 /// Puts back a node's phase and `unschedulable` after a refused removal, if it is still as the
 /// removal left it (its agent's reports keep the phase, so they are retried over).
+///
+/// Known (#167): a removal of a `joining` node puts back `joining`. If the node's first `Register`
+/// landed while it was `decommissioned` (which `Register` keeps), the node is left `joining` though
+/// it registered, and its heartbeats are refused "register first" until its next `Register` makes
+/// it `active`.
 async fn undecommission(store: torngat_store::Store, key: Key, before: (NodePhase, bool)) {
     for _ in 0..5 {
         let cur = match store.get(&key).await {

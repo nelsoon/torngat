@@ -14,10 +14,11 @@
 //! Order matters. Everything that can be checked without side effects is checked before the token
 //! is consumed: a malformed or unproven request never burns a token. Then one write
 //! ([`enroll_in_one_write`]), all of it or none: the token is deleted at the revision that was
-//! checked (single use, even under concurrent joins) and the identity record is created, on
-//! condition that the name has neither an identity nor a node record (a name is enrolled at most
-//! once). A join cut at any point enrolled its node and spent its token, or did neither; one that
-//! lost its name to another in between leaves its token as it was.
+//! checked (single use, even under concurrent joins), the identity record is created and so is the
+//! node record (no role, phase `joining`, #167), on condition that the name has neither an
+//! identity nor a node record (a name is enrolled at most once). A join cut at any point enrolled
+//! its node with its record and spent its token, or did none of it; one that lost its name to
+//! another in between leaves its token as it was.
 //!
 //! Retries: a node whose join committed but whose response was lost calls `ResumeJoin` with the
 //! same key. Within [`RETRY_WINDOW`] of enrollment, a CSR for exactly the enrolled key gets a fresh
@@ -343,7 +344,7 @@ const TOKEN_CONDITION: usize = 0;
 /// The answer when the join's one write ([`enroll_in_one_write`]) failed with `e`.
 /// - A failed condition is definite, nothing was written. The token's (alone or with others):
 ///   the token was used, deleted or changed since it was checked, [`denied`]. Only the name's:
-///   another join or a registration took it, and the token is untouched.
+///   another join took it, and the token is untouched.
 /// - `Closed`, `Raft`, `Io`, `Unavailable`: the stop, the failure or the store's deadline can
 ///   come after the entry was appended or committed, or the answer be lost: [`not_confirmed`].
 /// - Anything else as any store error ([`store_err`]): `NotLeader` is answered before anything
@@ -855,7 +856,7 @@ mod tests {
         (tkey, revision, ident)
     }
 
-    /// A node record of the name made between the join's check and its write (a registration):
+    /// A node record of the name made between the join's check and its write:
     /// the join is refused, nothing is enrolled and the token is still at its revision.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_record_made_after_the_check_refuses_the_join_and_keeps_the_token() {

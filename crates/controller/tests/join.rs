@@ -663,6 +663,11 @@ async fn a_join_dropped_during_its_write_leaves_the_token_or_the_node() {
     let (token, enrolled) = token_and_identity(&e, &text, "n2").await;
     assert_ne!(token, enrolled, "token {token}, enrolled {enrolled}");
     assert!(enrolled, "the committed write was lost");
+    assert_eq!(
+        record(&e, "n2").await.is_some(),
+        enrolled,
+        "the node record and the identity"
+    );
     join_with(&e.join, &text, &n("n2"), &key, true)
         .await
         .unwrap();
@@ -748,11 +753,12 @@ async fn a_join_makes_the_node_record_in_its_one_write() {
     e.store.shutdown().await.unwrap();
 }
 
-/// As [`a_join_dropped_during_its_write_leaves_the_token_or_the_node`], with the node record the
-/// write now makes (#167): a join dropped once its entry is committed leaves, once the disk is
-/// back, all of the write: the token spent, the identity and the record (`joining`), never one of
-/// them alone. The other side (nothing written, the token kept) is a join cut before its entry
-/// commits, which one replica cannot show: see
+/// The record the join's write now makes (#167), once that write is committed and its call
+/// dropped: once the disk is back, all of the write is there, the token spent, the identity and
+/// the record in phase `joining`. That the record is there exactly when the identity is (all or
+/// nothing, case 15) is asserted by
+/// [`a_join_dropped_during_its_write_leaves_the_token_or_the_node`] and, for the side where nothing
+/// is written (a join cut before its entry commits, which one replica cannot show), by
 /// `a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_member` (`join_pass.rs`,
 /// three controllers).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

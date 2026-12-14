@@ -126,11 +126,16 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
 - A node's record is made by the one write of its join (#167, owner's decision Q263 a), with no
   role and in phase `joining`; the first node's by `torngatd init`, with the roles chosen there, in
   phase `provisioning`. `Register` makes no record (a node with an identity and none is refused
-  "node is not enrolled") and turns either phase into `active`, keeping the spec. Before that
-  nothing is placed on the node, it gets no volume key, no host target and no member role, and
-  its heartbeat is refused. The leader's `Sync` (`stream_caller`) authenticates only, so a
-  `joining` node that skips `Register` still gets its stream: its roles and what an administrator
-  made on it (a storage pool). It holds nothing more.
+  "node is not enrolled", and its heartbeat "register first"; it can still open `Sync` on the
+  leader and renew its certificate until its identity is deleted, gaining nothing new) and turns
+  either phase into `active`, keeping the spec. Before that nothing is placed on the node, it gets
+  no volume key, no host target and no member role, and its heartbeat is refused. On the leader,
+  `Sync` (`stream_caller`) authenticates only, so a `joining` node that skips `Register` gets the
+  objects any node without a role gets: its roles, the egress and host networks tied to it
+  (`networks_of`), the controller list, the image settings, the storage pools made on it with
+  their volumes (and the volume types and images they use), and a `Member` object only if it has
+  a member record; no instance, volume key or host target. A controller that does not lead
+  refuses its `Sync` "register first".
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
   `World::roles_of`), takes them only from a complete comparison and keeps them whole
   (`<data>/roles.json`, `crates/agent/src/roles.rs`). Its guest paths (the QEMU runtime, the
@@ -538,7 +543,8 @@ of the model from day one.
   (`platform/roleremovals/<node>/compute`, version 2, its number, changed by compare-and-swap or
   with the node record in one transaction; `crates/members/src/removal.rs`, with the time limit,
   the force's due moment and start and the state of a removal computed from them). The API server
-  opens a removal of `compute` in the same write as the role is taken away, cancels one without a
+  opens a removal of `compute` in the same write as the role is taken away (none for a node still
+  `joining`, #167: nothing can have been placed there), cancels one without a
   force in the same write as it is given back (refused while a force waits or after it started),
   and deletes the record with its node (not while a removal is open). A force of it is an
   administrator's request with a wait of 0 to 24 hours (`forceRemoveRole`, `wait_seconds`),

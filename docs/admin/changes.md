@@ -32,7 +32,8 @@ node; without them no update can be made.
   before `torngatd` on it first connects to the controller. That first connection makes it `active`. Until then no
   instance is placed on it, it gets no volume key and no target host version, and it is not counted as connected.
 - While it is `joining` you can give it `compute`, `storage` or `gateway`. `controller` and `standby-controller` are
-  refused ("is not active") until it is `active`: give them once it has connected.
+  refused ("is not active") until it is `active`: give them once it has connected. Taking `compute` away from a
+  `joining` node removes the role at once and opens no removal of compute, since nothing can have been placed there.
 - A node that joined under an earlier release and had not connected yet when you updated cannot connect any more:
   the controller refuses it with "node is not enrolled" (its join recorded its identity but no record of the node).
   The same holds for such a node in a backup of an earlier release that you restore. [Remove the

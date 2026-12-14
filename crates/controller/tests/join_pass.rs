@@ -769,6 +769,11 @@ async fn a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_mem
             let what =
                 format!("round {round}, m{id}: {expected:?}, token {token}, enrolled {enrolled}");
             assert_ne!(token, enrolled, "{what}");
+            assert_eq!(
+                has(&keys::node(&n(&node)).unwrap()),
+                enrolled,
+                "{what}: the node record"
+            );
             enrolled_here = enrolled;
             match expected {
                 Outcome::Enrolled => assert!(enrolled, "{what}"),

@@ -160,11 +160,9 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 **A node that joins has no role.** It shows in `torngat node list` as soon as its join is done, in phase `joining`,
 and becomes `active` when it first connects. Nothing is placed on a `joining` node, and it is not counted as
 connected, even if you give it roles already. You can give it `compute`, `storage` or `gateway` then; `controller`
-and `standby-controller` are refused until it is `active`. If you give a `joining` node `compute` and take it away
-again, its [removal of compute](#take-compute-away-from-a-node) ends only when the node itself reports, so the node
-cannot be [removed](#remove-a-node) until you give `compute` back (which cancels the removal); once a force of that
-removal has started there is no way out for a node that never connects (as for a lost node). No instance is placed
-on an `active` node until you give it `compute`. A node without `compute` still receives image imports, and volumes
+and `standby-controller` are refused until it is `active`. Taking `compute` away from a `joining` node removes the
+role at once: nothing can have been placed there, so no [removal of compute](#take-compute-away-from-a-node) opens.
+No instance is placed on an `active` node until you give it `compute`. A node without `compute` still receives image imports, and volumes
 and their keys on a storage pool that an administrator created on it, but runs no instance ([What a node runs from its
 roles](#what-a-node-runs-from-its-roles)):
 
@@ -199,7 +197,8 @@ torngat node withdraw-force n2                       # changed your mind before 
 torngat node set-roles n2 compute,storage            # give it back: the removal is cancelled
 ```
 
-Taking `compute` away opens a removal of compute on the node, in the same write as the roles: it has a number (1, then
+Taking `compute` away opens a removal of compute on the node (except on a node still `joining`, where the role just
+goes), in the same write as the roles: it has a number (1, then
 one more for each removal of that node), and `torngat node get` and `torngat node removals` show it with the instances
 that still hold the node (`org/project/name`, and whether each has a disk on the node).
 
