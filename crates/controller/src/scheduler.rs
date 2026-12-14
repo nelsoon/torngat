@@ -337,6 +337,23 @@ mod tests {
         ctl.store.shutdown().await.unwrap();
     }
 
+    /// #167 PR 5: a node record that cannot be read (here a placement word this release does not
+    /// know, as a later release could write) closes its node: no new instance goes there. The same
+    /// node, readable, takes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_whose_record_cannot_be_read_gets_no_instance() {
+        let (_dir, ctl) = controller().await;
+        let unknown = json!({"roles": ["compute"], "placement": "draining"});
+        put_node(&ctl, "n1", unknown).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
+        assert_eq!(on(&ctl, "a").await, None);
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 1);
+        assert_eq!(on(&ctl, "a").await, Some(n("n1")));
+        ctl.store.shutdown().await.unwrap();
+    }
+
     /// #167 PR 5 (case 29): an instance of an `ineligible` node that its owner starts again stays
     /// on that node: the scheduler places only instances that have none.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -636,8 +636,11 @@ pub async fn update_node(
     // What a change of `compute` writes with the node record, decided by the check of each
     // attempt (#240 RR-6): the removal record, in the same write.
     let compute = std::sync::Mutex::new(None::<ComputeChange>);
-    // The placement of the node and of `compute` after a change of either, for the log.
-    let placed = std::sync::Mutex::new(None::<(Placement, Placement)>);
+    // The placement of the node and of `compute` (absent: the node does not hold it) after a
+    // change of either, for the log. `check` resets it: `update_writing` calls `check` on every
+    // attempt or on none (an attempt whose stored spec differs from the first's is aborted), so
+    // what is left is the last attempt's.
+    let placed = std::sync::Mutex::new(None::<(Placement, Option<Placement>)>);
     let check = async |old: Node, new: NodeSpec| {
         if let Ok(mut b) = before.lock() {
             *b = Some(old.spec.clone());
@@ -693,11 +696,11 @@ pub async fn update_node(
         if placement_change(&old.spec, &new, has_etag, &old.metadata.name)?
             && let Ok(mut p) = placed.lock()
         {
-            let own = new.placements_within(&new.roles);
-            *p = Some((
-                new.placement,
-                own.get(&Role::Compute).copied().unwrap_or_default(),
-            ));
+            let compute = new.roles.contains(&Role::Compute).then(|| {
+                let own = new.role_placement.get(&Role::Compute);
+                own.copied().unwrap_or_default()
+            });
+            *p = Some((new.placement, compute));
         }
         // Taking `compute` away is accepted with instances on the node (owner's decision Q28 a):
         // its removal opens in the same write, and the leader's pass does the rest. Giving it
@@ -727,7 +730,9 @@ pub async fn update_node(
             )));
         }
         // The entry of a role this update takes away goes in this write, the one that opens the
-        // role's removal (Q264): the check let it through only as stored.
+        // role's removal (Q264): the check let it through only as stored. On a change of labels
+        // alone it drops nothing while the stored record keeps the invariant (an entry only for a
+        // role held).
         let value = if written.spec.drop_unheld_placements() {
             serde_json::to_vec(&written)?
         } else {
@@ -744,17 +749,6 @@ pub async fn update_node(
         .await?;
     // As written (`write` dropped the same entries).
     node.spec.drop_unheld_placements();
-    let change = changed.into_inner().unwrap_or_else(PoisonError::into_inner);
-    if let Some((old, new)) = change {
-        let text = |v: Option<String>| v.unwrap_or_else(|| "none".into());
-        tracing::info!(node = %n, old = %text(old), new = %text(new), "host target changed");
-    }
-    if let Some((node_placement, compute)) =
-        placed.into_inner().unwrap_or_else(PoisonError::into_inner)
-    {
-        tracing::info!(node = %n, placement = node_placement.name(), compute = compute.name(),
-            by = %crate::admin_keys::caller(&by), "placement changed");
-    }
     // The member record follows the roles written (and any written since).
     let undo = before
         .into_inner()
@@ -764,6 +758,19 @@ pub async fn update_node(
             generation: node.metadata.generation,
         });
     let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
+    // Logged once the update stands (an update undone by `follow_roles` logs nothing).
+    let change = changed.into_inner().unwrap_or_else(PoisonError::into_inner);
+    if let Some((old, new)) = change {
+        let text = |v: Option<String>| v.unwrap_or_else(|| "none".into());
+        tracing::info!(node = %n, old = %text(old), new = %text(new), "host target changed");
+    }
+    if let Some((node_placement, compute)) =
+        placed.into_inner().unwrap_or_else(PoisonError::into_inner)
+    {
+        tracing::info!(node = %n, placement = node_placement.name(),
+            compute = compute.map(Placement::name), by = %crate::admin_keys::caller(&by),
+            "placement changed");
+    }
     with_server_status(&st, &mut node, &members, &mut None).await?;
     Ok(Json(node))
 }
@@ -799,7 +806,9 @@ fn placement_change(
         || old.placements_within(&new.roles) != new.placements_within(&new.roles);
     if changed && !has_etag {
         return Err(ApiError::FailedPrecondition(
-            "changing the placement of a node needs the etag of the node (read it first)".into(),
+            "this body leaves out or changes the node's placement (or its compute's), which \
+             would reopen or close it: send the spec back as read, or send the etag"
+                .into(),
         ));
     }
     Ok(changed)
@@ -1153,6 +1162,10 @@ async fn undecommission(store: torngat_store::Store, key: Key, before: (NodePhas
         let Ok(mut node) = serde_json::from_slice::<Node>(&cur.value) else {
             break;
         };
+        // The placement half of this guard is always met today: a removal makes the node
+        // `ineligible` with its phase, and an update refuses a decommissioned node, so nothing
+        // makes it eligible in between. It stays as the flag's guard did, so that only what this
+        // removal left is put back if that ever changes.
         if node.status.phase != NodePhase::Decommissioned
             || node.spec.placement != Placement::Ineligible
         {

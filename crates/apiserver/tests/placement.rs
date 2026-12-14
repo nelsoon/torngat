@@ -13,7 +13,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::Name;
-use torngat_api::node::{Node, Placement, Role};
+use torngat_api::node::{Node, NodePhase, Placement, Role};
 use torngat_apiserver::{router, testing};
 use torngat_members::removal::{self, Removal};
 use torngat_store::{Key, Precondition, Store};
@@ -80,8 +80,13 @@ fn removal_key(node: &str) -> Key {
 
 /// Node `n1` with `spec`, as the controller makes it.
 async fn node(e: &Env, spec: Value) {
+    node_in(e, "active", spec).await;
+}
+
+/// `n1` in `phase`, with `spec`.
+async fn node_in(e: &Env, phase: &str, spec: Value) {
     let record = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
-        "spec": spec, "status": {"phase": "active"}});
+        "spec": spec, "status": {"phase": phase}});
     e.store
         .put(
             node_key("n1"),
@@ -223,7 +228,7 @@ async fn a_placement_changes_only_with_the_etag() {
         refused(
             call(&e.app, "PATCH", N1, Some(json!({"spec": set.clone()}))).await,
             "FAILED_PRECONDITION",
-            "needs the etag",
+            "send the spec back as read, or send the etag",
         );
         // The etag read before the change of roles is stale.
         let stale = json!({"etag": first["metadata"]["etag"], "spec": set});
@@ -245,7 +250,7 @@ async fn a_placement_changes_only_with_the_etag() {
     refused(
         call(&e.app, "PATCH", N1, Some(roles_only)).await,
         "FAILED_PRECONDITION",
-        "needs the etag",
+        "send the spec back as read, or send the etag",
     );
     // The spec sent back whole without the etag keeps it closed, and is taken.
     ok(update(&e, false, |s| s["roles"] = json!(["compute"])).await);
@@ -423,6 +428,40 @@ async fn taking_a_role_away_is_not_a_placement_change() {
     ok(call(&e.app, "PATCH", N1, Some(json!({"spec": {"roles": []}}))).await);
     assert!(stored(&e).await.0.spec.role_placement.is_empty());
     e.store.shutdown().await.unwrap();
+}
+
+/// On a node still `joining`, taking `compute` away opens no removal and is a plain write: the
+/// entry of `compute` is dropped in that one write all the same, whether the body carries it
+/// or leaves it out, with no etag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placement_is_dropped_when_compute_leaves_a_joining_node() {
+    for carried in [false, true] {
+        let e = env().await;
+        let closed = json!({"compute": "ineligible"});
+        node_in(
+            &e,
+            "joining",
+            json!({"roles": ["compute"], "role_placement": closed}),
+        )
+        .await;
+        let (_, before) = stored(&e).await;
+        let spec = if carried {
+            json!({"roles": [], "role_placement": closed})
+        } else {
+            json!({"roles": []})
+        };
+        let (s, v) = call(&e.app, "PATCH", N1, Some(json!({"spec": spec}))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(v["spec"].get("role_placement").is_none(), "{v}");
+        let (n, after) = stored(&e).await;
+        assert!(n.spec.roles.is_empty(), "{:?}", n.spec);
+        assert!(n.spec.role_placement.is_empty(), "{:?}", n.spec);
+        assert_eq!(n.status.phase, NodePhase::Joining);
+        // One write, and no removal record.
+        assert_eq!(after, before + 1, "carried {carried}");
+        assert!(e.store.get(&removal_key("n1")).await.unwrap().is_none());
+        e.store.shutdown().await.unwrap();
+    }
 }
 
 /// Role changes never touch the node's own placement (case 54): `compute` taken away and given
