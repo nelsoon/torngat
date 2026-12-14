@@ -167,7 +167,8 @@ fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Conso
     )
 }
 
-/// Credentials for `node`, enrolled as `init` does for its own node.
+/// Credentials for `node`, enrolled as its join does (#167): its identity, and its record with no
+/// role in phase `joining`, which its first `Register` makes `active`.
 async fn agent_cfg(e: &Env, node: &str) -> AgentConfig {
     let name = torngat_api::Name::new(node).unwrap();
     let issued = e.pki.ca.issue_node(&name).unwrap();
@@ -178,6 +179,18 @@ async fn agent_cfg(e: &Env, node: &str) -> AgentConfig {
     )
     .await
     .unwrap();
+    let record = json!({
+        "metadata": {"name": node, "scope": torngat_api::Scope::Platform,
+                     "uid": uuid::Uuid::now_v7(), "generation": 1},
+        "spec": {"roles": []}, "status": {"phase": "joining"}});
+    e.store
+        .put(
+            torngat_controller::keys::node(&name).unwrap(),
+            serde_json::to_vec(&record).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
     unenrolled_cfg(
         e,
         issued.chain_pem.into_bytes(),

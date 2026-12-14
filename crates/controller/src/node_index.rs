@@ -423,6 +423,8 @@ struct NodeRow {
     uid: Uuid,
     /// What its node is told of its roles ([`World::roles_of`]).
     roles: BTreeSet<torngat_api::node::Role>,
+    /// Whether its node registered ([`World::registered`]).
+    phase: torngat_api::node::NodePhase,
 }
 
 /// A removal record of `compute`, as far as its node is told of it ([`World::roles_of`]).
@@ -765,6 +767,7 @@ impl World {
                         name: n.metadata.name,
                         uid: n.metadata.uid,
                         roles: n.spec.roles,
+                        phase: n.status.phase,
                     }))
                 });
                 let row = self.noted(key, revision, row);
@@ -1364,9 +1367,14 @@ impl World {
         identity::admits(cert, recorded)
     }
 
-    /// Whether `node` has a record (whether or not it decodes).
+    /// Whether `node` registered: it has a record past `joining` and `provisioning`
+    /// ([`identity::registered`], owner's decision Q272 b), or one that does not decode (as before
+    /// Q272: no phase can be read from it; the store's path answers it the same).
     fn registered(&self, node: &Name) -> bool {
-        keys::node(node).is_ok_and(|k| self.nodes.rows.contains_key(&k))
+        keys::node(node)
+            .ok()
+            .and_then(|k| self.nodes.rows.get(&k))
+            .is_some_and(|r| r.as_ref().map_or(true, |r| identity::registered(r.phase)))
     }
 
     /// Whether `node` is a member of the store's Raft group: it has a current member record, of

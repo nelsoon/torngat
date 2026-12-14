@@ -536,8 +536,9 @@ type RequestStream = Pin<Box<dyn Stream<Item = Result<NodeRequest, Status>> + Se
 const ENROLLMENT_CHECK: Duration = Duration::from_secs(5);
 
 /// A new node record. `roles` come from an administrator (through the API, or `torngatd init` for
-/// the first node), never from what a node reports.
-fn new_node(name: &Name, roles: BTreeSet<Role>, status: NodeStatus) -> Node {
+/// the first node), never from what a node reports. Made only by the join's write (phase
+/// `joining`, [`crate::join`]) and by [`create_first_node`]; `Register` makes none (#167).
+pub(crate) fn new_node(name: &Name, roles: BTreeSet<Role>, status: NodeStatus) -> Node {
     let now = OffsetDateTime::now_utc();
     Object {
         metadata: ObjectMeta {
@@ -671,64 +672,41 @@ impl Control for ControlService {
         let key = keys::node(&me).map_err(internal)?;
 
         for _ in 0..CAS_RETRIES {
-            let cur = self.ctl.store.get(&key).await.map_err(store_err)?;
-            let (node, pre) = match cur {
-                None => {
-                    // Lifecycle phase is server-set, never taken from the agent.
-                    reported.phase = NodePhase::Active;
-                    // No role: roles are set by an administrator through the API, never by a node.
-                    let node = new_node(&me, BTreeSet::new(), reported.clone());
-                    (node, Precondition::Absent)
-                }
-                Some(v) => {
-                    let mut node: Node = serde_json::from_slice(&v.value).map_err(internal)?;
-                    let phase = match node.status.phase {
-                        NodePhase::Provisioning | NodePhase::Joining => NodePhase::Active,
-                        p => p,
-                    };
-                    let status = NodeStatus {
-                        phase,
-                        ..reported.clone()
-                    };
-                    // Nothing new: nothing is written (nor its update time moved). The same
-                    // report keeps its stored time while no administrator ended a wait since.
-                    if status == node.status
-                        || self.keeps_report_time(&me, &status, &node.status).await
-                    {
-                        self.ctl.live.touch(&me);
-                        return Ok(self.registered());
-                    }
-                    node.status = status;
-                    node.metadata.update_time = Some(OffsetDateTime::now_utc());
-                    (node, Precondition::Revision(v.revision))
-                }
+            // The record is made by the node's join (or `init`), never here (#167, owner's
+            // decision Q263 a): with none (an identity an earlier release enrolled, or a node
+            // removed while this call was on its way), the node is not enrolled.
+            let Some(v) = self.ctl.store.get(&key).await.map_err(store_err)? else {
+                return Err(Status::permission_denied("node is not enrolled"));
             };
-            let created = matches!(pre, Precondition::Absent);
+            let mut node: Node = serde_json::from_slice(&v.value).map_err(internal)?;
+            // Lifecycle phase is server-set, never taken from the agent.
+            let phase = match node.status.phase {
+                NodePhase::Provisioning | NodePhase::Joining => NodePhase::Active,
+                p => p,
+            };
+            let status = NodeStatus {
+                phase,
+                ..reported.clone()
+            };
+            // Nothing new: nothing is written (nor its update time moved). The same report keeps
+            // its stored time while no administrator ended a wait since.
+            if status == node.status || self.keeps_report_time(&me, &status, &node.status).await {
+                self.ctl.live.touch(&me);
+                return Ok(self.registered());
+            }
+            node.status = status;
+            node.metadata.update_time = Some(OffsetDateTime::now_utc());
             match self
                 .ctl
                 .store
                 .put(
                     key.clone(),
                     serde_json::to_vec(&node).map_err(internal)?,
-                    pre,
+                    Precondition::Revision(v.revision),
                 )
                 .await
             {
                 Ok(_) => {
-                    // Removed while this call was on its way: the record is not made again.
-                    let ikey = keys::node_identity(&me).map_err(internal)?;
-                    if created
-                        && self
-                            .ctl
-                            .store
-                            .get(&ikey)
-                            .await
-                            .map_err(store_err)?
-                            .is_none()
-                    {
-                        let _ = self.ctl.store.delete(key, Precondition::None).await;
-                        return Err(Status::permission_denied("node is not enrolled"));
-                    }
                     self.ctl.live.touch(&me);
                     return Ok(self.registered());
                 }
@@ -1320,7 +1298,13 @@ pub(crate) async fn heartbeat_check(
     let read = async {
         identity::check_enrolled(store, me, der).await?;
         let key = keys::node(me).map_err(internal)?;
-        if store.get(&key).await.map_err(store_err)?.is_none() {
+        // Registered, as the index tells it (`World::registered`, owner's decision Q272 b): a
+        // record past `joining` and `provisioning`, or one that does not decode.
+        let registered = store.get(&key).await.map_err(store_err)?.is_some_and(|v| {
+            serde_json::from_slice::<Node>(&v.value)
+                .map_or(true, |n| identity::registered(n.status.phase))
+        });
+        if !registered {
             return Err(Status::failed_precondition("register first"));
         }
         Ok(As::Leader)

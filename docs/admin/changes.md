@@ -26,6 +26,18 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A join makes the node's record (breaking)
+
+- A node is listed in `torngat node list` as soon as its join is done, with no role and in phase `joining`, before it
+  first connects. Its first connection makes it `active`. You can give it roles while it is `joining`; nothing is
+  placed on it, and it is not counted as connected, until it is `active`.
+- A node that joined under an earlier release and had not connected yet when you updated (it has no record) cannot
+  connect: the controller refuses it ("node is not enrolled"). The same holds for such a node in a backup of an
+  earlier release that you restore. Remove it (`DELETE /v1/platform/nodes/<name>` removes a node that has only its
+  identity), remove `node.json` and `identity` from `/var/lib/torngat` on the machine, and join it again with a new
+  token.
+- Going back to the previous version: nodes left `joining` become `active` at their first connection, as before.
+
 ## Taking compute away opens a removal, which an administrator can force (breaking)
 
 - `torngat node set-roles` (`PATCH /v1/platform/nodes/{node}`) now takes `compute` away also while instances are

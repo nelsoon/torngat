@@ -123,6 +123,11 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   rule: the control number is agreed per session; the peer protocol number
   (`torngat_peer::PEER_PROTOCOL`) follows the cluster level; the local protocol
   (`torngat_local::PROTOCOL`) is matched exactly between one node's agent and controller program.
+- A node's record is made by the one write of its join (#167, owner's decision Q263 a), with no
+  role and in phase `joining`; the first node's by `torngatd init`, with the roles chosen there, in
+  phase `provisioning`. `Register` makes no record (a node with an identity and none is refused
+  "node is not enrolled") and turns either phase into `active`, keeping the spec. Nothing is
+  placed on, or served to, a node before that.
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
   `World::roles_of`), takes them only from a complete comparison and keeps them whole
   (`<data>/roles.json`, `crates/agent/src/roles.rs`). Its guest paths (the QEMU runtime, the
@@ -201,7 +206,7 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   of them, so a node never gets two contents under one revision, and tells nothing from a group its
   queue may have cut: a rebuild follows). A transaction is a log entry of its own version: a replica that does not
   know the version stops rather than skip it. Its callers outside the store are the join
-  (its token's delete and the node's identity in one write, #258) and the API server's change of
+  (its token's delete, the node's identity and the node's record in one write, #258, #167) and the API server's change of
   `compute` in a node's roles and its node deletion (the node record and its removal record in one
   write, #240 RR-6) and the leader's repair open of a removal of `compute` (conditioned on the
   node record as read), with no gate: the operator must update every controller to a release that
@@ -334,7 +339,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   that node; a rebuild compares what was placed on each node with the new read and queues the
   differences. The index answers only while its controller is confirmed as the Raft leader.
   Heartbeats are answered from the same index (no key read; one leadership confirmation serves
-  the heartbeats queued together), and reports that change nothing (`Register`,
+  the heartbeats queued together), only for a node that registered: one whose record is past
+  `joining` and `provisioning` (owner's decision Q272 b; the index keeps each record's phase), and reports that change nothing (`Register`,
   `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
 - Work that writes desired state or uses the CA or the platform key is leader-only: the
   scheduler's rounds, the membership reconciler, node and member certificates, joins, volume

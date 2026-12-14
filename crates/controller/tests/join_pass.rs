@@ -625,7 +625,7 @@ async fn a_renewal_through_a_follower_shares_its_minute() {
     join_with(&j.addr(leader), &text, "n1", &key.serialize_pem(), false)
         .await
         .unwrap();
-    // Its node record, as the controller makes it once the node registers.
+    // Its node record, as the node's first `Register` leaves it (the join made it `joining`).
     let node = serde_json::json!({
         "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform,
                      "uid": uuid::Uuid::now_v7(), "generation": 1},

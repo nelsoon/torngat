@@ -44,6 +44,22 @@ pub(crate) fn in_service(phase: torngat_api::node::NodePhase) -> bool {
     }
 }
 
+/// Whether a node in `phase` has registered: its first `Register` turned `joining` (its join made
+/// the record, #167) or `provisioning` (the first node's, made by `init`) into `active`, and every
+/// later phase comes after that. A heartbeat is answered only for such a node (owner's decision
+/// Q272 b). Every phase is listed, so that a new one gets a decision.
+pub(crate) fn registered(phase: torngat_api::node::NodePhase) -> bool {
+    use torngat_api::node::NodePhase;
+    match phase {
+        NodePhase::Provisioning | NodePhase::Joining => false,
+        NodePhase::Active
+        | NodePhase::Maintenance
+        | NodePhase::Draining
+        | NodePhase::Decommissioned
+        | NodePhase::Failed => true,
+    }
+}
+
 /// Extracts the node name from a DER-encoded leaf certificate.
 pub fn node_name(leaf_der: &[u8]) -> Result<Name, IdentityError> {
     let (_, cert) = X509Certificate::from_der(leaf_der).map_err(|_| IdentityError::Unparsable)?;
