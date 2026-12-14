@@ -4,7 +4,7 @@ The words this guide uses for the parts of a cluster, and what each one means. U
 notes, tickets and questions. Where a word is often mixed up with a neighbour, the entry says how they differ.
 
 - [The machines](#the-machines): node, plain node, cluster, cluster uid, agent, controller program, instance, volume
-- [Roles](#roles): role, compute, controller, standby controller
+- [Roles](#roles): role, compute, controller, standby controller, automatic setup
 - [The controllers' store](#the-controllers-store): store, member, voter, learner, standby, leader, peer address
 - [Membership](#membership): membership, member record and its states, held, cleared, clearing, removal, cleared mark, renew, reset
 - [Backup and recovery](#backup-and-recovery): restore, recover-store, recovery code, recovery key
@@ -46,7 +46,8 @@ key, under the platform key. See [Volume keys](storage.md#volume-keys) and [Stor
 ## Roles
 
 **Role**: what an administrator tells a node to do. Only an administrator sets roles, never the node. A node that
-joins has none, and `torngat node set-roles` replaces the whole list. See [Roles](nodes.md#roles).
+joins has none, or those of the [automatic setup](#automatic-setup), and `torngat node set-roles` replaces the whole
+list. See [Roles](nodes.md#roles).
 
 **Compute role** (`compute`): the node runs instances. Only a node with it runs them. See [What a node runs from its
 roles](nodes.md#what-a-node-runs-from-its-roles).
@@ -58,6 +59,11 @@ leader needs, votes, and can lead. A node with it is a *controller*. `torngatd i
 **Standby controller role** (`standby-controller`): the node holds a copy of the store but never votes nor leads. A
 node with it is a *standby controller*, shortened to *standby*. The two differ in what the node may do: a controller
 votes and can lead, a standby only keeps a copy. See [Standby controllers](nodes.md#standby-controllers).
+
+<a id="automatic-setup"></a>**Automatic setup**: the roles an administrator sets for new nodes
+(`torngat new-nodes set-roles`). A node receives them once, when it joins; changing the setting later changes no node
+that has already joined. Only `compute`, `storage` and `gateway`. See [Give roles to new nodes
+automatically](nodes.md#give-roles-to-new-nodes-automatically).
 
 ## The controllers' store
 

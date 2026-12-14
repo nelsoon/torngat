@@ -479,6 +479,18 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        "/v1/platform/settings/newnodes",
+        Security,
+        settings::get_new_nodes,
+    )
+    .add(
+        Put,
+        "/v1/platform/settings/newnodes",
+        Security,
+        settings::put_new_nodes,
+    )
+    .add(
+        Get,
         "/v1/platform/settings/images",
         Security,
         settings::get_images,
