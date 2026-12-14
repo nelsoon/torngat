@@ -238,6 +238,8 @@ pub struct RoleRemoval {
     /// When it entered its state: for a member role, when its record entered its state (for one
     /// that ended, when its record became `removed`; for one a restore ended while its record was
     /// still `removing`, when it became `removing`: `ended` says when the restore marked it).
+    /// For a removal of `compute` whose record cannot be read (`error` set), the epoch
+    /// (1970-01-01T00:00:00Z): no time is known, and the field means nothing.
     #[serde(with = "time::serde::rfc3339")]
     pub since: time::OffsetDateTime,
     /// When it is shown failed if it still waits then; absent while it has no time limit (a
@@ -267,7 +269,8 @@ pub struct RoleRemoval {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub may_hold: Vec<String>,
     /// Why its state cannot be told for sure: a cleared mark that cannot be read, which decides
-    /// nothing (the state shown is computed without it).
+    /// nothing (the state shown is computed without it); for `compute`, a removal record that
+    /// cannot be read (its other fields then tell nothing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// For a removal that ended: how, as a token ([`HOW_REPORTED`], [`HOW_NEVER_JOINED`],

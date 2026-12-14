@@ -44,7 +44,9 @@ node; without them no update can be made.
   version 2, and the role change, the node removal and the removal record are written together in one store
   transaction. A controller of the previous release cannot read either: it refuses a version 2 record, and it stops
   following the store at the first transaction. A record written by the previous release is still read, and written
-  as version 2 at its next change.
+  as version 2 at its next change. A force that record holds has no due moment: it never starts, and its removal does
+  not end `done` while it is there; withdraw it (`torngat node withdraw-force`) or ask for a new one
+  (`torngat node force-remove`).
 
 ## A node reports its instance side, and can stop every guest on it
 

@@ -197,6 +197,26 @@ async fn force_compute(
     wait_seconds: u64,
     by: ClientKey,
 ) -> Result<Json<RoleRemoval>, ApiError> {
+    // A node that holds `compute` again has nothing to force: its removal is ended `cancelled`
+    // by the leader's round (the API gives the role back and cancels in one write; this is a
+    // role given back past it). A give-back that lands after this read fails its condition on
+    // the removal record once the force is written, and is refused.
+    // (Only for that removal open: anything else is refused below as for any node.)
+    let holds = match st.store.get(&node_key(n)?).await? {
+        Some(v) => serde_json::from_slice::<Node>(&v.value)
+            .is_ok_and(|node| node.spec.roles.contains(&Role::Compute)),
+        None => false,
+    };
+    let key = removal::removal_key(n, Role::Compute).map_err(member_err)?;
+    let open = |v: torngat_store::Versioned| {
+        removal::decode_removal(&v.value).is_ok_and(|r| r.number == number && !r.is_over())
+    };
+    if holds && st.store.get(&key).await?.is_some_and(open) {
+        return Err(ApiError::FailedPrecondition(format!(
+            "node {n} holds compute: removal {number} of compute is being cancelled, there is \
+             nothing to force"
+        )));
+    }
     let now = OffsetDateTime::now_utc();
     let wait = i64::try_from(wait_seconds)
         .map(Duration::seconds)
@@ -304,11 +324,13 @@ pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalH
 
 /// The removal of `compute` of `node` that is not over, as its `status.role_removals` shows it
 /// (without the node named), from its removal record, its report and the instances on it; one
-/// whose record cannot be read is shown with why (`error`), and decides nothing.
+/// whose record cannot be read is shown with why (`error`), and decides nothing. `read` holds the
+/// instances by node once read (by the first entry that needs them, for a whole list of nodes).
 pub(crate) async fn compute_entry(
     st: &AppState,
     node: &Node,
     now: OffsetDateTime,
+    read: &mut Option<BTreeMap<Name, Vec<RemovalHolder>>>,
 ) -> Result<Option<RoleRemoval>, ApiError> {
     let n = &node.metadata.name;
     let key = removal::removal_key(n, Role::Compute).map_err(member_err)?;
@@ -321,8 +343,11 @@ pub(crate) async fn compute_entry(
         Err(_) => return Ok(Some(unreadable(&key))),
     };
     let reported = node.status.compute.as_ref().and_then(|c| c.removal);
-    let holders = holders(st).await?.remove(n).unwrap_or_default();
-    Ok(removal::compute_shown(&r, reported, holders, now))
+    if read.is_none() {
+        *read = Some(holders(st).await?);
+    }
+    let held = read.as_mut().and_then(|h| h.remove(n)).unwrap_or_default();
+    Ok(removal::compute_shown(&r, reported, held, now))
 }
 
 /// The entry of a removal record of `compute` that cannot be read: shown, deciding nothing.

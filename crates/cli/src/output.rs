@@ -453,12 +453,24 @@ pub const REMOVALS: Columns = Columns {
             field(v, "/role"),
             field(v, "/member"),
             field(v, "/state").replace('_', " "),
-            field(v, "/since"),
+            since(v),
             field(v, "/limit"),
             field(v, "/node_reports"),
         ]
     },
 };
+
+/// When a removal entered its state; for one of `compute` whose record cannot be read, that,
+/// not the epoch the API puts in its place (the note under the table gives the error).
+fn since(v: &Value) -> String {
+    let unreadable = v.pointer("/role").and_then(Value::as_str) == Some("compute")
+        && v.pointer("/error").is_some();
+    if unreadable {
+        "cannot be read".to_owned()
+    } else {
+        field(v, "/since")
+    }
+}
 
 /// The line of a removal of `compute` that is not over: what holds the node, and its force (#240
 /// RR-6); for one whose record cannot be read, why. Nothing for one that ended.
@@ -1165,6 +1177,26 @@ mod tests {
         assert_eq!(
             render(&VOLUMES, &[vol]),
             "NAME  TYPE  SIZE GIB  PHASE  ATTACHED TO\nv     fast  10        ready  -\n"
+        );
+    }
+
+    /// A removal of `compute` whose record cannot be read: its row says so where its time would
+    /// be (not the epoch the API puts there), and the line under the table gives the error.
+    #[test]
+    fn an_unreadable_compute_removal_shows_no_time() {
+        let bad = json!({"node": "n1", "role": "compute", "state": "requested",
+            "since": "1970-01-01T00:00:00Z",
+            "error": "the removal record platform/roleremovals/n1/compute cannot be read"});
+        let table = render(&REMOVALS, std::slice::from_ref(&bad));
+        assert!(!table.contains("1970"), "{table}");
+        assert!(
+            table.lines().nth(1).unwrap().contains("cannot be read"),
+            "{table}"
+        );
+        assert_eq!(
+            removal_line(&bad).unwrap(),
+            "removal of compute (n1): the removal record platform/roleremovals/n1/compute cannot \
+             be read"
         );
     }
 }

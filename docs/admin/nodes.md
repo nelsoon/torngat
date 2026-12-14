@@ -221,6 +221,12 @@ that still hold the node (`org/project/name`, and whether each has a disk on the
   waits (`withdraw the force first`) and once the force has started (`the removal cannot be cancelled`): give it back
   once the removal is over.
 - The controller logs every step with the fingerprint of the administrator's key that asked it (`by`).
+- A removal record that this release cannot read (damaged, or written by a newer release) decides nothing: no role
+  change, no force, no node removal. `torngat node removals` shows `cannot be read` in its `SINCE` column and the
+  error under the table (the API gives the time `1970-01-01T00:00:00Z` there, with the error in `error`). Update the
+  controllers; if it lasts, [restore](backup.md#restore) a backup.
+- Removing a node deletes its last removal record of `compute` with it: what its past removals were is then only in
+  the controller's log.
 
 ### What a node runs from its roles
 

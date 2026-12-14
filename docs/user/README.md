@@ -176,6 +176,12 @@ A session already open runs on until it closes, even if the key it was opened wi
   `status.message` says what it waits for. The image cannot change afterwards, and it cannot be deleted while a copy runs.
 - While the instance waits for its disks to be ready on its node, it stays `starting`, and `status.message` says which.
   A start that fails is tried again every 10 seconds.
+- The operator may take the machine your instance runs on out of service. A stopped instance can then be taken off that
+  machine: it stays `stopped`, and when you start it again it goes to another machine. If it has disks, they stay where
+  they are, and `status.message` says `its disks are kept; it starts again when the node is back`: it waits until
+  that machine is back in service. If the operator has to stop a running instance to take its machine out of service,
+  it is `pending` with `status.message` `stopped by the operator: its node was taken out of service` (followed by the
+  sentence about disks when it has some); one without disks starts again on another machine when there is room.
 
 ### SSH keys and user data
 

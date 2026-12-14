@@ -519,27 +519,34 @@ pub(crate) struct Undo {
 }
 
 /// Writes `node` (read at `rev`) with `spec`, by compare-and-swap: `false` if it changed since it
-/// was read.
+/// was read. A spec that gives `compute` back or takes it away (an update undone) changes the
+/// removal record of `compute` in the same write, as the update does (#240 RR-6: the role and its
+/// record never change apart); a give-back that its record refuses (a force waits or started)
+/// is that refusal.
 async fn write_spec(
     st: &AppState,
     mut node: Node,
     rev: u64,
     spec: NodeSpec,
 ) -> Result<bool, ApiError> {
+    let had = node.spec.roles.contains(&Role::Compute);
+    let has = spec.roles.contains(&Role::Compute);
     node.spec = spec;
     node.metadata.generation += 1;
     node.metadata.update_time = Some(OffsetDateTime::now_utc());
     node.metadata.etag = None;
-    let key = node_key(&node.metadata.name)?;
-    match st
-        .store
-        .put(
-            key,
-            serde_json::to_vec(&node)?,
-            torngat_store::Precondition::Revision(rev),
-        )
-        .await
-    {
+    let name = node.metadata.name.clone();
+    let key = node_key(&name)?;
+    let value = serde_json::to_vec(&node)?;
+    let written = if had == has {
+        st.store
+            .put(key, value, torngat_store::Precondition::Revision(rev))
+            .await
+    } else {
+        let change = crate::handlers::compute_change(st, &name, had).await?;
+        crate::handlers::role_write(st, key, value, rev, change).await?
+    };
+    match written {
         Ok(_) => Ok(true),
         Err(torngat_store::StoreError::PreconditionFailed { .. }) => Ok(false),
         Err(e) => Err(e.into()),
@@ -1239,6 +1246,88 @@ mod tests {
         follow_roles(&st, &n1, Some(&kept)).await.unwrap();
         follow_roles(&st, &n1, None).await.unwrap();
         assert_eq!(written().await, before);
+        store.shutdown().await.unwrap();
+    }
+
+    /// An update undone ([`write_spec`], from `follow_roles`) that gives `compute` back cancels
+    /// the removal it opened in the same write (one revision for both); one that takes it away
+    /// again opens the next. While a force waits, the give-back is refused and nothing is
+    /// written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_undone_update_changes_compute_with_its_removal_in_one_write() {
+        use torngat_members::removal::{self, End, Removal};
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let n1 = Name::new("n1").unwrap();
+        let key = node_key(&n1).unwrap();
+        let v = serde_json::json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
+            "spec": {"roles": []}, "status": {}});
+        store
+            .put(
+                key.clone(),
+                serde_json::to_vec(&v).unwrap(),
+                torngat_store::Precondition::Absent,
+            )
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        removal::change(&store, &n1, Role::Compute, |_| Some(Removal::open(1, now)))
+            .await
+            .unwrap();
+        let rkey = removal::removal_key(&n1, Role::Compute).unwrap();
+        let read = |k: torngat_store::Key| {
+            let store = store.clone();
+            async move { store.get(&k).await.unwrap().unwrap() }
+        };
+        let with = |roles: std::collections::BTreeSet<Role>| NodeSpec {
+            roles,
+            ..NodeSpec::default()
+        };
+        // A force waits: the give-back is refused, nothing written.
+        removal::change(&store, &n1, Role::Compute, |l| {
+            l?.with_force(now, None, time::Duration::hours(1))
+        })
+        .await
+        .unwrap();
+        let cur = read(key.clone()).await;
+        let node: Node = serde_json::from_slice(&cur.value).unwrap();
+        let r = write_spec(
+            &st,
+            node.clone(),
+            cur.revision,
+            with([Role::Compute].into()),
+        )
+        .await;
+        assert!(
+            matches!(&r, Err(ApiError::FailedPrecondition(m)) if m.contains("withdraw the force first")),
+            "{r:?}"
+        );
+        assert_eq!(read(key.clone()).await.revision, cur.revision);
+        removal::change(&store, &n1, Role::Compute, |l| Some(l?.without_force()))
+            .await
+            .unwrap();
+        // Given back: cancelled in the same write.
+        assert!(
+            write_spec(&st, node, cur.revision, with([Role::Compute].into()))
+                .await
+                .unwrap()
+        );
+        let (node_v, rec_v) = (read(key.clone()).await, read(rkey.clone()).await);
+        assert_eq!(node_v.revision, rec_v.revision, "one write");
+        let r = removal::decode_removal(&rec_v.value).unwrap();
+        assert!(matches!(r.ended, Some((_, End::Cancelled))), "{r:?}");
+        // Taken away again: the next removal opens in the same write.
+        let node: Node = serde_json::from_slice(&node_v.value).unwrap();
+        assert!(
+            write_spec(&st, node, node_v.revision, with(Default::default()))
+                .await
+                .unwrap()
+        );
+        let (node_v, rec_v) = (read(key).await, read(rkey).await);
+        assert_eq!(node_v.revision, rec_v.revision, "one write");
+        let r = removal::decode_removal(&rec_v.value).unwrap();
+        assert_eq!((r.number, r.is_over()), (2, false));
         store.shutdown().await.unwrap();
     }
 }

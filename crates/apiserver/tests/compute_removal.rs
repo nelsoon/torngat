@@ -531,3 +531,24 @@ async fn the_list_of_removals_shows_that_of_compute() {
     assert_eq!(v["removals"], json!([]));
     e.store.shutdown().await.unwrap();
 }
+/// A node that holds `compute` while a removal of it is still open (a role given back past the
+/// API's cancel, a restore) has nothing to force: the force is refused and nothing is written;
+/// the leader's round cancels that removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_force_on_a_node_that_holds_compute_is_refused() {
+    let e = env().await;
+    node_with_an_instance(&e, "n1").await;
+    let open = removal::encode_removal(&Removal::open(1, OffsetDateTime::UNIX_EPOCH)).unwrap();
+    e.store
+        .put(removal_key("n1"), open, Precondition::Absent)
+        .await
+        .unwrap();
+    let before = record(&e, "n1").await;
+    refused(
+        force(&e, "n1", json!({"role": "compute", "number": 1})).await,
+        "FAILED_PRECONDITION",
+        "node n1 holds compute",
+    );
+    assert_eq!(record(&e, "n1").await, before);
+    e.store.shutdown().await.unwrap();
+}
