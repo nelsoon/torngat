@@ -131,10 +131,13 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   either phase into `active`, keeping the spec. Before that nothing is placed on the node, it gets
   no volume key, no host target and no member role, and its heartbeat is refused. On the leader,
   `Sync` (`stream_caller`) authenticates only, so a `joining` node that skips `Register` gets the
-  objects any node without a role gets: its roles, the egress and host networks tied to it
-  (`networks_of`), the controller list, the image settings, the storage pools made on it with
-  their volumes (and the volume types and images they use), and a `Member` object only if it has
-  a member record; no instance, volume key or host target. A controller that does not lead
+  objects any node without a role gets: its roles; its networks (`networks_of`: every egress
+  provider network, the same for any node, the host networks tied to it and its own uid); the
+  controller list; the image settings; its storage (`storage_of`: the storage pools made on it,
+  their volumes, the volume types those volumes use, and the images importing on that node); and
+  a member instruction only if a member record of its name exists (`member_of`: join while a
+  current record is being added, leave for its latest record otherwise). No instance, volume key
+  or host target. A controller that does not lead
   refuses its `Sync` "register first".
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
   `World::roles_of`), takes them only from a complete comparison and keeps them whole
