@@ -8,6 +8,7 @@ mod api_cert;
 mod append;
 mod cluster;
 mod keys;
+mod leader;
 mod recovered;
 mod renew;
 mod roles;
@@ -220,6 +221,11 @@ pub(crate) struct Cluster {
     /// The listeners started from now on are voters' (`Wired::controller_listener`'s authority):
     /// they also take a former member's address (Q10-2 a′).
     pub formers: bool,
+    /// The leader introduced to the listeners started from now on, and to [`Cluster::authority`]
+    /// (#141): one slot shared by them.
+    pub introductions: Arc<crate::leader::Introductions>,
+    /// The answer to `Cluster.Leader` of the listeners started from now on (none: they refuse it).
+    pub leader: Option<crate::leader::Naming>,
 }
 
 impl Cluster {
@@ -240,6 +246,8 @@ impl Cluster {
             keys: None,
             api: None,
             formers: false,
+            introductions: Arc::default(),
+            leader: None,
         }
     }
 
@@ -294,6 +302,7 @@ impl Cluster {
         Authority::new(store.clone(), self.uid, self.roster.clone())
             .with_clock(self.skew.clock())
             .with_protocol(protocol)
+            .with_introductions(self.introductions.clone())
     }
 
     /// Starts member `id` (added before): its store, opened in a new directory, and its listener.
@@ -340,6 +349,9 @@ impl Cluster {
         }
         if let Some(a) = self.api.clone() {
             listener = listener.with_api_certificates(a);
+        }
+        if let Some(n) = self.leader.clone() {
+            listener = listener.with_leader(n);
         }
         let stats = listener.stats();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

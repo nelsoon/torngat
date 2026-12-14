@@ -21,8 +21,8 @@ use torngat_proto::peer::v1::replication_server::Replication;
 use torngat_proto::peer::v1::snapshot_server::Snapshot;
 use torngat_proto::peer::v1::{
     ApiCertificateReply, ApiCertificateRequest, ControllerKeysReply, ControllerKeysRequest,
-    RaftReply, RaftRequest, ReadIndexReply, ReadIndexRequest, RecoveredReply, RecoveredRequest,
-    RenewPeerReply, RenewPeerRequest, SnapshotChunk,
+    LeaderReply, LeaderRequest, RaftReply, RaftRequest, ReadIndexReply, ReadIndexRequest,
+    RecoveredReply, RecoveredRequest, RenewPeerReply, RenewPeerRequest, SnapshotChunk,
 };
 use torngat_store::{NodeId, Raft, StoreError, TypeConfig};
 
@@ -508,6 +508,7 @@ pub(crate) struct ClusterService {
     renewal: Option<crate::renew::Signer>,
     keys: Option<crate::keys::Giver>,
     api: Option<crate::api_cert::Signer>,
+    leader: Option<crate::leader::Naming>,
 }
 
 /// What a [`ClusterService`] answers with, beside the read index: each call without its own is
@@ -518,6 +519,7 @@ pub(crate) struct Answers {
     pub renewal: Option<crate::renew::Signer>,
     pub keys: Option<crate::keys::Giver>,
     pub api: Option<crate::api_cert::Signer>,
+    pub leader: Option<crate::leader::Naming>,
 }
 
 impl ClusterService {
@@ -527,6 +529,7 @@ impl ClusterService {
             renewal,
             keys,
             api,
+            leader,
         } = answers;
         Self {
             authority,
@@ -536,6 +539,7 @@ impl ClusterService {
             renewal,
             keys,
             api,
+            leader,
         }
     }
 }
@@ -596,6 +600,15 @@ impl Cluster for ClusterService {
     ) -> Result<Response<ApiCertificateReply>, Status> {
         let member = caller(&req)?.id;
         let r = self.answer_api_certificate(req).await;
+        if let Err(s) = &r {
+            refused(&self.log, &self.stats, member, s);
+        }
+        r
+    }
+
+    async fn leader(&self, req: Request<LeaderRequest>) -> Result<Response<LeaderReply>, Status> {
+        let member = caller(&req)?.id;
+        let r = self.answer_leader(req).await;
         if let Err(s) = &r {
             refused(&self.log, &self.stats, member, s);
         }
@@ -698,6 +711,48 @@ impl ClusterService {
         let mut reply = giver(caller).await?;
         reply.envelope = Some(envelope);
         Ok(Response::new(reply))
+    }
+
+    /// Which leader this replica follows (any member the gate admitted, #141): its envelope and
+    /// nonce checked, then [`crate::leader::Said::None`] unless this replica is a voter of its own
+    /// committed membership (a controller still a learner names no one), else the answer of its
+    /// [`crate::leader::Naming`]. Without one (a listener of a member that does not vote) it is
+    /// refused as unknown, as a member of an earlier release refuses it.
+    async fn answer_leader(
+        &self,
+        req: Request<LeaderRequest>,
+    ) -> Result<Response<LeaderReply>, Status> {
+        let caller = caller(&req)?;
+        let Some(naming) = &self.leader else {
+            return Err(Refusal::UnknownCall.status());
+        };
+        let msg = req.into_inner();
+        let protocol = self
+            .authority
+            .check_envelope(&caller, msg.envelope.as_ref())
+            .map_err(|r| r.status())?;
+        if msg.nonce.len() != NONCE_LEN {
+            return Err(Status::invalid_argument("a nonce of another length"));
+        }
+        let store = self.authority.store();
+        let votes = store
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .committed_membership_config
+            .membership()
+            .voter_ids()
+            .any(|v| v == store.id());
+        let said = if votes {
+            naming().await
+        } else {
+            crate::leader::Said::None
+        };
+        Ok(Response::new(LeaderReply {
+            envelope: Some(self.authority.answer(&caller, protocol)),
+            nonce: msg.nonce,
+            ..crate::leader::to_wire(said)
+        }))
     }
 
     /// A read index of this replica, which must lead: in the answer to this one request, never

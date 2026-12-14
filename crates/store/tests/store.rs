@@ -861,13 +861,17 @@ fn refuse_confirmations_is_called_only_in_tests() {
 /// a client asked to be local (the design's list), and the peer transport's member list (its
 /// authorization, as `local_get`). The change that adds a caller adds its file here by name. The
 /// simulation checks what it returns.
+/// #141: the peer transport's judgement of an agreed leader on this replica's records
+/// (`Wired::take_agreed`, and its tests).
 #[test]
 fn local_view_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 4] = [
+    const ALLOWED: [&str; 6] = [
         "crates/store/src/lib.rs",
         "crates/store/tests/sim.rs",
         "crates/store/tests/store.rs",
         "crates/peer/src/stored.rs",
+        "crates/peer/src/wired.rs",
+        "crates/peer/src/tests/leader.rs",
     ];
     let found = files_using("local_view");
     assert!(

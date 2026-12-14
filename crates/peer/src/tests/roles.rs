@@ -54,7 +54,8 @@ async fn raft_call(
         | Call::Recovered
         | Call::RenewPeer
         | Call::ControllerKeys
-        | Call::ApiCertificate => {
+        | Call::ApiCertificate
+        | Call::Leader => {
             unreachable!("not a Raft call")
         }
     };
@@ -231,7 +232,8 @@ async fn sends_nothing_raft(c: &Cluster, from: NodeId, calls: &[Call]) {
             | Call::Recovered
             | Call::RenewPeer
             | Call::ControllerKeys
-            | Call::ApiCertificate => vec![],
+            | Call::ApiCertificate
+            | Call::Leader => vec![],
         };
         let s = raft_call(c, &ch, from, *call, body).await.unwrap_err();
         let want = Refusal::NotAllowed.status();

@@ -6,7 +6,9 @@
 //! has shown its certificate, about ten a second; on a voter's listener also from the address of a
 //! removed record, while its roster allows it: [`crate::Wired::controller_listener`]), and only
 //! while fewer than [`Limits::handshakes`] handshakes are in progress (more connections are closed
-//! at once), each within [`Limits::handshake_timeout`]; former addresses share those places.
+//! at once), each within [`Limits::handshake_timeout`]; former addresses share those places. The
+//! address of a leader introduced to this replica (#141, [`crate::leader`]) also reaches the
+//! handshake while it is held, sharing those places.
 //! Connections done and not yet taken by the server count as in progress. After TLS, a connection
 //! is kept only while its member (by its certificate's name) has fewer than [`Limits::connections_per_member`] connections and the listener fewer than
 //! [`Limits::connections`]; its places go when it closes.
@@ -127,6 +129,7 @@ impl std::fmt::Debug for PeerListener {
             .field("renewal", &a.renewal.is_some())
             .field("keys", &a.keys.is_some())
             .field("api", &a.api.is_some())
+            .field("leader", &a.leader.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -168,6 +171,13 @@ impl PeerListener {
     /// cluster CA); without it the call is refused as unknown.
     pub fn with_api_certificates(mut self, signer: crate::api_cert::Signer) -> Self {
         self.answers.api = Some(signer);
+        self
+    }
+
+    /// Answers which leader this member follows with `naming` (a controller's listener, #141);
+    /// without it the call is refused as unknown, which counts for no one.
+    pub fn with_leader(mut self, naming: crate::leader::Naming) -> Self {
+        self.answers.leader = Some(naming);
         self
     }
 

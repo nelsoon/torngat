@@ -2078,6 +2078,8 @@ async fn run_controller(
         id: m.id,
         data: data.clone(),
     };
+    // Which leader it follows, for a member with none that asks (#141).
+    let naming = meeting::naming(watch.clone());
     let meeting = meeting::OldVoter::with(watch, leaves, timing, left_tx).meeting();
     let (first_round, first_done) = tokio::sync::oneshot::channel();
     let mut lineage = tokio::spawn(meeting::lineage(
@@ -2110,6 +2112,7 @@ async fn run_controller(
                 // gate refuses as removed (Q10-2 a′).
                 w.controller_listener()
                     .with_meeting(meeting.clone())
+                    .with_leader(naming.clone())
                     .with_renewal(signer.clone())
                     .with_keys(giver.clone())
                     .with_api_certificates(api_signer.clone())
@@ -4585,6 +4588,34 @@ mod tests {
         assert!(services.contains("let keys = desk.open(ctl);"));
         assert_eq!(code.matches(".with_keys(").count(), 1);
         assert_eq!(code.matches(".open(ctl)").count(), 1);
+    }
+
+    /// #141 (Q260 a): only a controller's listener answers which leader it follows. The answer is
+    /// made once (`meeting::naming`), in `run_controller`, and given to its listener; the listener
+    /// of a member that does not vote has none and refuses the call as unknown. A scan of the
+    /// source, not a proof (the answer itself: `torngat_peer`'s tests).
+    #[test]
+    fn only_the_controller_s_run_answers_the_leader_call() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut calls = Vec::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.extend([p]);
+                } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("tests.rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let n = code_of(&text).matches("meeting::naming(").count();
+                    calls.extend(std::iter::repeat_n(p.clone(), n));
+                }
+            }
+        }
+        assert_eq!(calls, [src.join("main.rs")], "one call, in main.rs");
+        let text = std::fs::read_to_string(src.join("main.rs")).unwrap();
+        let run = item(code_of(&text), "\nasync fn run_controller(");
+        assert_eq!(run.matches("meeting::naming(").count(), 1);
+        assert_eq!(run.matches(".with_leader(naming").count(), 1);
     }
 
     /// Q10-2 a′: only a voter's peer listener takes a former member's address. `run_controller`

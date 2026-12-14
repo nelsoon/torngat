@@ -513,6 +513,57 @@ and what the restored cluster tells them is refused. The restore keeps the role 
 (`--keep-standby`), and the restored controller makes each a member again with a new number; it prints them all:
 [clear the copy](#clear-a-standbys-copy) of each kept one, and it joins the restored cluster.
 
+A controller that was off or cut off catches up by itself in the same way. A controller added while it was away is
+one it has never heard of: it takes that controller's changes only once its copy of the store holds it. When a
+controller it knows leads, nothing is needed. When the new controller leads, the returning controller (or standby)
+asks the controllers it knows which controller leads, every 10 seconds, and takes the one that more than half of them
+name, itself counted when it votes; it then catches up from that leader. If too few of the controllers it knows are
+still there to name a leader, see [A controller that was away too long](#a-controller-that-was-away-too-long).
+
+### A controller that was away too long
+
+A controller or a standby that was away while controllers were added and others removed may no longer know enough of
+the current controllers to catch up by itself. It needs more than half of the controllers it knew when it left to be
+up, still controllers, and to name the same leader. In a cluster of three controllers, one controller replaced while
+it was away is enough to stop it: of the three it knows, only one is left to answer, and one of three is not more than
+half. This is on purpose: a single controller never decides alone which leader a returning member takes.
+
+After a minute without a leader, its log says which case it is in, once a minute, with how many controllers it
+knows (`known`), asked (`asked`) and answered (`answered`). Meanwhile `torngat member list`, on the leader, shows it
+far `BEHIND`, with a `LAST CONTACT` that keeps growing. Before acting on one of the error lines, first check that
+more than half of the controllers are up and have a leader (`torngat member list` answers); during a loss of
+majority do nothing to this member.
+
+- At error: `no leader a majority of the controllers this member knows name could be taken: it cannot catch up by
+  itself; see the admin guide, 'A controller that was away too long'`. Some of the controllers it knows name a
+  leader, but too few of them to take it; or more than half of them name one, and this member's own records refuse
+  it (its record there is for another node or key, or ended). In that second case, check that leader's record with
+  `torngat member list` on the leader. If some of the controllers it knows are only down for now, start them again:
+  it catches up by itself once more than half of them are back, and the line stops. If they were replaced, repair
+  it by hand (below).
+- At error: `no controller this member knows gave an answer it can use: it cannot catch up by itself; check the
+  network to the controllers it knows first, then see the admin guide, 'A controller that was away too long'`. None
+  of the controllers it knows answered, or none answered in a way it can use. Check the network first: from this
+  node, the peer addresses (port 7445) of the controllers it knew. If they are reachable and simply gone (all of
+  them replaced while it was away), repair it by hand (below).
+- At error: `this member has no controller it knows that it can ask, or cannot read its records: it cannot catch
+  up by itself; see the admin guide, 'A controller that was away too long'`. Its copy of the store names no other
+  controller it could ask, or a record in it cannot be read. Repair it by hand (below).
+- At warn: `the controllers this member reaches have no leader`. The controllers it reaches answered, and none of
+  them has a leader: the cluster itself has none now (it lost its majority), or the only ones it reaches have none,
+  and there is nothing to catch up to. Check that the other controllers are up and that they reach each other. Do
+  not repair this member, and never run `torngatd member reset` while the cluster has lost its majority: it would
+  drop a copy the cluster may need.
+
+To repair it by hand:
+
+1. Take its role away: `torngat node set-roles <node> <its other roles>` (or `none`), without `controller` or
+   `standby-controller` (see [Removing a controller](#removing-a-controller)). The controllers that remain must
+   still be a majority.
+2. Wait until `torngat member list` no longer lists it. If one of the controllers it knows is still up, it learns
+   there that its membership is over and leaves by itself. If none is, run `torngatd member reset` on that node.
+3. Give the role back. It joins again as a new member, with a fresh copy of the store.
+
 ### A removal waits for its node
 
 When a membership ends (the role taken away, a renewal, a restore), the controller's own part is quick: the member
