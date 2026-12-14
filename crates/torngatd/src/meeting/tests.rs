@@ -626,6 +626,13 @@ impl Three {
     /// A new controller `c<id>` (the next id) made a voter by the leader of `side`, as the
     /// reconciler does: its record, its start from that leader, a learner, then a voter.
     async fn join(&mut self, id: NodeId, side: &[NodeId]) {
+        self.join_learner(id, side).await;
+        self.promote(id, side).await;
+    }
+
+    /// The first half of [`Three::join`]: `c<id>`'s record and pin, its start from the leader of
+    /// `side`, and its addition as a learner, applied on it.
+    async fn join_learner(&mut self, id: NodeId, side: &[NodeId]) {
         assert_eq!(self.m.len() + 1, id as usize);
         let (ca, uid) = (self.ca.clone(), self.uid);
         let mut one = Member::new(uid, id).await;
@@ -656,13 +663,28 @@ impl Three {
                     s.raft().add_learner(id, Node::default(), true),
                 )
                 .await;
-                let mut voters = s.membership().voters;
-                voters.insert(id);
-                if matches!(added, Ok(Ok(_)))
-                    && s.change_voters_if(voters, s.membership().id).await.is_ok()
-                {
+                if matches!(added, Ok(Ok(_))) {
                     break;
                 }
+            }
+            assert!(Instant::now() < deadline, "{id} not made a learner");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let last = put(&self.stores(side), &format!("learner-{id}")).await;
+        applied(self.m[id as usize - 1].store(), last).await;
+    }
+
+    /// The second half of [`Three::join`]: the learner `c<id>` made a voter by the leader of
+    /// `side`, applied on it.
+    async fn promote(&self, id: NodeId, side: &[NodeId]) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let l = leader_of(&self.stores(side), None).await;
+            let s = self.m[l as usize - 1].store().clone();
+            let mut voters = s.membership().voters;
+            voters.insert(id);
+            if s.change_voters_if(voters, s.membership().id).await.is_ok() {
+                break;
             }
             assert!(Instant::now() < deadline, "{id} not made a voter");
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2358,8 +2380,8 @@ async fn with_one_of_its_two_known_voters_down_it_waits_and_then_catches_up() {
 /// Case 9: one of the voters it knows was replaced while it was away (`c3` stopped and its
 /// membership ended, `c4` and `c5` added). Of the three it knows, the one left is never a
 /// majority: it never repairs itself, its copy stays as it was, and it reports that it cannot
-/// catch up (logged at error), however long. Guard for the repair (no case of it), not for the
-/// condition and its line.
+/// catch up (logged at error), however long. The condition and its line fail without this
+/// change; for the repair, a guard (none may happen).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn with_one_known_voter_replaced_it_does_not_repair_itself() {
     let mut t = Three::form().await;
@@ -2421,9 +2443,10 @@ async fn a_controller_cut_off_catches_up_from_a_leader_it_knows() {
     let mut t = Three::form().await;
     t.m[0].stop().await;
     t.join(4, &[2, 3]).await;
-    if leader_of(&t.stores(&[2, 3, 4]), None).await == 4 {
+    if leader_of(&t.stores(&[2, 3, 4]), None).await != 2 {
         t.hand(&[2, 3, 4], 2).await;
     }
+    assert_eq!(leader_of(&t.stores(&[2, 3, 4]), None).await, 2);
     let last = put(&t.stores(&[2, 3, 4]), "known-leader").await;
     t.start(1).await;
     applied(t.m[0].store(), last).await;
@@ -2444,5 +2467,99 @@ async fn a_standby_cut_off_while_a_new_controller_was_added_catches_up() {
     t.start(4).await;
     applied(t.m[3].store(), last).await;
     assert!(t.m[3].holds(5));
+    t.stop().await;
+}
+
+// ---------- #141 fix round 1 ----------
+
+/// Fix round 1, B1, the partial variant: `c1` saw the new controller's record, pin and learner
+/// step, and was cut off before its promotion. Its records hold `c4`, a learner here: they do not
+/// let it lead, so the introduction lasts until they do, and `c1` catches up from `c4`. Before:
+/// the round took `c4` as known and the gate refused it as a learner, for good and silently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_cut_off_after_the_new_one_s_learner_step_catches_up() {
+    let mut t = Three::form().await;
+    t.join_learner(4, &[1, 2, 3]).await;
+    let seen = put(&t.stores(&[1, 2, 3]), "learner-seen").await;
+    applied(t.m[0].store(), seen).await;
+    within("c1's records hold c4", || t.m[0].holds(4)).await;
+    t.m[0].stop().await;
+    t.promote(4, &[2, 3]).await;
+    t.hand(&[2, 3, 4], 4).await;
+    let last = put(&t.stores(&[2, 3, 4]), "after-the-promotion").await;
+    t.start(1).await;
+    applied(t.m[0].store(), last).await;
+    assert_eq!(leader_of(&t.stores(&[1, 2, 3, 4]), None).await, 4);
+    t.stop().await;
+}
+
+/// Fix round 1, B1: `c1` cut off before the new controller's addition; `c4`, which leads, sends it
+/// a snapshot it built while it was still a learner. Once installed, `c1`'s records hold `c4` as a
+/// learner, and its membership has it as one: the introduction lasts, and the appends that follow
+/// (the promotion among them) are taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_catches_up_by_a_snapshot_built_while_the_new_leader_was_a_learner() {
+    let mut t = Three::form().await;
+    t.config = Some(openraft::Config {
+        max_in_snapshot_log_to_keep: 0,
+        ..torngat_store::default_config()
+    });
+    t.m[0].stop().await;
+    t.join_learner(4, &[2, 3]).await;
+    let d = t.m[3].store().clone();
+    let at = d.progress().1;
+    d.raft().trigger().snapshot().await.unwrap();
+    d.raft()
+        .wait(Some(Duration::from_secs(20)))
+        .metrics(
+            |m| m.snapshot.map(|l| l.index) >= Some(at),
+            "snapshot built",
+        )
+        .await
+        .unwrap();
+    d.raft().trigger().purge_log(at).await.unwrap();
+    t.promote(4, &[2, 3]).await;
+    t.hand(&[2, 3, 4], 4).await;
+    let last = put(&t.stores(&[2, 3, 4]), "after-the-snapshot").await;
+    t.start(1).await;
+    applied(t.m[0].store(), last).await;
+    let (_, _, snapshot) = t.m[0].store().progress();
+    assert!(
+        snapshot >= at,
+        "caught up by the snapshot: {snapshot} < {at}"
+    );
+    assert_eq!(leader_of(&t.stores(&[1, 2, 3, 4]), None).await, 4);
+    t.stop().await;
+}
+
+/// Fix round 1, S1: a leader a majority agrees on but the screen drops (here its id is below
+/// `c1`'s id counter: ids up to 9 were handed out before `c1` was cut off) is no agreed leader for
+/// the condition: `c1` cannot catch up, and says so. Before: the dropped leader counted as agreed,
+/// and the condition stayed false.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_dropped_by_the_screen_leaves_the_member_unable_to_catch_up() {
+    let mut t = Three::form().await;
+    let key = torngat_members::next_id_key().unwrap();
+    let value = torngat_members::encode_next_id(10).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let seen = loop {
+        let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+        if let Ok(i) = t.m[l as usize - 1]
+            .store()
+            .put(key.clone(), value.clone(), Precondition::None)
+            .await
+        {
+            break i;
+        }
+        assert!(Instant::now() < deadline, "no write");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    applied(t.m[0].store(), seen).await;
+    let last = cut_off_while_added(&mut t).await;
+    t.start(1).await;
+    within("it cannot catch up", || t.m[0].stuck()).await;
+    within("logged", || t.m[0].stuck_lines() >= 1).await;
+    assert_eq!(t.m[0].wired().introduced(), None);
+    assert!(t.m[0].applied() < last);
     t.stop().await;
 }

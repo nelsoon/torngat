@@ -668,12 +668,16 @@ of the model from day one.
   so when that controller leads, the replica asks, at each 10 s sample without a working leader, every voter of
   its committed membership it holds as a controller (`Cluster.Leader`, over the dialer's kept connection to each)
   which leader it follows; only a controller that votes in its own committed membership names one, from a read
-  behind its leader's read index. A leader the replica's records do not hold is introduced only when more than
-  half of those voters (the replica itself counted when it votes, never as an answer) name the same id, node,
-  address and key hash in one round, and when its id is not below the id counter and its key is pinned for no
-  record here; it is held in memory for 60 s from the last round that agreed on it, and may send only appends and
-  snapshots, under its own id, until the records hold it (a round that agrees on another leader, one the records
-  hold or one dropped, ends it). When fewer than that majority can answer (one of three voters replaced while it
+  behind its leader's read index. A leader the replica's records do not take (its record a controller's, pinned
+  with its key, and its id a voter here) is introduced only when more than half of those voters (the replica
+  itself counted when it votes, never as an answer) name the same id, node, address and key hash in one round,
+  and its key is pinned for no other record here; with no record of its id, its id must also not be below the id
+  counter, and with one, that record must be its node's, neither removed nor removing, unpinned or pinned with its
+  key (a snapshot or the appends can bring it before its promotion; the bootstrap rule's test for a named leader,
+  Q153 a). It is held in memory for 60 s from the last round that agreed on it (a sample without a leader takes at
+  most about 31 s), and may send only appends and snapshots, under its own id, until the records take it; it ends
+  too when its record is another node's or key's, or ended, and when a round agrees on another leader (one the
+  records take, or one dropped). When fewer than that majority can answer (one of three voters replaced while it
   was away, or down), the member cannot catch up by itself: after 60 s without a working leader it logs so at
   error once a minute, and the operator takes its role away and gives it back (docs/admin/nodes.md, "A controller
   that was away too long").

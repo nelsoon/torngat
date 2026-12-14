@@ -47,7 +47,7 @@ use torngat_store::NodeId;
 
 use crate::MAX_REPLY_BYTES;
 use crate::dial::{CallError, Dialer};
-use crate::members::{Kind, Member, Records};
+use crate::members::{Kind, LeftOut, Member, Records};
 use crate::recovered::Recorded;
 use crate::service::NONCE_LEN;
 use crate::wired::Wired;
@@ -292,14 +292,15 @@ pub fn askable(voters: &[NodeId], own: NodeId, records: &[Member]) -> Vec<Member
 /// [`count`]. `None` when no round is made: no one to ask, or the records cannot be read.
 pub async fn round(wired: &Wired, wait: Duration) -> Option<Tally> {
     let own = wired.store.id();
-    let voters: Vec<NodeId> = {
-        let m = wired.store.raft().metrics();
-        let m = m.borrow_watched();
-        m.committed_membership_config
-            .membership()
-            .voter_ids()
-            .collect()
-    };
+    let voters = voters_of(
+        wired
+            .store
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .committed_membership_config
+            .membership(),
+    );
     let records = crate::members::Roster::members(wired.roster.as_ref())?;
     let asked = askable(&voters, own, &records);
     if asked.is_empty() {
@@ -325,6 +326,27 @@ pub async fn round(wired: &Wired, wait: Duration) -> Option<Tally> {
         asked: asked.len(),
         ..count(&voters, own, &answers, &records)
     })
+}
+
+/// The voters a round counts in `membership` (this replica's committed one): both sets of a joint
+/// membership, each voter once. For an addition the union is the incoming set, which owns the
+/// cluster once the change ends; for a removal, the outgoing one.
+pub fn voters_of(membership: &openraft::Membership<NodeId, torngat_store::Node>) -> Vec<NodeId> {
+    membership.voter_ids().collect()
+}
+
+/// Whether `id` is a voter of `store`'s effective membership (what Raft acts on; either set of a
+/// joint one), as the gate reads a caller's standing.
+pub(crate) fn votes_here(store: &torngat_store::Store, id: NodeId) -> bool {
+    store
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .membership_config
+        .membership()
+        .get_joint_config()
+        .iter()
+        .any(|c| c.contains(&id))
 }
 
 /// Whether `rows` hold a record of member `id`, whether it can be read or not.
@@ -362,6 +384,62 @@ pub fn screen(leader: &Named, rows: torngat_store::Rows) -> Result<(), Dropped> 
         return Err("its key is pinned for a member record here");
     }
     Ok(())
+}
+
+/// What a replica makes of a round's agreed leader ([`judge`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Judged {
+    /// Its records take it: its record is its node's, a controller's, not removed, pinned with its
+    /// key, and its id is a voter here.
+    Known,
+    /// The introduction decides for it.
+    Introduce,
+}
+
+/// What a replica whose `platform/raft` rows are `rows` makes of `leader`, agreed by a round;
+/// `votes` says whether `leader`'s id is a voter of the replica's effective membership. With no
+/// record of its id, [`screen`] decides. With one, the introduction decides for it while the
+/// bootstrap rule would for a named leader (`auth::takes_named`, Q153 a: its node's record, neither
+/// removed nor removing, unpinned or pinned with its key, while it is not a voter here or the
+/// record is not a controller's), and its key is pinned for no other record; the records take it
+/// once its record is pinned with its key, a controller's, and it votes here. Anything else (its
+/// id recorded for another node or key, ended, or a later record of its node) is dropped, as is
+/// any leader while a record cannot be read.
+pub(crate) fn judge(
+    leader: &Named,
+    rows: torngat_store::Rows,
+    votes: bool,
+) -> Result<Judged, Dropped> {
+    if !has_record(&rows, leader.id) {
+        return screen(leader, rows).map(|()| Judged::Introduce);
+    }
+    let (records, left_out) = crate::stored::members(rows);
+    if left_out.unreadable {
+        return Err("a member record cannot be read");
+    }
+    let me = leader.member();
+    if crate::auth::takes_named(&me, &records, &left_out, votes) {
+        if records
+            .iter()
+            .any(|m| m.id != me.id && torngat_pki::digest_eq(&m.spki_sha256, &me.spki_sha256))
+        {
+            return Err("its key is pinned for another member record here");
+        }
+        return Ok(Judged::Introduce);
+    }
+    let known = records.by_id(me.id).is_some_and(|m| {
+        m.node == me.node
+            && !m.removed
+            && m.kind == Kind::Controller
+            && !m.spki_sha256.is_empty()
+            && torngat_pki::digest_eq(&m.spki_sha256, &me.spki_sha256)
+            && votes
+    });
+    if known {
+        Ok(Judged::Known)
+    } else {
+        Err("its record here is of another node or key, or ended")
+    }
 }
 
 /// What a round's agreed leader became ([`Wired::take_agreed`]).
@@ -413,27 +491,47 @@ impl Introductions {
         *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// The leader introduced at `now`, while its life lasts and `records` hold no record of its
-    /// id; it ends at the first of these.
-    pub(crate) fn current(&self, records: &[Member], now: Instant) -> Option<Member> {
+    /// The leader introduced at `now`, judged on `records` (and what was left out of them), with
+    /// `votes` saying whether an id is a voter of this replica's effective membership: while its
+    /// life lasts and the bootstrap rule would take it as a named leader (`auth::takes_named`,
+    /// Q153 a: no record of its id; or its node's record, neither removed nor removing, unpinned or
+    /// pinned with its key, while the id is not a voter here or the record is not a controller's).
+    /// It ends for good at the end of its life, once the records take it, and once they hold its
+    /// id for another node or key, ended, or a later record of its node. While a record cannot be
+    /// read, none is introduced, and it is judged again once it can.
+    pub(crate) fn current(
+        &self,
+        records: &[Member],
+        left_out: &LeftOut,
+        votes: impl FnOnce(NodeId) -> bool,
+        now: Instant,
+    ) -> Option<Member> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        match &*held {
-            Some((leader, until)) if now < *until && records.by_id(leader.id).is_none() => {
-                Some(leader.clone())
-            }
-            _ => {
-                *held = None;
-                None
-            }
+        let (leader, until) = held.as_ref()?;
+        if left_out.unreadable && now < *until {
+            return None;
         }
+        let lasts =
+            now < *until && crate::auth::takes_named(leader, records, left_out, votes(leader.id));
+        if !lasts {
+            *held = None;
+            return None;
+        }
+        Some(leader.clone())
     }
 
-    /// Whether `ip` is the introduced leader's address at `now` (the source filter).
-    pub(crate) fn admits(&self, ip: IpAddr, now: Instant) -> bool {
-        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        held.as_ref().is_some_and(|(leader, until)| {
-            now < *until && crate::members::same_ip(leader.address.ip(), ip)
-        })
+    /// Whether `ip` is the address of the leader introduced at `now` ([`Introductions::current`],
+    /// on the same terms: the source filter closes when the introduction ends).
+    pub(crate) fn admits(
+        &self,
+        ip: IpAddr,
+        records: &[Member],
+        left_out: &LeftOut,
+        votes: impl FnOnce(NodeId) -> bool,
+        now: Instant,
+    ) -> bool {
+        self.current(records, left_out, votes, now)
+            .is_some_and(|l| crate::members::same_ip(l.address.ip(), ip))
     }
 
     /// The leader held, whatever its life (tests).

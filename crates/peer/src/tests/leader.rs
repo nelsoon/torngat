@@ -22,7 +22,7 @@ use crate::Form;
 use crate::Wired;
 use crate::auth::{Call, Caller, Refusal};
 use crate::leader::{Introductions, Named, Said, Taken, askable, count, screen};
-use crate::members::Roster;
+use crate::members::{LeftOut, Records, Roster};
 use crate::recovered::Recorded;
 
 fn hex(id: NodeId) -> String {
@@ -138,9 +138,44 @@ fn a_leader_is_agreed_only_by_a_majority_of_the_known_voters() {
     assert!(t.no_leader && t.agreed.is_none());
     let t = count(&voters(3), 1, &[(2, Said::None)], &records);
     assert!(!t.no_leader);
-    // A joint membership counts as the union of its sets (given as `voter_ids()` gives it).
+    // Four voters (as a joint membership of {1, 2, 3} and {1, 2, 3, 4} counts them): two of the
+    // three others are not enough.
     let t = count(&[1, 2, 3, 4], 1, &f9(&[2, 3]), &records);
     assert_eq!((t.needed, t.agreed), (3, None));
+}
+
+/// A round counts both sets of a joint membership, each voter once (openraft's own `Membership`,
+/// as the committed one gives it): during an addition, the incoming set.
+#[test]
+fn a_round_counts_both_sets_of_a_joint_membership() {
+    let joint = openraft::Membership::<NodeId, Node>::new_with_defaults(
+        vec![
+            std::collections::BTreeSet::from([1, 2, 3]),
+            std::collections::BTreeSet::from([1, 2, 3, 4, 5]),
+        ],
+        [6],
+    );
+    assert_eq!(crate::leader::voters_of(&joint), vec![1, 2, 3, 4, 5]);
+    let records = controllers(&[1, 2, 3, 4, 5]);
+    let f9 =
+        |ids: &[NodeId]| -> Vec<(NodeId, Said)> { ids.iter().map(|i| (*i, follows(9))).collect() };
+    let t = count(&crate::leader::voters_of(&joint), 1, &f9(&[4, 5]), &records);
+    assert_eq!((t.total, t.needed, t.agreed), (5, 3, None));
+    let t = count(
+        &crate::leader::voters_of(&joint),
+        1,
+        &f9(&[2, 4, 5]),
+        &records,
+    );
+    assert_eq!(t.agreed, Some(named(9)));
+    let removal = openraft::Membership::<NodeId, Node>::new_with_defaults(
+        vec![
+            std::collections::BTreeSet::from([1, 2, 3, 4]),
+            std::collections::BTreeSet::from([1, 2, 3]),
+        ],
+        [],
+    );
+    assert_eq!(crate::leader::voters_of(&removal), vec![1, 2, 3, 4]);
 }
 
 /// The owner's two cases: one voter alone names no leader, whether the other is silent or names
@@ -353,6 +388,35 @@ impl Replica {
             .unwrap()
             .into_stale_rows()
     }
+
+    /// Writes member `id`'s record (a controller of `cred`'s node at `127.0.0.<id>`, in `state`),
+    /// pinned with `cred`'s key when `pinned`, and waits until the stored roster shows it so.
+    async fn put_record(&self, id: NodeId, cred: &Cred, state: MemberState, pinned: bool) {
+        let s = &self.wired.store;
+        s.put(
+            torngat_members::record_key(id).unwrap(),
+            torngat_members::encode(&stored(cred, id as u8, state)).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+        if pinned {
+            torngat_members::pin(s, id, &cred.spki()).await.unwrap();
+        }
+        let removed = state == MemberState::Removed;
+        let pin = if pinned { cred.spki() } else { String::new() };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !self.wired.roster.members().is_some_and(|m| {
+            m.by_id(id)
+                .is_some_and(|m| m.removed == removed && m.spki_sha256 == pin)
+        }) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "record {id} never showed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 /// A leader named by `cred` under id `id`, at `127.0.0.<k>`.
@@ -406,9 +470,10 @@ async fn an_introduction_never_overrides_a_record() {
         .collect();
     assert!(screen(&named_by(9, &d, 9), rows).is_err(), "no counter");
 
-    // On the replica: a leader its records hold is known; one dropped is not held.
+    // On the replica: a leader its records take (a controller pinned with its key, a voter
+    // here: member 1) is known; one dropped is not held.
     assert_eq!(
-        r.wired.take_agreed(&named_by(2, &r.creds[&2], 2)),
+        r.wired.take_agreed(&named_by(1, &r.creds[&1], 1)),
         Taken::Known
     );
     assert!(matches!(
@@ -424,39 +489,79 @@ async fn an_introduction_never_overrides_a_record() {
 }
 
 /// An introduction lasts its life from the round that last agreed on it: a round that agrees on
-/// it again renews it, one that agrees on another replaces it, and it ends once the records hold
-/// its id. (A round with no agreed leader does not touch it: [`Wired::take_agreed`] is only
-/// called with one.) The source filter takes its address only while it lasts.
+/// it again renews it, one that agrees on another replaces it. While a record of its id is its
+/// node's with its key and does not let it lead here (a learner's, or a controller that does not
+/// vote here), it lasts; it ends once the records take it (a controller pinned with its key and a
+/// voter here), and once they end it (removed). (A round with no agreed leader does not touch it:
+/// [`Wired::take_agreed`] is only called with one.) The source filter takes its address only while
+/// it lasts.
 #[test]
 fn an_introduction_ends_with_its_life_and_with_its_record() {
     let slot = Introductions::with_life(Duration::from_secs(60));
     let t0 = Instant::now();
     let s = Duration::from_secs;
+    let none = LeftOut::default();
+    let no = |_: NodeId| false;
+    let yes = |_: NodeId| true;
     let d = record(9, Kind::Controller);
     assert!(slot.hold(d.clone(), t0));
-    assert_eq!(slot.current(&[], t0 + s(59)), Some(d.clone()));
-    assert!(slot.admits(ip(9), t0 + s(59)));
-    assert!(!slot.admits(ip(8), t0 + s(59)));
-    assert_eq!(slot.current(&[], t0 + s(61)), None);
-    assert!(!slot.admits(ip(9), t0 + s(61)));
+    assert_eq!(slot.current(&[], &none, no, t0 + s(59)), Some(d.clone()));
+    assert!(slot.admits(ip(9), &[], &none, no, t0 + s(59)));
+    assert!(!slot.admits(ip(8), &[], &none, no, t0 + s(59)));
+    assert_eq!(slot.current(&[], &none, no, t0 + s(61)), None);
+    assert!(!slot.admits(ip(9), &[], &none, no, t0 + s(61)));
     // Renewed by a round that agrees on it again.
     assert!(slot.hold(d.clone(), t0));
     assert!(!slot.hold(d.clone(), t0 + s(50)));
-    assert_eq!(slot.current(&[], t0 + s(109)), Some(d.clone()));
+    assert_eq!(slot.current(&[], &none, no, t0 + s(109)), Some(d.clone()));
     // Replaced by another.
     let e = record(10, Kind::Controller);
     assert!(slot.hold(e.clone(), t0 + s(50)));
-    assert_eq!(slot.current(&[], t0 + s(60)), Some(e.clone()));
-    assert!(!slot.admits(ip(9), t0 + s(60)));
-    // Ended once the records hold its id (of any state): for good.
-    let mut held = controllers(&[1]);
-    held.push(Member {
-        removed: true,
+    assert_eq!(slot.current(&[], &none, no, t0 + s(60)), Some(e.clone()));
+    assert!(!slot.admits(ip(9), &[], &none, no, t0 + s(60)));
+    // Its record, with its key, while it does not vote here, or is a standby's: it lasts.
+    let held = vec![e.clone()];
+    assert_eq!(slot.current(&held, &none, no, t0 + s(60)), Some(e.clone()));
+    let standby = vec![Member {
+        kind: Kind::Standby,
         ..e.clone()
-    });
-    assert_eq!(slot.current(&held, t0 + s(60)), None);
-    assert_eq!(slot.current(&[], t0 + s(60)), None);
+    }];
+    assert_eq!(
+        slot.current(&standby, &none, yes, t0 + s(60)),
+        Some(e.clone())
+    );
+    // Not judged while a record cannot be read, and not ended by it.
+    let unreadable = LeftOut { unreadable: true };
+    assert_eq!(slot.current(&held, &unreadable, no, t0 + s(60)), None);
+    assert!(!slot.admits(ip(10), &held, &unreadable, no, t0 + s(60)));
+    assert_eq!(slot.held(), Some(e.clone()));
+    // The records take it (a controller pinned with its key, a voter here): ended, for good.
+    assert_eq!(slot.current(&held, &none, yes, t0 + s(60)), None);
+    assert_eq!(slot.current(&[], &none, no, t0 + s(60)), None);
     assert_eq!(slot.held(), None);
+    // Its record ended, or of another key: ended, and the source filter closes.
+    for ended in [
+        Member {
+            removed: true,
+            ..e.clone()
+        },
+        Member {
+            removing: true,
+            ..e.clone()
+        },
+        Member {
+            spki_sha256: hex(11),
+            ..e.clone()
+        },
+    ] {
+        assert!(slot.hold(e.clone(), t0 + s(50)));
+        assert!(slot.admits(ip(10), &[], &none, no, t0 + s(60)));
+        assert!(
+            !slot.admits(ip(10), std::slice::from_ref(&ended), &none, no, t0 + s(60)),
+            "{ended:?}"
+        );
+        assert_eq!(slot.held(), None, "{ended:?}");
+    }
 }
 
 /// While a leader is introduced, the caller whose certificate names its node with its key may
@@ -545,8 +650,122 @@ async fn an_introduced_leader_makes_an_append_or_a_snapshot_and_nothing_else() {
     r.wired.store.shutdown().await.unwrap();
 }
 
+/// Fix round 1, B1 (Q153 a's rule, applied to the introduced leader): the records may hold the
+/// introduced leader's id before they let it lead here. While its record is its node's, neither
+/// removed nor removing, unpinned or pinned with the introduced key, and the id is not a voter
+/// here (here: a learner of this replica's Raft), the introduction lasts and keeps deciding for
+/// that node and key: the round's leader is introduced, not known, and its appends and snapshots
+/// are taken. Once its record ends (removed), the introduction ends: no call is taken from it, its
+/// address no longer reaches the handshake (Security Should: `admits` ends with the records too),
+/// and the round's leader is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_introduction_lasts_while_the_records_hold_its_leader_but_do_not_let_it_lead() {
+    for pinned in [true, false] {
+        let c = Cluster::new();
+        let r = replica(&c).await;
+        let d = Cred::new(&c.ca, "m9", OffsetDateTime::now_utc());
+        let certs = chain(&c.ca, &d.issued);
+        r.wired
+            .store
+            .raft()
+            .add_learner(9, Node::default(), false)
+            .await
+            .unwrap();
+        r.put_record(9, &d, MemberState::Learner, pinned).await;
+        let gate = r.wired.authority(None);
+        assert!(
+            gate.admit(Some(&certs), Call::Append).is_err(),
+            "pinned {pinned}"
+        );
+        assert_eq!(
+            r.wired.take_agreed(&named_by(9, &d, 9)),
+            Taken::Introduced(true),
+            "pinned {pinned}"
+        );
+        for call in [Call::Append, Call::Snapshot] {
+            assert_eq!(
+                gate.admit(Some(&certs), call).map(|c| c.id),
+                Ok(9),
+                "pinned {pinned}: {call:?}"
+            );
+        }
+        assert_eq!(
+            gate.admit(Some(&certs), Call::Vote),
+            Err(Refusal::NotAllowed),
+            "pinned {pinned}"
+        );
+        assert_eq!(r.wired.introduced().map(|m| m.id), Some(9));
+        assert!(gate.admits_source(ip(9)));
+        // Its record removed: the introduction ends with it.
+        r.put_record(9, &d, MemberState::Removed, pinned).await;
+        assert_eq!(r.wired.introduced(), None, "pinned {pinned}");
+        assert!(!gate.admits_source(ip(9)), "pinned {pinned}");
+        assert!(gate.admit(Some(&certs), Call::Append).is_err());
+        assert!(matches!(
+            r.wired.take_agreed(&named_by(9, &d, 9)),
+            Taken::Dropped(_)
+        ));
+        r.wired.store.shutdown().await.unwrap();
+    }
+}
+
+/// Fix round 1, Security Should: the source filter takes the introduced leader's address only
+/// while the introduction lasts, and it ends with the records as the gate's does (here: a record of
+/// its id, removed), not only with its life.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_source_filter_closes_once_the_records_end_the_introduction() {
+    let c = Cluster::new();
+    let r = replica(&c).await;
+    let d = Cred::new(&c.ca, "m9", OffsetDateTime::now_utc());
+    let gate = r.wired.authority(None);
+    r.wired
+        .introductions()
+        .hold(named_by(9, &d, 9).member(), Instant::now());
+    assert!(gate.admits_source(ip(9)));
+    r.put_record(9, &d, MemberState::Removed, true).await;
+    assert!(!gate.admits_source(ip(9)));
+    r.wired.store.shutdown().await.unwrap();
+}
+
+/// The introduced leader is never taken while a record here cannot be read (whose it is cannot be
+/// told); taken again once it can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_introduced_leader_is_not_taken_while_a_record_cannot_be_read() {
+    let c = Cluster::new();
+    let r = replica(&c).await;
+    let d = Cred::new(&c.ca, "m9", OffsetDateTime::now_utc());
+    let certs = chain(&c.ca, &d.issued);
+    let gate = r.wired.authority(None);
+    assert_eq!(
+        r.wired.take_agreed(&named_by(9, &d, 9)),
+        Taken::Introduced(true)
+    );
+    assert_eq!(gate.admit(Some(&certs), Call::Append).map(|c| c.id), Ok(9));
+    let key = torngat_members::record_key(10).unwrap();
+    let s = &r.wired.store;
+    s.put(key.clone(), b"not a record".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let unreadable = |want: bool| {
+        r.wired
+            .roster
+            .members_with_left_out()
+            .is_some_and(|(_, l)| l.unreadable == want)
+    };
+    until("the roster sees the record it cannot read", || {
+        unreadable(true)
+    })
+    .await;
+    assert!(gate.admit(Some(&certs), Call::Append).is_err());
+    assert!(gate.admit(Some(&certs), Call::Snapshot).is_err());
+    s.delete(key, Precondition::None).await.unwrap();
+    until("the roster reads every record again", || unreadable(false)).await;
+    assert_eq!(gate.admit(Some(&certs), Call::Append).map(|c| c.id), Ok(9));
+    r.wired.store.shutdown().await.unwrap();
+}
+
 /// Before TLS: a stranger's address is closed; once a leader is introduced, its address reaches
-/// the handshake; once a round agrees on a leader the records hold, it is closed again.
+/// the handshake; once a round agrees on a leader the records take, it is closed again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_source_filter_takes_an_introduced_leader_s_address() {
     let c = Cluster::new();
@@ -563,7 +782,7 @@ async fn the_source_filter_takes_an_introduced_leader_s_address() {
     // A listener made again for the replica shares it.
     assert!(r.wired.authority(None).admits_source(ip(9)));
     assert_eq!(
-        r.wired.take_agreed(&named_by(2, &r.creds[&2], 2)),
+        r.wired.take_agreed(&named_by(1, &r.creds[&1], 1)),
         Taken::Known
     );
     assert!(!gate.admits_source(ip(9)));

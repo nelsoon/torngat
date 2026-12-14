@@ -396,7 +396,8 @@ impl Watch {
                 "controllers this member knows name one leader with another node, address or \
                  key: one of them lags or lies, and neither is taken");
         }
-        if taken.is_some() {
+        // A dropped leader is no agreed one: the member cannot catch up from it.
+        if matches!(taken, Some((_, Taken::Known | Taken::Introduced(_)))) {
             rounds.agreed = Some(Instant::now());
         }
         rounds.last = tally;

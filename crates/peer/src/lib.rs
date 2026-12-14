@@ -256,8 +256,10 @@ pub const MAX_LOCAL_ERROR_RESETS: usize = 1024;
 /// Streams a client resets before the listener takes them, kept at once (h2's default).
 pub const MAX_PENDING_ACCEPT_RESETS: usize = 20;
 /// How long a leader that a round of `Cluster.Leader` agreed on stays introduced after that round
-/// ([`leader::Introductions`]): a later round that agrees on it again renews it. Proposed (#141
-/// spec §10.2), to confirm.
+/// ([`leader::Introductions`]): a later round that agrees on it again renews it. A member's
+/// sample without a working leader (`torngatd`'s `Watch`) takes at most about 31 s (a read behind
+/// the leader of 5 s, a probe and a round of 8 s each, then the 10 s sample), so this life outlasts
+/// one round that fails. Proposed (#141 spec §10.2), to confirm.
 pub const INTRODUCTION_LIFE: Duration = Duration::from_secs(60);
 /// How long a dialer waits for a TCP connection to a member (design §2.8).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);

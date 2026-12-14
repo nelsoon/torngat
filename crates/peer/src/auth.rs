@@ -284,7 +284,12 @@ struct View {
 /// the pin it was named with while `b.id` is not a voter here (`voter_here`) or the record is not
 /// a controller's (Q153 a). Each batch of its first data can stop anywhere in the history of its
 /// records: a standby made a controller under the same id, a node that was a member before.
-fn takes_named(b: &Member, records: &[Member], left_out: &LeftOut, voter_here: bool) -> bool {
+pub(crate) fn takes_named(
+    b: &Member,
+    records: &[Member],
+    left_out: &LeftOut,
+    voter_here: bool,
+) -> bool {
     let later = records.iter().any(|m| m.node == b.node && m.id > b.id);
     if left_out.unreadable || later {
         return false;
@@ -466,7 +471,19 @@ impl Authority {
         {
             return true;
         }
-        if self.introductions.admits(ip, std::time::Instant::now()) {
+        if self
+            .roster
+            .members_with_left_out()
+            .is_some_and(|(records, left_out)| {
+                self.introductions.admits(
+                    ip,
+                    &records,
+                    &left_out,
+                    |id| crate::leader::votes_here(&self.store, id),
+                    std::time::Instant::now(),
+                )
+            })
+        {
             return true;
         }
         let Some(view) = self.view(None, None) else {
@@ -557,14 +574,18 @@ impl Authority {
         // earlier membership) does not refuse it.
         let named = rule.filter(|b| b.node == node && (view.knows_voters || record.is_none()));
         // The leader introduced to this replica (#141): its node and key, judged before the node's
-        // records (an earlier, removed record of its node does not refuse it), for an append or a
-        // snapshot only, under its own id. Never while a record here cannot be read, nor by a key
-        // pinned for one of its node's removed records. It decides no other caller.
+        // records (an earlier, removed record of its node does not refuse it; nor does its own
+        // record while that does not let it lead here, as for a named leader, Q153 a), for an
+        // append or a snapshot only, under its own id. Never while a record here cannot be read,
+        // nor by a key pinned for one of its node's removed records. It decides no other caller.
         if named.is_none()
             && !left_out.unreadable
-            && let Some(i) = self
-                .introductions
-                .current(&records, std::time::Instant::now())
+            && let Some(i) = self.introductions.current(
+                &records,
+                &left_out,
+                |id| crate::leader::votes_here(&self.store, id),
+                std::time::Instant::now(),
+            )
             && i.node == node
             && torngat_pki::digest_eq(&spki, &i.spki_sha256)
         {
