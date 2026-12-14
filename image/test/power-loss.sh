@@ -255,7 +255,7 @@ t_ssh=0 t_api=0
 echo "== first boot"
 boot_vm ""
 fp=$(admin_key "$work/admin.pem") || fail "making the administrator's key"
-guest torngatd init --allow-unsealed-root --name n1 --peer-address "$peer_address" --admin-key "$fp" >"$work/init.log" 2>&1 || { tail -n 10 "$work/init.log" >&2; fail "torngatd init failed"; }
+guest torngatd init --roles controller,compute --allow-unsealed-root --name n1 --peer-address "$peer_address" --admin-key "$fp" >"$work/init.log" 2>&1 || { tail -n 10 "$work/init.log" >&2; fail "torngatd init failed"; }
 guest systemctl start torngatd || fail "starting torngatd failed"
 connect_api
 wait_node_active
