@@ -613,6 +613,35 @@ fn list(v: &Value, pointer: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Nodes registered in advance (`/v1/platform/nodeRegistrations`): a flat record, no metadata.
+pub const NODE_REGISTRATIONS: Columns = Columns {
+    headers: &["NAME", "ROLES", "LABELS", "REGISTERED"],
+    row: |v| {
+        let labels = v
+            .get("labels")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .map(|(k, l)| format!("{k}={}", l.as_str().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".into());
+        let roles = list(v, "/roles");
+        vec![
+            field(v, "/name"),
+            if roles.is_empty() {
+                "none".into()
+            } else {
+                roles
+            },
+            labels,
+            field(v, "/create_time"),
+        ]
+    },
+};
+
 pub const POOLS: Columns = Columns {
     headers: &["NAME", "NODE", "DRIVER", "HEALTH", "CAPACITY GIB"],
     row: |v| {

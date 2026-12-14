@@ -255,6 +255,21 @@ receive them: a node already listed keeps its roles. While it holds `compute`, a
 use these commands. The API takes the same setting at `/v1/platform/settings/newnodes`; send back the `etag` that `GET`
 gave to make the change only if nobody changed it since.
 
+## Nodes registered in advance, labels
+
+```sh
+torngat node register n5 --roles compute --label rack=r12   # roles: none by default
+torngat node registrations
+torngat node unregister n5
+torngat node set-labels n2 rack=r12 zone=a                 # none: no label
+```
+
+`node register` registers a node before it joins, with the roles (`compute`, `storage`, `gateway`, or `none`, the
+default) and labels it receives at its join; only a join token made for that name joins it, and the join uses the
+registration up. It is refused for a node that exists. `node registrations` lists those not used yet (`-o json` for
+JSON), `node unregister` deletes one. `node set-labels` replaces a node's labels with the etag it read (`none` removes
+them). See [Register a node in advance](nodes.md#register-a-node-in-advance) and [Labels](nodes.md#labels).
+
 ## Members of the store
 
 ```sh
