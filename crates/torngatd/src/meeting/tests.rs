@@ -1975,6 +1975,9 @@ impl Three {
     /// Ends member `id` on the leader of `side` (`id` stopped, so its replica sees none of it):
     /// out of Raft's membership, then its record `removed`, applied on all of `side`.
     async fn remove(&self, id: NodeId, side: &[NodeId]) {
+        // A write of the leader's term committed first: Raft refuses a membership change until the
+        // leader's own blank entry is committed (a leader just handed over may not have it yet).
+        put(&self.stores(side), &format!("before-removing-{id}")).await;
         let l = leader_of(&self.stores(side), None).await;
         let s = self.m[l as usize - 1].store().clone();
         let mut voters = s.membership().voters;
