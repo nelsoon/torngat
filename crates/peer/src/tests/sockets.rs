@@ -535,7 +535,7 @@ async fn message_sizes_are_bounded_at_n() {
 }
 
 /// A snapshot's head from member `from`, as leader of term 1, up to index 5.
-fn head(from: NodeId) -> Vec<u8> {
+pub(super) fn head(from: NodeId) -> Vec<u8> {
     let vote = VoteOf::<TypeConfig>::new_committed(1, from);
     let meta = SnapshotMetaOf::<TypeConfig> {
         last_log_id: Some(LogIdOf::<TypeConfig>::new(

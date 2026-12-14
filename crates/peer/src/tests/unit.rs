@@ -215,6 +215,24 @@ fn who_may_make_which_call() {
         may_call(&leader, OUTSIDE, None, Append),
         Err(Refusal::NotInMembership)
     );
+    // Which leader a member follows (#141): asked by any member of the membership, a controller
+    // or a standby, a voter or a learner; by no one outside it, nor by a bootstrap leader.
+    for (m, standing) in [
+        (member(1, Kind::Controller), VOTER),
+        (member(2, Kind::Standby), VOTER),
+        (member(3, Kind::Controller), LEARNER),
+        (member(4, Kind::Standby), LEARNER),
+    ] {
+        may_call(&m, standing, None, Leader).unwrap();
+    }
+    assert_eq!(
+        may_call(&member(5, Kind::Controller), OUTSIDE, None, Leader),
+        Err(Refusal::NotInMembership)
+    );
+    assert_eq!(
+        may_call(&leader, OUTSIDE, Some(&leader), Leader),
+        Err(Refusal::NotAllowed)
+    );
 }
 #[test]
 fn every_path_of_both_services_is_a_call_and_no_other_is() {
@@ -238,6 +256,7 @@ fn every_path_of_both_services_is_a_call_and_no_other_is() {
             "/torngat.peer.v1.Cluster/IssueApiCertificate",
             Call::ApiCertificate,
         ),
+        ("/torngat.peer.v1.Cluster/Leader", Call::Leader),
     ] {
         assert_eq!(Call::from_path(path), Some(call));
     }
@@ -256,7 +275,7 @@ fn every_path_of_both_services_is_a_call_and_no_other_is() {
         .lines()
         .filter(|l| l.trim_start().starts_with("rpc "))
         .count();
-    assert_eq!(rpcs, 10);
+    assert_eq!(rpcs, 11);
 }
 
 /// #144 8c: the API certificate is asked by any member of this replica's membership, voter or

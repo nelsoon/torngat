@@ -25,6 +25,12 @@
 //! - [`OldVoter`] (on every controller's peer listener): the answer to `Cluster.Recovered`
 //!   ([`decide`]); a voter that answers `left` writes its leave first, and never answers otherwise
 //!   again.
+//! - [`Watch::ask`] (on every member, #141): after a sample with no working leader, one round of
+//!   `Cluster.Leader` to the voters this replica knows ([`torngat_peer::leader`]); a leader a
+//!   majority of them name, which its records do not hold, is introduced to its listeners. After
+//!   [`Timing::no_leader`] without a working leader, no agreed leader and no sign that the whole
+//!   cluster has none, the member cannot catch up by itself ([`Watch::cannot_catch_up`]), logged
+//!   at error once a minute. [`naming`] (on every controller's peer listener) answers the call.
 //! - [`lineage`] (on every controller): reads the recovery record. On the forced controller,
 //!   while it leads and the record is active, it calls every old voter still `waiting`, every
 //!   [`Timing::round`] (every [`Timing::slow_round`] after [`Timing::slow_after`]); the first
@@ -39,10 +45,11 @@ use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver;
 use tokio::time::Instant;
-use torngat_api::node::MemberState;
+use torngat_api::node::{MemberKind, MemberState};
 use torngat_members::Record;
 use torngat_members::recovery::{OldVoterState, Recovery, RecoveryState, RefusedBy};
 use torngat_peer::Wired;
+use torngat_peer::leader::{Named, Said, Taken, Tally};
 use torngat_peer::recovered::{Answer, Failure, Followed, Meeting, Recorded, Told};
 use torngat_store::NodeId;
 
@@ -140,6 +147,21 @@ pub(crate) struct Watch {
     probes: std::sync::atomic::AtomicUsize,
     /// The members this replica has seen in its committed membership ([`Watch::see_membership`]).
     seen: Mutex<Seen>,
+    /// What its rounds of `Cluster.Leader` gave ([`Watch::ask`]).
+    rounds: Mutex<Rounds>,
+    /// How many times it logged that it cannot catch up ([`Watch::tell_stuck`]; tests).
+    stuck_lines: std::sync::atomic::AtomicUsize,
+}
+
+/// What a replica's rounds of `Cluster.Leader` gave (#141, [`Watch::ask`]).
+#[derive(Debug, Default)]
+struct Rounds {
+    /// When a round last agreed on a leader, known here or introduced.
+    agreed: Option<Instant>,
+    /// The last round's tally; `None` when the last sample made no round (no one to ask).
+    last: Option<Tally>,
+    /// The lines already logged, at most once per [`Timing::slow_round`] per member and cause.
+    noted: Noted,
 }
 
 /// The members a replica has seen in its committed membership since its watch started: as voters,
@@ -190,6 +212,8 @@ impl Watch {
             refused: std::sync::atomic::AtomicBool::new(false),
             probes: std::sync::atomic::AtomicUsize::new(0),
             seen: Mutex::default(),
+            rounds: Mutex::default(),
+            stuck_lines: std::sync::atomic::AtomicUsize::new(0),
         });
         let w = watch.clone();
         tokio::spawn(async move {
@@ -210,7 +234,11 @@ impl Watch {
                     Err(torngat_peer::read::ReadError::Store(
                         torngat_store::StoreError::Closed,
                     )) => return,
-                    Err(e) => w.probe(&e).await,
+                    Err(e) => {
+                        w.probe(&e).await;
+                        w.ask(&e).await;
+                        w.tell_stuck();
+                    }
                     Ok(()) => {}
                 }
                 let every = w.timing.sample;
@@ -288,12 +316,7 @@ impl Watch {
     /// that gets no refusal gives nothing, however long.
     async fn probe(&self, failed: &torngat_peer::read::ReadError) {
         use std::sync::atomic::Ordering;
-        use torngat_peer::read::ReadError;
-        if !matches!(
-            failed,
-            ReadError::NoLeader | ReadError::NotVoter(_) | ReadError::Call(_)
-        ) || self.refused.load(Ordering::SeqCst)
-        {
+        if !self.asks_after(failed) {
             return;
         }
         let own = self.wired.store.id();
@@ -319,6 +342,141 @@ impl Watch {
         }
     }
 
+    /// Whether a read behind a leader that failed with `failed` (no leader named, a leader that is
+    /// not a voter, or a call that failed) leads this replica to ask the voters it knows: only
+    /// while no refusal of it as removed is noted ([`Watch::probe`], [`Watch::ask`]).
+    fn asks_after(&self, failed: &torngat_peer::read::ReadError) -> bool {
+        use torngat_peer::read::ReadError;
+        matches!(
+            failed,
+            ReadError::NoLeader | ReadError::NotVoter(_) | ReadError::Call(_)
+        ) && !self.refused.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// After a read behind a leader that was not made with `failed`, once [`Watch::probe`] has
+    /// run, while no refusal is noted (#141): one round of `Cluster.Leader` to every voter of this
+    /// replica's committed membership it can ask, within [`Timing::call`]
+    /// ([`torngat_peer::leader::round`]). A leader a majority of them agree on is taken by the
+    /// replica ([`Wired::take_agreed`]): nothing when its records hold it, else introduced to its
+    /// listeners, unless it is dropped. Answers are never kept from one round to the next.
+    async fn ask(&self, failed: &torngat_peer::read::ReadError) {
+        if !self.asks_after(failed) {
+            return;
+        }
+        let tally = torngat_peer::leader::round(&self.wired, self.timing.call).await;
+        let taken = tally
+            .as_ref()
+            .and_then(|t| t.agreed.as_ref())
+            .map(|l| (l.clone(), self.wired.take_agreed(l)));
+        let own = self.wired.store.id();
+        let every = self.timing.slow_round;
+        let mut rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
+        match &taken {
+            Some((l, Taken::Introduced(true))) => tracing::info!(
+                leader = l.id, node = %l.at.node, address = %l.at.address,
+                "a majority of the controllers this member knows name a leader that its copy of \
+                 the store does not hold yet: that leader may send it appends and a snapshot \
+                 until its copy holds it"
+            ),
+            Some((l, Taken::Dropped(why))) if rounds.noted.due(l.id, "dropped", every) => {
+                tracing::warn!(
+                    leader = l.id,
+                    why,
+                    "a majority of the controllers this member knows name a leader that is not \
+                     taken"
+                )
+            }
+            _ => {}
+        }
+        if let Some(t) = &tally
+            && !t.disagreeing.is_empty()
+            && rounds.noted.due(own, "disagree", every)
+        {
+            tracing::warn!(leaders = ?t.disagreeing,
+                "controllers this member knows name one leader with another node, address or \
+                 key: one of them lags or lies, and neither is taken");
+        }
+        if taken.is_some() {
+            rounds.agreed = Some(Instant::now());
+        }
+        rounds.last = tally;
+    }
+
+    /// Whether this replica cannot catch up by itself (#141): no working leader confirmed for
+    /// [`Timing::no_leader`], no refusal of it as removed noted, no round in that time agreed on
+    /// a leader (known or introduced), and the last round was not one where a majority of the
+    /// voters it knows answered and every answer was that they have no leader (the cluster has
+    /// none: nothing to catch up to). False again at the first confirmed read or agreed leader.
+    pub(crate) fn cannot_catch_up(&self) -> bool {
+        if self.refused.load(std::sync::atomic::Ordering::SeqCst)
+            || self.without_leader() < self.timing.no_leader
+        {
+            return false;
+        }
+        let rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
+        let agreed_lately = rounds
+            .agreed
+            .is_some_and(|t| t.elapsed() < self.timing.no_leader);
+        !agreed_lately && !rounds.last.as_ref().is_some_and(|t| t.no_leader)
+    }
+
+    /// Logs at error, at most once per [`Timing::slow_round`], that this replica cannot catch up
+    /// by itself ([`Watch::cannot_catch_up`]), with the voters it knows, asked and that answered.
+    fn tell_stuck(&self) {
+        if !self.cannot_catch_up() {
+            return;
+        }
+        let known = self.committed().0.len();
+        let own = self.wired.store.id();
+        let mut rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
+        let (asked, answered) = rounds
+            .last
+            .as_ref()
+            .map_or((0, 0), |t| (t.asked, t.answered));
+        if !rounds
+            .noted
+            .due(own, "cannot catch up", self.timing.slow_round)
+        {
+            return;
+        }
+        drop(rounds);
+        self.stuck_lines
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tracing::error!(
+            known,
+            asked,
+            answered,
+            "fewer than a majority of the controllers this member knows name a leader: it cannot \
+             catch up by itself; see the admin guide, 'A controller that was away too long'"
+        );
+    }
+
+    /// What this replica answers to `Cluster.Leader` (#141): from a read behind the leader's read
+    /// index made now ([`Watch::now`]), the leader it follows as that read's records hold it,
+    /// only when that record is a controller's, neither `removing` nor `removed`, with an address
+    /// and a pin; that it leads; else none.
+    async fn said(&self) -> Said {
+        match self.now().await {
+            Now::Leads(_) => Said::Leads,
+            Now::Follows(l) => self
+                .leader_record(l)
+                .map_or(Said::None, |at| Said::Follows(Named { id: l, at })),
+            Now::NoLeader(_) => Said::None,
+        }
+    }
+
+    /// Member `id` as the last confirmed read holds it, if its record is a controller's, neither
+    /// `removing` nor `removed`, with an address and a pin.
+    fn leader_record(&self, id: NodeId) -> Option<Recorded> {
+        let records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let controller = records
+            .get(&id)
+            .is_some_and(|r| r.kind == MemberKind::Controller);
+        (controller && !ended(&records, id))
+            .then(|| recorded(&records, id))
+            .flatten()
+    }
+
     /// Whether member `id`'s record was `removing` or `removed` at the last confirmed read.
     fn ended(&self, id: NodeId) -> bool {
         ended(
@@ -329,13 +487,10 @@ impl Watch {
 
     /// Member `id` as the last confirmed read holds it, if its record has an address and a pin.
     fn recorded(&self, id: NodeId) -> Option<Recorded> {
-        let records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        let r = records.get(&id).filter(|r| !r.spki_sha256.is_empty())?;
-        Some(Recorded {
-            node: r.node.clone(),
-            address: r.address?,
-            spki_sha256: r.spki_sha256.clone(),
-        })
+        recorded(
+            &self.records.lock().unwrap_or_else(PoisonError::into_inner),
+            id,
+        )
     }
 
     /// How long this replica has had no working leader, as last sampled.
@@ -382,6 +537,26 @@ fn records_of(rows: torngat_store::Rows) -> BTreeMap<NodeId, Record> {
             )
         })
         .collect()
+}
+
+/// Member `id` among `records`, if its record has an address and a pin.
+fn recorded(records: &BTreeMap<NodeId, Record>, id: NodeId) -> Option<Recorded> {
+    let r = records.get(&id).filter(|r| !r.spki_sha256.is_empty())?;
+    Some(Recorded {
+        node: r.node.clone(),
+        address: r.address?,
+        spki_sha256: r.spki_sha256.clone(),
+    })
+}
+
+/// The answer of a controller's peer listener to `Cluster.Leader` (#141): what `watch`'s replica
+/// says now ([`Watch::said`]). The listener asks it only while that replica votes in its own
+/// committed membership.
+pub(crate) fn naming(watch: Arc<Watch>) -> torngat_peer::leader::Naming {
+    Arc::new(move || {
+        let w = watch.clone();
+        Box::pin(async move { w.said().await })
+    })
 }
 
 /// Whether member `id`'s record among `records` is `removing` or `removed`.

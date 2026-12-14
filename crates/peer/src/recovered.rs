@@ -128,13 +128,20 @@ pub(crate) fn from_wire(r: &RecoveredReply) -> Option<Answer> {
 }
 
 fn recorded(r: &RecoveredReply) -> Option<Recorded> {
-    let spki = &r.leader_spki_sha256;
-    let hex = spki.len() == 64 && spki.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    Some(Recorded {
-        node: Name::new(&r.leader_node).ok()?,
-        address: r.leader_address.parse().ok()?,
-        spki_sha256: hex.then(|| spki.clone())?,
-    })
+    Recorded::parse(&r.leader_node, &r.leader_address, &r.leader_spki_sha256)
+}
+
+impl Recorded {
+    /// A record as a reply carries it, only when each part parses whole: a node name, an address
+    /// (`ip:port`) and 64 lowercase hex digits.
+    pub(crate) fn parse(node: &str, address: &str, spki: &str) -> Option<Self> {
+        let hex = spki.len() == 64 && spki.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        Some(Self {
+            node: Name::new(node).ok()?,
+            address: address.parse().ok()?,
+            spki_sha256: hex.then(|| spki.to_owned())?,
+        })
+    }
 }
 
 /// The request's fields, checked: a generation and a forced entry whose leader is the caller.

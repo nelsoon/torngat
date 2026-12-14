@@ -30,7 +30,12 @@
 //!    id; and then either this replica holds no record of that id, or that record, of any kind,
 //!    is its node's, neither `removed` nor `removing`, and has no pin yet, or the pin it was named
 //!    with while that id is not a voter here or that record is not a controller's (Q153 a); never
-//!    by a key pinned for one of its node's removed records; every other caller as above;
+//!    by a key pinned for one of its node's removed records; every other caller as above. While
+//!    a leader is introduced to this replica (#141, [`crate::leader`]: a majority of the voters it
+//!    knows named it in one round, and its records do not hold it), the caller whose certificate
+//!    names its node and carries its key may make an append or a snapshot under its id, and no
+//!    other call: judged before its node's records (never by a key pinned for one of its node's
+//!    removed records, nor while a record here cannot be read), and deciding no other caller;
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
 //!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
 //! 7. a unary call's request arrives whole within [`crate::Limits::request_timeout`].
@@ -165,6 +170,8 @@ pub enum Call {
     ControllerKeys,
     /// The certificate of the caller's API listeners ([`crate::api_cert`]).
     ApiCertificate,
+    /// Which leader this member follows, asked by a member with none ([`crate::leader`]).
+    Leader,
 }
 
 impl Call {
@@ -181,6 +188,7 @@ impl Call {
             "/torngat.peer.v1.Cluster/RenewPeer" => Self::RenewPeer,
             "/torngat.peer.v1.Cluster/TakeControllerKeys" => Self::ControllerKeys,
             "/torngat.peer.v1.Cluster/IssueApiCertificate" => Self::ApiCertificate,
+            "/torngat.peer.v1.Cluster/Leader" => Self::Leader,
             _ => return None,
         })
     }
@@ -219,6 +227,9 @@ pub struct Authority {
     /// A voter's listener (`torngatd`'s controller run): the address of a removed record also
     /// reaches the handshake, while the roster allows it ([`Roster::with_formers`]; Q10-2 a′).
     formers: bool,
+    /// The leader introduced to this replica, if any (#141): shared by every authority of one
+    /// replica ([`Authority::with_introductions`]).
+    introductions: Arc<crate::leader::Introductions>,
 }
 
 /// A one-way latch: once a replica has applied its own addition
@@ -331,7 +342,7 @@ pub(crate) fn may_call(
             | Call::Snapshot
             | Call::TransferLeader
             | Call::Recovered => standing.voter && member.kind == Kind::Controller,
-            Call::ReadIndex | Call::RenewPeer | Call::ApiCertificate => true,
+            Call::ReadIndex | Call::RenewPeer | Call::ApiCertificate | Call::Leader => true,
             // `learner` is never a voter.
             Call::ControllerKeys => standing.learner && member.kind == Kind::Controller,
         }
@@ -354,6 +365,7 @@ impl Authority {
             clock: Arc::new(OffsetDateTime::now_utc),
             protocol: Protocol::current(),
             formers: false,
+            introductions: Arc::default(),
         }
     }
 
@@ -376,6 +388,13 @@ impl Authority {
     /// once one has seen a voter, none takes a bootstrap leader again.
     pub(crate) fn with_latch(mut self, latch: Arc<BootstrapEnded>) -> Self {
         self.ended = latch;
+        self
+    }
+
+    /// The replica's introductions, shared with its other authorities (#141): a leader a round
+    /// introduced is taken by every listener of the replica.
+    pub fn with_introductions(mut self, introductions: Arc<crate::leader::Introductions>) -> Self {
+        self.introductions = introductions;
         self
     }
 
@@ -430,7 +449,7 @@ impl Authority {
     /// Whether a connection from `ip` may start a TLS handshake: the address of a member that is
     /// not removed (or of the bootstrap leader, until this replica has applied its own addition;
     /// or, on a voter's listener, of a removed record while the roster allows it:
-    /// [`Self::with_formers`]).
+    /// [`Self::with_formers`]; or of the leader introduced to this replica while it is held, #141).
     /// Decided at once from the copy, never waiting (the accept loop calls it): on a miss once
     /// this replica knows voters, a refresh is started in the background
     /// ([`Roster::refresh_soon`]), so that a member this replica has just learned of (its first
@@ -445,6 +464,9 @@ impl Authority {
                 .with_formers()
                 .is_some_and(|m| m.admits_former(ip))
         {
+            return true;
+        }
+        if self.introductions.admits(ip, std::time::Instant::now()) {
             return true;
         }
         let Some(view) = self.view(None, None) else {
@@ -534,6 +556,30 @@ impl Authority {
         // has one). Decided before its node's records, so that a removed record of its node (an
         // earlier membership) does not refuse it.
         let named = rule.filter(|b| b.node == node && (view.knows_voters || record.is_none()));
+        // The leader introduced to this replica (#141): its node and key, judged before the node's
+        // records (an earlier, removed record of its node does not refuse it), for an append or a
+        // snapshot only, under its own id. Never while a record here cannot be read, nor by a key
+        // pinned for one of its node's removed records. It decides no other caller.
+        if named.is_none()
+            && !left_out.unreadable
+            && let Some(i) = self
+                .introductions
+                .current(&records, std::time::Instant::now())
+            && i.node == node
+            && torngat_pki::digest_eq(&spki, &i.spki_sha256)
+        {
+            *who = Who::Member(i.id);
+            if records.removed_with_key(&node, &spki) {
+                return Err(Refusal::Removed);
+            }
+            if !matches!(call, Call::Append | Call::Snapshot) {
+                return Err(Refusal::NotAllowed);
+            }
+            return Ok(Caller {
+                id: i.id,
+                spki_sha256: spki,
+            });
+        }
         // Refused as removed only for a key pinned for one of the node's removed records: a removal
         // of the caller's own key, which no later record undoes, so that its replica may keep it
         // for good (#144 step 1, S1-6b, B1). A leader whose records lag (they hold the node's

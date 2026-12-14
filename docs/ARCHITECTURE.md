@@ -663,6 +663,20 @@ of the model from day one.
   first, and its store and keys are wiped at its next start as a plain node, whose agent dials its list
   (a `node.json` without a `controller` address takes the list's first other controller as its
   address).
+- A member that was away (#141, `torngat_peer::leader`, `Watch::ask` in `crates/torngatd/src/meeting.rs`): a
+  replica that missed the whole addition of a controller refuses that controller (its records do not hold it),
+  so when that controller leads, the replica asks, at each 10 s sample without a working leader, every voter of
+  its committed membership it holds as a controller (`Cluster.Leader`, over the dialer's kept connection to each)
+  which leader it follows; only a controller that votes in its own committed membership names one, from a read
+  behind its leader's read index. A leader the replica's records do not hold is introduced only when more than
+  half of those voters (the replica itself counted when it votes, never as an answer) name the same id, node,
+  address and key hash in one round, and when its id is not below the id counter and its key is pinned for no
+  record here; it is held in memory for 60 s from the last round that agreed on it, and may send only appends and
+  snapshots, under its own id, until the records hold it (a round that agrees on another leader, one the records
+  hold or one dropped, ends it). When fewer than that majority can answer (one of three voters replaced while it
+  was away, or down), the member cannot catch up by itself: after 60 s without a working leader it logs so at
+  error once a minute, and the operator takes its role away and gives it back (docs/admin/nodes.md, "A controller
+  that was away too long").
 - Removal of a voter: one rule (`torngat_members::voter_removal`), checked by the API when the role is taken
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a

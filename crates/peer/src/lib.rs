@@ -25,6 +25,9 @@
 //!   vote yet, on that member's own peer connection, never through its node's agent (#144, S1-4).
 //! - [`api_cert`]: the certificate of a member's API listeners (`api.torngat`), issued by the
 //!   leader on the member's own peer connection, for a key the member made for them (#144, 8c).
+//! - [`leader`]: a member with no working leader asks the voters it knows which leader they
+//!   follow (`Cluster.Leader`), and takes one its records do not hold only when a majority of them
+//!   name it (#141).
 //!
 //! **Protocol numbers.** A member supports its own number and the previous one
 //! ([`Protocol`]): it accepts a request in either and answers in the request's number, and it
@@ -77,6 +80,7 @@ pub mod auth;
 mod conn;
 pub mod dial;
 pub mod keys;
+pub mod leader;
 pub mod listen;
 pub mod members;
 pub mod network;
@@ -251,6 +255,10 @@ pub const MAX_HEADER_LIST_BYTES: u32 = 16 << 10;
 pub const MAX_LOCAL_ERROR_RESETS: usize = 1024;
 /// Streams a client resets before the listener takes them, kept at once (h2's default).
 pub const MAX_PENDING_ACCEPT_RESETS: usize = 20;
+/// How long a leader that a round of `Cluster.Leader` agreed on stays introduced after that round
+/// ([`leader::Introductions`]): a later round that agrees on it again renews it. Proposed (#141
+/// spec §10.2), to confirm.
+pub const INTRODUCTION_LIFE: Duration = Duration::from_secs(60);
 /// How long a dialer waits for a TCP connection to a member (design §2.8).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// HTTP/2 keepalive of a connection between members: a ping every second, and a connection whose

@@ -238,6 +238,8 @@ struct Member {
     /// Started with no bootstrap leader, its listener is a voter's as `run_controller` makes it
     /// (`Wired::controller_listener`: it also takes a former member's address, Q10-2 a′).
     formers: bool,
+    /// Its store's Raft configuration.
+    config: openraft::Config,
 }
 
 struct Run {
@@ -285,6 +287,7 @@ impl Member {
             data,
             run: None,
             formers: false,
+            config: torngat_store::default_config(),
         }
     }
 
@@ -327,7 +330,7 @@ impl Member {
                 uid,
                 ca.cert_der(),
                 cert,
-                torngat_store::default_config(),
+                self.config.clone(),
             )
             .await
             .unwrap(),
@@ -341,12 +344,15 @@ impl Member {
         let guard = Guard::new(Instant::now(), Q);
         let watch = guard.follow(wired.clone());
         let (left_tx, left) = tokio::sync::watch::channel(false);
+        // Which leader it follows, as `run_controller`'s listener answers it (#141).
+        let naming = naming(watch.clone());
         let meeting = OldVoter::new(watch, self.data.path().to_path_buf(), Q, left_tx).meeting();
         let listener = match bootstrap {
             None if self.formers => wired.controller_listener(),
             b => wired.listener(b.map(member::bootstrap)),
         }
-        .with_meeting(meeting);
+        .with_meeting(meeting)
+        .with_leader(naming);
         let stats = listener.stats();
         let deadline = Instant::now() + Duration::from_secs(10);
         let tcp = loop {
@@ -454,6 +460,9 @@ struct Three {
     ca: Arc<Ca>,
     uid: ClusterUid,
     m: Vec<Member>,
+    /// The Raft configuration of the members added from now on ([`Three::join`]); the default
+    /// when `None`.
+    config: Option<openraft::Config>,
 }
 
 impl Three {
@@ -525,7 +534,12 @@ impl Three {
                 applied(m[i].store(), last).await;
             }
         }
-        Self { ca, uid, m }
+        Self {
+            ca,
+            uid,
+            m,
+            config: None,
+        }
     }
 
     fn stores(&self, ids: &[NodeId]) -> Vec<&Store> {
@@ -614,7 +628,11 @@ impl Three {
     async fn join(&mut self, id: NodeId, side: &[NodeId]) {
         assert_eq!(self.m.len() + 1, id as usize);
         let (ca, uid) = (self.ca.clone(), self.uid);
-        self.m.push(Member::new(uid, id).await);
+        let mut one = Member::new(uid, id).await;
+        if let Some(config) = &self.config {
+            one.config = config.clone();
+        }
+        self.m.push(one);
         // A side whose leader was just cut off may still elect one: each step on its leader of
         // the moment, again while none takes it.
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -2206,5 +2224,225 @@ async fn an_old_side_that_removed_the_recovered_controller_refuses_it_as_removed
             .all(|v| v.state == OldVoterState::Waiting)
     );
     assert!(!t.m[1].is_plain() && !t.m[2].is_plain());
+    t.stop().await;
+}
+
+// ---------- #141: a member that was away asks the voters it knows ----------
+
+impl Member {
+    /// Whether its replica cannot catch up by itself now.
+    fn stuck(&self) -> bool {
+        self.watch().cannot_catch_up()
+    }
+
+    /// How many times its replica logged that it cannot catch up.
+    fn stuck_lines(&self) -> usize {
+        self.watch()
+            .stuck_lines
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The index its replica has applied.
+    fn applied(&self) -> u64 {
+        self.store().progress().1
+    }
+
+    /// Whether its records hold member `id`.
+    fn holds(&self, id: NodeId) -> bool {
+        use torngat_peer::Roster;
+        self.wired()
+            .roster
+            .members()
+            .is_some_and(|m| m.iter().any(|r| r.id == id))
+    }
+}
+
+/// Waits (up to 30 s) for `cond`.
+async fn within(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !cond() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Q.sample).await;
+    }
+}
+
+/// Spec §2.2: `c1` stopped; `c4` added by the leader of `c2` and `c3`, made a voter, then made
+/// the leader; a write after it, whose index is returned.
+async fn cut_off_while_added(t: &mut Three) -> u64 {
+    t.m[0].stop().await;
+    t.join(4, &[2, 3]).await;
+    t.hand(&[2, 3, 4], 4).await;
+    put(&t.stores(&[2, 3, 4]), "while-away").await
+}
+
+/// #141, the owner's first test: a controller that was away during the whole addition of a new
+/// controller, which then leads, catches up with no operator step once both voters it knows are
+/// up (both follow the new leader: a majority of the three it knows). Its records then hold the
+/// new leader, the introduction ends, and all four agree on the leader. Before: it refused the
+/// new leader's appends for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_cut_off_while_a_new_one_was_added_catches_up_when_the_new_one_leads() {
+    let mut t = Three::form().await;
+    let last = cut_off_while_added(&mut t).await;
+    assert!(t.m[3].holds(4));
+    t.start(1).await;
+    applied(t.m[0].store(), last).await;
+    within("its records hold the new leader", || t.m[0].holds(4)).await;
+    within("the introduction ends once the records hold it", || {
+        t.m[0].wired().introduced().is_none()
+    })
+    .await;
+    assert_eq!(leader_of(&t.stores(&[1, 2, 3, 4]), None).await, 4);
+    t.stop().await;
+}
+
+/// The same, the new leader's log compacted past what the returning controller has: it catches
+/// up by a snapshot the introduction lets through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_cut_off_while_a_new_one_was_added_catches_up_by_a_snapshot() {
+    let mut t = Three::form().await;
+    t.config = Some(openraft::Config {
+        max_in_snapshot_log_to_keep: 0,
+        ..torngat_store::default_config()
+    });
+    let mut last = cut_off_while_added(&mut t).await;
+    for i in 0..20 {
+        last = put(&t.stores(&[2, 3, 4]), &format!("more-{i}")).await;
+    }
+    let d = t.m[3].store().clone();
+    applied(&d, last).await;
+    d.raft().trigger().snapshot().await.unwrap();
+    d.raft()
+        .wait(Some(Duration::from_secs(20)))
+        .metrics(
+            |m| m.snapshot.map(|l| l.index) >= Some(last),
+            "snapshot built",
+        )
+        .await
+        .unwrap();
+    d.raft().trigger().purge_log(last).await.unwrap();
+    t.start(1).await;
+    applied(t.m[0].store(), last).await;
+    let (_, _, snapshot) = t.m[0].store().progress();
+    assert!(
+        snapshot >= last,
+        "caught up by a snapshot: {snapshot} < {last}"
+    );
+    t.stop().await;
+}
+
+/// Case 10: one of the two other voters it knows is down (the cluster runs without it, five
+/// voters with the new ones). Fewer than a majority of the three it knows can answer: nothing is
+/// introduced, its copy stays behind, and after `no_leader` it cannot catch up (logged). Once that
+/// voter is back, a majority names the leader: it catches up, and the condition ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_one_of_its_two_known_voters_down_it_waits_and_then_catches_up() {
+    let mut t = Three::form().await;
+    t.m[0].stop().await;
+    t.join(4, &[2, 3]).await;
+    t.join(5, &[2, 3, 4]).await;
+    t.hand(&[2, 3, 4, 5], 4).await;
+    t.m[2].stop().await;
+    let last = put(&t.stores(&[2, 4, 5]), "c3-down").await;
+    t.start(1).await;
+    within("it cannot catch up", || t.m[0].stuck()).await;
+    within("logged", || t.m[0].stuck_lines() >= 1).await;
+    assert_eq!(t.m[0].wired().introduced(), None);
+    assert!(t.m[0].applied() < last);
+    t.start(3).await;
+    applied(t.m[0].store(), last).await;
+    within("the condition ends", || !t.m[0].stuck()).await;
+    t.stop().await;
+}
+
+/// Case 9: one of the voters it knows was replaced while it was away (`c3` stopped and its
+/// membership ended, `c4` and `c5` added). Of the three it knows, the one left is never a
+/// majority: it never repairs itself, its copy stays as it was, and it reports that it cannot
+/// catch up (logged at error), however long. Guard for the repair (no case of it), not for the
+/// condition and its line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_one_known_voter_replaced_it_does_not_repair_itself() {
+    let mut t = Three::form().await;
+    t.m[0].stop().await;
+    t.join(4, &[2, 3]).await;
+    t.join(5, &[2, 3, 4]).await;
+    t.hand(&[2, 3, 4, 5], 4).await;
+    t.m[2].stop().await;
+    t.remove(3, &[2, 4, 5]).await;
+    let last = put(&t.stores(&[2, 4, 5]), "replaced").await;
+    t.start(1).await;
+    within("it cannot catch up", || t.m[0].stuck()).await;
+    within("logged", || t.m[0].stuck_lines() >= 1).await;
+    // Its own log replayed by now; nothing after it comes.
+    let before = t.m[0].applied();
+    tokio::time::sleep(Q.no_leader * 3).await;
+    assert!(t.m[0].stuck());
+    assert_eq!(t.m[0].wired().introduced(), None);
+    assert_eq!(t.m[0].applied(), before);
+    assert!(before < last);
+    t.stop().await;
+}
+
+/// Case 24: the voters a standby knows are up and have no leader (the cluster lost its quorum).
+/// The standby was away while `c5`, `c6` and `c7` were added; `c7` led, then those three stopped,
+/// so `c1` to `c3`, the three it knows, are a majority of what it knows but not of the six voters:
+/// they elect no one, send it nothing, and answer `NONE`. No one is introduced, and the standby
+/// neither says nor logs that it cannot catch up (there is nothing to catch up to).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cluster_with_no_leader_is_not_one_this_member_cannot_catch_up() {
+    let mut t = Three::form().await;
+    t.standby(4, &[1, 2, 3]).await;
+    t.m[3].stop().await;
+    t.join(5, &[1, 2, 3]).await;
+    t.join(6, &[1, 2, 3, 5]).await;
+    t.join(7, &[1, 2, 3, 5, 6]).await;
+    t.hand(&[1, 2, 3, 5, 6, 7], 7).await;
+    // Voters 1 to 3 of six, the leader stopped last: no quorum, and no leader among them.
+    for i in [4, 5, 6] {
+        t.m[i].stop().await;
+    }
+    t.start(4).await;
+    tokio::time::sleep(Q.no_leader * 2).await;
+    let end = Instant::now() + Q.no_leader * 4;
+    while Instant::now() < end {
+        assert!(!t.m[3].stuck());
+        assert_eq!(t.m[3].wired().introduced(), None);
+        tokio::time::sleep(Q.sample).await;
+    }
+    assert_eq!(t.m[3].stuck_lines(), 0);
+    assert!(!t.m[3].holds(5), "it still knows only the voters it knew");
+    t.stop().await;
+}
+
+/// Spec §2.1 row 2 (guard): a controller added while one was away, and a leader the returning
+/// controller knows leads: it catches up from that leader; nothing is introduced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_cut_off_catches_up_from_a_leader_it_knows() {
+    let mut t = Three::form().await;
+    t.m[0].stop().await;
+    t.join(4, &[2, 3]).await;
+    if leader_of(&t.stores(&[2, 3, 4]), None).await == 4 {
+        t.hand(&[2, 3, 4], 2).await;
+    }
+    let last = put(&t.stores(&[2, 3, 4]), "known-leader").await;
+    t.start(1).await;
+    applied(t.m[0].store(), last).await;
+    assert_eq!(t.m[0].wired().introduced(), None);
+    t.stop().await;
+}
+
+/// Q260 a: a standby away while a controller was added, which then leads, catches up the same
+/// way; its total is the three voters it knows (it is not one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_cut_off_while_a_new_controller_was_added_catches_up() {
+    let mut t = Three::form().await;
+    t.standby(4, &[1, 2, 3]).await;
+    t.m[3].stop().await;
+    t.join(5, &[1, 2, 3]).await;
+    t.hand(&[1, 2, 3, 5], 5).await;
+    let last = put(&t.stores(&[1, 2, 3, 5]), "standby-away").await;
+    t.start(4).await;
+    applied(t.m[3].store(), last).await;
+    assert!(t.m[3].holds(5));
     t.stop().await;
 }
