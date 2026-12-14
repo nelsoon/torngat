@@ -540,6 +540,62 @@ async fn the_level_is_shown_and_held_through_the_api() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #74, #167: `node register`, `node registrations`, `node unregister` and `node set-labels`
+/// through the API. A member role is refused, so is a name that exists (with the way to change
+/// it); labels of a node that exists are replaced, and `none` removes them.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_are_registered_and_labelled_through_the_api() {
+    let e = Env::new().await;
+    let o = e
+        .ok(&[
+            "node", "register", "n5", "--roles", "compute", "--label", "rack=r12",
+        ])
+        .await;
+    assert_eq!(o.json()["roles"], json!(["compute"]));
+    assert_eq!(o.json()["labels"], json!({"rack": "r12"}));
+    let o = e.ok(&["node", "register", "n6"]).await;
+    assert_eq!(o.json()["roles"], json!([]));
+    let o = e.ok(&["node", "registrations"]).await;
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", o.stdout);
+    assert!(lines[0].starts_with("NAME"), "{}", o.stdout);
+    assert!(
+        lines[1].starts_with("n5 ")
+            && lines[1].contains("compute")
+            && lines[1].contains("rack=r12")
+    );
+    assert!(
+        lines[2].starts_with("n6 ") && lines[2].contains("none"),
+        "{}",
+        o.stdout
+    );
+    let o = e
+        .run(&["node", "register", "n7", "--roles", "controller"])
+        .await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("controller"), "{}", o.stderr);
+    let o = e.run(&["node", "register", "n1"]).await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("torngat node set-roles"), "{}", o.stderr);
+    e.ok(&["node", "unregister", "n6"]).await;
+    let o = e.ok(&["node", "registrations", "-o", "json"]).await;
+    assert_eq!(o.json().as_array().map(Vec::len), Some(1), "{}", o.stdout);
+
+    let o = e
+        .ok(&["node", "set-labels", "n1", "rack=r1", "zone=a"])
+        .await;
+    assert_eq!(
+        o.json()["metadata"]["labels"],
+        json!({"rack": "r1", "zone": "a"})
+    );
+    assert_eq!(o.json()["spec"]["roles"], json!(["compute"]));
+    let o = e.ok(&["node", "set-labels", "n1", "none"]).await;
+    assert!(o.json()["metadata"].get("labels").is_none(), "{}", o.stdout);
+    let o = e.run(&["node", "set-labels", "n1", "Bad=x"]).await;
+    assert_ne!(o.code, 0);
+    e.store.shutdown().await.unwrap();
+}
+
 /// #167: `new-nodes show` and `new-nodes set-roles` through the API; a member role is refused
 /// by it, and the setting is as it was.
 #[tokio::test(flavor = "multi_thread")]
