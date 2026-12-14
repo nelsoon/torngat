@@ -611,10 +611,10 @@ pub async fn update_node(
     State(st): State<AppState>,
     Path(node): Path<String>,
     Extension(by): Extension<ClientKey>,
-    b: Result<Json<Update<NodeSpec>>, JsonRejection>,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
-    let mut upd = body(b)?;
+    let mut upd = node_update(body(b)?)?;
     // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
     // strict reader): it is read here, once, and the spec checked and stored has no target.
     let mut clears = false;
@@ -773,6 +773,26 @@ pub async fn update_node(
     }
     with_server_status(&st, &mut node, &members, &mut None).await?;
     Ok(Json(node))
+}
+
+/// The body of a node update, read as every update's (strict reader) once the forms of
+/// `eligible` the stored spec never holds are taken out (owner's decision Q277 c):
+/// `"placement": "eligible"` and an empty `"role_placement"` read as the field left out.
+fn node_update(mut v: serde_json::Value) -> Result<Update<NodeSpec>, ApiError> {
+    if let Some(spec) = v.get_mut("spec").and_then(serde_json::Value::as_object_mut) {
+        if spec.get("placement").and_then(serde_json::Value::as_str) == Some("eligible") {
+            spec.remove("placement");
+        }
+        if spec
+            .get("role_placement")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+        {
+            spec.remove("role_placement");
+        }
+    }
+    serde_json::from_value(v)
+        .map_err(|e| ApiError::InvalidArgument(format!("invalid request body: {e}")))
 }
 
 /// The placement rules of a node update (#167 PR 5; owner's decisions Q257 a, Q264, the

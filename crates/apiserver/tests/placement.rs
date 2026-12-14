@@ -201,13 +201,65 @@ async fn placement_is_set_and_cleared_through_the_node_update() {
     let (n, _) = stored(&e).await;
     assert_eq!(n.spec.placement, Placement::Eligible);
     assert!(n.spec.role_placement.is_empty());
-    // As every field the server does not write back, `eligible` itself is refused by the strict
-    // reader: the way to reopen is to leave the field out.
+    // `eligible` itself is taken as the field left out (owner's decision Q277 c).
+    let v = ok(update(&e, true, |s| s["placement"] = json!("eligible")).await);
+    assert!(v["spec"].get("placement").is_none(), "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// Q277 c: `"placement": "eligible"` given with the etag reopens a closed node, as the field left
+/// out does; without the etag it is refused, as the field left out is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eligible_given_with_the_etag_reopens_a_node() {
+    let e = env().await;
+    node(&e, json!({"roles": ["compute"], "placement": "ineligible"})).await;
+    let open = |s: &mut Value| s["placement"] = json!("eligible");
     refused(
-        update(&e, true, |s| s["placement"] = json!("eligible")).await,
-        "INVALID_ARGUMENT",
-        "unknown field \"placement\"",
+        update(&e, false, open).await,
+        "FAILED_PRECONDITION",
+        "send the spec back as read, or send the etag",
     );
+    assert_eq!(stored(&e).await.0.spec.placement, Placement::Ineligible);
+    let v = ok(update(&e, true, open).await);
+    assert!(v["spec"].get("placement").is_none(), "{v}");
+    assert_eq!(stored(&e).await.0.spec.placement, Placement::Eligible);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Q277 c: an empty `"role_placement"` given with the etag clears the entry of `compute`, as the
+/// field left out does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_role_placement_clears_computes_entry() {
+    let e = env().await;
+    let closed = json!({"roles": ["compute"], "role_placement": {"compute": "ineligible"}});
+    node(&e, closed).await;
+    let v = ok(update(&e, true, |s| s["role_placement"] = json!({})).await);
+    assert!(v["spec"].get("role_placement").is_none(), "{v}");
+    let (n, _) = stored(&e).await;
+    assert!(n.spec.role_placement.is_empty(), "{:?}", n.spec);
+    assert!(n.spec.takes_instances());
+    e.store.shutdown().await.unwrap();
+}
+
+/// Q277 c: `"placement": "eligible"` and an empty `"role_placement"` on an open node change
+/// nothing, with no etag: nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eligible_on_an_open_node_changes_nothing() {
+    let e = env().await;
+    node(&e, json!({"roles": ["compute"]})).await;
+    let (_, before) = stored(&e).await;
+    let body = json!({"spec": {"roles": ["compute"], "placement": "eligible", "role_placement": {}}});
+    let v = ok(call(&e.app, "PATCH", N1, Some(body)).await);
+    assert!(v["spec"].get("placement").is_none(), "{v}");
+    assert!(v["spec"].get("role_placement").is_none(), "{v}");
+    let (n, after) = stored(&e).await;
+    assert_eq!(after, before);
+    assert_eq!(n.spec.placement, Placement::Eligible);
+    assert!(n.spec.role_placement.is_empty());
+    // Any other word is still read strictly.
+    let draining = json!({"spec": {"roles": ["compute"], "placement": "draining"}});
+    let (s, v) = call(&e.app, "PATCH", N1, Some(draining)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     e.store.shutdown().await.unwrap();
 }
 
