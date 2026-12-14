@@ -163,10 +163,7 @@ async fn the_roles_view_is_server_set() {
     let fake = json!({"roles": [{"role": "gateway"}], "compute_since": "2000-01-01T00:00:00Z"});
     let body = json!({"etag": cur["metadata"]["etag"], "spec": cur["spec"], "status": fake});
     let (s, v) = call(&e.app, "PATCH", N1, Some(body)).await;
-    assert!(
-        s == StatusCode::OK || s == StatusCode::BAD_REQUEST,
-        "{s} {v}"
-    );
+    assert_eq!(s, StatusCode::OK, "{v}");
     let (_, v) = call(&e.app, "GET", N1, None).await;
     assert_eq!(compute(&v), ready, "{v}");
     assert_eq!(entry(&v, "gateway"), Value::Null, "{v}");

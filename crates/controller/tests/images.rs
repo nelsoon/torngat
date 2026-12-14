@@ -586,14 +586,15 @@ async fn the_agent_imports_images() {
     tool.files.lock().unwrap().insert(url.into(), disk.clone());
     // An agent that keeps its roles, as `torngatd` runs it: it reports `compute` `active`, so
     // that the instance below is placed on its node (#167 PR 6).
-    tokio::spawn(torngat_agent::run_with(
-        common::keeping(&e, node_cfg(&e, "n1", "active").await, "n1"),
+    let cfg = common::keeping(&e, node_cfg(&e, "n1", "active").await, "n1");
+    tokio::spawn(torngat_agent::run_kept(
+        torngat_agent::Kept::with_host_root(common::host_root(&cfg)),
+        cfg,
         runtime.clone(),
         FileDriver::new(root.path(), 8 * GIB, false),
         crypt.clone(),
         tool,
         torngat_agent::net::Off,
-        None,
     ));
     let o = object(
         "data",

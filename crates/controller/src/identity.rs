@@ -459,7 +459,8 @@ mod tests {
         ] {
             assert_eq!(in_service(phase), served, "{phase:?}");
         }
-        // Every phase there is: a phase added later must be added above.
+        // The `match` in `in_service` names every phase, so a phase added later does not compile
+        // until it is decided there. The phases gone are not read at all:
         for word in ["maintenance", "draining", "failed"] {
             let phase = serde_json::from_value::<torngat_api::node::NodePhase>(word.into());
             assert!(phase.is_err(), "{word}");

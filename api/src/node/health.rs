@@ -370,12 +370,13 @@ impl Node {
     }
 
     /// The effective placement of `role` (spec 5.1), computed at each placement and at each read,
-    /// never written: what an administrator set ([`super::NodeSpec::placement_of`], rows 1 and 2),
+    /// never written: what an administrator set ([`super::NodeSpec::configured_placement`], rows 1 and 2),
     /// then `ineligible` from the role's health unless it is `ready` (row 3, the derived
     /// placement). Only `compute` takes a placement in this release.
     pub fn placement_of(&self, role: Role) -> EffectivePlacement {
-        let set = self.spec.placement_of(role);
-        if !set.state.is_eligible() {
+        let set = self.spec.configured_placement(role);
+        // Only `compute` takes work by its health: another role's is what was set.
+        if role != Role::Compute || !set.state.is_eligible() {
             return set;
         }
         derived(set, self.health_of(role).as_ref())
@@ -416,7 +417,7 @@ pub fn roles_view(node: &Node) -> Vec<RoleStatus> {
                 role,
                 placement: (role == Role::Compute).then(|| {
                     // The health above, not computed a second time.
-                    let effective = derived(node.spec.placement_of(role), health.as_ref());
+                    let effective = derived(node.spec.configured_placement(role), health.as_ref());
                     let reason = match effective.from {
                         Some(PlacementFrom::Health) => Some(
                             health

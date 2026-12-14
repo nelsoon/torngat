@@ -336,6 +336,45 @@ pub fn keeping(e: &Env, cfg: torngat_agent::AgentConfig, name: &str) -> torngat_
     }
 }
 
+/// The host root of the agent of `cfg` under test: `host` in the directory it keeps its roles in
+/// ([`keeping`]), holding an empty `dev/kvm`, so that the agent finds hardware acceleration
+/// whether or not the machine running the test has it (#167 PR 6); nothing else of a host is
+/// there (not a host image). `/` for an agent that keeps no roles: it reports no compute side.
+#[allow(dead_code)]
+pub fn host_root(cfg: &torngat_agent::AgentConfig) -> std::path::PathBuf {
+    let Some(f) = &cfg.follow else {
+        return "/".into();
+    };
+    let root = f.dir.join("host");
+    std::fs::create_dir_all(root.join("dev")).unwrap();
+    std::fs::write(root.join("dev/kvm"), b"").unwrap();
+    root
+}
+
+/// The agent of `cfg`, as `torngat_agent::run` runs it, on its [`host_root`].
+#[allow(dead_code)]
+pub async fn run_on<
+    R: torngat_agent::Runtime,
+    D: torngat_agent::storage::Drivers,
+    C: torngat_agent::storage::Crypt,
+>(
+    cfg: torngat_agent::AgentConfig,
+    runtime: R,
+    drivers: D,
+    crypt: C,
+) -> torngat_agent::Stopped {
+    torngat_agent::run_kept(
+        torngat_agent::Kept::with_host_root(host_root(&cfg)),
+        cfg,
+        runtime,
+        drivers,
+        crypt,
+        torngat_agent::import::QemuImg::default(),
+        torngat_agent::net::Off,
+    )
+    .await
+}
+
 /// An enrolled node in `phase`: its credentials.
 pub async fn node_cfg(e: &Env, name: &str, phase: &str) -> torngat_agent::AgentConfig {
     let issued = e.ca.issue_node(&n(name)).unwrap();

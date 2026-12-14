@@ -289,6 +289,71 @@ async fn states() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #167 PR 6 (spec 8, owner's decision Q266 a): nothing serves a `joining` node, whatever else
+/// its record says: no volume key, no host target, no new instance. The same node `active`, with
+/// the same roles, report and room, is served each (the control), and `joining` again it is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_serves_a_joining_node() {
+    use torngat_proto::v1::{HeartbeatRequest, HostTargetRequest};
+    // States are set by hand: no background passes.
+    let e = env_with(Vec::new(), false, false).await;
+    let mut n1 = node(&e, "n1", "active").await;
+    let p = pool(&e, "n1-data", "n1").await;
+    let v = volume(&e, &scope(), "a", &p).await;
+    let record = |phase: &str| {
+        json!({
+            "metadata": {"name": "n1", "scope": Scope::Platform, "uid": Uuid::now_v7(),
+                         "generation": 1},
+            "spec": {"roles": ["compute"]},
+            "status": {"phase": phase, "compute": {"state": "active", "instances": 0},
+                "inventory": {"arch": "x86_64",
+                    "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 34}]}},
+        })
+    };
+    let instance = |name: &str| {
+        object(
+            name,
+            &scope(),
+            json!({"vcpus": 1, "memory_mib": 256}),
+            json!({"phase": "pending"}),
+        )
+    };
+    // The instance made while `joining` waits, and is placed once the node is `active` again.
+    for (i, (phase, ok, placed)) in [
+        ("active", true, 1),
+        ("joining", false, 0),
+        ("active", true, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put(&e.store, keys::node(&n("n1")).unwrap(), &record(phase)).await;
+        if ok {
+            // Live, as a node in service is.
+            n1.heartbeat(HeartbeatRequest::default()).await.unwrap();
+        }
+        assert_eq!(key(&mut n1, &v).await.is_ok(), ok, "{phase}");
+        let target = n1.get_host_target(HostTargetRequest {}).await;
+        assert_eq!(
+            target.err().map(|s| s.code()) != Some(Code::FailedPrecondition),
+            ok,
+            "{phase}"
+        );
+        let name = format!("vm-{i}");
+        put(
+            &e.store,
+            keys::instance(&scope(), &n(&name)).unwrap(),
+            &instance(&name),
+        )
+        .await;
+        let got = torngat_controller::schedule_once(&e.ctl, None)
+            .await
+            .unwrap();
+        assert_eq!(got, placed, "{phase}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 async fn record(e: &Env, v: &Volume) -> VolumeKeyRecord {
     let at = keys::volume_key(v.metadata.uid).unwrap();
     serde_json::from_slice(&e.store.get(&at).await.unwrap().unwrap().value).unwrap()
@@ -1656,7 +1721,7 @@ async fn instances_get_their_disks() {
     std::fs::create_dir(root.path().join("data")).unwrap();
     let crypt = FakeCrypt::default();
     let runtime = torngat_agent::FakeRuntime::default();
-    tokio::spawn(torngat_agent::run(
+    tokio::spawn(common::run_on(
         common::keeping(&e, node_cfg(&e, "n1", "active").await, "n1"),
         runtime.clone(),
         FileDriver::new(root.path(), 8 * GIB, false),

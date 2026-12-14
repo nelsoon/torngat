@@ -1989,7 +1989,9 @@ mod tests {
                     "phase": "active",
                     "agent_version": "2026.12.0",
                     "membership": {},
-                    "membership_time": "2026-12-11T10:00:00Z"
+                    "membership_time": "2026-12-11T10:00:00Z",
+                    "compute": {"state": "active", "instances": 0},
+                    "compute_since": "2026-12-11T10:00:00Z"
                 },
             });
             (
@@ -2037,6 +2039,9 @@ mod tests {
         let n6: torngat_api::node::Node = serde_json::from_slice(&got("n6").await).unwrap();
         assert_eq!(n6.status.membership, None);
         assert_eq!(n6.status.membership_time, None);
+        // The compute report and when it last changed go too (#167 PR 6).
+        assert_eq!(n6.status.compute, None);
+        assert_eq!(n6.status.compute_since, None);
         assert_eq!(n6.status.agent_version.as_deref(), Some("2026.12.0"));
         assert_eq!(
             n6.spec.roles,

@@ -212,7 +212,8 @@ torngat new-nodes set-roles none            # back to no role
   [removed](#remove-a-node) and joins again is a new node and receives them again.
 - **Only `compute`, `storage` and `gateway`.** `controller` and `standby-controller` are refused: give them to a node
   once it is `active`, with `torngat node set-roles`. `storage` and `gateway` have no effect today.
-- **A node that receives `compute` this way** takes instances as soon as it is `active`, with no other step of yours.
+- **A node that receives `compute` this way** takes instances once its role is `ready`, a few seconds after the node
+  reports it `active` (see [what a node's states mean](#what-a-nodes-states-mean)), with no other step of yours.
   So while the setting holds `compute`, **a join token is worth that role**: the machine that joins with it runs
   tenants' instances and receives the keys of their volumes. Make tokens [for one node](#add-a-node) (`node`), short
   lived, and for its TPM where you can.
@@ -532,6 +533,7 @@ status:
 | `removal` | the number of the removal of `compute` in the roles it keeps |
 | `swept` | that removal is forced, and the node found no process left in `torngat-vms.slice` after stopping it |
 | `unfinished` | `units`: processes are left in the slice, or it cannot read them (tried again); `state`: it cannot tell how many instances it keeps; `tables`: the instance network's tables cannot be emptied (tried again). A later release may add others |
+| `error` | why the node cannot run instances although its roles hold `compute`: `no_acceleration`, the machine has no hardware acceleration (`/dev/kvm`). The role shows `error` and takes no instance until it is gone. A later release may add others |
 
 A node of an earlier release sends no `status.compute`. After a [restore](backup.md) or a recovery of the store,
 every node's report is dropped until the node reports again.

@@ -566,27 +566,44 @@ async fn operations_complete_without_a_node_or_after_delete() {
 }
 
 /// An agent for `cfg` on `runtime`, with no storage, started again when the roles it keeps change
-/// (`Stopped::Roles`), as `torngatd` does: a node given `compute` takes it up that way.
+/// (`Stopped::Roles`), as `torngatd` does: a node given `compute` takes it up that way. At most
+/// [`RESTARTS`] times, so that a test whose agent keeps stopping fails on that and does not spin.
+/// Its host root is a directory of its own with an empty `dev/kvm`, so that it finds hardware
+/// acceleration whether or not the machine running the test has it (#167 PR 6); `/` for an agent
+/// that keeps no roles, which reports no compute side.
 fn agent(
     cfg: AgentConfig,
     runtime: &FakeRuntime,
 ) -> tokio::task::JoinHandle<torngat_agent::Stopped> {
     let runtime = runtime.clone();
+    let root = cfg.follow.as_ref().map_or("/".into(), |f| {
+        let root = f.dir.join("host");
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        std::fs::write(root.join("dev/kvm"), b"").unwrap();
+        root
+    });
     tokio::spawn(async move {
-        loop {
-            let stopped = torngat_agent::run(
+        for _ in 0..RESTARTS {
+            let stopped = torngat_agent::run_kept(
+                torngat_agent::Kept::with_host_root(root.clone()),
                 cfg.clone(),
                 runtime.clone(),
                 torngat_agent::storage::NoDriver,
                 torngat_agent::storage::FakeCrypt::default(),
+                torngat_agent::import::QemuImg::default(),
+                torngat_agent::net::Off,
             )
             .await;
             if stopped != torngat_agent::Stopped::Roles {
                 return stopped;
             }
         }
+        panic!("the agent stopped for new roles {RESTARTS} times");
     })
 }
+
+/// How many times [`agent`] starts an agent again for new roles: a test needs one or two.
+const RESTARTS: usize = 8;
 
 /// The delete of a running instance through the API and the real agent. While its node does not
 /// answer, the instance stays `deleting`, runs on, and its operation waits for its node;

@@ -170,7 +170,7 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   update never reopens a node); `maintenance` is in the format and refused. An entry exists only for a role the node
   holds: refused otherwise, and dropped by the API server in the write that takes the role away (RR-6's one
   transaction, the one that opens its removal), so a role given back starts `eligible`. The effective placement of a
-  role is the stricter of the node's and the role's (`NodeSpec::placement_of` in `api/src/node.rs`), then
+  role is the stricter of the node's and the role's (`NodeSpec::configured_placement` in `api/src/node.rs`), then
   `ineligible` unless the role's health is `ready` (the derived placement, `Node::placement_of`); it is computed at
   each placement and at each read and never written. The scheduler places a new instance only on a node whose
   effective `compute` is `eligible` (`Node::takes_instances`, from the node record alone), and a new image import
