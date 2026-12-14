@@ -195,21 +195,9 @@ impl NewNodes {
     /// The only format version.
     pub const VERSION: u32 = 1;
 
-    /// The setting `roles`, in this version. An allow-list (owner's decision Q251 a): `compute`,
-    /// `storage` and `gateway`; a role that makes a member of the store is refused, and a role
-    /// added later must be placed on one side or the other here (no wildcard).
+    /// The setting `roles`, in this version: those [`new_node_roles`] allows.
     pub fn new(roles: BTreeSet<Role>) -> Result<Self, String> {
-        for r in &roles {
-            match r {
-                Role::Compute | Role::Storage | Role::Gateway => {}
-                Role::Controller | Role::StandbyController => {
-                    return Err(format!(
-                        "{} cannot be given to new nodes: give it to a node once it is active",
-                        r.name()
-                    ));
-                }
-            }
-        }
+        new_node_roles(&roles)?;
         Ok(Self {
             version: Self::VERSION,
             roles,
@@ -242,6 +230,25 @@ impl NewNodes {
         }
         Self::new(roles)
     }
+}
+
+/// The roles a node may receive before it is active, by the automatic setup ([`NewNodes`]) or by
+/// its registration in advance ([`crate::registration::NodeRegistration`]). An allow-list (owner's
+/// decision Q251 a): `compute`, `storage` and `gateway`; a role that makes a member of the store is
+/// refused, and a role added later must be placed on one side or the other here (no wildcard).
+pub fn new_node_roles(roles: &BTreeSet<Role>) -> Result<(), String> {
+    for r in roles {
+        match r {
+            Role::Compute | Role::Storage | Role::Gateway => {}
+            Role::Controller | Role::StandbyController => {
+                return Err(format!(
+                    "{} cannot be given to new nodes: give it to a node once it is active",
+                    r.name()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Body of `GET` and `PUT /v1/platform/settings/newnodes` (#167): the roles a new node receives
