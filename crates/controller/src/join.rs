@@ -283,7 +283,7 @@ impl JoinService {
         }
         Registration::read(&self.store, node)
             .await?
-            .admits(node, &rec.id, rec.node.is_some())?;
+            .admits(node, &rec.id, bound(&rec, node))?;
         Ok((tkey, tv.revision, rec))
     }
 
@@ -422,6 +422,12 @@ impl Registration {
     }
 }
 
+/// Whether the token `rec` is bound to the name `node` (Q253 b). Its own check already refuses
+/// another name ([`JoinTokenRecord::admits`]); this asks for the name itself, not only for one.
+fn bound(rec: &JoinTokenRecord, node: &Name) -> bool {
+    rec.node.as_ref() == Some(node)
+}
+
 /// What a join gave its node: the roles, and whether they came from its registration in advance
 /// (otherwise from the automatic setup, or none).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,7 +464,8 @@ impl std::fmt::Display for Given {
 /// it hold at the write), and the setting and the registration are as they were read. A join that
 /// lost its name in between leaves its token as it was. A setting or a registration changed in
 /// between is read again and the write tried again, at most [`READING_TRIES`] times in all, and
-/// read once more after the last: a registration made in between refuses a token that is not
+/// for a token not bound to the name the registration alone is read once more after the last: a
+/// registration made in between refuses a token that is not
 /// `bound` to the name (Q253 b) however often it changed. How each failure is answered:
 /// [`write_failed`]. Returns what the node was given.
 pub(crate) async fn enroll_in_one_write(
@@ -486,16 +493,11 @@ async fn enroll_with(
     mut between: impl AsyncFnMut(),
 ) -> Result<Given, Status> {
     let mut tries = 0;
-    // The last write's failure, once it failed on the readings [`READING_TRIES`] times.
-    let mut gave_up = None;
     loop {
         tries += 1;
         let setup = Setup::read(store).await?;
         let registration = Registration::read(store, node).await?;
         let registered = registration.admits(node, token_id, bound)?;
-        if let Some(e) = gave_up {
-            return Err(write_failed(token_id, node, e));
-        }
         between().await;
         let txn = enrollment(
             &tkey,
@@ -507,10 +509,16 @@ async fn enroll_with(
             registered,
         )?;
         match store.transact(txn).await {
+            Err(e) if only_readings_failed(&e) && tries < READING_TRIES => {}
             Err(e) if only_readings_failed(&e) => {
-                if tries >= READING_TRIES {
-                    gave_up = Some(e);
+                // Once more, the registration alone, for a token not bound to the name: one
+                // made in between refuses it rather than tell it to retry.
+                if !bound {
+                    Registration::read(store, node)
+                        .await?
+                        .admits(node, token_id, bound)?;
                 }
+                return Err(write_failed(token_id, node, e));
             }
             done => {
                 // Only a join that wrote this reading, or may have, and took its roles from the
@@ -769,7 +777,7 @@ impl Join for JoinService {
         }
         let issued = self.issue(&r.csr_der, &node).await?;
         let ident = issued.identity(KeyStorage::File).map_err(internal)?;
-        let token = (rec.id.as_str(), rec.node.is_some());
+        let token = (rec.id.as_str(), bound(&rec, &node));
         let given = enroll_in_one_write(&self.store, tkey, revision, token, &node, &ident).await?;
         tracing::info!(%node, token = %rec.id, ?peer, key = "file", roles = %given,
             "node enrolled");
@@ -933,7 +941,10 @@ impl Join for JoinService {
             &self.store,
             pending.token_key,
             pending.token_revision,
-            (&pending.token_rec.id, pending.token_rec.node.is_some()),
+            (
+                &pending.token_rec.id,
+                bound(&pending.token_rec, &pending.node),
+            ),
             &pending.node,
             &ident,
         )
@@ -1946,17 +1957,19 @@ mod tests {
     /// (`noderegistrations`) and its key function (`keys::node_registration`) appear in the
     /// workspace's Rust code only in these files, outside the integration tests: the controller's
     /// keys, the join, which reads and uses it up; the API's registrations, which write, list and
-    /// delete it for an administrator; the type in `api/`, which names it in its documentation.
-    /// Nothing a node sends (`Register`, its reports, its streams) reads or changes it. A source
+    /// delete it for an administrator; the type in `api/`, which names it in its documentation;
+    /// the restore (`crates/torngatd/src/backup.rs`), which leaves out the registration of the
+    /// name it enrolls. Nothing a node sends (`Register`, its reports, its streams) reads or changes it. A source
     /// check: a signal, not a proof (a key built from parts would pass it; a prefix reader such as
     /// the backup sees every key).
     #[test]
     fn a_registration_is_named_only_by_the_join_and_the_api() {
-        const ALLOWED: [&str; 4] = [
+        const ALLOWED: [&str; 5] = [
             "crates/controller/src/keys.rs",
             "crates/controller/src/join.rs",
             "crates/apiserver/src/registrations.rs",
             "api/src/registration.rs",
+            "crates/torngatd/src/backup.rs",
         ];
         let mut found = platform_files_naming("noderegistrations");
         found.extend(platform_files_naming("keys::node_registration"));

@@ -574,6 +574,11 @@ async fn nodes_are_registered_and_labelled_through_the_api() {
         .await;
     assert_ne!(o.code, 0);
     assert!(o.stderr.contains("controller"), "{}", o.stderr);
+    let o = e
+        .run(&["node", "register", "n8", "--label", "a=1", "--label", "a=2"])
+        .await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("given twice"), "{}", o.stderr);
     let o = e.run(&["node", "register", "n1"]).await;
     assert_ne!(o.code, 0);
     assert!(o.stderr.contains("torngat node set-roles"), "{}", o.stderr);

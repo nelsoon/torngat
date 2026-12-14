@@ -257,7 +257,8 @@ torngat node unregister n6                   # delete one
   registration has no role. A node [removed](#remove-a-node) and joined again under the same name is a new node:
   nothing of the registration remains.
 - **Only `compute`, `storage` and `gateway`**, as for new nodes; `controller` and `standby-controller` are refused.
-  Labels follow the rules of every object's labels: lowercase keys of letters, digits, `-`, `_` and `.`, at most 64.
+  Labels follow the rules of every object's labels: lowercase keys of letters, digits, `-`, `_` and `.`, at most 64 labels; keys at most 63 bytes, values 255.
+  `torngat node register` and `set-labels` refuse a key given twice.
 - **Not for a node that exists.** A name that has a node, or that is enrolled, is refused ("the node exists: use
   `torngat node set-roles`"); change its roles with `set-roles` and its labels with `set-labels`. A name already
   registered is refused too: there is no change of a registration, delete it and register again.

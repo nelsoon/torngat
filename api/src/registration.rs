@@ -157,9 +157,9 @@ impl CreateNodeRegistrationRequest {
     }
 }
 
-/// A registration as `GET /v1/platform/nodeRegistrations[/{name}]` shows it.
+/// A registration as `GET /v1/platform/nodeRegistrations[/{name}]` shows it. A reader of an
+/// answer takes a field it does not know (a later release's, #415), as for every other answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodeRegistrationInfo {
     /// The node's future name; the resource is `platform/nodeRegistrations/{name}`.
     pub name: Name,
@@ -328,6 +328,11 @@ mod tests {
         assert_eq!(serde_json::to_string(&info).unwrap(), json);
         assert_eq!(
             serde_json::from_str::<NodeRegistrationInfo>(json).unwrap(),
+            info
+        );
+        let later = r#"{"name":"n5","roles":["compute"],"labels":{"rack":"r12"},"create_time":"2026-12-14T10:00:00Z","serial":"S1"}"#;
+        assert_eq!(
+            serde_json::from_str::<NodeRegistrationInfo>(later).unwrap(),
             info
         );
     }
