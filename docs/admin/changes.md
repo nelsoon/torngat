@@ -40,6 +40,22 @@ node; without them no update can be made.
 - Going back to the previous version: the setting stays in the cluster and is ignored, and new nodes join with no
   role again.
 
+## Nodes registered in advance, node labels
+
+- `torngat node register <node> [--roles compute] [--label key=value ...]` registers a node before it joins: its
+  join gives it those roles and labels and uses the registration up. `torngat node registrations` lists them,
+  `torngat node unregister` deletes one. See [Register a node in advance](nodes.md#register-a-node-in-advance).
+- **A registered name joins only with a join token made for that name** (`node` set): any other token is refused
+  as an invalid one and kept.
+- A node's labels can now be set: `torngat node set-labels`, or `labels` in `PATCH /v1/platform/nodes/{node}`, which
+  refused them before. Nothing decides from them yet.
+- While you update the controllers, a join served by a controller of the previous version ignores registrations:
+  the node joins with the roles for new nodes and no label, its registration stays beside it (delete it), and a token
+  not bound to the name joins it. The rule of the token bound to the name holds only once every controller runs this
+  release. Update every controller before you register nodes.
+- Going back to the previous version: registrations stay in the cluster and are ignored, and a token not bound to a
+  registered name joins it again; labels set on nodes stay.
+
 ## A join makes the node's record (breaking)
 
 - A node is listed in `torngat node list` as soon as `torngatd join` is done, with no role and in phase `joining`,

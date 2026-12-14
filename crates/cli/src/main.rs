@@ -361,6 +361,36 @@ enum NodeCmd {
         #[arg(value_parser = parse_name)]
         node: Name,
     },
+    /// Register a node before it joins, with the roles and labels it receives at its join (used up
+    /// by that join). The automatic setup does not decide its roles: without --roles it gets
+    /// none. Only a join token made for this name (`node` set) can join it. Refused for a node
+    /// that exists: use `set-roles` and `set-labels`
+    Register {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// Comma-separated among compute, storage and gateway, or `none` (the default)
+        #[arg(long, value_parser = parse_roles, default_value = "none")]
+        roles: Roles,
+        /// A label `key=value`; repeat for more
+        #[arg(long = "label", value_parser = parse_label)]
+        labels: Vec<(String, String)>,
+    },
+    /// List the nodes registered in advance that have not joined yet
+    Registrations,
+    /// Delete the registration of a node that has not joined yet
+    Unregister {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+    },
+    /// Replace the labels of a node: `key=value` ..., or `none` to remove them all. Nothing
+    /// decides from a node's labels in this release
+    SetLabels {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// `key=value` ..., or `none`
+        #[arg(required = true, num_args = 1..)]
+        labels: Vec<String>,
+    },
     /// Set the host OS image version a node is meant to run (`year.release.revision`), or `none`
     /// to clear it. The target is recorded and shown; it does not install anything: the node's
     /// `torngatd host-update stage` writes an image only when it is exactly this version
@@ -507,6 +537,39 @@ async fn change_signer(c: &Client, a: &SignerArgs, add: bool) -> Result<(), Stri
 /// The roles of `node set-roles`, checked against the names the API knows.
 #[derive(Clone, Debug)]
 struct Roles(Vec<torngat_api::node::Role>);
+
+/// `key=value`, a label (checked by the API, as every object's).
+fn parse_label(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.is_empty() => Ok((k.to_owned(), v.to_owned())),
+        _ => Err("a label is key=value".into()),
+    }
+}
+
+/// The labels of `set-labels`: `key=value` ..., or the one word `none` for no label.
+fn labels_arg(args: &[String]) -> Result<std::collections::BTreeMap<String, String>, String> {
+    if args == ["none"] {
+        return Ok(Default::default());
+    }
+    let labels: Vec<_> = args
+        .iter()
+        .map(|a| parse_label(a))
+        .collect::<Result<_, _>>()?;
+    label_map(&labels)
+}
+
+/// `labels` as one map; a key given twice is refused, rather than the last one taken.
+fn label_map(
+    labels: &[(String, String)],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for (k, v) in labels {
+        if map.insert(k.clone(), v.clone()).is_some() {
+            return Err("a label key is given twice".into());
+        }
+    }
+    Ok(map)
+}
 
 fn parse_roles(s: &str) -> Result<Roles, String> {
     if s == "none" {
@@ -1005,6 +1068,12 @@ struct Kind {
     columns: &'static Columns,
 }
 
+const NODE_REGISTRATION: Kind = Kind {
+    collection: "nodeRegistrations",
+    id_param: "node_registration_id",
+    project: false,
+    columns: &output::NODE_REGISTRATIONS,
+};
 const NODE: Kind = Kind {
     collection: "nodes",
     id_param: "node_id",
@@ -1306,6 +1375,36 @@ async fn patch_spec_answer(
             Ok(out) => {
                 answer(&out);
                 return Ok(out);
+            }
+            Err(e) if e.status == 409 => last = Some(e),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last.map_or_else(|| "no tries".to_string(), String::from))
+}
+
+/// Replaces the labels of the object at `path`, with the etag read; read again if someone else
+/// changed it meanwhile (`409`).
+async fn set_labels(
+    c: &Client,
+    path: &str,
+    labels: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut last: Option<ApiError> = None;
+    for _ in 0..RMW_TRIES {
+        let obj = parse(&c.request("GET", path, None).await?)?;
+        let etag = obj
+            .pointer("/metadata/etag")
+            .and_then(Value::as_str)
+            .ok_or("the object has no etag")?;
+        let body = json!({"etag": etag, "labels": labels});
+        match c
+            .request("PATCH", path, Some(body.to_string().into_bytes()))
+            .await
+        {
+            Ok(out) => {
+                answer(&out);
+                return Ok(());
             }
             Err(e) if e.status == 409 => last = Some(e),
             Err(e) => return Err(e.into()),
@@ -1705,6 +1804,27 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 eprintln!("{note}");
             }
             Ok(())
+        }
+        Command::Node(NodeCmd::Register {
+            name,
+            roles,
+            labels,
+        }) => {
+            let roles: std::collections::BTreeSet<_> = roles.0.iter().collect();
+            let body = json!({"roles": roles, "labels": label_map(labels)?});
+            create(c, &NODE_REGISTRATION, cli, name, body).await
+        }
+        Command::Node(NodeCmd::Registrations) => {
+            crud(c, &NODE_REGISTRATION, cli, &Crud::List).await
+        }
+        Command::Node(NodeCmd::Unregister { name }) => {
+            let path = NODE_REGISTRATION.item_path(None, name)?;
+            answer(&c.request("DELETE", &path, None).await?);
+            Ok(())
+        }
+        Command::Node(NodeCmd::SetLabels { name, labels }) => {
+            let labels = labels_arg(labels)?;
+            set_labels(c, &NODE.item_path(None, name)?, &labels).await
         }
         Command::Node(NodeCmd::SetHostVersion { name, version }) => {
             let path = NODE.item_path(project, name)?;
@@ -3421,6 +3541,77 @@ mod tests {
             &["new-nodes", "set-roles"],
             &["new-nodes", "set-roles", "worker"],
             &["new-nodes", "show", "now"],
+        ] {
+            let mut v = vec!["torngat"];
+            v.extend_from_slice(bad);
+            assert!(Cli::try_parse_from(v).is_err(), "{bad:?}");
+        }
+    }
+
+    /// #74, #167: `node register <name> [--roles] [--label k=v ...]`, `node registrations`,
+    /// `node unregister <name>`, `node set-labels <name> k=v ...|none`. A member role is refused by
+    /// the API, a bad label key too; here a label without `=` and an unknown role name.
+    #[test]
+    fn node_registration_commands() {
+        use torngat_api::node::Role;
+        match parsed(&[
+            "node", "register", "n5", "--roles", "compute", "--label", "rack=r12", "--label",
+            "zone=",
+        ]) {
+            Command::Node(NodeCmd::Register {
+                name,
+                roles,
+                labels,
+            }) => {
+                assert_eq!(name.as_str(), "n5");
+                assert_eq!(roles.0, vec![Role::Compute]);
+                assert_eq!(
+                    labels,
+                    [
+                        ("rack".into(), "r12".into()),
+                        ("zone".into(), String::new())
+                    ]
+                );
+            }
+            c => panic!("{c:?}"),
+        }
+        match parsed(&["node", "register", "n5"]) {
+            Command::Node(NodeCmd::Register { roles, labels, .. }) => {
+                assert!(roles.0.is_empty() && labels.is_empty());
+            }
+            c => panic!("{c:?}"),
+        }
+        assert!(matches!(
+            parsed(&["node", "registrations"]),
+            Command::Node(NodeCmd::Registrations)
+        ));
+        assert!(matches!(
+            parsed(&["node", "unregister", "n5"]),
+            Command::Node(NodeCmd::Unregister { .. })
+        ));
+        match parsed(&["node", "set-labels", "n5", "rack=r1", "zone=a"]) {
+            Command::Node(NodeCmd::SetLabels { labels, .. }) => {
+                let want = [("rack".into(), "r1".into()), ("zone".into(), "a".into())];
+                assert_eq!(labels_arg(&labels), Ok(want.into()));
+            }
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(labels_arg(&["none".into()]), Ok(Default::default()));
+        assert!(labels_arg(&["none".into(), "a=b".into()]).is_err());
+        assert!(labels_arg(&["rack".into()]).is_err());
+        assert!(labels_arg(&["=v".into()]).is_err());
+        assert!(labels_arg(&["a=1".into(), "a=2".into()]).is_err());
+        let twice = [
+            ("a".to_owned(), "1".to_owned()),
+            ("a".to_owned(), "1".to_owned()),
+        ];
+        assert_eq!(label_map(&twice), Err("a label key is given twice".into()));
+        for bad in [
+            &["node", "register"][..],
+            &["node", "register", "n5", "--roles", "worker"],
+            &["node", "register", "n5", "--label", "rack"],
+            &["node", "unregister"],
+            &["node", "set-labels", "n5"],
         ] {
             let mut v = vec!["torngat"];
             v.extend_from_slice(bad);

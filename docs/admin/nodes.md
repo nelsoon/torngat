@@ -26,7 +26,8 @@ torngatd join --name n2 --controller <controller> --token-file <file>
 systemctl start torngatd
 ```
 
-Once `torngatd join` is done the node is listed, in phase `joining`, with no role or with the roles you set for new
+Once `torngatd join` is done the node is listed, in phase `joining`, with no role, with the roles and labels you
+registered for it ([Register a node in advance](#register-a-node-in-advance)) or with the roles you set for new
 nodes ([Give roles to new nodes automatically](#give-roles-to-new-nodes-automatically)); it becomes `active` when
 `torngatd` first connects to the controller ([Roles](#roles)). A node that never connects stays `joining` until you
 [remove it](#remove-a-node).
@@ -66,6 +67,8 @@ The answer's `token` is what the node needs: write it to a file only root can re
 | List nodes | `GET /v1/platform/nodes` |
 | Set a node's roles or target host version | `PATCH /v1/platform/nodes/{node}` ([Roles](#roles), [Target host version](#target-host-version)) |
 | Roles new nodes receive | `GET`, `PUT /v1/platform/settings/newnodes` ([Give roles to new nodes automatically](#give-roles-to-new-nodes-automatically)) |
+| Register a node in advance, list, delete | `POST /v1/platform/nodeRegistrations?node_registration_id={node}`, `GET /v1/platform/nodeRegistrations[/{node}]`, `DELETE /v1/platform/nodeRegistrations/{node}` ([Register a node in advance](#register-a-node-in-advance)) |
+| Set a node's labels | `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "labels": {...}}` ([Labels](#labels)) |
 | List, revoke tokens | `GET /v1/platform/joinTokens`, `DELETE /v1/platform/joinTokens/{id}` |
 | Renewal token for a node whose certificate expired | `POST /v1/platform/nodes/{node}:renewalToken` ([below](#a-node-whose-certificate-has-expired)) |
 | Allow nodes without a TPM | `PUT /v1/platform/settings/tpm` with `{"required": false}` (weaker) |
@@ -159,7 +162,8 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 | `controller` | on the first controller, set by `torngatd init`: it changes nothing there. On another node, the node becomes a controller: it receives a copy of the store and the keys a leader needs, then votes ([More controllers](#more-controllers)) |
 | `storage`, `gateway` | names with no effect today |
 
-**A node that joins has no role**, unless you set roles for new nodes ([below](#give-roles-to-new-nodes-automatically)).
+**A node that joins has no role**, unless you registered it in advance
+([below](#register-a-node-in-advance)) or set roles for new nodes ([below](#give-roles-to-new-nodes-automatically)).
 It shows in `torngat node list` as soon as its join is done, in phase `joining`,
 and becomes `active` when it first connects. Nothing is placed on a `joining` node, and it is not counted as
 connected, even if you give it roles already. You can give it `compute`, `storage` or `gateway` then; `controller`
@@ -181,7 +185,7 @@ torngat node set-roles n2 none                 # no role
 that leaves `host_version` out (it does not clear it): send the version back with the roles, which is what `set-roles`
 does. An unknown role name is refused, and the other
 fields of the node's spec (`profile`, `unschedulable`) cannot be changed with this call; the only other one it takes is
-the [target host version](#target-host-version).
+the [target host version](#target-host-version). The same call takes the node's [labels](#labels).
 
 Removing a role means the node stops doing that role's work. Taking `compute` away is never refused for the
 instances on the node: it opens a [removal of compute](#take-compute-away-from-a-node), which stops none of them.
@@ -212,14 +216,17 @@ torngat new-nodes set-roles none            # back to no role
   So while the setting holds `compute`, **a join token is worth that role**: the machine that joins with it runs
   tenants' instances and receives the keys of their volumes. Make tokens [for one node](#add-a-node) (`node`), short
   lived, and for its TPM where you can.
-- **A machine that must not get these roles** (a future controller, for example): preferably, run
+- **A machine that must not get these roles** (a future controller, for example): best, [register it in
+  advance](#register-a-node-in-advance) with no role (`torngat node register <node>`): its registration decides,
+  not this setting. Or run
   `torngat new-nodes set-roles none` before its `torngatd join`, and set the roles back once it has joined. The
   setting is for the whole cluster: any other node that joins meanwhile also gets no role. Otherwise, run
   `torngat node set-roles <node> none` after `torngatd join` and **before** you start `torngatd` on it: nothing is
   placed on a `joining` node, and taking `compute` away then removes it at once. Once `torngatd` has connected, the
   node is `active`, and taking `compute` away opens a [removal of compute](#take-compute-away-from-a-node).
 - If the setting changes while a node joins, the join uses the new value. If it keeps changing, the join is refused
-  with "the setting for new nodes changed during the join: retry" and its token is kept: run `torngatd join` again.
+  with "the setting for new nodes or the registration of this node changed during the join: retry" and its token is
+  kept: run `torngatd join` again.
 - The controller logs each join with the roles the node received (`roles=compute, from the automatic setup`, or
   `roles=none`). If the stored setting cannot be read (written by another release, for example), nodes join with no
   role and the controller logs an error; `torngat new-nodes show` then fails, and `torngat new-nodes set-roles`
@@ -228,6 +235,56 @@ torngat new-nodes set-roles none            # back to no role
 The API takes the same setting at `/v1/platform/settings/newnodes`: `{"roles": ["compute"]}`. Send back the `etag`
 that `GET` gave to make the change only if nobody changed it since (`409` otherwise). Only an administrator can read
 or change it.
+
+### Register a node in advance
+
+You can register a node before it joins, under the name it will join with, with the roles and labels it receives at
+its join:
+
+```sh
+torngat node register n5 --roles compute --label rack=r12 --label zone=a
+torngat node register n6                     # no role at all, whatever the roles for new nodes say
+torngat node registrations                   # the registrations not used yet
+torngat node unregister n6                   # delete one
+```
+
+- **Only a token made for that name joins it.** Make the token with `node` set to the name ([Add a node](#add-a-node));
+  a token without a name, or for another name, is refused as any bad token ("invalid join token") and kept. The
+  controller's log says why. A token can still be made for the node's TPM too (`ek_sha256`), as for any node.
+- **Used up by the join.** The node's record takes the registration's roles and labels in the same step as its join,
+  and the registration is deleted in that step: it is never left beside the node. The
+  [roles for new nodes](#give-roles-to-new-nodes-automatically) are not used for a registered node, also when the
+  registration has no role. A node [removed](#remove-a-node) and joined again under the same name is a new node:
+  nothing of the registration remains.
+- **Only `compute`, `storage` and `gateway`**, as for new nodes; `controller` and `standby-controller` are refused.
+  Labels follow the rules of every object's labels: lowercase keys of letters, digits, `-`, `_` and `.`, at most 64
+  labels; keys at most 63 bytes, values 255. `torngat node register` and `set-labels` refuse a key given twice.
+- **Not for a node that exists.** A name that has a node, or that is enrolled, is refused ("the node exists: use
+  `torngat node set-roles`"); change its roles with `set-roles` and its labels with `set-labels`. A name already
+  registered is refused too: there is no change of a registration, delete it and register again.
+- **It never expires.** It stays listed until the node joins or you delete it.
+- If the registration is deleted or made again while its node joins, the join uses what is there when it writes.
+  A registration that cannot be read (written by another release) refuses the join of its name: delete it and
+  register again. `torngat node registrations` leaves it out, and the controller logs it.
+- A TPM fingerprint, a serial number or a BMC address cannot be registered yet: the API refuses them ("not in this
+  release").
+
+The API takes a registration at `POST /v1/platform/nodeRegistrations?node_registration_id=n5` with
+`{"roles": ["compute"], "labels": {"rack": "r12"}}` (`roles` is required, `[]` for none) and shows it as
+`{"name": "n5", "roles": [...], "labels": {...}, "create_time": "..."}`. Only an administrator can read, make or delete
+them.
+
+### Labels
+
+A node's labels are yours to set, as on any object; nothing in the platform decides from them yet:
+
+```sh
+torngat node set-labels n2 rack=r12 zone=a   # replaces its labels
+torngat node set-labels n2 none              # removes them all
+```
+
+`set-labels` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "labels": {"rack": "r12"}}`. A node being
+removed takes no change. What a node reports never changes its labels.
 
 ### Take compute away from a node
 

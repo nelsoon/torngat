@@ -2228,16 +2228,19 @@ fn wait_applied_is_called_only_where_allowed() {
 /// write), the API's node handlers (`crates/apiserver/src/handlers.rs`, #240 RR-6: a change
 /// of `compute` with its removal record, and a node's deletion, in one write each), the leader's
 /// removal pass (`crates/controller/src/removals.rs`, #240 RR-6: a removal of `compute` opened
-/// on the condition that its node record is as read) and the node index's tests
+/// on the condition that its node record is as read), the API's node registrations
+/// (`crates/apiserver/src/registrations.rs`, #167: a registration made on the condition that the
+/// name has no identity, no node record and no registration) and the node index's tests
 /// (`crates/controller/src/node_index/tests.rs`: a transaction's changes reach a node whole). A
 /// change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 5] = [
+    const ALLOWED: [&str; 6] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
         "crates/controller/src/removals.rs",
+        "crates/apiserver/src/registrations.rs",
         "crates/controller/src/node_index/tests.rs",
     ];
     let found = files_using("transact");
@@ -2268,7 +2271,8 @@ fn transact_is_called_only_where_allowed() {
 /// pinned too: the store, its tests, the peer transport's append check and its tests, the join
 /// (`crates/controller/src/join.rs`, which makes the one it sends to `transact`), the API's
 /// node handlers (`crates/apiserver/src/handlers.rs`, #240 RR-6, likewise), the leader's removal
-/// pass (`crates/controller/src/removals.rs`, likewise) and the node index's tests
+/// pass (`crates/controller/src/removals.rs`, likewise), the API's node registrations
+/// (`crates/apiserver/src/registrations.rs`, #167, likewise) and the node index's tests
 /// (`crates/controller/src/node_index/tests.rs`). (A struct literal or
 /// a decoded entry is not caught by a name: those are for tests and the decoders.)
 #[test]
@@ -2281,6 +2285,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/controller/src/join.rs"
             || f == "crates/apiserver/src/handlers.rs"
             || f == "crates/controller/src/removals.rs"
+            || f == "crates/apiserver/src/registrations.rs"
             || f == "crates/controller/src/node_index/tests.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {

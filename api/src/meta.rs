@@ -99,24 +99,33 @@ pub enum MetaError {
 impl ObjectMeta {
     /// Validates user-controlled fields. `name` is already valid by construction.
     pub fn validate(&self) -> Result<(), MetaError> {
-        if self.labels.len() > MAX_LABELS {
-            return Err(MetaError::TooManyLabels);
-        }
-        for (k, v) in &self.labels {
-            let key_ok = !k.is_empty()
-                && k.len() <= MAX_LABEL_KEY_LEN
-                && k.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
-                });
-            if !key_ok {
-                return Err(MetaError::BadLabelKey(k.clone()));
-            }
-            if v.len() > MAX_LABEL_VALUE_LEN || v.chars().any(crate::is_hidden) {
-                return Err(MetaError::BadLabelValue(k.clone()));
-            }
-        }
-        Ok(())
+        validate_labels(&self.labels)
     }
+}
+
+/// Checks labels as every object's are checked ([`ObjectMeta::validate`]): at most
+/// [`MAX_LABELS`], each key lowercase letters, digits, `-`, `_` or `.` and at most
+/// [`MAX_LABEL_KEY_LEN`] bytes, each value at most [`MAX_LABEL_VALUE_LEN`] bytes without a hidden
+/// character. Also for labels that are not in an object's metadata yet (a node registered in
+/// advance, [`crate::registration`]).
+pub fn validate_labels(labels: &BTreeMap<String, String>) -> Result<(), MetaError> {
+    if labels.len() > MAX_LABELS {
+        return Err(MetaError::TooManyLabels);
+    }
+    for (k, v) in labels {
+        let key_ok = !k.is_empty()
+            && k.len() <= MAX_LABEL_KEY_LEN
+            && k.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+            });
+        if !key_ok {
+            return Err(MetaError::BadLabelKey(k.clone()));
+        }
+        if v.len() > MAX_LABEL_VALUE_LEN || v.chars().any(crate::is_hidden) {
+            return Err(MetaError::BadLabelValue(k.clone()));
+        }
+    }
+    Ok(())
 }
 
 /// A resource: metadata + desired state + observed state.
