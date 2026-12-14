@@ -26,6 +26,22 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A join makes the node's record (breaking)
+
+- A node is listed in `torngat node list` as soon as `torngatd join` is done, with no role and in phase `joining`,
+  before `torngatd` on it first connects to the controller. That first connection makes it `active`. Until then no
+  instance is placed on it, it gets no volume key and no target host version, and it is not counted as connected.
+- While it is `joining` you can give it `compute`, `storage` or `gateway`. `controller` and `standby-controller` are
+  refused ("is not active") until it is `active`: give them once it has connected. Taking `compute` away from a
+  `joining` node removes the role at once and opens no removal of compute, since nothing can have been placed there.
+- A node that joined under an earlier release and had not connected yet when you updated cannot connect any more:
+  the controller refuses it with "node is not enrolled" (its join recorded its identity but no record of the node).
+  The same holds for such a node in a backup of an earlier release that you restore. [Remove the
+  node](nodes.md#remove-a-node) (this removes a node that has only its identity), then join it again with a new join
+  token: on the machine, stop `torngatd`, remove `/var/lib/torngat/node.json` and the directory
+  `/var/lib/torngat/identity/`, then run `torngatd join` and start `torngatd`.
+- Going back to the previous version: a node still `joining` becomes `active` at its first connection, as before.
+
 ## Taking compute away opens a removal, which an administrator can force (breaking)
 
 - `torngat node set-roles` (`PATCH /v1/platform/nodes/{node}`) now takes `compute` away also while instances are

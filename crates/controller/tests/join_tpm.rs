@@ -412,7 +412,7 @@ async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
         torngat_agent::storage::FakeCrypt::default(),
     ));
     e.wait_active("c2").await;
-    // The role `controller` (again if the node's registration wrote its record meanwhile), and
+    // The role `controller` (again if the node's registration wrote its status meanwhile), and
     // its record as the API makes it (`adding`, id 2).
     let nk = torngat_controller::keys::node(&n("c2")).unwrap();
     common::change_instance(&e.store, &nk, |v| {
@@ -718,5 +718,43 @@ async fn a_tpm_join_spends_its_token_and_enrolls_the_node_in_one_write() {
     let put = group.iter().find(|ev| ev.key == ikey).unwrap();
     assert!(delete.value.is_none() && put.value.is_some(), "{group:?}");
     assert_eq!(delete.revision, put.revision, "one revision");
+    e.store.shutdown().await.unwrap();
+}
+
+/// #167 (owner's decision Q263 a), for `FinishTpmJoin`: its one write makes the node record too,
+/// with no role and `joining`, under the revision of the token's delete and the identity's put.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tpm_join_makes_the_node_record_in_its_one_write() {
+    use torngat_controller::keys;
+    let _one = TPM.lock().await;
+    let Some(tcti) = tpm_env::tcti_or_skip() else {
+        return;
+    };
+    let (key, _blob) = TpmKey::create(&tcti).unwrap();
+    let key = NodeKey::Tpm(key);
+    let e = env(anchors(), true).await;
+    set_boot_policy(&e.store, &not_required()).await;
+    let text = e.token(None, HOUR, None).await;
+    let mut watch = e.store.watch_any(vec![
+        keys::join_tokens().unwrap(),
+        keys::node_identities().unwrap(),
+        keys::nodes().unwrap(),
+    ]);
+    join(&e.join, &text, &n("n2"), &key, false).await.unwrap();
+    let group = tokio::time::timeout(std::time::Duration::from_secs(10), watch.next_group())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(group.len(), 3, "{group:?}");
+    let (token, _) = torngat_pki::JoinToken::parse(&text).unwrap();
+    let tkey = keys::join_token(token.id()).unwrap();
+    let delete = group.iter().find(|ev| ev.key == tkey).unwrap();
+    let nkey = keys::node(&n("n2")).unwrap();
+    let put = group.iter().find(|ev| ev.key == nkey).unwrap();
+    assert_eq!(delete.revision, put.revision, "one revision");
+    let node: torngat_api::node::Node =
+        serde_json::from_slice(put.value.as_ref().unwrap()).unwrap();
+    assert_eq!(node.status.phase, torngat_api::node::NodePhase::Joining);
+    assert!(node.spec.roles.is_empty(), "{:?}", node.spec.roles);
     e.store.shutdown().await.unwrap();
 }

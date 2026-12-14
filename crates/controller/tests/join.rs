@@ -663,6 +663,11 @@ async fn a_join_dropped_during_its_write_leaves_the_token_or_the_node() {
     let (token, enrolled) = token_and_identity(&e, &text, "n2").await;
     assert_ne!(token, enrolled, "token {token}, enrolled {enrolled}");
     assert!(enrolled, "the committed write was lost");
+    assert_eq!(
+        record(&e, "n2").await.is_some(),
+        enrolled,
+        "the node record and the identity"
+    );
     join_with(&e.join, &text, &n("n2"), &key, true)
         .await
         .unwrap();
@@ -700,5 +705,207 @@ async fn losing_tokens_keep_their_first_revision() {
         }
     }
     assert_eq!(kept, texts.len() - 1);
+    e.store.shutdown().await.unwrap();
+}
+
+/// The node `node`'s record, if it has one.
+async fn record(e: &Env, node: &str) -> Option<torngat_api::node::Node> {
+    let v = e.store.get(&keys::node(&n(node)).unwrap()).await.unwrap()?;
+    Some(serde_json::from_slice(&v.value).unwrap())
+}
+
+/// The join's one write makes the node record too (#167, owner's decision Q263 a): a watch on the
+/// tokens, the identities and the node records sees the token's delete, the identity's put and
+/// the record's put as one group, at one revision, from one write. The record has no role and is
+/// `joining` until the node's first `Register`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_makes_the_node_record_in_its_one_write() {
+    // No passes: nothing else writes while the writes are counted.
+    let e = common::env_with(Vec::new(), false, false).await;
+    let text = e.token(None, DAY, None).await;
+    let mut watch = e.store.watch_any(vec![
+        keys::join_tokens().unwrap(),
+        keys::node_identities().unwrap(),
+        keys::nodes().unwrap(),
+    ]);
+    let (_, before) = e.store.op_counts();
+    join(&e.join, &text, &n("n2")).await.unwrap();
+    let (_, after) = e.store.op_counts();
+    assert_eq!(after - before, 1, "one write");
+    let group = tokio::time::timeout(Duration::from_secs(10), watch.next_group())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(group.len(), 3, "{group:?}");
+    let at = |key: &torngat_store::Key| group.iter().find(|ev| ev.key == *key).unwrap();
+    let delete = at(&token_key(&text));
+    let identity = at(&keys::node_identity(&n("n2")).unwrap());
+    let put = at(&keys::node(&n("n2")).unwrap());
+    assert!(delete.value.is_none(), "{group:?}");
+    assert!(identity.value.is_some() && put.value.is_some(), "{group:?}");
+    assert_eq!(delete.revision, identity.revision, "one revision");
+    assert_eq!(delete.revision, put.revision, "one revision");
+    let node: torngat_api::node::Node =
+        serde_json::from_slice(put.value.as_ref().unwrap()).unwrap();
+    assert_eq!(node.metadata.name, n("n2"));
+    assert_eq!(node.status.phase, torngat_api::node::NodePhase::Joining);
+    assert!(node.spec.roles.is_empty(), "{:?}", node.spec.roles);
+    e.store.shutdown().await.unwrap();
+}
+
+/// The record the join's write now makes (#167), once that write is committed and its call
+/// dropped: once the disk is back, all of the write is there, the token spent, the identity and
+/// the record in phase `joining`. That the record is there exactly when the identity is (all or
+/// nothing, case 15) is asserted by
+/// [`a_join_dropped_during_its_write_leaves_the_token_or_the_node`] and, for the side where nothing
+/// is written (a join cut before its entry commits, which one replica cannot show), by
+/// `a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_member` (`join_pass.rs`,
+/// three controllers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_dropped_once_its_write_committed_leaves_all_of_it() {
+    use openraft::async_runtime::WatchReceiver;
+    let e = Arc::new(common::env_with(Vec::new(), false, false).await);
+    let text = e.token(None, DAY, None).await;
+    let key = fresh_key();
+    let committed = || {
+        let m = e.store.raft().metrics();
+        let m = m.borrow_watched();
+        m.cluster_committed.as_ref().map_or(0, |l| l.index)
+    };
+    let back = tokio::time::Instant::now() + Duration::from_secs(8);
+    e.store.stall_apply_until(back).unwrap();
+    let before = committed();
+    let call = tokio::spawn({
+        let (e, text, key) = (e.clone(), text.clone(), key.clone());
+        async move { raw_join(&e, &text, "n2", &key).await }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while committed() == before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the join's entry was never committed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    tokio::time::sleep_until(back).await;
+    let (token, enrolled) = token_and_identity(&e, &text, "n2").await;
+    let recorded = record(&e, "n2").await;
+    assert!(enrolled, "the committed write was lost");
+    assert!(!token, "the token was not spent");
+    assert_eq!(
+        recorded.map(|r| r.status.phase),
+        Some(torngat_api::node::NodePhase::Joining),
+        "the identity without its record"
+    );
+    join_with(&e.join, &text, &n("n2"), &key, true)
+        .await
+        .unwrap();
+    e.store.shutdown().await.unwrap();
+}
+
+/// Credentials of `node`, enrolled with an identity and no record, as no path of this release
+/// leaves a node (#167): a release before it did, for a node that had joined and not registered
+/// yet, and a backup of such a store, restored, does.
+async fn enrolled_without_a_record(e: &Env, node: &str) -> AgentConfig {
+    let issued = e.ca.issue_node(&n(node)).unwrap();
+    torngat_controller::identity::enroll(
+        &e.store,
+        &n(node),
+        &issued.identity(torngat_pki::KeyStorage::File).unwrap(),
+    )
+    .await
+    .unwrap();
+    AgentConfig {
+        controller_url: format!("https://{}", e.control),
+        controller_name: torngat_pki::CONTROLLER_NAME.into(),
+        ca_pem: e.ca.cert_pem().as_bytes().to_vec(),
+        cert_pem: issued.chain_pem.into_bytes(),
+        key: NodeKey::File(issued.key_pem.unwrap().into_bytes()),
+        cert_path: None,
+        reconnect: torngat_agent::backoff::Policy::AGENT,
+        member: None,
+        follow: None,
+    }
+}
+
+/// `Register` of `cfg`'s node with an empty report.
+async fn register(cfg: &AgentConfig) -> Result<(), tonic::Status> {
+    let mut c = torngat_agent::connect(cfg).await.unwrap();
+    c.register(torngat_proto::v1::RegisterRequest {
+        api_version: API_VERSION.into(),
+        node_status_json: b"{}".to_vec(),
+        ..Default::default()
+    })
+    .await
+    .map(drop)
+}
+
+/// `Register` never makes a node record (#167, owner's decision Q263 a): the join's write does. A
+/// node with an identity and no record is refused "node is not enrolled", and no record is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn register_never_makes_a_node_record() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    let cfg = enrolled_without_a_record(&e, "n2").await;
+    for _ in 0..3 {
+        let s = register(&cfg).await.unwrap_err();
+        assert_eq!(s.code(), tonic::Code::PermissionDenied, "{s:?}");
+        assert_eq!(s.message(), "node is not enrolled");
+        assert!(record(&e, "n2").await.is_none(), "a record was made");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// `DELETE /v1/platform/nodes/{node}` as an administrator: its status.
+async fn delete_node(e: &Env, node: &str) -> axum::http::StatusCode {
+    use tower::ServiceExt;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(torngat_apiserver::testing::state(&e.store, dir.path()));
+    let req = axum::http::Request::builder()
+        .method("DELETE")
+        .uri(format!("/v1/platform/nodes/{node}"))
+        .extension(torngat_apiserver::testing::admin())
+        .body(axum::body::Body::empty())
+        .unwrap();
+    api.oneshot(req).await.unwrap().status()
+}
+
+/// Cases 60 and 61 of #167: a node that an earlier release enrolled and that never registered has
+/// an identity and no record (so has the same node in a backup of that release, restored). It
+/// cannot register, nor heartbeat; an administrator deletes it (identity alone), and the name
+/// joins again with a new token, which makes its record. A node that joined and never registers
+/// (case 16) stays `joining` and is deleted the same way, identity and record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_enrolled_before_this_release_without_a_record_is_refused_and_can_be_deleted() {
+    let e = env(Vec::new(), false).await;
+    let cfg = enrolled_without_a_record(&e, "n2").await;
+    let s = register(&cfg).await.unwrap_err();
+    assert_eq!(
+        (s.code(), s.message()),
+        (tonic::Code::PermissionDenied, "node is not enrolled")
+    );
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    let s = c
+        .heartbeat(torngat_proto::v1::HeartbeatRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), tonic::Code::FailedPrecondition, "{s:?}");
+    assert!(record(&e, "n2").await.is_none());
+
+    assert_eq!(delete_node(&e, "n2").await, axum::http::StatusCode::OK);
+    let identity = keys::node_identity(&n("n2")).unwrap();
+    assert!(e.store.get(&identity).await.unwrap().is_none());
+    let text = e.token(None, DAY, None).await;
+    join(&e.join, &text, &n("n2")).await.unwrap();
+    assert_eq!(
+        record(&e, "n2").await.map(|r| r.status.phase),
+        Some(torngat_api::node::NodePhase::Joining)
+    );
+
+    // Joined, never registered: deleted whole.
+    assert_eq!(delete_node(&e, "n2").await, axum::http::StatusCode::OK);
+    assert!(record(&e, "n2").await.is_none());
+    assert!(e.store.get(&identity).await.unwrap().is_none());
     e.store.shutdown().await.unwrap();
 }

@@ -123,6 +123,22 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   rule: the control number is agreed per session; the peer protocol number
   (`torngat_peer::PEER_PROTOCOL`) follows the cluster level; the local protocol
   (`torngat_local::PROTOCOL`) is matched exactly between one node's agent and controller program.
+- A node's record is made by the one write of its join (#167, owner's decision Q263 a), with no
+  role and in phase `joining`; the first node's by `torngatd init`, with the roles chosen there, in
+  phase `provisioning`. `Register` makes no record (a node with an identity and none is refused
+  "node is not enrolled", and its heartbeat "register first"; it can still open `Sync` on the
+  leader and renew its certificate until its identity is deleted, gaining nothing new) and turns
+  either phase into `active`, keeping the spec. Before that nothing is placed on the node, it gets
+  no volume key, no host target and no member role, and its heartbeat is refused. On the leader,
+  `Sync` (`stream_caller`) authenticates only, so a `joining` node that skips `Register` gets the
+  objects any node without a role gets: its roles; its networks (`networks_of`: every egress
+  provider network, the same for any node, the host networks tied to it and its own uid); the
+  controller list; the image settings; its storage (`storage_of`: the storage pools made on it,
+  their volumes, the volume types those volumes use, and the images importing on that node); and
+  a member instruction only if a member record of its name exists (`member_of`: join while a
+  current record is being added, leave for its latest record otherwise). No instance, volume key
+  or host target. A controller that does not lead
+  refuses its `Sync` "register first".
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
   `World::roles_of`), takes them only from a complete comparison and keeps them whole
   (`<data>/roles.json`, `crates/agent/src/roles.rs`). Its guest paths (the QEMU runtime, the
@@ -201,8 +217,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   of them, so a node never gets two contents under one revision, and tells nothing from a group its
   queue may have cut: a rebuild follows). A transaction is a log entry of its own version: a replica that does not
   know the version stops rather than skip it. Its callers outside the store are the join
-  (its token's delete and the node's identity in one write, #258) and the API server's change of
-  `compute` in a node's roles and its node deletion (the node record and its removal record in one
+  (its token's delete, the node's identity and the node's record in one write, #258, #167) and
+  the API server's change of `compute` in a node's roles and its node deletion (the node record and its removal record in one
   write, #240 RR-6) and the leader's repair open of a removal of `compute` (conditioned on the
   node record as read), with no gate: the operator must update every controller to a release that
   reads the entry before the next of them (alpha: all are updated together); nothing checks it. A member on a build before #408 refuses the appends that
@@ -334,7 +350,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   that node; a rebuild compares what was placed on each node with the new read and queues the
   differences. The index answers only while its controller is confirmed as the Raft leader.
   Heartbeats are answered from the same index (no key read; one leadership confirmation serves
-  the heartbeats queued together), and reports that change nothing (`Register`,
+  the heartbeats queued together), only for a node that registered: one whose record is past
+  `joining` and `provisioning` (owner's decision Q272 b; the index keeps each record's phase),
+  and reports that change nothing (`Register`,
   `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
 - Work that writes desired state or uses the CA or the platform key is leader-only: the
   scheduler's rounds, the membership reconciler, node and member certificates, joins, volume
@@ -528,7 +546,8 @@ of the model from day one.
   (`platform/roleremovals/<node>/compute`, version 2, its number, changed by compare-and-swap or
   with the node record in one transaction; `crates/members/src/removal.rs`, with the time limit,
   the force's due moment and start and the state of a removal computed from them). The API server
-  opens a removal of `compute` in the same write as the role is taken away, cancels one without a
+  opens a removal of `compute` in the same write as the role is taken away (none for a node still
+  `joining`, #167: nothing can have been placed there), cancels one without a
   force in the same write as it is given back (refused while a force waits or after it started),
   and deletes the record with its node (not while a removal is open). A force of it is an
   administrator's request with a wait of 0 to 24 hours (`forceRemoveRole`, `wait_seconds`),

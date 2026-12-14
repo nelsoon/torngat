@@ -552,3 +552,54 @@ async fn a_force_on_a_node_that_holds_compute_is_refused() {
     assert_eq!(record(&e, "n1").await, before);
     e.store.shutdown().await.unwrap();
 }
+
+/// #167: `compute` taken away from a node that is still `joining` (joined, never registered) opens
+/// no removal: nothing can have been placed on it (the scheduler wants `active`, a `joining` node
+/// gets no volume key), so the role just goes, and the node can be deleted at once. The same node,
+/// once `active`, opens one as any node does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compute_taken_from_a_joining_node_opens_no_removal() {
+    let e = env().await;
+    let record_v = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
+        "spec": {"roles": []}, "status": {"phase": "joining"}});
+    e.store
+        .put(
+            node_key("n1"),
+            serde_json::to_vec(&record_v).unwrap(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let (s, v) = set_roles(&e, "n1", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = set_roles(&e, "n1", json!([])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(record(&e, "n1").await, None, "a removal was opened");
+    assert!(
+        v["status"]["role_removals"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{v}"
+    );
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(e.store.get(&node_key("n1")).await.unwrap().is_none());
+
+    // Once `active`, the same change opens a removal.
+    let mut active = record_v.clone();
+    active["status"]["phase"] = json!("active");
+    e.store
+        .put(
+            node_key("n1"),
+            serde_json::to_vec(&active).unwrap(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let (s, v) = set_roles(&e, "n1", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = set_roles(&e, "n1", json!([])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(record(&e, "n1").await.map(|(_, r)| r.number), Some(1));
+    e.store.shutdown().await.unwrap();
+}

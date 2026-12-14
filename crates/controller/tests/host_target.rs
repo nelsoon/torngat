@@ -165,8 +165,8 @@ async fn the_target_is_refused_to_a_caller_that_is_not_a_node_in_service() {
     let denied = c.get_host_target(HostTargetRequest {}).await.unwrap_err();
     assert_eq!(denied.code(), Code::PermissionDenied, "{denied}");
 
-    // Enrolled, but no record yet (it has not registered), or being removed or failed: the
-    // same refusal as a volume key's.
+    // Enrolled, but not registered yet (`joining`, or no record: an identity an earlier release
+    // left), or being removed or failed: the same refusal as a volume key's.
     for (name, phase) in [
         ("n1", "decommissioned"),
         ("n2", "failed"),
