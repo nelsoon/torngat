@@ -300,7 +300,7 @@ async fn nothing_serves_a_joining_node() {
     let mut n1 = node(&e, "n1", "active").await;
     let p = pool(&e, "n1-data", "n1").await;
     let v = volume(&e, &scope(), "a", &p).await;
-    let record = |phase: &str| {
+    let in_phase = |phase: &str| {
         json!({
             "metadata": {"name": "n1", "scope": Scope::Platform, "uid": Uuid::now_v7(),
                          "generation": 1},
@@ -327,7 +327,7 @@ async fn nothing_serves_a_joining_node() {
     .into_iter()
     .enumerate()
     {
-        put(&e.store, keys::node(&n("n1")).unwrap(), &record(phase)).await;
+        put(&e.store, keys::node(&n("n1")).unwrap(), &in_phase(phase)).await;
         if ok {
             // Live, as a node in service is.
             n1.heartbeat(HeartbeatRequest::default()).await.unwrap();
