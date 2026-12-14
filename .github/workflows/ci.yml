@@ -149,7 +149,7 @@ jobs:
       # cargo-nextest runs the test programs in parallel. It goes to ~/.cargo/bin, which the cache above
       # does not hold, so it is not part of the cache key. The action is pinned to a commit; the tool
       # version is fixed and the action checks the download against the checksum in its own manifest.
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: nextest@0.9.152
           fallback: none
@@ -197,7 +197,7 @@ jobs:
           key: v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.system.outputs.hash }}-${{ steps.rust.outputs.cachekey }}-${{ steps.system.outputs.lock }}-${{ steps.system.outputs.entry }}
           restore-keys: ${{ github.ref == 'refs/heads/main' && format('v2-{0}-{1}-{2}-{3}-{4}-', runner.os, runner.arch, steps.system.outputs.hash, steps.rust.outputs.cachekey, steps.system.outputs.lock) || format('v2-{0}-{1}-{2}-{3}-', runner.os, runner.arch, steps.system.outputs.hash, steps.rust.outputs.cachekey) }}
       - run: scripts/ci-mtimes.sh restore
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: nextest@0.9.152
           fallback: none
