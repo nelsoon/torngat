@@ -263,6 +263,11 @@ fn a_role_takes_work_only_when_ready() {
         assert!(!set.takes_instances());
         let p = roles_view(&set)[0].placement.clone().unwrap();
         assert_eq!((p.set, p.reason), (Placement::Ineligible, None));
+        // Another role takes no work by its health: its placement is what was set.
+        for role in [Role::Storage, Role::Gateway, Role::Controller] {
+            assert_eq!(n.placement_of(role), n.spec.configured_placement(role));
+            assert_eq!(set.placement_of(role), set.spec.configured_placement(role));
+        }
     }
     // A role being removed is not held, and `removing` closes it in the view.
     let mut n = node(&[], json!({"state": "held"}));
@@ -276,8 +281,10 @@ fn a_role_takes_work_only_when_ready() {
 }
 
 /// The scheduler reads the stored node record (no `role_removals`: never stored); the view, the
-/// record with the removals filled. They agree for every row of an online node. Case 62 (a held
-/// role with an open removal) is outside: no path of this release writes it.
+/// record with the removals filled. They agree for every row of an online node: each role set,
+/// compute report, placement set on the node or on the role, and removal (open, or whose record
+/// cannot be read). Case 62 (a held role with an open removal) is outside: no path of this
+/// release writes it, so a removal is listed only while the role is not held (RR-6's writes).
 #[test]
 fn the_view_and_the_scheduler_agree() {
     let reports = [
@@ -289,31 +296,51 @@ fn the_view_and_the_scheduler_agree() {
         json!({"state": "held", "instances": 1}),
         json!({"state": "draining"}),
     ];
+    let placements = [
+        (None, None),
+        (Some(Placement::Ineligible), None),
+        (None, Some(Placement::Ineligible)),
+    ];
+    let unreadable = RoleRemoval {
+        compute: None,
+        ..removal(None)
+    };
     let mut rows = 0;
     for roles in [&[][..], &["compute"][..]] {
+        let removals = if roles.is_empty() {
+            vec![None, Some(removal(None)), Some(unreadable.clone())]
+        } else {
+            vec![None]
+        };
         for report in &reports {
-            // A removal is open only while the role is not held (RR-6's writes).
-            for removing in [false, roles.is_empty()] {
-                let stored = node(roles, report.clone());
-                let mut shown = stored.clone();
-                if removing {
-                    shown.status.role_removals = vec![removal(None)];
+            for (on_node, on_role) in placements {
+                for removing in &removals {
+                    let mut stored = node(roles, report.clone());
+                    if let Some(p) = on_node {
+                        stored.spec.placement = p;
+                    }
+                    if let Some(p) = on_role {
+                        stored.spec.role_placement.insert(Role::Compute, p);
+                    }
+                    let mut shown = stored.clone();
+                    shown.status.role_removals = removing.iter().cloned().collect();
+                    let effective = roles_view(&shown)
+                        .into_iter()
+                        .find(|r| r.role == Role::Compute)
+                        .and_then(|r| r.placement)
+                        .map(|p| p.effective);
+                    assert_eq!(
+                        stored.takes_instances(),
+                        effective == Some(Placement::Eligible),
+                        "{roles:?} {report} {on_node:?} {on_role:?} {removing:?}"
+                    );
+                    rows += 1;
                 }
-                let effective = roles_view(&shown)
-                    .into_iter()
-                    .find(|r| r.role == Role::Compute)
-                    .and_then(|r| r.placement)
-                    .map(|p| p.effective);
-                assert_eq!(
-                    stored.takes_instances(),
-                    effective == Some(Placement::Eligible),
-                    "{roles:?} {report} {removing}"
-                );
-                rows += 1;
             }
         }
     }
-    assert_eq!(rows, 28);
+    // Held: 7 reports x 3 placements; not held: the same x 3 (no removal, open, unreadable).
+    assert_eq!(rows, 7 * 3 + 7 * 3 * 3);
 }
 
 /// Spec 5.2: the codes scripts read are pinned, and only ever added to; the message may change in
@@ -353,6 +380,9 @@ fn the_reason_codes_are_these() {
     ] {
         assert_eq!(serde_json::to_value(from).unwrap(), json!(word));
     }
+    // A word a later release adds reads as `unknown`.
+    let later: PlacementFrom = serde_json::from_value(json!("schedule")).unwrap();
+    assert_eq!(later, PlacementFrom::Unknown);
     use HealthState::*;
     for (state, word) in [
         (Starting, "starting"),

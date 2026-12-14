@@ -895,7 +895,7 @@ pub struct NodeSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<crate::Name>,
     /// Whether new work is placed on the node, set by an administrator (#167, owner's decisions
-    /// Q256, Q257 a): the parent of every role's ([`NodeSpec::placement_of`]). Not written when
+    /// Q256, Q257 a): the parent of every role's ([`NodeSpec::configured_placement`]). Not written when
     /// `eligible`. `maintenance` is refused by this release's update (Q258 a).
     #[serde(default, skip_serializing_if = "Placement::is_eligible")]
     pub placement: Placement,
@@ -943,7 +943,7 @@ impl NodeSpec {
     /// `maintenance` (owner's decision Q256), the node's named on a tie. An entry for a role the
     /// node does not hold is ignored. Computed at each read, never written. Rows 1 and 2 of a
     /// role's effective placement: [`Node::placement_of`] adds its health (#167 PR 6).
-    pub fn placement_of(&self, role: Role) -> EffectivePlacement {
+    pub fn configured_placement(&self, role: Role) -> EffectivePlacement {
         match (self.placement, self.own_placement(role)) {
             (node, own) if !node.is_eligible() && node >= own => EffectivePlacement {
                 state: node,
@@ -970,8 +970,9 @@ impl NodeSpec {
     /// Whether what an administrator set lets the scheduler place a new instance here: the node
     /// holds `compute` and its placement and that of `compute` are `eligible`. The scheduler also
     /// wants the role `ready` ([`Node::takes_instances`]). It can only close a node.
-    pub fn takes_instances(&self) -> bool {
-        self.roles.contains(&Role::Compute) && self.placement_of(Role::Compute).state.is_eligible()
+    pub fn configured_to_take_instances(&self) -> bool {
+        self.roles.contains(&Role::Compute)
+            && self.configured_placement(Role::Compute).state.is_eligible()
     }
 
     /// Takes out each placement entry of a role the node does not hold: the server's own drop, in
@@ -1035,9 +1036,13 @@ pub enum PlacementFrom {
     /// The role's health is not `ready` (#167 PR 6, the derived placement): `ineligible`, the
     /// health's state its reason. Never written.
     Health,
+    /// A word of a later release, read by a client of this one (as [`HealthState::Unknown`]).
+    /// Never made by this release.
+    #[serde(other)]
+    Unknown,
 }
 
-/// A role's effective placement ([`NodeSpec::placement_of`], [`Node::placement_of`]); `from` is
+/// A role's effective placement ([`NodeSpec::configured_placement`], [`Node::placement_of`]); `from` is
 /// absent when `eligible`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EffectivePlacement {
@@ -2550,9 +2555,13 @@ mod tests {
                 role_placement: [(Role::Compute, role)].into(),
                 ..Default::default()
             };
-            let got = spec.placement_of(Role::Compute);
+            let got = spec.configured_placement(Role::Compute);
             assert_eq!(got, EffectivePlacement { state, from }, "{node:?} {role:?}");
-            assert_eq!(spec.takes_instances(), state == E, "{node:?} {role:?}");
+            assert_eq!(
+                spec.configured_to_take_instances(),
+                state == E,
+                "{node:?} {role:?}"
+            );
         }
         // The same entries on a node without `compute`: ignored, and nothing taken.
         let unheld = NodeSpec {
@@ -2560,10 +2569,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            unheld.placement_of(Role::Compute),
+            unheld.configured_placement(Role::Compute),
             EffectivePlacement::default()
         );
-        assert!(!unheld.takes_instances());
+        assert!(!unheld.configured_to_take_instances());
     }
 
     /// What this release takes of a placement (Q258 a, Q265 c): `maintenance` refused for the
