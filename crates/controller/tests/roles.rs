@@ -453,9 +453,10 @@ async fn gone(api: &axum::Router, id: &str) {
 }
 
 /// A node whose `compute` is being removed (its kept roles lack it, instances remain) starts no
-/// instance: neither one placed on it since (the scheduler's race) nor a stopped one a user turns
-/// on again; it reports why. A running one can still be stopped and deleted, and once none
-/// remains its guest paths drop.
+/// instance. A stopped one is taken off it by the leader's removal pass, so turned on again it is
+/// placed nowhere; placed on the node all the same (as the scheduler's race would), it is not
+/// started there, and the node reports why; nor is one placed on it since. A running one can
+/// still be stopped and deleted, and once none remains its guest paths drop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_whose_compute_is_being_removed_starts_no_instance() {
     let e = env(Vec::new(), false).await;
@@ -501,54 +502,55 @@ async fn a_node_whose_compute_is_being_removed_starts_no_instance() {
     several_passes().await;
     assert_eq!(on_node(&api, "vm-2").await, None);
     let why = "this node's compute role is being removed";
-    // One placed on it now (as the scheduler's race would) is not started either.
+    // Placed on the node all the same (as the scheduler's race would), the node does not start
+    // it, and says why; nor one placed on it now.
     let scope = torngat_api::Scope::Project {
         org: n("acme"),
         project: n("web"),
     };
-    let key = torngat_controller::keys::instance(&scope, &n("vm-3")).unwrap();
-    let mut vm3: torngat_api::compute::Instance =
-        serde_json::from_slice(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
-    vm3.status.node = Some(n("n2"));
-    vm3.status.phase = torngat_api::compute::InstancePhase::Scheduled;
-    vm3.metadata.etag = None;
-    e.store
-        .put(
-            key,
-            serde_json::to_vec(&vm3).unwrap(),
-            torngat_store::Precondition::None,
-        )
-        .await
-        .unwrap();
-    let vm = in_phase(&api, "vm-3", "failed").await;
-    assert!(
-        vm["status"]["message"].as_str().unwrap().contains(why),
-        "{vm}"
-    );
+    for id in ["vm-2", "vm-3"] {
+        let key = torngat_controller::keys::instance(&scope, &n(id)).unwrap();
+        let mut vm: torngat_api::compute::Instance =
+            serde_json::from_slice(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
+        vm.status.node = Some(n("n2"));
+        vm.status.phase = torngat_api::compute::InstancePhase::Scheduled;
+        vm.metadata.etag = None;
+        e.store
+            .put(
+                key,
+                serde_json::to_vec(&vm).unwrap(),
+                torngat_store::Precondition::None,
+            )
+            .await
+            .unwrap();
+        let vm = in_phase(&api, id, "failed").await;
+        assert!(
+            vm["status"]["message"].as_str().unwrap().contains(why),
+            "{vm}"
+        );
+    }
     assert_eq!(runtime.running().await.len(), 1, "only vm-1 runs");
     assert!(!second.is_finished());
 
-    // vm-3 deleted first: once vm-1 is stopped the leader's removal pass takes it off the node
-    // (RR-6), and a node left with no instance of its own drops its guest paths, after which
-    // vm-3, never started there, would not be reported deleted (an instance placed while
-    // `compute` is away: not covered, #181).
-    let (s, v) = call(&api, "DELETE", &format!("{BASE}/vm-3"), None).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    gone(&api, "vm-3").await;
-    // The running one is still stopped and deleted on request; once every instance is gone the
-    // guest paths drop.
+    // The running one is still stopped and deleted on request; once the node has no instance of
+    // its own the guest paths drop (the agent run ends, and starts again without them, as
+    // `torngatd` does). The node then reports its compute side `off`, and the two it never
+    // started, being deleted, are taken off it so that their deletes finish (owner's decision
+    // Q268 a).
     power(&api, "vm-1", "stopped").await;
     in_phase(&api, "vm-1", "stopped").await;
     assert!(runtime.running().await.is_empty());
-    for id in ["vm-1", "vm-2"] {
+    for id in ["vm-1", "vm-2", "vm-3"] {
         let (s, v) = call(&api, "DELETE", &format!("{BASE}/{id}"), None).await;
         assert_eq!(s, StatusCode::OK, "{v}");
     }
-    for id in ["vm-1", "vm-2"] {
-        gone(&api, id).await;
-    }
     assert_eq!(ends(second).await, Stopped::Roles);
     assert!(!guests(data.path(), &runtime));
+    let third = start(&cfg, None::<FakeRuntime>);
+    for id in ["vm-1", "vm-2", "vm-3"] {
+        gone(&api, id).await;
+    }
+    third.abort();
     e.store.shutdown().await.unwrap();
 }
 
