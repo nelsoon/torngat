@@ -2102,7 +2102,8 @@ async fn a_node_is_removed_once_empty() {
     assert!(v.to_string().contains("storage pools"), "{v}");
     assert!(e.store.get(&ident).await.unwrap().is_some());
     let (_, v) = call(&e.app, "GET", N, None, true).await;
-    assert_eq!(v["spec"].get("unschedulable"), Some(&json!(false)), "{v}");
+    // Still `eligible` (#167 PR 5: the default, not written; it replaced `unschedulable: false`).
+    assert_eq!(v["spec"].get("placement"), None, "{v}");
     let pool = torngat_store::Key::new("platform", ["storagepools", "n1-data"]).unwrap();
     e.store
         .delete(pool, torngat_store::Precondition::None)
@@ -2164,7 +2165,8 @@ async fn only_an_admin_sets_roles_and_unknown_roles_are_refused() {
         let (s, v) = call(&e.app, "PATCH", uri, Some(body(roles.clone())), true).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{roles}: {v}");
     }
-    // Only roles change here.
+    // Only roles change here (and the placement, `tests/placement.rs`): `unschedulable` is gone
+    // (#167 PR 5), refused now as a field this release does not know.
     let other =
         json!({"etag": cur["metadata"]["etag"], "spec": {"roles": [], "unschedulable": true}});
     let (s, _) = call(&e.app, "PATCH", uri, Some(other), true).await;

@@ -154,7 +154,7 @@ pub const NODES: Columns = Columns {
         "TARGET",
         "PLATFORM",
         "HOST UPDATE",
-        "SCHEDULABLE",
+        "PLACEMENT",
         "CERTIFICATE EXPIRES",
     ],
     row: |v| {
@@ -167,11 +167,19 @@ pub const NODES: Columns = Columns {
             field(v, "/spec/host_version"),
             field(v, "/status/host/platform_version"),
             host_update(v),
-            yes_no(v.pointer("/spec/unschedulable") != Some(&Value::Bool(true))),
+            placement(v),
             certificate(v),
         ]
     },
 };
+
+/// A node's own placement as an administrator set it (#167): `eligible` when absent.
+fn placement(v: &Value) -> String {
+    match v.pointer("/spec/placement") {
+        None => "eligible".into(),
+        Some(_) => field(v, "/spec/placement"),
+    }
+}
 
 /// Members of the store, with their health as the leader sees it.
 pub const MEMBERS: Columns = Columns {
@@ -1060,9 +1068,14 @@ mod tests {
             "status": {"phase": "active", "agent_version": "2026.1.0"}});
         assert_eq!(
             render(&NODES, &[node]),
-            "NAME  PHASE   ROLES  AGENT VERSION  OS  TARGET  PLATFORM  HOST UPDATE  SCHEDULABLE  CERTIFICATE EXPIRES\n\
-             n1    active  -      2026.1.0       -   -       -         -            yes          -\n"
+            "NAME  PHASE   ROLES  AGENT VERSION  OS  TARGET  PLATFORM  HOST UPDATE  PLACEMENT  CERTIFICATE EXPIRES\n\
+             n1    active  -      2026.1.0       -   -       -         -            eligible   -\n"
         );
+        // The node's own placement as set (#167): `eligible` when the field is absent.
+        let closed = json!({"metadata": {"name": "n2"}, "spec": {"roles": ["compute"],
+            "placement": "ineligible", "role_placement": {"compute": "ineligible"}},
+            "status": {"phase": "active"}});
+        assert_eq!(placement(&closed), "ineligible");
         // Roles, comma-separated; `-` for none.
         let two = json!({"spec": {"roles": ["controller", "compute"]}});
         assert_eq!(roles(&two), "controller,compute");
@@ -1117,20 +1130,20 @@ mod tests {
             "status": {"phase": "active", "agent_version": "2026.1.1"}});
         assert_eq!(
             render(&NODES, &[failed, trial, none, unknown, not_host]),
-            "NAME  PHASE   ROLES  AGENT VERSION  OS        TARGET  PLATFORM  HOST UPDATE                  SCHEDULABLE  CERTIFICATE EXPIRES\n\
-             n1    active  -      2026.1.1       2026.1.0  -       2026.1.1  FAILED 2026.2.0              yes          -\n\
-             n2    active  -      2026.1.1       2026.1.0  -       2026.1.1  trial 2026.1.0               yes          -\n\
-             n3    active  -      2026.1.1       2026.1.0  -       2026.1.1  none                         yes          -\n\
-             n4    active  -      2026.1.1       2026.1.0  -       2026.1.1  unknown: slots_inconsistent  yes          -\n\
-             n5    active  -      2026.1.1       -         -       -         -                            yes          -\n"
+            "NAME  PHASE   ROLES  AGENT VERSION  OS        TARGET  PLATFORM  HOST UPDATE                  PLACEMENT  CERTIFICATE EXPIRES\n\
+             n1    active  -      2026.1.1       2026.1.0  -       2026.1.1  FAILED 2026.2.0              eligible   -\n\
+             n2    active  -      2026.1.1       2026.1.0  -       2026.1.1  trial 2026.1.0               eligible   -\n\
+             n3    active  -      2026.1.1       2026.1.0  -       2026.1.1  none                         eligible   -\n\
+             n4    active  -      2026.1.1       2026.1.0  -       2026.1.1  unknown: slots_inconsistent  eligible   -\n\
+             n5    active  -      2026.1.1       -         -       -         -                            eligible   -\n"
         );
         // The target host version, set by an administrator, shows beside the running one.
         let mut targeted = node("n7", json!({"state": "none"}));
         targeted["spec"]["host_version"] = json!("2026.2.0");
         assert_eq!(
             render(&NODES, &[targeted]),
-            "NAME  PHASE   ROLES  AGENT VERSION  OS        TARGET    PLATFORM  HOST UPDATE  SCHEDULABLE  CERTIFICATE EXPIRES\n\
-             n7    active  -      2026.1.1       2026.1.0  2026.2.0  2026.1.1  none         yes          -\n"
+            "NAME  PHASE   ROLES  AGENT VERSION  OS        TARGET    PLATFORM  HOST UPDATE  PLACEMENT  CERTIFICATE EXPIRES\n\
+             n7    active  -      2026.1.1       2026.1.0  2026.2.0  2026.1.1  none         eligible   -\n"
         );
         // A reason this version does not define is not shown as given.
         for reason in ["verified_by_tpm", "boot_unreadable_\u{1b}"] {

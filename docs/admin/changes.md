@@ -26,6 +26,26 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Stop placing work on a node: eligible and ineligible (breaking)
+
+- `torngat node ineligible <node>` stops placing new instances and new image imports on a node, and
+  `torngat node ineligible <node> --role compute` new instances only; `torngat node eligible` opens them again. Nothing
+  on the node is stopped or moved. See
+  [Stop placing work on a node or on compute](nodes.md#stop-placing-work-on-a-node-or-on-compute).
+- **The node's `spec.unschedulable` is gone**, replaced by `spec.placement` (`eligible`, the default and not written,
+  or `ineligible`) and `spec.role_placement` (`{"compute": "ineligible"}`). A body that sends `unschedulable` is
+  refused as an unknown field, as it was refused before as a field the update did not take. `torngat node list` shows
+  `PLACEMENT` where it showed `SCHEDULABLE`.
+- **A change of either needs the node's etag.** A `PATCH /v1/platform/nodes/{node}` without one that leaves the fields
+  out is refused while the node or its `compute` is `ineligible`: read the node and send its spec back, as `set-roles`
+  does.
+- The placement of `compute` goes with the role: taking `compute` away drops it, and the role given back is
+  `eligible`.
+- **Update every controller before you make a node or its compute ineligible.** A controller or API server of the
+  previous version that writes a node's record (a status report, a change of roles) drops both fields, and the node
+  takes new work again. After going back to an earlier release, every node is eligible again; set the placements again
+  once you have upgraded.
+
 ## Roles for new nodes
 
 - `torngat new-nodes set-roles compute` (or `compute,storage`, `gateway`, `none`) sets the roles every node receives
@@ -1309,11 +1329,11 @@ torngat node list
 ```
 
 ```
-NAME  PHASE   ROLES    AGENT VERSION  OS        TARGET    PLATFORM  HOST UPDATE               SCHEDULABLE  CERTIFICATE EXPIRES
-n1    active  compute  2026.1.1       2026.1.0  -         2026.1.1  FAILED 2026.2.0           yes          2027-11-30
-n2    active  compute  2026.1.1       2026.2.0  2026.2.0  2026.1.1  confirmed 2026.2.0        yes          2027-11-30
-n3    active  compute  2026.1.1       2026.1.0  -         2026.1.1  unknown: boot_unreadable  yes          2027-11-30
-n4    active  compute  2026.1.1       2026.1.0  -         2026.1.1  none                      yes          2027-11-30
+NAME  PHASE   ROLES    AGENT VERSION  OS        TARGET    PLATFORM  HOST UPDATE               PLACEMENT  CERTIFICATE EXPIRES
+n1    active  compute  2026.1.1       2026.1.0  -         2026.1.1  FAILED 2026.2.0           eligible   2027-11-30
+n2    active  compute  2026.1.1       2026.2.0  2026.2.0  2026.1.1  confirmed 2026.2.0        eligible   2027-11-30
+n3    active  compute  2026.1.1       2026.1.0  -         2026.1.1  unknown: boot_unreadable  eligible   2027-11-30
+n4    active  compute  2026.1.1       2026.1.0  -         2026.1.1  none                      eligible   2027-11-30
 ```
 
 - `OS`: the version of the operating system image the node reports running.
