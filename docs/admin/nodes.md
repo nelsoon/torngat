@@ -212,9 +212,12 @@ torngat new-nodes set-roles none            # back to no role
   So while the setting holds `compute`, **a join token is worth that role**: the machine that joins with it runs
   tenants' instances and receives the keys of their volumes. Make tokens [for one node](#add-a-node) (`node`), short
   lived, and for its TPM where you can.
-- **A machine that must not get these roles** (a future controller, for example): set the roles for new nodes to
-  `none` before it joins, or take the roles away with `torngat node set-roles <node> none` while it is still `joining`
-  (nothing is placed on a `joining` node).
+- **A machine that must not get these roles** (a future controller, for example): preferably, run
+  `torngat new-nodes set-roles none` before its `torngatd join`, and set the roles back once it has joined. The
+  setting is for the whole cluster: any other node that joins meanwhile also gets no role. Otherwise, run
+  `torngat node set-roles <node> none` after `torngatd join` and **before** you start `torngatd` on it: nothing is
+  placed on a `joining` node, and taking `compute` away then removes it at once. Once `torngatd` has connected, the
+  node is `active`, and taking `compute` away opens a [removal of compute](#take-compute-away-from-a-node).
 - If the setting changes while a node joins, the join uses the new value. If it keeps changing, the join is refused
   with "the setting for new nodes changed during the join: retry" and its token is kept: run `torngatd join` again.
 - The controller logs each join with the roles the node received (`roles=compute, from the automatic setup`, or

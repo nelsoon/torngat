@@ -35,6 +35,8 @@ node; without them no update can be made.
 - A node receives them once, in its join. Nodes already listed are not changed, and a role you take away from a node
   is never given back by the setting.
 - While the setting holds `compute`, a join token is worth that role: make tokens for one node and short-lived.
+- While you update the controllers, a node that joins while a controller of the previous version leads gets no
+  role: that controller ignores the setting.
 - Going back to the previous version: the setting stays in the cluster and is ignored, and new nodes join with no
   role again.
 

@@ -182,32 +182,43 @@ pub struct NodeStreamsSettings {
 /// `platform/settings/newnodes`: `{"version":1,"roles":["compute"]}`. Absent, or with no role: a
 /// new node gets none. Only `compute`, `storage` and `gateway`: a role that makes a member of the
 /// store is never given this way. A value of another version or shape, or that holds such a role,
-/// is refused ([`NewNodes::decode`]), never read as something else.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// is refused ([`NewNodes::decode`]), never read as something else. Its fields are private: a
+/// value is made only by [`NewNodes::new`] or [`NewNodes::decode`], which both check the roles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NewNodes {
     /// [`NewNodes::VERSION`].
-    pub version: u32,
-    pub roles: BTreeSet<Role>,
+    version: u32,
+    roles: BTreeSet<Role>,
 }
 
 impl NewNodes {
     /// The only format version.
     pub const VERSION: u32 = 1;
 
-    /// The setting `roles`, in this version; refused if one of them makes a member of the store
-    /// (owner's decision Q251 a).
+    /// The setting `roles`, in this version. An allow-list (owner's decision Q251 a): `compute`,
+    /// `storage` and `gateway`; a role that makes a member of the store is refused, and a role
+    /// added later must be placed on one side or the other here (no wildcard).
     pub fn new(roles: BTreeSet<Role>) -> Result<Self, String> {
-        if let Some(r) = roles.iter().find(|r| r.member_kind().is_some()) {
-            return Err(format!(
-                "{} cannot be given to new nodes: give it to a node once it is active",
-                r.name()
-            ));
+        for r in &roles {
+            match r {
+                Role::Compute | Role::Storage | Role::Gateway => {}
+                Role::Controller | Role::StandbyController => {
+                    return Err(format!(
+                        "{} cannot be given to new nodes: give it to a node once it is active",
+                        r.name()
+                    ));
+                }
+            }
         }
         Ok(Self {
             version: Self::VERSION,
             roles,
         })
+    }
+
+    /// The roles a new node receives.
+    pub fn roles(&self) -> &BTreeSet<Role> {
+        &self.roles
     }
 
     /// A stored value: only of this version and shape, each role once and none that makes a
@@ -387,7 +398,7 @@ mod tests {
         ] {
             let roles: BTreeSet<Role> = roles.into_iter().collect();
             let setting = NewNodes::new(roles.clone());
-            assert_eq!(setting.as_ref().map(|s| &s.roles), Ok(&roles));
+            assert_eq!(setting.as_ref().map(NewNodes::roles), Ok(&roles));
             assert_eq!(NewNodes::decode(bytes.as_bytes()), setting);
             let stored = setting.ok().and_then(|s| serde_json::to_string(&s).ok());
             assert_eq!(stored.as_deref(), Some(bytes));

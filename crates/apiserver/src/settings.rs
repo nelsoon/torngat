@@ -208,8 +208,8 @@ pub async fn put_node_streams(
 
 /// The roles a new node receives at its join (#167), as the controller's join reads it
 /// (`torngat_controller::join`; this crate does not depend on the controller's, so the key is
-/// named here too). The join and this file are the only places that name it (source check
-/// `the_setting_is_read_only_in_the_join`).
+/// named here too). Besides the join, only the API's settings, its routes, the CLI and the type in
+/// `api/` name it (source check `the_setting_is_read_only_in_the_join`).
 fn new_nodes_key() -> Result<Key, ApiError> {
     Key::new("platform", ["settings", "newnodes"]).map_err(|e| ApiError::Internal(e.to_string()))
 }
@@ -225,7 +225,8 @@ pub async fn get_new_nodes(State(st): State<AppState>) -> Result<Json<NewNodesSe
                         "the stored setting for new nodes is unreadable: {e}"
                     ))
                 })?
-                .roles,
+                .roles()
+                .clone(),
             etag(st.cluster, v.revision),
         ),
         None => (Default::default(), etag(st.cluster, 0)),
@@ -245,7 +246,7 @@ pub async fn put_new_nodes(
     b: Result<Json<NewNodesSettings>, JsonRejection>,
 ) -> Result<Json<NewNodesSettings>, ApiError> {
     let req = body(b)?;
-    let setting = NewNodes::new(req.roles).map_err(ApiError::InvalidArgument)?;
+    let setting = NewNodes::new(req.roles.clone()).map_err(ApiError::InvalidArgument)?;
     let precondition = precondition(&st, req.etag.as_ref())?;
     let rev = st
         .store
@@ -261,10 +262,10 @@ pub async fn put_new_nodes(
             ),
             e => e.into(),
         })?;
-    let names: Vec<&str> = setting.roles.iter().map(|r| r.name()).collect();
+    let names: Vec<&str> = req.roles.iter().map(|r| r.name()).collect();
     tracing::info!(roles = ?names, "the roles new nodes receive at their join changed");
     Ok(Json(NewNodesSettings {
-        roles: setting.roles,
+        roles: req.roles,
         etag: Some(etag(st.cluster, rev)),
     }))
 }

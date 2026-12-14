@@ -292,7 +292,8 @@ impl JoinService {
 /// Where the automatic setup is stored ([`NewNodes`], #167): the roles a new node receives at its
 /// join. Read here, in the join's write, and nowhere else in the controller: nothing reads it for
 /// a node that has a record, so an administrator's later change of a node's roles is never undone.
-/// The API's settings file names the key too (source check `the_setting_is_read_only_in_the_join`).
+/// The API's settings file names the key too, for the administrator's `GET` and `PUT` (source
+/// check `the_setting_is_read_only_in_the_join`).
 fn new_nodes_key() -> Result<Key, torngat_store::KeyError> {
     Key::new("platform", ["settings", "newnodes"])
 }
@@ -307,8 +308,9 @@ struct Setup {
 impl Setup {
     /// Reads the setting for `node`'s join. Absent: no role. A value that cannot be read (another
     /// version or shape, a role that makes a member of the store) gives no role and is logged: a
-    /// guess is never made. Either way the write is conditional on the value as read.
-    async fn read(store: &Store, node: &Name) -> Result<Self, Status> {
+    /// guess is never made (logged only when `first`: once per join, not per try). Either way the
+    /// write is conditional on the value as read.
+    async fn read(store: &Store, node: &Name, first: bool) -> Result<Self, Status> {
         let key = new_nodes_key().map_err(internal)?;
         Ok(match store.get(&key).await.map_err(store_err)? {
             None => Self {
@@ -317,10 +319,12 @@ impl Setup {
             },
             Some(v) => Self {
                 roles: match NewNodes::decode(&v.value) {
-                    Ok(s) => s.roles,
+                    Ok(s) => s.roles().clone(),
                     Err(error) => {
-                        tracing::error!(%node, %error,
-                            "the setting for new nodes cannot be read: the node joins with no role");
+                        if first {
+                            tracing::error!(%node, %error,
+                                "the setting for new nodes cannot be read: the node joins with no role");
+                        }
                         BTreeSet::new()
                     }
                 },
@@ -351,10 +355,25 @@ pub(crate) async fn enroll_in_one_write(
     node: &Name,
     ident: &NodeIdentity,
 ) -> Result<BTreeSet<Role>, Status> {
+    enroll_with(store, tkey, revision, token_id, node, ident, async || {}).await
+}
+
+/// [`enroll_in_one_write`], with `between` run after each reading of the setup and before its
+/// write: the place where a test changes the setting, as another administrator would.
+async fn enroll_with(
+    store: &Store,
+    tkey: Key,
+    revision: u64,
+    token_id: &str,
+    node: &Name,
+    ident: &NodeIdentity,
+    mut between: impl AsyncFnMut(),
+) -> Result<BTreeSet<Role>, Status> {
     let mut tries = 0;
     loop {
         tries += 1;
-        let setup = Setup::read(store, node).await?;
+        let setup = Setup::read(store, node, tries == 1).await?;
+        between().await;
         let txn = enrollment(&tkey, revision, node, ident, &setup)?;
         match store.transact(txn).await {
             Ok(_) => return Ok(setup.roles),
@@ -1072,7 +1091,7 @@ mod tests {
             if let Some(b) = before {
                 put_setup(&store, b).await;
             }
-            let stale = Setup::read(&store, &node).await.unwrap();
+            let stale = Setup::read(&store, &node, true).await.unwrap();
             put_setup(&store, after).await;
             let txn = enrollment(&tkey, revision, &node, &ident, &stale).unwrap();
             let e = store.transact(txn).await.unwrap_err();
@@ -1088,6 +1107,76 @@ mod tests {
         assert_eq!(roles, [Role::Storage].into());
         assert_eq!(record_roles(&store, &node).await, [Role::Storage].into());
         assert!(store.get(&tkey).await.unwrap().is_none());
+        store.shutdown().await.unwrap();
+    }
+
+    /// #167, case 4, through the join itself: the setting changed between its first reading and
+    /// its write. The join reads it again and writes once more: the node joins with the new value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_setting_changed_on_the_first_try_is_read_again_and_decides() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let node = Name::new("n1").unwrap();
+        let (tkey, revision, ident) = token_and_identity(&store, &node).await;
+        let mut tries = 0;
+        let roles = enroll_with(
+            &store,
+            tkey.clone(),
+            revision,
+            "tok-1",
+            &node,
+            &ident,
+            async || {
+                tries += 1;
+                if tries == 1 {
+                    put_setup(&store, br#"{"version":1,"roles":["compute"]}"#).await;
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(tries, 2);
+        assert_eq!(roles, [Role::Compute].into());
+        assert_eq!(record_roles(&store, &node).await, [Role::Compute].into());
+        assert!(store.get(&tkey).await.unwrap().is_none());
+        store.shutdown().await.unwrap();
+    }
+
+    /// A setting that changes before every write: the join tries exactly [`SETUP_TRIES`] times,
+    /// then answers `ABORTED` "retry", having written nothing: the token at its revision, no
+    /// identity, no node record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_setting_that_keeps_changing_ends_the_join_with_retry_and_writes_nothing() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let node = Name::new("n1").unwrap();
+        let (tkey, revision, ident) = token_and_identity(&store, &node).await;
+        let mut tries = 0;
+        let s = enroll_with(
+            &store,
+            tkey.clone(),
+            revision,
+            "tok-1",
+            &node,
+            &ident,
+            async || {
+                tries += 1;
+                put_setup(&store, br#"{"version":1,"roles":["compute"]}"#).await;
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(tries, SETUP_TRIES);
+        assert_eq!(s.code(), tonic::Code::Aborted, "{s:?}");
+        assert!(s.message().ends_with("retry"), "{s:?}");
+        assert_eq!(store.get(&tkey).await.unwrap().unwrap().revision, revision);
+        let ikey = keys::node_identity(&node).unwrap();
+        assert!(store.get(&ikey).await.unwrap().is_none());
+        assert!(
+            store
+                .get(&keys::node(&node).unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
         store.shutdown().await.unwrap();
     }
 
@@ -1213,15 +1302,22 @@ mod tests {
         (tkey, revision, ident)
     }
 
-    /// #167 (`docs/SECURITY-NOTES.md`, **automatic setup**): the setting's key is named in the
-    /// join and in the API's settings file only, outside tests. Nothing else reads it, so nothing
-    /// gives roles from it to a node that has a record: an administrator's later change of a
-    /// node's roles is never undone (a source check, as the structural rule).
+    /// #167 (`docs/SECURITY-NOTES.md`, **automatic setup**): the word `newnodes` (the setting's
+    /// key, and its route) appears in the workspace's Rust code only in these files, outside the
+    /// integration tests (`crates/<crate>/tests/`): the join, which reads it; the API's settings
+    /// handlers and routes, which read and write it for an administrator; the CLI, which calls the
+    /// route; the type in `api/`, which names it in its documentation. Nothing else reads it, so
+    /// nothing gives roles from it to a node that has a record: an administrator's later change
+    /// of a node's roles is never undone. A source check: a signal, not a proof (a key built from
+    /// parts would pass it; a prefix reader such as the backup sees every key).
     #[test]
     fn the_setting_is_read_only_in_the_join() {
-        const ALLOWED: [&str; 2] = [
+        const ALLOWED: [&str; 5] = [
             "crates/controller/src/join.rs",
             "crates/apiserver/src/settings.rs",
+            "crates/apiserver/src/routes.rs",
+            "crates/cli/src/main.rs",
+            "api/src/settings.rs",
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut found = Vec::new();
@@ -1237,19 +1333,22 @@ mod tests {
                     }
                 } else if kind.is_file()
                     && path.extension().is_some_and(|e| e == "rs")
-                    && std::fs::read_to_string(&path)
-                        .unwrap()
-                        .contains(r#""newnodes""#)
+                    && std::fs::read_to_string(&path).unwrap().contains("newnodes")
                 {
                     let rel = path.strip_prefix(&root).unwrap();
                     found.push(rel.to_string_lossy().into_owned());
                 }
             }
         }
-        // Tests name the key to write it; they are not the platform.
+        // Integration tests name the key to write it; they are not the platform. A test module
+        // under `src/` is not exempt.
+        let integration = |f: &str| {
+            let parts: Vec<&str> = f.split('/').collect();
+            parts.len() > 3 && parts[0] == "crates" && parts[2] == "tests"
+        };
         let outside: Vec<_> = found
             .iter()
-            .filter(|f| !ALLOWED.contains(&f.as_str()) && !f.split('/').any(|p| p == "tests"))
+            .filter(|f| !ALLOWED.contains(&f.as_str()) && !integration(f))
             .collect();
         assert!(outside.is_empty(), "the setting is named in {outside:?}");
         for f in ALLOWED {
