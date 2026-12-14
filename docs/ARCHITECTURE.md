@@ -163,6 +163,19 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   current record is being added, leave for its latest record otherwise). No instance, volume key
   or host target. A controller that does not lead
   refuses its `Sync` "register first".
+- **Node states: placement** (#167 PR 5; owner's decisions Q256, Q257 a, Q258 a, Q264, Q265 c). A node's spec carries
+  `placement`, the node's own (`eligible`, the default and not written, or `ineligible`), and `role_placement`, a map
+  from a role to the same words, which takes `compute` only in this release; they replaced `spec.unschedulable`. Both
+  are set by an administrator through the node update, a change of either only with the node's etag (so a blind
+  update never reopens a node); `maintenance` is in the format and refused. An entry exists only for a role the node
+  holds: refused otherwise, and dropped by the API server in the write that takes the role away (RR-6's one
+  transaction, the one that opens its removal), so a role given back starts `eligible`. The effective placement of a
+  role is the stricter of the node's and the role's (`NodeSpec::placement_of` in `api/src/node.rs`, computed at each
+  read and never written; #167 PR 6 adds the role's health). The scheduler places a new instance only on a node whose
+  effective `compute` is `eligible` (`NodeSpec::takes_instances`), and a new image import only goes to a pool whose
+  node's own placement is `eligible` (`images_once`). Nothing else reads it: it stops and moves nothing, starts and
+  ends no removal, and the node is not told. A node's deletion closes the node with its phase and puts the earlier
+  placement back if the deletion is refused or fails.
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
   `World::roles_of`), takes them only from a complete comparison and keeps them whole
   (`<data>/roles.json`, `crates/agent/src/roles.rs`). Its guest paths (the QEMU runtime, the
@@ -1066,7 +1079,7 @@ and onboarded with TPM attestation.
 | M0 | Raft controller, apiserver, CLI, node join with mTLS, immutable image, one node |
 | M1 | VMs on one node, local storage, cloud-init metadata, console |
 | R1 Single node | M1 made releasable on one node: node certificate renewal, separate release signing keys, release process with build attestations, CLI image and network commands, extension trust (in-place image update moved to R2) |
-| R2 Cluster | Three controllers, API on the network, node roles, witness, cordon, lost-node removal, beginning of the binary split, TPM policy review |
+| R2 Cluster | Three controllers, API on the network, node roles, witness, node placement states, lost-node removal, beginning of the binary split, TPM policy review |
 | R3 Tenancy | Organizations, folders and projects, users from an external OIDC provider, access control, organization policies, audit log, API description, Terraform |
 | R4 Storage | Storage release, before network: disk uses and storage profiles, image uploads kept on storage every controller can reach, Ceph RBD run by the storage role (hyperconverged or dedicated nodes), encryption on every backend, live moves of volumes |
 | R4-v2 Storage | Second storage release: snapshots, clones as full copies, storage QoS, object storage, file storage, external storage, standby replica |

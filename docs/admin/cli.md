@@ -101,6 +101,8 @@ torngat node set-roles n2 compute        # or controller,compute; none removes a
 torngat node set-roles n2 compute,standby-controller [--peer-address 10.0.0.2[:7445]]
 torngat node set-roles n3 compute,controller [--peer-address 10.0.0.3[:7445]]
 torngat node set-host-version n2 2026.2.0   # none clears it
+torngat node ineligible n2 [--role compute]  # no new work on the node, or no new instance only
+torngat node eligible n2 [--role compute]
 torngat node removals [n2] [--ended]
 torngat node force-remove n2 standby-controller [--confirm n2] [--drop-report-time]   # or controller
 ```
@@ -115,6 +117,11 @@ node reports, a hint to check on the node ([A recovery cut short](backup.md#a-re
 has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles)). Unknown role names are refused, and so is removing `compute` while an instance is assigned to the node (see
 [Roles](nodes.md#roles)).
 `node set-roles` keeps a node's target host version; `node set-host-version <node> none` clears it.
+`node ineligible` stops placing new instances and new image imports on a node; with `--role compute`, new instances
+only. `node eligible` opens it again. Each reads the node and sends its spec back with the etag (again after a `409`).
+`node list` shows the node's own placement (`PLACEMENT`); `set-roles`, `set-labels` and `set-host-version` keep it, and
+taking `compute` away drops the role's own (see
+[Stop placing work on a node or on compute](nodes.md#stop-placing-work-on-a-node-or-on-compute)).
 `standby-controller` makes the node a member of the controllers' store; `--peer-address` is where the other members
 reach it (see [Standby controllers](nodes.md#standby-controllers)); without it, `set-roles` prints the address it took.
 A standby answers the API too, on port 8443, and sends every request but the version to the controller that leads:

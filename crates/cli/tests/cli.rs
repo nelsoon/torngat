@@ -601,6 +601,81 @@ async fn nodes_are_registered_and_labelled_through_the_api() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #167 PR 5: `node ineligible` and `node eligible`, for the node and with `--role compute`, through
+/// the API; `node list` shows the node's own placement. `set-roles`, `set-labels` and
+/// `set-host-version` send the spec back and keep a placement; `set-roles` that takes `compute`
+/// away loses its entry with the role, on the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn set_roles_keeps_a_placement() {
+    let e = Env::new().await;
+    let o = e.ok(&["node", "ineligible", "n1"]).await;
+    assert_eq!(o.json()["spec"]["placement"], "ineligible");
+    let o = e
+        .ok(&["node", "ineligible", "n1", "--role", "compute"])
+        .await;
+    assert_eq!(
+        o.json()["spec"]["role_placement"],
+        json!({"compute": "ineligible"})
+    );
+    let o = e.ok(&["node", "list"]).await;
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert!(lines[0].contains("PLACEMENT"), "{}", o.stdout);
+    assert!(lines[1].contains("ineligible"), "{}", o.stdout);
+    // Only for compute, and only while the node holds it.
+    let o = e
+        .run(&["node", "ineligible", "n1", "--role", "storage"])
+        .await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("only compute"), "{}", o.stderr);
+
+    let o = e.ok(&["node", "set-roles", "n1", "compute,storage"]).await;
+    assert_eq!(o.json()["spec"]["placement"], "ineligible");
+    assert_eq!(
+        o.json()["spec"]["role_placement"],
+        json!({"compute": "ineligible"})
+    );
+    let o = e.ok(&["node", "set-labels", "n1", "rack=r1"]).await;
+    assert_eq!(o.json()["spec"]["placement"], "ineligible");
+    e.ok(&["node", "set-host-version", "n1", "2026.2.0"]).await;
+    let o = e.ok(&["node", "get", "n1"]).await;
+    assert_eq!(
+        o.json()["spec"]["role_placement"],
+        json!({"compute": "ineligible"})
+    );
+    // `compute` taken away: its entry goes with it; the node's stays.
+    let o = e.ok(&["node", "set-roles", "n1", "storage"]).await;
+    assert_eq!(o.json()["spec"]["placement"], "ineligible");
+    assert!(
+        o.json()["spec"].get("role_placement").is_none(),
+        "{}",
+        o.stdout
+    );
+    let o = e
+        .run(&["node", "ineligible", "n1", "--role", "compute"])
+        .await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("does not hold compute"), "{}", o.stderr);
+
+    let o = e.ok(&["node", "eligible", "n1"]).await;
+    assert!(o.json()["spec"].get("placement").is_none(), "{}", o.stdout);
+    e.ok(&["node", "set-roles", "n1", "compute"]).await;
+    e.ok(&["node", "ineligible", "n1", "--role", "compute"])
+        .await;
+    let o = e.ok(&["node", "eligible", "n1", "--role", "compute"]).await;
+    assert!(
+        o.json()["spec"].get("role_placement").is_none(),
+        "{}",
+        o.stdout
+    );
+    let o = e.ok(&["node", "list"]).await;
+    let row = o.stdout.lines().nth(1).unwrap();
+    assert!(
+        row.contains(" eligible ") && !row.contains("ineligible"),
+        "{row}"
+    );
+    e.store.shutdown().await.unwrap();
+}
+
 /// #167: `new-nodes show` and `new-nodes set-roles` through the API; a member role is refused
 /// by it, and the setting is as it was.
 #[tokio::test(flavor = "multi_thread")]
