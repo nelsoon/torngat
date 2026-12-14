@@ -1627,6 +1627,139 @@ async fn put_voters_is_not_checked_against_the_level() {
     e.store.shutdown().await.unwrap();
 }
 
+const NEW_NODES: &str = "/v1/platform/settings/newnodes";
+
+/// Where the automatic setup is stored: the key the controller's join reads.
+fn new_nodes_key() -> torngat_store::Key {
+    torngat_store::Key::new("platform", ["settings", "newnodes"]).unwrap()
+}
+
+/// The roles new nodes receive at their join (#167, `docs/SECURITY-NOTES.md`, **automatic
+/// setup**): read and written by administrators only (no key, another key: `401`); no record
+/// reads no role; a `PUT` stores exactly the versioned record the join reads (the known answer of
+/// `the_new_nodes_setting_known_answer`); with the etag a `GET` gave, the write is made only if
+/// the setting has not changed since (`409`); a stored value that does not decode is a `500`,
+/// never read as a value, and a `PUT` without an etag replaces it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_administrator_sets_the_new_nodes_setting() {
+    let e = env().await;
+    let put = || Some(json!({"roles": ["compute"]}));
+    for (m, body) in [("GET", None), ("PUT", put())] {
+        let (s, _) = call(&e.app, m, NEW_NODES, body.clone(), false).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{m}");
+        let (s, _) = call_as(&e.app, m, NEW_NODES, body, other_key()).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{m}");
+    }
+    assert!(e.store.get(&new_nodes_key()).await.unwrap().is_none());
+
+    // No record: no role, at the etag of revision 0.
+    let (s, v) = call(&e.app, "GET", NEW_NODES, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let none = revision::etag(testing::cluster(), 0).0;
+    assert_eq!(streams_and_etag(v), (json!({"roles": []}), json!(none)));
+
+    let (s, v) = call(&e.app, "PUT", NEW_NODES, put(), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (v, put_etag) = streams_and_etag(v);
+    assert_eq!(v, json!({"roles": ["compute"]}));
+    let (v, etag) = streams_and_etag(call(&e.app, "GET", NEW_NODES, None, true).await.1);
+    assert_eq!((v, &etag), (json!({"roles": ["compute"]}), &put_etag));
+    // Stored as the record the join reads, byte for byte.
+    let raw = e.store.get(&new_nodes_key()).await.unwrap().unwrap().value;
+    assert_eq!(raw, br#"{"version":1,"roles":["compute"]}"#);
+
+    // With the etag read: taken once; a second change from the same reading is refused and
+    // changes nothing; the etag of revision 0 once a record exists is refused too.
+    let (s, v) = call(
+        &e.app,
+        "PUT",
+        NEW_NODES,
+        Some(json!({"roles": ["storage", "compute"], "etag": etag.clone()})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for stale in [etag, json!(none)] {
+        let (s, v) = call(
+            &e.app,
+            "PUT",
+            NEW_NODES,
+            Some(json!({"roles": [], "etag": stale})),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    }
+    let raw = e.store.get(&new_nodes_key()).await.unwrap().unwrap().value;
+    assert_eq!(raw, br#"{"version":1,"roles":["compute","storage"]}"#);
+
+    // No role at all: stored as such, and read back as no role.
+    let (s, v) = call(&e.app, "PUT", NEW_NODES, Some(json!({"roles": []})), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let raw = e.store.get(&new_nodes_key()).await.unwrap().unwrap().value;
+    assert_eq!(raw, br#"{"version":1,"roles":[]}"#);
+
+    // A stored value that does not decode (another version) is never read as a value; a `PUT`
+    // without an etag replaces it.
+    e.store
+        .put(
+            new_nodes_key(),
+            br#"{"version":2,"roles":["compute"]}"#.to_vec(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    let (s, _) = call(&e.app, "GET", NEW_NODES, None, true).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    let (s, v) = call(&e.app, "PUT", NEW_NODES, put(), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (v, _) = streams_and_etag(call(&e.app, "GET", NEW_NODES, None, true).await.1);
+    assert_eq!(v, json!({"roles": ["compute"]}));
+    e.store.shutdown().await.unwrap();
+}
+
+/// #167 (owner's decision Q251 a): the automatic setup gives `compute`, `storage` and `gateway`
+/// only. A role that makes a member of the store, an unknown role name, a body of another form or
+/// not JSON is refused (`400`), and the setting is as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_setup_refuses_member_roles_and_unknown_roles() {
+    let e = env().await;
+    let (s, v) = call(
+        &e.app,
+        "PUT",
+        NEW_NODES,
+        Some(json!({"roles": ["compute", "storage", "gateway"]})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let before = e.store.get(&new_nodes_key()).await.unwrap().unwrap();
+    for bad in [
+        json!({"roles": ["controller"]}),
+        json!({"roles": ["compute", "standby-controller"]}),
+        json!({"roles": ["worker"]}),
+        json!({"roles": ["Compute"]}),
+        json!({"roles": "compute"}),
+        json!({"roles": ["compute"], "version": 1}),
+        json!({"roles": ["compute"], "extra": 1}),
+        json!({}),
+        json!(["compute"]),
+        json!({"roles": ["compute"], "etag": "nope"}),
+    ] {
+        let (s, v) = call(&e.app, "PUT", NEW_NODES, Some(bad.clone()), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    let (s, v) = call_raw(&e.app, "PUT", NEW_NODES, b"{not json".to_vec(), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v:?}");
+    let after = e.store.get(&new_nodes_key()).await.unwrap().unwrap();
+    assert_eq!(
+        (after.revision, after.value),
+        (before.revision, before.value),
+        "unchanged"
+    );
+    e.store.shutdown().await.unwrap();
+}
+
 const POOLS: &str = "/v1/platform/storagePools";
 const TYPES: &str = "/v1/platform/volumeTypes";
 const UID: &str = "0193a000-0000-7000-8000-000000000001";

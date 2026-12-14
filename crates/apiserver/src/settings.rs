@@ -5,8 +5,8 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use torngat_api::Etag;
 use torngat_api::settings::{
-    BootSettings, ImageSettings, LevelHold, LevelSettings, NodeStreams, NodeStreamsSettings,
-    StreamsFrom, TpmSettings,
+    BootSettings, ImageSettings, LevelHold, LevelSettings, NewNodes, NewNodesSettings, NodeStreams,
+    NodeStreamsSettings, StreamsFrom, TpmSettings,
 };
 use torngat_members::level::{self, LevelError, Stored};
 use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_KEY, TpmPolicy};
@@ -88,6 +88,18 @@ pub async fn get_boot(State(st): State<AppState>) -> Result<Json<BootSettings>, 
     Ok(Json(boot_settings(policy, etag)))
 }
 
+/// The write's precondition for a setting's `etag` as `GET` gave it: the record at that revision,
+/// or none yet for that of revision 0. Without one, unconditional.
+fn precondition(st: &AppState, etag: Option<&Etag>) -> Result<Precondition, ApiError> {
+    Ok(match etag {
+        None => Precondition::None,
+        Some(e) => match etag_position(st.cluster, e)? {
+            0 => Precondition::Absent,
+            rev => Precondition::Revision(rev),
+        },
+    })
+}
+
 /// Replaces the setting. With an `etag` (as `GET` gives it), only if the setting has not changed
 /// since (that of revision 0: only if there is no record yet), otherwise `409`: a read, change
 /// and write (`torngat boot add-signer`) loses no change made meanwhile. Without one,
@@ -98,13 +110,7 @@ pub async fn put_boot(
 ) -> Result<Json<BootSettings>, ApiError> {
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
-    let precondition = match &req.etag {
-        None => Precondition::None,
-        Some(e) => match etag_position(st.cluster, e)? {
-            0 => Precondition::Absent,
-            rev => Precondition::Revision(rev),
-        },
-    };
+    let precondition = precondition(&st, req.etag.as_ref())?;
     let policy = BootPolicy {
         version: BOOT_POLICY_VERSION,
         required: req.required,
@@ -178,13 +184,7 @@ pub async fn put_node_streams(
     b: Result<Json<NodeStreamsSettings>, JsonRejection>,
 ) -> Result<Json<NodeStreamsSettings>, ApiError> {
     let req = body(b)?;
-    let precondition = match &req.etag {
-        None => Precondition::None,
-        Some(e) => match etag_position(st.cluster, e)? {
-            0 => Precondition::Absent,
-            rev => Precondition::Revision(rev),
-        },
-    };
+    let precondition = precondition(&st, req.etag.as_ref())?;
     let rev = st
         .store
         .put(
@@ -202,6 +202,70 @@ pub async fn put_node_streams(
     tracing::info!(streams = ?req.streams, "where nodes take their stream changed");
     Ok(Json(NodeStreamsSettings {
         streams: req.streams,
+        etag: Some(etag(st.cluster, rev)),
+    }))
+}
+
+/// The roles a new node receives at its join (#167), as the controller's join reads it
+/// (`torngat_controller::join`; this crate does not depend on the controller's, so the key is
+/// named here too). Besides the join, only the API's settings, its routes, the CLI and the type in
+/// `api/` name it (source check `the_setting_is_read_only_in_the_join`).
+fn new_nodes_key() -> Result<Key, ApiError> {
+    Key::new("platform", ["settings", "newnodes"]).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+/// The setting and the etag of its record (that of revision 0: no record yet, which reads no
+/// role). A stored value that does not decode is an error, never read as a value.
+pub async fn get_new_nodes(State(st): State<AppState>) -> Result<Json<NewNodesSettings>, ApiError> {
+    let (roles, etag) = match st.store.get(&new_nodes_key()?).await? {
+        Some(v) => (
+            NewNodes::decode(&v.value)
+                .map_err(|e| {
+                    ApiError::Internal(format!(
+                        "the stored setting for new nodes is unreadable: {e}"
+                    ))
+                })?
+                .roles()
+                .clone(),
+            etag(st.cluster, v.revision),
+        ),
+        None => (Default::default(), etag(st.cluster, 0)),
+    };
+    Ok(Json(NewNodesSettings {
+        roles,
+        etag: Some(etag),
+    }))
+}
+
+/// Replaces the setting, stored as the versioned record the join reads ([`NewNodes`]): `compute`,
+/// `storage` and `gateway` only (a role that makes a member of the store is refused, Q251 a). With
+/// an `etag` (as `GET` gives it), only if the setting has not changed since, otherwise `409`;
+/// without one, unconditionally (it also replaces a stored value that does not decode).
+pub async fn put_new_nodes(
+    State(st): State<AppState>,
+    b: Result<Json<NewNodesSettings>, JsonRejection>,
+) -> Result<Json<NewNodesSettings>, ApiError> {
+    let req = body(b)?;
+    let setting = NewNodes::new(req.roles).map_err(ApiError::InvalidArgument)?;
+    let precondition = precondition(&st, req.etag.as_ref())?;
+    let rev = st
+        .store
+        .put(
+            new_nodes_key()?,
+            serde_json::to_vec(&setting)?,
+            precondition,
+        )
+        .await
+        .map_err(|e| match e {
+            StoreError::PreconditionFailed { .. } => ApiError::Aborted(
+                "the setting for new nodes changed; read it again and retry".into(),
+            ),
+            e => e.into(),
+        })?;
+    let names: Vec<&str> = setting.roles().iter().map(|r| r.name()).collect();
+    tracing::info!(roles = ?names, "the roles new nodes receive at their join changed");
+    Ok(Json(NewNodesSettings {
+        roles: setting.roles().clone(),
         etag: Some(etag(st.cluster, rev)),
     }))
 }
