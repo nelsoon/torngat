@@ -224,9 +224,9 @@ impl Held {
 /// leadership before each write:
 ///
 /// 1. opens a removal (number plus 1) where the role is absent, none is open, and an instance is
-///    assigned to the node or the node reports its compute side not `off` (a repair: a role
-///    taken away before this release, a restore, an instance placed by a pass that read the
-///    roles before, or after an end); in one transaction conditioned on the node record as read,
+///    assigned to the node or the node reports its compute side not `off`, of no removal or of
+///    another than the one that ended last (a repair: a role taken away before this release, a
+///    restore, an instance placed by a pass that read the roles before, or after an end); in one transaction conditioned on the node record as read,
 ///    so that no record is left for a node deleted meanwhile;
 /// 2. ends one `cancelled` where the role is back and it has no force (a repair: the API gives
 ///    the role back and cancels in one write);
@@ -436,8 +436,14 @@ async fn one_node(
         return Ok(None);
     }
     // 1. Open one where something is still there (spec 4.6.1: an instance assigned, or a report
-    // that is not `off`).
-    let reports_held = report.is_some_and(|c| c.state != torngat_api::node::ComputeState::Off);
+    // that is not `off`). A report of the removal that ended last is not one: it is that
+    // removal's, stored before the node took its end (a `forced` end leaves it `held` with
+    // `swept`); a report of another number, or of none, is.
+    let last_number = record.as_ref().map(|(_, r)| r.number);
+    let reports_held = report.is_some_and(|c| {
+        c.state != torngat_api::node::ComputeState::Off
+            && (last_number.is_none() || c.removal != last_number)
+    });
     let r = match open {
         Some(r) => r.clone(),
         None if !held.is_empty() || reports_held => {
@@ -1262,6 +1268,49 @@ mod tests {
             steps.last(),
             Some(&ComputeStep::Ended(n("n1"), 1, End::Forced))
         );
+        s.shutdown().await.unwrap();
+    }
+
+    /// The node's report of the removal that just ended is not a reason for another: after a
+    /// `forced` end (its report still `held`, `swept` of that number) an empty node gets no
+    /// removal 2, at the next passes. A report of no number, or of another, still opens one (spec 4.6.1:
+    /// `a_report_that_is_not_off_opens_a_removal_after_one_ended`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_report_of_the_removal_that_ended_opens_no_other() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], report("held", Some(1), None)).await;
+        instance(&s, "vm", Some("n1"), "running", "running", 2, json!({})).await;
+        write(&s, "n1", waiting()).await;
+        compute_once(&s, at(100)).await.unwrap();
+        node(&s, "n1", &[], report("held", Some(1), Some(1))).await;
+        let steps = compute_once(&s, at(200)).await.unwrap();
+        assert_eq!(
+            steps.last(),
+            Some(&ComputeStep::Ended(n("n1"), 1, End::Forced))
+        );
+        for now in [300, 400] {
+            let steps = compute_once(&s, at(now)).await.unwrap();
+            assert!(steps.is_empty(), "{steps:?}");
+        }
+        assert_eq!(record(&s, "n1").await.unwrap().number, 1);
+        s.shutdown().await.unwrap();
+    }
+
+    /// The same after a `done` end: a report of that number not `off` since (as one stored late)
+    /// opens no removal 2 on an empty node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_report_of_a_removal_done_opens_no_other() {
+        let (_dir, s) = store().await;
+        node(&s, "n2", &[], report("off", Some(1), None)).await;
+        write(&s, "n2", Removal::open(1, at(0))).await;
+        let steps = compute_once(&s, at(500)).await.unwrap();
+        assert_eq!(steps, vec![ComputeStep::Ended(n("n2"), 1, End::Done)]);
+        node(&s, "n2", &[], report("held", Some(1), None)).await;
+        for now in [600, 700] {
+            let steps = compute_once(&s, at(now)).await.unwrap();
+            assert!(steps.is_empty(), "{steps:?}");
+        }
+        assert_eq!(record(&s, "n2").await.unwrap().number, 1);
         s.shutdown().await.unwrap();
     }
 }

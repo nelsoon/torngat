@@ -534,7 +534,8 @@ of the model from day one.
   administrator's request with a wait of 0 to 24 hours (`forceRemoveRole`, `wait_seconds`),
   replaced or withdrawn (`withdrawForce`) until it starts. Each round, after the member removal
   pass, the leader's compute pass (`removals::compute_once`) opens a removal for a node whose role
-  is gone, with none open and something still there (an instance, or a report that is not `off`;
+  is gone, with none open and something still there (an instance, or a report that is not `off`
+  and is not of the removal that ended last;
   in one transaction conditioned on the node record as read) and cancels one without a force
   whose role is back (repairs), takes stopped instances off the node, ends the removal `done` once
   no instance is left and the node reports `off` for that number, else writes `force_started` once
