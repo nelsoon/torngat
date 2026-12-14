@@ -2466,6 +2466,10 @@ mod tests {
         for (p, word) in words {
             assert_eq!(serde_json::to_value(p)?, serde_json::json!(word));
             assert_eq!(p.name(), word);
+            assert_eq!(
+                serde_json::from_str::<Placement>(&format!("\"{word}\""))?,
+                p
+            );
         }
         // A spec of the release before, with its `unschedulable`, is read; the flag is not kept.
         let old: NodeSpec = serde_json::from_str(r#"{"roles":[],"unschedulable":true}"#)?;

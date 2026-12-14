@@ -58,9 +58,10 @@ node; without them no update can be made.
   does.
 - The placement of `compute` goes with the role: taking `compute` away drops it, and the role given back is
   `eligible`.
-- Update every controller and API server together: one of the previous version that writes a node's record (a status
-  report, a change of roles) drops both fields, and the node takes new work again. Going back to the previous version
-  likewise opens every node.
+- **Update every controller before you make a node or its compute ineligible.** A controller or API server of the
+  previous version that writes a node's record (a status report, a change of roles) drops both fields, and the node
+  takes new work again. After going back to an earlier release, every node is eligible again; set the placements again
+  once you have upgraded.
 
 ## Roles for new nodes
 

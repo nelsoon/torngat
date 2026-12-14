@@ -328,12 +328,13 @@ a node closed across role changes, close the node, not the role: role changes ne
 
 **Through the API.** The placement is part of the node's spec:
 `{"etag": ..., "spec": {"roles": ["compute"], "placement": "ineligible", "role_placement": {"compute": "ineligible"}}}`.
-`eligible` is the field left out (sending `"placement": "eligible"` is refused as an unknown field, as for any field
-the API does not write back; `{"compute": "eligible"}` in `role_placement` is the same as no entry).
+`eligible` is the field left out, and both ways work: `"placement": "eligible"` is the same as no `placement`, and
+`{"compute": "eligible"}` or an empty `{}` in `role_placement` the same as no entry. The node is returned and stored
+without them.
 
 - A change of either needs the node's **etag**. A body without one that leaves the fields out would reopen the node,
-  so it is refused while the node or its `compute` is `ineligible` (`changing the placement of a node needs the etag
-  of the node`). Read the node and send its spec back whole, which is what `set-roles`, `set-labels` and
+  so it is refused while the node or its `compute` is `ineligible` (`this body leaves out or changes the node's
+  placement (or its compute's), which would reopen or close it: send the spec back as read, or send the etag`). Read the node and send its spec back whole, which is what `set-roles`, `set-labels` and
   `set-host-version` do: they keep the placement. A status report of the node between your read and your write
   changes the etag (`409`): read again. The `eligible` and `ineligible` commands do that by themselves.
 - A body that takes `compute` away may carry its stored placement (it is dropped) or leave it out; one that carries
