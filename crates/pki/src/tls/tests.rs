@@ -104,6 +104,17 @@ fn previous_release() -> Arc<CryptoProvider> {
     Arc::new(p)
 }
 
+/// A server of the previous release, in the group it chose. Its rustls (0.23.48 and before) took
+/// the first group of the client's list that it had: X25519, for a client of either release.
+/// rustls 0.23.49 ranks the groups itself (P-384 before X25519, whatever either side's order), so
+/// [`previous_release`] as a server would choose P-384, which the previous release never did.
+/// Limited to X25519, the stand-in chooses as the previous release did.
+fn previous_release_server() -> Arc<CryptoProvider> {
+    let mut p = (*previous_release()).clone();
+    p.kx_groups.retain(|g| g.name() == NamedGroup::X25519);
+    Arc::new(p)
+}
+
 fn names(groups: &[&'static dyn SupportedKxGroup]) -> Vec<NamedGroup> {
     groups.iter().map(|g| g.name()).collect()
 }
@@ -256,40 +267,46 @@ fn two_endpoints_of_this_release_negotiate_the_hybrid_exchange() {
 }
 
 /// During a rolling upgrade: either side of the previous release, which offers the classical
-/// exchanges only, still connects, with X25519 and no extra round trip (the client of this release
-/// sends an X25519 share beside the hybrid one).
+/// exchanges only, still connects. A client of the previous release gets P-384 from a server of
+/// this release, which ranks it before X25519 (rustls' rank, since 0.23.49), after one more round
+/// trip: the client sent an X25519 share only. A client of this release gets X25519 from a server
+/// of the previous release with no extra round trip: it sends an X25519 share beside the hybrid
+/// one.
 #[test]
 fn a_peer_of_the_previous_release_still_connects_with_a_classical_exchange() {
     let ca = Ca::generate().unwrap();
-    let classical = (
-        NamedGroup::X25519,
-        ProtocolVersion::TLSv1_3,
-        HandshakeKind::Full,
-    );
     assert_eq!(
         negotiate(
             &client(&ca, previous_release(), BOTH),
             &server(&ca, provider(), BOTH)
         ),
-        classical
+        (
+            NamedGroup::secp384r1,
+            ProtocolVersion::TLSv1_3,
+            HandshakeKind::FullWithHelloRetryRequest
+        )
     );
     assert_eq!(
         negotiate(
             &client(&ca, provider(), BOTH),
-            &server(&ca, previous_release(), BOTH)
+            &server(&ca, previous_release_server(), BOTH)
         ),
-        classical
+        (
+            NamedGroup::X25519,
+            ProtocolVersion::TLSv1_3,
+            HandshakeKind::Full
+        )
     );
 }
 
 /// The hybrid exchange exists in TLS 1.3 only: a peer that speaks TLS 1.2 alone gets a classical
-/// one, as before.
+/// one, P-384, which the server ranks before X25519 (rustls' rank, since 0.23.49).
 #[test]
 fn a_tls12_peer_gets_a_classical_exchange() {
     let ca = Ca::generate().unwrap();
     let tls12 = &[&rustls::version::TLS12];
     let expected = (
-        NamedGroup::X25519,
+        NamedGroup::secp384r1,
         ProtocolVersion::TLSv1_2,
         HandshakeKind::Full,
     );
@@ -340,14 +357,15 @@ fn a_peer_offering_only_p256_still_connects() {
 /// server is updated, the first handshake takes one more round trip (a HelloRetryRequest for the
 /// hybrid), then the client remembers the hybrid and needs none: the next connection resumes that
 /// session (with a hybrid exchange of its own), and a full handshake (a server that does not know
-/// the session, as after its restart) settles on the hybrid in one round trip.
+/// the session, as after its restart) settles on the hybrid in one round trip. The server of the
+/// previous release is [`previous_release_server`], which chooses X25519 as that release did.
 #[test]
 fn a_client_that_met_the_previous_release_gets_the_hybrid_once_its_peer_is_updated() {
     let ca = Ca::generate().unwrap();
     let c = client(&ca, provider(), BOTH);
     let tls13 = |group, kind| (group, ProtocolVersion::TLSv1_3, kind);
     assert_eq!(
-        negotiate(&c, &server(&ca, previous_release(), BOTH)),
+        negotiate(&c, &server(&ca, previous_release_server(), BOTH)),
         tls13(NamedGroup::X25519, HandshakeKind::Full)
     );
     let updated = server(&ca, provider(), BOTH);

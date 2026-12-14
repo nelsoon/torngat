@@ -924,8 +924,9 @@ controller, or an older CLI):
 | Both ends | Key exchange |
 |---|---|
 | this version | X25519 + ML-KEM-768 |
-| one end of the previous version | X25519, as before (classical) |
-| one end that speaks only TLS 1.2 | X25519, P-256 or P-384, as before (classical) |
+| a client of the previous version, a server of this version | P-384 (classical), after one more round trip on each connection |
+| a client of this version, a server of the previous version | X25519, as before (classical) |
+| one end that speaks only TLS 1.2 | P-384 if the server runs this version; X25519, P-256 or P-384 as before otherwise (classical) |
 | an image server on the Internet | what that server supports: many offer only classical exchanges |
 
 Every mix connects. Only a connection whose two ends run this version gets the post-quantum protection, so update
