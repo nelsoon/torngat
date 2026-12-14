@@ -130,8 +130,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   (`platform/settings/newnodes`, `torngat_api::settings::NewNodes`, versioned, strict reader; set
   by an administrator through `PUT /v1/platform/settings/newnodes`) names the roles a new node
   receives: `compute`, `storage`, `gateway`, never a member role (Q251 a). It is read in the join's
-  write only, and that write is conditional on it as read (at its revision, or absent; a change in
-  between of the setting or of the registration below makes the join read both again and write
+  write only, and that write is conditional on it as read (at its revision, or absent; if the
+  setting or the registration below changes in between, the join reads both again and writes
   again: three writes at most, then, for a token not bound to the name, one more read of the
   registration alone, so that an unbound token whose name was registered in the meantime is
   refused rather than told to retry; then `ABORTED`), so nothing
@@ -144,9 +144,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   (the same allow-list) and labels instead of the setup, also with no role. The join reads it with
   the setup, deletes it in its one write and conditions that write on it as read (absent, or at
   its revision); a registered name joins only with a token whose record names it (`check_token`,
-  Q253 b), checked again at each try. A restore does not bring back the registration of the name
-  it enrolls (`crates/torngatd/src/backup.rs`). Its fields for a TPM, a serial and a BMC address are refused
-  in this release. A node's labels are otherwise set by an administrator only, through the node
+  Q253 b), checked again at each try. A registration's fields for a TPM, a serial and a BMC
+  address are refused in this release. A restore does not bring back the registration of the name
+  it enrolls (`crates/torngatd/src/backup.rs`). A node's labels are otherwise set by an administrator only, through the node
   update. No removal record is made at a join: the
   role is in the record's first value. `Register` makes no record (a node with an identity and
   none is refused "node is not enrolled", and its heartbeat "register first"; it can still open
