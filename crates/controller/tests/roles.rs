@@ -1,6 +1,7 @@
 //! A node's roles come only from an administrator: a node that joined has none and gets no
 //! instance; `compute`, set through the API, makes the scheduler place on it, and taking it away
-//! places nothing new and stops nothing; nothing a node reports sets or keeps a role.
+//! places nothing new and stops nothing; nothing a node reports sets or keeps a role. The
+//! automatic setup, an administrator's setting, gives its roles to a new node at its join only.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -1168,5 +1169,164 @@ async fn nothing_is_placed_on_a_joining_node() {
     start(&cfg, runtime.clone());
     e.wait_active("n2").await;
     placed_on(&api, "vm-1", "n2").await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// Sets the roles new nodes receive at their join (#167, the automatic setup) through the API.
+async fn set_new_nodes(api: &axum::Router, roles: Value) {
+    let (s, v) = call(
+        api,
+        "PUT",
+        "/v1/platform/settings/newnodes",
+        Some(json!({ "roles": roles })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// #167 (owner's decision Q252 a): with the automatic setup holding `compute`, a node that joins
+/// has `compute` in its record from its join's write, and once it registers an instance is placed
+/// and started there with no administrator call for that node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_node_gets_the_roles_of_the_setup() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    set_new_nodes(&api, json!(["compute"])).await;
+    let cfg = joined(&e, "n2").await;
+    let node = stored(&e, "n2").await;
+    assert_eq!(node.spec.roles, [Role::Compute].into());
+    assert_eq!(node.status.phase, torngat_api::node::NodePhase::Joining);
+
+    let runtime = FakeRuntime::default();
+    start(&cfg, runtime.clone());
+    e.wait_active("n2").await;
+    create_instance(&api, "vm-1").await;
+    placed_on(&api, "vm-1", "n2").await;
+    runs_one(&runtime).await;
+    assert_eq!(stored(&e, "n2").await.spec.roles, [Role::Compute].into());
+    e.store.shutdown().await.unwrap();
+}
+
+/// #167, case 2: the setting turned on later gives nothing to a node that has a record: not at
+/// its registrations, not when its agent starts again, not by any pass of the controller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_exists_is_never_given_roles_by_the_setup() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = joined(&e, "n2").await;
+    assert!(stored(&e, "n2").await.spec.roles.is_empty());
+    let first = start(&cfg, FakeRuntime::default());
+    e.wait_active("n2").await;
+
+    set_new_nodes(&api, json!(["compute", "storage"])).await;
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    register(&mut c, json!({"agent_version": "9.9.9"}))
+        .await
+        .unwrap();
+    first.abort();
+    start(&cfg, FakeRuntime::default());
+    several_passes().await;
+    assert!(stored(&e, "n2").await.spec.roles.is_empty());
+    // A node that joins now gets them.
+    joined(&e, "n3").await;
+    assert_eq!(
+        stored(&e, "n3").await.spec.roles,
+        [Role::Compute, Role::Storage].into()
+    );
+    assert!(stored(&e, "n2").await.spec.roles.is_empty());
+    e.store.shutdown().await.unwrap();
+}
+
+/// #167, case 3: the setup gave `compute` at the join; an administrator takes it away. The node's
+/// agent starts again, and a controller that starts over the same store (its own node index,
+/// passes and tables, as a new leader builds them) serves the node: the role stays away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operators_change_is_not_undone_by_the_setup() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    set_new_nodes(&api, json!(["compute"])).await;
+    let cfg = joined(&e, "n2").await;
+    assert_eq!(stored(&e, "n2").await.spec.roles, [Role::Compute].into());
+    let first = start(&cfg, FakeRuntime::default());
+    e.wait_active("n2").await;
+    let (s, v) = set_roles(&api, "n2", json!([])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // The agent starts again.
+    first.abort();
+    let again = start(&cfg, FakeRuntime::default());
+    several_passes().await;
+    assert!(stored(&e, "n2").await.spec.roles.is_empty());
+
+    // Another controller serves the node.
+    let ctl = torngat_controller::Controller::new(
+        e.store.clone(),
+        std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control = listener.local_addr().unwrap();
+    let tls = torngat_controller::TlsConfig {
+        cert: e.cert.clone(),
+        client_ca_pem: e.ca.cert_pem().as_bytes().to_vec(),
+    };
+    tokio::spawn(torngat_controller::serve(
+        ctl.clone(),
+        listener,
+        tls,
+        torngat_controller::Stop::never(),
+    ));
+    tokio::spawn(ctl.run_scheduler(Duration::from_millis(100)));
+    again.abort();
+    let cfg = AgentConfig {
+        controller_url: format!("https://{control}"),
+        ..cfg
+    };
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    register(&mut c, json!({"agent_version": "9.9.9"}))
+        .await
+        .unwrap();
+    start(&cfg, FakeRuntime::default());
+    several_passes().await;
+    assert!(stored(&e, "n2").await.spec.roles.is_empty());
+    e.store.shutdown().await.unwrap();
+}
+
+/// #167: a role given by the setup is in the node record's first value. No removal record of
+/// `compute` is made at the join, and the leader's removal pass writes nothing for the node,
+/// before and after it registers; the node's view lists no removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_given_at_the_join_opens_no_removal() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    set_new_nodes(&api, json!(["compute"])).await;
+    let cfg = joined(&e, "n2").await;
+    assert_eq!(stored(&e, "n2").await.spec.roles, [Role::Compute].into());
+    let removal = torngat_members::removal::removal_key(&n("n2"), Role::Compute).unwrap();
+    let nkey = torngat_controller::keys::node(&n("n2")).unwrap();
+    let joined_at = e.store.get(&nkey).await.unwrap().unwrap().revision;
+    several_passes().await;
+    assert!(e.store.get(&removal).await.unwrap().is_none());
+    assert_eq!(
+        e.store.get(&nkey).await.unwrap().unwrap().revision,
+        joined_at,
+        "the passes wrote nothing for the node"
+    );
+
+    start(&cfg, FakeRuntime::default());
+    e.wait_active("n2").await;
+    several_passes().await;
+    assert!(e.store.get(&removal).await.unwrap().is_none());
+    let (s, v) = call(&api, "GET", "/v1/platform/nodes/n2", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["status"]["role_removals"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "{v}"
+    );
     e.store.shutdown().await.unwrap();
 }
