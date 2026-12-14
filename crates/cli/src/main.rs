@@ -107,6 +107,9 @@ enum Command {
     /// voting controllers
     #[command(subcommand)]
     Streams(StreamsCmd),
+    /// The roles a new node receives when it joins (the automatic setup)
+    #[command(subcommand)]
+    NewNodes(NewNodesCmd),
     /// Boot proof: whether nodes must prove what they booted, and the Secure Boot certificates
     /// accepted
     #[command(subcommand)]
@@ -212,6 +215,20 @@ enum StreamsCmd {
     Leader,
     /// Nodes may take their stream from any voting controller, chosen from their name
     Voters,
+}
+
+#[derive(Subcommand, Debug)]
+enum NewNodesCmd {
+    /// Show the roles a new node receives when it joins
+    Show,
+    /// Replace the roles a new node receives when it joins: comma-separated among `compute`,
+    /// `storage` and `gateway`, or `none`. Only nodes that join afterwards get them; a node
+    /// already listed keeps its roles
+    SetRoles {
+        /// Comma-separated role names, or `none`
+        #[arg(value_parser = parse_roles)]
+        roles: Roles,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1332,6 +1349,21 @@ async fn streams(c: &Client, cmd: &StreamsCmd) -> Result<(), String> {
     Ok(())
 }
 
+/// `new-nodes show`, `new-nodes set-roles`: the answer is the setting as stored after.
+async fn new_nodes(c: &Client, cmd: &NewNodesCmd) -> Result<(), String> {
+    const PATH: &str = "/v1/platform/settings/newnodes";
+    let out = match cmd {
+        NewNodesCmd::Show => c.request("GET", PATH, None).await?,
+        NewNodesCmd::SetRoles { roles } => {
+            let body = json!({ "roles": roles.0 });
+            c.request("PUT", PATH, Some(body.to_string().into_bytes()))
+                .await?
+        }
+    };
+    print_json(&parse(&out)?);
+    Ok(())
+}
+
 /// Prints the client's version and, if the server answers, the server's.
 async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
@@ -1686,6 +1718,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
         }
         Command::Level(cmd) => level(c, cmd).await,
         Command::Streams(cmd) => streams(c, cmd).await,
+        Command::NewNodes(cmd) => new_nodes(c, cmd).await,
         Command::Boot(BootCmd::Show) => {
             print_boot(&parse(&c.request("GET", BOOT_SETTING, None).await?)?);
             Ok(())
@@ -3355,6 +3388,39 @@ mod tests {
             &["streams"][..],
             &["streams", "all"],
             &["streams", "voters", "now"],
+        ] {
+            let mut v = vec!["torngat"];
+            v.extend_from_slice(bad);
+            assert!(Cli::try_parse_from(v).is_err(), "{bad:?}");
+        }
+    }
+
+    /// #167: `new-nodes show` and `new-nodes set-roles <roles|none>`; an unknown role name is
+    /// refused here (a member role is refused by the API).
+    #[test]
+    fn new_nodes_commands() {
+        use torngat_api::node::Role;
+        assert!(matches!(
+            parsed(&["new-nodes", "show"]),
+            Command::NewNodes(NewNodesCmd::Show)
+        ));
+        for (arg, want) in [
+            ("compute", vec![Role::Compute]),
+            ("compute,storage", vec![Role::Compute, Role::Storage]),
+            ("none", vec![]),
+        ] {
+            match parsed(&["new-nodes", "set-roles", arg]) {
+                Command::NewNodes(NewNodesCmd::SetRoles { roles }) => {
+                    assert_eq!(roles.0, want, "{arg}")
+                }
+                c => panic!("{arg}: {c:?}"),
+            }
+        }
+        for bad in [
+            &["new-nodes"][..],
+            &["new-nodes", "set-roles"],
+            &["new-nodes", "set-roles", "worker"],
+            &["new-nodes", "show", "now"],
         ] {
             let mut v = vec!["torngat"];
             v.extend_from_slice(bad);
