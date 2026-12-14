@@ -1,7 +1,8 @@
 //! Torngat controller.
 //!
 //! - Serves the internal control protocol to node agents over mTLS.
-//! - Keeps node liveness as soft state in memory (never in Raft).
+//! - Keeps node liveness as soft state in memory (never in Raft); the leader records only a
+//!   change of a node's reachability, after a minute (`reachability`).
 //! - Schedules pending instances onto live compute nodes.
 //! - Applies agent reports to instance status and completes create operations.
 //! - Removes a deleted instance once its node reported it stopped (`deletes`).
@@ -29,6 +30,7 @@ pub mod member_certs;
 pub mod membership;
 mod node_index;
 mod ops;
+pub mod reachability;
 pub mod removals;
 mod scheduler;
 mod service;
@@ -61,24 +63,43 @@ pub use volume_keys::destroy_volume_keys_once;
 /// A node is considered alive if it sent a heartbeat within this window.
 pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A node is recorded `offline` (`status.reachability`, #167 PR 7, owner's decision Q267 a) once
+/// the leader has heard no heartbeat of it for this long, and has itself led for as long: shown to
+/// people and scripts, never decided from ([`LIVENESS_TIMEOUT`] decides). At least three times
+/// the agent's longest wait before it tries again, so that a controller restart or a change of
+/// leader, after which every node comes back spread over that wait, shows no node offline.
+pub const REACHABILITY_OFFLINE_AFTER: Duration = Duration::from_secs(60);
+
 /// In-memory liveness table. Rebuilt from heartbeats after a controller restart or failover.
 #[derive(Debug, Clone, Default)]
 pub struct Liveness(Arc<Mutex<HashMap<Name, Instant>>>);
 
 impl Liveness {
     pub fn touch(&self, n: &Name) {
+        self.touch_at(n, Instant::now());
+    }
+
+    /// Counts a heartbeat of `n` as heard at `at` ([`Liveness::touch`]: now; tests: a heartbeat
+    /// on a controlled clock).
+    pub fn touch_at(&self, n: &Name, at: Instant) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(n.clone(), Instant::now());
+            .insert(n.clone(), at);
     }
 
     pub fn is_live(&self, n: &Name) -> bool {
+        self.last_heard(n)
+            .is_some_and(|t| t.elapsed() < LIVENESS_TIMEOUT)
+    }
+
+    /// When this controller last counted a heartbeat (or a registration) of `n`, if it did.
+    pub fn last_heard(&self, n: &Name) -> Option<Instant> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(n)
-            .is_some_and(|t| t.elapsed() < LIVENESS_TIMEOUT)
+            .copied()
     }
 }
 
@@ -213,20 +234,30 @@ impl Controller {
     /// committed from one whose term has passed), so a pass still running when leadership is lost
     /// writes nothing that lands.
     pub async fn run_scheduler(self, every: Duration) {
+        use openraft::async_runtime::WatchReceiver as _;
         let mut last = Housekeeping::default();
         // Whether the last confirmation failed for want of an answer: logged once until it
         // succeeds again, not at every tick.
         let mut unanswered = false;
+        // Since when this controller leads, by its term: the reachability pass calls no node
+        // offline before it has led for `REACHABILITY_OFFLINE_AFTER` (its table starts empty).
+        let mut led: Option<(u64, Instant)> = None;
         loop {
             match self.store.confirm_leader().await {
                 Ok(()) => {
                     if std::mem::take(&mut unanswered) {
                         tracing::info!("confirmed as the leader again: scheduler rounds resume");
                     }
-                    self.round(&mut last).await;
+                    let term = self.store.raft().metrics().borrow_watched().current_term;
+                    let since = match led {
+                        Some((t, since)) if t == term => since,
+                        _ => Instant::now(),
+                    };
+                    led = Some((term, since));
+                    self.round(&mut last, since).await;
                 }
                 // Another controller leads, or none does yet; or this one is stopping.
-                Err(StoreError::NotLeader { .. } | StoreError::Closed) => {}
+                Err(StoreError::NotLeader { .. } | StoreError::Closed) => led = None,
                 Err(e) => {
                     if !std::mem::replace(&mut unanswered, true) {
                         tracing::warn!(error = %e,
@@ -239,7 +270,7 @@ impl Controller {
     }
 
     /// One round of [`Controller::run_scheduler`], started by the confirmed leader.
-    async fn round(&self, last: &mut Housekeeping) {
+    async fn round(&self, last: &mut Housekeeping, led_since: Instant) {
         let leads = || self.store.believes_leader();
         // First, so that this round's disks and interface passes release what it held.
         if let Err(e) = finish_deletes_once(self).await {
@@ -307,6 +338,19 @@ impl Controller {
         if let Err(e) = complete_operations_once(self).await {
             tracing::warn!(error = %e, "operation pass failed");
         }
+        if !leads() {
+            return;
+        }
+        if last
+            .reachability
+            .is_none_or(|t| t.elapsed() >= reachability::EVERY)
+        {
+            let now = (Instant::now(), time::OffsetDateTime::now_utc());
+            last.reachability = Some(now.0);
+            if let Err(e) = reachability::reachability_once(self, led_since, now).await {
+                tracing::warn!(error = %e, "reachability pass failed");
+            }
+        }
         if !leads()
             || last
                 .housekeeping
@@ -365,6 +409,7 @@ const CERTIFICATES_EVERY: Duration = Duration::from_secs(24 * 3600);
 struct Housekeeping {
     housekeeping: Option<Instant>,
     certificates: Option<Instant>,
+    reachability: Option<Instant>,
 }
 
 /// TLS for the control endpoint.

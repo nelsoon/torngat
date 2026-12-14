@@ -334,11 +334,77 @@ async fn a_role_given_back_is_eligible_once_ready() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Spec 5.3, row 1 before row 2 (case 40; #167 PR 7): `compute` taken away from a node with an
+/// instance, then the node recorded `offline` by the leader's pass: the role stays listed
+/// `removing` with its removal, the node's last report under `last` and the leader's last
+/// heartbeat as `last_time`; the node shows its reachability. That write changed the record's
+/// revision: an etag read before it is refused, as after a registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_being_removed_is_listed_while_the_node_is_offline() {
+    let e = env().await;
+    node(
+        &e,
+        json!(["compute"]),
+        json!({"state": "active", "instances": 1}),
+    )
+    .await;
+    instance_on_n1(&e).await;
+    let before = update(&e, |s| s["roles"] = json!([])).await;
+    // The node takes the roles and keeps the instance, then goes silent: the pass writes this.
+    node_status(&e, json!({"state": "held", "instances": 1})).await;
+    let offline = json!({"state": "offline", "since": "2026-12-14T10:02:00Z",
+        "last_seen": "2026-12-14T10:01:00Z"});
+    set_status(&e, "reachability", offline.clone()).await;
+    let (_, v) = call(&e.app, "GET", N1, None).await;
+    assert_eq!(v["status"]["reachability"], offline, "{v}");
+    let removing = (
+        json!("ineligible"),
+        json!("removing"),
+        json!("removing"),
+        json!("waiting"),
+    );
+    assert_eq!(compute(&v), removing, "{v}");
+    let h = &entry(&v, "compute")["health"];
+    assert_eq!(
+        (&h["removal"]["number"], &h["holders"]),
+        (&json!(1), &json!(1)),
+        "{v}"
+    );
+    assert_eq!(
+        h["last"],
+        json!({"state": "removing", "reason": "node_still_holds"}),
+        "{v}"
+    );
+    assert_eq!(h["last_time"], "2026-12-14T10:01:00Z", "{v}");
+    // The node keeps nothing more of it: `off` under `last`, still `removing`.
+    node_status(&e, json!({"state": "off", "instances": 0})).await;
+    let (_, v) = call(&e.app, "GET", N1, None).await;
+    assert_eq!(compute(&v), removing, "{v}");
+    assert_eq!(
+        entry(&v, "compute")["health"]["last"],
+        json!({"state": "off"})
+    );
+    // An update with the etag read before the pass's write is refused.
+    let body = json!({"etag": before["metadata"]["etag"], "spec": before["spec"]});
+    let (s, v) = call(&e.app, "PATCH", N1, Some(body)).await;
+    assert_eq!(
+        (s, v["error"]["status"].as_str()),
+        (StatusCode::CONFLICT, Some("ABORTED")),
+        "{v}"
+    );
+    e.store.shutdown().await.unwrap();
+}
+
 /// Sets the compute report of `n1` as a registration would, keeping its spec.
 async fn node_status(e: &Env, compute: Value) {
+    set_status(e, "compute", compute).await;
+}
+
+/// Sets `field` of `n1`'s status as the controller would, keeping its spec.
+async fn set_status(e: &Env, field: &str, value: Value) {
     let v = e.store.get(&node_key()).await.unwrap().unwrap();
     let mut record: Value = serde_json::from_slice(&v.value).unwrap();
-    record["status"]["compute"] = compute;
+    record["status"][field] = value;
     e.store
         .put(
             node_key(),
