@@ -160,9 +160,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   stores it with the node, validated: a report that decodes but fails its checks is dropped,
   warned about once, and the rest of the status is kept (none stored reads as not swept); a
   status that does not decode at all (a wrong type, for example) still refuses the whole
-  `Register` as a malformed node status. A restore or a recovery drops it. Nothing tells a node
-  a removal forced in this release: the controller's half (the removal record version 2, the
-  stored start of the force, the release of instances on `swept`) is RR-6.
+  `Register` as a malformed node status. A restore or a recovery drops it. The node is told a
+  removal forced only from the leader's stored start of its force (below, RR-6).
 - `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
   join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
   then the store, within `STOP_LIMIT` (90 s) or until a second signal; then it exits without
@@ -198,11 +197,15 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   operations or none, under one revision, and a caller told every failed condition. An apply
   writes its entries in one synced batch, so no reader sees a part of one, and a watch gets each
   entry's changes as one group (`Watch::next_group`; `next` gives them one by one, and a lag
-  falls between groups). A transaction is a log entry of its own version: a replica that does not
-  know the version stops rather than skip it. The join is the first caller outside the store
-  (its token's delete and the node's identity in one write, #258), with no gate: the operator must
-  update every controller to a release that reads the entry before the next join (alpha: all are
-  updated together); nothing checks it. A member on a build before #408 refuses the appends that
+  falls between groups; the node index applies a revision's changes whole before it tells any node
+  of them, so a node never gets two contents under one revision, and tells nothing from a group its
+  queue may have cut: a rebuild follows). A transaction is a log entry of its own version: a replica that does not
+  know the version stops rather than skip it. Its callers outside the store are the join
+  (its token's delete and the node's identity in one write, #258) and the API server's change of
+  `compute` in a node's roles and its node deletion (the node record and its removal record in one
+  write, #240 RR-6) and the leader's repair open of a removal of `compute` (conditioned on the
+  node record as read), with no gate: the operator must update every controller to a release that
+  reads the entry before the next of them (alpha: all are updated together); nothing checks it. A member on a build before #408 refuses the appends that
   hold it: if they are half or more of the voters, nothing commits from the first join on until
   enough are updated, and the join's write, answered not confirmed, commits then or is dropped if
   leadership moves first (whole or none, possibly later); fewer than half stop following. Nothing
@@ -522,9 +525,26 @@ of the model from day one.
   node, and for an administrator's act the fingerprint of the administrator's key;
   `crates/members/src/cleared.rs`), and a removal record per node for `compute`, the one role
   without a member record
-  (`platform/roleremovals/<node>/compute`, its number, changed by compare-and-swap;
-  `crates/members/src/removal.rs`, with the time limits and the state of a removal computed from
-  them; nothing writes it yet). The leader writes the cleared marks (role removal, RR-3): each
+  (`platform/roleremovals/<node>/compute`, version 2, its number, changed by compare-and-swap or
+  with the node record in one transaction; `crates/members/src/removal.rs`, with the time limit,
+  the force's due moment and start and the state of a removal computed from them). The API server
+  opens a removal of `compute` in the same write as the role is taken away, cancels one without a
+  force in the same write as it is given back (refused while a force waits or after it started),
+  and deletes the record with its node (not while a removal is open). A force of it is an
+  administrator's request with a wait of 0 to 24 hours (`forceRemoveRole`, `wait_seconds`),
+  replaced or withdrawn (`withdrawForce`) until it starts. Each round, after the member removal
+  pass, the leader's compute pass (`removals::compute_once`) opens a removal for a node whose role
+  is gone, with none open and something still there (an instance, or a report that is not `off`
+  and is not of the removal that ended last;
+  in one transaction conditioned on the node record as read) and cancels one without a force
+  whose role is back (repairs), takes stopped instances off the node, on the node's `off` for
+  that number takes off it the instances being deleted (Q268 a), ends the removal `done` once no
+  instance is left and the node reports `off` for that number, else writes `force_started` once
+  when the force is due, takes every instance off the node once the node reports `swept` for that
+  number (no volume: placed elsewhere; with a volume on the node: `pending`, waiting for it) and
+  ends the removal `forced`; each write after a confirmation of its leadership. The API server
+  refuses a force on a node that holds `compute`, and an update it undoes changes `compute` with
+  its removal record in one write. The node index tells a node `forced` only from the stored start. The leader writes the cleared marks (role removal, RR-3): each
   scheduler round, after the deletes, its removal pass (`crates/controller/src/removals.rs`)
   marks a removed record `reported` once its node's own stored report says that membership is
   cleared in this cluster at its id or above (with no other part held, clearing or unknown), or

@@ -1232,6 +1232,8 @@ async fn an_expired_certificate_is_refused_from_the_index() {
 #[derive(Debug)]
 pub(crate) struct Holds {
     pub instances_json: Vec<Vec<u8>>,
+    /// The roles it was last told (JSON of `NodeRoles`), if any.
+    pub roles: Option<Vec<u8>>,
 }
 
 /// A `Sync` stream for `node` with `cert`, run on `index` as the service runs it, for a node that
@@ -1293,8 +1295,10 @@ pub(crate) fn stream(
                 }
             }
             compared = true;
+            let lists = synced.lists().unwrap_or_default();
             let seen = Holds {
-                instances_json: synced.lists().unwrap_or_default().instances,
+                instances_json: lists.instances,
+                roles: lists.roles,
             };
             if out.send(Ok(seen)).await.is_err() {
                 return;
@@ -2348,4 +2352,257 @@ fn a_join_names_its_leader_by_its_pinned_key() {
     i.validate().unwrap();
     assert_eq!((rev, i.action), (30, MemberAction::Join));
     assert_eq!(i.leader.unwrap().spki_sha256, pin);
+}
+/// The rows of node `name`'s record (its roles) and, if given, its removal record of `compute`.
+fn roles_rows(name: &str, roles: &[&str], removal: Option<Vec<u8>>) -> Vec<(Key, Versioned)> {
+    let record = json!({
+        "metadata": {"name": name, "scope": Scope::Platform, "uid": Uuid::from_u128(1), "generation": 1},
+        "spec": {"roles": roles}, "status": {"phase": "active"}});
+    let mut rows = vec![(
+        keys::node(&n(name)).unwrap(),
+        Versioned {
+            revision: 3,
+            value: serde_json::to_vec(&record).unwrap(),
+        },
+    )];
+    if let Some(value) = removal {
+        let key = torngat_members::removal::removal_key(&n(name), torngat_api::node::Role::Compute)
+            .unwrap();
+        rows.push((key, Versioned { revision: 4, value }));
+    }
+    rows
+}
+
+/// What node `name` is told of its roles in a world of `rows`, as text.
+fn roles_told(rows: Vec<(Key, Versioned)>, name: &str) -> Result<Option<String>, ()> {
+    let layout = Layout::new().unwrap();
+    let w = World::build(&layout, rows, HashMap::new(), 0);
+    w.roles_of(&n(name))
+        .map(|o| o.map(|b| String::from_utf8(b).unwrap()))
+}
+
+/// A node is told `forced` only from the stored start (`force_started`, #240 RR-6, owner's
+/// decision Q240 b), never from a clock: a force whose due moment has long passed and that has no
+/// start is told as not forced; one with its start is told forced. A removal that is over, or of
+/// a role the node holds again, is not told. The same index serves the leader and every voting
+/// member (7d-2), so what one tells the other tells.
+#[test]
+fn a_node_is_told_forced_only_from_the_stored_start() {
+    use torngat_members::removal::{End, Removal, encode_removal};
+    let past_due = Removal::open(1, OffsetDateTime::UNIX_EPOCH)
+        .with_force(OffsetDateTime::UNIX_EPOCH, None, time::Duration::ZERO)
+        .unwrap();
+    let started = Removal {
+        force_started: Some(OffsetDateTime::UNIX_EPOCH),
+        ..past_due.clone()
+    };
+    let over = Removal {
+        ended: Some((OffsetDateTime::UNIX_EPOCH, End::Forced)),
+        ..started.clone()
+    };
+    let told = |roles: &[&str], r: &Removal| {
+        roles_told(
+            roles_rows("n1", roles, Some(encode_removal(r).unwrap())),
+            "n1",
+        )
+    };
+    assert_eq!(
+        told(&[], &past_due),
+        Ok(Some(
+            r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":false}]}"#
+                .into()
+        ))
+    );
+    assert_eq!(
+        told(&[], &started),
+        Ok(Some(
+            r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":true}]}"#
+                .into()
+        ))
+    );
+    for (roles, r) in [(&[][..], &over), (&["compute"][..], &past_due)] {
+        let t = told(roles, r).unwrap().unwrap();
+        assert!(!t.contains("removals"), "{t}");
+    }
+}
+
+/// A removal record that cannot be read tells nothing: the roles are not sent (the node keeps
+/// what it has), and never `forced`.
+#[test]
+fn an_unreadable_removal_record_tells_no_node_forced() {
+    for bad in [&b"{}"[..], br#"{"version":9,"number":1}"#] {
+        assert_eq!(
+            roles_told(roles_rows("n1", &[], Some(bad.to_vec())), "n1"),
+            Err(())
+        );
+    }
+    // Another node's roles are told as before.
+    let mut rows = roles_rows("n1", &[], Some(b"{}".to_vec()));
+    rows.extend(
+        roles_rows("n2", &["compute"], None)
+            .into_iter()
+            .map(|(k, mut v)| {
+                let mut node: Value = serde_json::from_slice(&v.value).unwrap();
+                node["metadata"]["name"] = json!("n2");
+                node["metadata"]["uid"] = json!(Uuid::from_u128(2));
+                v.value = serde_json::to_vec(&node).unwrap();
+                (k, v)
+            }),
+    );
+    assert_eq!(
+        roles_told(rows, "n2"),
+        Ok(Some(r#"{"version":1,"roles":["compute"]}"#.into()))
+    );
+}
+
+/// A change of a node's removal record wakes that node's stream, and no other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_record_wakes_its_node() {
+    let (_dir, store) = store().await;
+    let index = NodeIndex::start(store.clone());
+    assert!(index.sync().await);
+    let mut w: Vec<NodeWatch> = ["n1", "n2"].iter().map(|x| index.watch(&n(x))).collect();
+    for x in &mut w {
+        x.seen();
+    }
+    let key =
+        torngat_members::removal::removal_key(&n("n1"), torngat_api::node::Role::Compute).unwrap();
+    let r = torngat_members::removal::Removal::open(1, OffsetDateTime::UNIX_EPOCH);
+    store
+        .put(
+            key,
+            torngat_members::removal::encode_removal(&r).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(index.sync().await);
+    assert!(woken(&mut w[0]).await, "n1");
+    assert!(!woken(&mut w[1]).await, "n2");
+    store.shutdown().await.unwrap();
+}
+/// The changes of one transaction reach a node whole (#258, #240 RR-6): its node record without
+/// `compute` and its removal opened in one write are told together, so the first roles the node
+/// takes after it carry the removal (the index tracks the node once the whole revision is in;
+/// tracked between the two, it would tell the roles alone under that revision, and the node,
+/// which has the revision, would never take the removal). A transaction that deletes the node
+/// record and its removal record leaves nothing of either in the index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transactions_changes_reach_a_node_whole() {
+    use torngat_members::removal::{Removal, encode_removal, removal_key};
+    use torngat_store::{Condition, Operation, Transaction};
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let index = NodeIndex::start(store.clone());
+    assert!(index.sync().await);
+    let mut rx = stream(&index, &store, "n1", cert, crate::service::STREAM_SYNC);
+    let first = rx.recv().await.unwrap().unwrap();
+    assert_eq!(
+        first
+            .roles
+            .map(|r| String::from_utf8(r).unwrap())
+            .as_deref(),
+        Some(r#"{"version":1,"roles":["compute"]}"#)
+    );
+    let key = keys::node(&n("n1")).unwrap();
+    let removal = removal_key(&n("n1"), torngat_api::node::Role::Compute).unwrap();
+    let mut record: Value = serde_json::from_slice(&node_record("n1", node_uid("n1"))).unwrap();
+    record["spec"]["roles"] = json!([]);
+    let open = encode_removal(&Removal::open(1, OffsetDateTime::UNIX_EPOCH)).unwrap();
+    store
+        .transact(Transaction::new(
+            vec![Condition::Absent {
+                key: removal.clone(),
+            }],
+            vec![
+                Operation::Put {
+                    key: key.clone(),
+                    value: serde_json::to_vec(&record).unwrap(),
+                },
+                Operation::Put {
+                    key: removal.clone(),
+                    value: open,
+                },
+            ],
+        ))
+        .await
+        .unwrap();
+    let next = rx.recv().await.unwrap().unwrap();
+    assert_eq!(
+        next.roles.map(|r| String::from_utf8(r).unwrap()).as_deref(),
+        Some(
+            r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":false}]}"#
+        )
+    );
+    // The node record and its removal record deleted in one write: the index keeps neither.
+    store
+        .transact(Transaction::new(
+            vec![Condition::Exists { key: key.clone() }],
+            vec![
+                Operation::Delete { key },
+                Operation::Delete { key: removal },
+            ],
+        ))
+        .await
+        .unwrap();
+    assert!(index.sync().await);
+    {
+        let st = index.shared.read();
+        assert_eq!(st.world.roles_of(&n("n1")), Ok(None));
+        assert!(st.world.removals.rows.is_empty(), "no removal row kept");
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// `Feed::same_revision` gives the rest of a revision's group and nothing of the next revision
+/// (left first in the queue, in order); a group that may have been cut (the queue ran over, or a
+/// lag comes first) is told as such, so that nothing is tracked from a part of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_feed_gives_a_revisions_group_whole_and_tells_a_cut() {
+    use torngat_store::{Operation, Transaction};
+    let (_dir, store) = store().await;
+    let watch = store.watch_any(vec![keys::all_instances().unwrap()]);
+    let mut feed = Feed::new(watch, Hooks::default());
+    let rev = store
+        .transact(Transaction::new(
+            Vec::new(),
+            vec![
+                Operation::Put {
+                    key: ikey("a"),
+                    value: instance("a", None, &[]),
+                },
+                Operation::Put {
+                    key: ikey("b"),
+                    value: instance("b", None, &[]),
+                },
+            ],
+        ))
+        .await
+        .unwrap();
+    let later = store
+        .put(ikey("c"), instance("c", None, &[]), Precondition::None)
+        .await
+        .unwrap();
+    let first = feed.next().await.unwrap();
+    assert_eq!((first.revision, first.key.clone()), (rev, ikey("a")));
+    let second = feed.same_revision(rev).unwrap().unwrap();
+    assert_eq!((second.revision, second.key.clone()), (rev, ikey("b")));
+    // Wait until the next revision's change is there: it is not of the group, and stays.
+    while feed.queue.is_empty() {
+        match feed.watch.try_next() {
+            Some(r) => feed.hold(r),
+            None => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    assert_eq!(feed.same_revision(rev).unwrap(), None);
+    let third = feed.next().await.unwrap();
+    assert_eq!((third.revision, third.key), (later, ikey("c")));
+    // Cut: the queue ran over with nothing left in it, or a lag comes first.
+    feed.over = true;
+    assert_eq!(feed.same_revision(later).unwrap_err(), Cut);
+    feed.over = false;
+    feed.queue.push_back(Err(StoreError::WatchLagged));
+    assert_eq!(feed.same_revision(later).unwrap_err(), Cut);
+    store.shutdown().await.unwrap();
 }

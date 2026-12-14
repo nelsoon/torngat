@@ -1824,8 +1824,9 @@ async fn only_an_admin_sets_roles_and_unknown_roles_are_refused() {
     );
     phase("active").await;
 
-    // `compute` is not taken away while an instance is on the node (draining does not exist
-    // yet); other roles are, and adding roles is never refused.
+    // `compute` is taken away also while an instance is on the node (owner's decision Q28 a,
+    // #240 RR-6): its removal opens and lists the instance; given back, it is cancelled. Other
+    // roles are taken away, and adding roles is never refused.
     let (s, v) = put(json!({"roles": ["compute"]})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let inst = json!({"spec": spec()});
@@ -1844,10 +1845,12 @@ async fn only_an_admin_sets_roles_and_unknown_roles_are_refused() {
     })
     .await;
     let (s, v) = put(json!({"roles": []})).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
-    let msg = v["error"]["message"].as_str().unwrap();
-    assert!(msg.contains("n1 still has 1 instance(s)"), "{msg}");
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"]["role_removals"][0]["role"], "compute", "{v}");
+    let msg = v["status"]["role_removals"][0]["compute"]["holders"][0]["instance"]
+        .as_str()
+        .unwrap();
+    assert!(msg.contains("acme/web/vm"), "{msg}");
     let (s, v) = put(json!({"roles": ["compute", "storage"]})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let (s, v) = put(json!({"roles": ["compute"]})).await;

@@ -257,6 +257,14 @@ impl Controller {
         if !leads() {
             return;
         }
+        // Before the scheduler: what it takes off a node is placed in the same round.
+        match removals::compute_once(&self.store, now).await {
+            Ok(_) | Err(membership::ReconcileError::NotLeader) => {}
+            Err(e) => tracing::warn!(error = %e, "compute removal pass failed"),
+        }
+        if !leads() {
+            return;
+        }
         let world = match disks::disks_once(self).await {
             Ok((w, 0)) => w,
             // What it changed (such as a boot disk it made) is read again.

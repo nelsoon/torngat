@@ -232,6 +232,32 @@ impl Kind {
         So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
         F: Future<Output = Result<(), ApiError>>,
     {
+        let put = async |key: Key, value: Vec<u8>, rev: u64| {
+            Ok(st.store.put(key, value, Precondition::Revision(rev)).await)
+        };
+        self.update_writing(st, scope, n, upd, check, put).await
+    }
+
+    /// [`Kind::update`], whose write is `write`: given the key, the new value and the revision
+    /// read, it writes the value only if the key is still at that revision (a compare-and-swap,
+    /// or a store transaction with that condition among others), and answers what the store
+    /// answered, `PreconditionFailed` for "changed: read again" (tried again as the plain write
+    /// is), or an error that is the request's answer.
+    pub(crate) async fn update_writing<S, So, F, W>(
+        &self,
+        st: &AppState,
+        scope: &Scope,
+        n: &Name,
+        upd: Update<S>,
+        check: impl Fn(Object<S, So>, S) -> F,
+        write: impl Fn(Key, Vec<u8>, u64) -> W,
+    ) -> Result<Json<Object<S, So>>, ApiError>
+    where
+        S: Serialize + DeserializeOwned + PartialEq + Clone,
+        So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
+        F: Future<Output = Result<(), ApiError>>,
+        W: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
+    {
         let key = self.key(scope, n)?;
         let mut first: Option<(S, BTreeMap<String, String>)> = None;
         let mut attempts = if upd.etag.is_some() { 1 } else { CAS_RETRIES };
@@ -266,14 +292,7 @@ impl Kind {
             new.metadata.update_time = Some(now());
             new.metadata.etag = None;
             // Compare-and-swap on the revision we read: concurrent writers cannot be lost.
-            let put = st
-                .store
-                .put(
-                    key.clone(),
-                    serde_json::to_vec(&new)?,
-                    Precondition::Revision(rev),
-                )
-                .await;
+            let put = write(key.clone(), serde_json::to_vec(&new)?, rev).await?;
             match put {
                 Ok(rev) => {
                     new.metadata.etag = Some(etag(st.cluster, rev));
