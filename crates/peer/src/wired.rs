@@ -14,6 +14,7 @@ use torngat_store::{ClusterUid, NodeId, Store, StoreError};
 
 use crate::auth::{Authority, Bootstrap};
 use crate::dial::Dialer;
+use crate::leader::{Judged, Named, Taken};
 use crate::listen::PeerListener;
 use crate::members::{Member, Roster};
 use crate::network::PeerNetwork;
@@ -30,6 +31,8 @@ pub struct Wired {
     cert: Arc<PeerCert>,
     /// The replica's bootstrap latch, for every listener made for it.
     latch: Arc<crate::auth::BootstrapEnded>,
+    /// The leader introduced to this replica (#141), for every listener made for it.
+    introductions: Arc<crate::leader::Introductions>,
 }
 
 impl Wired {
@@ -76,6 +79,7 @@ impl Wired {
             ca_der: ca_der.to_vec(),
             cert,
             latch: Arc::default(),
+            introductions: Arc::default(),
         })
     }
 
@@ -129,11 +133,59 @@ impl Wired {
     pub(crate) fn authority(&self, bootstrap: Option<Bootstrap>) -> Authority {
         let mut authority = Authority::new(self.store.clone(), self.cluster, self.roster.clone())
             .with_latch(self.latch.clone())
+            .with_introductions(self.introductions.clone())
             .with_protocol(self.dialer.protocol().clone());
         if let Some(b) = bootstrap {
             authority = authority.with_bootstrap(b);
         }
         authority
+    }
+
+    /// What becomes of `leader`, the leader a round agreed on (#141, [`crate::leader`]), judged
+    /// ([`crate::leader::judge`]) on this replica's records, pins and id counter as it applied
+    /// them: [`Taken::Known`] once the records take it (the records decide); held as the
+    /// introduction (renewed when it is the one held) while they do not and it may be; else
+    /// dropped. Known or dropped, an introduction held ends (a round agreed on another leader).
+    pub fn take_agreed(&self, leader: &Named) -> Taken {
+        let rows = torngat_members::raft_prefix()
+            .map_err(|_| "the records' prefix")
+            .and_then(|p| {
+                self.store
+                    .local_view(&[p])
+                    .map_err(|_| "the records cannot be read now")
+            })
+            .map(|v| v.into_stale_rows());
+        let votes = crate::leader::votes_here(&self.store, leader.id);
+        let taken = match rows.and_then(|rows| crate::leader::judge(leader, rows, votes)) {
+            Ok(Judged::Known) => Taken::Known,
+            Ok(Judged::Introduce) => Taken::Introduced(
+                self.introductions
+                    .hold(leader.member(), std::time::Instant::now()),
+            ),
+            Err(why) => Taken::Dropped(why),
+        };
+        if !matches!(taken, Taken::Introduced(_)) {
+            self.introductions.end();
+        }
+        taken
+    }
+
+    /// The replica's introductions (tests).
+    #[cfg(test)]
+    pub(crate) fn introductions(&self) -> &crate::leader::Introductions {
+        &self.introductions
+    }
+
+    /// The leader introduced to this replica now ([`crate::leader::Introductions::current`]; an
+    /// introduction found ended is cleared). `None` too when the records cannot be read.
+    pub fn introduced(&self) -> Option<Member> {
+        let (records, left_out) = self.roster.members_with_left_out()?;
+        self.introductions.current(
+            &records,
+            &left_out,
+            |id| crate::leader::votes_here(&self.store, id),
+            std::time::Instant::now(),
+        )
     }
 
     /// The uid of the cluster this replica's store belongs to.

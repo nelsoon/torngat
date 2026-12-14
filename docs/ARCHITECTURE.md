@@ -702,6 +702,29 @@ of the model from day one.
   first, and its store and keys are wiped at its next start as a plain node, whose agent dials its list
   (a `node.json` without a `controller` address takes the list's first other controller as its
   address).
+- A member that was away (#141, `torngat_peer::leader`, `Watch::ask` in `crates/torngatd/src/meeting.rs`): a
+  replica that missed the whole addition of a controller refuses that controller (its records do not hold it),
+  so when that controller leads, the replica asks, at each 10 s sample without a working leader, every voter of
+  its committed membership (the union of both sets of a joint one) it holds as a controller (`Cluster.Leader`, over the dialer's kept connection to each)
+  which leader it follows; only a controller that votes in its own committed membership names one, from a read
+  behind its leader's read index. A leader the replica's records do not take (its record a controller's, pinned
+  with its key, and its id a voter here) is introduced only when more than half of those voters (the replica
+  itself counted when it votes, never as an answer) name the same id, node, address and key hash in one round,
+  and its key is pinned for no other record here; with no record of its id, its id must also not be below the id
+  counter, and with one, that record must be its node's, neither removed nor removing, unpinned or pinned with its
+  key (a snapshot or the appends can bring it before its promotion; the bootstrap rule's test for a named leader,
+  Q153 a). It is held in memory for 60 s from the last round that agreed on it (a sample without a leader takes at
+  most about 31 s), and may send only appends and snapshots, under its own id, until the records take it; it ends
+  too when its record is another node's or key's, or ended, and when a round agrees on another leader (one the
+  records take, or one dropped). After 60 s without a working leader, and with no agreed leader (a dropped one
+  is none) in that time, the round of the last sample decides what the member reports, once a minute (Q273 b; a
+  sample whose read failed for another cause, such as a store error, makes no round and reports nothing): some
+  voter named a leader but none a majority named could be taken (one of three voters replaced while it was away,
+  or down, or a leader its records refuse), none gave an answer it can use, or none could be asked, and it cannot
+  catch up by itself, logged at error (the second line says to check the network first),
+  and the operator takes its role away and gives it back (docs/admin/nodes.md, "A controller that was away too
+  long"); every answer `NONE`, whatever their number, and the cluster has no leader, logged at warn, with no
+  repair.
 - Removal of a voter: one rule (`torngat_members::voter_removal`), checked by the API when the role is taken
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a

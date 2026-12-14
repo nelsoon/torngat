@@ -188,6 +188,39 @@ message ApiCertificateReply {
   string chain_pem = 2;
 }
 
+// A member with no working leader asks each voter of its committed membership which leader it
+// follows (#141): it takes a leader its own records do not hold only when a majority of those
+// voters name the same one in one round. Any member of the receiver's membership (a voter or a
+// learner) may make the call; only a controller that votes in its own committed membership
+// answers with a leader, from a read behind its leader's read index made for this request.
+// Added after protocol 1's first release, in the same number: a member that does not know it
+// refuses it as an unknown call (`UNIMPLEMENTED`), which counts for no one.
+message LeaderRequest {
+  Envelope envelope = 1;
+  // 16 random bytes of the asker, given back in the answer to this one request.
+  bytes nonce = 2;
+}
+message LeaderReply {
+  Envelope envelope = 1;
+  bytes nonce = 2;
+  enum Answer {
+    ANSWER_UNSPECIFIED = 0;
+    // It follows a working leader, named below as its own member records hold it.
+    FOLLOWS = 1;
+    // It leads itself, confirmed now (nothing more is named).
+    LEADS = 2;
+    // No working leader now, a leader it cannot name whole, or it does not vote.
+    NONE = 3;
+  }
+  Answer answer = 3;
+  // FOLLOWS only: the leader's Raft id, node name, peer listener ("ip:port") and the SHA-256
+  // (lowercase hex) of the peer key pinned for it. Empty otherwise.
+  uint64 leader_id = 4;
+  string leader_node = 5;
+  string leader_address = 6;
+  string leader_spki_sha256 = 7;
+}
+
 // What members ask of each other beside Raft.
 service Cluster {
   rpc ReadIndex(ReadIndexRequest) returns (ReadIndexReply);
@@ -195,4 +228,5 @@ service Cluster {
   rpc RenewPeer(RenewPeerRequest) returns (RenewPeerReply);
   rpc TakeControllerKeys(ControllerKeysRequest) returns (ControllerKeysReply);
   rpc IssueApiCertificate(ApiCertificateRequest) returns (ApiCertificateReply);
+  rpc Leader(LeaderRequest) returns (LeaderReply);
 }
