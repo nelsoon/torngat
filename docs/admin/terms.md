@@ -4,7 +4,7 @@ The words this guide uses for the parts of a cluster, and what each one means. U
 notes, tickets and questions. Where a word is often mixed up with a neighbour, the entry says how they differ.
 
 - [The machines](#the-machines): node, plain node, cluster, cluster uid, agent, controller program, instance, volume
-- [Roles](#roles): role, compute, controller, standby controller, automatic setup
+- [Roles](#roles): role, compute, controller, standby controller, automatic setup, registration
 - [The controllers' store](#the-controllers-store): store, member, voter, learner, standby, leader, peer address
 - [Membership](#membership): membership, member record and its states, held, cleared, clearing, removal, cleared mark, renew, reset
 - [Backup and recovery](#backup-and-recovery): restore, recover-store, recovery code, recovery key
@@ -46,7 +46,7 @@ key, under the platform key. See [Volume keys](storage.md#volume-keys) and [Stor
 ## Roles
 
 **Role**: what an administrator tells a node to do. Only an administrator sets roles, never the node. A node that
-joins has none, or those of the [automatic setup](#automatic-setup), and `torngat node set-roles` replaces the whole
+joins has none, those of its [registration](#registration) or those of the [automatic setup](#automatic-setup), and `torngat node set-roles` replaces the whole
 list. See [Roles](nodes.md#roles).
 
 **Compute role** (`compute`): the node runs instances. Only a node with it runs them. See [What a node runs from its
@@ -64,6 +64,11 @@ votes and can lead, a standby only keeps a copy. See [Standby controllers](nodes
 (`torngat new-nodes set-roles`). A node receives them once, when it joins; changing the setting later changes no node
 that has already joined. Only `compute`, `storage` and `gateway`. See [Give roles to new nodes
 automatically](nodes.md#give-roles-to-new-nodes-automatically).
+
+<a id="registration"></a>**Registration** (of a node, in advance): a name an administrator registers before the node
+joins, with the roles and labels it receives at its join (`torngat node register`). Only a join token made for that name
+joins it, and the join uses it up. It decides over the [automatic setup](#automatic-setup), also with no role. See
+[Register a node in advance](nodes.md#register-a-node-in-advance).
 
 ## The controllers' store
 

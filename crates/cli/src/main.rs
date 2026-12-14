@@ -369,8 +369,8 @@ enum NodeCmd {
         #[arg(value_parser = parse_name)]
         name: Name,
         /// Comma-separated among compute, storage and gateway, or `none` (the default)
-        #[arg(long, value_parser = parse_roles)]
-        roles: Option<Roles>,
+        #[arg(long, value_parser = parse_roles, default_value = "none")]
+        roles: Roles,
         /// A label `key=value`; repeat for more
         #[arg(long = "label", value_parser = parse_label)]
         labels: Vec<(String, String)>,
@@ -1793,8 +1793,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
             roles,
             labels,
         }) => {
-            let roles: std::collections::BTreeSet<_> =
-                roles.iter().flat_map(|r| r.0.iter()).collect();
+            let roles: std::collections::BTreeSet<_> = roles.0.iter().collect();
             let labels: std::collections::BTreeMap<_, _> = labels.iter().cloned().collect();
             let body = json!({"roles": roles, "labels": labels});
             create(c, &NODE_REGISTRATION, cli, name, body).await
@@ -3549,7 +3548,7 @@ mod tests {
                 labels,
             }) => {
                 assert_eq!(name.as_str(), "n5");
-                assert_eq!(roles.map(|r| r.0), Some(vec![Role::Compute]));
+                assert_eq!(roles.0, vec![Role::Compute]);
                 assert_eq!(
                     labels,
                     [
@@ -3562,7 +3561,7 @@ mod tests {
         }
         match parsed(&["node", "register", "n5"]) {
             Command::Node(NodeCmd::Register { roles, labels, .. }) => {
-                assert!(roles.is_none() && labels.is_empty());
+                assert!(roles.0.is_empty() && labels.is_empty());
             }
             c => panic!("{c:?}"),
         }

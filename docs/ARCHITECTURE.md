@@ -124,7 +124,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   (`torngat_peer::PEER_PROTOCOL`) follows the cluster level; the local protocol
   (`torngat_local::PROTOCOL`) is matched exactly between one node's agent and controller program.
 - A node's record is made by the one write of its join (#167, owner's decision Q263 a), in phase
-  `joining`, with the roles of the automatic setup or none; the first node's by `torngatd init`,
+  `joining`, with the roles and labels of its registration in advance, or the roles of the
+  automatic setup, or none; the first node's by `torngatd init`,
   with the roles chosen there, in phase `provisioning`. The automatic setup
   (`platform/settings/newnodes`, `torngat_api::settings::NewNodes`, versioned, strict reader; set
   by an administrator through `PUT /v1/platform/settings/newnodes`) names the roles a new node
@@ -133,7 +134,17 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   between makes the join read it again and write again, three tries in all, then answer
   `ABORTED`), so nothing
   reads it for a node that has a record and an administrator's later change is never undone. A
-  value that cannot be read gives no role and is logged. No removal record is made at a join: the
+  value that cannot be read gives no role and is logged. A registration in advance
+  (`platform/noderegistrations/<name>`, `torngat_api::registration::NodeRegistration`, versioned,
+  strict reader; made and deleted by an administrator through `/v1/platform/nodeRegistrations`,
+  `crates/apiserver/src/registrations.rs`, in one transaction conditioned on the name having no
+  identity, no record and no registration; #74, Q250 a) gives the node of that name its roles
+  (the same allow-list) and labels instead of the setup, also with no role. The join reads it with
+  the setup, deletes it in its one write and conditions that write on it as read (absent, or at
+  its revision); a registered name joins only with a token whose record names it (`check_token`,
+  Q253 b), checked again at each try. Its fields for a TPM, a serial and a BMC address are refused
+  in this release. A node's labels are otherwise set by an administrator only, through the node
+  update. No removal record is made at a join: the
   role is in the record's first value. `Register` makes no record (a node with an identity and
   none is refused "node is not enrolled", and its heartbeat "register first"; it can still open
   `Sync` on the leader and renew its certificate until its identity is deleted, gaining nothing
@@ -227,8 +238,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   of them, so a node never gets two contents under one revision, and tells nothing from a group its
   queue may have cut: a rebuild follows). A transaction is a log entry of its own version: a replica that does not
   know the version stops rather than skip it. Its callers outside the store are the join
-  (its token's delete, the node's identity and the node's record in one write, conditioned on the
-  automatic setup as read, #258, #167) and
+  (its token's delete, the node's identity, the node's record and its registration's delete in one
+  write, conditioned on the automatic setup and the registration as read, #258, #167), the API
+  server's creation of a registration in advance and
   the API server's change of `compute` in a node's roles and its node deletion (the node record and its removal record in one
   write, #240 RR-6) and the leader's repair open of a removal of `compute` (conditioned on the
   node record as read), with no gate: the operator must update every controller to a release that
