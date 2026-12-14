@@ -108,7 +108,8 @@ fn previous_release() -> Arc<CryptoProvider> {
 /// the first group of the client's list that it had: X25519, for a client of either release.
 /// rustls 0.23.49 ranks the groups itself (P-384 before X25519, whatever either side's order), so
 /// [`previous_release`] as a server would choose P-384, which the previous release never did.
-/// Limited to X25519, the stand-in chooses as the previous release did.
+/// Limited to X25519, the stand-in chooses as the previous release did, for a client that offers
+/// X25519 (every use here); not for a client without it.
 fn previous_release_server() -> Arc<CryptoProvider> {
     let mut p = (*previous_release()).clone();
     p.kx_groups.retain(|g| g.name() == NamedGroup::X25519);
@@ -268,22 +269,31 @@ fn two_endpoints_of_this_release_negotiate_the_hybrid_exchange() {
 
 /// During a rolling upgrade: either side of the previous release, which offers the classical
 /// exchanges only, still connects. A client of the previous release gets P-384 from a server of
-/// this release, which ranks it before X25519 (rustls' rank, since 0.23.49), after one more round
-/// trip: the client sent an X25519 share only. A client of this release gets X25519 from a server
-/// of the previous release with no extra round trip: it sends an X25519 share beside the hybrid
-/// one.
+/// this release, which ranks it before X25519 (rustls' rank, since 0.23.49). Its first connection
+/// takes one more round trip, since it sent an X25519 share only; it then remembers P-384 (in its
+/// session store) and the next connections, full handshakes too, take none. A client of this
+/// release gets X25519 from a server of the previous release, with no extra round trip on a first
+/// connection (it sends an X25519 share beside the hybrid one) or on one whose last server chose a
+/// classical group; see the next test for one whose last server chose the hybrid.
 #[test]
 fn a_peer_of_the_previous_release_still_connects_with_a_classical_exchange() {
     let ca = Ca::generate().unwrap();
+    let previous = client(&ca, previous_release(), BOTH);
     assert_eq!(
-        negotiate(
-            &client(&ca, previous_release(), BOTH),
-            &server(&ca, provider(), BOTH)
-        ),
+        negotiate(&previous, &server(&ca, provider(), BOTH)),
         (
             NamedGroup::secp384r1,
             ProtocolVersion::TLSv1_3,
             HandshakeKind::FullWithHelloRetryRequest
+        )
+    );
+    // A server that does not know the session: a full handshake, with no extra round trip.
+    assert_eq!(
+        negotiate(&previous, &server(&ca, provider(), BOTH)),
+        (
+            NamedGroup::secp384r1,
+            ProtocolVersion::TLSv1_3,
+            HandshakeKind::Full
         )
     );
     assert_eq!(
@@ -323,6 +333,53 @@ fn a_tls12_peer_gets_a_classical_exchange() {
             &server(&ca, provider(), tls12)
         ),
         expected
+    );
+}
+
+/// A client of this release whose last server chose the hybrid remembers it and, since rustls
+/// 0.23.49 (its `kx_selector`), offers a share of the hybrid alone, without the X25519 share 0.23.48
+/// took from it: a server of the previous release then asks again for X25519. An agent, with one
+/// client configuration and one server name for every controller, pays that each time it moves
+/// from an updated controller to one of the previous release.
+#[test]
+fn a_client_that_last_met_the_hybrid_pays_a_retry_with_the_previous_release() {
+    let ca = Ca::generate().unwrap();
+    let c = client(&ca, provider(), BOTH);
+    assert_eq!(
+        negotiate(&c, &server(&ca, provider(), BOTH)),
+        (
+            NamedGroup::X25519MLKEM768,
+            ProtocolVersion::TLSv1_3,
+            HandshakeKind::Full
+        )
+    );
+    assert_eq!(
+        negotiate(&c, &server(&ca, previous_release_server(), BOTH)),
+        (
+            NamedGroup::X25519,
+            ProtocolVersion::TLSv1_3,
+            HandshakeKind::FullWithHelloRetryRequest
+        )
+    );
+}
+
+/// A client that lists classical groups before the hybrid still gets the hybrid from a server of
+/// this release, which ranks it first whatever the client's order (rustls' rank, since 0.23.49).
+#[test]
+fn a_client_listing_classical_groups_first_still_gets_the_hybrid() {
+    let ca = Ca::generate().unwrap();
+    let mut classical_first = (*provider()).clone();
+    classical_first.kx_groups = vec![kx_group::SECP384R1, kx_group::X25519MLKEM768];
+    assert_eq!(
+        negotiate(
+            &client(&ca, Arc::new(classical_first), BOTH),
+            &server(&ca, provider(), BOTH)
+        ),
+        (
+            NamedGroup::X25519MLKEM768,
+            ProtocolVersion::TLSv1_3,
+            HandshakeKind::Full
+        )
     );
 }
 

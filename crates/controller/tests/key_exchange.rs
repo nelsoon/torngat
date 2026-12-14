@@ -45,7 +45,8 @@ fn previous_release() -> Arc<CryptoProvider> {
 /// took the first group of the client's list that it had: X25519, for a client of either release.
 /// rustls 0.23.49 ranks the groups itself (P-384 before X25519, whatever either side's order), so
 /// [`previous_release`] as a server would choose P-384, which the previous release never did.
-/// Limited to X25519, the stand-in chooses as the previous release did.
+/// Limited to X25519, the stand-in chooses as the previous release did, for a client that offers
+/// X25519 (every use here); not for a client without it.
 fn previous_release_server() -> Arc<CryptoProvider> {
     let mut p = (*previous_release()).clone();
     p.kx_groups.retain(|g| g.name() == NamedGroup::X25519);
@@ -210,8 +211,10 @@ async fn the_agent_and_the_join_endpoint_negotiate_the_hybrid_exchange() {
 }
 
 /// A node of the previous release dials the control endpoint of this one: it connects with P-384,
-/// after one more round trip (it sent an X25519 share only). A node of this release dials a
-/// controller of the previous one: it connects with X25519.
+/// after one more round trip on its first connection (it sent an X25519 share only; it then
+/// remembers P-384 in its session store). A node of this release dials a
+/// controller of the previous one: it connects with X25519 (no extra round trip on a first
+/// connection, or on one whose last server chose a classical group).
 #[tokio::test]
 async fn the_control_endpoint_and_a_peer_of_the_previous_release_connect_with_a_classical_exchange()
 {
