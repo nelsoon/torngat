@@ -1568,4 +1568,48 @@ mod tests {
         );
         st.store.shutdown().await.unwrap();
     }
+
+    /// A node changed out of its decommission since (another write put it back in service): the
+    /// last step of its removal is aborted, nothing is deleted, and the node is left as that
+    /// write made it (the put back finds it no longer decommissioned and changes nothing).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_changed_since_its_decommission_is_not_deleted_nor_put_back() {
+        let (_dir, st, key, value, _) = node(json!([])).await;
+        let mut was: Node = serde_json::from_slice(&value).unwrap();
+        let before = (was.status.phase, was.spec.unschedulable);
+        was.status.phase = NodePhase::Decommissioned;
+        was.spec.unschedulable = true;
+        let rev = st
+            .store
+            .put(
+                key.clone(),
+                serde_json::to_vec(&was).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        let mut other = was.clone();
+        other.status.phase = NodePhase::Active;
+        let changed = serde_json::to_vec(&other).unwrap();
+        st.store
+            .put(key.clone(), changed.clone(), Precondition::Revision(rev))
+            .await
+            .unwrap();
+        let identity = identity_key(&n1()).unwrap();
+        let r = finish_removal(
+            &st,
+            &n1(),
+            key.clone(),
+            Some((rev, before)),
+            identity,
+            false,
+        )
+        .await;
+        assert!(
+            matches!(&r, Err(ApiError::Aborted(m)) if m.contains("the node changed")),
+            "{r:?}"
+        );
+        assert_eq!(st.store.get(&key).await.unwrap().unwrap().value, changed);
+        st.store.shutdown().await.unwrap();
+    }
 }

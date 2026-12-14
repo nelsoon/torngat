@@ -2147,6 +2147,10 @@ fn held_bytes(e: &Event) -> usize {
     e.key.as_str().len() + e.value.as_ref().map_or(0, |v| v.len())
 }
 
+/// A revision's group of changes that may have been cut ([`Feed::same_revision`]).
+#[derive(Debug, PartialEq, Eq)]
+struct Cut;
+
 /// The index's watch, and its own queue of the changes taken from the watch while the index was
 /// busy (reading, building, waiting at a test's pause, confirming), so that the store's buffer
 /// (4,096 changes per watcher) does not run over meanwhile. Both belong to the index's task
@@ -2154,10 +2158,6 @@ fn held_bytes(e: &Event) -> usize {
 /// confirmation takes everything the store had queued for the watch by then (the store queues a
 /// change before it answers its writer). The queue is bounded by [`FEED_CHANGES`] and
 /// [`FEED_BYTES`]: past them it reports a lag, as the watch would.
-/// A revision's group of changes that may have been cut ([`Feed::same_revision`]).
-#[derive(Debug, PartialEq, Eq)]
-struct Cut;
-
 struct Feed {
     watch: torngat_store::Watch,
     hooks: Hooks,

@@ -605,16 +605,11 @@ pub(crate) async fn follow_roles(
         {
             // This update's own write, still as it wrote it: undone whole.
             let whole = undo.filter(|u| u.generation == n.metadata.generation);
-            let spec = match whole {
-                Some(u) => u.before.clone(),
-                None => NodeSpec {
-                    peer_address: r.address,
-                    ..n.spec.clone()
-                },
+            let address_only = NodeSpec {
+                peer_address: r.address,
+                ..n.spec.clone()
             };
-            if !write_spec(st, n.clone(), rev, spec).await? {
-                continue;
-            }
+            let spec = whole.map_or_else(|| address_only.clone(), |u| u.before.clone());
             let kept = r
                 .address
                 .map_or_else(|| "none".to_owned(), |k| k.to_string());
@@ -622,6 +617,27 @@ pub(crate) async fn follow_roles(
                 "the peer address {a} was not applied: member {id} is {:?} and keeps {kept}",
                 r.state
             );
+            match write_spec(st, n.clone(), rev, spec).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                // The undo would give `compute` back, and its removal refuses that now (a force
+                // landed since this update took the role away): only the address is set back,
+                // the rest of this update stays, and both are said. (The refusals of a change of
+                // `compute` are the only `FailedPrecondition` of a write of the spec: a force
+                // waiting or started, a removal record that cannot be read.)
+                Err(ApiError::FailedPrecondition(refused)) if whole.is_some() => {
+                    if !write_spec(st, n.clone(), rev, address_only).await? {
+                        continue;
+                    }
+                    tracing::info!(%node, member = id,
+                        "node update partly undone: its peer address was not applied, and compute cannot be given back");
+                    return Err(ApiError::FailedPrecondition(format!(
+                        "{why}; spec.peer_address of node {node} was set back to it, and the rest \
+                         of this update was kept: compute cannot be given back ({refused})"
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
             if whole.is_some() {
                 tracing::info!(%node, member = id, "node update undone: its peer address was not applied");
                 return Err(ApiError::FailedPrecondition(format!(
@@ -1328,6 +1344,124 @@ mod tests {
         assert_eq!(node_v.revision, rec_v.revision, "one write");
         let r = removal::decode_removal(&rec_v.value).unwrap();
         assert_eq!((r.number, r.is_over()), (2, false));
+        store.shutdown().await.unwrap();
+    }
+
+    /// An update that took `compute` away and set a peer address the record did not take, undone
+    /// whole after a force of its removal landed: `compute` cannot be given back, so only the
+    /// address is set back; the message says both, and the removal keeps its force.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_refused_address_after_a_force_sets_back_only_the_address() {
+        use torngat_members::removal::{self, Removal};
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let now = OffsetDateTime::now_utc();
+        let a: SocketAddr = "192.0.2.5:7445".parse().unwrap();
+        let b: SocketAddr = "192.0.2.6:7445".parse().unwrap();
+        torngat_members::init_first(
+            &store,
+            NewMember {
+                node: Name::new("c0").unwrap(),
+                kind: MemberKind::Controller,
+                address: Some("10.0.0.1:7445".parse().unwrap()),
+                spki_sha256: "00".repeat(32),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let n1 = Name::new("n1").unwrap();
+        let key = node_key(&n1).unwrap();
+        let node = serde_json::json!({
+            "metadata": {"name": "n1", "scope": {"kind": "platform"}, "generation": 3},
+            "spec": {"roles": ["standby-controller", "compute"], "peer_address": a},
+            "status": {"phase": "active"},
+        });
+        store
+            .put(
+                key.clone(),
+                serde_json::to_vec(&node).unwrap(),
+                torngat_store::Precondition::Absent,
+            )
+            .await
+            .unwrap();
+        let read = async || -> Node {
+            serde_json::from_slice(&store.get(&key).await.unwrap().unwrap().value).unwrap()
+        };
+        let old = read().await;
+        let id = torngat_members::create(
+            &store,
+            &NewMember {
+                node: n1.clone(),
+                kind: MemberKind::NonVoting,
+                address: Some(a),
+                spki_sha256: "cd".repeat(32),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        // The update's write: `compute` taken away (its removal 1 opened) and address `b`.
+        let mut n = read().await;
+        n.spec.roles.remove(&Role::Compute);
+        n.spec.peer_address = Some(b);
+        n.metadata.generation = 4;
+        let rev = store.get(&key).await.unwrap().unwrap().revision;
+        store
+            .put(
+                key.clone(),
+                serde_json::to_vec(&n).unwrap(),
+                torngat_store::Precondition::Revision(rev),
+            )
+            .await
+            .unwrap();
+        removal::change(&store, &n1, Role::Compute, |_| Some(Removal::open(1, now)))
+            .await
+            .unwrap();
+        // A force lands, and the record leaves `adding` before the update's record step.
+        removal::change(&store, &n1, Role::Compute, |l| {
+            l?.with_force(now, None, time::Duration::hours(1))
+        })
+        .await
+        .unwrap();
+        torngat_members::set_state(
+            &store,
+            id,
+            &[MemberState::Adding],
+            MemberState::Learner,
+            now,
+        )
+        .await
+        .unwrap();
+        let undo = Undo {
+            before: old.spec.clone(),
+            generation: 4,
+        };
+        let e = follow_roles(&st, &n1, Some(&undo)).await.unwrap_err();
+        assert!(
+            matches!(&e, ApiError::FailedPrecondition(m)
+                if m.contains("192.0.2.6:7445 was not applied")
+                    && m.contains("was set back")
+                    && m.contains("withdraw the force first")),
+            "{e:?}"
+        );
+        let after = read().await;
+        assert_eq!(after.spec.peer_address, Some(a), "the address set back");
+        assert!(
+            !after.spec.roles.contains(&Role::Compute),
+            "compute not given back"
+        );
+        let r = removal::decode_removal(
+            &store
+                .get(&removal::removal_key(&n1, Role::Compute).unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        assert!(r.force_waits(), "{r:?}");
         store.shutdown().await.unwrap();
     }
 }
