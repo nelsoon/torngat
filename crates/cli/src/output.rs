@@ -407,6 +407,9 @@ pub fn removal_line(r: &Value) -> Option<String> {
     let (node, id) = (field(r, "/node"), field(r, "/member"));
     let text = |p: &str| r.pointer(p).and_then(Value::as_str);
     let held = may_hold(r);
+    if r["role"] == "compute" {
+        return compute_line(r);
+    }
     if let Some(error) = text("/error") {
         // Its state was computed without the mark: said first, nothing else.
         let line = format!("member {id} ({node}): its mark cannot be read: {error}");
@@ -450,12 +453,71 @@ pub const REMOVALS: Columns = Columns {
             field(v, "/role"),
             field(v, "/member"),
             field(v, "/state").replace('_', " "),
-            field(v, "/since"),
+            since(v),
             field(v, "/limit"),
             field(v, "/node_reports"),
         ]
     },
 };
+
+/// When a removal entered its state; for one of `compute` whose record cannot be read, that,
+/// not the epoch the API puts in its place (the note under the table gives the error).
+fn since(v: &Value) -> String {
+    let unreadable = v.pointer("/role").and_then(Value::as_str) == Some("compute")
+        && v.pointer("/error").is_some();
+    if unreadable {
+        "cannot be read".to_owned()
+    } else {
+        field(v, "/since")
+    }
+}
+
+/// The line of a removal of `compute` that is not over: what holds the node, and its force (#240
+/// RR-6); for one whose record cannot be read, why. Nothing for one that ended.
+fn compute_line(r: &Value) -> Option<String> {
+    let node = field(r, "/node");
+    let text = |p: &str| r.pointer(p).and_then(Value::as_str);
+    if let Some(error) = text("/error") {
+        let line = format!("removal of compute ({node}): {error}");
+        return Some(sanitize(line.as_bytes()));
+    }
+    if text("/how").is_some() {
+        return None;
+    }
+    let number = field(r, "/compute/number");
+    let holders = r
+        .pointer("/compute/holders")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let held = match holders.len() {
+        0 => "no instance holds the node; it waits for the node's report".to_owned(),
+        k => format!(
+            "{k} instance(s) hold the node: {}",
+            holders
+                .iter()
+                .map(|h| {
+                    let disks = if h["disks"] == true {
+                        "has disks on this node"
+                    } else {
+                        "no disk"
+                    };
+                    format!("{} ({disks})", field(h, "/instance"))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let force = match (text("/compute/force_started"), text("/compute/force_at")) {
+        (Some(t), _) => format!("; its force started at {t}: the node stops every guest on it"),
+        (None, Some(t)) => format!(
+            "; a force is due at {t} (`torngat node withdraw-force {node}` withdraws it until then)"
+        ),
+        (None, None) => String::new(),
+    };
+    let line = format!("removal {number} of compute ({node}): {held}{force}");
+    Some(sanitize(line.as_bytes()))
+}
 
 /// Removals that ended (`GET /v1/platform/roleRemovals?state=ended`).
 pub const ENDED_REMOVALS: Columns = Columns {
@@ -1115,6 +1177,26 @@ mod tests {
         assert_eq!(
             render(&VOLUMES, &[vol]),
             "NAME  TYPE  SIZE GIB  PHASE  ATTACHED TO\nv     fast  10        ready  -\n"
+        );
+    }
+
+    /// A removal of `compute` whose record cannot be read: its row says so where its time would
+    /// be (not the epoch the API puts there), and the line under the table gives the error.
+    #[test]
+    fn an_unreadable_compute_removal_shows_no_time() {
+        let bad = json!({"node": "n1", "role": "compute", "state": "requested",
+            "since": "1970-01-01T00:00:00Z",
+            "error": "the removal record platform/roleremovals/n1/compute cannot be read"});
+        let table = render(&REMOVALS, std::slice::from_ref(&bad));
+        assert!(!table.contains("1970"), "{table}");
+        assert!(
+            table.lines().nth(1).unwrap().contains("cannot be read"),
+            "{table}"
+        );
+        assert_eq!(
+            removal_line(&bad).unwrap(),
+            "removal of compute (n1): the removal record platform/roleremovals/n1/compute cannot \
+             be read"
         );
     }
 }

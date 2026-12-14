@@ -80,3 +80,84 @@ async fn a_bad_compute_report_is_dropped_and_the_rest_is_stored() {
     }
     e.store.shutdown().await.unwrap();
 }
+
+/// A good `swept` stored, then a report dropped (Q262 a: none stored): the leader's compute pass
+/// (#240 RR-6) takes the drop as "not swept" and releases no instance once the force has started;
+/// the last good `swept` is never carried across the drop. Sent good again, it releases them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_report_releases_no_instance() {
+    use torngat_api::node::Role;
+    use torngat_members::removal::{self, Removal};
+    let e = common::env_with(Vec::new(), false, false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let key = torngat_controller::keys::node(&n("n1")).unwrap();
+    let mut node: Value =
+        serde_json::from_slice(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
+    node["spec"]["roles"] = json!([]);
+    e.store
+        .put(
+            key,
+            serde_json::to_vec(&node).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    let scope: torngat_api::Scope =
+        serde_json::from_value(json!({"kind": "project", "org": "acme", "project": "web"}))
+            .unwrap();
+    let ikey = torngat_controller::keys::instance(&scope, &n("vm")).unwrap();
+    let inst = json!({
+        "metadata": {"name": "vm", "scope": scope, "uid": uuid::Uuid::now_v7(), "generation": 1},
+        "spec": {"vcpus": 1, "memory_mib": 64},
+        "status": {"node": "n1", "phase": "running", "observed_generation": 1},
+    });
+    e.store
+        .put(
+            ikey.clone(),
+            serde_json::to_vec(&inst).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    let on_n1 = || async {
+        let v = e.store.get(&ikey).await.unwrap().unwrap();
+        let i: Value = serde_json::from_slice(&v.value).unwrap();
+        i["status"]["node"] == "n1"
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let forced = Removal::open(1, now)
+        .with_force(now, None, time::Duration::ZERO)
+        .unwrap();
+    let started = Removal {
+        force_started: Some(now),
+        ..forced.clone()
+    };
+    for r in [Removal::open(1, now), forced, started] {
+        removal::change(&e.store, &n("n1"), Role::Compute, |_| Some(r.clone()))
+            .await
+            .unwrap();
+    }
+    let good = json!({"state": "held", "instances": 1, "removal": 1, "swept": 1});
+    let bad = json!({"state": "held", "instances": 1, "removal": 1, "swept": 5});
+    register(&cfg, json!({"agent_version": "2026.1.0", "compute": good}))
+        .await
+        .unwrap();
+    register(&cfg, json!({"agent_version": "2026.1.1", "compute": bad}))
+        .await
+        .unwrap();
+    assert_eq!(stored(&e, "n1").await.status.compute, None);
+    let pass = torngat_controller::removals::compute_once(&e.store, now)
+        .await
+        .unwrap();
+    assert!(pass.is_empty(), "{pass:?}");
+    assert!(on_n1().await, "not released on a dropped report");
+    // The control: the good report again releases it.
+    register(&cfg, json!({"agent_version": "2026.1.0", "compute": good}))
+        .await
+        .unwrap();
+    torngat_controller::removals::compute_once(&e.store, now)
+        .await
+        .unwrap();
+    assert!(!on_n1().await, "released on its report");
+    e.store.shutdown().await.unwrap();
+}

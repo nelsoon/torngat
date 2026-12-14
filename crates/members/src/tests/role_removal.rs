@@ -129,14 +129,29 @@ fn role_removal_known_answers() {
             format!(r#"{{{req},{frc},{end},"how":"done"}}"#),
         ),
     ] {
-        assert_eq!(
-            String::from_utf8(removal::encode_removal(&r).unwrap()).unwrap(),
-            text
-        );
+        // Written as version 2 (owner's decision Q247 b); a force without a due moment is no
+        // longer written. Each version 1 text is still read.
+        let written = removal::encode_removal(&r).map(|v| String::from_utf8(v).unwrap());
+        if r.forced.is_some() {
+            assert_eq!(written, Err(FormatError), "{text}");
+        } else {
+            assert_eq!(
+                written,
+                Ok(text.replacen(r#""version":1"#, r#""version":2"#, 1)),
+                "{text}"
+            );
+        }
         assert_eq!(removal::decode_removal(text.as_bytes()), Ok(r), "{text}");
     }
+    // Version 2, open: a known answer since RR-6 (it was refused before).
+    assert_eq!(
+        removal::decode_removal(
+            r#"{"version":2,"number":3,"requested":"2027-01-01T00:00:00Z"}"#.as_bytes()
+        ),
+        Ok(open.clone())
+    );
     for bad in [
-        r#"{"version":2,"number":3,"requested":"2027-01-01T00:00:00Z"}"#.to_owned(),
+        r#"{"version":3,"number":3,"requested":"2027-01-01T00:00:00Z"}"#.to_owned(),
         format!(r#"{{{req},"more":1}}"#),
         r#"{"version":1,"number":0,"requested":"2027-01-01T00:00:00Z"}"#.to_owned(),
         r#"{"version":1,"number":-1,"requested":"2027-01-01T00:00:00Z"}"#.to_owned(),
@@ -249,9 +264,9 @@ async fn marks_written_at_once_leave_one() {
 }
 
 /// A removal record changes only by its steps: the first removal is 1; a removal keeps its number
-/// and its `requested` until it ends; `forced` is set once; nothing follows an ended one but a new
-/// one, with its number plus 1. A refused step writes nothing; a record that does not decode is
-/// never written over.
+/// and its `requested` until it ends; its force is replaced or cleared until it started, never
+/// after (owner's decision Q239 c); nothing follows an ended one but a new one, with its number
+/// plus 1. A refused step writes nothing; a record that does not decode is never written over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removal_record_changes_only_by_its_steps() {
     let dir = TempDir::new().unwrap();
@@ -267,6 +282,7 @@ async fn a_removal_record_changes_only_by_its_steps() {
     refused(
         write(Removal {
             forced: Some(at(1)),
+            force_at: Some(at(1)),
             ..Removal::open(1, at(1))
         })
         .await,
@@ -283,14 +299,31 @@ async fn a_removal_record_changes_only_by_its_steps() {
     refused(write(Removal::open(1, at(2))).await);
     let forced = Removal {
         forced: Some(at(3)),
+        force_at: Some(at(4)),
         ..open.clone()
     };
     assert_eq!(write(forced.clone()).await.unwrap(), Some(forced.clone()));
-    // `forced` set once.
+    // Replaced or cleared until started (Q239 c), never after.
+    assert_eq!(write(open.clone()).await.unwrap(), Some(open.clone()));
+    let again = Removal {
+        forced: Some(at(4)),
+        force_at: Some(at(4)),
+        ..open.clone()
+    };
+    assert_eq!(write(again.clone()).await.unwrap(), Some(again.clone()));
+    assert_eq!(write(forced.clone()).await.unwrap(), Some(forced.clone()));
+    let forced = Removal {
+        force_started: Some(at(4)),
+        ..forced
+    };
+    assert_eq!(write(forced.clone()).await.unwrap(), Some(forced.clone()));
     refused(write(open.clone()).await);
+    refused(write(again.clone()).await);
     refused(
         write(Removal {
             forced: Some(at(4)),
+            force_at: Some(at(4)),
+            force_started: Some(at(4)),
             ..open.clone()
         })
         .await,
@@ -314,6 +347,7 @@ async fn a_removal_record_changes_only_by_its_steps() {
     refused(
         write(Removal {
             forced: Some(at(7)),
+            force_at: Some(at(7)),
             ..Removal::open(2, at(7))
         })
         .await,
@@ -803,10 +837,8 @@ fn role_removal_with_its_administrator_known_answers() {
             format!(r#"{{{req},{frc},"by":"{by}",{end},"how":"forced"}}"#),
         ),
     ] {
-        assert_eq!(
-            String::from_utf8(removal::encode_removal(&r).unwrap()).unwrap(),
-            text
-        );
+        // Still read; no longer written: version 2 has no force without a due moment (Q247 b).
+        assert_eq!(removal::encode_removal(&r), Err(FormatError), "{text}");
         assert_eq!(removal::decode_removal(text.as_bytes()), Ok(r), "{text}");
     }
     for bad in [
@@ -943,7 +975,8 @@ async fn only_compute_has_a_removal_record() {
 
 /// A step whose own fields do not agree is not a step, whatever it follows, and writes nothing:
 /// `by` without `forced`, an end `cancelled` of a removal it forces, an end `forced` of one not
-/// forced; and once forced, its `by` is kept as its `forced` is.
+/// forced; and once forced, its `by` is kept as its `forced` is (replaced only with them, by a new
+/// request, and never once started).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_step_whose_fields_do_not_agree_is_not_a_step() {
     let dir = TempDir::new().unwrap();
@@ -967,6 +1000,7 @@ async fn a_step_whose_fields_do_not_agree_is_not_a_step() {
     refused(
         write(Removal {
             forced: Some(at(2)),
+            force_at: Some(at(2)),
             ended: Some((at(3), End::Cancelled)),
             ..open.clone()
         })
@@ -983,7 +1017,22 @@ async fn a_step_whose_fields_do_not_agree_is_not_a_step() {
     let forced = Removal {
         forced: Some(at(2)),
         by: Some(admin("ab")),
+        force_at: Some(at(2)),
         ..open.clone()
+    };
+    write(forced.clone()).await.unwrap();
+    for by in [None, Some(admin("cd"))] {
+        refused(
+            write(Removal {
+                by,
+                ..forced.clone()
+            })
+            .await,
+        );
+    }
+    let forced = Removal {
+        force_started: Some(at(3)),
+        ..forced
     };
     write(forced.clone()).await.unwrap();
     for by in [None, Some(admin("cd"))] {
@@ -1001,4 +1050,483 @@ async fn a_step_whose_fields_do_not_agree_is_not_a_step() {
     };
     assert_eq!(write(ended.clone()).await.unwrap(), Some(ended));
     s.shutdown().await.unwrap();
+}
+/// Known answers: only ever added to. The removal record version 2 (#240 RR-6, owner's decision
+/// Q247 b): open; a force that waits, with its administrator; one started; one started and ended
+/// `forced`; one that waited and ended `done`; one open and ended `cancelled`; and each refused
+/// shape, in reading and in writing.
+#[test]
+fn the_removal_record_version_2_known_answers() {
+    let by = format!("torngatk1-sha256:{}", "cd".repeat(32));
+    let open = Removal::open(3, at(1_798_761_600));
+    let waits = Removal {
+        forced: Some(at(1_798_765_200)),
+        by: Some(admin("cd")),
+        force_at: Some(at(1_798_768_800)),
+        ..open.clone()
+    };
+    let started = Removal {
+        force_started: Some(at(1_798_768_801)),
+        ..waits.clone()
+    };
+    let ended = |r: &Removal, how| Removal {
+        ended: Some((at(1_798_772_400), how)),
+        ..r.clone()
+    };
+    let req = r#""version":2,"number":3,"requested":"2027-01-01T00:00:00Z""#;
+    let frc =
+        format!(r#""forced":"2027-01-01T01:00:00Z","by":"{by}","force_at":"2027-01-01T02:00:00Z""#);
+    let sta = r#""force_started":"2027-01-01T02:00:01Z""#;
+    let end = r#""ended":"2027-01-01T03:00:00Z""#;
+    for (r, text) in [
+        (open.clone(), format!("{{{req}}}")),
+        (waits.clone(), format!("{{{req},{frc}}}")),
+        (started.clone(), format!("{{{req},{frc},{sta}}}")),
+        (
+            ended(&started, End::Forced),
+            format!(r#"{{{req},{frc},{sta},{end},"how":"forced"}}"#),
+        ),
+        (
+            ended(&waits, End::Done),
+            format!(r#"{{{req},{frc},{end},"how":"done"}}"#),
+        ),
+        (
+            ended(&open, End::Cancelled),
+            format!(r#"{{{req},{end},"how":"cancelled"}}"#),
+        ),
+    ] {
+        assert_eq!(
+            String::from_utf8(removal::encode_removal(&r).unwrap()).unwrap(),
+            text
+        );
+        assert_eq!(removal::decode_removal(text.as_bytes()), Ok(r), "{text}");
+    }
+    let f = r#""forced":"2027-01-01T01:00:00Z""#;
+    let a = r#""force_at":"2027-01-01T02:00:00Z""#;
+    let v1 = r#""version":1,"number":3,"requested":"2027-01-01T00:00:00Z""#;
+    for bad in [
+        // `forced` and `force_at` together or neither; `by` only with them.
+        format!("{{{req},{f}}}"),
+        format!("{{{req},{a}}}"),
+        format!(r#"{{{req},"by":"{by}"}}"#),
+        format!(r#"{{{req},"by":"{by}",{a}}}"#),
+        // `force_at` not before `forced`, at most 24 hours after it.
+        format!(r#"{{{req},"forced":"2027-01-01T03:00:00Z",{a}}}"#),
+        format!(r#"{{{req},{f},"force_at":"2027-01-02T01:00:01Z"}}"#),
+        // `force_started` only with `force_at`, not before it.
+        format!("{{{req},{sta}}}"),
+        format!(r#"{{{req},{f},{a},"force_started":"2027-01-01T01:59:59Z"}}"#),
+        // An end `forced` only once started; `done` only without a start; `cancelled` only
+        // with no force at all (Q248 a).
+        format!(r#"{{{req},{f},{a},{end},"how":"forced"}}"#),
+        format!(r#"{{{req},{end},"how":"forced"}}"#),
+        format!(r#"{{{req},{f},{a},{sta},{end},"how":"done"}}"#),
+        format!(r#"{{{req},{f},{a},{end},"how":"cancelled"}}"#),
+        format!(r#"{{{req},{f},{a},{sta},{end},"how":"cancelled"}}"#),
+        // Version 1 has no due moment nor start.
+        format!("{{{v1},{f},{a}}}"),
+        format!("{{{v1},{f},{a},{sta}}}"),
+        // Number 0; an unknown field.
+        r#"{"version":2,"number":0,"requested":"2027-01-01T00:00:00Z"}"#.to_owned(),
+        format!(r#"{{{req},"wait":60}}"#),
+    ] {
+        assert_eq!(
+            removal::decode_removal(bad.as_bytes()),
+            Err(FormatError),
+            "{bad}"
+        );
+    }
+    let twenty_five = Removal {
+        force_at: Some(at(1_798_765_200 + 25 * 3_600)),
+        ..waits.clone()
+    };
+    let early = Removal {
+        force_started: Some(at(1_798_768_799)),
+        ..waits.clone()
+    };
+    for bad in [
+        twenty_five,
+        early,
+        ended(&waits, End::Forced),
+        ended(&started, End::Done),
+        ended(&waits, End::Cancelled),
+        Removal {
+            force_at: None,
+            ..waits.clone()
+        },
+    ] {
+        assert_eq!(removal::encode_removal(&bad), Err(FormatError), "{bad:?}");
+    }
+}
+
+/// Every removal record is written as version 2 (Q247 b): an open one, a force, its start, its
+/// end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_removal_record_is_written_as_version_2() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let n2 = name("n2");
+    let k = removal::removal_key(&n2, Role::Compute).unwrap();
+    let open = Removal::open(1, at(1));
+    let waits = Removal {
+        forced: Some(at(2)),
+        force_at: Some(at(3)),
+        ..open.clone()
+    };
+    let started = Removal {
+        force_started: Some(at(3)),
+        ..waits.clone()
+    };
+    let ended = Removal {
+        ended: Some((at(4), End::Forced)),
+        ..started.clone()
+    };
+    for r in [open, waits, started, ended] {
+        removal::change(&s, &n2, Role::Compute, |_| Some(r.clone()))
+            .await
+            .unwrap();
+        let v = s.get(&k).await.unwrap().unwrap().value;
+        let stored: serde_json::Value = serde_json::from_slice(&v).unwrap();
+        assert_eq!(stored["version"], serde_json::json!(2), "{r:?}");
+    }
+    s.shutdown().await.unwrap();
+}
+
+/// Version 1 is still read, by its own rules: every version 1 text of the two earlier known-answer
+/// tests decodes to the same record as before (their decode vectors are kept there too).
+#[test]
+fn a_version_1_removal_record_is_still_read() {
+    let req = r#""version":1,"number":3,"requested":"2027-01-01T00:00:00Z""#;
+    let frc = r#""forced":"2027-01-01T01:00:00Z""#;
+    let end = r#""ended":"2027-01-01T02:00:00Z""#;
+    let by = format!("torngatk1-sha256:{}", "cd".repeat(32));
+    let open = Removal::open(3, at(1_798_761_600));
+    let forced = Removal {
+        forced: Some(at(1_798_765_200)),
+        ..open.clone()
+    };
+    let with_by = Removal {
+        by: Some(admin("cd")),
+        ..forced.clone()
+    };
+    let ended = |r: &Removal, how| Removal {
+        ended: Some((at(1_798_768_800), how)),
+        ..r.clone()
+    };
+    for (text, r) in [
+        (format!("{{{req}}}"), open.clone()),
+        (format!("{{{req},{frc}}}"), forced.clone()),
+        (
+            format!(r#"{{{req},{end},"how":"done"}}"#),
+            ended(&open, End::Done),
+        ),
+        (
+            format!(r#"{{{req},{end},"how":"cancelled"}}"#),
+            ended(&open, End::Cancelled),
+        ),
+        (
+            format!(r#"{{{req},{frc},{end},"how":"forced"}}"#),
+            ended(&forced, End::Forced),
+        ),
+        (
+            format!(r#"{{{req},{frc},{end},"how":"done"}}"#),
+            ended(&forced, End::Done),
+        ),
+        (format!(r#"{{{req},{frc},"by":"{by}"}}"#), with_by.clone()),
+        (
+            format!(r#"{{{req},{frc},"by":"{by}",{end},"how":"forced"}}"#),
+            ended(&with_by, End::Forced),
+        ),
+    ] {
+        assert_eq!(removal::decode_removal(text.as_bytes()), Ok(r), "{text}");
+    }
+}
+
+/// A version 1 record that changes is written back as version 2: an open one ended, a forced one
+/// given its due moment by a new request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_1_record_is_written_back_as_version_2_at_its_next_change() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let v1 = r#""version":1,"number":3,"requested":"1970-01-01T00:00:01Z""#;
+    for (node, text, next) in [
+        (
+            "n2",
+            format!("{{{v1}}}"),
+            Removal {
+                ended: Some((at(5), End::Done)),
+                ..Removal::open(3, at(1))
+            },
+        ),
+        (
+            "n3",
+            format!(r#"{{{v1},"forced":"1970-01-01T00:00:02Z"}}"#),
+            Removal {
+                forced: Some(at(5)),
+                force_at: Some(at(65)),
+                ..Removal::open(3, at(1))
+            },
+        ),
+    ] {
+        let k = removal::removal_key(&name(node), Role::Compute).unwrap();
+        s.put(k.clone(), text.into_bytes(), Precondition::Absent)
+            .await
+            .unwrap();
+        removal::change(&s, &name(node), Role::Compute, |_| Some(next.clone()))
+            .await
+            .unwrap();
+        let stored = s.get(&k).await.unwrap().unwrap().value;
+        assert_eq!(stored, removal::encode_removal(&next).unwrap(), "{node}");
+        assert!(
+            String::from_utf8(stored)
+                .unwrap()
+                .starts_with(r#"{"version":2,"#)
+        );
+    }
+    s.shutdown().await.unwrap();
+}
+
+/// A force read from version 1 has no due moment: it is never due, so it never starts, and it
+/// cannot be started nor ended `done` as it is; a new request (which gives it its due moment) or
+/// a withdrawal is its next step.
+#[test]
+fn a_version_1_force_without_a_due_moment_never_starts() {
+    let text = r#"{"version":1,"number":3,"requested":"1970-01-01T00:00:01Z","forced":"1970-01-01T00:00:02Z"}"#;
+    let v1 = removal::decode_removal(text.as_bytes()).unwrap();
+    assert!(v1.force_waits());
+    for now in [0, 2, 3_600, 86_400 * 365] {
+        assert!(!v1.force_due(at(now)), "{now}");
+    }
+    let started = Removal {
+        force_started: Some(at(3)),
+        ..v1.clone()
+    };
+    let done = Removal {
+        ended: Some((at(3), End::Done)),
+        ..v1.clone()
+    };
+    let k = removal::removal_key(&name("n2"), Role::Compute).unwrap();
+    for next in [started, done] {
+        assert!(
+            matches!(
+                removal::next_value(&k, Some(&v1), &next),
+                Err(MemberError::Removal(_))
+            ),
+            "{next:?}"
+        );
+    }
+    let asked = v1
+        .with_force(at(10), None, time::Duration::minutes(5))
+        .unwrap();
+    assert!(removal::next_value(&k, Some(&v1), &asked).is_ok());
+    assert!(removal::next_value(&k, Some(&v1), &v1.without_force()).is_ok());
+}
+
+/// No force is written without its due moment: `forced` alone, or with `by` alone, is refused by
+/// the encoder and by every step; a force is asked only with a wait in bounds.
+#[test]
+fn no_force_is_written_without_its_due_moment() {
+    let open = Removal::open(1, at(1));
+    let k = removal::removal_key(&name("n2"), Role::Compute).unwrap();
+    for bad in [
+        Removal {
+            forced: Some(at(2)),
+            ..open.clone()
+        },
+        Removal {
+            forced: Some(at(2)),
+            by: Some(admin("ab")),
+            ..open.clone()
+        },
+    ] {
+        assert_eq!(removal::encode_removal(&bad), Err(FormatError), "{bad:?}");
+        assert!(matches!(
+            removal::next_value(&k, Some(&open), &bad),
+            Err(MemberError::Removal(_))
+        ));
+    }
+    let asked = open
+        .with_force(at(2), Some(admin("ab")), removal::FORCE_WAIT_DEFAULT)
+        .unwrap();
+    assert_eq!(
+        (asked.forced, asked.force_at),
+        (Some(at(2)), Some(at(2 + 3_600)))
+    );
+    assert!(removal::next_value(&k, Some(&open), &asked).is_ok());
+}
+
+/// The bounds of a force's wait (owner's decision Q238): 0 to 24 hours, 60 minutes when none is
+/// given; the API's constants in seconds agree. A wait outside them gives no force.
+#[test]
+fn the_force_wait_bounds_are_pinned() {
+    use torngat_api::node::{FORCE_WAIT_DEFAULT_SECONDS, FORCE_WAIT_MAX_SECONDS};
+    assert_eq!(removal::FORCE_WAIT_MIN, time::Duration::ZERO);
+    assert_eq!(removal::FORCE_WAIT_MAX, time::Duration::hours(24));
+    assert_eq!(removal::FORCE_WAIT_DEFAULT, time::Duration::minutes(60));
+    assert_eq!(
+        removal::FORCE_WAIT_MAX.whole_seconds(),
+        i64::try_from(FORCE_WAIT_MAX_SECONDS).unwrap()
+    );
+    assert_eq!(
+        removal::FORCE_WAIT_DEFAULT.whole_seconds(),
+        i64::try_from(FORCE_WAIT_DEFAULT_SECONDS).unwrap()
+    );
+    let open = Removal::open(1, at(1));
+    for wait in [
+        time::Duration::seconds(-1),
+        time::Duration::hours(24) + time::Duration::seconds(1),
+    ] {
+        assert_eq!(open.with_force(at(2), None, wait), None, "{wait}");
+    }
+    for wait in [time::Duration::ZERO, time::Duration::hours(24)] {
+        assert!(open.with_force(at(2), None, wait).is_some(), "{wait}");
+    }
+}
+
+/// Once the force has started nothing changes it: no new request, no withdrawal, no change of
+/// its fields; only its end follows (owner's decision Q239 c).
+#[test]
+fn nothing_changes_a_force_that_has_started() {
+    let k = removal::removal_key(&name("n2"), Role::Compute).unwrap();
+    let started = Removal {
+        forced: Some(at(2)),
+        by: Some(admin("ab")),
+        force_at: Some(at(3)),
+        force_started: Some(at(4)),
+        ..Removal::open(1, at(1))
+    };
+    let asked = started
+        .with_force(at(5), Some(admin("cd")), time::Duration::ZERO)
+        .unwrap();
+    for next in [
+        started.without_force(),
+        asked,
+        Removal {
+            force_started: Some(at(5)),
+            ..started.clone()
+        },
+        Removal {
+            force_started: None,
+            ..started.clone()
+        },
+        Removal {
+            ended: Some((at(5), End::Done)),
+            ..started.clone()
+        },
+        Removal {
+            ended: Some((at(5), End::Cancelled)),
+            ..started.without_force()
+        },
+    ] {
+        assert!(
+            matches!(
+                removal::next_value(&k, Some(&started), &next),
+                Err(MemberError::Removal(_))
+            ),
+            "{next:?}"
+        );
+    }
+    let end = Removal {
+        ended: Some((at(5), End::Forced)),
+        ..started.clone()
+    };
+    assert!(removal::next_value(&k, Some(&started), &end).is_ok());
+}
+
+/// A change and the start that cross are decided once, on the record as read again: the start
+/// writes only on the force it read; a withdrawal or a new request that landed first leaves
+/// nothing to start, and once started a withdrawal is refused (both orders).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_that_crosses_the_start_is_decided_once() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let n2 = name("n2");
+    let waits = Removal {
+        forced: Some(at(2)),
+        force_at: Some(at(3)),
+        ..Removal::open(1, at(1))
+    };
+    // The leader's start, as its round makes it: on the record as read again, if still due.
+    let start = async |now| {
+        removal::change(&s, &n2, Role::Compute, |last| {
+            let l = last.filter(|l| l.force_due(at(now)))?;
+            Some(Removal {
+                force_started: Some(at(now)),
+                ..l.clone()
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let write = async |r: Removal| {
+        removal::change(&s, &n2, Role::Compute, |_| Some(r.clone()))
+            .await
+            .unwrap();
+    };
+    // The withdrawal first: nothing to start.
+    write(Removal::open(1, at(1))).await;
+    write(waits.clone()).await;
+    write(waits.without_force()).await;
+    let after = start(10).await;
+    assert_eq!((after.forced, after.force_started), (None, None));
+    // A new request first, due later: not started at the old due moment.
+    let later = after
+        .with_force(at(11), None, time::Duration::hours(1))
+        .unwrap();
+    write(later.clone()).await;
+    assert_eq!(start(12).await.force_started, None);
+    // The start first: the withdrawal is refused, the start stays.
+    let started = start(11 + 3_600).await;
+    assert_eq!(started.force_started, Some(at(11 + 3_600)));
+    let r = removal::change(&s, &n2, Role::Compute, |l| l.map(Removal::without_force)).await;
+    assert!(matches!(r, Err(MemberError::Removal(_))), "{r:?}");
+    let k = removal::removal_key(&n2, Role::Compute).unwrap();
+    assert_eq!(
+        removal::decode_removal(&s.get(&k).await.unwrap().unwrap().value).unwrap(),
+        started
+    );
+    s.shutdown().await.unwrap();
+}
+
+/// What the API shows of a removal of compute: its number and force, the instances that hold
+/// the node while it is not over, `failed` past 60 minutes only while no force is asked (a
+/// display); how and when once ended; nothing for one cancelled.
+#[test]
+fn a_compute_removal_as_the_api_shows_it() {
+    use torngat_api::node::{RemovalHolder, RemovalState};
+    let holders = vec![RemovalHolder {
+        instance: "acme/web/vm".into(),
+        disks: true,
+    }];
+    let open = Removal::open(2, at(0));
+    let shown = |r: &Removal, now| removal::compute_shown(r, Some(2), holders.clone(), at(now));
+    let e = shown(&open, 10).unwrap();
+    assert_eq!(e.state, RemovalState::InProgress);
+    assert_eq!(e.limit, Some(at(3_600)));
+    let c = e.compute.unwrap();
+    assert_eq!((c.number, &c.holders), (2, &holders));
+    assert_eq!(shown(&open, 3_601).unwrap().state, RemovalState::Failed);
+    let waits = open
+        .with_force(at(5), Some(admin("ab")), time::Duration::minutes(5))
+        .unwrap();
+    let e = shown(&waits, 3_601).unwrap();
+    assert_eq!((e.state, e.limit), (RemovalState::Forced, None));
+    assert_eq!(e.by, Some(format!("torngatk1-sha256:{}", "ab".repeat(32))));
+    assert_eq!(e.compute.unwrap().force_at, Some(at(305)));
+    let done = Removal {
+        ended: Some((at(20), End::Done)),
+        ..open.clone()
+    };
+    let e = shown(&done, 30).unwrap();
+    assert_eq!(
+        (e.state, e.how.as_deref(), e.ended),
+        (RemovalState::Done, Some("done"), Some(at(20)))
+    );
+    assert!(e.compute.unwrap().holders.is_empty());
+    let cancelled = Removal {
+        ended: Some((at(20), End::Cancelled)),
+        ..open
+    };
+    assert_eq!(shown(&cancelled, 30), None);
 }

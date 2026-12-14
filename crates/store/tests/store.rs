@@ -2220,11 +2220,22 @@ fn wait_applied_is_called_only_where_allowed() {
 /// `transact` has no gate of its own, and its callers use it with none: a release before it cannot
 /// read its entry, so every member runs a release that reads it (alpha: all are updated together).
 /// Its callers are pinned by file: its definition (`crates/store/src/lib.rs`), the store's tests,
-/// and the join (`crates/controller/src/join.rs`, #258: a token spent and a node enrolled in one
-/// write). A change that adds a caller adds its file here by name.
+/// the join (`crates/controller/src/join.rs`, #258: a token spent and a node enrolled in one
+/// write), the API's node handlers (`crates/apiserver/src/handlers.rs`, #240 RR-6: a change
+/// of `compute` with its removal record, and a node's deletion, in one write each), the leader's
+/// removal pass (`crates/controller/src/removals.rs`, #240 RR-6: a removal of `compute` opened
+/// on the condition that its node record is as read) and the node index's tests
+/// (`crates/controller/src/node_index/tests.rs`: a transaction's changes reach a node whole). A
+/// change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 2] = ["crates/store/src/lib.rs", "crates/controller/src/join.rs"];
+    const ALLOWED: [&str; 5] = [
+        "crates/store/src/lib.rs",
+        "crates/controller/src/join.rs",
+        "crates/apiserver/src/handlers.rs",
+        "crates/controller/src/removals.rs",
+        "crates/controller/src/node_index/tests.rs",
+    ];
     let found = files_using("transact");
     assert!(
         found
@@ -2250,9 +2261,12 @@ fn transact_is_called_only_where_allowed() {
 /// The pin above holds only if a transaction entry is made nowhere else: one written straight
 /// into the log (`raft().client_write(Command::Transaction(t))`) would pass neither it nor
 /// `Transaction::check`. So the files that name the entry's variant or make a transaction are
-/// pinned too: the store, its tests, the peer transport's append check and its tests, and the
-/// join (`crates/controller/src/join.rs`, which makes the one it sends to `transact`). (A struct
-/// literal or a decoded entry is not caught by a name: those are for tests and the decoders.)
+/// pinned too: the store, its tests, the peer transport's append check and its tests, the join
+/// (`crates/controller/src/join.rs`, which makes the one it sends to `transact`), the API's
+/// node handlers (`crates/apiserver/src/handlers.rs`, #240 RR-6, likewise), the leader's removal
+/// pass (`crates/controller/src/removals.rs`, likewise) and the node index's tests
+/// (`crates/controller/src/node_index/tests.rs`). (A struct literal or
+/// a decoded entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {
     let allowed = |f: &str| {
@@ -2261,6 +2275,9 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/peer/src/append.rs"
             || f.starts_with("crates/peer/src/tests/")
             || f == "crates/controller/src/join.rs"
+            || f == "crates/apiserver/src/handlers.rs"
+            || f == "crates/controller/src/removals.rs"
+            || f == "crates/controller/src/node_index/tests.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {
         let found = files_using(ident);

@@ -1,5 +1,14 @@
-//! Role removal through the API (#240, RR-4): an administrator's ways to end a removal's wait,
-//! force and forget, and the list of removals.
+//! Role removal through the API (#240, RR-4, RR-6): an administrator's ways to end a removal's
+//! wait, force and forget; the force of a removal of `compute` with its wait, and its withdrawal;
+//! and the list of removals.
+//!
+//! - For `compute` (RR-6), `forceRemoveRole` asks the force of the removal named by its number,
+//!   with a wait (`wait_seconds`, 0 to 24 hours, 60 minutes when absent; owner's decisions Q235,
+//!   Q238): one compare-and-swap of the removal record writes `forced`, `by` and `force_at`. Asked
+//!   again before it started, it replaces them, counted from the new request;
+//!   `POST /v1/platform/nodes/{node}:withdrawForce` ([`withdraw_force`]) clears them (Q239 c).
+//!   Both are refused once the leader started the force. Each is logged at info with the
+//!   administrator's fingerprint (a withdrawn force leaves no trace in the record).
 //!
 //! - `POST /v1/platform/nodes/{node}:forceRemoveRole` ([`force_remove_role`]) and
 //!   `POST /v1/platform/members/{node}:forget` ([`forget`]) end the wait for one removed member
@@ -25,25 +34,32 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::join::CreateRenewalTokenRequest;
+
+use time::Duration;
+use torngat_api::compute::Instance;
 use torngat_api::node::{
-    ForceRemoveRole, ForgetMember, MemberKind, MemberState, MembershipReport, Role, RoleRemoval,
-    RoleRemovalList,
+    FORCE_WAIT_DEFAULT_SECONDS, ForceRemoveRole, ForgetMember, MemberKind, MemberState,
+    MembershipReport, Node, RemovalHolder, Role, RoleRemoval, RoleRemovalList, WithdrawForce,
 };
 use torngat_members::cleared::How;
+use torngat_members::removal::Removal;
 use torngat_members::{MemberError, Members, removal};
 
 use crate::auth::ClientKey;
 use crate::handlers::{body, name, node_key, query};
-use crate::members::{logged, member_err, nodes, with_nodes};
+use crate::members::{logged, member_err, nodes};
 use crate::{ApiError, AppState};
 
 /// The custom method on a node: `{node}:forceRemoveRole`.
 const FORCE: &str = ":forceRemoveRole";
 /// The custom method on a member: `{node}:forget`.
 const FORGET: &str = ":forget";
+/// The custom method on a node: `{node}:withdrawForce`.
+const WITHDRAW: &str = ":withdrawForce";
 
 /// `POST /v1/platform/nodes/{node}`: `{node}:forceRemoveRole` ([`force_remove_role`]), else the
 /// renewal token's method (`crate::renewal_tokens::post_node`, unchanged).
@@ -53,6 +69,10 @@ pub(crate) async fn post_node(
     Extension(by): Extension<ClientKey>,
     req: Request,
 ) -> Response {
+    if let Some(node) = path.strip_suffix(WITHDRAW) {
+        let b = Json::<WithdrawForce>::from_request(req, &st).await;
+        return withdraw_force(&st, node, by, b).await.into_response();
+    }
     match path.strip_suffix(FORCE) {
         Some(node) => {
             let b = Json::<ForceRemoveRole>::from_request(req, &st).await;
@@ -89,7 +109,7 @@ pub(crate) async fn post_member(
 /// `POST /v1/platform/nodes/{node}:forceRemoveRole` (body [`ForceRemoveRole`]): for a member role,
 /// ends the wait for member `member` of the node, as forced ([`end`]). `404` for a node that does
 /// not exist (`forget` is the command for a record whose node record is gone). For `compute`,
-/// whose removal is not forced by this release: refused, naming whether one waits.
+/// asks the force of removal `number` with its wait ([`force_compute`]).
 async fn force_remove_role(
     st: &AppState,
     node: &str,
@@ -115,31 +135,241 @@ async fn force_remove_role(
             )
             .await
         }
-        _ => Err(compute_waits(st, &n, req.number.unwrap_or_default()).await?),
+        _ => {
+            let wait = req.wait_seconds.unwrap_or(FORCE_WAIT_DEFAULT_SECONDS);
+            force_compute(st, &n, req.number.unwrap_or_default(), wait, by).await
+        }
     }
 }
 
-/// The refusal of a force of `compute`'s removal number `number` on node `n`: no removal of compute
-/// waits there (nothing opens one in this release), or, for one that does, that this release does
-/// not force it.
-async fn compute_waits(st: &AppState, n: &Name, number: u64) -> Result<ApiError, ApiError> {
-    let key = removal::removal_key(n, Role::Compute).map_err(member_err)?;
-    let open = match st.store.get(&key).await? {
-        Some(v) => removal::decode_removal(&v.value)
-            .map(|r| !r.is_over() && r.number == number)
-            .map_err(|_| {
-                ApiError::FailedPrecondition(format!(
-                    "the removal record {} cannot be read: nothing is decided from it",
-                    key.as_str()
-                ))
-            })?,
+/// A change of the removal record of `compute` on node `n` by an administrator's request:
+/// `step` is given the record there and gives the one to write, or `None` when the request does
+/// not apply to it. The record the change left, and whether `step` gave one at the last read (the
+/// request applied to the record as it was then). A record that cannot be read decides nothing.
+async fn compute_step(
+    st: &AppState,
+    n: &Name,
+    step: impl Fn(&Removal) -> Option<Removal>,
+) -> Result<(Option<Removal>, bool), ApiError> {
+    let applied = AtomicBool::new(false);
+    let r = removal::change(&st.store, n, Role::Compute, |last| {
+        let next = last.and_then(&step);
+        applied.store(next.is_some(), Ordering::Relaxed);
+        next
+    })
+    .await
+    .map_err(|e| match e {
+        e @ MemberError::BadForm { .. } => {
+            ApiError::FailedPrecondition(format!("{e}: nothing is decided from it"))
+        }
+        e => member_err(e),
+    })?;
+    Ok((r, applied.load(Ordering::Relaxed)))
+}
+
+/// Why a request on removal `number` of `compute` on node `n` did not apply to the record there
+/// (`r`), for a force (`what`: "changed") or a withdrawal ("withdrawn"): none of that number waits,
+/// or its force has started (owner's decision Q239 c: nothing changes it then).
+fn not_applied(n: &Name, number: u64, r: Option<&Removal>, what: &str) -> ApiError {
+    match r.filter(|r| r.number == number && !r.is_over()) {
+        Some(r) if r.force_started.is_some() => ApiError::FailedPrecondition(format!(
+            "the force of removal {number} of compute on node {n} has started: it cannot be {what}"
+        )),
+        Some(_) => ApiError::FailedPrecondition(format!(
+            "no force of removal {number} of compute waits on node {n}"
+        )),
+        None => ApiError::FailedPrecondition(format!(
+            "no removal of compute number {number} waits on node {n}"
+        )),
+    }
+}
+
+/// The force of removal `number` of `compute` on node `n`, asked now by the administrator whose
+/// key the connection proved (`by`), due `wait_seconds` from now (validated: 0 to 24 hours): one
+/// compare-and-swap of the removal record writes `forced`, `by` and `force_at` (owner's decisions
+/// Q235, Q238), replacing a force that waits (Q239 c). Refused for a removal that is not that
+/// one, not open, or whose force has started. The leader's round starts it once due. The answer
+/// is the removal as now written.
+async fn force_compute(
+    st: &AppState,
+    n: &Name,
+    number: u64,
+    wait_seconds: u64,
+    by: ClientKey,
+) -> Result<Json<RoleRemoval>, ApiError> {
+    // A node that holds `compute` again has nothing to force: its removal is ended `cancelled`
+    // by the leader's round (the API gives the role back and cancels in one write; this is a
+    // role given back past it). A give-back that lands after this read fails its condition on
+    // the removal record once the force is written, and is refused.
+    // (Only for that removal open: anything else is refused below as for any node.)
+    let holds = match st.store.get(&node_key(n)?).await? {
+        Some(v) => serde_json::from_slice::<Node>(&v.value)
+            .is_ok_and(|node| node.spec.roles.contains(&Role::Compute)),
         None => false,
     };
-    Ok(ApiError::FailedPrecondition(if open {
-        format!("the removal of compute from node {n} is not forced by this release")
-    } else {
-        format!("no removal of compute number {number} waits on node {n}")
-    }))
+    let key = removal::removal_key(n, Role::Compute).map_err(member_err)?;
+    let open = |v: torngat_store::Versioned| {
+        removal::decode_removal(&v.value).is_ok_and(|r| r.number == number && !r.is_over())
+    };
+    if holds && st.store.get(&key).await?.is_some_and(open) {
+        return Err(ApiError::FailedPrecondition(format!(
+            "node {n} holds compute: removal {number} of compute is being cancelled, there is \
+             nothing to force"
+        )));
+    }
+    let now = OffsetDateTime::now_utc();
+    let wait = i64::try_from(wait_seconds)
+        .map(Duration::seconds)
+        .map_err(|_| ApiError::InvalidArgument("`wait_seconds` is out of range".into()))?;
+    let admin = by.0;
+    let (r, applied) = compute_step(st, n, |l| {
+        (l.number == number && !l.is_over() && l.force_started.is_none())
+            .then(|| l.with_force(now, admin, wait))
+            .flatten()
+    })
+    .await?;
+    let r = match r {
+        Some(r) if applied && r.number == number && r.forced == Some(now) => r,
+        other => return Err(not_applied(n, number, other.as_ref(), "changed")),
+    };
+    let fingerprint = admin.map_or_else(|| "none".to_owned(), |f| f.to_string());
+    let at = r.force_at.map(|t| t.to_string()).unwrap_or_default();
+    tracing::info!(node = %n, number, by = %fingerprint, wait_seconds, force_at = %at,
+        "a force of the removal of compute was asked: it starts once due, unless withdrawn");
+    shown(st, n, &r, now).await
+}
+
+/// `POST /v1/platform/nodes/{node}:withdrawForce` (body [`WithdrawForce`], owner's decision
+/// Q239 c): clears the force of removal `number` of `compute` while it waits, in one
+/// compare-and-swap of the removal record; the removal is a normal one again, and the role can be
+/// given back. Refused for a node that does not exist (`404`), a removal that is not that one or
+/// not open, one with no force, and one whose force has started. Logged at info with the
+/// administrator's fingerprint (the record keeps no trace of it). The answer is the removal as now
+/// written.
+async fn withdraw_force(
+    st: &AppState,
+    node: &str,
+    by: ClientKey,
+    b: Result<Json<WithdrawForce>, JsonRejection>,
+) -> Result<Json<RoleRemoval>, ApiError> {
+    let n = name("node", node)?;
+    let req = body(b)?;
+    req.validate().map_err(ApiError::InvalidArgument)?;
+    if st.store.get(&node_key(&n)?).await?.is_none() {
+        return Err(ApiError::NotFound(format!("platform/nodes/{n}")));
+    }
+    let number = req.number;
+    let (r, applied) = compute_step(st, &n, |l| {
+        (l.number == number && l.force_waits()).then(|| l.without_force())
+    })
+    .await?;
+    let r = match r {
+        Some(r) if applied && r.number == number && r.forced.is_none() => r,
+        other => return Err(not_applied(&n, number, other.as_ref(), "withdrawn")),
+    };
+    let fingerprint = by.0.map_or_else(|| "none".to_owned(), |f| f.to_string());
+    tracing::info!(node = %n, number, by = %fingerprint,
+        "the force of a removal of compute was withdrawn: a normal removal again");
+    shown(st, &n, &r, OffsetDateTime::now_utc()).await
+}
+
+/// Compute removal `r` of node `n` as the API shows it, with the node named, the number its node
+/// reports and the instances still on it.
+async fn shown(
+    st: &AppState,
+    n: &Name,
+    r: &Removal,
+    now: OffsetDateTime,
+) -> Result<Json<RoleRemoval>, ApiError> {
+    let reported = match st.store.get(&node_key(n)?).await? {
+        Some(v) => serde_json::from_slice::<Node>(&v.value)
+            .ok()
+            .and_then(|node| node.status.compute.and_then(|c| c.removal)),
+        None => None,
+    };
+    let holders = holders(st).await?.remove(n).unwrap_or_default();
+    let mut e = removal::compute_shown(r, reported, holders, now)
+        .ok_or_else(|| ApiError::Internal(format!("node {n}: a removal of compute not shown")))?;
+    e.node = Some(n.clone());
+    Ok(Json(e))
+}
+
+/// The instances assigned to each node, as holders of a removal of `compute`.
+pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalHolder>>, ApiError> {
+    let instances = torngat_store::Prefix::new("compute", ["orgs"])
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let found = std::sync::Mutex::new(BTreeMap::<Name, Vec<RemovalHolder>>::new());
+    crate::crud::any(st, &instances, |i: &Instance| {
+        if let (Some(node), Ok(mut f)) = (&i.status.node, found.lock()) {
+            let scope = i.metadata.scope.segments();
+            let path = scope
+                .iter()
+                .filter(|s| !matches!(**s, "orgs" | "projects"))
+                .copied()
+                .chain([i.metadata.name.as_str()])
+                .collect::<Vec<_>>()
+                .join("/");
+            f.entry(node.clone()).or_default().push(RemovalHolder {
+                instance: path,
+                disks: i.spec.boot_disk.is_some() || !i.spec.disks.is_empty(),
+            });
+        }
+        false
+    })
+    .await?;
+    Ok(found
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// The removal of `compute` of `node` that is not over, as its `status.role_removals` shows it
+/// (without the node named), from its removal record, its report and the instances on it; one
+/// whose record cannot be read is shown with why (`error`), and decides nothing. `read` holds the
+/// instances by node once read (by the first entry that needs them, for a whole list of nodes).
+pub(crate) async fn compute_entry(
+    st: &AppState,
+    node: &Node,
+    now: OffsetDateTime,
+    read: &mut Option<BTreeMap<Name, Vec<RemovalHolder>>>,
+) -> Result<Option<RoleRemoval>, ApiError> {
+    let n = &node.metadata.name;
+    let key = removal::removal_key(n, Role::Compute).map_err(member_err)?;
+    let Some(v) = st.store.get(&key).await? else {
+        return Ok(None);
+    };
+    let r = match removal::decode_removal(&v.value) {
+        Ok(r) if r.is_over() => return Ok(None),
+        Ok(r) => r,
+        Err(_) => return Ok(Some(unreadable(&key))),
+    };
+    let reported = node.status.compute.as_ref().and_then(|c| c.removal);
+    if read.is_none() {
+        *read = Some(holders(st).await?);
+    }
+    let held = read.as_mut().and_then(|h| h.remove(n)).unwrap_or_default();
+    Ok(removal::compute_shown(&r, reported, held, now))
+}
+
+/// The entry of a removal record of `compute` that cannot be read: shown, deciding nothing.
+fn unreadable(key: &torngat_store::Key) -> RoleRemoval {
+    RoleRemoval {
+        node: removal::compute_node_of(key),
+        role: Role::Compute,
+        state: torngat_api::node::RemovalState::Requested,
+        since: OffsetDateTime::UNIX_EPOCH,
+        limit: None,
+        member: None,
+        node_reports: None,
+        may_hold: Vec::new(),
+        error: Some(format!(
+            "the removal record {} cannot be read: nothing is decided from it",
+            key.as_str()
+        )),
+        how: None,
+        by: None,
+        ended: None,
+        compute: None,
+    }
 }
 
 /// `POST /v1/platform/members/{node}:forget` (body [`ForgetMember`]): ends the wait for member
@@ -249,13 +479,33 @@ pub(crate) async fn list(
             )));
         }
     };
-    let rows = with_nodes(&st).await?;
-    let reports: BTreeMap<Name, Option<MembershipReport>> = nodes(&rows)
-        .map(|n| (n.metadata.name, n.status.membership))
+    let removals_prefix =
+        removal::removals_prefix().map_err(|e| ApiError::Internal(e.to_string()))?;
+    let raft = torngat_members::raft_prefix().map_err(|e| ApiError::Internal(e.to_string()))?;
+    let node_prefix = torngat_store::Prefix::new("platform", ["nodes"])
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let (records, rows): (Vec<_>, Vec<_>) = st
+        .store
+        .read_prefixes(&[raft, node_prefix, removals_prefix.clone()])
+        .await?
+        .0
+        .into_iter()
+        .partition(|(k, _)| k.has_prefix(&removals_prefix));
+    let node_list: Vec<Node> = nodes(&rows).collect();
+    let reports: BTreeMap<Name, Option<MembershipReport>> = node_list
+        .iter()
+        .map(|n| (n.metadata.name.clone(), n.status.membership.clone()))
+        .collect();
+    let compute_reports: BTreeMap<Name, Option<u64>> = node_list
+        .iter()
+        .map(|n| {
+            let reported = n.status.compute.as_ref().and_then(|c| c.removal);
+            (n.metadata.name.clone(), reported)
+        })
         .collect();
     let members = logged(Members::from_rows(rows));
     let now = OffsetDateTime::now_utc();
-    let removals = members
+    let mut removals: Vec<RoleRemoval> = members
         .records()
         .filter_map(|(id, r)| {
             // `None`: the node record is gone (or cannot be read).
@@ -274,5 +524,38 @@ pub(crate) async fn list(
             }
         })
         .collect();
+    // The removals of `compute`, after those of the member roles; a record that cannot be read
+    // in both lists, with why.
+    let decoded: Vec<_> = records
+        .iter()
+        .map(|(k, v)| (k, removal::decode_removal(&v.value)))
+        .collect();
+    let holders = if !ended
+        && decoded
+            .iter()
+            .any(|(_, r)| r.as_ref().is_ok_and(|r| !r.is_over()))
+    {
+        holders(&st).await?
+    } else {
+        BTreeMap::new()
+    };
+    for (key, r) in decoded {
+        let Some(node) = removal::compute_node_of(key) else {
+            continue;
+        };
+        let entry = match r {
+            Err(_) => Some(unreadable(key)),
+            Ok(r) if r.is_over() != ended => None,
+            Ok(r) => {
+                let reported = compute_reports.get(&node).copied().flatten();
+                let held = holders.get(&node).cloned().unwrap_or_default();
+                removal::compute_shown(&r, reported, held, now).map(|mut e| {
+                    e.node = Some(node);
+                    e
+                })
+            }
+        };
+        removals.extend(entry);
+    }
     Ok(Json(RoleRemovalList { removals }))
 }

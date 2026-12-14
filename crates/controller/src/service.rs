@@ -1440,8 +1440,9 @@ mod tests {
     }
 
     /// RR-5 (#240, round 1): a compute state a later release adds is read and kept (it refuses
-    /// no registration), and decides nothing: no code of the controller or of the API server
-    /// looks at a compute state in this release (a scan of their sources).
+    /// no registration), and decides nothing: the only compute state any code of the controller
+    /// or of the API server decides from is `off` (RR-6: a removal ends `done` on it), so a later
+    /// release's state is read as one that is not `off` (a scan of their sources).
     #[test]
     fn a_later_compute_state_is_kept_and_decides_nothing() {
         let json = br#"{"agent_version":"2026.1.0","compute":{"state":"draining","removal":3}}"#;
@@ -1473,9 +1474,10 @@ mod tests {
             let text = std::fs::read_to_string(&f).unwrap();
             // The code, not its tests (this one names the state).
             let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+            let mut uses = code.split("ComputeState").skip(1);
             assert!(
-                !code.contains("ComputeState"),
-                "{} looks at a compute state",
+                uses.all(|rest| rest.starts_with("::Off")),
+                "{} looks at a compute state other than off",
                 f.display()
             );
         }

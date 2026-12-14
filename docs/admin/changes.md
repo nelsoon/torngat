@@ -26,6 +26,28 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Taking compute away opens a removal, which an administrator can force (breaking)
+
+- `torngat node set-roles` (`PATCH /v1/platform/nodes/{node}`) now takes `compute` away also while instances are
+  on the node: it opens a removal of `compute`, which stops nothing by itself. Stopped instances are taken off the
+  node; after 60 minutes with instances left it shows `failed` (a display only). See
+  [Take compute away from a node](nodes.md#take-compute-away-from-a-node).
+- `torngat node force-remove <node> compute [--wait W]` forces it after a wait of 0 to 24 hours (60 minutes by
+  default), and `torngat node withdraw-force <node>` withdraws a force that has not started. Once it starts, every
+  guest on the node gets 120 seconds to shut down, then is stopped; instances without a disk on the node start
+  elsewhere, the others wait for the node. Nothing is deleted.
+- `compute` cannot be given back while a force waits (withdraw it first) or once it started. A node is not removed
+  while a removal of `compute` is open.
+- `status.role_removals` and `GET /v1/platform/roleRemovals` show removals of `compute` too, with a `compute` object
+  (its number, the force's request, due moment and start, and the instances that hold the node).
+- **Update every controller before taking `compute` away or removing a node.** The removal record is now written as
+  version 2, and the role change, the node removal and the removal record are written together in one store
+  transaction. A controller of the previous release cannot read either: it refuses a version 2 record, and it stops
+  following the store at the first transaction. A record written by the previous release is still read, and written
+  as version 2 at its next change. A force that record holds has no due moment: it never starts, and its removal does
+  not end `done` while it is there; withdraw it (`torngat node withdraw-force`) or ask for a new one
+  (`torngat node force-remove`).
+
 ## A node reports its instance side, and can stop every guest on it
 
 - The node's status has `status.compute`: whether it runs the instance side and why, how many instances it keeps,
@@ -38,8 +60,8 @@ node; without them no update can be made.
   of `compute` is forced stops every guest on it: each is asked to shut down and given 120 seconds, then systemd
   stops every `torngat-vm-*` unit and `torngat-vms.slice`. That also ends the short units that make or remove an
   instance's files on the node, which are done again later. The sweep removes nothing itself: disks, volumes and keys
-  are kept, and an instance's state on the node stays until the instance leaves the node. The controllers of this
-  release never tell a node so: they do not force the removal of `compute`.
+  are kept, and an instance's state on the node stays until the instance leaves the node. A controller tells a node
+  so only once an administrator's force of the removal has started (see the change above).
 - Image imports and volume fills (`qemu-img`, in `torngat-image-<uid>` units) now run in a slice of their own,
   `torngat-images.slice`, instead of `torngat-vms.slice`: stopping the instances' slice no longer stops them.
 
