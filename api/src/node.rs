@@ -891,9 +891,17 @@ pub struct NodeSpec {
     /// Name of the `NodeProfile` (image flavour, kernel cmdline, reserved CPUs). `None` = default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<crate::Name>,
-    /// When true, no new workloads are placed here (maintenance / drain).
-    #[serde(default)]
-    pub unschedulable: bool,
+    /// Whether new work is placed on the node, set by an administrator (#167, owner's decisions
+    /// Q256, Q257 a): the parent of every role's ([`NodeSpec::placement_of`]). Not written when
+    /// `eligible`. `maintenance` is refused by this release's update (Q258 a).
+    #[serde(default, skip_serializing_if = "Placement::is_eligible")]
+    pub placement: Placement,
+    /// The placement of a role the node holds, set by an administrator: only `compute` takes one
+    /// in this release (Q265 c). A role with no entry is `eligible`; an entry `eligible` is not
+    /// stored. An entry goes in the write that takes its role away (Q264), so a stored entry names
+    /// a role the node holds; a reader ignores one that does not.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_placement: BTreeMap<Role, Placement>,
     /// The host OS image version this node is meant to run (`year.release.revision`), set by an
     /// administrator only: a node reads its own through the control call `GetHostTarget` and
     /// nothing a node sends changes it. `None` = no target. Nothing acts on it yet (issue 87).
@@ -915,8 +923,112 @@ impl NodeSpec {
         {
             return Err(InventoryError::BadPeerAddress);
         }
+        // What this release takes of a placement (Q258 a, Q265 c); the update checks the roles
+        // held against the stored record.
+        let mut set = std::iter::once(&self.placement).chain(self.role_placement.values());
+        if set.any(|p| *p == Placement::Maintenance) {
+            return Err(InventoryError::MaintenanceNotInRelease);
+        }
+        if self.role_placement.keys().any(|r| *r != Role::Compute) {
+            return Err(InventoryError::RolePlacementNotCompute);
+        }
         Ok(())
     }
+
+    /// The effective placement of `role` on this node, from what an administrator set: the
+    /// stricter of the node's and the role's, in the order `eligible` < `ineligible` <
+    /// `maintenance` (owner's decision Q256), the node's named on a tie. An entry for a role the
+    /// node does not hold is ignored. Computed at each read, never written. (#167 PR 6 adds the
+    /// role's health.)
+    pub fn placement_of(&self, role: Role) -> EffectivePlacement {
+        let own = self
+            .role_placement
+            .get(&role)
+            .filter(|_| self.roles.contains(&role))
+            .copied()
+            .unwrap_or_default();
+        match (self.placement, own) {
+            (node, own) if !node.is_eligible() && node >= own => EffectivePlacement {
+                state: node,
+                from: Some(PlacementFrom::Node),
+            },
+            (_, own) if !own.is_eligible() => EffectivePlacement {
+                state: own,
+                from: Some(PlacementFrom::Role),
+            },
+            _ => EffectivePlacement::default(),
+        }
+    }
+
+    /// Whether the scheduler may place a new instance here: the node holds `compute` and its
+    /// effective placement is `eligible`. It can only close a node.
+    pub fn takes_instances(&self) -> bool {
+        self.roles.contains(&Role::Compute) && self.placement_of(Role::Compute).state.is_eligible()
+    }
+
+    /// Takes out each placement entry of a role the node does not hold: the server's own drop, in
+    /// the write that takes the role away (Q264). Whether one was taken out.
+    pub fn drop_unheld_placements(&mut self) -> bool {
+        let before = self.role_placement.len();
+        let roles = &self.roles;
+        self.role_placement.retain(|r, _| roles.contains(r));
+        self.role_placement.len() != before
+    }
+
+    /// The placement entries of the roles in `roles` (to compare two specs on the roles of one).
+    pub fn placements_within(&self, roles: &BTreeSet<Role>) -> BTreeMap<Role, Placement> {
+        self.role_placement
+            .iter()
+            .filter(|(r, _)| roles.contains(r))
+            .map(|(r, p)| (*r, *p))
+            .collect()
+    }
+}
+
+/// Whether new work may be placed on a node or on one of its roles (#167, owner's decisions Q256,
+/// Q258 a). Ordered from the most open to the most closed.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    #[default]
+    Eligible,
+    Ineligible,
+    /// In the format for R4; refused by this release's update. A reader treats it as not
+    /// eligible.
+    Maintenance,
+}
+
+impl Placement {
+    pub fn is_eligible(&self) -> bool {
+        *self == Placement::Eligible
+    }
+
+    /// Its name, as it is sent and shown.
+    pub fn name(self) -> &'static str {
+        match self {
+            Placement::Eligible => "eligible",
+            Placement::Ineligible => "ineligible",
+            Placement::Maintenance => "maintenance",
+        }
+    }
+}
+
+/// Which setting made a role's effective placement what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementFrom {
+    /// The node's own placement.
+    Node,
+    /// The role's entry.
+    Role,
+}
+
+/// A role's effective placement ([`NodeSpec::placement_of`]); `from` is absent when `eligible`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EffectivePlacement {
+    pub state: Placement,
+    pub from: Option<PlacementFrom>,
 }
 
 /// Whether `a` can be a member's peer listener as other members reach it: a unicast address that
@@ -1736,6 +1848,10 @@ pub enum InventoryError {
     BadControllerList,
     #[error("a node's roles not of their form")]
     BadNodeRoles,
+    #[error("maintenance is not in this release: a placement is eligible or ineligible")]
+    MaintenanceNotInRelease,
+    #[error("only compute takes a placement in this release")]
+    RolePlacementNotCompute,
     #[error("controller key ids are not a SHA-256 and a platform key id in lowercase hex")]
     BadControllerKeys,
     #[error(
@@ -2279,6 +2395,113 @@ mod tests {
         let mut h = host();
         h.platform_version = Some("9999999.9999.9999".into());
         assert_eq!(with_host(h), Err(InventoryError::BadHostVersion));
+    }
+
+    /// #167 PR 5: the stored form of a node's placement. `eligible` is not written, neither for
+    /// the node nor as a role's entry; the words are pinned. Only added to.
+    #[test]
+    fn the_node_spec_with_placement_known_answer() -> Result<(), serde_json::Error> {
+        let open = NodeSpec {
+            roles: [Role::Compute].into(),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_string(&open)?, r#"{"roles":["compute"]}"#);
+        let closed = NodeSpec {
+            placement: Placement::Ineligible,
+            role_placement: [(Role::Compute, Placement::Ineligible)].into(),
+            ..open.clone()
+        };
+        let text = r#"{"roles":["compute"],"placement":"ineligible","role_placement":{"compute":"ineligible"}}"#;
+        assert_eq!(serde_json::to_string(&closed)?, text);
+        assert_eq!(serde_json::from_str::<NodeSpec>(text)?, closed);
+        let words = [
+            (Placement::Eligible, "eligible"),
+            (Placement::Ineligible, "ineligible"),
+            (Placement::Maintenance, "maintenance"),
+        ];
+        for (p, word) in words {
+            assert_eq!(serde_json::to_value(p)?, serde_json::json!(word));
+            assert_eq!(p.name(), word);
+        }
+        // A spec of the release before, with its `unschedulable`, is read; the flag is not kept.
+        let old: NodeSpec = serde_json::from_str(r#"{"roles":[],"unschedulable":true}"#)?;
+        assert_eq!(old.placement, Placement::Eligible);
+        assert!(serde_json::from_str::<Placement>(r#""draining""#).is_err());
+        Ok(())
+    }
+
+    /// The effective placement of a role is the stricter of the node's and the role's (owner's
+    /// decision Q256), the node's named on a tie: the nine pairs. An entry for a role the node
+    /// does not hold is ignored.
+    #[test]
+    fn the_effective_state_is_the_stricter_of_node_and_role() {
+        use Placement::{Eligible as E, Ineligible as I, Maintenance as M};
+        use PlacementFrom::{Node as N, Role as R};
+        let pairs = [
+            (E, E, E, None),
+            (E, I, I, Some(R)),
+            (E, M, M, Some(R)),
+            (I, E, I, Some(N)),
+            (I, I, I, Some(N)),
+            (I, M, M, Some(R)),
+            (M, E, M, Some(N)),
+            (M, I, M, Some(N)),
+            (M, M, M, Some(N)),
+        ];
+        for (node, role, state, from) in pairs {
+            let spec = NodeSpec {
+                roles: [Role::Compute].into(),
+                placement: node,
+                role_placement: [(Role::Compute, role)].into(),
+                ..Default::default()
+            };
+            let got = spec.placement_of(Role::Compute);
+            assert_eq!(got, EffectivePlacement { state, from }, "{node:?} {role:?}");
+            assert_eq!(spec.takes_instances(), state == E, "{node:?} {role:?}");
+        }
+        // The same entries on a node without `compute`: ignored, and nothing taken.
+        let unheld = NodeSpec {
+            role_placement: [(Role::Compute, I)].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            unheld.placement_of(Role::Compute),
+            EffectivePlacement::default()
+        );
+        assert!(!unheld.takes_instances());
+    }
+
+    /// What this release takes of a placement (Q258 a, Q265 c): `maintenance` refused for the
+    /// node and for the role; an entry for any role but `compute` refused.
+    #[test]
+    fn this_release_takes_eligible_and_ineligible_for_the_node_and_compute() {
+        let spec = |node: Placement, entries: &[(Role, Placement)]| NodeSpec {
+            roles: Role::ALL.into(),
+            placement: node,
+            role_placement: entries.iter().copied().collect(),
+            ..Default::default()
+        };
+        for node in [Placement::Eligible, Placement::Ineligible] {
+            assert_eq!(spec(node, &[]).validate(), Ok(()));
+            let entry = [(Role::Compute, Placement::Ineligible)];
+            assert_eq!(spec(node, &entry).validate(), Ok(()));
+        }
+        let maintenance = Err(InventoryError::MaintenanceNotInRelease);
+        assert_eq!(spec(Placement::Maintenance, &[]).validate(), maintenance);
+        let entry = [(Role::Compute, Placement::Maintenance)];
+        assert_eq!(spec(Placement::Eligible, &entry).validate(), maintenance);
+        for role in [
+            Role::Controller,
+            Role::Storage,
+            Role::Gateway,
+            Role::StandbyController,
+        ] {
+            assert_eq!(
+                spec(Placement::Eligible, &[(role, Placement::Ineligible)]).validate(),
+                Err(InventoryError::RolePlacementNotCompute),
+                "{role:?}"
+            );
+        }
     }
 
     #[test]

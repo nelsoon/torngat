@@ -400,6 +400,24 @@ enum NodeCmd {
         /// A release version such as 2026.2.0, or `none`
         version: String,
     },
+    /// Stop placing new work on a node (new instances and image imports), or with --role compute
+    /// new instances only. Nothing on the node is stopped or moved. The role's setting goes with
+    /// the role when it is taken away
+    Ineligible {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// compute: close the role, not the node
+        #[arg(long, value_parser = parse_role)]
+        role: Option<torngat_api::node::Role>,
+    },
+    /// Place new work on a node again, or with --role compute on its compute role again
+    Eligible {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// compute: open the role, not the node
+        #[arg(long, value_parser = parse_role)]
+        role: Option<torngat_api::node::Role>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1218,6 +1236,36 @@ fn update_body(obj: &Value, change: impl FnOnce(&mut Value)) -> Result<Value, St
     Ok(json!({"etag": etag, "spec": spec}))
 }
 
+/// Sets in a node's spec its own placement (`role` absent) or that of `role`: `ineligible`, or
+/// `eligible` as the API takes it, the field left out (it is not written when `eligible`, and the
+/// API's strict reader refuses a field it would not write back).
+fn set_placement(spec: &mut Value, role: Option<torngat_api::node::Role>, eligible: bool) {
+    let Some(fields) = spec.as_object_mut() else {
+        return;
+    };
+    match role {
+        None if eligible => {
+            fields.remove("placement");
+        }
+        None => {
+            fields.insert("placement".into(), json!("ineligible"));
+        }
+        Some(role) => {
+            let entries = fields.entry("role_placement").or_insert_with(|| json!({}));
+            if let Some(entries) = entries.as_object_mut() {
+                if eligible {
+                    entries.remove(role.name());
+                } else {
+                    entries.insert(role.name().into(), json!("ineligible"));
+                }
+            }
+            if entries.as_object().is_some_and(serde_json::Map::is_empty) {
+                fields.remove("role_placement");
+            }
+        }
+    }
+}
+
 // ---------- calls ----------
 
 fn parse(bytes: &[u8]) -> Result<Value, String> {
@@ -1819,6 +1867,14 @@ async fn run(cli: &Cli) -> Result<(), String> {
             }
             let version = if version == "none" { "" } else { version };
             patch_spec(c, &path, |spec| spec["host_version"] = json!(version)).await
+        }
+        Command::Node(NodeCmd::Ineligible { name, role }) => {
+            let path = NODE.item_path(None, name)?;
+            patch_spec(c, &path, |spec| set_placement(spec, *role, false)).await
+        }
+        Command::Node(NodeCmd::Eligible { name, role }) => {
+            let path = NODE.item_path(None, name)?;
+            patch_spec(c, &path, |spec| set_placement(spec, *role, true)).await
         }
         Command::Level(cmd) => level(c, cmd).await,
         Command::Streams(cmd) => streams(c, cmd).await,

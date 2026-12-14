@@ -406,6 +406,61 @@ async fn volumes_of_gone_images_are_deleted() {
     .await;
 }
 
+/// Sets the placement fields of node `name`'s spec (#167), as an administrator's update does.
+async fn set_placement(e: &Env, name: &str, placement: serde_json::Value) {
+    let key = keys::node(&n(name)).unwrap();
+    let mut v: serde_json::Value = read(e, key.clone()).await.unwrap();
+    let spec = v["spec"].as_object_mut().unwrap();
+    spec.remove("placement");
+    spec.remove("role_placement");
+    spec.extend(placement.as_object().unwrap().clone());
+    put(&e.store, key, &v).await;
+}
+
+/// #167 PR 5: a node made `ineligible` gets no new image import (case 30: the image waits with its
+/// message); opened again, it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ineligible_node_gets_no_image_import() {
+    let e = env(Vec::new(), false).await;
+    let mut n1 = node(&e, "n1").await;
+    ready_pool(&e, &mut n1, "data", "n1", 10 * GIB).await;
+    set_placement(&e, "n1", json!({"placement": "ineligible"})).await;
+    let p = Scope::Platform;
+    let img = image(&e, &p, "debian").await;
+    until("told", || async {
+        image_now(&e, &img).await.unwrap().status.message.as_deref()
+            == Some("waiting for a live node with room in its volume type")
+    })
+    .await;
+    let i = image_now(&e, &img).await.unwrap();
+    assert_eq!((i.status.phase, i.status.node), (ImagePhase::Pending, None));
+    set_placement(&e, "n1", json!({})).await;
+    until("given a node", || async {
+        let i = image_now(&e, &img).await.unwrap();
+        i.status.phase == ImagePhase::Importing && i.status.node == Some(n("n1"))
+    })
+    .await;
+}
+
+/// #167 PR 5 (case 25): `compute` made `ineligible` does not close image imports: only the node's
+/// own placement does. (That it closes new instances: the scheduler's
+/// `an_ineligible_compute_role_gets_no_new_instance`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ineligible_compute_role_still_gets_imports() {
+    let e = env(Vec::new(), false).await;
+    let mut n1 = node(&e, "n1").await;
+    ready_pool(&e, &mut n1, "data", "n1", 10 * GIB).await;
+    let closed = json!({"role_placement": {"compute": "ineligible"}});
+    set_placement(&e, "n1", closed).await;
+    let p = Scope::Platform;
+    let img = image(&e, &p, "debian").await;
+    until("given a node", || async {
+        let i = image_now(&e, &img).await.unwrap();
+        i.status.phase == ImagePhase::Importing && i.status.node == Some(n("n1"))
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn imports_are_bounded() {
     let e = env(Vec::new(), false).await;

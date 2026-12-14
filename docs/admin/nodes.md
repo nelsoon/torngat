@@ -183,9 +183,9 @@ torngat node set-roles n2 none                 # no role
 "2026.2.0"}}` (the same update as for other objects: send back the whole spec and its etag). A node with no
 [target host version](#target-host-version) takes a body with the roles only. A node that has one **refuses** a body
 that leaves `host_version` out (it does not clear it): send the version back with the roles, which is what `set-roles`
-does. An unknown role name is refused, and the other
-fields of the node's spec (`profile`, `unschedulable`) cannot be changed with this call; the only other one it takes is
-the [target host version](#target-host-version). The same call takes the node's [labels](#labels).
+does. An unknown role name is refused, and the `profile` of the node's spec cannot be changed with this call; the
+only other fields it takes are the [target host version](#target-host-version) and the node's
+[placement](#stop-placing-work-on-a-node-or-on-compute). The same call takes the node's [labels](#labels).
 
 Removing a role means the node stops doing that role's work. Taking `compute` away is never refused for the
 instances on the node: it opens a [removal of compute](#take-compute-away-from-a-node), which stops none of them.
@@ -284,6 +284,62 @@ torngat node set-labels n2 none              # removes them all
 
 `set-labels` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "labels": {"rack": "r12"}}`. A node being
 removed takes no change. What a node reports never changes its labels.
+
+### Stop placing work on a node or on compute
+
+A node's placement says whether new work goes to it. It is `eligible` (the default) or `ineligible`, for the node
+itself and for its `compute` role:
+
+```sh
+torngat node ineligible n2                  # no new instance and no new image import on n2
+torngat node ineligible n2 --role compute   # no new instance on n2; image imports still come
+torngat node eligible n2 --role compute
+torngat node eligible n2
+```
+
+| Closed | New instances | New image imports |
+|---|---|---|
+| the node (`ineligible n2`) | none | none |
+| `compute` (`ineligible n2 --role compute`) | none | still placed there |
+
+What is closed is the stricter of the two: a node that is `ineligible` takes no new instance whatever its `compute`
+says. `torngat node list` shows the node's own placement in its `PLACEMENT` column; `torngat node get` shows both
+(`spec.placement`, and `spec.role_placement` for `compute`). Each change is in the controller's log, with the
+fingerprint of the administrator's key that made it.
+
+**What it does not do.** Nothing on the node is stopped or moved, and the node is not told:
+
+- an instance of the node that is stopped and started again starts there;
+- a new disk for an instance on the node is placed there;
+- what you create on the node by name (a storage pool, a host network) is accepted;
+- role changes, [roles for new nodes](#give-roles-to-new-nodes-automatically) and memberships are not refused;
+- an image import already running goes on.
+
+A scheduler pass that was running when you made the change can still place instances on the node.
+
+**Only for `compute`, and only while the node has it.** Any other role is refused (`only compute takes a placement in
+this release`), and so is `--role compute` on a node without `compute`: give the role first, then close it. A
+registration in advance carries no placement.
+
+**It goes with the role.** When you take `compute` away, its placement is dropped in the same write that opens the
+[removal of compute](#take-compute-away-from-a-node). When you give `compute` back, it is `eligible` again. To keep
+a node closed across role changes, close the node, not the role: role changes never change the node's placement.
+
+**Through the API.** The placement is part of the node's spec:
+`{"etag": ..., "spec": {"roles": ["compute"], "placement": "ineligible", "role_placement": {"compute": "ineligible"}}}`.
+`eligible` is the field left out (sending `"placement": "eligible"` is refused as an unknown field, as for any field
+the API does not write back; `{"compute": "eligible"}` in `role_placement` is the same as no entry).
+
+- A change of either needs the node's **etag**. A body without one that leaves the fields out would reopen the node,
+  so it is refused while the node or its `compute` is `ineligible` (`changing the placement of a node needs the etag
+  of the node`). Read the node and send its spec back whole, which is what `set-roles`, `set-labels` and
+  `set-host-version` do: they keep the placement. A status report of the node between your read and your write
+  changes the etag (`409`): read again. The `eligible` and `ineligible` commands do that by themselves.
+- A body that takes `compute` away may carry its stored placement (it is dropped) or leave it out; one that carries
+  another value for it is refused. Taking `compute` away needs no etag, as before.
+- `maintenance` is a word of the format for a later release, and refused (`maintenance is not in this release`).
+- When you remove a node, it is made `ineligible` with its phase; if the removal is refused or fails, it is put back
+  as it was.
 
 ### Take compute away from a node
 

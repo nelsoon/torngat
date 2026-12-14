@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use torngat_api::Name;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
-use torngat_api::node::{Node, NodePhase, Role};
+use torngat_api::node::{Node, NodePhase};
 use torngat_store::{MAX_LIST, Precondition, StoreError};
 
 use crate::disks::{self, World};
@@ -118,8 +118,8 @@ async fn schedule_with(
         let best = nodes
             .iter()
             .filter(|n| {
-                n.spec.roles.contains(&Role::Compute)
-                    && !n.spec.unschedulable
+                // `compute` held, and neither the node nor the role made ineligible (#167).
+                n.spec.takes_instances()
                     && n.status.phase == NodePhase::Active
                     && ctl.live.is_live(&n.metadata.name)
                     && count.get(&n.metadata.name).copied().unwrap_or(0) < max_per_node
@@ -261,5 +261,99 @@ mod tests {
         }
         assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 1);
         store.shutdown().await.unwrap();
+    }
+
+    /// Puts node `name` with `spec`, active, live and with room, as the controller has it.
+    async fn put_node(ctl: &Controller, name: &str, spec: serde_json::Value) {
+        let node = json!({
+            "metadata": {"name": name, "scope": torngat_api::Scope::Platform, "uid": uuid::Uuid::now_v7(), "generation": 1},
+            "spec": spec,
+            "status": {"phase": "active", "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
+        });
+        ctl.store
+            .put(
+                keys::node(&n(name)).unwrap(),
+                serde_json::to_vec(&node).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        ctl.live.touch(&n(name));
+    }
+
+    async fn controller() -> (tempfile::TempDir, Controller) {
+        let (dir, store) = store().await;
+        let key = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
+        (dir, Controller::new(store, key))
+    }
+
+    async fn put_instance(ctl: &Controller, name: &str, value: Vec<u8>) {
+        let key = crate::node_index::tests::ikey(name);
+        ctl.store.put(key, value, Precondition::None).await.unwrap();
+    }
+
+    /// The node instance `name` is on.
+    async fn on(ctl: &Controller, name: &str) -> Option<Name> {
+        let key = crate::node_index::tests::ikey(name);
+        let v = ctl.store.get(&key).await.unwrap().unwrap();
+        serde_json::from_slice::<Instance>(&v.value)
+            .unwrap()
+            .status
+            .node
+    }
+
+    /// #167 PR 5: a node made `ineligible` gets no new instance, and the instance it has stays on
+    /// it; opened again, it takes the one that waited.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ineligible_node_gets_no_new_instance_and_keeps_its_own() {
+        let (_dir, ctl) = controller().await;
+        let closed = json!({"roles": ["compute"], "placement": "ineligible"});
+        put_node(&ctl, "n1", closed).await;
+        put_instance(&ctl, "kept", instance("kept", Some("n1"), &[])).await;
+        put_instance(&ctl, "new", instance("new", None, &[])).await;
+        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
+        assert_eq!(on(&ctl, "new").await, None);
+        assert_eq!(on(&ctl, "kept").await, Some(n("n1")));
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 1);
+        assert_eq!(on(&ctl, "new").await, Some(n("n1")));
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// #167 PR 5: `compute` made `ineligible` on a node gets it no new instance; another node whose
+    /// `compute` is eligible takes it. (Image imports still go to the node: `tests/images.rs`
+    /// `an_ineligible_compute_role_still_gets_imports`.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ineligible_compute_role_gets_no_new_instance() {
+        let (_dir, ctl) = controller().await;
+        let closed = json!({"roles": ["compute"], "role_placement": {"compute": "ineligible"}});
+        put_node(&ctl, "n1", closed).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
+        assert_eq!(on(&ctl, "a").await, None);
+        put_node(&ctl, "n2", json!({"roles": ["compute"]})).await;
+        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 1);
+        assert_eq!(on(&ctl, "a").await, Some(n("n2")));
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// #167 PR 5 (case 29): an instance of an `ineligible` node that its owner starts again stays
+    /// on that node: the scheduler places only instances that have none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_started_again_stays_on_its_ineligible_node() {
+        let (_dir, ctl) = controller().await;
+        let closed = json!({"roles": ["compute"], "placement": "ineligible",
+            "role_placement": {"compute": "ineligible"}});
+        put_node(&ctl, "n1", closed).await;
+        put_node(&ctl, "n2", json!({"roles": ["compute"]})).await;
+        // Stopped on n1, then wanted running again.
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&instance("vm", Some("n1"), &[])).unwrap();
+        v["status"]["phase"] = json!("stopped");
+        v["spec"]["power_state"] = json!("running");
+        put_instance(&ctl, "vm", serde_json::to_vec(&v).unwrap()).await;
+        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
+        assert_eq!(on(&ctl, "vm").await, Some(n("n1")));
+        ctl.store.shutdown().await.unwrap();
     }
 }
