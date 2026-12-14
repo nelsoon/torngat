@@ -955,8 +955,11 @@ pub(crate) async fn fill(
         not_after: identity.not_after,
         ..i
     });
+    // This node is enrolled below: a registration of its name in the backup (it joined after the
+    // backup was made) is not restored, never left beside the node (#167).
+    let registration = keys::node_registration(name)?;
     for (k, v) in rows {
-        if restored(&k, &me)? {
+        if restored(&k, &me)? && k != registration {
             let v = kept_value(&k, v, ("the backup", "the restore"))?;
             store.put(k, v, Precondition::Absent).await?;
         }
@@ -1846,6 +1849,61 @@ mod tests {
         assert_eq!(got("n7").await, without, "kept byte for byte");
         let n6: torngat_pki::NodeIdentity = serde_json::from_slice(&got("n6").await).unwrap();
         assert_eq!(n6, ident(false), "the token dropped, the rest kept");
+        store.shutdown().await.unwrap();
+    }
+
+    /// #167: a node registered in advance when the backup was made and that joined since comes
+    /// back as a registration. Restored in place on it, the restore enrolls it: its registration
+    /// is not restored, so it is never left beside the node (a later join of the name would take
+    /// it). Another name's registration is restored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restore_leaves_no_registration_beside_the_node_it_enrolls() {
+        let registration = br#"{"version":1,"roles":["compute"],"labels":{},"ek_sha256":null,"serial":null,"bmc_address":null,"create_time":"2026-12-14T10:00:00Z"}"#;
+        let key = |n: &str| keys::node_registration(&name(n)).unwrap();
+        let mut rows = backup(vec![node_row("n6", &["compute"])]);
+        rows.extend([
+            (key("c1"), registration.to_vec()),
+            (key("n9"), registration.to_vec()),
+        ]);
+        let keep = Default::default();
+        let checked = check(&rows, &name("c1"), &keep).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store = crate::open_store(data.path(), Cluster::New, checked.restorable.id)
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let mine = torngat_pki::NodeIdentity {
+            spki_sha256: "cd".repeat(32),
+            key_storage: torngat_pki::KeyStorage::File,
+            issue_time: now,
+            not_after: now + time::Duration::days(365),
+            ek_sha256: None,
+            ak_sha256: None,
+            renewal_token: None,
+        };
+        fill(
+            &store,
+            rows,
+            &name("c1"),
+            &mine,
+            (None, &"9a".repeat(32)),
+            &keep,
+            checked,
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .get(&keys::node_identity(&name("c1")).unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store.get(&key("c1")).await.unwrap().is_none(),
+            "left beside the node"
+        );
+        assert!(store.get(&key("n9")).await.unwrap().is_some());
         store.shutdown().await.unwrap();
     }
 

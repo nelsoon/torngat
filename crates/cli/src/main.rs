@@ -551,7 +551,24 @@ fn labels_arg(args: &[String]) -> Result<std::collections::BTreeMap<String, Stri
     if args == ["none"] {
         return Ok(Default::default());
     }
-    args.iter().map(|a| parse_label(a)).collect()
+    let labels: Vec<_> = args
+        .iter()
+        .map(|a| parse_label(a))
+        .collect::<Result<_, _>>()?;
+    label_map(&labels)
+}
+
+/// `labels` as one map; a key given twice is refused, rather than the last one taken.
+fn label_map(
+    labels: &[(String, String)],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for (k, v) in labels {
+        if map.insert(k.clone(), v.clone()).is_some() {
+            return Err("a label key is given twice".into());
+        }
+    }
+    Ok(map)
 }
 
 fn parse_roles(s: &str) -> Result<Roles, String> {
@@ -1794,8 +1811,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
             labels,
         }) => {
             let roles: std::collections::BTreeSet<_> = roles.0.iter().collect();
-            let labels: std::collections::BTreeMap<_, _> = labels.iter().cloned().collect();
-            let body = json!({"roles": roles, "labels": labels});
+            let body = json!({"roles": roles, "labels": label_map(labels)?});
             create(c, &NODE_REGISTRATION, cli, name, body).await
         }
         Command::Node(NodeCmd::Registrations) => {
@@ -3584,6 +3600,12 @@ mod tests {
         assert!(labels_arg(&["none".into(), "a=b".into()]).is_err());
         assert!(labels_arg(&["rack".into()]).is_err());
         assert!(labels_arg(&["=v".into()]).is_err());
+        assert!(labels_arg(&["a=1".into(), "a=2".into()]).is_err());
+        let twice = [
+            ("a".to_owned(), "1".to_owned()),
+            ("a".to_owned(), "1".to_owned()),
+        ];
+        assert_eq!(label_map(&twice), Err("a label key is given twice".into()));
         for bad in [
             &["node", "register"][..],
             &["node", "register", "n5", "--roles", "worker"],
