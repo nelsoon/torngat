@@ -537,8 +537,9 @@ of the model from day one.
   is gone, with none open and something still there (an instance, or a report that is not `off`
   and is not of the removal that ended last;
   in one transaction conditioned on the node record as read) and cancels one without a force
-  whose role is back (repairs), takes stopped instances off the node, ends the removal `done` once
-  no instance is left and the node reports `off` for that number, else writes `force_started` once
+  whose role is back (repairs), takes stopped instances off the node, on the node's `off` for
+  that number takes off it the instances being deleted (Q268 a), ends the removal `done` once no
+  instance is left and the node reports `off` for that number, else writes `force_started` once
   when the force is due, takes every instance off the node once the node reports `swept` for that
   number (no volume: placed elsewhere; with a volume on the node: `pending`, waiting for it) and
   ends the removal `forced`; each write after a confirmation of its leadership. The API server

@@ -197,6 +197,9 @@ that still hold the node (`org/project/name`, and whether each has a disk on the
   (`torngat instance stop`) is taken off the node once the node reports it stopped; one without disks on the node
   can then be started elsewhere, and one with a volume on the node stays `stopped` with the message `its disks are
   kept; it starts again when the node is back`. The node starts no instance while `compute` is away (see below).
+- **An instance you delete** that the node never started (placed there while `compute` was away, or one that
+  failed to start) is taken off the node once the node reports it keeps no instance, so its delete finishes. No
+  other instance is released that way.
 - **After 60 minutes** a removal with instances left shows `failed`. That is a display: nothing happens because of
   it, and the removal still ends `done` as soon as the last instance is gone and the node reports it has nothing left.
 - **To end it while instances run**, force it: `torngat node force-remove <node> compute`. It shows the removal and,

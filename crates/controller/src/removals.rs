@@ -232,9 +232,11 @@ impl Held {
 ///    the role back and cancels in one write);
 /// 3. takes off the node each instance wanted stopped and reported stopped at its current
 ///    generation, one compare-and-swap each; its volumes stay where they are;
-/// 4. ends an unstarted one `done` when no instance is assigned to the node and the node reports
-///    that number with its compute side `off` (before a due force starts: nothing is left to
-///    force);
+/// 4. for an unstarted one, when the node reports that number with its compute side `off`,
+///    takes off the node each instance being deleted that is still assigned to it (never started
+///    there, or failed to start), so that its delete finishes (owner's decision Q268 a; no other
+///    instance); then ends it `done` when no instance is assigned to the node (before a due force
+///    starts: nothing is left to force);
 /// 5. starts a due force: `force_started`, written once by compare-and-swap on the record as
 ///    read again (a change or a withdrawal that landed first wins);
 /// 6. after a started force, only on the node's report `swept` of that removal's number (stored
@@ -466,27 +468,37 @@ async fn one_node(
     };
     let number = r.number;
     // 3. Stopped instances leave the node.
-    let mut left = held.len();
-    for h in held.iter().filter(|h| h.stopped()) {
-        if !take_off(store, h, false).await? {
-            // Changed meanwhile: the next round goes on from what is there.
-            return Ok(None);
-        }
-        left -= 1;
-        tracing::info!(node = %name, number, instance = h.key.as_str(),
-            "stopped instance taken off a node whose compute is being removed");
-        steps.push(ComputeStep::TakenOff(
-            name.clone(),
-            h.key.as_str().to_owned(),
-        ));
-    }
+    let stopped = held.iter().filter(|h| h.stopped());
+    let why = "stopped instance taken off a node whose compute is being removed";
+    let Some(taken) = take_all_off(store, name, number, stopped, false, why, steps).await? else {
+        // Changed meanwhile: the next round goes on from what is there.
+        return Ok(None);
+    };
+    let mut left = held.len() - taken;
     let reported = report.and_then(|c| c.removal) == Some(number);
     if r.force_started.is_none() {
-        // 4. Done once nothing is assigned and the node reports this removal with nothing kept,
+        let off = report.is_some_and(|c| c.state == torngat_api::node::ComputeState::Off);
+        // 4. On the node's report `off` of this removal (it keeps no instance), instances being
+        // deleted that are still assigned to it leave it, so that their deletes finish: one placed
+        // there and never started, or that failed to start (owner's decision Q268 a). No other
+        // instance is released so.
+        if reported && off {
+            let deleting = held
+                .iter()
+                .filter(|h| h.inst.metadata.delete_time.is_some());
+            let why = "instance being deleted taken off a node that keeps none, its compute being \
+                       removed";
+            let Some(taken) =
+                take_all_off(store, name, number, deleting, false, why, steps).await?
+            else {
+                return Ok(None);
+            };
+            left -= taken;
+        }
+        // Done once nothing is assigned and the node reports this removal with nothing kept,
         // also with a force due (nothing is left for it). A force read from version 1 (no due
         // moment) cannot end so: it waits for a request or a withdrawal.
         let v1_force = r.forced.is_some() && r.force_at.is_none();
-        let off = report.is_some_and(|c| c.state == torngat_api::node::ComputeState::Off);
         if left == 0 && !unreadable && reported && off && !v1_force {
             end(store, name, number, End::Done, now, steps).await?;
             return Ok(None);
@@ -516,17 +528,14 @@ async fn one_node(
     if report.and_then(|c| c.swept) != Some(number) {
         return Ok(None);
     }
-    for h in held.iter().filter(|h| !h.stopped()) {
-        if !take_off(store, h, true).await? {
-            // Changed meanwhile: the next round goes on from what is there.
-            return Ok(None);
-        }
-        tracing::info!(node = %name, number, instance = h.key.as_str(),
-            "instance taken off a node after the force of its compute removal");
-        steps.push(ComputeStep::TakenOff(
-            name.clone(),
-            h.key.as_str().to_owned(),
-        ));
+    let running = held.iter().filter(|h| !h.stopped());
+    let why = "instance taken off a node after the force of its compute removal";
+    if take_all_off(store, name, number, running, true, why, steps)
+        .await?
+        .is_none()
+    {
+        // Changed meanwhile: the next round goes on from what is there.
+        return Ok(None);
     }
     // An instance that does not decode may still be on the node: it ends nothing, as for `done`.
     if unreadable {
@@ -574,6 +583,33 @@ async fn open_with_node(
         Err(e) => Err(crate::membership::not_leader(e)),
     }
 }
+/// Takes each of `hs` off node `name` ([`take_off`]), each logged with `why` and listed in
+/// `steps`, in order. How many (`None`: one changed meanwhile, and the rest waits for the next
+/// round).
+async fn take_all_off<'a>(
+    store: &Store,
+    name: &Name,
+    number: u64,
+    hs: impl Iterator<Item = &'a Held>,
+    forced: bool,
+    why: &str,
+    steps: &mut Vec<ComputeStep>,
+) -> Result<Option<usize>, ReconcileError> {
+    let mut taken = 0;
+    for h in hs {
+        if !take_off(store, h, forced).await? {
+            return Ok(None);
+        }
+        taken += 1;
+        tracing::info!(node = %name, number, instance = h.key.as_str(), "{why}");
+        steps.push(ComputeStep::TakenOff(
+            name.clone(),
+            h.key.as_str().to_owned(),
+        ));
+    }
+    Ok(Some(taken))
+}
+
 /// Takes instance `h` off its node ([`Held::released`]), after a confirmation of the leadership,
 /// by compare-and-swap on the revision read. Whether it was written (`false`: it changed since,
 /// for the next round).
@@ -1311,6 +1347,77 @@ mod tests {
             assert!(steps.is_empty(), "{steps:?}");
         }
         assert_eq!(record(&s, "n2").await.unwrap().number, 1);
+        s.shutdown().await.unwrap();
+    }
+
+    /// Instance `name` on `on`, being deleted (wanted running, never started there: `scheduled`).
+    async fn deleting(s: &Store, name: &str, on: &str) {
+        instance(s, name, Some(on), "running", "scheduled", 0, json!({})).await;
+        let key = crate::keys::instance(&scope(), &n(name)).unwrap();
+        let mut v: Value =
+            serde_json::from_slice(&s.get(&key).await.unwrap().unwrap().value).unwrap();
+        v["metadata"]["delete_time"] = json!("1970-01-01T00:00:00Z");
+        s.put(key, serde_json::to_vec(&v).unwrap(), Precondition::None)
+            .await
+            .unwrap();
+    }
+
+    /// Owner's decision Q268 a: on the node's report `off` of the removal, an instance being
+    /// deleted that is still assigned to the node (placed there and never started, or one that
+    /// failed to start) is taken off it, so that its delete finishes; then the removal ends
+    /// `done`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deleting_instance_never_started_is_taken_off_on_off() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], report("off", Some(1), None)).await;
+        deleting(&s, "vm", "n1").await;
+        write(&s, "n1", Removal::open(1, at(0))).await;
+        let steps = compute_once(&s, at(10)).await.unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                ComputeStep::TakenOff(
+                    n("n1"),
+                    crate::keys::instance(&scope(), &n("vm"))
+                        .unwrap()
+                        .as_str()
+                        .to_owned()
+                ),
+                ComputeStep::Ended(n("n1"), 1, End::Done),
+            ]
+        );
+        let vm = get_instance(&s, "vm").await;
+        assert_eq!(vm.status.node, None);
+        assert!(vm.metadata.delete_time.is_some(), "still being deleted");
+        s.shutdown().await.unwrap();
+    }
+
+    /// Only a deleting instance is taken off on `off` (option b was not chosen): one that is not
+    /// being deleted stays assigned, and the removal stays open. A report of another number, a
+    /// report that is not `off`, or no report, releases nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn off_releases_only_deleting_instances_and_only_for_its_number() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], report("off", Some(1), None)).await;
+        instance(&s, "vm", Some("n1"), "running", "scheduled", 0, json!({})).await;
+        write(&s, "n1", Removal::open(1, at(0))).await;
+        assert!(compute_once(&s, at(10)).await.unwrap().is_empty());
+        assert_eq!(get_instance(&s, "vm").await.status.node, Some(n("n1")));
+        assert!(!record(&s, "n1").await.unwrap().is_over());
+
+        for (name, r) in [
+            ("n2", Some(report("off", Some(7), None))),
+            ("n3", Some(report("held", Some(1), None))),
+            ("n4", None),
+        ] {
+            node(&s, name, &[], r.unwrap_or(Value::Null)).await;
+            let vm = format!("vm-{name}");
+            deleting(&s, &vm, name).await;
+            write(&s, name, Removal::open(1, at(0))).await;
+            let steps = compute_once(&s, at(20)).await.unwrap();
+            assert!(steps.is_empty(), "{name}: {steps:?}");
+            assert_eq!(get_instance(&s, &vm).await.status.node, Some(n(name)));
+        }
         s.shutdown().await.unwrap();
     }
 }
