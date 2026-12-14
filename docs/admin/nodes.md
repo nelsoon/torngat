@@ -159,8 +159,13 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 
 **A node that joins has no role.** It shows in `torngat node list` as soon as its join is done, in phase `joining`,
 and becomes `active` when it first connects. Nothing is placed on a `joining` node, and it is not counted as
-connected, even if you give it roles already. No instance is placed on an `active` node until you give it `compute`. A node without `compute` still receives image imports, and volumes and their keys on a
-storage pool that an administrator created on it, but runs no instance ([What a node runs from its
+connected, even if you give it roles already. You can give it `compute`, `storage` or `gateway` then; `controller`
+and `standby-controller` are refused until it is `active`. If you give a `joining` node `compute` and take it away
+again, its [removal of compute](#take-compute-away-from-a-node) ends only when the node itself reports, so the node
+cannot be [removed](#remove-a-node) until you give `compute` back (which cancels the removal); once a force of that
+removal has started there is no way out for a node that never connects (as for a lost node). No instance is placed
+on an `active` node until you give it `compute`. A node without `compute` still receives image imports, and volumes
+and their keys on a storage pool that an administrator created on it, but runs no instance ([What a node runs from its
 roles](#what-a-node-runs-from-its-roles)):
 
 ```sh
@@ -1052,7 +1057,7 @@ DELETE /v1/platform/nodes/<name>
   to the node as you last read it (409 if it changed: its agent reports often, read it again).
 - On the machine itself nothing changes: `torngatd` keeps trying to connect and is refused. Stop it, and wipe the disks
   if the machine leaves (its volumes are encrypted, their keys were only in the cluster). To join it again, remove
-  `node.json` and `identity` from `/var/lib/torngat` and use a new token.
+  the file `node.json` and the directory `identity/` from `/var/lib/torngat` and use a new token.
 - Restoring a backup made before the removal brings its identity back: remove it again.
 - A lost node (dead, its pools and instances cannot be emptied) cannot be removed yet.
 

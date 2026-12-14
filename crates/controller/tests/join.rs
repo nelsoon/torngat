@@ -749,10 +749,14 @@ async fn a_join_makes_the_node_record_in_its_one_write() {
 }
 
 /// As [`a_join_dropped_during_its_write_leaves_the_token_or_the_node`], with the node record the
-/// write now makes (#167): once the disk is back, the token is gone exactly when the node has
-/// both its identity and its record, and never one of them alone.
+/// write now makes (#167): a join dropped once its entry is committed leaves, once the disk is
+/// back, all of the write: the token spent, the identity and the record (`joining`), never one of
+/// them alone. The other side (nothing written, the token kept) is a join cut before its entry
+/// commits, which one replica cannot show: see
+/// `a_leader_change_during_a_join_leaves_the_token_or_the_node_on_every_member` (`join_pass.rs`,
+/// three controllers).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_join_dropped_during_its_write_leaves_all_or_nothing() {
+async fn a_join_dropped_once_its_write_committed_leaves_all_of_it() {
     use openraft::async_runtime::WatchReceiver;
     let e = Arc::new(common::env_with(Vec::new(), false, false).await);
     let text = e.token(None, DAY, None).await;

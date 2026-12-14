@@ -2719,20 +2719,55 @@ async fn a_joined_node_s_heartbeat_is_refused_until_it_registers() {
         let r = crate::service::heartbeat_check(&voter, &store, &n1, &cert).await;
         assert_eq!(got(r), want, "{phase}: a voter's index");
         // The leader's index cannot tell: the store is read, and answers the same.
-        faults.not_leader.store(true, SeqCst);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while leader.heartbeat(&n1, &cert).await.is_some() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{phase}: still answered"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let (reads, _) = store.op_counts();
-        let r = crate::service::heartbeat_check(&leader, &store, &n1, &cert).await;
+        let r = from_the_store(&leader, &faults, &store, &n1, &cert).await;
         assert_eq!(got(r), want, "{phase}: the store");
-        assert!(store.op_counts().0 > reads, "{phase}: the store was read");
         faults.not_leader.store(false, SeqCst);
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// `heartbeat_check` of `node` once `index` (started with `faults`) can no longer tell, as a
+/// leader whose confirmation fails: its answer, after a read of `store`.
+async fn from_the_store(
+    index: &NodeIndex,
+    faults: &Faults,
+    store: &Store,
+    node: &Name,
+    cert: &[u8],
+) -> Result<As, tonic::Status> {
+    faults.not_leader.store(true, SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while index.heartbeat(node, cert).await.is_some() {
+        assert!(std::time::Instant::now() < deadline, "still answered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (reads, _) = store.op_counts();
+    let r = crate::service::heartbeat_check(index, store, node, cert).await;
+    assert!(store.op_counts().0 > reads, "the store was read");
+    r
+}
+
+/// A node record that does not decode has no phase to read: it counts as registered, as any record
+/// did before Q272 b, on both paths alike (the index's `World::registered` and the store's read in
+/// `heartbeat_check`), so the two never answer a heartbeat differently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undecodable_node_record_counts_as_registered_on_both_paths() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let n1 = n("n1");
+    for value in [&b"{not json"[..], br#"{"status":{"phase":"later"}}"#] {
+        store
+            .put(keys::node(&n1).unwrap(), value.to_vec(), Precondition::None)
+            .await
+            .unwrap();
+        let faults = Arc::new(Faults::default());
+        let index = NodeIndex::start_faulty(store.clone(), faults.clone());
+        assert!(index.sync().await);
+        let r = crate::service::heartbeat_check(&index, &store, &n1, &cert).await;
+        assert!(r.is_ok(), "the index: {r:?}");
+        let r = from_the_store(&index, &faults, &store, &n1, &cert).await;
+        assert!(r.is_ok(), "the store: {r:?}");
     }
     store.shutdown().await.unwrap();
 }

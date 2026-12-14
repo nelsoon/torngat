@@ -28,15 +28,18 @@ node; without them no update can be made.
 
 ## A join makes the node's record (breaking)
 
-- A node is listed in `torngat node list` as soon as its join is done, with no role and in phase `joining`, before it
-  first connects. Its first connection makes it `active`. You can give it roles while it is `joining`; nothing is
-  placed on it, and it is not counted as connected, until it is `active`.
-- A node that joined under an earlier release and had not connected yet when you updated (it has no record) cannot
-  connect: the controller refuses it ("node is not enrolled"). The same holds for such a node in a backup of an
-  earlier release that you restore. Remove it (`DELETE /v1/platform/nodes/<name>` removes a node that has only its
-  identity), remove `node.json` and `identity` from `/var/lib/torngat` on the machine, and join it again with a new
-  token.
-- Going back to the previous version: nodes left `joining` become `active` at their first connection, as before.
+- A node is listed in `torngat node list` as soon as `torngatd join` is done, with no role and in phase `joining`,
+  before `torngatd` on it first connects to the controller. That first connection makes it `active`. Until then no
+  instance is placed on it, it gets no volume key and no target host version, and it is not counted as connected.
+- While it is `joining` you can give it `compute`, `storage` or `gateway`. `controller` and `standby-controller` are
+  refused ("is not active") until it is `active`: give them once it has connected.
+- A node that joined under an earlier release and had not connected yet when you updated cannot connect any more:
+  the controller refuses it with "node is not enrolled" (its join recorded its identity but no record of the node).
+  The same holds for such a node in a backup of an earlier release that you restore. [Remove the
+  node](nodes.md#remove-a-node) (this removes a node that has only its identity), then join it again with a new join
+  token: on the machine, stop `torngatd`, remove `/var/lib/torngat/node.json` and the directory
+  `/var/lib/torngat/identity/`, then run `torngatd join` and start `torngatd`.
+- Going back to the previous version: a node still `joining` becomes `active` at its first connection, as before.
 
 ## Taking compute away opens a removal, which an administrator can force (breaking)
 

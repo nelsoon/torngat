@@ -467,6 +467,24 @@ mod tests {
         }
     }
 
+    /// Owner's decision Q272 b: a node registered once its first `Register` took it past
+    /// `joining` (its join's record) and `provisioning` (the first node's, by `init`).
+    #[test]
+    fn a_node_is_registered_past_joining_and_provisioning() {
+        use torngat_api::node::NodePhase::*;
+        for (phase, done) in [
+            (Provisioning, false),
+            (Joining, false),
+            (Active, true),
+            (Maintenance, true),
+            (Draining, true),
+            (Decommissioned, true),
+            (Failed, true),
+        ] {
+            assert_eq!(registered(phase), done, "{phase:?}");
+        }
+    }
+
     fn cert(sans: &[&str]) -> Vec<u8> {
         let p =
             CertificateParams::new(sans.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();

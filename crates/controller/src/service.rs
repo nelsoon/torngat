@@ -1271,7 +1271,9 @@ fn not_served(index: &NodeIndex) -> Status {
 }
 
 /// A heartbeat's checks: those of `identity::authenticate` (certificate valid on the controller's
-/// clock, the key enrolled for its name, compared in constant time) and a node record, against
+/// clock, the key enrolled for its name, compared in constant time) and a node record that shows
+/// the node registered (past `joining` and `provisioning`, or not decoding: owner's decision
+/// Q272 b, [`identity::registered`]; otherwise "register first"), against
 /// the node index's copy of the identity and node records while it can tell (ready, serving
 /// streams, holding every write this controller answered before, or on a member that does not
 /// lead every write the leader acknowledged before a read index asked after the call); otherwise,
