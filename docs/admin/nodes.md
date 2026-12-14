@@ -316,7 +316,8 @@ fingerprint of the administrator's key that made it.
 - role changes, [roles for new nodes](#give-roles-to-new-nodes-automatically) and memberships are not refused;
 - an image import already running goes on.
 
-A scheduler pass that was running when you made the change can still place instances on the node.
+A scheduler or image pass that was already running when you made the change can still place an instance or an
+image import on the node.
 
 **Only for `compute`, and only while the node has it.** Any other role is refused (`only compute takes a placement in
 this release`), and so is `--role compute` on a node without `compute`: give the role first, then close it. A
@@ -334,8 +335,9 @@ without them.
 
 - A change of either needs the node's **etag**. A body without one that leaves the fields out would reopen the node,
   so it is refused while the node or its `compute` is `ineligible` (`this body leaves out or changes the node's
-  placement (or its compute's), which would reopen or close it: send the spec back as read, or send the etag`). Read the node and send its spec back whole, which is what `set-roles`, `set-labels` and
-  `set-host-version` do: they keep the placement. A status report of the node between your read and your write
+  placement (or its compute's), which would reopen or close it: send the spec back as read, or send the etag`).
+  Read the node and send its spec back whole, which is what `set-roles`, `set-labels` and `set-host-version` do:
+  they keep the placement. A status report of the node between your read and your write
   changes the etag (`409`): read again. The `eligible` and `ineligible` commands do that by themselves.
 - A body that takes `compute` away may carry its stored placement (it is dropped) or leave it out; one that carries
   another value for it is refused. Taking `compute` away needs no etag, as before.

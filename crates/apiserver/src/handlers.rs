@@ -749,16 +749,8 @@ pub async fn update_node(
         .await?;
     // As written (`write` dropped the same entries).
     node.spec.drop_unheld_placements();
-    // The member record follows the roles written (and any written since).
-    let undo = before
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)
-        .map(|before| crate::members::Undo {
-            before,
-            generation: node.metadata.generation,
-        });
-    let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
-    // Logged once the update stands (an update undone by `follow_roles` logs nothing).
+    // Logged once written, before `follow_roles`: an update it keeps with an error is logged
+    // too, and one it undoes is logged again by it ("node update undone").
     let change = changed.into_inner().unwrap_or_else(PoisonError::into_inner);
     if let Some((old, new)) = change {
         let text = |v: Option<String>| v.unwrap_or_else(|| "none".into());
@@ -771,6 +763,15 @@ pub async fn update_node(
             compute = compute.map(Placement::name), by = %crate::admin_keys::caller(&by),
             "placement changed");
     }
+    // The member record follows the roles written (and any written since).
+    let undo = before
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map(|before| crate::members::Undo {
+            before,
+            generation: node.metadata.generation,
+        });
+    let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
     with_server_status(&st, &mut node, &members, &mut None).await?;
     Ok(Json(node))
 }

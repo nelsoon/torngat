@@ -366,6 +366,23 @@ mod tests {
         ctl.store.shutdown().await.unwrap();
     }
 
+    /// #167 PR 5: a node whose record is gone (the live table still knows it) gets no new
+    /// instance; its record put back, it takes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_with_no_record_gets_no_instance() {
+        let (_dir, ctl) = controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        let key = keys::node(&n("n1")).unwrap();
+        ctl.store.delete(key, Precondition::None).await.unwrap();
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
+        assert_eq!(on(&ctl, "a").await, None);
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        assert_eq!(schedule_once(&ctl, None).await.unwrap(), 1);
+        assert_eq!(on(&ctl, "a").await, Some(n("n1")));
+        ctl.store.shutdown().await.unwrap();
+    }
+
     /// #167 PR 5 (case 29): an instance of an `ineligible` node that its owner starts again stays
     /// on that node: the scheduler places only instances that have none.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

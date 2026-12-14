@@ -204,6 +204,7 @@ async fn placement_is_set_and_cleared_through_the_node_update() {
     // `eligible` itself is taken as the field left out (owner's decision Q277 c).
     let v = ok(update(&e, true, |s| s["placement"] = json!("eligible")).await);
     assert!(v["spec"].get("placement").is_none(), "{v}");
+    assert_eq!(stored(&e).await.0.spec.placement, Placement::Eligible);
     e.store.shutdown().await.unwrap();
 }
 
