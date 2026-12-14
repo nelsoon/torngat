@@ -1760,6 +1760,270 @@ async fn the_setup_refuses_member_roles_and_unknown_roles() {
     e.store.shutdown().await.unwrap();
 }
 
+const REGISTRATIONS: &str = "/v1/platform/nodeRegistrations";
+
+/// Where a node's registration in advance is stored: the key the controller's join reads.
+fn registration_key(n: &str) -> torngat_store::Key {
+    torngat_store::Key::new("platform", ["noderegistrations", n]).unwrap()
+}
+
+/// `POST` of a registration of `n` with `body`.
+async fn register(e: &Env, n: &str, body: Value) -> (StatusCode, Value) {
+    let uri = format!("{REGISTRATIONS}?node_registration_id={n}");
+    call(&e.app, "POST", &uri, Some(body), true).await
+}
+
+/// #74, #167 (`docs/SECURITY-NOTES.md`, **advance registration**): registrations are made, read
+/// and deleted by administrators only (no key, another key: `401`, nothing written); a `POST`
+/// stores the versioned record the join reads; `GET` shows it, alone and in the list; no update
+/// (`PATCH`, `PUT`: no route); `DELETE` removes it. A stored value that cannot be read is a `500`
+/// on its `GET`, left out of the list, and still deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_administrator_registers_a_node() {
+    let e = env().await;
+    let one = format!("{REGISTRATIONS}/n5");
+    let post = format!("{REGISTRATIONS}?node_registration_id=n5");
+    let body = || Some(json!({"roles": ["compute"], "labels": {"rack": "r12"}}));
+    for (m, uri, b) in [
+        ("GET", REGISTRATIONS, None),
+        ("POST", post.as_str(), body()),
+        ("GET", one.as_str(), None),
+        ("DELETE", one.as_str(), None),
+    ] {
+        let (s, _) = call(&e.app, m, uri, b.clone(), false).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{m} {uri}");
+        let (s, _) = call_as(&e.app, m, uri, b, other_key()).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{m} {uri}");
+    }
+    assert!(
+        e.store
+            .get(&registration_key("n5"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let (s, v) = register(&e, "n5", body().unwrap()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["name"], "n5");
+    assert_eq!(v["roles"], json!(["compute"]));
+    assert_eq!(v["labels"], json!({"rack": "r12"}));
+    let raw = e.store.get(&registration_key("n5")).await.unwrap().unwrap();
+    let stored = torngat_api::registration::NodeRegistration::decode(&raw.value).unwrap();
+    assert_eq!(stored.roles(), &[torngat_api::node::Role::Compute].into());
+    assert_eq!(
+        v["create_time"],
+        serde_json::to_value(&stored).unwrap()["create_time"]
+    );
+    assert_eq!(stored.labels(), &[("rack".into(), "r12".into())].into());
+    let (s, got) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!((s, &got), (StatusCode::OK, &v));
+    let (s, list) = call(&e.app, "GET", REGISTRATIONS, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert_eq!(list["items"], json!([v]));
+    for m in ["PATCH", "PUT"] {
+        let (s, _) = call(&e.app, m, &one, body(), true).await;
+        assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "{m}");
+    }
+
+    let (s, v) = call(&e.app, "DELETE", &one, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        e.store
+            .get(&registration_key("n5"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for m in ["GET", "DELETE"] {
+        let (s, _) = call(&e.app, m, &one, None, true).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{m}");
+    }
+
+    // A value of another version: never read as a value; deleted all the same.
+    e.store
+        .put(
+            registration_key("n6"),
+            br#"{"version":2,"roles":["compute"]}"#.to_vec(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    let (s, _) = register(&e, "n7", json!({"roles": []})).await;
+    assert_eq!(s, StatusCode::OK);
+    let uri = format!("{REGISTRATIONS}/n6");
+    let (s, _) = call(&e.app, "GET", &uri, None, true).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    let (_, list) = call(&e.app, "GET", REGISTRATIONS, None, true).await;
+    let names: Vec<&Value> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| &i["name"])
+        .collect();
+    assert_eq!(names, [&json!("n7")]);
+    let (s, _) = call(&e.app, "DELETE", &uri, None, true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        e.store
+            .get(&registration_key("n6"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+/// #167, case 10: a registration is refused for a name that has a node record, or an identity
+/// alone ("the node exists: use `torngat node set-roles`"), and for a name already registered
+/// (`409`); nothing is written. Once the name is free, it is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_is_refused_for_a_name_in_use() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    let identity = torngat_store::Key::new("platform", ["nodeidentities", "n2"]).unwrap();
+    e.store
+        .put(
+            identity.clone(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    for n in ["n1", "n2"] {
+        let (s, v) = register(&e, n, json!({"roles": ["compute"]})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{n}: {v}");
+        assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{n}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("exists: use `torngat node set-roles`"),
+            "{msg}"
+        );
+        assert!(e.store.get(&registration_key(n)).await.unwrap().is_none());
+    }
+    let (s, _) = register(&e, "n3", json!({"roles": []})).await;
+    assert_eq!(s, StatusCode::OK);
+    let before = e.store.get(&registration_key("n3")).await.unwrap().unwrap();
+    let (s, v) = register(&e, "n3", json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["status"], "ALREADY_EXISTS");
+    let after = e.store.get(&registration_key("n3")).await.unwrap().unwrap();
+    assert_eq!(
+        (after.revision, after.value),
+        (before.revision, before.value)
+    );
+    // The identity alone deleted: the name is free.
+    e.store
+        .delete(identity, torngat_store::Precondition::None)
+        .await
+        .unwrap();
+    let (s, v) = register(&e, "n2", json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// #167 (owner's decision Q251 a, Q253 b): a registration gives `compute`, `storage` and
+/// `gateway` only; a role that makes a member of the store, an unknown role, labels that fail
+/// the checks of every object, an identity field (not in this release), no `roles`, a field
+/// the request does not have (a placement among them), a bad name: refused (`400`), nothing
+/// written. No role at all is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_refuses_member_roles() {
+    let e = env().await;
+    for bad in [
+        json!({"roles": ["controller"]}),
+        json!({"roles": ["compute", "standby-controller"]}),
+        json!({"roles": ["worker"]}),
+        json!({"roles": "compute"}),
+        json!({"labels": {}}),
+        json!({"roles": [], "labels": {"Bad Key": "v"}}),
+        json!({"roles": [], "labels": {"k": "a\u{202e}b"}}),
+        json!({"roles": [], "ek_sha256": "a".repeat(64)}),
+        json!({"roles": [], "serial": "s1"}),
+        json!({"roles": [], "bmc_address": "192.0.2.9"}),
+        json!({"roles": [], "placement": "ineligible"}),
+        json!({"roles": [], "version": 1}),
+    ] {
+        let (s, v) = register(&e, "n1", bad.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+        assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{bad}");
+    }
+    for field in ["ek_sha256", "serial", "bmc_address"] {
+        let (_, v) = register(&e, "n1", json!({"roles": [], field: "x"})).await;
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert_eq!(msg, format!("{field} is not in this release"));
+    }
+    let (s, v) = register(&e, "Bad-Name", json!({"roles": []})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        e.store
+            .get(&registration_key("n1"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (s, v) = register(&e, "n1", json!({"roles": [], "ek_sha256": null})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["roles"], json!([]));
+    e.store.shutdown().await.unwrap();
+}
+
+/// #167 (owner's decision Q254 b, `docs/SECURITY-NOTES.md`, **node labels**): a node's labels
+/// change through the node update, by an administrator only, checked as every object's; a
+/// node being removed takes none; the roles and the target are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_labels_change_only_by_an_administrator() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    let uri = "/v1/platform/nodes/n1";
+    let labels = |l: Value| Some(json!({ "labels": l }));
+    let (s, _) = call(&e.app, "PATCH", uri, labels(json!({"rack": "r1"})), false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = call_as(
+        &e.app,
+        "PATCH",
+        uri,
+        labels(json!({"rack": "r1"})),
+        other_key(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    for bad in [
+        json!({"Bad Key": "v"}),
+        json!({"k": "a\nb"}),
+        json!(["rack"]),
+    ] {
+        let (s, v) = call(&e.app, "PATCH", uri, labels(bad.clone()), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    let (_, v) = call(&e.app, "GET", uri, None, true).await;
+    assert!(v["metadata"].get("labels").is_none(), "{v}");
+
+    let (s, v) = call(
+        &e.app,
+        "PATCH",
+        uri,
+        labels(json!({"rack": "r1", "zone": "a"})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = call(&e.app, "GET", uri, None, true).await;
+    assert_eq!(v["metadata"]["labels"], json!({"rack": "r1", "zone": "a"}));
+    assert_eq!(v["spec"]["roles"], json!(["compute"]));
+
+    edit(&e.store, &["nodes", "n1"], "platform", |v| {
+        v["status"]["phase"] = json!("decommissioned");
+    })
+    .await;
+    let (s, v) = call(&e.app, "PATCH", uri, labels(json!({})), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    let (_, v) = call(&e.app, "GET", uri, None, true).await;
+    assert_eq!(v["metadata"]["labels"], json!({"rack": "r1", "zone": "a"}));
+    e.store.shutdown().await.unwrap();
+}
+
 const POOLS: &str = "/v1/platform/storagePools";
 const TYPES: &str = "/v1/platform/volumeTypes";
 const UID: &str = "0193a000-0000-7000-8000-000000000001";
@@ -1905,18 +2169,30 @@ async fn only_an_admin_sets_roles_and_unknown_roles_are_refused() {
         json!({"etag": cur["metadata"]["etag"], "spec": {"roles": [], "unschedulable": true}});
     let (s, _) = call(&e.app, "PATCH", uri, Some(other), true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    // Nor labels, with or without a spec; a body with neither changes nothing.
-    for b in [
-        json!({"etag": cur["metadata"]["etag"], "labels": {"a": "b"}}),
-        json!({"labels": {}, "spec": {"roles": ["compute"]}}),
+    // Labels too (#167, owner's decision Q254 b), with or without a spec; a body with neither
+    // changes nothing.
+    for (b, labels) in [
+        (
+            json!({"etag": cur["metadata"]["etag"], "labels": {"a": "b"}}),
+            json!({"a": "b"}),
+        ),
+        // No label: the field is left out.
+        (
+            json!({"labels": {}, "spec": {"roles": ["compute"]}}),
+            Value::Null,
+        ),
     ] {
-        let (s, _) = call(&e.app, "PATCH", uri, Some(b), true).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, v) = call(&e.app, "PATCH", uri, Some(b), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["metadata"]["labels"], labels, "{v}");
     }
     let (s, v) = call(&e.app, "PATCH", uri, Some(json!({})), true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let (_, v) = call(&e.app, "GET", uri, None, true).await;
     assert_eq!(v["spec"]["roles"], json!(["compute"]));
+    // The labels moved the node's etag: the rest starts from the node as it is now.
+    let cur = v;
+    let body = |roles: Value| json!({"etag": cur["metadata"]["etag"], "spec": {"roles": roles}});
 
     // A stale etag is refused; the right one changes the roles, also to none.
     let (s, v) = call(&e.app, "PATCH", uri, Some(body(json!(["storage"]))), true).await;
@@ -2038,7 +2314,8 @@ async fn only_an_admin_sets_the_target_host_version() {
         let (s, v) = call(&e.app, "PATCH", uri, Some(body(spec)), true).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
     }
-    // Other spec fields still refused, with or without the target; so are labels.
+    // Other spec fields still refused, with or without the target. (Labels are taken with it
+    // since #167, owner's decision Q254 b: below, once the target is set.)
     for spec in [
         json!({"roles": ["compute"], "host_version": "2026.2.0", "unschedulable": true}),
         json!({"roles": ["compute"], "host_version": "2026.2.0", "profile": "other"}),
@@ -2047,9 +2324,6 @@ async fn only_an_admin_sets_the_target_host_version() {
         let (s, v) = call(&e.app, "PATCH", uri, Some(body(spec.clone())), true).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{spec}: {v}");
     }
-    let labels = json!({"etag": cur["metadata"]["etag"], "labels": {"a": "b"}, "spec": ok});
-    let (s, _) = call(&e.app, "PATCH", uri, Some(labels), true).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
     let (_, v) = call(&e.app, "GET", uri, None, true).await;
     assert!(v["spec"].get("host_version").is_none(), "{v}");
 
@@ -2092,6 +2366,14 @@ async fn only_an_admin_sets_the_target_host_version() {
     let (s, v) = put(json!({"roles": ["compute"], "host_version": "2026.2.1"})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["spec"]["host_version"], "2026.2.1");
+    // Labels with the target, in one body with the etag: taken, the target kept (#167, Q254 b).
+    let (_, cur) = call(&e.app, "GET", uri, None, true).await;
+    let spec = json!({"roles": ["compute"], "host_version": "2026.2.1"});
+    let labels = json!({"etag": cur["metadata"]["etag"], "labels": {"a": "b"}, "spec": spec});
+    let (s, v) = call(&e.app, "PATCH", uri, Some(labels), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["host_version"], "2026.2.1");
+    assert_eq!(v["metadata"]["labels"], json!({"a": "b"}), "{v}");
 
     // A node being removed takes neither a new target nor a cleared one (`""` clears).
     let phase = async |p: &str| {

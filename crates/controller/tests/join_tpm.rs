@@ -758,3 +758,73 @@ async fn a_tpm_join_makes_the_node_record_in_its_one_write() {
     assert!(node.spec.roles.is_empty(), "{:?}", node.spec.roles);
     e.store.shutdown().await.unwrap();
 }
+
+/// #167, case 12 with a TPM (owner's decision Q253 b): a registered name joins only with a token
+/// bound to it; the token's TPM pin still applies as before. Bound to the name and pinned to
+/// another TPM: refused, kept. Pinned to this TPM with no name: refused as any token problem,
+/// kept. Bound to the name and pinned to this TPM: joins with the registration's roles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registered_name_joins_with_a_bound_token_and_its_tpm_only() {
+    use torngat_api::node::Role;
+    let _one = TPM.lock().await;
+    let Some(tcti) = tpm_env::tcti_or_skip() else {
+        return;
+    };
+    let (key, _blob) = TpmKey::create(&tcti).unwrap();
+    let key = NodeKey::Tpm(key);
+    // This TPM's endorsement key, as a first cluster records it.
+    let first = env(anchors(), true).await;
+    set_boot_policy(&first.store, &not_required()).await;
+    let text = first.token(None, HOUR, None).await;
+    join(&first.join, &text, &n("n9"), &key, false)
+        .await
+        .unwrap();
+    let ek = first.identity("n9").await.ek_sha256.unwrap();
+    first.store.shutdown().await.unwrap();
+
+    let e = env(Vec::new(), true).await;
+    set_boot_policy(&e.store, &not_required()).await;
+    let r = torngat_api::registration::NodeRegistration::new(
+        [Role::Compute].into(),
+        Default::default(),
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    e.store
+        .put(
+            torngat_controller::keys::node_registration(&n("n2")).unwrap(),
+            serde_json::to_vec(&r).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let other_tpm = e.token(Some("n2"), HOUR, Some("a".repeat(64))).await;
+    let err = join(&e.join, &other_tpm, &n("n2"), &key, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, JoinError::Refused(m) if m.contains("not trusted")),
+        "{err}"
+    );
+    let unbound = e.token(None, HOUR, Some(ek.clone())).await;
+    let err = join(&e.join, &unbound, &n("n2"), &key, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, JoinError::Refused(m) if m == "invalid join token"),
+        "{err}"
+    );
+    assert!(e.token_exists(&other_tpm).await && e.token_exists(&unbound).await);
+    let bound = e.token(Some("n2"), HOUR, Some(ek.clone())).await;
+    join(&e.join, &bound, &n("n2"), &key, false).await.unwrap();
+    assert_eq!(e.identity("n2").await.ek_sha256, Some(ek));
+    let v = e
+        .store
+        .get(&torngat_controller::keys::node(&n("n2")).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let node: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    assert_eq!(node.spec.roles, [Role::Compute].into());
+    e.store.shutdown().await.unwrap();
+}

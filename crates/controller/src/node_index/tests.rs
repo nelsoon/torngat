@@ -2648,9 +2648,16 @@ async fn a_join_reaches_the_node_index_whole() {
                 .unwrap()
                 .identity(torngat_pki::KeyStorage::File)
                 .unwrap();
-            crate::join::enroll_in_one_write(&store, tkey, revision, token.id(), name, &ident)
-                .await
-                .unwrap();
+            crate::join::enroll_in_one_write(
+                &store,
+                tkey,
+                revision,
+                (token.id(), false),
+                name,
+                &ident,
+            )
+            .await
+            .unwrap();
             for (index, which) in [(&leader, "the leader's"), (&voter, "a voter's")] {
                 assert!(index.sync().await, "{which}");
                 assert_eq!(

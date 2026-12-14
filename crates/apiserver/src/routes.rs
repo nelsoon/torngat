@@ -350,8 +350,8 @@ impl Routes {
 pub(crate) fn all() -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::{
-        admin_keys, backup, console, images, join_tokens, members, networks, removals, settings,
-        storage,
+        admin_keys, backup, console, images, join_tokens, members, networks, registrations,
+        removals, settings, storage,
     };
     use Group::*;
     use Verb::*;
@@ -359,6 +359,8 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     const INSTANCE: &str = "/v1/orgs/{org}/projects/{project}/instances/{instance}";
     const NODE: &str = "/v1/platform/nodes/{node}";
     const JOIN_TOKEN: &str = "/v1/platform/joinTokens/{id}";
+    const REGISTRATIONS: &str = "/v1/platform/nodeRegistrations";
+    const REGISTRATION: &str = "/v1/platform/nodeRegistrations/{node}";
     const POOLS: &str = "/v1/platform/storagePools";
     const POOL: &str = "/v1/platform/storagePools/{pool}";
     const TYPES: &str = "/v1/platform/volumeTypes";
@@ -429,6 +431,30 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     )
     .add(Get, JOIN_TOKEN, Security, join_tokens::get_join_token)
     .add(Delete, JOIN_TOKEN, Security, join_tokens::delete_join_token)
+    .add(
+        Get,
+        REGISTRATIONS,
+        Security,
+        registrations::list_node_registrations,
+    )
+    .add(
+        Post,
+        REGISTRATIONS,
+        Security,
+        registrations::create_node_registration,
+    )
+    .add(
+        Get,
+        REGISTRATION,
+        Security,
+        registrations::get_node_registration,
+    )
+    .add(
+        Delete,
+        REGISTRATION,
+        Security,
+        registrations::delete_node_registration,
+    )
     .add(
         Get,
         "/v1/platform/settings/tpm",

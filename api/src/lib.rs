@@ -22,6 +22,7 @@ pub mod network;
 pub mod node;
 pub mod operation;
 pub mod read;
+pub mod registration;
 #[cfg(test)]
 mod release_name;
 pub mod scheduling;
