@@ -248,7 +248,8 @@ async fn eligible_on_an_open_node_changes_nothing() {
     let e = env().await;
     node(&e, json!({"roles": ["compute"]})).await;
     let (_, before) = stored(&e).await;
-    let body = json!({"spec": {"roles": ["compute"], "placement": "eligible", "role_placement": {}}});
+    let body =
+        json!({"spec": {"roles": ["compute"], "placement": "eligible", "role_placement": {}}});
     let v = ok(call(&e.app, "PATCH", N1, Some(body)).await);
     assert!(v["spec"].get("placement").is_none(), "{v}");
     assert!(v["spec"].get("role_placement").is_none(), "{v}");
