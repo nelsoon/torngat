@@ -260,11 +260,10 @@ async fn states() {
     v.status.attached_to = Some(user);
     save(&e, &scope(), &v).await;
 
+    // #167 PR 6 (owner's decision Q266 a): the phases `draining`, `maintenance` and `failed` are
+    // gone; only `active` is served.
     for (phase, ok) in [
-        ("draining", true),
-        ("maintenance", true),
         ("decommissioned", false),
-        ("failed", false),
         ("joining", false),
         ("active", true),
     ] {
@@ -1658,7 +1657,7 @@ async fn instances_get_their_disks() {
     let crypt = FakeCrypt::default();
     let runtime = torngat_agent::FakeRuntime::default();
     tokio::spawn(torngat_agent::run(
-        node_cfg(&e, "n1", "active").await,
+        common::keeping(&e, node_cfg(&e, "n1", "active").await, "n1"),
         runtime.clone(),
         FileDriver::new(root.path(), 8 * GIB, false),
         crypt.clone(),

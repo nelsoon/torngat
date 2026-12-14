@@ -191,11 +191,24 @@ async fn agent_cfg(e: &Env, node: &str) -> AgentConfig {
         )
         .await
         .unwrap();
-    unenrolled_cfg(
+    let cfg = unenrolled_cfg(
         e,
         issued.chain_pem.into_bytes(),
         issued.key_pem.unwrap().into_bytes(),
-    )
+    );
+    // Its agent keeps its roles in a directory of its own, as `torngatd` runs it: it reports its
+    // compute side, without which its `compute` takes no instance (#167 PR 6).
+    AgentConfig {
+        follow: Some(torngat_agent::controllers::Follow {
+            node: node.into(),
+            dir: tempfile::tempdir_in(e._dir.path()).unwrap().keep(),
+            own: None,
+            loopback: true,
+            member: false,
+            speaks: torngat_proto::protocol::Speaks::THIS_RELEASE,
+        }),
+        ..cfg
+    }
 }
 
 fn unenrolled_cfg(e: &Env, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> AgentConfig {

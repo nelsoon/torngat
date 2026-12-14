@@ -342,6 +342,62 @@ the API does not write back; `{"compute": "eligible"}` in `role_placement` is th
 - When you remove a node, it is made `ineligible` with its phase; if the removal is refused or fails, it is put back
   as it was.
 
+### What a node's states mean
+
+Besides what you set, a role takes new work only when it is **ready**. `compute` that is starting, being removed or in
+error is `ineligible` by itself, without changing what you set: `torngat node get <node>` shows each role in
+`status.roles`, with why. `torngat node set-roles`, `eligible` and `ineligible` print one line per role after the
+change, for example:
+
+```
+node n2: compute: ineligible (starting); starting: the node has not taken the role yet
+node n2: compute: ineligible (set on the node); ready, 12 instance(s)
+node n2: compute: eligible; ready, 12 instance(s)
+```
+
+Each role's entry has a `placement` (for `compute` only: `set`, what you set; `effective`, what decides; `from`, which
+of `node`, `role` or `health` closed it; with `health`, a `reason`) and a `health`:
+
+| Health | What it means | `reason` |
+|---|---|---|
+| `starting` | the role is given and the node does not run it yet | `not_reported` (the node has said nothing of it: just given, a report that was refused, or after a restore), `not_started` (the node has not taken the role yet) |
+| `ready` | the node runs it; `instances` is how many the node keeps | |
+| `error` | the node says it cannot do the role's work | `no_acceleration` ([below](#a-node-without-hardware-acceleration)); a word a later release adds is shown as it comes; `member_error` for a member role whose membership cannot be told |
+| `removing` | the role is being taken away; `removal` and `holders` say where its removal is | `waiting`, `force_waits`, `forced`; `node_still_holds` (the role is gone and the node still keeps its compute side) |
+| `unknown` | it cannot be told | `later_state` (the node reports a state of a later release), `removal_unreadable` (the record of its removal cannot be read) |
+
+`since` is when the role entered its health (for `removing`, its removal's time), and `message` is a sentence for you:
+scripts should read `state` and `reason`, whose words do not change; the message may. Placement reasons are the health
+state that closed the role (`starting`, `removing`, `error`, `unknown`); `needs_configuration` is reserved for a later
+role and never shown in this release. The `controller` and `standby-controller` roles show their membership of the
+store (`starting` while it is added or learns, `ready` once it is ready or votes); `storage` and `gateway` are listed by
+name only, as they do nothing yet.
+
+### Why a node gets no instance yet
+
+In this order:
+
+1. The node or its `compute` is `ineligible`: you set it (`from: node`, `from: role`). Undo it with `torngat node
+   eligible`.
+2. `compute` is not `ready` (`from: health`):
+   - `starting`: the node has not reported its compute side, or not taken the role yet. A node given `compute` takes
+     it within seconds once connected. A node of an earlier release reports nothing and never takes new work: update it.
+   - `error`: see the reason ([below](#a-node-without-hardware-acceleration)).
+   - `removing`: give the role back (`torngat node set-roles`), or let the removal end.
+   - `unknown`: the node runs a later release, or the record of its removal cannot be read (see the controller's log).
+3. The node is not `active` (it joined and has not connected yet), or the controller has not heard from it for 10
+   seconds.
+
+Nothing of this is written: the role becomes `eligible` by itself once it is `ready`.
+
+### A node without hardware acceleration
+
+`compute` can be given to a machine without hardware acceleration for virtual machines (no `/dev/kvm`: turned off in
+its firmware, or a virtual machine without nested virtualization); the grant is accepted. Once its node reports, the
+role shows `error` with the reason `no_acceleration` (`error: hardware acceleration not found`), and `compute:
+ineligible (error)`: nothing new is placed there. Turn it on in the firmware and restart the node: its next report
+has no error, and the role becomes `ready`.
+
 ### Take compute away from a node
 
 ```
@@ -1153,8 +1209,8 @@ one is refused (`FAILED_PRECONDITION`), and one with an old etag fails with a co
 else made in between is not overwritten; read the node again and retry. A version that is not `year.release.revision` (a four-digit year, the release from 1, the revision from 0, no
 leading zeros) is refused, and so is any change to a node that is being removed. Only an administrator sets it: a node
 cannot set, change or clear its own target or another's, whatever it reports. A node can only read its own target,
-never another's; a node that has not connected since its join (phase `joining`), or is being removed or failed, gets
-no answer. Each change of the
+never another's; a node that has not connected since its join (phase `joining`), or is being removed, gets no
+answer: only an `active` node is served. Each change of the
 target is written to the controller's log with the node's name, the old and the new version (`none` for no target);
 the log does not say who made it, because the API has one administrator token.
 

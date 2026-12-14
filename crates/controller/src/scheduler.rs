@@ -118,8 +118,10 @@ async fn schedule_with(
         let best = nodes
             .iter()
             .filter(|n| {
-                // `compute` held, and neither the node nor the role made ineligible (#167).
-                n.spec.takes_instances()
+                // `compute` held, neither the node nor the role made ineligible, and the role
+                // `ready`: the node reports it `active` with no error (#167). One function of
+                // `api/`, on the node record alone.
+                n.takes_instances()
                     && n.status.phase == NodePhase::Active
                     && ctl.live.is_live(&n.metadata.name)
                     && count.get(&n.metadata.name).copied().unwrap_or(0) < max_per_node
@@ -185,7 +187,7 @@ mod tests {
         let node = json!({
             "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform, "uid": uuid::Uuid::now_v7(), "generation": 1},
             "spec": {"roles": ["compute"]},
-            "status": {"phase": "active", "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
+            "status": {"phase": "active", "compute": {"state": "active"}, "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
         });
         store
             .put(
@@ -224,7 +226,7 @@ mod tests {
         let node = json!({
             "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform, "uid": uuid::Uuid::now_v7(), "generation": 1},
             "spec": {"roles": ["compute"]},
-            "status": {"phase": "active", "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
+            "status": {"phase": "active", "compute": {"state": "active"}, "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
         });
         store
             .put(
@@ -265,10 +267,20 @@ mod tests {
 
     /// Puts node `name` with `spec`, active, live and with room, as the controller has it.
     async fn put_node(ctl: &Controller, name: &str, spec: serde_json::Value) {
+        put_node_reporting(ctl, name, spec, json!({"state": "active"})).await;
+    }
+
+    /// [`put_node`], the node reporting `compute` of its compute side (`null`: nothing).
+    async fn put_node_reporting(
+        ctl: &Controller,
+        name: &str,
+        spec: serde_json::Value,
+        compute: serde_json::Value,
+    ) {
         let node = json!({
             "metadata": {"name": name, "scope": torngat_api::Scope::Platform, "uid": uuid::Uuid::now_v7(), "generation": 1},
             "spec": spec,
-            "status": {"phase": "active", "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
+            "status": {"phase": "active", "compute": compute, "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
         });
         ctl.store
             .put(
@@ -354,6 +366,120 @@ mod tests {
         put_instance(&ctl, "vm", serde_json::to_vec(&v).unwrap()).await;
         assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
         assert_eq!(on(&ctl, "vm").await, Some(n("n1")));
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// Whether one pass places a new instance on `n1`, which holds `compute`, is live and has room,
+    /// and reports `compute` (`null`: nothing). The pass never writes the node record: its stored
+    /// value and revision are the same after it, and a pass that places nothing writes nothing at
+    /// all (the derived placement is computed, never written).
+    async fn places(compute: serde_json::Value) -> bool {
+        let (_dir, ctl) = controller().await;
+        put_node_reporting(&ctl, "n1", json!({"roles": ["compute"]}), compute).await;
+        put_instance(&ctl, "vm", instance("vm", None, &[])).await;
+        let key = keys::node(&n("n1")).unwrap();
+        let before = ctl.store.get(&key).await.unwrap().unwrap();
+        let writes = ctl.store.op_counts().1;
+        let placed = schedule_once(&ctl, None).await.unwrap() == 1;
+        let after = ctl.store.get(&key).await.unwrap().unwrap();
+        assert_eq!(
+            (after.revision, &after.value),
+            (before.revision, &before.value)
+        );
+        assert_eq!(ctl.store.op_counts().1 - writes, u64::from(placed));
+        assert_eq!(on(&ctl, "vm").await.is_some(), placed);
+        ctl.store.shutdown().await.unwrap();
+        placed
+    }
+
+    /// The compute report `active` with `error`.
+    fn erring(error: &str) -> serde_json::Value {
+        json!({"state": "active", "error": error})
+    }
+
+    /// The node record `n1` holding `compute` and reporting `compute`, as the scheduler reads it.
+    fn compute_node(compute: serde_json::Value) -> Node {
+        serde_json::from_value(json!({
+            "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform},
+            "spec": {"roles": ["compute"]}, "status": {"phase": "active", "compute": compute},
+        }))
+        .unwrap()
+    }
+
+    /// #167 PR 6 (cases 34, 55): `compute` given and not `ready` yet, its report absent, `off` or
+    /// `held`: nothing is placed; `active`, it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_placed_on_a_compute_role_that_is_starting() {
+        for report in [
+            serde_json::Value::Null,
+            json!({"state": "off", "instances": 0}),
+            json!({"state": "held", "instances": 0}),
+        ] {
+            assert!(!places(report.clone()).await, "{report}");
+        }
+        assert!(places(json!({"state": "active", "instances": 0})).await);
+    }
+
+    /// #167 PR 6, the derived placement: the scheduler places by one function of `api/` on the
+    /// node record (`Node::takes_instances`), only on a `ready` role, and a pass writes nothing
+    /// on the node record ([`places`]).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_derived_placement_is_never_written() {
+        for (report, ready) in [
+            (json!({"state": "active"}), true),
+            (serde_json::Value::Null, false),
+            (erring("no_acceleration"), false),
+            (json!({"state": "draining"}), false),
+        ] {
+            assert_eq!(compute_node(report.clone()).takes_instances(), ready);
+            assert_eq!(places(report.clone()).await, ready, "{report}");
+        }
+    }
+
+    /// #167 PR 6 (owner's decision Q255 b, cases 33, 35): a node that reports no hardware
+    /// acceleration gets no new instance; once its report loses the error, it does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_instance_is_placed_on_a_node_that_reports_no_acceleration() {
+        assert!(!places(erring(torngat_api::node::COMPUTE_ERROR_NO_ACCELERATION)).await);
+        assert!(places(json!({"state": "active"})).await);
+    }
+
+    /// #167 PR 6 (case 36): an error token this release does not know closes the node too, and is
+    /// shown as it came.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_error_token_of_a_later_release_closes_and_is_shown() {
+        assert!(!places(erring("no_iommu2")).await);
+        let h = compute_node(erring("no_iommu2"))
+            .health_of(torngat_api::node::Role::Compute)
+            .unwrap();
+        assert_eq!(h.state, torngat_api::node::HealthState::Error);
+        assert_eq!(h.reason.as_deref(), Some("no_iommu2"));
+    }
+
+    /// #167 PR 6 (case 38): a compute state of a later release (read as `unknown`) closes the node
+    /// to new instances and releases nothing: a removal of `compute` it reports for does not end
+    /// on it (only `off` ends one `done`; RR-6's own test,
+    /// `a_later_compute_state_ends_no_removal_and_swept_still_releases`, has the rest).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_compute_state_closes_and_releases_nothing() {
+        use torngat_api::node::Role;
+        use torngat_members::removal;
+        assert!(!places(json!({"state": "draining"})).await);
+        let (_dir, ctl) = controller().await;
+        let later = json!({"state": "draining", "instances": 0, "removal": 1});
+        put_node_reporting(&ctl, "n2", json!({"roles": []}), later).await;
+        let now = time::OffsetDateTime::now_utc();
+        let open = removal::Removal::open(1, now);
+        removal::change(&ctl.store, &n("n2"), Role::Compute, |_| Some(open.clone()))
+            .await
+            .unwrap();
+        let steps = crate::removals::compute_once(&ctl.store, now + time::Duration::days(2))
+            .await
+            .unwrap();
+        assert!(steps.is_empty(), "{steps:?}");
+        let key = removal::removal_key(&n("n2"), Role::Compute).unwrap();
+        let v = ctl.store.get(&key).await.unwrap().unwrap();
+        assert!(!removal::decode_removal(&v.value).unwrap().is_over());
         ctl.store.shutdown().await.unwrap();
     }
 }

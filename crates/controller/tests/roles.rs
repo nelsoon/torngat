@@ -52,8 +52,10 @@ async fn call(
 /// A node that really joined (token, CSR, certificate) and runs an agent on `runtime`.
 async fn join_and_run(e: &Env, name: &str, runtime: FakeRuntime) -> AgentConfig {
     let cfg = joined(e, name).await;
+    // As `torngatd` runs it, keeping its roles: it reports its compute side, without which its
+    // `compute` takes no instance (#167 PR 6).
     tokio::spawn(torngat_agent::run(
-        cfg.clone(),
+        common::keeping(e, cfg.clone(), name),
         runtime,
         torngat_agent::storage::NoDriver,
         torngat_agent::storage::FakeCrypt::default(),
@@ -763,6 +765,7 @@ fn compute_report(
         removal: None,
         swept: None,
         unfinished: unfinished.map(str::to_owned),
+        error: None,
     }
 }
 
@@ -1174,7 +1177,7 @@ async fn nothing_is_placed_on_a_joining_node() {
     assert_eq!(on_node(&api, "vm-1").await, None);
 
     let runtime = FakeRuntime::default();
-    start(&cfg, runtime.clone());
+    start(&common::keeping(&e, cfg.clone(), "n2"), runtime.clone());
     e.wait_active("n2").await;
     placed_on(&api, "vm-1", "n2").await;
     e.store.shutdown().await.unwrap();
@@ -1207,7 +1210,7 @@ async fn a_new_node_gets_the_roles_of_the_setup() {
     assert_eq!(node.status.phase, torngat_api::node::NodePhase::Joining);
 
     let runtime = FakeRuntime::default();
-    start(&cfg, runtime.clone());
+    start(&common::keeping(&e, cfg.clone(), "n2"), runtime.clone());
     e.wait_active("n2").await;
     create_instance(&api, "vm-1").await;
     placed_on(&api, "vm-1", "n2").await;
@@ -1374,7 +1377,7 @@ async fn a_node_registered_in_advance_joins_with_its_roles_and_labels() {
     assert!(!e.token_exists(&text).await);
 
     let runtime = FakeRuntime::default();
-    start(&cfg, runtime.clone());
+    start(&common::keeping(&e, cfg.clone(), "n2"), runtime.clone());
     e.wait_active("n2").await;
     create_instance(&api, "vm-1").await;
     placed_on(&api, "vm-1", "n2").await;

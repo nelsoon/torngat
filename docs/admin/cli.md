@@ -122,6 +122,9 @@ only. `node eligible` opens it again. Each reads the node and sends its spec bac
 `node list` shows the node's own placement (`PLACEMENT`); `set-roles`, `set-labels` and `set-host-version` keep it, and
 taking `compute` away drops the role's own (see
 [Stop placing work on a node or on compute](nodes.md#stop-placing-work-on-a-node-or-on-compute)).
+`set-roles`, `eligible` and `ineligible` then print each role's placement and health on standard error, for example
+`node n2: compute: ineligible (starting); starting: the node has not taken the role yet` (see
+[What a node's states mean](nodes.md#what-a-nodes-states-mean)).
 `standby-controller` makes the node a member of the controllers' store; `--peer-address` is where the other members
 reach it (see [Standby controllers](nodes.md#standby-controllers)); without it, `set-roles` prints the address it took.
 A standby answers the API too, on port 8443, and sends every request but the version to the controller that leads:

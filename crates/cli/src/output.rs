@@ -181,6 +181,33 @@ fn placement(v: &Value) -> String {
     }
 }
 
+/// One line per role of a node's `status.roles` (#167 PR 6): its placement for `compute`, as it
+/// decides, and its health, for example `compute: ineligible (starting); starting: the node has
+/// not taken the role yet` or `compute: eligible; ready, 12 instance(s)`. A role with neither
+/// (`storage`, `gateway`) is left out. Cleaned for the terminal: the reason may be a node's token.
+pub fn role_lines(v: &Value) -> Vec<String> {
+    v.pointer("/status/roles")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let placement = r.get("placement").map(|p| {
+                let effective = field(p, "/effective");
+                match p.get("from").and_then(Value::as_str) {
+                    Some("node") => format!("{effective} (set on the node)"),
+                    Some("role") => format!("{effective} (set on the role)"),
+                    Some(_) => format!("{effective} ({})", field(p, "/reason")),
+                    None => effective,
+                }
+            });
+            let health = r.get("health").map(|h| field(h, "/message"));
+            let said: Vec<String> = placement.into_iter().chain(health).collect();
+            (!said.is_empty())
+                .then(|| sanitize(format!("{}: {}", field(r, "/role"), said.join("; ")).as_bytes()))
+        })
+        .collect()
+}
+
 /// Members of the store, with their health as the leader sees it.
 pub const MEMBERS: Columns = Columns {
     headers: &[
@@ -782,6 +809,40 @@ mod tests {
             ],
         );
         assert_eq!(t, "NAME       PHASE\na          running\nlong-name  x\n");
+    }
+
+    /// #167 PR 6: one line per role of `status.roles`, from the view the server built: the
+    /// placement as it decides and why, then the health's message; a role with neither is left
+    /// out, and what the node chose (its error token) is cleaned for the terminal.
+    #[test]
+    fn role_lines_say_each_role_s_placement_and_health() {
+        let placed = |p: Value, msg: &str| {
+            json!({"role": "compute", "placement": p,
+            "health": {"state": "x", "message": msg}})
+        };
+        let v = json!({"status": {"roles": [
+            placed(json!({"set": "eligible", "effective": "ineligible", "from": "health",
+                "reason": "starting"}), "starting: the node has not taken the role yet"),
+            placed(json!({"set": "eligible", "effective": "ineligible", "from": "node"}), "ready"),
+            placed(json!({"set": "ineligible", "effective": "ineligible", "from": "role"}), "ready"),
+            placed(json!({"set": "eligible", "effective": "eligible"}), "ready, 12 instance(s)"),
+            {"role": "controller", "health": {"state": "ready", "message": "ready: voter"}},
+            {"role": "storage"},
+            placed(json!({"effective": "ineligible", "from": "health", "reason": "error"}),
+                "error: the node reports \u{1b}[2J"),
+        ]}});
+        assert_eq!(
+            role_lines(&v),
+            [
+                "compute: ineligible (starting); starting: the node has not taken the role yet",
+                "compute: ineligible (set on the node); ready",
+                "compute: ineligible (set on the role); ready",
+                "compute: eligible; ready, 12 instance(s)",
+                "controller: ready: voter",
+                "compute: ineligible (error); error: the node reports ^[[2J",
+            ]
+        );
+        assert!(role_lines(&json!({"status": {}})).is_empty());
     }
 
     #[test]

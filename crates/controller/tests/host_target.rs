@@ -166,12 +166,9 @@ async fn the_target_is_refused_to_a_caller_that_is_not_a_node_in_service() {
     assert_eq!(denied.code(), Code::PermissionDenied, "{denied}");
 
     // Enrolled, but not registered yet (`joining`, or no record: an identity an earlier release
-    // left), or being removed or failed: the same refusal as a volume key's.
-    for (name, phase) in [
-        ("n1", "decommissioned"),
-        ("n2", "failed"),
-        ("n3", "joining"),
-    ] {
+    // left), or being removed: the same refusal as a volume key's. (#167 PR 6, owner's decision
+    // Q266 a: the phase `failed` is gone, and with it its row.)
+    for (name, phase) in [("n1", "decommissioned"), ("n3", "joining")] {
         let cfg = node_cfg(&e, name, phase).await;
         let mut c = torngat_agent::connect(&cfg).await.unwrap();
         let denied = c.get_host_target(HostTargetRequest {}).await.unwrap_err();

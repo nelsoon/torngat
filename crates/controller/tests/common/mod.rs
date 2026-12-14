@@ -316,6 +316,26 @@ pub async fn set_phase(e: &Env, name: &str, phase: &str) {
         .unwrap();
 }
 
+/// `cfg` for node `name` as `torngatd` runs its agent: it keeps its roles (and its list of
+/// controllers and its fence) in a directory of its own, under the test's. Only such an agent
+/// reports its compute side, and a node's `compute` takes instances only once the node reports it
+/// `active` (#167 PR 6).
+#[allow(dead_code)]
+pub fn keeping(e: &Env, cfg: torngat_agent::AgentConfig, name: &str) -> torngat_agent::AgentConfig {
+    let dir = tempfile::tempdir_in(e._dir.path()).unwrap().keep();
+    torngat_agent::AgentConfig {
+        follow: Some(torngat_agent::controllers::Follow {
+            node: name.into(),
+            dir,
+            own: None,
+            loopback: true,
+            member: false,
+            speaks: torngat_proto::protocol::Speaks::THIS_RELEASE,
+        }),
+        ..cfg
+    }
+}
+
 /// An enrolled node in `phase`: its credentials.
 pub async fn node_cfg(e: &Env, name: &str, phase: &str) -> torngat_agent::AgentConfig {
     let issued = e.ca.issue_node(&n(name)).unwrap();

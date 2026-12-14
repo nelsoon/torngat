@@ -201,11 +201,14 @@ impl Report {
             // from there only, by the leader's removal pass and the member gate (role removal).
             membership: self.membership,
             // Untrusted, validated with the rest (#240 RR-5): stored in the caller's own node
-            // record. Nothing in this release decides from it; the removal of `compute` reads it
-            // there (RR-6).
+            // record. The removal of `compute` reads it there (RR-6), and the scheduler, which
+            // places on the node only while it says `active` with no `error` (#167 PR 6).
             compute: self.compute,
+            // Server-set: stamped by `register` when the report's state or error changes.
+            compute_since: None,
             // Server-set: computed at each read by the API, never stored.
             role_removals: Vec::new(),
+            roles: Vec::new(),
             // decides-nothing: begin
             host: None,
         };
@@ -684,8 +687,17 @@ impl Control for ControlService {
                 NodePhase::Provisioning | NodePhase::Joining => NodePhase::Active,
                 p => p,
             };
+            // Server-set (#167 PR 6): when the report's state or error last changed, its absence
+            // included; carried over otherwise, as the phase is.
+            let decides = |s: &NodeStatus| s.compute.as_ref().map(|c| (c.state, c.error.clone()));
+            let compute_since = if decides(&reported) == decides(&node.status) {
+                node.status.compute_since
+            } else {
+                Some(now)
+            };
             let status = NodeStatus {
                 phase,
+                compute_since,
                 ..reported.clone()
             };
             // Nothing new: nothing is written (nor its update time moved). The same report keeps
@@ -1417,6 +1429,7 @@ mod tests {
             removal: Some(3),
             swept: Some(3),
             unfinished: None,
+            error: None,
         };
         assert_eq!(status.compute, Some(want));
         let (none, _) = serde_json::from_slice::<Report>(br#"{"agent_version":"2026.1.0"}"#)
@@ -1426,9 +1439,12 @@ mod tests {
     }
 
     /// RR-5 (#240, round 1): a compute state a later release adds is read and kept (it refuses
-    /// no registration), and decides nothing: the only compute state any code of the controller
-    /// or of the API server decides from is `off` (RR-6: a removal ends `done` on it), so a later
-    /// release's state is read as one that is not `off` (a scan of their sources).
+    /// no registration). The only compute state the code of the controller or of the API server
+    /// names is `off` (RR-6: a removal ends `done` on it), so a later release's state is read there
+    /// as one that is not `off` (a scan of their sources). The scan is not the proof that nothing
+    /// else decides: since #167 PR 6 a second state does, `active`, which alone lets the scheduler
+    /// place on the node; that rule is one function of `api/` (`Node::takes_instances`), so a
+    /// later state closes the node and releases nothing (`a_later_compute_state_closes_and_releases_nothing`).
     #[test]
     fn a_later_compute_state_is_kept_and_decides_nothing() {
         let json = br#"{"agent_version":"2026.1.0","compute":{"state":"draining","removal":3}}"#;

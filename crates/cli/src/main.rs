@@ -643,6 +643,17 @@ fn removal_notes(answer: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// What `set-roles`, `eligible` and `ineligible` tell of the node's roles after the change (#167 PR
+/// 6): each one's placement and health, on standard error ([`output::role_lines`]).
+fn role_notes(answer: &[u8]) {
+    if let Ok(v) = serde_json::from_slice::<Value>(answer) {
+        let node = output::field(&v, "/metadata/name");
+        for line in output::role_lines(&v) {
+            eprintln!("node {}: {line}", output::sanitize(node.as_bytes()));
+        }
+    }
+}
+
 /// What `set-roles` tells when the node's member address was not given: the one recorded for a
 /// member still `adding` (by default the address the node's connection to the controller comes
 /// from, as the controller sees it), so that an address seen through address translation or a
@@ -1851,6 +1862,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
             for note in removal_notes(&out) {
                 eprintln!("{note}");
             }
+            role_notes(&out);
             Ok(())
         }
         Command::Node(NodeCmd::Register {
@@ -1886,11 +1898,17 @@ async fn run(cli: &Cli) -> Result<(), String> {
         }
         Command::Node(NodeCmd::Ineligible { name, role }) => {
             let path = NODE.item_path(None, name)?;
-            patch_spec(c, &path, |spec| set_placement(spec, *role, false)).await
+            role_notes(
+                &patch_spec_answer(c, &path, |spec| set_placement(spec, *role, false)).await?,
+            );
+            Ok(())
         }
         Command::Node(NodeCmd::Eligible { name, role }) => {
             let path = NODE.item_path(None, name)?;
-            patch_spec(c, &path, |spec| set_placement(spec, *role, true)).await
+            role_notes(
+                &patch_spec_answer(c, &path, |spec| set_placement(spec, *role, true)).await?,
+            );
+            Ok(())
         }
         Command::Level(cmd) => level(c, cmd).await,
         Command::Streams(cmd) => streams(c, cmd).await,

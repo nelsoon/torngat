@@ -254,6 +254,8 @@ fn without_membership_report(key: &Key, value: Vec<u8>, what: (&str, &str)) -> R
         status.remove("membership"),
         status.remove("membership_time"),
         status.remove("compute"),
+        // When the report last changed (#167 PR 6): it goes with the report.
+        status.remove("compute_since"),
     ];
     if dropped.iter().all(Option::is_none) {
         return Ok(value);

@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::meta::Object;
 
+mod health;
+pub use health::*;
+
 pub type Node = Object<NodeSpec, NodeStatus>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -938,16 +941,10 @@ impl NodeSpec {
     /// The effective placement of `role` on this node, from what an administrator set: the
     /// stricter of the node's and the role's, in the order `eligible` < `ineligible` <
     /// `maintenance` (owner's decision Q256), the node's named on a tie. An entry for a role the
-    /// node does not hold is ignored. Computed at each read, never written. (#167 PR 6 adds the
-    /// role's health.)
+    /// node does not hold is ignored. Computed at each read, never written. Rows 1 and 2 of a
+    /// role's effective placement: [`Node::placement_of`] adds its health (#167 PR 6).
     pub fn placement_of(&self, role: Role) -> EffectivePlacement {
-        let own = self
-            .role_placement
-            .get(&role)
-            .filter(|_| self.roles.contains(&role))
-            .copied()
-            .unwrap_or_default();
-        match (self.placement, own) {
+        match (self.placement, self.own_placement(role)) {
             (node, own) if !node.is_eligible() && node >= own => EffectivePlacement {
                 state: node,
                 from: Some(PlacementFrom::Node),
@@ -960,8 +957,19 @@ impl NodeSpec {
         }
     }
 
-    /// Whether the scheduler may place a new instance here: the node holds `compute` and its
-    /// effective placement is `eligible`. It can only close a node.
+    /// The entry of `role` as an administrator set it: `eligible` without one, and for a role the
+    /// node does not hold (a reader ignores such an entry).
+    pub fn own_placement(&self, role: Role) -> Placement {
+        self.role_placement
+            .get(&role)
+            .filter(|_| self.roles.contains(&role))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Whether what an administrator set lets the scheduler place a new instance here: the node
+    /// holds `compute` and its placement and that of `compute` are `eligible`. The scheduler also
+    /// wants the role `ready` ([`Node::takes_instances`]). It can only close a node.
     pub fn takes_instances(&self) -> bool {
         self.roles.contains(&Role::Compute) && self.placement_of(Role::Compute).state.is_eligible()
     }
@@ -1015,16 +1023,22 @@ impl Placement {
     }
 }
 
-/// Which setting made a role's effective placement what it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which setting, or the role's health, made a role's effective placement what it is
+/// (`status.roles[].placement.from`). The words are pinned (`the_reason_codes_are_these`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PlacementFrom {
     /// The node's own placement.
     Node,
     /// The role's entry.
     Role,
+    /// The role's health is not `ready` (#167 PR 6, the derived placement): `ineligible`, the
+    /// health's state its reason. Never written.
+    Health,
 }
 
-/// A role's effective placement ([`NodeSpec::placement_of`]); `from` is absent when `eligible`.
+/// A role's effective placement ([`NodeSpec::placement_of`], [`Node::placement_of`]); `from` is
+/// absent when `eligible`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EffectivePlacement {
     pub state: Placement,
@@ -1065,18 +1079,21 @@ pub fn parse_peer_address(s: &str) -> Result<std::net::SocketAddr, &'static str>
     }
 }
 
-/// Lifecycle states of a node.
+/// Lifecycle states of a node. Server-set. Only `active` is in service (#167, owner's decision
+/// Q266 a): what a node may still do or take is said by its placement and its roles' health
+/// (`status.roles`), not by a phase.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodePhase {
+    /// The first node, between `torngatd init` and its first `Register`.
     #[default]
     Provisioning,
+    /// A joined node, before its first `Register` (its join made the record).
     Joining,
+    /// Registered: the only phase in service.
     Active,
-    Maintenance,
-    Draining,
+    /// Being deleted.
     Decommissioned,
-    Failed,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1176,11 +1193,27 @@ pub struct NodeStatus {
     /// release, or one that has not decided yet whether it runs its guest paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<ComputeReport>,
+    /// When [`NodeStatus::compute`]'s state or error last changed (its absence included), on the
+    /// clock of the controller that stored it (#167 PR 6): the `since` of the role's health.
+    /// Server-set: stamped by `Register`, never taken from the agent. Absent: never stamped (a
+    /// record of an earlier release, or after a restore, which drops the report).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub compute_since: Option<time::OffsetDateTime>,
     /// The removals of the node's roles that are not over. Server-set: computed at each read from
     /// the member records, their cleared marks and [`NodeStatus::membership`], never taken from
     /// the agent nor stored with the node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub role_removals: Vec<RoleRemoval>,
+    /// Each role the node holds or that is being removed from it, with its placement and its
+    /// health (#167 PR 6, [`roles_view`]). Server-set: computed at each read by the API from the
+    /// rest of the record and [`NodeStatus::role_removals`], never taken from the agent nor stored
+    /// with the node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<RoleStatus>,
 }
 
 /// What a node reports of its compute side (`status.compute`, #240 RR-5). Fields this release does
@@ -1204,7 +1237,17 @@ pub struct ComputeReport {
     /// in that order); a lowercase token, so that one added later reads here too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unfinished: Option<String>,
+    /// Why the node cannot run instances though its kept roles hold `compute` (#167 PR 6, owner's
+    /// decision Q255 b): [`COMPUTE_ERROR_NO_ACCELERATION`] now. A lowercase token, so that one
+    /// added later reads here too. Any token keeps the role from `ready`, so nothing new is placed
+    /// on the node. Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
+
+/// `status.compute.error`: the node has no hardware acceleration for its guests (`/dev/kvm`, the
+/// test that also gives the inventory trait `kvm`).
+pub const COMPUTE_ERROR_NO_ACCELERATION: &str = "no_acceleration";
 
 /// `status.compute.state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1242,14 +1285,15 @@ impl ComputeReport {
     /// `instances` at most [`MAX_KEPT_INSTANCES`]; numbers above 0; `swept` only with `removal`
     /// and equal to it; `active` without `removal`; `off` with no instance, and neither of the
     /// two unfinished tokens that contradict it (`state`, `tables`: a node without guest paths
-    /// still sweeps, and a token a later release adds passes); `unfinished` a lowercase token; a
-    /// state a later release adds ([`ComputeState::Unknown`]) as `held`.
+    /// still sweeps, and a token a later release adds passes); `unfinished` and `error` lowercase
+    /// tokens; a state a later release adds ([`ComputeState::Unknown`]) as `held`.
     pub fn validate(&self) -> Result<(), InventoryError> {
         let unfinished = self.unfinished.as_deref();
         let good = self.instances.is_none_or(|n| n <= MAX_KEPT_INSTANCES)
             && self.removal.is_none_or(|n| n > 0)
             && self.swept.is_none_or(|n| self.removal == Some(n))
             && unfinished.is_none_or(reason_text)
+            && self.error.as_deref().is_none_or(reason_text)
             && match self.state {
                 ComputeState::Active => self.removal.is_none(),
                 ComputeState::Held | ComputeState::Unknown => true,
@@ -1865,7 +1909,7 @@ pub enum InventoryError {
     BadMembership,
     #[error(
         "the compute report is not a known state with bounded numbers above 0, a swept removal \
-         that is its removal, and a lowercase token for what is unfinished"
+         that is its removal, and lowercase tokens for what is unfinished and for an error"
     )]
     BadCompute,
 }
@@ -4006,6 +4050,7 @@ mod tests {
             removal,
             swept,
             unfinished: unfinished.map(str::to_owned),
+            error: None,
         };
         let known = [
             (
@@ -4078,6 +4123,52 @@ mod tests {
         Ok(())
     }
 
+    /// #167 PR 6 (owner's decision Q255 b): the compute report's `error`, beside RR-5's known
+    /// answers (which stay as they are): absent, not written; a lowercase token, the token pinned;
+    /// one a later release adds passes; read by a controller of the previous release, which skips
+    /// it. Only ever added to.
+    #[test]
+    fn the_compute_report_with_an_error_known_answer() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(COMPUTE_ERROR_NO_ACCELERATION, "no_acceleration");
+        let text = r#"{"state":"active","instances":0,"error":"no_acceleration"}"#;
+        let r: ComputeReport = serde_json::from_str(text)?;
+        assert_eq!(r.state, ComputeState::Active);
+        assert_eq!(r.error.as_deref(), Some("no_acceleration"));
+        assert_eq!(serde_json::to_string(&r)?, text);
+        assert_eq!(r.validate(), Ok(()));
+        let later = ComputeReport {
+            error: Some("no_iommu2".into()),
+            ..r.clone()
+        };
+        assert_eq!(later.validate(), Ok(()));
+        for bad in [
+            "",
+            "No_acceleration",
+            "no acceleration",
+            &"e".repeat(MAX_REASON_LEN + 1),
+        ] {
+            let r = ComputeReport {
+                error: Some(bad.into()),
+                ..r.clone()
+            };
+            assert_eq!(r.validate(), Err(InventoryError::BadCompute), "{bad}");
+        }
+        /// The report as the previous release reads it (unknown fields skipped).
+        #[derive(Deserialize)]
+        struct Previous {
+            state: String,
+        }
+        assert_eq!(serde_json::from_str::<Previous>(text)?.state, "active");
+        // The server-set fields of #167 PR 6 on the wire.
+        let status: NodeStatus = serde_json::from_str(
+            r#"{"compute":{"state":"active"},"compute_since":"2026-12-14T10:00:00Z"}"#,
+        )?;
+        let since = time::OffsetDateTime::from_unix_timestamp(1_797_242_400)?;
+        assert_eq!(status.compute_since, Some(since));
+        assert!(!serde_json::to_string(&NodeStatus::default())?.contains("roles"));
+        Ok(())
+    }
+
     /// RR-5 (#240): the compute report is validated with the rest of the status, and
     /// `NodeStatus::validate` refuses a status whose report fails (`BadCompute`). `Register`
     /// checks the report first and drops it alone when it fails (owner's decision Q262 a), so a
@@ -4094,6 +4185,7 @@ mod tests {
             removal,
             swept,
             unfinished: unfinished.map(str::to_owned),
+            error: None,
         };
         let status = |c: ComputeReport| NodeStatus {
             compute: Some(c),

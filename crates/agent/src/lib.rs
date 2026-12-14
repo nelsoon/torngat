@@ -1574,8 +1574,10 @@ impl Kept {
     /// the agent runs its guest paths or instances remain as last found, else `off`), so that the
     /// report is whole between new roles and the next decision; and what is unfinished, the
     /// first of: a sweep that left processes in the VM slice (`units`), instances it cannot count
-    /// (`state`), tables it cannot empty (`tables`). Checked as the controller checks it: one
-    /// that fails is logged and not sent (the controller would drop it).
+    /// (`state`), tables it cannot empty (`tables`). While `active`, the error `no_acceleration`
+    /// when the host under its root has no hardware acceleration ([`inventory::accelerated`], #167
+    /// PR 6): the controller then places nothing new on the node. Checked as the controller checks
+    /// it: one that fails is logged and not sent (the controller would drop it).
     fn compute_report(&self) -> Option<torngat_api::node::ComputeReport> {
         use torngat_api::node::{self as n, ComputeState};
         let (state, instances, removal, forced, tables) = {
@@ -1607,12 +1609,15 @@ impl Kept {
         } else {
             None
         };
+        let error = (state == ComputeState::Active && !inventory::accelerated(&self.0.host_root))
+            .then(|| n::COMPUTE_ERROR_NO_ACCELERATION.to_owned());
         let report = n::ComputeReport {
             state,
             instances: instances.and_then(|i| u64::try_from(i).ok()),
             removal,
             swept,
             unfinished: unfinished.map(str::to_owned),
+            error,
         };
         match report.validate() {
             Ok(()) => Some(report),
@@ -3232,6 +3237,35 @@ mod tests {
         kept.take_roles(&f, Some(COMPUTE));
         assert!(!kept.must_restart(&runtime));
         assert!(!kept.holds_starts(), "`compute` given back");
+    }
+
+    /// #167 PR 6 (owner's decision Q255 b): while the roles kept hold `compute`, a host without
+    /// hardware acceleration (no `dev/kvm` under its root, the test of the trait `kvm`) reports
+    /// `active` with the error `no_acceleration`; with it, no error. Without `compute`, no error.
+    #[test]
+    fn the_compute_report_says_when_the_host_has_no_acceleration() {
+        use torngat_api::node::{COMPUTE_ERROR_NO_ACCELERATION, ComputeState};
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let kept = Kept::with_host_root(root.path().to_path_buf());
+        let runtime = Some(FakeRuntime::default());
+        kept.take_roles(&f, Some(COMPUTE));
+        assert!(!kept.must_restart(&runtime));
+        assert!(!inventory::accelerated(root.path()));
+        let r = kept.compute_report().unwrap();
+        assert_eq!(r.state, ComputeState::Active);
+        assert_eq!(r.error.as_deref(), Some(COMPUTE_ERROR_NO_ACCELERATION));
+        std::fs::create_dir(root.path().join("dev")).unwrap();
+        std::fs::write(root.path().join("dev/kvm"), b"").unwrap();
+        assert!(inventory::accelerated(root.path()));
+        let r = kept.compute_report().unwrap();
+        assert_eq!((r.state, r.error), (ComputeState::Active, None));
+        std::fs::remove_file(root.path().join("dev/kvm")).unwrap();
+        kept.take_roles(&f, Some(NONE));
+        let r = kept.compute_report().unwrap();
+        assert_ne!(r.state, ComputeState::Active);
+        assert_eq!(r.error, None);
     }
 
     /// Roles that carry the removal of `compute` number 3, its force started.
