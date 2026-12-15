@@ -4,12 +4,15 @@
 //! A view, never stored: the API builds it at each read ([`roles_view`]) from the node record and
 //! the removals it already shows (`status.role_removals`), and the scheduler asks the same
 //! function whether `compute` takes work ([`Node::takes_instances`]) from the node record alone.
-//! A role takes new work only when its health is `ready`.
+//! A role takes new work only when its health is `ready`. While the node is recorded `offline`
+//! (#167 PR 7), the view alone shows its roles `unknown` with their last health; the scheduler's
+//! function does not read the node's reachability.
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ComputeState, EffectivePlacement, MemberState, Node, Placement, PlacementFrom, RoleRemoval,
+    ComputeState, EffectivePlacement, MemberState, Node, Placement, PlacementFrom,
+    ReachabilityState, RoleRemoval,
 };
 use crate::node::Role;
 
@@ -25,8 +28,8 @@ pub enum HealthState {
     Error,
     /// Being taken away, until its removal is over.
     Removing,
-    /// Neither held nor kept by the node. In the format for the last report of an offline node
-    /// (#167 PR 7); a role that is neither held nor being removed has no entry.
+    /// Neither held nor kept by the node. Shown only as the last health of a role of an offline
+    /// node ([`RoleHealth::last`]); a role that is neither held nor being removed has no entry.
     Off,
     /// Cannot be told: a state of a later release, a removal record that cannot be read. A state
     /// a later release adds reads as this one.
@@ -56,7 +59,8 @@ pub const HEALTH_FORCE_WAITS: &str = "force_waits";
 pub const HEALTH_FORCED: &str = "forced";
 /// `health.reason`: `compute` is not held and the node still keeps its compute side.
 pub const HEALTH_NODE_STILL_HOLDS: &str = "node_still_holds";
-/// `health.reason`: the node is offline (#167 PR 7). Set by nothing in this PR.
+/// `health.reason`: the node is recorded `offline` (`status.reachability`, #167 PR 7); its last
+/// health is under [`RoleHealth::last`]. Set by the view only ([`roles_view`]).
 pub const HEALTH_NODE_OFFLINE: &str = "node_offline";
 /// `health.reason`: the node reports no hardware acceleration
 /// ([`super::COMPUTE_ERROR_NO_ACCELERATION`]).
@@ -157,8 +161,28 @@ pub struct RoleHealth {
     /// `removing` `compute`: how many instances still hold the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holders: Option<u64>,
+    /// The node is offline (#167 PR 7): the role's health as its record last gave it (`off`: the
+    /// node keeps nothing of a role being removed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<LastHealth>,
+    /// With [`RoleHealth::last`]: when the leader last heard the node (`last_seen` of
+    /// `status.reachability`); absent when it never did.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub last_time: Option<time::OffsetDateTime>,
     /// One sentence for a person; it may change in any release (scripts read the fields).
     pub message: String,
+}
+
+/// A role's last health while its node is offline: its state and reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastHealth {
+    pub state: HealthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The removal of `compute` a `removing` health stands for (`ComputeRemoval`, shown shorter).
@@ -197,6 +221,8 @@ impl RoleHealth {
             instances: None,
             removal: None,
             holders: None,
+            last: None,
+            last_time: None,
             message,
         }
     }
@@ -212,8 +238,19 @@ impl Node {
     /// being removed is not held, see [`Node::takes_instances`]). `None`: the role has no entry
     /// (neither held nor being removed), or it is `storage` or `gateway`, which have no health in
     /// this release.
+    /// It never reads `status.reachability`: the node offline (row 2) is the view's alone
+    /// ([`roles_view`]), so no decision depends on it.
     pub fn health_of(&self, role: Role) -> Option<RoleHealth> {
-        let removal = self.status.role_removals.iter().find(|r| r.role == role);
+        self.health_with(role, self.removal_of(role))
+    }
+
+    /// The removal of `role` in `status.role_removals`, if one is not over.
+    fn removal_of(&self, role: Role) -> Option<&RoleRemoval> {
+        self.status.role_removals.iter().find(|r| r.role == role)
+    }
+
+    /// [`Node::health_of`] with `removal` as the removal of `role` that is not over.
+    fn health_with(&self, role: Role, removal: Option<&RoleRemoval>) -> Option<RoleHealth> {
         match role {
             Role::Compute => self.compute_health(removal),
             Role::Controller | Role::StandbyController => self.member_health(role, removal),
@@ -221,8 +258,8 @@ impl Node {
         }
     }
 
-    /// The table of `compute` (spec 5.3; row 2, the node offline, comes with reachability, #167
-    /// PR 7). The first row that matches.
+    /// The table of `compute` (spec 5.3), but row 2, the node offline, which only the view applies
+    /// ([`shown_health`]). The first row that matches.
     fn compute_health(&self, removal: Option<&RoleRemoval>) -> Option<RoleHealth> {
         use HealthState as H;
         // 1. A removal that is not over: the controller's own record.
@@ -406,6 +443,55 @@ fn derived(set: EffectivePlacement, health: Option<&RoleHealth>) -> EffectivePla
     }
 }
 
+/// The health the view shows of `role`: [`Node::health_of`], and while the node is recorded
+/// `offline` (spec 5.3 row 2, 5.5; #167 PR 7) `unknown` / `node_offline`, with that health under
+/// `last` and the leader's last heartbeat of the node as `last_time`. Row 1 comes before row 2: a
+/// role being removed (the controller's own record) stays `removing`, with the node's last report
+/// under `last` (`off` when it keeps nothing of the role). Display only: the one reader of
+/// `status.reachability` outside the leader's pass, never asked by a decision.
+fn shown_health(node: &Node, role: Role) -> Option<RoleHealth> {
+    let health = node.health_of(role)?;
+    let Some(offline) = node
+        .status
+        .reachability
+        .as_ref()
+        .filter(|r| r.state == ReachabilityState::Offline)
+    else {
+        return Some(health);
+    };
+    let removing = node.removal_of(role).is_some();
+    let last = if removing {
+        node.health_with(role, None)
+    } else {
+        Some(health.clone())
+    };
+    let last = last.map_or(
+        LastHealth {
+            state: HealthState::Off,
+            reason: None,
+        },
+        |h| LastHealth {
+            state: h.state,
+            reason: h.reason,
+        },
+    );
+    let shown = if removing {
+        health
+    } else {
+        RoleHealth::new(
+            HealthState::Unknown,
+            Some(HEALTH_NODE_OFFLINE),
+            format!("unknown: the node is offline; it was {}", last.state.name()),
+        )
+        .since(Some(offline.since))
+    };
+    Some(RoleHealth {
+        last: Some(last),
+        last_time: offline.last_seen,
+        ..shown
+    })
+}
+
 /// `status.roles` of `node`: each role it holds, and each one being removed (from
 /// `status.role_removals`, filled first) or that the node still keeps, in [`Role::ALL`]'s order.
 /// `compute` with its placement and its health, a member role with its health, `storage` and
@@ -414,7 +500,7 @@ pub fn roles_view(node: &Node) -> Vec<RoleStatus> {
     Role::ALL
         .into_iter()
         .filter_map(|role| {
-            let health = node.health_of(role);
+            let health = shown_health(node, role);
             let listed = node.spec.roles.contains(&role) || health.is_some();
             listed.then(|| RoleStatus {
                 role,

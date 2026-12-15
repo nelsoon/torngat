@@ -291,6 +291,7 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         compute_since: None,
         role_removals: Vec::new(),
         roles: Vec::new(),
+        reachability: None,
     }
 }
 

@@ -26,6 +26,16 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A node shows whether the controller hears it
+
+- `torngat node list` has a `REACHABLE` column, and a node a `status.reachability`: `online`, or `offline` once the
+  controller that leads has not heard it for a minute. A node's roles then show `unknown` (`node_offline`) with their
+  last health. It is shown only; where new instances go does not change. See
+  [A node that is offline](nodes.md#a-node-that-is-offline).
+- Each change of it is a write of the node's record, which changes the node's etag: an update made with an etag read
+  before it is refused with `409`, as after a node's connection. Read the node again.
+- A node shows `-` until it connects to a controller of this release.
+
 ## A role takes work only when it is ready (breaking)
 
 - A node's `compute` takes new instances only once its node reports it runs it (`ready`): a node given `compute`
@@ -1349,11 +1359,11 @@ torngat node list
 ```
 
 ```
-NAME  PHASE   ROLES    AGENT VERSION  OS        TARGET    PLATFORM  HOST UPDATE               PLACEMENT  CERTIFICATE EXPIRES
-n1    active  compute  2026.1.1       2026.1.0  -         2026.1.1  FAILED 2026.2.0           eligible   2027-11-30
-n2    active  compute  2026.1.1       2026.2.0  2026.2.0  2026.1.1  confirmed 2026.2.0        eligible   2027-11-30
-n3    active  compute  2026.1.1       2026.1.0  -         2026.1.1  unknown: boot_unreadable  eligible   2027-11-30
-n4    active  compute  2026.1.1       2026.1.0  -         2026.1.1  none                      eligible   2027-11-30
+NAME  PHASE   REACHABLE  ROLES    AGENT VERSION  OS        TARGET    PLATFORM  HOST UPDATE               PLACEMENT  CERTIFICATE EXPIRES
+n1    active  online     compute  2026.1.1       2026.1.0  -         2026.1.1  FAILED 2026.2.0           eligible   2027-11-30
+n2    active  online     compute  2026.1.1       2026.2.0  2026.2.0  2026.1.1  confirmed 2026.2.0        eligible   2027-11-30
+n3    active  online     compute  2026.1.1       2026.1.0  -         2026.1.1  unknown: boot_unreadable  eligible   2027-11-30
+n4    active  online     compute  2026.1.1       2026.1.0  -         2026.1.1  none                      eligible   2027-11-30
 ```
 
 - `OS`: the version of the operating system image the node reports running.

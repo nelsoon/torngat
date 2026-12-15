@@ -70,6 +70,11 @@ Besides what is set, a role takes new work only when it is *ready*.
 and the role takes new work; `starting`: given, not run yet; also `error`, `removing` and `unknown`. Shown in a node's
 `status.roles`, never set by hand. See [What a node's states mean](nodes.md#what-a-nodes-states-mean).
 
+<a id="reachability"></a>**Online, offline** (a node's reachability): whether the controller that leads hears the node.
+`offline` after a minute without a heartbeat, `online` again once it is heard. Shown only (`REACHABLE` in
+`torngat node list`, `status.reachability`); nothing is decided from it. See
+[A node that is offline](nodes.md#a-node-that-is-offline).
+
 <a id="automatic-setup"></a>**Automatic setup**: the roles an administrator sets for new nodes
 (`torngat new-nodes set-roles`). A node receives them once, when it joins; changing the setting later changes no node
 that has already joined. Only `compute`, `storage` and `gateway`. See [Give roles to new nodes

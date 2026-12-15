@@ -125,6 +125,9 @@ taking `compute` away drops the role's own (see
 `set-roles`, `eligible` and `ineligible` then print each role's placement and health on standard error, for example
 `node n2: compute: ineligible (starting); starting: the node has not taken the role yet` (see
 [What a node's states mean](nodes.md#what-a-nodes-states-mean)).
+`node list` shows in `REACHABLE` whether the controller that leads hears the node: `online`, `offline` after a minute
+without a heartbeat, `-` before its first connection to this release (see
+[A node that is offline](nodes.md#a-node-that-is-offline)).
 `standby-controller` makes the node a member of the controllers' store; `--peer-address` is where the other members
 reach it (see [Standby controllers](nodes.md#standby-controllers)); without it, `set-roles` prints the address it took.
 A standby answers the API too, on port 8443, and sends every request but the version to the controller that leads:

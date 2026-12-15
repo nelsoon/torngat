@@ -148,6 +148,7 @@ pub const NODES: Columns = Columns {
     headers: &[
         "NAME",
         "PHASE",
+        "REACHABLE",
         "ROLES",
         "AGENT VERSION",
         "OS",
@@ -161,6 +162,8 @@ pub const NODES: Columns = Columns {
         vec![
             field(v, "/metadata/name"),
             field(v, "/status/phase"),
+            // #167 PR 7: `online`, `offline`, `-` before the node's first registration.
+            field(v, "/status/reachability/state"),
             roles(v),
             field(v, "/status/agent_version"),
             field(v, "/status/host/os_version"),
@@ -1136,8 +1139,8 @@ mod tests {
             "status": {"phase": "active", "agent_version": "2026.1.0"}});
         assert_eq!(
             render(&NODES, &[node]),
-            "NAME  PHASE   ROLES  AGENT VERSION  OS  TARGET  PLATFORM  HOST UPDATE  PLACEMENT  CERTIFICATE EXPIRES\n\
-             n1    active  -      2026.1.0       -   -       -         -            eligible   -\n"
+            "NAME  PHASE   REACHABLE  ROLES  AGENT VERSION  OS  TARGET  PLATFORM  HOST UPDATE  PLACEMENT  CERTIFICATE EXPIRES\n\
+             n1    active  -          -      2026.1.0       -   -       -         -            eligible   -\n"
         );
         // The node's own placement as set (#167): `eligible` when the field is absent.
         let closed = json!({"metadata": {"name": "n2"}, "spec": {"roles": ["compute"],
@@ -1161,6 +1164,36 @@ mod tests {
             render(&POOLS, &[pool]),
             "NAME  NODE  DRIVER  HEALTH   CAPACITY GIB\np     n1    lvm     healthy  3.0\n"
         );
+    }
+
+    /// #167 PR 7: `node list` shows whether the leader hears each node, `-` before its first
+    /// registration.
+    #[test]
+    fn nodes_show_their_reachability() {
+        let node = |name: &str, reachability: Value| {
+            json!({"metadata": {"name": name}, "spec": {"roles": []},
+                "status": {"phase": "active", "reachability": reachability}})
+        };
+        let rows = render(
+            &NODES,
+            &[
+                node(
+                    "n1",
+                    json!({"state": "online", "since": "2026-12-14T10:00:00Z"}),
+                ),
+                node(
+                    "n2",
+                    json!({"state": "offline", "since": "2026-12-14T10:01:00Z",
+                        "last_seen": "2026-12-14T10:00:00Z"}),
+                ),
+                node("n3", Value::Null),
+            ],
+        );
+        let column: Vec<&str> = rows
+            .lines()
+            .map(|l| l.split_whitespace().nth(2).unwrap())
+            .collect();
+        assert_eq!(column, ["REACHABLE", "online", "offline", "-"]);
     }
 
     #[test]
@@ -1198,20 +1231,20 @@ mod tests {
             "status": {"phase": "active", "agent_version": "2026.1.1"}});
         assert_eq!(
             render(&NODES, &[failed, trial, none, unknown, not_host]),
-            "NAME  PHASE   ROLES  AGENT VERSION  OS        TARGET  PLATFORM  HOST UPDATE                  PLACEMENT  CERTIFICATE EXPIRES\n\
-             n1    active  -      2026.1.1       2026.1.0  -       2026.1.1  FAILED 2026.2.0              eligible   -\n\
-             n2    active  -      2026.1.1       2026.1.0  -       2026.1.1  trial 2026.1.0               eligible   -\n\
-             n3    active  -      2026.1.1       2026.1.0  -       2026.1.1  none                         eligible   -\n\
-             n4    active  -      2026.1.1       2026.1.0  -       2026.1.1  unknown: slots_inconsistent  eligible   -\n\
-             n5    active  -      2026.1.1       -         -       -         -                            eligible   -\n"
+            "NAME  PHASE   REACHABLE  ROLES  AGENT VERSION  OS        TARGET  PLATFORM  HOST UPDATE                  PLACEMENT  CERTIFICATE EXPIRES\n\
+             n1    active  -          -      2026.1.1       2026.1.0  -       2026.1.1  FAILED 2026.2.0              eligible   -\n\
+             n2    active  -          -      2026.1.1       2026.1.0  -       2026.1.1  trial 2026.1.0               eligible   -\n\
+             n3    active  -          -      2026.1.1       2026.1.0  -       2026.1.1  none                         eligible   -\n\
+             n4    active  -          -      2026.1.1       2026.1.0  -       2026.1.1  unknown: slots_inconsistent  eligible   -\n\
+             n5    active  -          -      2026.1.1       -         -       -         -                            eligible   -\n"
         );
         // The target host version, set by an administrator, shows beside the running one.
         let mut targeted = node("n7", json!({"state": "none"}));
         targeted["spec"]["host_version"] = json!("2026.2.0");
         assert_eq!(
             render(&NODES, &[targeted]),
-            "NAME  PHASE   ROLES  AGENT VERSION  OS        TARGET    PLATFORM  HOST UPDATE  PLACEMENT  CERTIFICATE EXPIRES\n\
-             n7    active  -      2026.1.1       2026.1.0  2026.2.0  2026.1.1  none         eligible   -\n"
+            "NAME  PHASE   REACHABLE  ROLES  AGENT VERSION  OS        TARGET    PLATFORM  HOST UPDATE  PLACEMENT  CERTIFICATE EXPIRES\n\
+             n7    active  -          -      2026.1.1       2026.1.0  2026.2.0  2026.1.1  none         eligible   -\n"
         );
         // A reason this version does not define is not shown as given.
         for reason in ["verified_by_tpm", "boot_unreadable_\u{1b}"] {
