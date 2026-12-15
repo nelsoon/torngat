@@ -10,16 +10,24 @@
 //!
 //! This file is the map for that split, kept true by the code itself:
 //! - every function outside `crates/store` that calls the store, or names a store key, has a side
-//!   ([`SIDES`], [`FUNCTIONS`]); a new one fails `every_store_call_site_has_a_side`;
+//!   ([`SIDES`], [`FUNCTIONS`]); one in a new file, or in a file with no path default, fails
+//!   `every_store_call_site_has_a_side` (a new function in a file with a path default takes that
+//!   side without failing);
 //! - the key prefixes the serving and the scheduling sides read and write are pinned
 //!   ([`SERVING_READS`] and the three others); a change fails
-//!   `the_key_prefixes_of_each_side_are_pinned`.
+//!   `the_key_prefixes_of_each_side_are_pinned`, and so does a store call of either side that
+//!   touches keys and names none, unless [`KEYLESS`] says where its keys come from.
+//!
+//! A review aid, not a boundary: the lists pin what the code does today, its differences from
+//! the seam's planned lists included, so a passing run enforces nothing of the seam.
 //!
 //! It is a scan of text, not of types. What it reads: the production code of every crate under
-//! `crates/` but the store (the module tree from each crate's root, without any item under a
-//! `#[cfg(..)]` that names `test`, `#[test]` or `#[tokio::test]`). A **store call** is a call of a
-//! method of `torngat_store::Store` on a name bound to a store in that file (`store`, a parameter
-//! or field typed `Store`, a `let` that clones one), or `torngat_store::applied_rows`,
+//! `crates/` but the store (the module tree from each crate's roots, `src/lib.rs`, `src/main.rs`
+//! and `src/bin/`, without any item under a `#[cfg(..)]` that names `test`, or under an
+//! attribute whose path ends in `test`, `#[tokio::test(..)]` included). A **store call** is a call
+//! of a method of `torngat_store::Store` on a name bound to a store in that file (`store`, a
+//! parameter, field or `let` whose type holds `Store` anywhere, `&'a Store` and
+//! `Option<Arc<Mutex<Store>>>` alike, a `let` that clones one), or `torngat_store::applied_rows`,
 //! `torngat_store::lock`, `Store::open`. A **key name** is a string literal of a keyspace that
 //! opens a call or a tuple, followed by its segments (`Key::new("platform", ["nodes", ..])`,
 //! `("platform", ["bootchecks", ..])`,
@@ -30,11 +38,14 @@
 //! calls a method of the store that takes a precondition or a transaction (a conditional write),
 //! or calls a function that writes. The store's methods are read from its source.
 //!
-//! What it misses, said plainly: a call through a method (`x.f()`) is not followed, but for a
-//! method of a constant that names a key (`NETWORKS.create(..)`: the functions of that name in
-//! the crate), so a key made or a write done behind a method counts only where the store is
-//! called; a key put into a value (a transaction) by a function that does not write counts as
-//! read only (`platform/bootchecks`, deleted with a node by the API); a store reached
+//! A method or an associated function (`x.f()`, `Type::f()`) is followed by its name only, to
+//! the functions of that name in the crate's `impl` and `trait` blocks: to the key-making ones,
+//! or to all of them for a method of a constant that names a key (`NETWORKS.create(..)`).
+//!
+//! What it misses, said plainly: a write done behind any other method counts only where the store
+//! is called; a key made by a method of another crate is not seen; two methods of one name in a
+//! crate both count; a key put into a value (a transaction) by a function that does not write
+//! counts as read only (`platform/bootchecks`, deleted with a node by the API); a store reached
 //! under another name than those above; a key passed as a value from a function of one side to a
 //! function of another counts for the side that names it. Keys are told apart by keyspace, and by
 //! their first segment in `platform` and `keys` (their second in `platform/settings` and
@@ -83,7 +94,10 @@ const OPERATIONS: &[&str] = &[
 /// A file under no path lists each of its functions in [`FUNCTIONS`].
 const SIDES: &[(&str, &[Side])] = &[
     ("crates/apiserver/src/", &[Serving]),
-    ("crates/members/src/", &[Controller]),
+    // The peer transport and the daemon's own code (start-up, the controllers' meeting, the
+    // offline commands' controller halves, recovery, the backup) are the controller program's,
+    // about ninety functions: a path, not a list. A new function under them takes that side
+    // without failing; only a key it adds to the serving or the scheduling side is seen.
     ("crates/peer/src/", &[Controller]),
     ("crates/torngatd/src/", &[Controller]),
     ("crates/torngatd/src/standby_api.rs", &[Serving]),
@@ -384,6 +398,54 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "change",
         &[Serving, Scheduling],
     ),
+    // The members crate, the rest: who leads is read by the controller and by the API (its
+    // console, its standby's follower); the first member, the level's first write and raise,
+    // the peer key pins, the recovery record and a restore are the controller program's (`init`,
+    // `restore`, `recover`, its passes); a member's state is changed by its passes and by the
+    // API's member writes (an operation).
+    (
+        "crates/members/src/leader.rs",
+        "follow_leader",
+        &[Controller, Serving],
+    ),
+    (
+        "crates/members/src/leader.rs",
+        "lead_of",
+        &[Controller, Serving],
+    ),
+    (
+        "crates/members/src/leader.rs",
+        "leading",
+        &[Controller, Serving],
+    ),
+    ("crates/members/src/level.rs", "raise", &[Controller]),
+    ("crates/members/src/level.rs", "write_first", &[Controller]),
+    (
+        "crates/members/src/lib.rs",
+        "change_state",
+        &[Controller, Op("Members.*")],
+    ),
+    ("crates/members/src/lib.rs", "init_first", &[Controller]),
+    ("crates/members/src/lib.rs", "mark_keys_sent", &[Controller]),
+    ("crates/members/src/lib.rs", "restore", &[Controller]),
+    ("crates/members/src/lib.rs", "set_first", &[Controller]),
+    ("crates/members/src/peerkeys.rs", "pin", &[Controller]),
+    (
+        "crates/members/src/recovery.rs",
+        "read_recovery",
+        &[Controller],
+    ),
+    ("crates/members/src/recovery.rs", "recover", &[Controller]),
+    (
+        "crates/members/src/recovery.rs",
+        "update_recovery",
+        &[Controller],
+    ),
+    (
+        "crates/members/src/recovery.rs",
+        "write_recovery",
+        &[Controller],
+    ),
     // The backup is an operation; the restore is an offline command's controller half.
     (
         "crates/torngatd/src/backup.rs",
@@ -402,6 +464,133 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 // `platform/volumetypes` in SCHEDULING_WRITES is the scan's over-count (read only, in functions
 // that write); `platform/bootchecks`, deleted with a node, is missing from SERVING_WRITES (the
 // key goes into the transaction through a function that does not write).
+
+/// Functions of the serving or the scheduling side that call a method of the store that touches
+/// keys and name no key: the key comes from a parameter or a value, or the call reads every key,
+/// so the lists below cannot show what it touches. Each says where its keys come from: (file,
+/// function, why).
+const KEYLESS: &[(&str, &str, &str)] = &[
+    (
+        "crates/apiserver/src/crud.rs",
+        "any_keyed",
+        "the prefix of its caller: a `Kind`'s (`any`), the nodes' (`delete_node`)",
+    ),
+    (
+        "crates/apiserver/src/crud.rs",
+        "create",
+        "the key of the `Kind` it is a method of, named by the constant it is called on",
+    ),
+    (
+        "crates/apiserver/src/crud.rs",
+        "delete",
+        "the key of the `Kind` it is a method of, named by the constant it is called on",
+    ),
+    (
+        "crates/apiserver/src/crud.rs",
+        "delete_later",
+        "the key of the `Kind` it is a method of, named by the constant it is called on",
+    ),
+    (
+        "crates/apiserver/src/crud.rs",
+        "find",
+        "the key of the `Kind` it is a method of, named by the constant it is called on",
+    ),
+    (
+        "crates/apiserver/src/crud.rs",
+        "update",
+        "the key of the `Kind` it is a method of, named by the constant it is called on (`IMAGES`, `NETWORKS`, `POOLS`)",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "delete_in_one_write",
+        "the node's and its identity's keys, from `delete_node`",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "list",
+        "the prefix of its caller: a `Kind`'s, the instances', the nodes'",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "remove_node",
+        "the node's and its identity's keys, from `delete_node`",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "replay",
+        "the request record's key, from the create it answers",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "role_write",
+        "the node record's key, from its callers (a node's update, a member's spec)",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "undecommission",
+        "the node's key, from `delete_node` and `remove_node`",
+    ),
+    (
+        "crates/apiserver/src/networks.rs",
+        "exists",
+        "the key of the `Kind` given, named by its caller's constant (`PROVIDER_NETWORKS`)",
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "claim",
+        "the volume request's key, from `create_volume`",
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "request_record",
+        "the volume request's key, from `claim`",
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "require",
+        "a volume type's or a pool's key (`TYPES`, `POOLS`), from its callers",
+    ),
+    (
+        "crates/controller/src/deletes.rs",
+        "finish_one",
+        "an instance's key, from the pass's listing",
+    ),
+    (
+        "crates/controller/src/node_index.rs",
+        "run",
+        "the prefixes of the index's `Layout`, named in `Layout::new`",
+    ),
+    (
+        "crates/controller/src/removals.rs",
+        "take_off",
+        "an instance's key, held from the pass's listing",
+    ),
+    (
+        "crates/controller/src/scheduler.rs",
+        "list_all",
+        "the prefix of its caller, a pass",
+    ),
+    (
+        "crates/controller/src/service.rs",
+        "assigned_instance",
+        "an instance's key, from the report handler",
+    ),
+    (
+        "crates/controller/src/storage.rs",
+        "get",
+        "the key of its caller: the storage pass, the report handlers",
+    ),
+    (
+        "crates/controller/src/storage.rs",
+        "modify",
+        "the key of its caller: the storage pass, the report handlers",
+    ),
+    (
+        "crates/members/src/admit.rs",
+        "get",
+        "the keys `admissible` and `controller_checks` name",
+    ),
+];
 
 /// What the serving program reads today (keys named in its functions).
 const SERVING_READS: &[&str] = &[
@@ -492,11 +681,20 @@ const KEYSPACES: &[&str] = &[
     "compute", "images", "keys", "network", "ops", "platform", "storage",
 ];
 
+/// What a store call does: whether it writes (takes a `Precondition` or a `Transaction`: a
+/// conditional write) and whether it touches keys (its signature names a `Key`, a `Prefix` or a
+/// `Transaction`: a read, a write, a watch, a dump).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Method {
+    writes: bool,
+    keyed: bool,
+}
+
 /// The methods of `torngat_store::Store`, read from its source (the `pub` functions of `impl
-/// Store` outside test code), each with whether it writes: whether it takes a `Precondition` or a
-/// `Transaction`. Read rather than listed, so that a method added to the store is seen at once
-/// (and so that this file names none of the methods other tests keep to listed files).
-fn store_methods(src: &str) -> BTreeMap<String, bool> {
+/// Store` outside test code). Read rather than listed, so that a method added to the store is
+/// seen at once (and so that this file names none of the methods other tests keep to listed
+/// files).
+fn store_methods(src: &str) -> BTreeMap<String, Method> {
     let (t, _) = strip_tests(&lex(src));
     let at = (0..t.len())
         .find(|&i| {
@@ -519,17 +717,23 @@ fn store_methods(src: &str) -> BTreeMap<String, bool> {
         } else {
             i + 1
         };
-        if let (true, true, Some(Tok::Ident(name)), true) = (
+        if let (true, true, Some(Tok::Ident(name))) = (
             is_ident(t.get(i), "pub"),
             is_ident(t.get(k), "fn"),
             t.get(k + 1),
-            is_punct(t.get(k + 2), '('),
         ) {
-            let params = &t[k + 2..close(&t, k + 2)];
-            let writes = params
-                .iter()
-                .any(|x| is_ident(Some(x), "Precondition") || is_ident(Some(x), "Transaction"));
-            out.insert(name.clone(), writes);
+            // The signature: parameters and return type, up to the body.
+            let body = (k..end).find(|&j| is_punct(t.get(j), '{')).unwrap_or(end);
+            let names = |w: &str| t[k..body].iter().any(|x| is_ident(Some(x), w));
+            out.insert(
+                name.clone(),
+                Method {
+                    writes: names("Precondition") || names("Transaction"),
+                    keyed: names("Key") || names("Prefix") || names("Transaction"),
+                },
+            );
+            i = body;
+            continue;
         }
         i += 1;
     }
@@ -693,11 +897,24 @@ fn item_end(t: &[Tok], i: usize) -> usize {
         "struct", "trait", "type", "unsafe", "use",
     ]
     .contains(&w.as_str()));
+    // A comma inside a type's `<..>` (`f: Map<A, B>,`) ends nothing.
+    let mut angle = 0i32;
     let mut k = i;
     while k < t.len() {
         match &t[k] {
+            Tok::Punct('<') => {
+                angle += 1;
+                k += 1;
+            }
+            Tok::Punct('>')
+                if !is_punct(t.get(k.wrapping_sub(1)), '-')
+                    && !is_punct(t.get(k.wrapping_sub(1)), '=') =>
+            {
+                angle = (angle - 1).max(0);
+                k += 1;
+            }
             Tok::Punct(';') => return k + 1,
-            Tok::Punct(',') if !declaration => return k + 1,
+            Tok::Punct(',') if !declaration && angle == 0 => return k + 1,
             Tok::Punct('}') => return k,
             Tok::Punct('{') => return close(t, k) + 1,
             Tok::Punct('(' | '[') => k = close(t, k) + 1,
@@ -718,8 +935,14 @@ fn is_test_attr(a: &[Tok]) -> bool {
         _ => false,
     });
     let cfg = is_ident(a.first(), "cfg");
-    let test_fn = a.last() == Some(&Tok::Ident("test".into()))
-        && (a.len() == 1 || is_punct(a.get(a.len().wrapping_sub(2)), ':'));
+    // `#[test]`, `#[tokio::test]`, `#[tokio::test(flavor = "multi_thread")]`: the attribute's
+    // path, before its arguments, ends in `test`.
+    let path = &a[..a
+        .iter()
+        .position(|x| is_punct(Some(x), '(') || is_punct(Some(x), '='))
+        .unwrap_or(a.len())];
+    let test_fn = path.last() == Some(&Tok::Ident("test".into()))
+        && (path.len() == 1 || is_punct(path.get(path.len().wrapping_sub(2)), ':'));
     test_fn || (cfg && names_test && !negated)
 }
 
@@ -765,9 +988,26 @@ struct Func {
     body: (usize, usize),
     /// Returns a key, a prefix or a path of `&str`.
     maker: bool,
+    /// In an `impl` or a `trait` block: what `x.f()` and `Type::f()` may call.
+    method: bool,
 }
 
 fn functions(t: &[Tok]) -> Vec<Func> {
+    // The `impl` and `trait` blocks: an item that opens one (not `-> impl Trait`), to its `{`.
+    let blocks: Vec<(usize, usize)> = (0..t.len())
+        .filter(|&i| {
+            (is_ident(t.get(i), "impl") || is_ident(t.get(i), "trait"))
+                && (i == 0
+                    || matches!(t.get(i - 1), Some(Tok::Punct('}' | ';' | ']' | '{')))
+                    || is_ident(t.get(i - 1), "unsafe")
+                    || is_ident(t.get(i - 1), "pub"))
+        })
+        .filter_map(|i| {
+            let open =
+                (i..t.len()).find(|&k| is_punct(t.get(k), '{') || is_punct(t.get(k), ';'))?;
+            is_punct(t.get(open), '{').then(|| (open, close(t, open)))
+        })
+        .collect();
     let mut out = Vec::new();
     for i in 0..t.len() {
         let (true, Some(Tok::Ident(name))) = (is_ident(t.get(i), "fn"), t.get(i + 1)) else {
@@ -805,6 +1045,7 @@ fn functions(t: &[Tok]) -> Vec<Func> {
             name: name.clone(),
             body: (open, close(t, open)),
             maker,
+            method: blocks.iter().any(|&(a, b)| a < i && i < b),
         });
     }
     out
@@ -895,20 +1136,23 @@ fn calls(t: &[Tok]) -> Vec<Vec<String>> {
     out
 }
 
-/// The methods called on a constant of `consts` in `t` (`NETWORKS.create(..)`).
-fn const_methods(t: &[Tok], consts: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+/// The methods and associated functions called in `t` (`x.f(..)`, `Type::f(..)`), each with
+/// whether it is called on a constant of `consts` (`NETWORKS.create(..)`).
+fn method_calls(t: &[Tok], consts: &BTreeMap<String, BTreeSet<String>>) -> Vec<(String, bool)> {
     let mut out = Vec::new();
-    for i in 0..t.len() {
-        let (Some(Tok::Ident(c)), true, Some(Tok::Ident(m)), true) = (
-            t.get(i),
-            is_punct(t.get(i + 1), '.'),
-            t.get(i + 2),
-            is_punct(t.get(i + 3), '('),
-        ) else {
+    for j in 2..t.len() {
+        let (Some(Tok::Ident(m)), true) = (t.get(j), is_punct(t.get(j + 1), '(')) else {
             continue;
         };
-        if consts.contains_key(c) {
-            out.push(m.clone());
+        if is_punct(t.get(j - 1), '.') {
+            let on_const = matches!(t.get(j - 2), Some(Tok::Ident(c)) if consts.contains_key(c));
+            out.push((m.clone(), on_const));
+        } else if j >= 3
+            && is_punct(t.get(j - 1), ':')
+            && is_punct(t.get(j - 2), ':')
+            && matches!(t.get(j - 3), Some(Tok::Ident(ty)) if ty.starts_with(char::is_uppercase))
+        {
+            out.push((m.clone(), false));
         }
     }
     out
@@ -1000,7 +1244,7 @@ fn imports(t: &[Tok]) -> BTreeMap<String, Vec<String>> {
 fn store_names(t: &[Tok]) -> BTreeSet<String> {
     let mut names: BTreeSet<String> = ["store".to_string()].into();
     for i in 0..t.len() {
-        let Some(Tok::Ident(x)) = t.get(i) else {
+        let Some(Tok::Ident(name)) = t.get(i) else {
             continue;
         };
         if !is_punct(t.get(i + 1), ':')
@@ -1009,19 +1253,22 @@ fn store_names(t: &[Tok]) -> BTreeSet<String> {
         {
             continue;
         }
-        let mut k = i + 2;
-        for skip in ["&", "mut", "Arc", "<", "torngat_store", ":", ":"] {
-            let here = match t.get(k) {
-                Some(Tok::Punct(c)) => skip.len() == 1 && skip.starts_with(*c),
-                Some(Tok::Ident(w)) => w == skip,
-                _ => false,
-            };
-            if here {
-                k += 1;
+        // The type, up to a `,` outside its brackets, or a bracket it did not open, `=`, `;` or
+        // `{`: a store anywhere in it (`&'a Store`, `Option<Arc<Mutex<Store>>>`,
+        // `Box<torngat_store::Store>`).
+        let mut depth = 0i32;
+        for x in &t[i + 2..] {
+            match x {
+                Tok::Punct('<' | '(' | '[') => depth += 1,
+                Tok::Punct('>' | ')' | ']') if depth > 0 => depth -= 1,
+                Tok::Punct(',') if depth > 0 => {}
+                Tok::Punct(',' | '>' | ')' | ']' | '=' | ';' | '{' | '}') => break,
+                Tok::Ident(w) if w == "Store" => {
+                    names.insert(name.clone());
+                    break;
+                }
+                _ => {}
             }
-        }
-        if is_ident(t.get(k), "Store") {
-            names.insert(x.clone());
         }
     }
     // `let s = <a store>.clone();`
@@ -1050,13 +1297,12 @@ fn store_names(t: &[Tok]) -> BTreeSet<String> {
     names
 }
 
-/// The store calls in `t`, of the store's `methods`: their token index, method and whether it
-/// writes.
+/// The store calls in `t`, of the store's `methods`: their token index, method and what it does.
 fn store_calls(
     t: &[Tok],
     names: &BTreeSet<String>,
-    methods: &BTreeMap<String, bool>,
-) -> Vec<(usize, String, bool)> {
+    methods: &BTreeMap<String, Method>,
+) -> Vec<(usize, String, Method)> {
     let mut out = Vec::new();
     for i in 0..t.len() {
         let Some(Tok::Ident(x)) = t.get(i) else {
@@ -1066,10 +1312,10 @@ fn store_calls(
             && is_punct(t.get(i + 1), '.')
             && let Some(Tok::Ident(m)) = t.get(i + 2)
             && (is_punct(t.get(i + 3), '(') || is_punct(t.get(i + 3), ':'))
-            && let Some(&writes) = methods.get(m)
+            && let Some(&does) = methods.get(m)
             && !is_punct(t.get(i.wrapping_sub(1)), ':')
         {
-            out.push((i, m.clone(), writes));
+            out.push((i, m.clone(), does));
         }
         if (x == "torngat_store" || x == "Store")
             && is_punct(t.get(i + 1), ':')
@@ -1082,7 +1328,12 @@ fn store_calls(
                 f == "applied_rows" || f == "lock"
             })
         {
-            out.push((i, f.clone(), false));
+            // `applied_rows` reads the rows of a prefix from a stopped store's files.
+            let does = Method {
+                writes: false,
+                keyed: f == "applied_rows",
+            };
+            out.push((i, f.clone(), does));
         }
     }
     out
@@ -1101,12 +1352,29 @@ struct File {
     imports: BTreeMap<String, Vec<String>>,
 }
 
+impl File {
+    fn new(path: String, krate: String, module: String, toks: Vec<Tok>) -> File {
+        let funcs = functions(&toks);
+        let imports = imports(&toks);
+        File {
+            path,
+            krate,
+            module,
+            toks,
+            funcs,
+            imports,
+        }
+    }
+}
+
 /// One function, as the scan sees it.
 #[derive(Default)]
 struct Seen {
     methods: BTreeSet<String>,
     families: BTreeSet<String>,
     writes: bool,
+    /// Calls a method of the store that touches keys.
+    keyed: bool,
     maker: bool,
     callees: Vec<(usize, usize)>,
 }
@@ -1117,6 +1385,8 @@ struct Site {
     methods: BTreeSet<String>,
     families: BTreeSet<String>,
     writes: bool,
+    /// Calls a method of the store that touches keys.
+    keyed: bool,
 }
 
 struct Scan {
@@ -1147,17 +1417,35 @@ fn read_files(root: &Path) -> Vec<File> {
         } else {
             format!("torngat_{}", name.replace('-', "_"))
         };
-        let mut todo: Vec<PathBuf> = ["src/lib.rs", "src/main.rs"]
+        // The roots: the library and the main binary (one crate for paths), and each other
+        // binary (`src/bin/x.rs`, `src/bin/x/main.rs`), a crate of its own. (file, crate, root)
+        let mut todo: Vec<(PathBuf, String, bool)> = ["src/lib.rs", "src/main.rs"]
             .iter()
-            .map(|r| dir.join(r))
-            .filter(|p| p.exists())
+            .map(|r| (dir.join(r), krate.clone(), true))
+            .filter(|(p, _, _)| p.exists())
             .collect();
-        while let Some(p) = todo.pop() {
+        if let Ok(bins) = std::fs::read_dir(dir.join("src/bin")) {
+            for e in bins {
+                let p = e.unwrap().path();
+                let file = if p.is_dir() {
+                    p.join("main.rs")
+                } else {
+                    p.clone()
+                };
+                let bin = p.file_stem().unwrap().to_string_lossy().into_owned();
+                if file.extension().is_some_and(|x| x == "rs") && file.exists() {
+                    todo.push((file, format!("{krate}/bin/{bin}"), true));
+                }
+            }
+        }
+        while let Some((p, krate, is_root)) = todo.pop() {
             let src = std::fs::read_to_string(&p).unwrap();
             let (toks, mods) = strip_tests(&lex(&src));
             let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
             let here = p.parent().unwrap();
-            let base = if ["lib", "main", "mod"].contains(&stem.as_str()) {
+            // Where its `mod x;` files are: beside it for a `mod.rs` or a root of its own
+            // directory, else in the directory of its name.
+            let base = if stem == "mod" || (is_root && (stem == "lib" || stem == "main")) {
                 here.to_path_buf()
             } else {
                 here.join(&stem)
@@ -1168,24 +1456,17 @@ fn read_files(root: &Path) -> Vec<File> {
                 let found = [file, modrs].into_iter().find(|f| f.exists());
                 let found =
                     found.unwrap_or_else(|| panic!("{}: `mod {m};` has no file", p.display()));
-                todo.push(found);
+                todo.push((found, krate.clone(), false));
             }
-            let module = match stem.as_str() {
-                "lib" | "main" => "crate".to_string(),
-                "mod" => here.file_name().unwrap().to_string_lossy().into_owned(),
-                _ => stem,
+            let module = if is_root {
+                "crate".to_string()
+            } else if stem == "mod" {
+                here.file_name().unwrap().to_string_lossy().into_owned()
+            } else {
+                stem
             };
             let path = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
-            let funcs = functions(&toks);
-            let imports = imports(&toks);
-            out.push(File {
-                path,
-                krate: krate.clone(),
-                module,
-                toks,
-                funcs,
-                imports,
-            });
+            out.push(File::new(path, krate, module, toks));
         }
     }
     out
@@ -1246,9 +1527,17 @@ fn scan() -> Scan {
     let files = read_files(&root());
     let methods =
         store_methods(&std::fs::read_to_string(root().join("crates/store/src/lib.rs")).unwrap());
+    Scan {
+        sites: analyze(&files, &methods),
+        files: files.len(),
+    }
+}
+
+/// The sites of `files`, the store having `methods`.
+fn analyze(files: &[File], methods: &BTreeMap<String, Method>) -> BTreeMap<(String, String), Site> {
     // Constants that name a key.
     let mut consts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for f in &files {
+    for f in files {
         let t = &f.toks;
         for i in 0..t.len() {
             if let (true, Some(Tok::Ident(n))) = (is_ident(t.get(i), "const"), t.get(i + 1)) {
@@ -1259,11 +1548,22 @@ fn scan() -> Scan {
             }
         }
     }
+    // The functions of each crate's `impl` and `trait` blocks, by (crate, name): what a method or
+    // an associated function may call.
+    let mut by_name: BTreeMap<(&str, &str), Vec<(usize, usize)>> = BTreeMap::new();
+    for (gi, h) in files.iter().enumerate() {
+        for (k, func) in h.funcs.iter().enumerate().filter(|(_, g)| g.method) {
+            by_name
+                .entry((h.krate.as_str(), func.name.as_str()))
+                .or_default()
+                .push((gi, k));
+        }
+    }
     // Each function: its store calls, the keys it names, what it calls.
     let mut seen: Vec<Vec<Seen>> = Vec::new();
     for (fi, f) in files.iter().enumerate() {
         let names = store_names(&f.toks);
-        let found = store_calls(&f.toks, &names, &methods);
+        let found = store_calls(&f.toks, &names, methods);
         let mut per: Vec<Seen> = f
             .funcs
             .iter()
@@ -1279,18 +1579,20 @@ fn scan() -> Scan {
                 }
                 let mut callees: Vec<_> = calls(body)
                     .iter()
-                    .flat_map(|p| resolve(&files, fi, p))
+                    .flat_map(|p| resolve(files, fi, p))
                     .collect();
-                // A method of a constant that names a key (`NETWORKS.create(..)`): the functions
-                // of that name in the crate.
-                for m in const_methods(body, &consts) {
-                    for (gi, h) in files.iter().enumerate().filter(|(_, h)| h.krate == f.krate) {
-                        for (k, func) in h.funcs.iter().enumerate() {
-                            if func.name == m {
-                                callees.push((gi, k));
-                            }
-                        }
-                    }
+                // A method or an associated function, by its name among those of the crate's
+                // `impl` and `trait` blocks: every one of that name for a method of a constant
+                // that names a key (`NETWORKS.create(..)`), the key-making ones for any other
+                // (`x.node_key()`, `Kind::key(..)`).
+                for (m, on_const) in method_calls(body, &consts) {
+                    let named = by_name.get(&(f.krate.as_str(), m.as_str()));
+                    callees.extend(
+                        named
+                            .into_iter()
+                            .flatten()
+                            .filter(|&&(gi, k)| on_const || files[gi].funcs[k].maker),
+                    );
                 }
                 Seen {
                     families,
@@ -1300,7 +1602,7 @@ fn scan() -> Scan {
                 }
             })
             .collect();
-        for (at, method, writes) in found {
+        for (at, method, does) in found {
             // The innermost function around the call.
             let inner = f
                 .funcs
@@ -1309,7 +1611,8 @@ fn scan() -> Scan {
                 .filter(|(_, g)| g.body.0 < at && at < g.body.1)
                 .min_by_key(|(_, g)| g.body.1 - g.body.0);
             if let Some((k, _)) = inner {
-                per[k].writes |= writes;
+                per[k].writes |= does.writes;
+                per[k].keyed |= does.keyed;
                 per[k].methods.insert(method);
             } else {
                 panic!("{}: a store call outside any function", f.path);
@@ -1354,13 +1657,11 @@ fn scan() -> Scan {
                 e.methods.extend(s.methods.iter().cloned());
                 e.families.extend(s.families.iter().cloned());
                 e.writes |= s.writes;
+                e.keyed |= s.keyed;
             }
         }
     }
-    Scan {
-        sites,
-        files: files.len(),
-    }
+    sites
 }
 
 static SCAN: LazyLock<Scan> = LazyLock::new(scan);
@@ -1402,7 +1703,7 @@ fn show(sites: &[(&String, &String, &Site)]) -> String {
 
 /// S2-1 (spec-144-step2, test 3): every function outside `crates/store` that calls the store or
 /// names a store key has a side: the program that makes the call once the controller is split.
-/// A new one, in a new file or a file split by function, fails until it is given one; an entry
+/// One in a new file, or in a file with no path default, fails until it is given one; an entry
 /// whose function or path is gone fails too, so that the map stays the code's.
 #[test]
 fn every_store_call_site_has_a_side() {
@@ -1486,52 +1787,106 @@ fn the_key_prefixes_of_each_side_are_pinned() {
         ("SCHEDULING_READS", scheduling_reads, SCHEDULING_READS),
         ("SCHEDULING_WRITES", scheduling_writes, SCHEDULING_WRITES),
     ];
-    let differ: String = found
+    let mut differ: String = found
         .iter()
         .filter(|(_, now, pinned)| now != pinned)
         .map(|(n, now, _)| format!("\n{n}: {now:?}"))
         .collect();
+    // A call that touches keys the lists cannot see: listed with its reason, or a failure.
+    let keyless: Vec<_> = SCAN
+        .sites
+        .iter()
+        .filter(|((f, g), s)| {
+            s.keyed
+                && s.families.is_empty()
+                && sides_of(f, g).is_some_and(|x| x.contains(&Serving) || x.contains(&Scheduling))
+        })
+        .map(|((f, g), s)| (f, g, s))
+        .collect();
+    let unlisted: Vec<_> = keyless
+        .iter()
+        .filter(|(f, g, _)| !KEYLESS.iter().any(|(kf, kg, _)| kf == f && kg == g))
+        .copied()
+        .collect();
+    if !unlisted.is_empty() {
+        differ += &format!(
+            "\na store call with no key it names; list it in KEYLESS with where its keys come \
+             from:{}",
+            show(&unlisted)
+        );
+    }
+    let stale: Vec<_> = KEYLESS
+        .iter()
+        .filter(|(kf, kg, _)| !keyless.iter().any(|(f, g, _)| kf == f && kg == g))
+        .collect();
+    if !stale.is_empty() {
+        differ += &format!("\nlisted in KEYLESS, no longer a keyless call: {stale:?}");
+    }
     assert!(differ.is_empty(), "the lists the scan finds now:{differ}");
 }
 
 /// The scan's parts on small sources: what is a store call, a key, a test item, a call.
 #[test]
 fn the_scan_sees_what_it_must() {
-    // The store's methods, from its source: a write takes a precondition or a transaction; a
-    // test helper and a function's body are not methods.
+    // The store's methods, from its source: a write takes a precondition or a transaction, a
+    // keyed method names a key, a prefix or a transaction; a test helper and a function's body
+    // are not methods.
     let methods = store_methods(
         "pub struct Store; impl Store {
             pub async fn get(&self, key: &Key) -> R { let x = 1; }
             pub async fn put(&self, key: Key, v: Vec<u8>, p: Precondition) -> R { fn inner() {} }
             pub async fn apply(&self, txn: Transaction) -> R { x }
+            pub async fn dump(&self) -> Vec<(Key, V)> { x }
+            pub fn id<N>(&self) -> u64 where N: Into<u64> { 1 }
             #[cfg(feature = \"test-util\")]
             pub fn stall(&self) {}
             fn private(&self) {}
         }",
     );
-    let expected: BTreeMap<String, bool> = [
-        ("apply".into(), true),
-        ("get".into(), false),
-        ("put".into(), true),
+    let (r, rw, none) = (
+        Method {
+            writes: false,
+            keyed: true,
+        },
+        Method {
+            writes: true,
+            keyed: true,
+        },
+        Method::default(),
+    );
+    let expected: BTreeMap<String, Method> = [
+        ("apply".into(), rw),
+        ("dump".into(), r),
+        ("get".into(), r),
+        ("id".into(), none),
+        ("put".into(), rw),
     ]
     .into();
     assert_eq!(methods, expected);
     let real =
         store_methods(&std::fs::read_to_string(root().join("crates/store/src/lib.rs")).unwrap());
+    let writes: Vec<_> = real
+        .iter()
+        .filter(|(_, m)| m.writes)
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(writes.len(), 3, "the store's writes: {real:?}");
     assert_eq!(
-        real.values().filter(|w| **w).count(),
-        3,
-        "the store's writes: {real:?}"
+        (
+            real["get"],
+            real["put"],
+            real["delete"],
+            real["export"],
+            real["id"]
+        ),
+        (r, rw, rw, r, none)
     );
-    assert_eq!(
-        (real["get"], real["put"], real["delete"]),
-        (false, true, true)
-    );
-    let methods: BTreeMap<String, bool> = [
-        ("get".into(), false),
-        ("put".into(), true),
-        ("delete".into(), true),
-        ("list".into(), false),
+    let methods: BTreeMap<String, Method> = [
+        ("get".into(), r),
+        ("put".into(), rw),
+        ("delete".into(), rw),
+        ("list".into(), r),
+        ("id".into(), none),
     ]
     .into();
     // Comments and strings hide nothing and show nothing; test items are dropped.
@@ -1559,14 +1914,14 @@ fn the_scan_sees_what_it_must() {
     assert!(names.contains("kv"));
     let found: Vec<_> = store_calls(&t, &names, &methods)
         .into_iter()
-        .map(|(_, m, w)| (m, w))
+        .map(|(_, m, does)| (m, does))
         .collect();
     assert_eq!(
         found,
         [
-            ("get".into(), false),
-            ("delete".into(), true),
-            ("list".to_string(), false)
+            ("get".into(), r),
+            ("delete".into(), rw),
+            ("list".to_string(), r)
         ]
     );
     // A test field ends at its comma: the struct and what follows it are kept whole.
@@ -1634,4 +1989,186 @@ fn the_scan_sees_what_it_must() {
     let t = lex("fn g<'a>(x: &'a str) { let c = '{'; store.put(k); }");
     assert_eq!(functions(&t).len(), 1);
     assert_eq!(store_calls(&t, &store_names(&t), &methods).len(), 1);
+    // A store anywhere in a parameter's or a field's type; not a type that only holds the word.
+    let t = lex(
+        "fn h<'a, T: Tr>(a: &'a Store, b: Option<Arc<Store>>, c: &Mutex<torngat_store::Store>,
+            d: Box<dyn Fn(&Store) -> u8>, e: StoreError, f: Map<K, V>, g: u8) {}
+         struct W<'a> { kv: Arc<tokio::sync::RwLock<Store>>, n: &'a str }
+         let x: Option<&Store> = None;",
+    );
+    let names = store_names(&t);
+    for n in ["a", "b", "c", "d", "kv", "x"] {
+        assert!(names.contains(n), "{n}: {names:?}");
+    }
+    for n in ["e", "f", "g", "n", "T"] {
+        assert!(!names.contains(n), "{n}: {names:?}");
+    }
+    // Test functions under any attribute path, with or without arguments.
+    for attr in [
+        "test",
+        "tokio::test",
+        "tokio::test(flavor = \"multi_thread\", worker_threads = 2)",
+        "cfg(test)",
+        "cfg(all(test, feature = \"x\"))",
+    ] {
+        let (t, _) = strip_tests(&lex(&format!(
+            "#[{attr}] fn t(store: &Store) {{ store.put(k); }} fn kept() {{}}"
+        )));
+        let names: Vec<_> = functions(&t).into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["kept"], "{attr}");
+    }
+    for attr in [
+        "cfg(not(test))",
+        "attest",
+        "my::test_helper",
+        "cfg(feature = \"x\")",
+    ] {
+        let (t, _) = strip_tests(&lex(&format!("#[{attr}] fn t() {{}}")));
+        assert_eq!(functions(&t).len(), 1, "{attr}");
+    }
+    // A test field whose type holds a comma ends at the comma after it.
+    let (t, _) = strip_tests(&lex(
+        "struct S { #[cfg(test)] f: Map<A, B>, g: u8 } fn after() {}",
+    ));
+    assert!(t.contains(&Tok::Ident("g".into())) && !t.contains(&Tok::Ident("A".into())));
+    assert_eq!(functions(&t).len(), 1);
+}
+
+/// A file of the self-tests: in crate `krate`, module `module`.
+fn file(path: &str, krate: &str, module: &str, src: &str) -> File {
+    let (toks, _) = strip_tests(&lex(src));
+    File::new(path.into(), krate.into(), module.into(), toks)
+}
+
+/// The scan across files: calls resolved by path, import and alias; methods and associated
+/// functions counted by name; keys and writes carried up the calls.
+#[test]
+fn the_scan_follows_calls() {
+    let methods = store_methods(
+        "impl Store {
+            pub async fn get(&self, key: &Key) -> R {}
+            pub async fn put(&self, key: Key, v: V, p: Precondition) -> R {}
+            pub fn id(&self) -> u64 {}
+        }",
+    );
+    let files = [
+        file(
+            "crates/a/src/lib.rs",
+            "torngat_a",
+            "crate",
+            r#"
+            use crate::keys::node as nk;
+            use torngat_b::write;
+            const NETS: Kind = Kind { keyspace: "network", segment: "nets" };
+            fn by_path(store: &Store) { store.get(&keys::node(n)); }
+            fn by_alias(store: &Store) { store.get(&nk(n)); }
+            fn by_method(store: &Store, x: &X) { store.get(&x.pool_key()); }
+            fn by_type(store: &Store) { store.get(&Volume::key(u)); }
+            fn on_const(s: &S) { NETS.create(s); }
+            fn across(n: &Name) { write(n); keys::node(n); }
+            fn keyless(store: &Store, k: &Key) { store.get(k); }
+            fn no_key(store: &Store) { store.id(); }
+            fn maker_only() -> Key { Key::new("ops", ["x"]) }
+            "#,
+        ),
+        file(
+            "crates/a/src/keys.rs",
+            "torngat_a",
+            "keys",
+            r#"pub fn node(n: &str) -> Key { Key::new("platform", ["nodes", n]) }
+               pub fn key(u: &U) -> Key { Key::new("images", ["x"]) }"#,
+        ),
+        file(
+            "crates/a/src/kinds.rs",
+            "torngat_a",
+            "kinds",
+            r#"
+            impl X { fn pool_key(&self) -> Key { Key::new("storage", ["pools"]) } }
+            impl Volume { fn key(u: &U) -> Key { Key::new("keys", ["volumes", u]) } }
+            impl Kind { fn create(&self, store: &Store) { store.put(k, v, p); } }
+            "#,
+        ),
+        file(
+            "crates/b/src/lib.rs",
+            "torngat_b",
+            "crate",
+            r#"pub fn write(n: &Name) { put_it(&key(n)); }
+               fn key(n: &Name) -> Key { Key::new("compute", ["x"]) }
+               fn put_it(store: &Store, k: &Key) { store.put(k, v, p); }"#,
+        ),
+    ];
+    let sites = analyze(&files, &methods);
+    let at = |f: &str, g: &str| {
+        let s = sites
+            .get(&(f.to_string(), g.to_string()))
+            .unwrap_or_else(|| panic!("{f} {g}: no site; {:?}", sites.keys()));
+        let fams: Vec<_> = s.families.iter().map(String::as_str).collect();
+        (fams.join(" "), s.writes, s.keyed)
+    };
+    let a = "crates/a/src/lib.rs";
+    assert_eq!(at(a, "by_path"), ("platform/nodes".into(), false, true));
+    assert_eq!(at(a, "by_alias"), ("platform/nodes".into(), false, true));
+    assert_eq!(at(a, "by_method"), ("storage".into(), false, true));
+    assert_eq!(at(a, "by_type"), ("keys/volumes".into(), false, true));
+    // A method of a key-naming constant: its keys, and its write.
+    assert_eq!(at(a, "on_const"), ("network".into(), true, false));
+    // Across crates: the write of the function called, and the key it makes for it.
+    assert_eq!(at(a, "across"), ("platform/nodes".into(), true, false));
+    assert_eq!(
+        at("crates/b/src/lib.rs", "write"),
+        ("compute".into(), true, false)
+    );
+    // A key from a parameter: keyed, with no key family.
+    assert_eq!(at(a, "keyless"), (String::new(), false, true));
+    assert_eq!(
+        at("crates/b/src/lib.rs", "put_it"),
+        (String::new(), true, true)
+    );
+    assert_eq!(at(a, "no_key"), (String::new(), false, false));
+    assert!(!sites.contains_key(&(a.to_string(), "maker_only".to_string())));
+}
+
+/// The roots of the scan: a crate's library, its main binary and each other binary, with their
+/// module trees.
+#[test]
+fn the_scan_reads_every_root() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("store_sides_roots");
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("crates/k/src");
+    for (path, text) in [
+        ("lib.rs", "mod a;"),
+        ("a.rs", "fn fa() {}"),
+        ("bin/one.rs", "mod helper; fn main() {}"),
+        ("bin/one/helper.rs", "fn fh() {}"),
+        ("bin/two/main.rs", "mod inner; fn main() {}"),
+        ("bin/two/inner.rs", "fn fi() {}"),
+    ] {
+        let p = src.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let mut found: Vec<_> = read_files(&dir)
+        .into_iter()
+        .map(|f| (f.path, f.krate, f.module))
+        .collect();
+    found.sort();
+    let want = [
+        ("crates/k/src/a.rs", "torngat_k", "a"),
+        ("crates/k/src/bin/one.rs", "torngat_k/bin/one", "crate"),
+        (
+            "crates/k/src/bin/one/helper.rs",
+            "torngat_k/bin/one",
+            "helper",
+        ),
+        (
+            "crates/k/src/bin/two/inner.rs",
+            "torngat_k/bin/two",
+            "inner",
+        ),
+        ("crates/k/src/bin/two/main.rs", "torngat_k/bin/two", "crate"),
+        ("crates/k/src/lib.rs", "torngat_k", "crate"),
+    ]
+    .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()));
+    assert_eq!(found, want);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

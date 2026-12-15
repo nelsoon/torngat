@@ -1090,11 +1090,19 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
 
 **The lists, today and planned.** `every_store_call_site_has_a_side` gives every function
 outside `crates/store` that calls the store or names a store key a side: the controller
-program, one of its named operations, the serving program or the scheduling program. A new one
-fails until it is given one. `the_key_prefixes_of_each_side_are_pinned` pins the key prefixes
-the serving and the scheduling sides read and write today. Both are scans of the source, not of
-types; the file says what they miss. The lists the seam will enforce are the step 2 spec's; the
-scan shows where today's code differs from them:
+program, one of its named operations, the serving program or the scheduling program. What fails
+until it is given a side: such a function in a new file, or in a file with no path default. The
+API (`crates/apiserver/src/`), the peer transport (`crates/peer/src/`), the daemon
+(`crates/torngatd/src/`) and most controller modules give their files a side by path, so a new
+function there takes that side without failing. `the_key_prefixes_of_each_side_are_pinned` pins
+the key prefixes the serving and the scheduling sides read and write today, so a new key on
+either side fails whichever file it is in. It also fails on a store call of either side that
+touches keys and names none (a key from a parameter, a dump, a `read_prefixes` of a prefix
+given), unless the call is listed with where its keys come from (`KEYLESS`). Both are scans of
+the source, not of types; the file says what they miss. They are a review aid, not a boundary:
+they pin today's differences from the planned lists as passing, so a green run enforces nothing
+of the seam. The lists the seam will enforce are the step 2 spec's; the scan shows where today's
+code differs from them:
 
 | Prefix | Serving, planned | Serving, today | Scheduling, planned | Scheduling, today |
 |---|---|---|---|---|
