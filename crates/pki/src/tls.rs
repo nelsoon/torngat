@@ -23,7 +23,9 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms
 use webpki::aws_lc_rs as alg;
 
 /// The key exchanges every configuration offers, in order of preference: X25519 + ML-KEM-768
-/// first, then X25519, P-256 and P-384 (the groups the ring backend offered, in its order).
+/// first, then X25519, P-256 and P-384 (the groups the ring backend offered, in its order). The
+/// order is the client's; a server chooses by rustls' own rank (since 0.23.49: a hybrid, then
+/// P-384, then X25519 and P-256), not by this order, and by the client's order within a rank.
 pub static KX_GROUPS: &[&dyn SupportedKxGroup] = &[
     kx_group::X25519MLKEM768,
     kx_group::X25519,

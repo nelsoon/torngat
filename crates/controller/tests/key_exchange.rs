@@ -2,7 +2,9 @@
 //! release settle on the hybrid X25519 + ML-KEM-768 (`torngat_pki::tls`), on the control endpoint
 //! (the agent's connector, with its node certificate) and on the join endpoint (the agent's CA
 //! discovery and its join channel); a peer of the previous release (which offered the classical
-//! exchanges only) still connects on both sides, with X25519.
+//! exchanges only) still connects on both sides: a client of the previous release with P-384,
+//! which an endpoint of this release ranks before X25519 (rustls' rank, since 0.23.49), a client of
+//! this release with X25519, which an endpoint of the previous release chose.
 //!
 //! The servers are the controller's own TLS (`tls::server_config` behind `tls::incoming`), which
 //! the API's listeners share (`tls::api_incoming`; the CLI's side is in `crates/cli/tests`).
@@ -12,10 +14,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::NamedGroup;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{HandshakeKind, NamedGroup};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use torngat_api::Name;
@@ -36,6 +38,18 @@ fn previous_release() -> Arc<CryptoProvider> {
     let mut p = (*torngat_pki::tls::provider()).clone();
     p.kx_groups
         .retain(|g| g.name() != NamedGroup::X25519MLKEM768);
+    Arc::new(p)
+}
+
+/// A controller of the previous release, in the group it chose. Its rustls (0.23.48 and before)
+/// took the first group of the client's list that it had: X25519, for a client of either release.
+/// rustls 0.23.49 ranks the groups itself (P-384 before X25519, whatever either side's order), so
+/// [`previous_release`] as a server would choose P-384, which the previous release never did.
+/// Limited to X25519, the stand-in chooses as the previous release did, for a client that offers
+/// X25519 (every use here); not for a client without it.
+fn previous_release_server() -> Arc<CryptoProvider> {
+    let mut p = (*previous_release()).clone();
+    p.kx_groups.retain(|g| g.name() == NamedGroup::X25519);
     Arc::new(p)
 }
 
@@ -95,14 +109,14 @@ async fn endpoint(ca: &Ca, client_ca: bool) -> (String, mpsc::UnboundedReceiver<
     serve(controller_tls(ca, client_ca)).await
 }
 
-/// A controller endpoint of the previous release: as `tls::server_config` was, with its key
-/// exchanges.
+/// A controller endpoint of the previous release: as `tls::server_config` was, choosing the key
+/// exchange as it did ([`previous_release_server`]).
 async fn previous_endpoint(
     ca: &Ca,
     client_ca: bool,
 ) -> (String, mpsc::UnboundedReceiver<NamedGroup>) {
     let issued = ca.issue_controller().unwrap();
-    let b = rustls::ServerConfig::builder_with_provider(previous_release())
+    let b = rustls::ServerConfig::builder_with_provider(previous_release_server())
         .with_safe_default_protocol_versions()
         .unwrap();
     let b = if client_ca {
@@ -196,10 +210,14 @@ async fn the_agent_and_the_join_endpoint_negotiate_the_hybrid_exchange() {
     assert_eq!(next(&mut groups).await, NamedGroup::X25519MLKEM768);
 }
 
-/// A node of the previous release dials the control endpoint of this one, and a node of this
-/// release dials a controller of the previous one: both connect, with X25519.
+/// A node of the previous release dials the control endpoint of this one: it connects with P-384,
+/// after one more round trip on its first connection (it sent an X25519 share only; it then
+/// remembers P-384 in its session store). A node of this release dials a
+/// controller of the previous one: it connects with X25519 (no extra round trip on a first
+/// connection, or on one whose last server chose a classical group).
 #[tokio::test]
-async fn the_control_endpoint_and_a_peer_of_the_previous_release_connect_with_x25519() {
+async fn the_control_endpoint_and_a_peer_of_the_previous_release_connect_with_a_classical_exchange()
+{
     let ca = Ca::generate().unwrap();
 
     let (addr, mut groups) = endpoint(&ca, true).await;
@@ -216,8 +234,12 @@ async fn the_control_endpoint_and_a_peer_of_the_previous_release_connect_with_x2
         .await
         .unwrap();
     let client = tls.get_ref().1.negotiated_key_exchange_group().unwrap();
-    assert_eq!(client.name(), NamedGroup::X25519);
-    assert_eq!(next(&mut groups).await, NamedGroup::X25519);
+    assert_eq!(client.name(), NamedGroup::secp384r1);
+    assert_eq!(
+        tls.get_ref().1.handshake_kind(),
+        Some(HandshakeKind::FullWithHelloRetryRequest)
+    );
+    assert_eq!(next(&mut groups).await, NamedGroup::secp384r1);
 
     let (addr, mut groups) = previous_endpoint(&ca, true).await;
     agent_dials(&node(&ca, &addr));

@@ -961,14 +961,17 @@ controller, or an older CLI):
 | Both ends | Key exchange |
 |---|---|
 | this version | X25519 + ML-KEM-768 |
-| one end of the previous version | X25519, as before (classical) |
-| one end that speaks only TLS 1.2 | X25519, P-256 or P-384, as before (classical) |
+| a client of the previous version, a server of this version | P-384 (classical) |
+| a client of this version, a server of the previous version | X25519, as before (classical) |
+| one end that speaks only TLS 1.2 | P-384 if the client offers it and the server runs this version; X25519, P-256 or P-384 as before otherwise (classical) |
 | an image server on the Internet | what that server supports: many offer only classical exchanges |
 
 Every mix connects. Only a connection whose two ends run this version gets the post-quantum protection, so update
 every controller, node and copy of the CLI to get it on every connection. The first connection of a running program
 to a peer that it last saw on the previous version, and that has been updated since, takes one more round trip; the
-next ones do not.
+next ones do not. The same holds for a program of the previous version that connects to a peer of this version: its
+first connection takes one more round trip (with the CLI of the previous version, every command:
+each starts afresh).
 
 TLS 1.2: `torngatd` (the controller's endpoints, the API, the node's connections and image downloads) accepts TLS 1.2
 and 1.3, as before; the `torngat` CLI speaks TLS 1.3 only, as before. The post-quantum exchange exists in TLS 1.3
