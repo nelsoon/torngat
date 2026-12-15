@@ -598,10 +598,19 @@ memory (the node with the most free memory that takes instances, is live and has
 equals the last in key order), counts it on that node at once, and writes it without waiting for
 the answer, up to 64 placements in flight on a controller; the store groups writes made together
 into one disk sync. A round reads the instances only once every placement written before it was
-answered, also those of a round stopped in the middle, so it never counts as free the room of a
-placement that lands later. Each placement is one store transaction on the node's record and the instance as
-the round read them (#181), so a refused one gives its room back and is decided again in a later
-round. Instances with disks still go one at a time, their volumes attached first. A new instance
+answered, also those of a round stopped in the middle, so that it counts the room they took.
+Each placement is one store transaction on the node's record and the instance as the round read
+them (#181), so a refused one gives its room back and is decided again in a later round.
+Instances with disks still go one at a time, their volumes attached first.
+
+Limit: a placement whose write ended with an unknown outcome (the store did not commit it within
+its write timeout, `Unavailable`, or it closed or failed) counts as answered and can still commit
+after the next round read the instances; that round counts its room as free, and a node can get
+more than its memory or its count. Up to 64 writes can be in that state (one before #157). #157
+PR B closes it: the room stays assumed until the scheduler's view has applied the write's
+revision, and the view is rebuilt after a barrier write.
+
+A new instance
 without disks costs four store writes: the API's create (the instance and its operation in one
 transaction), its placement, its node's report, and the operation done with the instance's link
 cleared (one transaction).

@@ -41,11 +41,15 @@ pub(crate) fn target(inst: &Instance) -> String {
     )
 }
 
+/// Tries of [`finish`] and [`complete`] while other writers keep changing the operation; the next
+/// pass tries again.
+const TRIES: usize = 8;
+
 /// Writes the operation as done (creating it if missing). Idempotent. Whether it is done now:
 /// `false` if other writers kept it from being written (the next pass tries again).
 pub(crate) async fn finish(ctl: &Controller, op: Operation) -> Result<bool, ScheduleError> {
     let key = keys::operation(op.id)?;
-    for _ in 0..8 {
+    for _ in 0..TRIES {
         let cur = ctl.store.get(&key).await?;
         let pre = match &cur {
             Some(v) => {
@@ -125,7 +129,7 @@ async fn complete(
 ) -> Result<bool, ScheduleError> {
     let op_key = keys::operation(op.id)?;
     let (inst, op) = (serde_json::to_vec(inst)?, serde_json::to_vec(op)?);
-    for _ in 0..8 {
+    for _ in 0..TRIES {
         let (read, done) = match ctl.store.get(&op_key).await? {
             Some(v) => (
                 Condition::Revision {
@@ -174,6 +178,7 @@ async fn complete(
     }
     Ok(false)
 }
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

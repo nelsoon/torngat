@@ -250,7 +250,10 @@ async fn replay(st: &AppState, k: &Key, target: &str) -> Result<Operation, ApiEr
         Err(ApiError::NotFound(_)) => {
             // The first attempt claimed the id but has not (or never will) finish. If the
             // resource exists, complete the bookkeeping; otherwise the first attempt is still in
-            // flight or failed with an unknown outcome: ask the client to retry.
+            // flight or failed with an unknown outcome: ask the client to retry. Since #157 the
+            // instance and its operation are written together, so a resource without its
+            // operation is one created before that (its operation written in a second write), or
+            // one this request did not create (another create of the same name).
             let exists = target_exists(st, target).await?;
             if !exists {
                 return Err(ApiError::Unavailable);
