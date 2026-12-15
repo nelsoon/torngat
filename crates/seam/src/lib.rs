@@ -467,9 +467,9 @@ impl Changes {
         self.0.borrow_watched().running_state.is_err()
     }
 
-    /// Waits for the next change; an error once none can come.
-    pub async fn changed(&mut self) -> Result<(), ()> {
-        self.0.changed().await.map_err(drop)
+    /// Waits for the next change: `false` once none can come.
+    pub async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
     }
 }
 
@@ -515,21 +515,16 @@ impl View {
 
     /// Waits until this replica has applied every entry up to `index`, at most until `deadline`
     /// (Raft's own wait, as the node index waited before S2-2: it reads nothing after it, so it is
-    /// not the client's wait before a local read, whose callers the store's tests pin). An error at
+    /// not the client's wait before a local read, whose callers the store's tests pin): `false` at
     /// the deadline or once Raft stops.
-    pub async fn applied_up_to(
-        &self,
-        index: u64,
-        deadline: tokio::time::Instant,
-    ) -> Result<(), ()> {
+    pub async fn applied_up_to(&self, index: u64, deadline: tokio::time::Instant) -> bool {
         let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
         self.store
             .raft()
             .wait(Some(wait))
             .applied_index_at_least(Some(index), "the identities' read is queued for the watch")
             .await
-            .map(drop)
-            .map_err(drop)
+            .is_ok()
     }
 }
 

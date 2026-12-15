@@ -1886,7 +1886,7 @@ async fn name_leader(shared: Arc<Shared>, bound: Duration, over: watch::Sender<b
             break;
         }
         tokio::select! {
-            changed = metrics.changed() => if changed.is_err() {
+            changed = metrics.changed() => if !changed {
                 break;
             },
             () = tokio::time::sleep(NAMING_POLL) => {}
@@ -2482,11 +2482,7 @@ async fn read_identities(
     };
     // The identities' read is queued for the watch once this replica applied it.
     let view = shared.seam.view();
-    if feed
-        .during(view.applied_up_to(upto, deadline))
-        .await
-        .is_err()
-    {
+    if !feed.during(view.applied_up_to(upto, deadline)).await {
         return Err(None);
     }
     match drain_upto(feed, layout, applied, shared, upto) {
