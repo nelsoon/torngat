@@ -138,19 +138,20 @@ that does not lead answers it with an error.
    `compute` through the API once it registers; without them the nodes have no role, a warning says so,
    and nothing is placed on them), as `torngat_agent::session` does: connect (TLS sessions resumed
    across reconnects), `Register` with an inventory of `--memory-mib` (640 GiB by default: ten
-   instances of 64 GiB fit, and none fit a real controller node), a heartbeat every 2 s (with its
-   stream's number and digest), the `Sync` stream (with the inventory of what it holds, kept
+   instances of 64 GiB fit, and none fit a real controller node), a heartbeat every 2 s from a random point of
+   its period (with its stream's number and digest), the `Sync` stream (with the inventory of what it holds, kept
    across its sessions as the agent keeps it) and the `Requests` stream, `ReportInstance` once per instance, generation and
-   session, and the agent's backoff between sessions (200 ms doubling to 10 s, no jitter, reset
-   after a session of 30 s). Nodes start evenly over `--ramp-secs`.
+   session, and the agent's own backoff before every connection attempt, the first included (the
+   same code and policy: a random wait under a cap of 1 s that doubles to 20 s, back to 1 s only
+   after a session that got its set and lasted 2 minutes). Nodes start evenly over `--ramp-secs`.
 3. `torngat-loadtest api --api HOST:8443 --ca-file ca.pem --key-file admin.pem --project
    load/p1 create --prefix i- --count 25000` creates instances (64 GiB, one vCPU) through the
    API, 32 at once; `api ... touch --count 1000` gives 1,000 of them a new generation (vCPUs 1 and
    2 in turn).
 
 Signals to `run` mark what happens: `SIGUSR2` ends a phase (the next one is named by the content
-of `--phase-file`), `SIGUSR1` makes every node end its session and reconnect at once,
-`SIGINT`/`SIGTERM` end the run. Once a phase has ended, every node's latest set is compared with
+of `--phase-file`), `SIGUSR1` makes every node end its session and reconnect at once, `SIGHUP`
+kills the controller (below), `SIGINT`/`SIGTERM` end the run. Once a phase has ended, every node's latest set is compared with
 the API's list of instances (in a task of its own, so that signals are still handled; for up to
 `--settle-secs`, 60 by default, and until the scheduler has placed every instance), then the phase
 is printed and appended to `--out` as a JSON line; `torngat-loadtest merge a.jsonl b.jsonl` adds up the reports of
@@ -186,8 +187,33 @@ checked but never acted on; every request the controller sends is answered as fa
 inventory is synthetic. Their traffic therefore understates the controller's write load from
 those reports, and results should be read as a lower bound on it.
 
-`run --tcp-nodelay` is an experiment: the nodes dial with the same TLS but set `TCP_NODELAY` on
-their side, which the agent's connector does not.
+The option `run --tcp-nodelay`, an experiment from when the agent's connector left Nagle's
+algorithm on, is gone: the agent's connector, which the fake nodes use, sets `TCP_NODELAY` itself.
+
+A dense run: every node holds 100 instances, to see the controller's load per node as it is for
+a node that reboots with many. Register the nodes with `--memory-mib 102400` on `run` (100 GiB)
+and create instances of 1 GiB with `api ... create --memory-mib 1024 --count 100000` for 1,000
+nodes (the scheduler fills nodes evenly, so each ends with 100). The report's instances per
+node (below) says how close to 100 each node got.
+
+Instances per node: at the end of the run (after the last phase) `run` prints one line, `instances
+per node (N nodes): min, median, max, skew`, from the latest set each node got: the fewest, the
+median (the lower of two middle values) and the most instances any node holds, and the skew, the
+most over the median (1.00 when the nodes hold as many; `-` when the median is 0).
+
+Killing the controller: `run --controller-pid PID` names the controller process, which must run
+on the same machine as the load tool (by exact process id, never by name; the id cannot be
+below 2). Each `SIGHUP` to `run` then sends `SIGKILL` to that process and records
+`controller.killed`; the controller's own supervisor (`torngatd run --controller-child` starts
+its controller program again) restarts it. The time from the kill until every node has received a
+set again is recorded as `controller.recovery`; if some nodes have none after `--recover-secs`
+(120 by default) the phase fails (`controller.not_recovered_nodes` counts them). A `SIGHUP`
+without `--controller-pid`, or a kill that fails, is a failure too. To kill it during a burst,
+start `api ... create` and send `SIGHUP` while it runs, then `SIGUSR2` once it ended: the phase's
+settle check (above) then waits until every instance has a node, and its `check.settled` time is
+the time to all placed; the checks of the phase (no instance twice, none left out) apply as
+always. The id changes at every restart of the controller: send the next `SIGHUP` to a `run`
+started with the new id.
 
 The controller's side is read from its debug log
 (`RUST_LOG=...,torngat_controller::node_index=debug,torngat_store::sm=debug`): `node index

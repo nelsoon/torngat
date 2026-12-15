@@ -12,6 +12,7 @@
 //!   agent would have stopped it).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use time::OffsetDateTime;
 use torngat_api::compute::Instance;
@@ -33,6 +34,54 @@ pub struct NodeView {
     reported: BTreeSet<(Uuid, &'static str)>,
     /// It has received a set since it started.
     pub has_set: bool,
+    /// How many sets it has received.
+    pub sets: u64,
+}
+
+/// How many instances the nodes hold: the fewest, the median (the lower of two middle values),
+/// the most, and the skew, the most over the median (1 when they hold as many; `None` when the
+/// median is 0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spread {
+    pub nodes: usize,
+    pub min: usize,
+    pub median: usize,
+    pub max: usize,
+    pub skew: Option<f64>,
+}
+
+impl Spread {
+    /// Of the instance counts of the nodes; `None` for no node.
+    pub fn of(mut counts: Vec<usize>) -> Option<Self> {
+        counts.sort_unstable();
+        let (&min, &max) = (counts.first()?, counts.last()?);
+        let median = counts[(counts.len() - 1) / 2];
+        Some(Self {
+            nodes: counts.len(),
+            min,
+            median,
+            max,
+            skew: (median > 0).then(|| max as f64 / median as f64),
+        })
+    }
+
+    pub fn text(&self) -> String {
+        let skew = self.skew.map_or("-".to_owned(), |s| format!("{s:.2}"));
+        format!(
+            "instances per node ({} nodes): min {}, median {}, max {}, skew {skew} (max over median)",
+            self.nodes, self.min, self.median, self.max
+        )
+    }
+}
+
+/// How many of the nodes whose view had `before` sets have not received one since (`before` is
+/// in the order of `views`): a node that has not is not back from a controller that was killed.
+pub fn without_new_set(views: &[(String, Arc<Mutex<NodeView>>)], before: &[u64]) -> usize {
+    views
+        .iter()
+        .zip(before)
+        .filter(|((_, v), b)| v.lock().unwrap_or_else(PoisonError::into_inner).sets <= **b)
+        .count()
 }
 
 /// An instance that reached the node for the first time (or at a newer generation): how long
@@ -98,6 +147,7 @@ impl NodeView {
         }
         self.current = next;
         self.has_set = true;
+        self.sets += 1;
         (delivered, failures)
     }
 
@@ -294,6 +344,51 @@ mod tests {
         let mut f = vec![];
         assert!(v.compare("n1", &api(&[]), &mut f).is_ok());
         assert!(f.is_empty());
+    }
+
+    #[test]
+    fn instances_per_node_are_counted_with_their_skew() {
+        let s = Spread::of(vec![10, 100, 10, 40, 10]).unwrap();
+        assert_eq!(
+            s,
+            Spread {
+                nodes: 5,
+                min: 10,
+                median: 10,
+                max: 100,
+                skew: Some(10.0)
+            }
+        );
+        assert!(s.text().contains("min 10, median 10, max 100, skew 10.00"));
+        // An even number of nodes: the lower middle value.
+        let s = Spread::of(vec![2, 4, 6, 8]).unwrap();
+        assert_eq!((s.min, s.median, s.max, s.skew), (2, 4, 8, Some(2.0)));
+        // An even spread has a skew of 1; a median of 0 has none; no node has no spread.
+        assert_eq!(Spread::of(vec![7, 7, 7]).unwrap().skew, Some(1.0));
+        let s = Spread::of(vec![0, 0, 5]).unwrap();
+        assert_eq!((s.median, s.skew), (0, None));
+        assert!(s.text().contains("skew -"));
+        assert!(Spread::of(vec![]).is_none());
+    }
+
+    #[test]
+    fn a_node_is_back_when_it_got_a_set_since() {
+        let t = OffsetDateTime::now_utc();
+        let views: Vec<(String, Arc<Mutex<NodeView>>)> = ["n1", "n2"]
+            .map(|n| (n.to_owned(), Default::default()))
+            .into();
+        let take = |i: usize| {
+            views[i].1.lock().unwrap().take(&views[i].0, &[], t, t);
+        };
+        take(0);
+        take(1);
+        take(1);
+        let before = [1, 2];
+        assert_eq!(without_new_set(&views, &before), 2);
+        take(1);
+        assert_eq!(without_new_set(&views, &before), 1);
+        take(0);
+        assert_eq!(without_new_set(&views, &before), 0);
     }
 
     #[test]

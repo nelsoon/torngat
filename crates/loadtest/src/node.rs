@@ -1,11 +1,13 @@
 //! One fake node: what a real agent does over its connection (`torngat_agent::session`), with
 //! nothing behind it. It connects with its own key and certificate (TLS sessions resumed across
 //! reconnects, as the agent does), registers, sends a heartbeat every
-//! [`torngat_agent::HEARTBEAT_EVERY`] (with its stream's numbering and digest), opens the
+//! [`torngat_agent::HEARTBEAT_EVERY`] from a random phase (with its stream's numbering and
+//! digest), opens the
 //! `Sync` and request streams (listing what it holds, [`torngat_agent::Synced`], kept across its
 //! sessions as the agent keeps it), reports each instance it is wanted to hold as running (or
-//! stopped) once per generation and session, and reconnects after the agent's backoff when its
-//! session ends. What it holds is checked after each comparison and each later change
+//! stopped) once per generation and session, and waits before every connection attempt, the first
+//! included, as the agent does: the agent's own [`Backoff`] under its policy, reset by a session
+//! that got its set and lasted. What it holds is checked after each comparison and each later change
 //! ([`crate::check`]), and every call timed.
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,6 +17,7 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use tonic::transport::Channel;
 use torngat_agent::Synced;
+use torngat_agent::backoff::{Backoff, Policy, phase as phase_of, spread_seed};
 use torngat_api::compute::{Instance, PowerState};
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::control_client::ControlClient;
@@ -22,11 +25,6 @@ use torngat_proto::v1::{Failed, InstanceReport, NodeAnswer, RegisterRequest, nod
 
 use crate::check::NodeView;
 use crate::stats::Stats;
-
-/// The agent's backoff between sessions (`torngat_agent::run_with`).
-const BACKOFF_MIN: Duration = Duration::from_millis(200);
-const BACKOFF_MAX: Duration = Duration::from_secs(10);
-const HEALTHY: Duration = Duration::from_secs(30);
 
 /// How the node chosen to flap changes its reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -56,7 +54,9 @@ pub struct Shared {
 
 pub struct FakeNode {
     pub name: String,
-    pub connector: crate::dial::Dial,
+    pub connector: torngat_agent::Connector,
+    /// How long it waits before each connection attempt.
+    pub policy: Policy,
     /// What it registers with.
     pub status: serde_json::Value,
     pub view: Arc<Mutex<NodeView>>,
@@ -70,6 +70,12 @@ impl std::fmt::Debug for FakeNode {
             .field("name", &self.name)
             .finish_non_exhaustive()
     }
+}
+
+/// The wait before the next connection attempt: the agent's own, from `waits`, given how long
+/// the last session lasted after its first set.
+fn next_wait(waits: &mut Backoff, held: Option<Duration>, random: u64) -> Duration {
+    waits.next(held, random)
 }
 
 /// Why a session ended: counted as `session.end.<this>`.
@@ -152,25 +158,32 @@ async fn timed<T>(
 impl FakeNode {
     /// Runs sessions forever.
     pub async fn run(mut self) {
-        let mut backoff = BACKOFF_MIN;
+        let mut waits = Backoff::new(self.policy);
         let mut down_since: Option<Instant> = None;
         let mut synced = Synced::new();
+        // How long the last session lasted after its first set.
+        let mut held = None;
         loop {
-            let started = Instant::now();
-            let end = self.session(&mut down_since, &mut synced).await;
+            tokio::time::sleep(next_wait(&mut waits, held, spread_seed())).await;
+            let mut first_set = None;
+            let end = self
+                .session(&mut down_since, &mut synced, &mut first_set)
+                .await;
+            held = first_set.map(|t: Instant| t.elapsed());
             self.shared
                 .stats
                 .count(&format!("session.end.{}", end.label()));
             down_since.get_or_insert_with(Instant::now);
-            if started.elapsed() > HEALTHY {
-                backoff = BACKOFF_MIN;
-            }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(BACKOFF_MAX);
         }
     }
 
-    async fn session(&mut self, down_since: &mut Option<Instant>, synced: &mut Synced) -> End {
+    /// One session; `first_set` is set to the time its first set arrived.
+    async fn session(
+        &mut self,
+        down_since: &mut Option<Instant>,
+        synced: &mut Synced,
+        first_set: &mut Option<Instant>,
+    ) -> End {
         let stats = self.shared.stats.clone();
         self.shared.reconnect.borrow_and_update();
         let started = Instant::now();
@@ -181,7 +194,7 @@ impl FakeNode {
                 c
             }
             Err(e) => {
-                stats.count(&format!("connect.err.{}", connect_error(&e)));
+                stats.count(&format!("connect.err.{}", connect_error(&e.to_string())));
                 return End::Connect;
             }
         };
@@ -199,6 +212,7 @@ impl FakeNode {
         let hb_stats = stats.clone();
         let beat = synced.heartbeats();
         let _heartbeat = Aborting(tokio::spawn(async move {
+            tokio::time::sleep(phase_of(torngat_agent::HEARTBEAT_EVERY, spread_seed())).await;
             loop {
                 let _ = timed(&hb_stats, "heartbeat", hb.heartbeat(beat())).await;
                 tokio::time::sleep(torngat_agent::HEARTBEAT_EVERY).await;
@@ -247,6 +261,7 @@ impl FakeNode {
                     let Some(lists) = synced.lists() else { continue };
                     if first {
                         first = false;
+                        *first_set = Some(Instant::now());
                         stats.time("sync.first_compared", opened.elapsed());
                         stats.time("session.first_set", started.elapsed());
                         stats.tick("first_set");
@@ -479,6 +494,25 @@ pub fn status(memory_mib: u64, cert_not_after: Option<OffsetDateTime>) -> serde_
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The waits are the agent's: under a cap of 1 s doubling to 20 s, and back to 1 s only after a
+    /// session that got its set and lasted two minutes.
+    #[test]
+    fn the_waits_are_the_agents() {
+        let mut waits = Backoff::new(Policy::AGENT);
+        let longest = |w: &mut Backoff, held| next_wait(w, held, u64::MAX);
+        let grown: Vec<u64> = (0..6)
+            .map(|_| longest(&mut waits, None).as_secs_f64().ceil() as u64)
+            .collect();
+        assert_eq!(grown, [1, 2, 4, 8, 16, 20]);
+        // A session that lasted less than the policy's healthy time does not reset it.
+        assert!(longest(&mut waits, Some(Duration::from_secs(119))) > Duration::from_secs(19));
+        assert!(longest(&mut waits, Some(Duration::from_secs(120))) < Duration::from_secs(1));
+        // The first wait is a draw, not zero: nodes started together do not arrive together.
+        let mut fresh = Backoff::new(Policy::AGENT);
+        assert!(next_wait(&mut fresh, None, u64::MAX / 2) > Duration::from_millis(400));
+        assert_eq!(next_wait(&mut fresh, None, 0), Duration::ZERO);
+    }
 
     #[test]
     fn the_registered_status_is_a_valid_node_status() {

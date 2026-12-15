@@ -7,7 +7,8 @@
 //!   key each), and keeps their keys and certificates in a directory.
 //! - `run`: plays those nodes ([`node`]) and checks every set they get ([`check`]). Signals mark
 //!   what happens: `SIGUSR2` ends a phase (checked against the API, then reported), `SIGUSR1`
-//!   makes every node reconnect at once, `SIGINT` or `SIGTERM` ends the run.
+//!   makes every node reconnect at once, `SIGHUP` kills the controller (`--controller-pid`) and
+//!   times how long until every node has a set again, `SIGINT` or `SIGTERM` ends the run.
 //! - `api`: creates or changes instances through the API, timing each call.
 //! - `merge`: adds up the reports of several `run`s (one per load generator).
 
@@ -15,7 +16,6 @@
 
 mod api;
 mod check;
-mod dial;
 mod node;
 mod stats;
 
@@ -28,7 +28,7 @@ use http::Method;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api::{Api, project_path};
-use crate::check::NodeView;
+use crate::check::{NodeView, Spread, without_new_set};
 use crate::node::{FakeNode, Flap, FlapKind, Shared};
 use crate::stats::{Phase, Stats};
 
@@ -178,9 +178,13 @@ struct RunArgs {
     flap_kind: FlapKind,
     #[arg(long, default_value_t = 1)]
     flap_concurrency: usize,
-    /// Experiment: set TCP_NODELAY on the nodes' side (the agent does not).
-    #[arg(long)]
-    tcp_nodelay: bool,
+    /// The process id of the controller to kill (`SIGKILL`) at each `SIGHUP`: this exact process,
+    /// never one found by name. It must run on this machine.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(2..))]
+    controller_pid: Option<u32>,
+    /// How long after the kill every node may take to get a set again, or the run fails.
+    #[arg(long, default_value_t = 120)]
+    recover_secs: u64,
 }
 
 fn main() -> std::process::ExitCode {
@@ -378,7 +382,7 @@ async fn run(args: RunArgs) -> Res<()> {
             controller_name: torngat_pki::CONTROLLER_NAME.into(),
             ca_pem: ca_pem.clone(),
             cert_pem: cert_pem.clone(),
-            key: torngat_agent::NodeKey::File(key.clone()),
+            key: torngat_agent::NodeKey::File(key),
             cert_path: None,
             reconnect: torngat_agent::backoff::Policy::AGENT,
             member: None,
@@ -388,7 +392,8 @@ async fn run(args: RunArgs) -> Res<()> {
         views.push((name.clone(), view.clone()));
         fleet.push(FakeNode {
             name,
-            connector: dial::Dial::new(&cfg, &key, args.tcp_nodelay)?,
+            connector: torngat_agent::Connector::new(&cfg)?,
+            policy: cfg.reconnect,
             status: node::status(args.memory_mib, not_after(&cert_pem)),
             view,
             shared: shared.clone(),
@@ -444,6 +449,7 @@ async fn run(args: RunArgs) -> Res<()> {
 
     let mut usr1 = signal(SignalKind::user_defined1())?;
     let mut usr2 = signal(SignalKind::user_defined2())?;
+    let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     // Each phase is checked against the API once it has ended, in a task of its own, so that
@@ -474,6 +480,17 @@ async fn run(args: RunArgs) -> Res<()> {
                 stats.count("signal.reconnect_all");
                 reconnect_tx.send_modify(|g| *g += 1);
             }
+            _ = hup.recv() => match args.controller_pid {
+                Some(pid) => {
+                    tokio::spawn(kill_controller(
+                        pid,
+                        views.clone(),
+                        stats.clone(),
+                        Duration::from_secs(args.recover_secs),
+                    ));
+                }
+                None => stats.fail("SIGHUP: no --controller-pid to kill".into()),
+            },
             _ = usr2.recv() => {
                 let next = std::fs::read_to_string(&args.phase_file).unwrap_or_default();
                 end_phase(next.trim(), &mut checks);
@@ -487,8 +504,64 @@ async fn run(args: RunArgs) -> Res<()> {
     while let Some(n) = checks.join_next().await {
         failed += n?;
     }
+    // What each node holds at the end.
+    let held = views
+        .iter()
+        .map(|(_, v)| {
+            v.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .current
+                .len()
+        })
+        .collect();
+    if let Some(spread) = Spread::of(held) {
+        println!("{}", spread.text());
+    }
     // Nodes ran on through the last wait: what they recorded since is a phase of its own.
     finish(failed, stats.rotate("after the last phase"), &args.out)
+}
+
+/// Kills the controller process `pid` (`SIGKILL`, by that id alone), then records how long until
+/// every node has received a set again (`controller.recovery`), or a failure if some have not
+/// after `within`. The controller's own restart (`torngatd run --controller-child` starts its
+/// program again) is the system under test, not this tool's work.
+async fn kill_controller(
+    pid: u32,
+    views: Vec<(String, Arc<Mutex<NodeView>>)>,
+    stats: Arc<Stats>,
+    within: Duration,
+) {
+    let killed = tokio::process::Command::new("kill")
+        .args(["-KILL", "--", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .status()
+        .await;
+    if !killed.as_ref().is_ok_and(|s| s.success()) {
+        stats.fail(format!("controller {pid} not killed: {killed:?}"));
+        return;
+    }
+    let at = Instant::now();
+    stats.count("controller.killed");
+    // The process is gone: a set a node gets from here on comes from its restart.
+    let before: Vec<u64> = views
+        .iter()
+        .map(|(_, v)| v.lock().unwrap_or_else(PoisonError::into_inner).sets)
+        .collect();
+    loop {
+        let waiting = without_new_set(&views, &before);
+        if waiting == 0 {
+            stats.time("controller.recovery", at.elapsed());
+            return;
+        }
+        if at.elapsed() > within {
+            stats.add("controller.not_recovered_nodes", waiting as u64);
+            stats.fail(format!(
+                "{waiting} nodes have no set {within:?} after the controller was killed"
+            ));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// Reports a phase; false if the report could not be written (the run then fails).
@@ -745,6 +818,48 @@ mod tests {
         let rest = stats.rotate("");
         assert!(finish(0, rest, out).is_err());
         assert!(!reported(&Phase::default(), out));
+    }
+
+    /// Kills the process it is given by its id (a `sleep` of the test's own), and is satisfied
+    /// once every node got a set after that, or fails when one did not.
+    #[tokio::test]
+    async fn the_controller_is_killed_by_its_id_and_its_recovery_timed() {
+        use std::os::unix::process::ExitStatusExt;
+        for (back, ok) in [(true, true), (false, false)] {
+            let mut child = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let view = Arc::new(Mutex::new(NodeView::default()));
+            let views = vec![("n1".to_owned(), view.clone())];
+            let stats = Arc::new(Stats::default());
+            stats.rotate("kill");
+            let t = time::OffsetDateTime::now_utc();
+            let restarted = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if back {
+                    view.lock().unwrap().take("n1", &[], t, t);
+                }
+            });
+            kill_controller(child.id(), views, stats.clone(), Duration::from_secs(3)).await;
+            restarted.await.unwrap();
+            assert_eq!(child.wait().unwrap().signal(), Some(9));
+            let p = stats.rotate("");
+            assert_eq!(p.counts["controller.killed"], 1);
+            assert_eq!(p.hists.contains_key("controller.recovery"), ok, "{p:?}");
+            assert_eq!(p.failures.len(), usize::from(!ok), "{:?}", p.failures);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_controller_that_cannot_be_killed_is_a_failure() {
+        let stats = Arc::new(Stats::default());
+        stats.rotate("kill");
+        // A process id no process has (above the largest the kernel gives).
+        kill_controller(u32::MAX - 1, vec![], stats.clone(), Duration::from_secs(1)).await;
+        let p = stats.rotate("");
+        assert!(!p.counts.contains_key("controller.killed"));
+        assert_eq!(p.failures.len(), 1);
     }
 
     #[test]
