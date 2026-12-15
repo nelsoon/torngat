@@ -487,7 +487,9 @@ async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
     // The member asks (its node's `Requests` stream open, as it is just after its registration);
     // the leader proves the node's boot now. The node key alone (the key the node's agent holds)
     // takes nothing.
-    while e.links.stream_of(&n("c2")).is_none() {
+    // The link of the node's id (#181).
+    let c2 = e.identity("c2").await.node_uid.unwrap();
+    while e.links.stream_of(c2).is_none() {
         assert!(std::time::Instant::now() < deadline, "no Requests stream");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }

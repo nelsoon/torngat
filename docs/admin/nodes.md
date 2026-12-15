@@ -62,6 +62,13 @@ curl -sS --cert ~/.config/torngat/admin.pem \
 
 The answer's `token` is what the node needs: write it to a file only root can read, and delete it after joining.
 
+A token with `node` is refused while a node of that name exists, joined or only enrolled (`the node n2 exists: a
+token for its name is made once it is removed`), and nothing is made. To replace a machine and keep its name,
+[remove the node](#remove-a-node) first, then make the token for the new machine. Removing a node also deletes the
+tokens made for its name that were not used, so a token made for one machine never lets in another one under that
+name. A token without `node` is not concerned, and neither is a name you only
+[registered in advance](#register-a-node-in-advance).
+
 | Operation | Request |
 |---|---|
 | List nodes | `GET /v1/platform/nodes` |
@@ -1358,13 +1365,15 @@ DELETE /v1/platform/nodes/<name>
   delete them first; the message says what is left. Only what is on this node counts, by its id: a pool, a host
   network or an instance left by an earlier node of the same name does not hold the removal back.
 - Then it is decommissioned (nothing more is placed there) and checked again; if something was placed on it in
-  between, it is put back as it was and the removal is refused. Then its identity goes (it can no longer connect to
-  the controller, nor get any volume key, and its name can join again), then its record and its removal record of
-  `compute`, in one write. `?etag=` makes it apply only
+  between, it is put back as it was and the removal is refused. Then the join tokens made for its name and not used
+  are deleted (they stay deleted if the removal is refused after that: make a new one if you still need it). Then its
+  identity goes (it can no longer connect to the controller, nor get any volume key, and its name can join again),
+  then its record and its removal record of `compute`, in one write. `?etag=` makes it apply only
   to the node as you last read it (409 if it changed: its agent reports often, read it again).
 - On the machine itself nothing changes: `torngatd` keeps trying to connect and is refused. Stop it, and wipe the disks
   if the machine leaves (its volumes are encrypted, their keys were only in the cluster). To join it again, remove
-  the file `node.json` and the directory `identity/` from `/var/lib/torngat` and use a new token.
+  the file `node.json` and the directory `identity/` from `/var/lib/torngat` and use a new token, made after the
+  removal.
 - Restoring a backup made before the removal brings its identity back: remove it again.
 - A node joined again under the same name gets a new id (`metadata.uid`): it is a new node. Nothing of the removed
   node passes to it; make its pools and host networks again ([Changes](changes.md#a-node-is-known-by-its-id-not-only-its-name-breaking)).

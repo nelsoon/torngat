@@ -48,7 +48,13 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
 
 - Desired state and durable status go through Raft (3 or 5 voters; 1 on a single node). Liveness
   and metrics are soft state kept in memory; only a node's reachability, a change of it after
-  a minute, is written (see **Node states: reachability**).
+  a minute, is written (see **Node states: reachability**). The controller's in-memory tables of
+  liveness, the `Requests` links and console sessions, the renewal limits, the fault notes of a
+  node's calls, the sync stream limits and the inventories being read are keyed by the node's id
+  from its authenticated identity, not its name (#181): a node removed and joined again under the
+  name starts with none of it. The node index's per-name state is forgotten when the name's record
+  goes or changes id; the per-pass log notes of refused memberships and removals are by name and
+  only space warnings.
 - Agents connect out to the controller that leads and keep one connection (with HTTP/2 keepalive:
   a ping every 5 s, 5 s for its answer), and a second one to the voter that serves their `Sync`
   stream while the setting below is `voters`. Each keeps the list of controllers the leader sends it

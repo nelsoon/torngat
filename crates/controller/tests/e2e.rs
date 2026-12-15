@@ -152,12 +152,20 @@ fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Conso
     torngat_apiserver::Consoles::new(
         move |node, uid, bytes| {
             let links = links.clone();
-            async move { links.console_output(&node, uid, bytes).await.map_err(error) }
+            async move {
+                links
+                    .console_output(node.uid, uid, bytes)
+                    .await
+                    .map_err(error)
+            }
         },
         move |node, uid, write| {
             let links = open_links.clone();
             async move {
-                let s = links.open_console(&node, uid, write).await.map_err(error)?;
+                let s = links
+                    .open_console(node.uid, uid, write)
+                    .await
+                    .map_err(error)?;
                 Ok(torngat_apiserver::ConsoleSession {
                     input: s.input,
                     output: s.output,

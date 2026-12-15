@@ -276,8 +276,9 @@ async fn leadership_moves_while_instances_are_placed_and_each_is_placed_once() {
     let mut tasks = Vec::new();
     for id in 1..=3u64 {
         let node = format!("n{id}");
+        let uid = uuid::Uuid::now_v7();
         let n = json!({
-            "metadata": {"name": node, "scope": Scope::Platform, "uid": uuid::Uuid::now_v7(), "generation": 1},
+            "metadata": {"name": node, "scope": Scope::Platform, "uid": uid, "generation": 1},
             "spec": {"roles": ["compute"]},
             "status": {"phase": "active", "compute": {"state": "active"}, "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
         });
@@ -293,7 +294,7 @@ async fn leadership_moves_while_instances_are_placed_and_each_is_placed_once() {
             tokio::spawn(ctl.run_scheduler(Duration::from_millis(50))),
             tokio::spawn(async move {
                 loop {
-                    live.touch(&name(&node));
+                    live.touch_at(uid, std::time::Instant::now());
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }),

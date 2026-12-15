@@ -165,7 +165,7 @@ async fn an_expired_node_comes_back_with_a_renewal_token() {
     ));
     // Expired: it cannot connect.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(e.links.stream_of(&n("n1")), None);
+    assert_eq!(e.links.stream_of(e.uid("n1").await), None);
 
     // An admin makes a token; the node gets a certificate with it.
     let text = make_token(&e, "n1").await;
@@ -192,10 +192,12 @@ async fn an_expired_node_comes_back_with_a_renewal_token() {
     assert_eq!(after.renewal_token, None);
 
     // The running agent takes it from the file, connects and registers what it holds.
+    // Its link, by its id (#181).
     let n1 = n("n1");
+    let uid = e.uid("n1").await;
     let deadline = OffsetDateTime::now_utc() + time::Duration::seconds(30);
     until("never connected", deadline, async || {
-        e.links.stream_of(&n1).is_some()
+        e.links.stream_of(uid).is_some()
     })
     .await;
     until(

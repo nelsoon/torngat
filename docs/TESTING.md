@@ -131,7 +131,10 @@ that does not lead answers it with an error.
    --join HOST:7444 --prefix ld --count 2500 --dir nodes` joins the nodes `ld-00000` to
    `ld-02499` for real: a join token for each through the API, a new P-256 file key, the join
    protocol (16 at once, the join endpoint's limit). Keys and certificates stay in `nodes/`
-   (0600); nodes already there are skipped, so it can be run again.
+   (0600); nodes already there are skipped, so it can be run again. A name the controller
+   already has as a node (joined from another `--dir`, or one whose files were lost) gets no
+   token: the API refuses a token for a node name in use until that node is removed, so use a
+   fresh `--prefix` or remove those nodes first.
 2. `torngat-loadtest run --prefix ld --count 2500 --dir nodes --control HOST:7443 --api HOST:8443
    --ca-file ca.pem --key-file admin.pem --project load/p1 --out run.jsonl
    --phase-file phase` plays them (`--api`, `--ca-file` and `--key-file` also give each node the role

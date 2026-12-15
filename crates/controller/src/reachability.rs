@@ -94,7 +94,7 @@ pub async fn reachability_once(
         if node.status.phase != NodePhase::Active {
             continue;
         }
-        let heard = ctl.live.last_heard(&node.metadata.name);
+        let heard = ctl.live.last_heard(node.metadata.uid);
         let stored = node.status.reachability.as_ref();
         let Some(to) = change(stored, heard, led_since, now) else {
             continue;

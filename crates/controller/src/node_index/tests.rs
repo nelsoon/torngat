@@ -1391,6 +1391,17 @@ pub(crate) fn stream(
     cert: Vec<u8>,
     first_sync: Duration,
 ) -> mpsc::Receiver<Result<Holds, tonic::Status>> {
+    stream_as(index, store, caller(node), cert, first_sync)
+}
+
+/// [`stream`] of the authenticated caller `me` (a node of another id than [`node_uid`]'s).
+fn stream_as(
+    index: &NodeIndex,
+    store: &Store,
+    me: crate::identity::Caller,
+    cert: Vec<u8>,
+    first_sync: Duration,
+) -> mpsc::Receiver<Result<Holds, tonic::Status>> {
     let (tx, mut down) = mpsc::channel(crate::sync_service::SEND_QUEUE);
     let mut synced = torngat_agent::Synced::new();
     let pages: Vec<Result<torngat_proto::v1::SyncUp, tonic::Status>> =
@@ -1400,7 +1411,7 @@ pub(crate) fn stream(
             first_sync,
             ..crate::sync_service::SyncCtx::new(index.clone(), store.clone())
         },
-        caller(node),
+        me,
         cert,
         tokio_stream::iter(pages),
         tx,
@@ -1537,6 +1548,113 @@ async fn a_stream_ends_when_its_certificate_expires_while_the_index_is_rebuilt()
     );
     store.shutdown().await.unwrap();
 }
+
+/// #181, a guard (the index does it already; this test is added with PR B and passes before it):
+/// a node's record replaced by one of another id under its name (the node removed and another
+/// joined under that name), or removed, ends the name's open stream at once (within a second of
+/// the write, not by the five-second re-check), and the index then holds no stream for the name.
+/// Replaced: the index ends it with "compare again", or the stream, woken by the change, finds
+/// its identity's id no longer the record's first ("node is not enrolled", PR A); either ends it.
+/// The new node of the name, enrolled, opens a new stream, compared from what it lists; the old
+/// node's certificate opens none. Removed (its identity kept): the index ends it with "compare
+/// again".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_ends_when_its_node_record_changes_uid() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let index = NodeIndex::start(store.clone());
+    assert!(index.sync().await);
+    let n1 = n("n1");
+    let record = keys::node(&n1).unwrap();
+    // How `rx` ended, within a second of `since` (the write that ends it).
+    let ended = async |rx: &mut mpsc::Receiver<Result<Holds, tonic::Status>>,
+                       since: std::time::Instant| {
+        let end = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("ends")
+            .expect("with a status")
+            .unwrap_err();
+        assert!(
+            since.elapsed() < Duration::from_secs(1),
+            "ended at once, not by the re-check: {:?}",
+            since.elapsed()
+        );
+        (end.code(), end.message().to_owned())
+    };
+    let compare_again = (tonic::Code::Aborted, "compare again".to_owned());
+    let not_enrolled = (
+        tonic::Code::PermissionDenied,
+        "node is not enrolled".to_owned(),
+    );
+
+    // Another id under the name.
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        cert.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    rx.recv().await.unwrap().unwrap();
+    assert!(index.stream_of(&n1).is_some());
+    let other = Uuid::now_v7();
+    let since = std::time::Instant::now();
+    store
+        .put(record.clone(), node_record("n1", other), Precondition::None)
+        .await
+        .unwrap();
+    let end = ended(&mut rx, since).await;
+    assert!(end == compare_again || end == not_enrolled, "{end:?}");
+    // Ended by its own check ("node is not enrolled"), the stream leaves its slot only once that
+    // status is sent: within a second.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while index.stream_of(&n1).is_some() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(index.stream_of(&n1), None, "the index forgot the name");
+
+    // The new node of the name enrolls (an identity of its id) and opens a new stream, compared
+    // from what it lists.
+    let issued = ca.issue_node(&n1).unwrap();
+    let identity = issued
+        .identity(torngat_pki::KeyStorage::File, other)
+        .unwrap();
+    store
+        .put(
+            keys::node_identity(&n1).unwrap(),
+            serde_json::to_vec(&identity).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(index.sync().await);
+    let new = crate::identity::Caller {
+        name: n1.clone(),
+        uid: other,
+    };
+    let mut rx = stream_as(
+        &index,
+        &store,
+        new,
+        issued.cert_der.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    rx.recv().await.unwrap().expect("compared");
+    assert!(index.stream_of(&n1).is_some());
+    // The old node's certificate opens none.
+    let mut old = stream(&index, &store, "n1", cert, crate::service::STREAM_SYNC);
+    let refused = old.recv().await.unwrap().unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused:?}");
+
+    // Removed, its identity kept: the index ends the stream.
+    let since = std::time::Instant::now();
+    store.delete(record, Precondition::None).await.unwrap();
+    assert_eq!(ended(&mut rx, since).await, compare_again);
+    assert_eq!(index.stream_of(&n1), None, "the index forgot the name");
+    store.shutdown().await.unwrap();
+}
+
 /// Confirmation timing with short windows, ticks every 100 ms.
 pub(crate) fn quick(confirmed_for: Duration, grace: Duration) -> Timing {
     Timing {
@@ -2879,8 +2997,9 @@ async fn a_joined_node_s_heartbeat_is_refused_until_it_registers() {
     let leader = NodeIndex::start_faulty(store.clone(), faults.clone());
     let (_f, _reads, voter) = follower::follower(&store, Faults::default()).await;
     let n1 = n("n1");
-    let got =
-        |r: Result<As, tonic::Status>| r.map(drop).map_err(|s| (s.code(), s.message().to_owned()));
+    let got = |r: Result<(As, Uuid), tonic::Status>| {
+        r.map(drop).map_err(|s| (s.code(), s.message().to_owned()))
+    };
     for phase in ["joining", "provisioning", "active"] {
         let mut record: Value = serde_json::from_slice(&node_record("n1", node_uid("n1"))).unwrap();
         record["status"]["phase"] = json!(phase);
@@ -2921,7 +3040,7 @@ async fn from_the_store(
     store: &Store,
     node: &Name,
     cert: &[u8],
-) -> Result<As, tonic::Status> {
+) -> Result<(As, Uuid), tonic::Status> {
     faults.not_leader.store(true, SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while index.heartbeat(node, cert).await.is_some() {
