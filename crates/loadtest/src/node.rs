@@ -398,6 +398,7 @@ where
         .await;
         match r {
             Ok(_) => {
+                holdback.taken();
                 reported.insert(i.metadata.uid, now);
             }
             Err(s) if holdback.refused(&s, tokio::time::Instant::now(), spread_seed()) => {
@@ -597,10 +598,8 @@ mod tests {
             sent.push(r.uid.clone());
             let answer = if sent.len() == 1 {
                 let mut s = tonic::Status::resource_exhausted("too many writes");
-                s.metadata_mut().insert(
-                    torngat_proto::leader::RETRY_AFTER,
-                    "3000".parse().unwrap(),
-                );
+                s.metadata_mut()
+                    .insert(torngat_proto::leader::RETRY_AFTER, "3000".parse().unwrap());
                 Err(s)
             } else {
                 Ok(tonic::Response::new(ReportResponse {}))

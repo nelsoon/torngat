@@ -1,8 +1,9 @@
 //! The agent under the controller's write budget (#158, spec 3.6): a report refused with
 //! `RESOURCE_EXHAUSTED` and `torngat-retry-after-ms` (or cut with `CANCELLED`) keeps the session,
 //! is sent again after the hint with the latest state, never holds back a report that gives back,
-//! and never delays a start or a stop. The controller of this release refuses nothing yet: the
-//! refusals come from a service in front of the real one.
+//! and never delays a start or a stop. `RESOURCE_EXHAUSTED` without its hint, and the fifth
+//! `CANCELLED` in a row, still end the session. The controller of this release refuses nothing
+//! yet: the refusals come from a service in front of the real one.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -13,18 +14,22 @@ use std::time::{Duration, Instant};
 
 use common::{Env, change_instance, env_with, mark_deleting, n, node_cfg};
 use serde_json::{Value, json};
+use torngat_agent::storage::FakeCrypt;
 use torngat_agent::{AgentConfig, FakeRuntime, Runtime};
 use torngat_controller::ControlService;
 use torngat_proto::leader::RETRY_AFTER;
 use torngat_proto::v1::control_server::ControlServer;
 
-/// The real control service, whose `ReportInstance` calls are answered with `refusal` while
-/// `left` is above zero (each refusal takes one), and timed.
+/// The writing reports a node sends, which [`Refusing`] may refuse.
+const REPORTS: [&str; 3] = ["/ReportInstance", "/ReportPool", "/ReportVolume"];
+
+/// The real control service, whose reports ([`REPORTS`]) are answered with the rule's status while
+/// its count is above zero (each refusal takes one), and timed.
 #[derive(Clone)]
 struct Refusing {
     inner: ControlServer<ControlService>,
     rule: Arc<Mutex<(usize, tonic::Status)>>,
-    /// Each `ReportInstance` that arrived: when, and whether it was refused.
+    /// Each report that arrived: when, and whether it was refused.
     reports: Arc<Mutex<Vec<(Instant, bool)>>>,
 }
 
@@ -49,7 +54,7 @@ impl tower::Service<Http<tonic::body::Body>> for Refusing {
     }
 
     fn call(&mut self, req: Http<tonic::body::Body>) -> Self::Future {
-        if req.uri().path().ends_with("/ReportInstance") {
+        if REPORTS.iter().any(|r| req.uri().path().ends_with(r)) {
             let refusal = {
                 let mut rule = self.rule.lock().unwrap();
                 (rule.0 > 0).then(|| {
@@ -113,17 +118,32 @@ async fn refusing(e: &Env) -> (Refusing, AgentConfig) {
     (service, cfg)
 }
 
-/// One session of the node of `cfg`, as the agent runs it, in a task of its own.
+/// One session of the node of `cfg`, as the agent runs it, in a task of its own, without storage.
 fn session(
     cfg: AgentConfig,
     runtime: &FakeRuntime,
+) -> tokio::task::JoinHandle<torngat_agent::Ended> {
+    session_on(
+        cfg,
+        runtime,
+        torngat_agent::storage::NoDriver,
+        FakeCrypt::default(),
+    )
+}
+
+/// [`session`], with storage on `drivers` and `crypt`.
+fn session_on<D: torngat_agent::storage::Drivers + Send + 'static>(
+    cfg: AgentConfig,
+    runtime: &FakeRuntime,
+    drivers: D,
+    crypt: FakeCrypt,
 ) -> tokio::task::JoinHandle<torngat_agent::Ended> {
     let runtime = runtime.clone();
     tokio::spawn(async move {
         let connector = torngat_agent::Connector::new(&cfg).unwrap();
         let mut storage = torngat_agent::Storage::new(
-            torngat_agent::storage::NoDriver,
-            torngat_agent::storage::FakeCrypt::default(),
+            drivers,
+            crypt,
             torngat_agent::cluster_uid(&cfg.ca_pem).unwrap(),
         );
         let mut importer =
@@ -217,13 +237,14 @@ async fn a_refused_report_keeps_the_session() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A report refused with a hint of 2 s; meanwhile the instance is changed (stopped): it is stopped
-/// at once, and its report waits. After the hint, one report goes, with the latest state.
+/// A report refused with a hint of 5 s; meanwhile the instance is changed (stopped): it is stopped
+/// at once (within 3 s), and its report waits. After the hint, one report goes, with the latest
+/// state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_report_is_sent_again_after_the_hint_with_the_latest_state() {
     let e = env_with(Vec::new(), false, false).await;
     let (fake, cfg) = refusing(&e).await;
-    fake.refuse(1, exhausted(2000));
+    fake.refuse(1, exhausted(5000));
     let runtime = FakeRuntime::default();
     let (key, uid) = placed(&e, "vm-1").await;
     let s = session(cfg, &runtime);
@@ -243,10 +264,10 @@ async fn a_refused_report_is_sent_again_after_the_hint_with_the_latest_state() {
     })
     .await;
     assert!(
-        refused.elapsed() < Duration::from_secs(2),
+        refused.elapsed() < Duration::from_secs(3),
         "the stop waited for the hint"
     );
-    until("reported again", Duration::from_secs(10), || async {
+    until("reported again", Duration::from_secs(15), || async {
         status(&e, &key).await == ("stopped".into(), 2)
     })
     .await;
@@ -257,7 +278,7 @@ async fn a_refused_report_is_sent_again_after_the_hint_with_the_latest_state() {
         "one refused, then the latest state only"
     );
     let gap = reports[1].0 - reports[0].0;
-    assert!(gap >= Duration::from_secs(2), "{gap:?}: before the hint");
+    assert!(gap >= Duration::from_secs(5), "{gap:?}: before the hint");
     assert!(!s.is_finished());
     s.abort();
     e.store.shutdown().await.unwrap();
@@ -343,6 +364,247 @@ async fn a_report_cut_by_the_server_timeout_keeps_the_session() {
     let gap = reports[1].0 - reports[0].0;
     assert!(gap >= Duration::from_secs(1), "{gap:?}");
     assert_eq!(runtime.running().await, vec![uid]);
+    assert!(!s.is_finished());
+    s.abort();
+    e.store.shutdown().await.unwrap();
+}
+/// `RESOURCE_EXHAUSTED` without `torngat-retry-after-ms` is not the budget's (tonic gives that code
+/// itself, e.g. to a message too large): the session ends on it, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resource_exhausted_without_a_hint_ends_the_session_as_before() {
+    let e = env_with(Vec::new(), false, false).await;
+    let (fake, cfg) = refusing(&e).await;
+    fake.refuse(
+        usize::MAX,
+        tonic::Status::resource_exhausted("message too large"),
+    );
+    let runtime = FakeRuntime::default();
+    placed(&e, "vm-1").await;
+    let ended = tokio::time::timeout(Duration::from_secs(20), session(cfg, &runtime))
+        .await
+        .expect("the session ends")
+        .unwrap();
+    match ended.result {
+        Err(torngat_agent::AgentError::Rpc(s)) => {
+            assert_eq!(s.code(), tonic::Code::ResourceExhausted);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fake.reports().len(), 1);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Every report cut (`CANCELLED`): the first four are taken as refusals with no hint (sent again
+/// after 1 s each), the fifth in a row ends the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fifth_cut_report_in_a_row_ends_the_session() {
+    let e = env_with(Vec::new(), false, false).await;
+    let (fake, cfg) = refusing(&e).await;
+    fake.refuse(usize::MAX, tonic::Status::cancelled("Timeout expired"));
+    let runtime = FakeRuntime::default();
+    placed(&e, "vm-1").await;
+    let ended = tokio::time::timeout(Duration::from_secs(30), session(cfg, &runtime))
+        .await
+        .expect("the session ends")
+        .unwrap();
+    match ended.result {
+        Err(torngat_agent::AgentError::Rpc(s)) => assert_eq!(s.code(), tonic::Code::Cancelled),
+        other => panic!("{other:?}"),
+    }
+    let reports = fake.reports();
+    assert_eq!(
+        reports.len(),
+        usize::try_from(torngat_agent::budget::CANCELLED_IN_A_ROW).unwrap()
+    );
+    for w in reports.windows(2) {
+        let gap = w[1].0 - w[0].0;
+        assert!(gap >= Duration::from_secs(1), "{gap:?} between two reports");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+const GIB: u64 = 1 << 30;
+
+fn project() -> torngat_api::Scope {
+    torngat_api::Scope::Project {
+        org: n("acme"),
+        project: n("web"),
+    }
+}
+
+/// `o`, stored at `key`, as it is.
+async fn put(e: &Env, key: torngat_store::Key, o: &Value) {
+    e.store
+        .put(
+            key,
+            serde_json::to_vec(o).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+}
+
+fn object(name: &str, scope: &torngat_api::Scope, spec: Value, status: Value) -> Value {
+    json!({
+        "metadata": {"name": name, "scope": scope, "uid": uuid::Uuid::now_v7(), "generation": 1},
+        "spec": spec,
+        "status": status,
+    })
+}
+
+async fn read<T: serde::de::DeserializeOwned>(e: &Env, key: torngat_store::Key) -> Option<T> {
+    let v = e.store.get(&key).await.unwrap()?;
+    Some(serde_json::from_slice(&v.value).unwrap())
+}
+
+/// Changes the object at `key` with `f`, again if something else wrote it meanwhile.
+async fn change<T: serde::Serialize + serde::de::DeserializeOwned>(
+    e: &Env,
+    key: torngat_store::Key,
+    f: impl Fn(&mut T),
+) {
+    loop {
+        let v = e.store.get(&key).await.unwrap().unwrap();
+        let mut o: T = serde_json::from_slice(&v.value).unwrap();
+        f(&mut o);
+        let pre = torngat_store::Precondition::Revision(v.revision);
+        match e
+            .store
+            .put(key.clone(), serde_json::to_vec(&o).unwrap(), pre)
+            .await
+        {
+            Ok(_) => return,
+            Err(torngat_store::StoreError::PreconditionFailed { .. }) => continue,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Reports held back for a minute (a new instance's report refused): what gives storage back is
+/// sent all the same, each within seconds: a volume closed (`open` false while the controller has
+/// it open), a volume `deleted`, a pool `released`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_storage_report_that_gives_back_is_sent_while_held_back() {
+    use torngat_api::storage::{StoragePool, Volume, VolumePhase};
+    use torngat_controller::keys;
+    let e = common::env(Vec::new(), false).await;
+    let (fake, cfg) = refusing(&e).await;
+    let root = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(root.path().join("data")).unwrap();
+    let crypt = FakeCrypt::default();
+    let runtime = FakeRuntime::default();
+    let s = session_on(
+        cfg,
+        &runtime,
+        torngat_agent::storage::FileDriver::new(root.path(), 8 * GIB, false),
+        crypt.clone(),
+    );
+    let pool_key = keys::storage_pool(&n("data")).unwrap();
+    let volume_key = keys::volume(&project(), &n("v1")).unwrap();
+    let pool_now = || read::<StoragePool>(&e, pool_key.clone());
+    let volume_now = || read::<Volume>(&e, volume_key.clone());
+    let within = Duration::from_secs(25);
+
+    // A pool, a volume on it, open for an instance.
+    let p = object(
+        "data",
+        &torngat_api::Scope::Platform,
+        json!({"node": "n1", "driver": "lvm", "source": "data"}),
+        json!({"node_uid": common::node_uid("n1")}),
+    );
+    put(&e, pool_key.clone(), &p).await;
+    until("pool ready", within, || async {
+        pool_now().await.unwrap().status.ready
+    })
+    .await;
+    let t = object(
+        "fast",
+        &torngat_api::Scope::Platform,
+        json!({"pools": ["data"]}),
+        json!(null),
+    );
+    put(&e, keys::volume_type(&n("fast")).unwrap(), &t).await;
+    let v = object(
+        "v1",
+        &project(),
+        json!({"volume_type": "fast", "size_gib": 1}),
+        json!({}),
+    );
+    put(&e, volume_key.clone(), &v).await;
+    let v: Volume = serde_json::from_value(v).unwrap();
+    let node = (n("n1"), common::node_uid("n1"));
+    torngat_controller::storage::place_volume(
+        &e.ctl,
+        &project(),
+        &v.metadata.name,
+        v.metadata.uid,
+        Some((&node.0, node.1)),
+    )
+    .await
+    .unwrap();
+    until("volume ready", within, || async {
+        volume_now().await.unwrap().status.phase == VolumePhase::Ready
+    })
+    .await;
+    let i1 = object(
+        "i1",
+        &project(),
+        json!({"vcpus": 1, "memory_mib": 256, "disks": [{"volume": "v1"}]}),
+        json!({"phase": "scheduled", "node": "n1", "node_uid": common::node_uid("n1")}),
+    );
+    let i1_key = keys::instance(&project(), &n("i1")).unwrap();
+    put(&e, i1_key.clone(), &i1).await;
+    until("open, as the controller has it", within, || async {
+        let s = volume_now().await.unwrap().status;
+        s.open && s.formatted
+    })
+    .await;
+
+    // Held back for a minute.
+    fake.refuse(1, exhausted(60_000));
+    placed(&e, "vm-2").await;
+    until("a report refused", within, || async {
+        fake.reports().iter().any(|r| r.1)
+    })
+    .await;
+    let refused = Instant::now();
+
+    // Closed: no longer used.
+    change(&e, i1_key, |i: &mut Value| i["spec"]["disks"] = json!([])).await;
+    until("closed and released", within, || async {
+        let s = volume_now().await.unwrap().status;
+        !s.open && s.attached_to.is_none()
+    })
+    .await;
+    // Deleted: its blocks, then the object.
+    change(&e, volume_key.clone(), |v: &mut Volume| {
+        v.status.phase = VolumePhase::Deleting;
+        v.metadata.delete_time = Some(time::OffsetDateTime::now_utc());
+    })
+    .await;
+    until("volume gone", within, || async {
+        volume_now().await.is_none()
+    })
+    .await;
+    // Released: the pool goes.
+    e.store
+        .delete(
+            keys::volume_type(&n("fast")).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    change(&e, pool_key.clone(), |p: &mut StoragePool| {
+        p.metadata.delete_time = Some(time::OffsetDateTime::now_utc());
+    })
+    .await;
+    until("pool gone", within, || async { pool_now().await.is_none() }).await;
+
+    assert!(
+        refused.elapsed() < Duration::from_secs(60),
+        "all within the hold"
+    );
+    assert_eq!(fake.reports().iter().filter(|r| r.1).count(), 1);
     assert!(!s.is_finished());
     s.abort();
     e.store.shutdown().await.unwrap();

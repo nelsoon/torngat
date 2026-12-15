@@ -996,6 +996,7 @@ where
     }
     match send(r.clone()).await {
         Ok(_) => {
+            holdback.taken();
             sent.insert(uid, r);
             Ok(())
         }

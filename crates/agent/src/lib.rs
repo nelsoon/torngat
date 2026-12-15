@@ -2448,7 +2448,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         storage.image_volume(a, image, &name.ok()?)
                     };
                     importer
-                        .reconcile(&mut client, &a.images, &a.image_settings, opened)
+                        .reconcile(&mut client, &a.images, &a.image_settings, opened, &mut holdback)
                         .await;
                 }
                 // The guest paths, only on a node that runs them ([`roles`]): without them
@@ -2896,6 +2896,7 @@ pub async fn reconcile<R: Runtime>(
             .await;
         match report {
             Ok(_) => {
+                holdback.taken();
                 reported.insert(uid, now);
             }
             // Refused for the write budget: not marked as sent, the session goes on.
