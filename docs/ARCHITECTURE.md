@@ -1090,11 +1090,15 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
 
 **The lists, today and planned.** `every_store_call_site_has_a_side` gives every function
 outside `crates/store` that calls the store or names a store key a side: the controller
-program, one of its named operations, the serving program or the scheduling program. What fails
-until it is given a side: such a function in a new file, or in a file with no path default. The
-API (`crates/apiserver/src/`), the peer transport (`crates/peer/src/`), the daemon
-(`crates/torngatd/src/`) and most controller modules give their files a side by path, so a new
-function there takes that side without failing. `the_key_prefixes_of_each_side_are_pinned` pins
+program, one of its named operations, the serving program or the scheduling program. Sides are
+given by path prefix, then by function. What fails until it is given a side: such a function in
+a new file that no path prefix covers, or a new function in a file without a path entry (those
+listed function by function). A path prefix covers a whole directory for the API
+(`crates/apiserver/src/`) and the peer transport (`crates/peer/src/`), and files whose names
+begin `node_index` or `sync_` in the controller: a new file there, like a new function in a file
+with a path entry, takes that side without failing. The daemon (`crates/torngatd/src/`) and the
+other controller modules have one entry per file, so a new file there fails; `serve` and
+`schedule` (S2-6, S2-8) are given theirs when they are written. `the_key_prefixes_of_each_side_are_pinned` pins
 the key prefixes the serving and the scheduling sides read and write today, so a new key on
 either side fails whichever file it is in. It also fails on a store call of either side that
 touches keys and names none (a key from a parameter, a dump, a `read_prefixes` of a prefix

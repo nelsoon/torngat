@@ -10,9 +10,10 @@
 //!
 //! This file is the map for that split, kept true by the code itself:
 //! - every function outside `crates/store` that calls the store, or names a store key, has a side
-//!   ([`SIDES`], [`FUNCTIONS`]); one in a new file, or in a file with no path default, fails
-//!   `every_store_call_site_has_a_side` (a new function in a file with a path default takes that
-//!   side without failing);
+//!   ([`SIDES`], [`FUNCTIONS`]); one in a new file that no path of [`SIDES`] covers, or a new
+//!   one in a file without a path there, fails `every_store_call_site_has_a_side` (a path is a
+//!   prefix: a new file under a directory's path, or a new function in a file with a path, takes
+//!   that side without failing);
 //! - the key prefixes the serving and the scheduling sides read and write are pinned
 //!   ([`SERVING_READS`] and the three others); a change fails
 //!   `the_key_prefixes_of_each_side_are_pinned`, and so does a store call of either side that
@@ -98,12 +99,25 @@ const OPERATIONS: &[&str] = &[
 /// A file under no path lists each of its functions in [`FUNCTIONS`].
 const SIDES: &[(&str, &[Side])] = &[
     ("crates/apiserver/src/", &[Serving]),
-    // The peer transport and the daemon's own code (start-up, the controllers' meeting, the
-    // offline commands' controller halves, recovery, the backup) are the controller program's,
-    // about ninety functions: a path, not a list. A new function under them takes that side
-    // without failing; only a key it adds to the serving or the scheduling side is seen.
+    // The peer transport is the controller program's, by its directory: a new file or function
+    // there takes that side without failing; only a key it adds to the serving or the
+    // scheduling side is seen.
     ("crates/peer/src/", &[Controller]),
-    ("crates/torngatd/src/", &[Controller]),
+    // The daemon by file (start-up, the controllers' meeting, the offline commands' controller
+    // half, recovery, the backup), so that a new file there, `serve` and `schedule` (S2-6, S2-8)
+    // among them, fails until it is given a side.
+    ("crates/torngatd/src/backup.rs", &[Controller]),
+    ("crates/torngatd/src/main.rs", &[Controller]),
+    ("crates/torngatd/src/meeting.rs", &[Controller]),
+    ("crates/torngatd/src/member.rs", &[Controller]),
+    (
+        "crates/torngatd/src/offline/controller_half.rs",
+        &[Controller],
+    ),
+    ("crates/torngatd/src/program.rs", &[Controller]),
+    ("crates/torngatd/src/promotion.rs", &[Controller]),
+    ("crates/torngatd/src/recover.rs", &[Controller]),
+    ("crates/torngatd/src/reset.rs", &[Controller]),
     ("crates/torngatd/src/standby_api.rs", &[Serving]),
     ("crates/controller/src/boot.rs", &[Controller]),
     ("crates/controller/src/controller_keys.rs", &[Controller]),
@@ -1707,7 +1721,8 @@ fn show(sites: &[(&String, &String, &Site)]) -> String {
 
 /// S2-1 (spec-144-step2, test 3): every function outside `crates/store` that calls the store or
 /// names a store key has a side: the program that makes the call once the controller is split.
-/// One in a new file, or in a file with no path default, fails until it is given one; an entry
+/// One in a new file that no path covers, or in a file without a path, fails until it is given
+/// one; an entry
 /// whose function or path is gone fails too, so that the map stays the code's.
 #[test]
 fn every_store_call_site_has_a_side() {
