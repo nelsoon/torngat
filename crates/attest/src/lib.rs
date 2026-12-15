@@ -143,7 +143,7 @@ fn random32() -> Result<[u8; 32], AttestError> {
     torngat_pki::random::<32>().map_err(|_| AttestError::Random)
 }
 
-/// Checks the AK and node key descriptions and builds the challenge.
+/// Checks the AK and node key descriptions ([`check_keys`]) and builds the challenge.
 /// `ak_public` and `node_public` are marshalled `TPMT_PUBLIC`s; `csr_spki_sha256` is the SHA-256
 /// (hex) of the public key in the node's CSR.
 pub fn begin(
@@ -152,6 +152,34 @@ pub fn begin(
     node_public: &[u8],
     csr_spki_sha256: &str,
 ) -> Result<(Pending, Challenge), AttestError> {
+    let (ak, node) = check_keys(ak_public, node_public, csr_spki_sha256)?;
+    let secret = random32()?;
+    let nonce = random32()?;
+    let blob = credential::make_credential(&ek.key, &ak.name, &secret)?;
+    Ok((
+        Pending {
+            secret,
+            nonce,
+            ak,
+            node_key_name: node.name,
+        },
+        Challenge {
+            id_object: blob.id_object,
+            encrypted_secret: blob.encrypted_secret,
+            nonce,
+        },
+    ))
+}
+
+/// The checks of [`begin`] on what the node says of its keys, without an endorsement key: the AK
+/// and the node key have the one shape the node makes, and the node key is the CSR's. What they
+/// prove alone is that the description says so, not that the keys live in a TPM: that takes the
+/// activation of [`begin`]'s challenge. The AK and the node key, parsed.
+pub fn check_keys(
+    ak_public: &[u8],
+    node_public: &[u8],
+    csr_spki_sha256: &str,
+) -> Result<(EccPublic, EccPublic), AttestError> {
     // Both keys: signing only, generated in this TPM and unable to leave it, ECDSA-SHA256 at most.
     const BOUND: u32 =
         attr::SIGN | attr::FIXED_TPM | attr::FIXED_PARENT | attr::SENSITIVE_DATA_ORIGIN;
@@ -184,22 +212,7 @@ pub fn begin(
     if !torngat_pki::digest_eq(&torngat_pki::hex_sha256(&node.spki_der()), csr_spki_sha256) {
         return Err(AttestError::Failed("the CSR is not for the TPM key"));
     }
-    let secret = random32()?;
-    let nonce = random32()?;
-    let blob = credential::make_credential(&ek.key, &ak.name, &secret)?;
-    Ok((
-        Pending {
-            secret,
-            nonce,
-            ak,
-            node_key_name: node.name,
-        },
-        Challenge {
-            id_object: blob.id_object,
-            encrypted_secret: blob.encrypted_secret,
-            nonce,
-        },
-    ))
+    Ok((ak, node))
 }
 
 impl Pending {
@@ -490,5 +503,46 @@ mod tests {
         }
         // The AK the node makes passes.
         assert!(begin(&ek, &t.ak_public, &t.node_public, &csr_spki(&t.node)).is_ok());
+    }
+
+    /// `check_keys`, which `torngatd init` and `restore` use for a TPM without an endorsement
+    /// certificate, refuses what `begin` refuses of the keys, with the same reason, and gives back
+    /// the AK the challenge would be for.
+    #[test]
+    fn check_keys_makes_the_checks_of_begin_without_an_endorsement_key() {
+        let (anchor_der, issuer) = anchor();
+        let t = tpm(&issuer);
+        let ek = verify_endorsement(&t.ek_cert, &[anchor_der], None).unwrap();
+        let (x, y) = point(&t.node);
+        let (ax, ay) = point(&t.ak);
+        // An exportable node key; an AK that is not restricted.
+        let soft_node = ecc_public(
+            attr::SIGN | attr::FIXED_PARENT | attr::SENSITIVE_DATA_ORIGIN,
+            true,
+            &x,
+            &y,
+        );
+        let loose_ak = ecc_public(
+            attr::SIGN | attr::FIXED_TPM | attr::FIXED_PARENT | attr::SENSITIVE_DATA_ORIGIN,
+            true,
+            &ax,
+            &ay,
+        );
+        let stranger = csr_spki(&new_key());
+        let node_csr = csr_spki(&t.node);
+        for (ak, node, csr) in [
+            (&t.ak_public, &t.node_public, &stranger),
+            (&t.ak_public, &soft_node, &node_csr),
+            (&loose_ak, &t.node_public, &node_csr),
+        ] {
+            assert_eq!(
+                check_keys(ak, node, csr).unwrap_err(),
+                begin(&ek, ak, node, csr).unwrap_err()
+            );
+        }
+        let (ak, node) = check_keys(&t.ak_public, &t.node_public, &node_csr).unwrap();
+        let (pending, _) = begin(&ek, &t.ak_public, &t.node_public, &node_csr).unwrap();
+        assert_eq!(ak.name, pending.ak().name);
+        assert_eq!(node.name, EccPublic::parse(&t.node_public).unwrap().name);
     }
 }

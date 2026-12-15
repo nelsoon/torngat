@@ -567,6 +567,20 @@ impl TpmKey {
             ak_blob,
         })
     }
+
+    /// Makes a new attestation key as [`TpmKey::attest`] does (kept loaded in this key's TPM
+    /// context, replacing any other), without the endorsement key: for a TPM without an
+    /// endorsement certificate, whose key `torngatd init` and `restore` take on the operator's
+    /// word. Its marshalled `TPMT_PUBLIC` and its blob, to keep beside the node key's.
+    pub fn make_ak(&self) -> Result<(Vec<u8>, Vec<u8>), TpmError> {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let blob = g.create_ak()?;
+        let public =
+            g.ak.as_ref()
+                .map(|(_, p)| p.clone())
+                .ok_or_else(|| other("no attestation key"))?;
+        Ok((public, blob))
+    }
 }
 
 /// An attestation in progress: the EK stays loaded until it is dropped (the attestation key stays

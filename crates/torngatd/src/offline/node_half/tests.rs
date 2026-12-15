@@ -465,6 +465,7 @@ fn honest(ca: &torngat_pki::Ca, csr: &[u8], name: &Name) -> wire::SetUp {
         ca_pem: ca.cert_pem().to_owned(),
         chain_pem: Some(ca.sign_node_csr(csr, name).unwrap().chain_pem),
         member: section(1, MemberKind::Controller),
+        ak_proof: None,
     }
 }
 
@@ -549,6 +550,7 @@ fn the_node_half_checks_the_set_up_its_controller_half_hands_it() {
         ca_pem: ca.cert_pem().to_owned(),
         chain_pem: None,
         member: section(2, MemberKind::Controller),
+        ak_proof: None,
     };
     let other = torngat_pki::Ca::generate().unwrap();
     let n1 = Name::new("n1").unwrap();
@@ -600,6 +602,14 @@ fn the_tpm_is_closed_before_the_half_starts() {
             );
         }
     }
+    // #441: the attestation key is made after the key, the half running, and starts nothing.
+    let ak = body("make_ak");
+    for (name, body) in [("init", init), ("restore", restore)] {
+        assert!(at(body, "make_key(") < at(body, "make_ak("), "{name}");
+    }
+    for spawn in ["launch.start(", "Command::new", "std::process::"] {
+        assert!(!ak.contains(spawn), "make_ak: {spawn}");
+    }
     let make = body("make_key");
     assert!(
         make.starts_with("fn make_key(ident: &Path, cfg: &KeyConfig) -> Res<(KeyMade, String)>")
@@ -641,12 +651,20 @@ fn key_of_restore(i: &mut PipeReader, o: &mut PipeWriter) -> wire::KeyMade {
 
 /// H-o3 (S1-7b's part, code review S3): `init` and `restore` take only their own frames, and a
 /// frame out of its place ends them with nothing of the node written: `init` refuses a `done`, a
-/// line to show (now, or once `node.json` is written: `restore`'s alone), and a recovery code
-/// before it asked for the node's key; `restore` refuses a
-/// recovery code and backup bytes from its half, a key asked for twice, and on a node in place a
-/// key asked for at all.
+/// line to show (now, or once `node.json` is written: `restore`'s alone), a recovery code and a
+/// challenge for the attestation key (#441) before it asked for the node's key; `restore`
+/// refuses a recovery code and backup bytes from its half, a challenge before any key, a key
+/// asked for twice, and on a node in place a key asked for at all.
 #[test]
 fn init_and_restore_take_only_their_own_frames() {
+    let challenge = |_: &mut PipeReader, o: &mut PipeWriter| {
+        let c = wire::AkChallenge {
+            id_object: vec![1],
+            encrypted_secret: vec![2],
+            nonce: vec![3],
+        };
+        wire::send(o, &FromHalf::Challenge(Box::new(c))).unwrap();
+    };
     let code = |_: &mut PipeReader, o: &mut PipeWriter| {
         wire::send_code(o, &torngat_keys::RecoveryCode::generate().unwrap()).unwrap();
     };
@@ -664,6 +682,7 @@ fn init_and_restore_take_only_their_own_frames() {
         ("out", fake(out)),
         ("later", fake(later)),
         ("code", fake(code)),
+        ("challenge", fake(challenge)),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("torngat");
@@ -692,6 +711,7 @@ fn init_and_restore_take_only_their_own_frames() {
     for (what, launch) in [
         ("code", fake(code)),
         ("blob", fake(blob)),
+        ("challenge", fake(challenge)),
         ("twice", fake(twice)),
     ] {
         let dir = tempfile::tempdir().unwrap();
