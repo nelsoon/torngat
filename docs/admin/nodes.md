@@ -62,6 +62,13 @@ curl -sS --cert ~/.config/torngat/admin.pem \
 
 The answer's `token` is what the node needs: write it to a file only root can read, and delete it after joining.
 
+A token with `node` is refused while a node of that name exists, joined or only enrolled (`the node n2 exists: a
+token for its name is made once it is removed`), and nothing is made. To replace a machine and keep its name,
+[remove the node](#remove-a-node) first, then make the token for the new machine. Removing a node also deletes the
+tokens made for its name that were not used, so a token made for one machine never lets in another one under that
+name. A token without `node` is not concerned, and neither is a name you only
+[registered in advance](#register-a-node-in-advance).
+
 | Operation | Request |
 |---|---|
 | List nodes | `GET /v1/platform/nodes` |
@@ -366,7 +373,7 @@ of `node`, `role` or `health` closed it; with `health`, a `reason`) and a `healt
 |---|---|---|
 | `starting` | the role is given and the node does not run it yet | `not_reported` (the node has said nothing of it: just given, a report that was refused, or after a restore), `not_started` (the node has not taken the role yet) |
 | `ready` | the node runs it; `instances` is how many the node keeps | |
-| `error` | the node says it cannot do the role's work | `no_acceleration` ([below](#a-node-without-hardware-acceleration)); a word a later release adds is shown as it comes; `member_error` for a member role whose membership cannot be told |
+| `error` | the node says it cannot do the role's work | `no_acceleration` ([below](#a-node-without-hardware-acceleration)); a word a later release adds is shown as it comes; `member_error` for a member role whose membership cannot be told; `cannot_catch_up` for a member role whose copy of the store cannot catch up by itself ([A controller that was away too long](#a-controller-that-was-away-too-long)) |
 | `removing` | the role is being taken away; `removal` and `holders` say where its removal is | `waiting`, `force_waits`, `forced`; `node_still_holds` (the role is gone and the node still keeps its compute side) |
 | `unknown` | it cannot be told | `node_offline` (the node is offline, [below](#a-node-that-is-offline)), `later_state` (the node reports a state of a later release), `removal_unreadable` (the record of its removal cannot be read) |
 
@@ -731,11 +738,22 @@ up, still controllers, and to name the same leader. In a cluster of three contro
 it was away is enough to stop it: of the three it knows, only one is left to answer, and one of three is not more than
 half. This is on purpose: a single controller never decides alone which leader a returning member takes.
 
-After a minute without a leader, its log says which case it is in, once a minute, with how many controllers it
-knows (`known`), asked (`asked`) and answered (`answered`). Meanwhile `torngat member list`, on the leader, shows it
-far `BEHIND`, with a `LAST CONTACT` that keeps growing. Before acting on one of the error lines, first check that
-more than half of the controllers are up and have a leader (`torngat member list` answers); during a loss of
-majority do nothing to this member.
+After a minute without a leader, its node shows it: the `controller` (or `standby-controller`) role's health is
+`error`, reason `cannot_catch_up` (`torngat node get <node>`, in `status.roles`; the node's own report is in
+`status.member_fault`), since the controller last stored a change of it (a restart of the node's agent or controller
+program can move that time to its next report). A node still joining never shows it: until the cluster has added its
+member, the role stays `starting` and the log says nothing of this, however long the join takes. Once added, its
+minute without a leader counts from then. This is the node's own word and nothing acts on it; it clears once the
+member catches up, or within about half a minute once its controller program stops reporting. After all its voters
+were down for more than a minute, a member may still show `cannot_catch_up` for up to about 11 seconds once a leader
+is back (until its next check, every 10 seconds, plus the second its report takes), then it clears. A node that cannot
+reach any controller cannot report it: it shows `offline` and its role `unknown` (`node_offline`), with its last
+health under `last` ([A node that is offline](#a-node-that-is-offline)); its log and `torngat member list` are what
+you have. Its log says which case it is in, once a minute, with how many controllers it knows (`known`), asked
+(`asked`) and answered (`answered`); the role's health is the same for the three error cases below. Meanwhile `torngat
+member list`, on the leader, shows it far `BEHIND`, with a `LAST CONTACT` that keeps growing. Before acting on one of
+the error lines, first check that more than half of the controllers are up and have a leader (`torngat member list`
+answers); during a loss of majority do nothing to this member.
 
 - At error: `no leader a majority of the controllers this member knows name could be taken: it cannot catch up by
   itself; see the admin guide, 'A controller that was away too long'`. Some of the controllers it knows name a
@@ -1347,13 +1365,15 @@ DELETE /v1/platform/nodes/<name>
   delete them first; the message says what is left. Only what is on this node counts, by its id: a pool, a host
   network or an instance left by an earlier node of the same name does not hold the removal back.
 - Then it is decommissioned (nothing more is placed there) and checked again; if something was placed on it in
-  between, it is put back as it was and the removal is refused. Then its identity goes (it can no longer connect to
-  the controller, nor get any volume key, and its name can join again), then its record and its removal record of
-  `compute`, in one write. `?etag=` makes it apply only
+  between, it is put back as it was and the removal is refused. Then the join tokens made for its name and not used
+  are deleted (they stay deleted if the removal is refused after that: make a new one if you still need it). Then its
+  identity goes (it can no longer connect to the controller, nor get any volume key, and its name can join again),
+  then its record and its removal record of `compute`, in one write. `?etag=` makes it apply only
   to the node as you last read it (409 if it changed: its agent reports often, read it again).
 - On the machine itself nothing changes: `torngatd` keeps trying to connect and is refused. Stop it, and wipe the disks
   if the machine leaves (its volumes are encrypted, their keys were only in the cluster). To join it again, remove
-  the file `node.json` and the directory `identity/` from `/var/lib/torngat` and use a new token.
+  the file `node.json` and the directory `identity/` from `/var/lib/torngat` and use a new token, made after the
+  removal.
 - Restoring a backup made before the removal brings its identity back: remove it again.
 - A node joined again under the same name gets a new id (`metadata.uid`): it is a new node. Nothing of the removed
   node passes to it; make its pools and host networks again ([Changes](changes.md#a-node-is-known-by-its-id-not-only-its-name-breaking)).

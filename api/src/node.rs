@@ -1173,6 +1173,22 @@ pub struct NodeStatus {
     /// a reason added later reads here too. Absent: none known, or a node of an earlier release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_refusal: Option<String>,
+    /// What is wrong with the node's copy of the store, as its member's replica reports it
+    /// (#141, untrusted: the controller program's word, relayed by the agent, shown in the member
+    /// role's health and acted on by nothing): [`MEMBER_FAULT_CANNOT_CATCH_UP`] now. A lowercase
+    /// token, so that one added later reads here too. Absent: none, or a node of an earlier
+    /// release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_fault: Option<String>,
+    /// When [`NodeStatus::member_fault`] last changed (its absence included), on the clock of the
+    /// controller that stored it: the `since` of the member role's health while it is set.
+    /// Server-set: stamped by `Register`, never taken from the agent. Absent: never stamped.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub member_fault_since: Option<time::OffsetDateTime>,
     /// What the node holds of a membership of the store, or cleared of one, as the node reports
     /// it from its `node.json` and its last wipe of the controller's directory (untrusted: the
     /// node's word, never a proof that its keys are gone). Present with none of its parts: the
@@ -1368,6 +1384,12 @@ impl ComputeReport {
 /// `status.controller_refusal`: a recovery of the store (`torngatd recover-store`) was cut short
 /// on the node, and its controller program refuses to start until it is run again.
 pub const CONTROLLER_REFUSAL_RECOVERY_CUT_SHORT: &str = "recovery_cut_short";
+
+/// `status.member_fault`: the node's copy of the store has had no working leader for a minute and
+/// cannot catch up by itself: too few of the controllers it knows name a leader it can take, none
+/// it knows answers, or it knows none it can ask (#141). Not set while the controllers it reaches
+/// have no leader themselves.
+pub const MEMBER_FAULT_CANNOT_CATCH_UP: &str = "cannot_catch_up";
 
 /// What a node reports of its membership of the store (`status.membership`): at most one of the
 /// three parts. Unknown fields are skipped in the parts, so that what a later release adds reads
@@ -1955,6 +1977,10 @@ pub enum InventoryError {
     )]
     BadControllerRefusal,
     #[error(
+        "the member's fault is not a lowercase token of at most {MAX_REASON_LEN} letters, digits or '_'"
+    )]
+    BadMemberFault,
+    #[error(
         "the membership report is not at most one of held, cleared and clearing, with a cluster \
          uid, an id above 0 and a lowercase token"
     )]
@@ -1998,6 +2024,13 @@ impl NodeStatus {
         {
             return Err(InventoryError::BadControllerRefusal);
         }
+        if self
+            .member_fault
+            .as_deref()
+            .is_some_and(|f| !reason_text(f))
+        {
+            return Err(InventoryError::BadMemberFault);
+        }
         if let Some(m) = &self.membership {
             m.validate()?;
         }
@@ -2019,7 +2052,9 @@ fn version_text(s: &str) -> bool {
 }
 
 /// A lowercase token: a letter, then letters, digits or `_`, at most [`MAX_REASON_LEN`] bytes.
-fn reason_text(s: &str) -> bool {
+/// The check of every reason token a node reports (`controller_refusal`, `member_fault`, the
+/// compute report's tokens, a host update's reason).
+pub fn reason_text(s: &str) -> bool {
     s.len() <= MAX_REASON_LEN
         && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
         && s.bytes()
@@ -3376,6 +3411,122 @@ mod tests {
         }
         let old: Previous = serde_json::from_str(text)?;
         assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
+        Ok(())
+    }
+
+    /// #141 PR 2: what is wrong with the node's copy of the store, as its member's replica reports
+    /// it: absent by default and then not written; the known answer read and written as it is; a
+    /// lowercase token when validated (a token a later release adds passes, text that is not a
+    /// token does not); its server-set time on the wire; and a status with it read by a controller
+    /// of the previous release, which skips the field (`NodeStatus` does not deny unknown fields).
+    #[test]
+    fn the_member_fault_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let without: NodeStatus = serde_json::from_str(r#"{"agent_version":"2026.1.0"}"#)?;
+        assert_eq!(
+            (without.member_fault.as_deref(), without.member_fault_since),
+            (None, None)
+        );
+        assert!(!serde_json::to_string(&without)?.contains("member_fault"));
+        let text = r#"{"agent_version":"2026.1.0","member_fault":"cannot_catch_up"}"#;
+        let with: NodeStatus = serde_json::from_str(text)?;
+        assert_eq!(
+            with.member_fault.as_deref(),
+            Some(MEMBER_FAULT_CANNOT_CATCH_UP)
+        );
+        assert!(serde_json::to_string(&with)?.contains(r#""member_fault":"cannot_catch_up""#));
+        assert_eq!(with.validate(), Ok(()));
+        let fault = |f: &str| NodeStatus {
+            member_fault: Some(f.to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(fault("a_later_fault2").validate(), Ok(()));
+        assert_eq!(fault(&"f".repeat(MAX_REASON_LEN)).validate(), Ok(()));
+        for bad in [
+            "",
+            "Cannot_catch_up",
+            "2cannot",
+            "cannot catch up",
+            "cannot-catch-up",
+            "cannot\u{1b}[2J",
+            &"f".repeat(MAX_REASON_LEN + 1),
+        ] {
+            assert_eq!(
+                fault(bad).validate(),
+                Err(InventoryError::BadMemberFault),
+                "{bad:?}"
+            );
+        }
+        assert!(serde_json::from_str::<NodeStatus>(r#"{"member_fault":1}"#).is_err());
+        let stamped: NodeStatus = serde_json::from_str(
+            r#"{"member_fault":"cannot_catch_up","member_fault_since":"2026-12-14T10:00:00Z"}"#,
+        )?;
+        let since = time::OffsetDateTime::from_unix_timestamp(1_797_242_400)?;
+        assert_eq!(stamped.member_fault_since, Some(since));
+        /// The status as the previous release reads it (unknown fields skipped).
+        #[derive(Deserialize)]
+        struct Previous {
+            #[serde(default)]
+            agent_version: Option<String>,
+        }
+        let old: Previous = serde_json::from_str(text)?;
+        assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
+        Ok(())
+    }
+
+    /// #141 PR 2: nothing decides from `status.member_fault`. Outside tests, only the code that
+    /// makes it (the replica's condition, the program's report), relays it (the local protocol,
+    /// the agent), checks and stores it (`api/`, `Register`) and shows it (the role's health)
+    /// names it. A source check over `api/src` and `crates/` (a signal, not a proof: a name built
+    /// from parts would pass it); a new use fails here and needs a change to the
+    /// **`status.member_fault`** entry of `docs/SECURITY-NOTES.md`.
+    #[test]
+    fn nothing_decides_from_the_member_fault() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut todo = vec![root.join("api/src"), root.join("crates")];
+        let mut seen = 0;
+        let mut naming = std::collections::BTreeSet::new();
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d)? {
+                let p = e?.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                if p.is_dir() {
+                    if !["tests", "target"].contains(&name) {
+                        todo.push(p);
+                    }
+                    continue;
+                }
+                if p.extension().is_none_or(|x| x != "rs") || name == "tests.rs" {
+                    continue;
+                }
+                seen += 1;
+                let text = std::fs::read_to_string(&p)?;
+                // The code, not its test module.
+                let code = text
+                    .split("#[cfg(test)]\nmod tests")
+                    .next()
+                    .unwrap_or_default();
+                if code.to_lowercase().contains("member_fault") {
+                    let rel = p.strip_prefix(&root)?;
+                    naming.insert(rel.to_string_lossy().into_owned());
+                }
+            }
+        }
+        assert!(seen > 100, "{seen}");
+        let allowed = [
+            "api/src/node.rs",
+            "api/src/node/health.rs",
+            "crates/agent/src/inventory.rs",
+            "crates/agent/src/lib.rs",
+            "crates/controller/src/service.rs",
+            "crates/local/src/message.rs",
+            "crates/torngatd/src/agent_side.rs",
+            "crates/torngatd/src/meeting.rs",
+            "crates/torngatd/src/program.rs",
+        ];
+        assert_eq!(
+            naming.iter().map(String::as_str).collect::<Vec<_>>(),
+            allowed
+        );
         Ok(())
     }
 

@@ -284,7 +284,7 @@ async fn an_inventory_that_does_not_come_in_time_is_refused() {
     ));
     let end = down.recv().await.unwrap().unwrap_err();
     assert_eq!(end.code(), tonic::Code::DeadlineExceeded);
-    assert!(cx.limit.admit(&n("n1")).is_err(), "held back");
+    assert!(cx.limit.admit(node_uid("n1")).is_err(), "held back");
     assert_eq!(Counters::get(&fx.index.counters().refused), 1);
     fx.store.shutdown().await.unwrap();
 }
@@ -298,21 +298,21 @@ fn opening_streams_is_rate_limited_per_node() {
     let every = Duration::from_secs(10);
     let l = SyncLimit::new(3, every, Duration::from_secs(30));
     let t = Instant::now();
-    let (a, b) = (n("a"), n("b"));
+    let (a, b) = (node_uid("a"), node_uid("b"));
     for _ in 0..3 {
-        assert_eq!(l.admit_at(&a, t), Ok(()));
+        assert_eq!(l.admit_at(a, t), Ok(()));
     }
-    assert_eq!(l.admit_at(&a, t), Err(every));
-    assert_eq!(l.admit_at(&b, t), Ok(()), "another node");
-    assert_eq!(l.admit_at(&a, t + every), Ok(()), "one more per period");
-    assert!(l.admit_at(&a, t + every).is_err());
-    l.penalize_at(&a, t + every * 5);
+    assert_eq!(l.admit_at(a, t), Err(every));
+    assert_eq!(l.admit_at(b, t), Ok(()), "another node");
+    assert_eq!(l.admit_at(a, t + every), Ok(()), "one more per period");
+    assert!(l.admit_at(a, t + every).is_err());
+    l.penalize_at(a, t + every * 5);
     assert_eq!(
-        l.admit_at(&a, t + every * 5),
+        l.admit_at(a, t + every * 5),
         Err(Duration::from_secs(30)),
         "a refused inventory holds it back"
     );
-    assert_eq!(l.admit_at(&a, t + every * 9), Ok(()));
+    assert_eq!(l.admit_at(a, t + every * 9), Ok(()));
 }
 
 /// The transport takes a full page of the longest ids.
@@ -1258,7 +1258,7 @@ async fn a_stream_that_ends_before_its_last_page_is_not_held_back() {
     let end = down.recv().await.unwrap().unwrap_err();
     assert_eq!(end.code(), tonic::Code::Cancelled);
     assert_eq!(Counters::get(&fx.index.counters().refused), 0);
-    assert_eq!(fx.cx.limit.admit(&n("n1")), Ok(()), "not held back");
+    assert_eq!(fx.cx.limit.admit(node_uid("n1")), Ok(()), "not held back");
     fx.store.shutdown().await.unwrap();
 }
 
@@ -1473,11 +1473,11 @@ fn the_rate_limit_forgets_nodes_whose_allowance_is_full() {
     let l = SyncLimit::with_max(1, every, Duration::from_secs(30), 2);
     let t = Instant::now();
     for x in ["a", "b"] {
-        assert_eq!(l.admit_at(&n(x), t), Ok(()));
+        assert_eq!(l.admit_at(node_uid(x), t), Ok(()));
     }
-    assert_eq!(l.admit_at(&n("c"), t), Ok(()));
+    assert_eq!(l.admit_at(node_uid("c"), t), Ok(()));
     assert_eq!(l.remembered(), 3, "none to forget");
-    assert_eq!(l.admit_at(&n("d"), t + every), Ok(()));
+    assert_eq!(l.admit_at(node_uid("d"), t + every), Ok(()));
     assert_eq!(l.remembered(), 1, "full again: forgotten");
 }
 
@@ -1775,14 +1775,14 @@ async fn eight_inventories_are_held_a_ninth_waits_and_ends_give_them_back() {
         end_of(&mut down).await.unwrap().code(),
         tonic::Code::Cancelled
     );
-    assert_eq!(cx.limit.admit(&n(&node)), Ok(()), "not held back");
+    assert_eq!(cx.limit.admit(node_uid(&node)), Ok(()), "not held back");
     let (node, up, mut down) = held.pop().unwrap();
     up.send(Err(Status::internal("broken pipe"))).await.unwrap();
     assert_eq!(
         end_of(&mut down).await.unwrap().code(),
         tonic::Code::Internal
     );
-    assert_eq!(cx.limit.admit(&n(&node)), Ok(()), "not held back");
+    assert_eq!(cx.limit.admit(node_uid(&node)), Ok(()), "not held back");
     until(|| cx.inventories.available_permits() == 2).await;
     let mut p = Peer::open(&cx, "n9", &cert, Synced::new());
     p.compared().await;
@@ -1801,7 +1801,7 @@ async fn a_node_reads_one_inventory_at_a_time() {
     };
     let (up, mut first) = open_raw(&cx, "n1", &cert);
     up.send(Ok(page(1, false))).await.unwrap();
-    until(|| cx.reading.lock().unwrap().contains(&n("n1"))).await;
+    until(|| cx.reading.lock().unwrap().contains(&node_uid("n1"))).await;
     let (_up2, mut second) = open_raw(&cx, "n1", &cert);
     let end = end_of(&mut second).await.unwrap();
     assert_eq!(end.code(), tonic::Code::ResourceExhausted);
@@ -1833,7 +1833,7 @@ async fn an_idle_or_held_inventory_is_refused() {
         end_of(&mut down).await.unwrap().code(),
         tonic::Code::DeadlineExceeded
     );
-    assert!(cx.limit.admit(&n("n1")).is_err(), "held back");
+    assert!(cx.limit.admit(node_uid("n1")).is_err(), "held back");
     let cert = fx.node("n2").await;
     let (up, mut down) = open_raw(&cx, "n2", &cert);
     for _ in 0..6 {
@@ -1845,7 +1845,7 @@ async fn an_idle_or_held_inventory_is_refused() {
         end_of(&mut down).await.unwrap().code(),
         tonic::Code::DeadlineExceeded
     );
-    assert!(cx.limit.admit(&n("n2")).is_err(), "held back");
+    assert!(cx.limit.admit(node_uid("n2")).is_err(), "held back");
     assert_eq!(Counters::get(&fx.index.counters().refused), 2);
     fx.store.shutdown().await.unwrap();
 }

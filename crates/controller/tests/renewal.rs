@@ -353,12 +353,13 @@ async fn a_running_node_renews_before_expiry_and_keeps_its_session() {
         torngat_agent::storage::FakeCrypt::default(),
     ));
     // Its session: one stream id each (inventory updates do not change it).
-    let n1 = n("n1");
+    // Its link, by its id (#181).
+    let n1 = e.uid("n1").await;
     until("never connected", v.renew_time(), async || {
-        e.links.stream_of(&n1).is_some()
+        e.links.stream_of(n1).is_some()
     })
     .await;
-    let session = e.links.stream_of(&n1);
+    let session = e.links.stream_of(n1);
     // Renewed over its connection before expiry, and kept on disk.
     until("never renewed", v.not_after, async || {
         std::fs::read(&path).unwrap() != first
@@ -376,14 +377,14 @@ async fn a_running_node_renews_before_expiry_and_keeps_its_session() {
     // The session goes on until the old certificate expires...
     let before_expiry = v.not_after - time::Duration::seconds(2);
     while OffsetDateTime::now_utc() < before_expiry {
-        assert_eq!(e.links.stream_of(&n1), session, "same session");
+        assert_eq!(e.links.stream_of(n1), session, "same session");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     // ...then it connects with the new one, without anything else to do.
     until(
         "never came back with the new certificate",
         v.not_after + time::Duration::seconds(30),
-        async || e.links.stream_of(&n1).is_some_and(|s| Some(s) != session),
+        async || e.links.stream_of(n1).is_some_and(|s| Some(s) != session),
     )
     .await;
     e.store.shutdown().await.unwrap();

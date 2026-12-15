@@ -120,6 +120,14 @@ fn request_known_answers() -> Res {
         b'R',
         r#"{"voters_known":4,"leave_allowed":4,"left":4}"#,
     )?;
+    request(
+        Request::Report(Report {
+            member_fault: Some("cannot_catch_up".into()),
+            ..Report::default()
+        }),
+        b'R',
+        r#"{"member_fault":"cannot_catch_up"}"#,
+    )?;
     Ok(())
 }
 
@@ -351,6 +359,22 @@ fn values_of_the_wrong_form_are_refused() {
         )
         .is_err()
     );
+    // #141: the member fault is a token as the node's status takes it (a later one passes).
+    let fault = |f: &str| {
+        let body = format!(r#"{{"member_fault":{}}}"#, serde_json::json!(f));
+        Request::decode(b'R', body.as_bytes())
+    };
+    assert!(fault("cannot_catch_up").is_ok());
+    assert!(fault("a_later_fault2").is_ok());
+    for bad in [
+        "",
+        "Cannot",
+        "cannot catch up",
+        "x\u{1b}[2J",
+        &"f".repeat(torngat_api::node::MAX_REASON_LEN + 1),
+    ] {
+        assert!(fault(bad).is_err(), "{bad:?}");
+    }
     let member = |m: &str| {
         Answer::decode(
             b'h',

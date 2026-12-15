@@ -64,7 +64,7 @@ use tower::ServiceExt;
 pub use auth::ClientKey;
 pub use backup::Backup;
 pub use console::{
-    ConsoleError, Consoles, LEADS_EVERY, NO_LONGER_LEADS, Session as ConsoleSession,
+    ConsoleError, ConsoleNode, Consoles, LEADS_EVERY, NO_LONGER_LEADS, Session as ConsoleSession,
 };
 pub use error::ApiError;
 

@@ -784,6 +784,31 @@ async fn a_join_gives_the_identity_and_the_record_one_uid() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #181 (owner's decision Q185 a): a join token bound to a node's name, made before that node
+/// joined and never used, does not outlive the node's removal: a machine that joins under the name
+/// afterwards is refused with it ("invalid join token"), and joins with a token made after the
+/// removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_node_of_an_old_name_is_not_admitted_by_the_old_node_s_join_token() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    // Two tokens for n2: one joins it, the other is left over (stored as made before the join).
+    let used = e.token(Some("n2"), DAY, None).await;
+    let old = e.token(Some("n2"), DAY, None).await;
+    join(&e.join, &used, &n("n2")).await.unwrap();
+    assert!(e.token_exists(&old).await);
+    assert_eq!(delete_node(&e, "n2").await, axum::http::StatusCode::OK);
+    assert!(!e.token_exists(&old).await, "deleted with its node");
+    let err = join(&e.join, &old, &n("n2")).await.unwrap_err();
+    assert!(
+        matches!(&err, JoinError::Refused(m) if m.contains("invalid join token")),
+        "{err}"
+    );
+    assert!(record(&e, "n2").await.is_none(), "no node made");
+    let new = e.token(Some("n2"), DAY, None).await;
+    join(&e.join, &new, &n("n2")).await.unwrap();
+    e.store.shutdown().await.unwrap();
+}
+
 /// A join of a name racing that name's removal (#181, window D1, closed in the join's write): the
 /// join is refused while the identity or the record of the name is there, and once both are gone
 /// it makes a new enrollment, whose identity and record share a new id. Nothing of the removed

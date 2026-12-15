@@ -26,6 +26,15 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A controller that cannot catch up shows it in its role's health
+
+- A controller or a standby whose copy of the store cannot catch up by itself
+  ([A controller that was away too long](nodes.md#a-controller-that-was-away-too-long)) now shows it on its node: the
+  `controller` or `standby-controller` role's health is `error`, reason `cannot_catch_up`. Before, only its log and
+  `torngat member list` said so.
+- `status.member_fault` (the node's report, `cannot_catch_up` now) and `status.member_fault_since` (set by the server)
+  are new. They are shown only: nothing acts on them. A controller of the previous version ignores them.
+
 ## A node is known by its id, not only its name (breaking)
 
 - Each node has a unique id, made when it joins, which its record (`metadata.uid`) and its identity hold. An instance,
@@ -35,6 +44,11 @@ node; without them no update can be made.
   An object of the old node (a pool, a host network, an instance, an import) is on no node: nothing is sent to the new
   node for it, and the status of an instance, an image or a pool says "placed on a node that no longer exists: delete
   it and create it again". Delete it and make it again on the new node.
+- A join token for a node's name is refused while a node of that name exists ("the node n2 exists: a token for its
+  name is made once it is removed"). To replace a machine under the same name, remove the node first, then make the
+  token. Removing a node deletes the unused tokens made for its name. A token without a name works as before.
+- What a controller remembers of a node between its calls (whether it is heard, its console connection, how often it
+  may call) belongs to that node: a node joined again under the same name starts afresh.
 - A cluster set up by an earlier release cannot be updated in place: its controller refuses to start ("holds a node
   identity without a node id: it was made by an earlier version; set the cluster up again"), and so does
   `torngatd recover-store`. Set the cluster up again with `torngatd init`.

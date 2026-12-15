@@ -716,7 +716,7 @@ mod tests {
     /// The record of node `name`: its roles and what it reports of its compute side.
     async fn node(s: &Store, name: &str, roles: &[&str], compute: Value) {
         let v = json!({
-            "metadata": {"name": name, "scope": {"kind": "platform"}, "uid": uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()), "generation": 1},
+            "metadata": {"name": name, "scope": {"kind": "platform"}, "uid": crate::node_index::tests::node_uid(name), "generation": 1},
             "spec": {"roles": roles},
             "status": {"phase": "active", "compute": compute,
                        "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
@@ -748,7 +748,7 @@ mod tests {
         let v = json!({
             "metadata": {"name": name, "scope": project(), "uid": uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()), "generation": 2},
             "spec": spec,
-            "status": {"node": on, "node_uid": on.map(|o| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, o.as_bytes())),
+            "status": {"node": on, "node_uid": on.map(crate::node_index::tests::node_uid),
                        "phase": phase, "observed_generation": observed},
         });
         s.put(
@@ -1042,15 +1042,21 @@ mod tests {
         );
         node(&s, "n1", &[], report("held", Some(1), None)).await;
         node(&s, "n2", &["compute"], report("active", None, None)).await;
-        ctl.live.touch(&n("n1"));
-        ctl.live.touch(&n("n2"));
+        ctl.live.touch_at(
+            crate::node_index::tests::node_uid("n1"),
+            std::time::Instant::now(),
+        );
+        ctl.live.touch_at(
+            crate::node_index::tests::node_uid("n2"),
+            std::time::Instant::now(),
+        );
         // A volume ready on a pool of n1, attached to `app`.
         let pool_uid = uuid::Uuid::now_v7();
         let pool = json!({
             "metadata": {"name": "p1", "scope": {"kind": "platform"}, "uid": pool_uid, "generation": 1},
             "spec": {"node": "n1", "driver": "lvm", "source": "data"},
             "status": {"claimed": true, "ready": true,
-                       "node_uid": uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"n1")},
+                       "node_uid": crate::node_index::tests::node_uid("n1")},
         });
         s.put(
             crate::keys::storage_pool(&n("p1")).unwrap(),

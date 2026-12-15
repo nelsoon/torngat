@@ -273,9 +273,13 @@ async fn step(
             tell(store, image, "waiting for its upload").await
         }
         ImagePhase::Pending => {
-            let Some(node) = choose_node(pools, types, &image.spec.volume_type, |n| {
-                ctl.live.is_live(n)
-            }) else {
+            // Live by the id of the node record of that name, as read (#181).
+            let Some(node) = choose_node(
+                pools,
+                types,
+                &image.spec.volume_type,
+                |n| matches!(nodes.get(n), Some(Ok(read)) if ctl.live.is_live(read.uid)),
+            ) else {
                 return tell(
                     store,
                     image,
@@ -817,7 +821,7 @@ mod tests {
             store.clone(),
             std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
         );
-        ctl.live.touch(&n("n1"));
+        ctl.live.touch(&crate::node_index::tests::caller("n1"));
         let node_of = async || {
             let v = store.get(&ikey).await.unwrap().unwrap();
             serde_json::from_slice::<Image>(&v.value)

@@ -155,7 +155,7 @@ async fn schedule_from(
             // on the node record alone.
             let fit = n.takes_instances()
                 && n.status.phase == NodePhase::Active
-                && ctl.live.is_live(name)
+                && ctl.live.is_live(uid)
                 && count.get(&uid).copied().unwrap_or(0) < max_per_node
                 && needs
                     .node
@@ -251,7 +251,7 @@ mod tests {
             )
             .await
             .unwrap();
-        ctl.live.touch(&n("n1"));
+        ctl.live.touch(&crate::node_index::tests::caller("n1"));
         for name in ["a", "b", "c"] {
             store
                 .put(
@@ -290,7 +290,7 @@ mod tests {
             )
             .await
             .unwrap();
-        ctl.live.touch(&n("n1"));
+        ctl.live.touch(&crate::node_index::tests::caller("n1"));
         let deleting = |name: &str, node: Option<&str>| {
             let mut v: serde_json::Value =
                 serde_json::from_slice(&instance(name, node, &[])).unwrap();
@@ -344,7 +344,7 @@ mod tests {
             )
             .await
             .unwrap();
-        ctl.live.touch(&n(name));
+        ctl.live.touch(&crate::node_index::tests::caller(name));
     }
 
     async fn controller() -> (tempfile::TempDir, Controller) {

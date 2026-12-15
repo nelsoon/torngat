@@ -490,7 +490,7 @@ impl Three {
     fn serving(&self, node: &str) -> Option<NodeId> {
         self.members
             .iter()
-            .find(|(_, m)| m.ctl.links.stream_of(&n(node)).is_some())
+            .find(|(_, m)| m.ctl.links.stream_of(common::node_uid(node)).is_some())
             .map(|(id, _)| *id)
     }
 
@@ -499,7 +499,13 @@ impl Three {
         let deadline = Instant::now() + within;
         loop {
             let leader = self.leader_id_but(but).await;
-            if self.member(leader).ctl.links.stream_of(&n(node)).is_some() {
+            if self
+                .member(leader)
+                .ctl
+                .links
+                .stream_of(common::node_uid(node))
+                .is_some()
+            {
                 return leader;
             }
             assert!(
@@ -906,10 +912,20 @@ async fn a_followers_heartbeat_is_not_liveness() {
             .await
             .unwrap();
     }
-    assert!(!three.member(follower).ctl.live.is_live(&n("n1")));
+    assert!(
+        !three
+            .member(follower)
+            .ctl
+            .live
+            .is_live(common::node_uid("n1"))
+    );
     hand_to(&three, follower).await;
     assert!(
-        !three.member(follower).ctl.live.is_live(&n("n1")),
+        !three
+            .member(follower)
+            .ctl
+            .live
+            .is_live(common::node_uid("n1")),
         "nothing heard as a follower counts once it leads"
     );
 }
@@ -931,7 +947,13 @@ async fn a_voter_serves_a_nodes_stream_off_the_leader_while_the_setting_allows()
     let dir = TempDir::new().unwrap();
     let mut c = raw_client(&three, "n1", follower, dir.path()).await;
     // Case 21: a heartbeat there counts for the stream only, never for liveness.
-    assert!(!three.member(follower).ctl.live.is_live(&n("n1")));
+    assert!(
+        !three
+            .member(follower)
+            .ctl
+            .live
+            .is_live(common::node_uid("n1"))
+    );
     let refused = c
         .register(v1::RegisterRequest::default())
         .await
@@ -1100,11 +1122,19 @@ async fn a_controller_back_as_a_follower_sends_nodes_on() {
         .await;
     // Its session there settled: the same stream for 2 s (a stream opened before the new
     // leader's index serves ends with "retry", and the node opens another).
-    let mut stream = three.member(next).ctl.links.stream_of(&n("n1"));
+    let mut stream = three
+        .member(next)
+        .ctl
+        .links
+        .stream_of(common::node_uid("n1"));
     let mut since = Instant::now();
     while since.elapsed() < Duration::from_secs(2) {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let now = three.member(next).ctl.links.stream_of(&n("n1"));
+        let now = three
+            .member(next)
+            .ctl
+            .links
+            .stream_of(common::node_uid("n1"));
         if now != stream {
             (stream, since) = (now, Instant::now());
         }
@@ -1139,7 +1169,11 @@ async fn a_controller_back_as_a_follower_sends_nodes_on() {
     );
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
-        three.member(next).ctl.links.stream_of(&n("n1")),
+        three
+            .member(next)
+            .ctl
+            .links
+            .stream_of(common::node_uid("n1")),
         stream,
         "the node stays with its leader"
     );
@@ -1250,7 +1284,7 @@ async fn a_restored_controller_becomes_the_whole_list() {
     until(
         "served by the restored",
         Duration::from_secs(30),
-        || async { ctl.links.stream_of(&n("n1")).is_some() },
+        || async { ctl.links.stream_of(common::node_uid("n1")).is_some() },
     )
     .await;
     until("its list", Duration::from_secs(10), || async {
@@ -1371,7 +1405,14 @@ async fn a_node_left_with_a_cut_off_leader_keeps_running_and_is_served_after() {
     until(
         "the old leader's stream ends",
         Duration::from_secs(15),
-        || async { three.member(first).ctl.links.stream_of(&n("n1")).is_none() },
+        || async {
+            three
+                .member(first)
+                .ctl
+                .links
+                .stream_of(common::node_uid("n1"))
+                .is_none()
+        },
     )
     .await;
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1470,7 +1511,12 @@ async fn a_controller_built_earlier_serves_a_node_after_one_built_later() {
         "served by the restarted",
         Duration::from_secs(30),
         || async {
-            three.member(later).ctl.links.stream_of(&n("n1")).is_some()
+            three
+                .member(later)
+                .ctl
+                .links
+                .stream_of(common::node_uid("n1"))
+                .is_some()
                 && torngat_agent::controllers::read_fence(dir.path())
                     .is_some_and(|f| f.revision >= before.revision + 30)
         },
@@ -1486,7 +1532,7 @@ async fn a_controller_built_earlier_serves_a_node_after_one_built_later() {
                 .member(earlier)
                 .ctl
                 .links
-                .stream_of(&n("n1"))
+                .stream_of(common::node_uid("n1"))
                 .is_some()
                 && torngat_agent::controllers::read_fence(dir.path())
                     .is_some_and(|f| f.revision > fence.revision)
@@ -1500,7 +1546,7 @@ async fn settled_stream(three: &Three, id: NodeId, node: &str) -> u64 {
     let mut since = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let now = three.member(id).ctl.links.stream_of(&n(node));
+        let now = three.member(id).ctl.links.stream_of(common::node_uid(node));
         if now != stream {
             (stream, since) = (now, Instant::now());
         }
@@ -1549,7 +1595,7 @@ async fn a_hinted_leader_that_served_is_dialed_first_after() {
                 .member(leader)
                 .ctl
                 .links
-                .stream_of(&n(&name))
+                .stream_of(common::node_uid(&name))
                 .is_some_and(|s| s != first)
         },
     )
@@ -1703,20 +1749,28 @@ fn api_app(three: &Three, id: NodeId) -> axum::Router {
     let consoles = Consoles::new(
         move |node, uid, bytes| {
             let links = links.clone();
-            async move { links.console_output(&node, uid, bytes).await.map_err(error) }
+            async move {
+                links
+                    .console_output(node.uid, uid, bytes)
+                    .await
+                    .map_err(error)
+            }
         },
         move |node, uid, write| {
             let links = open_links.clone();
             async move {
-                let s = links.open_console(&node, uid, write).await.map_err(|e| {
-                    match e {
-                        // Not connected to this controller (yet).
-                        torngat_controller::links::LinkError::NotConnected => {
-                            ConsoleError::Unreachable
+                let s = links
+                    .open_console(node.uid, uid, write)
+                    .await
+                    .map_err(|e| {
+                        match e {
+                            // Not connected to this controller (yet).
+                            torngat_controller::links::LinkError::NotConnected => {
+                                ConsoleError::Unreachable
+                            }
+                            e => error(e),
                         }
-                        e => error(e),
-                    }
-                })?;
+                    })?;
                 Ok(ConsoleSession {
                     input: s.input,
                     output: s.output,
@@ -2190,7 +2244,14 @@ async fn a_node_keeps_its_instances_across_leaders_of_two_numbers() {
         until(
             &format!("served by m{to}"),
             Duration::from_secs(30),
-            || async { three.member(to).ctl.links.stream_of(&n("n1")).is_some() },
+            || async {
+                three
+                    .member(to)
+                    .ctl
+                    .links
+                    .stream_of(common::node_uid("n1"))
+                    .is_some()
+            },
         )
         .await;
         assert_eq!(number().await, Some(1), "after m{to}");
@@ -2642,7 +2703,7 @@ impl Three {
 
     /// The session of `node` with member `id` (its `Requests` link, a new one per session).
     fn session_of(&self, id: NodeId, node: &str) -> Option<u64> {
-        self.member(id).ctl.links.stream_of(&n(node))
+        self.member(id).ctl.links.stream_of(common::node_uid(node))
     }
 }
 
@@ -2769,8 +2830,20 @@ async fn the_leader_keeps_a_node_live_whose_stream_is_elsewhere() {
     // Longer than liveness lasts without a heartbeat.
     let until_t = Instant::now() + torngat_controller::LIVENESS_TIMEOUT + Duration::from_secs(2);
     while Instant::now() < until_t {
-        assert!(three.member(v.leader).ctl.live.is_live(&n(&name)));
-        assert!(!three.member(v.follower).ctl.live.is_live(&n(&name)));
+        assert!(
+            three
+                .member(v.leader)
+                .ctl
+                .live
+                .is_live(common::node_uid(&name))
+        );
+        assert!(
+            !three
+                .member(v.follower)
+                .ctl
+                .live
+                .is_live(common::node_uid(&name))
+        );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert!(three.streams(v.follower, &name), "the stream stayed");

@@ -1474,6 +1474,19 @@ async fn remove_node(
             }
         }
     }
+    // The join tokens bound to its name go first (#181, owner's decision Q185 a): none is made
+    // while its record or identity is there, so none comes after. A removal that fails from here
+    // on leaves them deleted.
+    match crate::join_tokens::delete_bound_to(&st, &n).await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(node = %n, count, "join tokens bound to the node deleted"),
+        Err(e) => {
+            if let Some((_, was)) = decommissioned {
+                undecommission(st.store.clone(), key, was).await;
+            }
+            return Err(e);
+        }
+    }
     // A node that joins again under this name starts without a check of its boot, and its
     // removals of `compute` from 1.
     finish_removal(&st, &n, key, decommissioned, identity, enrolled).await?;
@@ -1788,5 +1801,28 @@ mod tests {
         );
         assert_eq!(st.store.get(&key).await.unwrap().unwrap().value, changed);
         st.store.shutdown().await.unwrap();
+    }
+
+    /// #181 (docs/SECURITY-NOTES.md, node identity / join): a node's removal deletes the join
+    /// tokens bound to its name after its second check of what is on it and before the write that
+    /// removes its record and identity; a failure to delete them puts the node back and stops.
+    #[test]
+    fn a_removal_deletes_its_tokens_before_its_record_and_identity_go() {
+        let src = include_str!("handlers.rs");
+        let at = src.find("async fn remove_node(").expect("remove_node");
+        let body = &src[at..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        let mut at = 0;
+        for step in [
+            "match on_node(&st, &n).await {",
+            "match crate::join_tokens::delete_bound_to(&st, &n).await {",
+            "undecommission(st.store.clone(), key, was).await;",
+            "return Err(e);",
+            "finish_removal(&st, &n, key, decommissioned, identity, enrolled).await?;",
+        ] {
+            at += body[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("remove_node lacks {step:?} in its place"));
+        }
     }
 }

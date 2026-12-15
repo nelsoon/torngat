@@ -2,8 +2,9 @@
 //! `Register`: the agent sends it in its first registration and again at once when the daemon
 //! changes it, not at the next look of its status (60 s); the controller stores it with the node,
 //! validated with the rest of the status, and the leader's removal pass reads it from there only
-//! (RR-3). A test program of its own: the report is a global of the agent's process, which another
-//! test's sessions would send.
+//! (RR-3). The member fault (`status.member_fault`, #141) too: sent at once when it changes. A
+//! test program of its own: the reports are globals of the agent's process, which another test's
+//! sessions would send (each test here reads only the field it sets).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -90,11 +91,16 @@ async fn until_stored(e: &Env, want: &Option<MembershipReport>, within: std::tim
     }
 }
 
+/// The tests here that run an agent session hold this, one at a time: the status loop is woken by
+/// one process-wide notice (`inventory::changed`), which wakes one session only.
+static SESSIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// RR-2 (#240, spec section 6 step 3, M4): the membership the daemon sets is in the session's
 /// registration, and a change is sent at once (well within the status loop's 60 s), stored with
 /// the node as reported.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_membership_is_sent_at_once_when_it_changes() {
+    let _one = SESSIONS.lock().await;
     let e = env(Vec::new(), false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let uid = "00112233445566778899aabbccddeeff";
@@ -124,6 +130,57 @@ async fn the_membership_is_sent_at_once_when_it_changes() {
     });
     assert!(torngat_agent::inventory::set_membership(cleared.clone()));
     until_stored(&e, &cleared, std::time::Duration::from_secs(10)).await;
+    task.abort();
+    let _ = task.await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// #141 PR 2: the member fault the daemon relays is in the session's registration, and a change
+/// is sent at once (well within the status loop's 60 s), stored with the node as reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_member_fault_is_sent_at_once_when_it_changes() {
+    let _one = SESSIONS.lock().await;
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let fault = || async {
+        let v = e
+            .store
+            .get(&torngat_controller::keys::node(&n("n1")).unwrap())
+            .await
+            .unwrap()?;
+        serde_json::from_slice::<Node>(&v.value)
+            .unwrap()
+            .status
+            .member_fault
+    };
+    let until = |want: Option<&'static str>, within: std::time::Duration| {
+        let fault = &fault;
+        async move {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let got = fault().await;
+                if got.as_deref() == want {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "stored {got:?}, not {want:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    };
+    torngat_agent::inventory::set_member_fault(Some("cannot_catch_up".into()));
+    let tree = host_tree();
+    let kept = Kept::with_host_root(tree.path().to_path_buf());
+    let task = session(&cfg, &kept);
+    until(Some("cannot_catch_up"), std::time::Duration::from_secs(30)).await;
+    // The first look done: the next is a minute away.
+    while kept.looks() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    torngat_agent::inventory::set_member_fault(None);
+    until(None, std::time::Duration::from_secs(10)).await;
     task.abort();
     let _ = task.await;
     e.store.shutdown().await.unwrap();

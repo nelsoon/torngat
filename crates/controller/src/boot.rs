@@ -230,7 +230,12 @@ async fn check_now(ctl: &Controller, node: &Name) -> Result<(BootCheck, Option<u
             None,
         ));
     };
-    let answer = ctl.links.prove_boot(node, &nonce).await;
+    // Asked of the node this identity admits, by its id (#181); an identity without one admits
+    // no node, so no node of it is connected.
+    let answer = match ident.node_uid {
+        Some(uid) => ctl.links.prove_boot(uid, &nonce).await,
+        None => Err(LinkError::NotConnected),
+    };
     // Taken whatever came back: a nonce is used once.
     let fresh = ctl.boot_nonces.redeem(&nonce, Instant::now());
     let (q, stream) = match answer {
@@ -302,6 +307,14 @@ mod tests {
         Name::new(s).unwrap()
     }
 
+    /// `node` as the control service sees it: its id is the one [`enroll`] records (#181).
+    fn caller(node: &Name) -> crate::identity::Caller {
+        crate::identity::Caller {
+            name: node.clone(),
+            uid: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, node.as_str().as_bytes()),
+        }
+    }
+
     /// Records `node`'s identity: its key held as `storage`, with `ak` as its attestation key.
     async fn enroll(ctl: &Controller, node: &Name, storage: KeyStorage, ak: Option<&SoftAk>) {
         let now = OffsetDateTime::now_utc();
@@ -313,7 +326,7 @@ mod tests {
             ek_sha256: None,
             renewal_token: None,
             ak_sha256: ak.map(|a| torngat_attest::boot::ak_sha256(a.public())),
-            node_uid: Some(uuid::Uuid::now_v7()),
+            node_uid: Some(caller(node).uid),
         };
         crate::identity::enroll(&ctl.store, node, &ident)
             .await
@@ -327,7 +340,7 @@ mod tests {
         node: &Name,
         answer: impl Fn(Vec<u8>) -> Option<node_answer::Answer> + Send + 'static,
     ) {
-        let (opened, mut rx) = ctl.links.open(node);
+        let (opened, mut rx) = ctl.links.open(&caller(node));
         tokio::spawn(async move {
             while let Some(r) = rx.recv().await {
                 let Some(node_request::Request::ProveBoot(p)) = r.request else {
@@ -498,16 +511,16 @@ mod tests {
             assert!(ctl.boot_nonces.redeem(nonce, now));
         }
         // Too many requests waiting for the node's answers: the link refuses another.
-        let (_opened, _silent) = ctl.links.open(&n("n1"));
+        let (_opened, _silent) = ctl.links.open(&caller(&n("n1")));
         for _ in 0..16 {
             let links = ctl.links.clone();
             tokio::spawn(async move {
                 let _ = links
-                    .console_output(&n("n1"), uuid::Uuid::now_v7(), 1)
+                    .console_output(caller(&n("n1")).uid, uuid::Uuid::now_v7(), 1)
                     .await;
             });
         }
-        while ctl.links.pending(&n("n1")) < 16 {
+        while ctl.links.pending(caller(&n("n1")).uid) < 16 {
             tokio::task::yield_now().await;
         }
         let check = prove_boot(&ctl, &n("n1")).await.unwrap();
@@ -551,7 +564,7 @@ mod tests {
             ek_sha256: None,
             renewal_token: None,
             ak_sha256: Some(torngat_attest::boot::ak_sha256(b"not a TPMT_PUBLIC")),
-            node_uid: Some(uuid::Uuid::now_v7()),
+            node_uid: Some(caller(&n("n1")).uid),
         };
         crate::identity::enroll(&ctl.store, &n("n1"), &ident)
             .await
