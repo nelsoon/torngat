@@ -923,19 +923,31 @@ mod tests {
         assert!(!reported(&Phase::default(), out));
     }
 
-    fn which_sleep() -> PathBuf {
-        ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|p| p.exists())
-            .unwrap()
+    /// Waits (at most 5 s) until `child` has executed its program: right after `spawn` its name
+    /// is still the test binary's. `name` is the kernel's (15 bytes) name of the program.
+    fn exec_done(child: &std::process::Child, name: &str) {
+        let start = Instant::now();
+        loop {
+            let found = std::fs::read(format!("/proc/{}/comm", child.id())).unwrap_or_default();
+            if found.strip_suffix(b"\n").unwrap_or(&found) == name.as_bytes() {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{} never became {name:?}: {found:?}",
+                child.id()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn sleeper() -> std::process::Child {
-        std::process::Command::new("sleep")
+        let child = std::process::Command::new("sleep")
             .arg("60")
             .spawn()
-            .unwrap()
+            .unwrap();
+        exec_done(&child, "sleep");
+        child
     }
 
     /// Kills the process it is given by its id (a `sleep` of the test's own, by a pid file too),
@@ -1020,6 +1032,7 @@ mod tests {
     #[test]
     fn a_zombie_is_not_a_controller() {
         let mut child = std::process::Command::new("true").spawn().unwrap();
+        exec_done(&child, "true");
         let pid = child.id() as i32;
         // Until it has ended and not been waited for, it is a zombie.
         let start = Instant::now();
@@ -1042,15 +1055,33 @@ mod tests {
         assert!(has_comm(pid, "sleep").is_ok());
         assert!(has_comm(pid, "sleepx").is_err());
         assert!(has_comm(pid, "slee").is_err());
+        // A script of a long name: its process is named by the script (a link to `sleep` would not
+        // do, which may be one program that decides by its name).
         let mut link = std::env::temp_dir();
         link.push(format!("loadtest-a-long-name-{}", std::process::id()));
         std::fs::remove_file(&link).ok();
-        std::os::unix::fs::symlink(which_sleep(), &link).unwrap();
-        let mut long = std::process::Command::new(&link).arg("60").spawn().unwrap();
+        std::fs::write(&link, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+        std::fs::set_permissions(&link, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        // Another test's fork may hold the file open for a moment ("text file busy").
+        let mut long = (0..50)
+            .find_map(|_| match std::process::Command::new(&link).spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    None
+                }
+                r => Some(r.unwrap()),
+            })
+            .unwrap();
         let name = link.file_name().unwrap().to_str().unwrap().to_owned();
         assert!(name.len() > 15);
+        exec_done(&long, &name[..15]);
         let pid_long = long.id() as i32;
-        assert!(has_comm(pid_long, &name).is_ok(), "the full name");
+        assert!(
+            has_comm(pid_long, &name).is_ok(),
+            "the full name: {:?}",
+            has_comm(pid_long, &name)
+        );
         assert!(
             has_comm(pid_long, &name[..15]).is_ok(),
             "the kernel's 15 bytes"
