@@ -548,12 +548,12 @@ mod tests {
         (dir, Controller::new(store, key))
     }
 
-    /// [`controller`], its store's writes answered within 60 s: a test may hold the apply for
-    /// longer than the store's write timeout.
+    /// [`controller`], its store's reads and writes answered within 60 s: a test may hold the
+    /// apply for longer than the store's read or write timeout.
     async fn patient_controller() -> (tempfile::TempDir, Controller) {
         let (dir, store) = store().await;
         let long = std::time::Duration::from_secs(60);
-        let store = store.with_timeouts(torngat_store::READ_TIMEOUT, long);
+        let store = store.with_timeouts(long, long);
         let key = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
         (dir, Controller::new(store, key))
     }
@@ -1046,7 +1046,7 @@ mod tests {
         let mut mid_burst = 0;
         for seed in 0..8u64 {
             let mut rng = torngat_store::testnet::SplitMix64::new(seed);
-            let (_dir, ctl) = controller().await;
+            let (_dir, ctl) = patient_controller().await;
             for (name, mem) in BURST_NODES {
                 put_node_of(&ctl, name, mem).await;
             }
