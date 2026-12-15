@@ -42,6 +42,7 @@ mod sync_service;
 pub mod tls;
 pub mod tpm_roots;
 pub mod volume_keys;
+mod write_budget;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -145,6 +146,8 @@ pub struct Controller {
     /// [`Controller::sync_stream_of`]).
     #[cfg(any(test, feature = "test-util"))]
     served_index: ServedIndex,
+    #[cfg(any(test, feature = "test-util"))]
+    enforced_budget: Option<(u32, Duration)>,
 }
 
 /// The node index of a controller's control service, set when the service starts (tests only).
@@ -176,6 +179,8 @@ impl Controller {
             views: scheduler::Views::default(),
             #[cfg(any(test, feature = "test-util"))]
             served_index: ServedIndex::default(),
+            #[cfg(any(test, feature = "test-util"))]
+            enforced_budget: None,
             store,
         }
     }
@@ -203,6 +208,14 @@ impl Controller {
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn note_index(&self, index: &node_index::NodeIndex) {
         let _ = self.served_index.0.set(index.clone());
+    }
+
+    /// Makes the control service refuse a node's writes past a write budget of `burst`, refilled
+    /// at one a `every` (tests of what enforcement does: the product only counts, #158).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_enforced_write_budget(mut self, burst: u32, every: Duration) -> Self {
+        self.enforced_budget = Some((burst, every));
+        self
     }
 
     /// Speaks the control protocol numbers `speaks` instead of this release's: for tests of a
@@ -671,6 +684,29 @@ impl Stop {
     }
 }
 
+/// What bounds a connection to the control endpoint (#158).
+#[derive(Debug, Clone, Copy)]
+struct ControlLimits {
+    /// Longest a call may take to be answered. A streaming call is answered when its stream
+    /// starts: the stream itself is not bounded by it.
+    timeout: Duration,
+}
+
+/// A store write gives up at 10 s and a read at 5 s: 30 s is the join endpoint's too. There is no
+/// limit of calls in flight on the connection: it would make a heartbeat wait behind slow
+/// reports. The writing calls are limited per node instead ([`write_budget::WriteSlots`]).
+const CONTROL_LIMITS: ControlLimits = ControlLimits {
+    timeout: Duration::from_secs(30),
+};
+
+/// The server of the control endpoint, with its per-connection limits.
+fn control_server(limits: ControlLimits) -> tonic::transport::Server {
+    tonic::transport::Server::builder()
+        .timeout(limits.timeout)
+        // Per connection; a node has one sync stream at a time.
+        .max_concurrent_streams(32)
+}
+
 /// Serves the control protocol on a bound listener, with mandatory client certificates signed
 /// by `tls.client_ca_pem`, until `stop` ([`Stop`]). Every call passes the gate first ([`Gated`],
 /// [`leader::admit`]): refused unless this replica takes itself for the leader, but for a node's
@@ -689,9 +725,7 @@ pub async fn serve(
     let index = service.index().clone();
     let inner = torngat_proto::v1::control_server::ControlServer::new(service)
         .max_decoding_message_size(sync_service::MAX_UP_MESSAGE);
-    let server = tonic::transport::Server::builder()
-        // Per connection; a node has one sync stream at a time.
-        .max_concurrent_streams(32)
+    let server = control_server(CONTROL_LIMITS)
         .add_service(Gated {
             inner,
             leader,
@@ -812,6 +846,11 @@ pub async fn serve_pointing(
         .serve_with_incoming_shutdown(incoming, stop.clone().requested());
     stop.bound(server).await
 }
+
+#[cfg(test)]
+mod control_limits_tests;
+#[cfg(test)]
+mod write_budget_calls;
 
 #[cfg(test)]
 mod pointing_tests {
