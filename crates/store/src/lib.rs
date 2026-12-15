@@ -739,18 +739,41 @@ impl Store {
         (self.ops.reads.load(SeqCst), self.ops.writes.load(SeqCst))
     }
 
-    async fn write(&self, cmd: Command) -> Result<u64, StoreError> {
-        self.check_open()?;
+    /// Counts a write asked of this store ([`Store::op_counts`]).
+    fn count_write(&self) {
         #[cfg(feature = "test-util")]
         self.ops
             .writes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Sends `cmd` to Raft and waits for its answer, within [`WRITE_TIMEOUT`]; with `lead`,
+    /// pinned to that lead ([`Store::transact_in`]).
+    async fn write_in(&self, lead: Option<&LeadToken>, cmd: Command) -> Result<u64, StoreError> {
+        self.check_open()?;
+        self.count_write();
         // Dropping the call at the deadline drops only the wait for its answer: an entry already
         // appended stays in the log and may still commit (see `StoreError::Unavailable`).
-        let res = tokio::time::timeout(self.write_timeout, self.raft.client_write(cmd))
-            .await
-            .map_err(|_| StoreError::Unavailable)?
-            .map_err(|e| write_err(e, |e| self.raft_err(e)))?;
+        let res = tokio::time::timeout(self.write_timeout, async {
+            let Some(lead) = lead else {
+                return self.raft.client_write(cmd).await;
+            };
+            let (responder, answer) = openraft::impls::ProgressResponder::complete_only();
+            self.raft
+                .write(cmd)
+                .with_leader(lead.0)
+                .responder(responder)
+                .await
+                .map_err(RaftError::Fatal)?;
+            match answer.await {
+                Ok(res) => res.map_err(RaftError::APIError),
+                // Raft dropped the answer without giving it (it stopped): unknown, as `stopped`.
+                Err(_) => Err(RaftError::Fatal(openraft::error::Fatal::Stopped)),
+            }
+        })
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+        .map_err(|e| write_err(e, |e| self.raft_err(e)))?;
         match res.data {
             Response::Applied { revision } => Ok(revision),
             Response::PreconditionFailed { current } => {
@@ -759,6 +782,77 @@ impl Store {
             Response::ConditionFailed { failed } => Err(StoreError::ConditionFailed { failed }),
             Response::Invalid { reason } => Err(StoreError::InvalidTransaction(reason)),
             Response::None => Err(StoreError::Raft("unexpected empty response".into())),
+        }
+    }
+
+    async fn write(&self, cmd: Command) -> Result<u64, StoreError> {
+        self.write_in(None, cmd).await
+    }
+
+    /// The lead this replica holds now, from its Raft metrics (no one is asked): openraft's
+    /// committed leader id, its term and this replica's id. A lead lost and won again is another
+    /// lead, with another token: a term has one leader, and a lead won again is a later term.
+    /// [`StoreError::NotLeader`] on a replica that does not run as the leader.
+    ///
+    /// Not proof that this replica still leads (see [`Store::believes_leader`]): take it right
+    /// after [`Store::confirm_leader`], and pin writes to it ([`Store::transact_in`]).
+    pub fn lead_token(&self) -> Result<LeadToken, StoreError> {
+        self.check_open()?;
+        self.raft
+            .as_leader()
+            .map(|l| LeadToken(l.to_committed_leader_id()))
+            .map_err(|f| StoreError::NotLeader {
+                leader: f.leader_id,
+            })
+    }
+
+    /// [`Store::transact`] pinned to `lead`: openraft takes the entry only while its committed
+    /// leader is still `lead`, a check made when its core takes the write, before anything is
+    /// appended (`RaftCore`, `ClientWrite` with an expected leader). Under any other leader,
+    /// this one's lead won again included, the write is refused with [`StoreError::NotLeader`],
+    /// a definite "nothing written". So a pinned write lands in its own lead or never, however
+    /// long it waited in a queue. Bounded, answered and counted as [`Store::transact`]; every
+    /// other answer means what it means there (an entry appended and then discarded on a leader
+    /// change is [`StoreError::Raft`], an unknown outcome, as for any write).
+    ///
+    /// A test pins the files that call it, as [`Store::transact`]'s.
+    pub async fn transact_in(&self, lead: &LeadToken, txn: Transaction) -> Result<u64, StoreError> {
+        txn.check()?;
+        self.write_in(Some(lead), Command::Transaction(txn)).await
+    }
+
+    /// Writes a blank entry (openraft's `write_blank`) and waits until it is applied, within
+    /// [`WRITE_TIMEOUT`]; its log index. It changes no key and wakes no watch (a blank entry makes
+    /// no group of changes). Counted as a write by [`Store::op_counts`].
+    ///
+    /// Once it answers, every write this replica sent to Raft before the call either is applied
+    /// on this replica or will never commit: openraft takes writes in the order they are sent
+    /// and appends them in that order, and an entry of this lead left out of the log by a later
+    /// leader never commits after it. A linearizable read made after it therefore holds every
+    /// such write that landed. For the scheduler's view (#157 PR B, owner's decision Q333 d).
+    ///
+    /// **Its success does not prove that this replica leads**: a blank entry appended before
+    /// this replica stepped down can still be answered once it is applied here. The read after
+    /// it (a read index) and the lead token compared after that read do. It is not pinned to a
+    /// lead (openraft's `write_blank` takes no option, owner's decision Q341 a): a barrier taken
+    /// under another lead belongs to a view of the old lead, whose pinned writes are all refused.
+    ///
+    /// Errors as a write's: [`StoreError::NotLeader`] before anything is appended (a replica
+    /// that does not lead, or whose lease has expired); [`StoreError::Unavailable`] when it was
+    /// not applied in time (a leader cut off within its lease waits); `Closed`, `Raft`, `Io`.
+    /// A barrier that timed out and is applied later changes nothing.
+    pub async fn barrier(&self) -> Result<u64, StoreError> {
+        self.check_open()?;
+        self.count_write();
+        let res = tokio::time::timeout(self.write_timeout, self.raft.write_blank())
+            .await
+            .map_err(|_| StoreError::Unavailable)?
+            .map_err(|e| write_err(e, |e| self.raft_err(e)))?;
+        match res.data {
+            Response::None => Ok(res.log_id.index()),
+            _ => Err(StoreError::Raft(
+                "a blank entry answered as a command".into(),
+            )),
         }
     }
 
@@ -941,13 +1035,20 @@ impl Store {
     /// the call, so that a watcher draining its queue afterwards holds them all. Within
     /// [`READ_TIMEOUT`]. Reads no key: not counted as a read by [`Store::op_counts`].
     pub async fn confirm_leader(&self) -> Result<(), StoreError> {
+        self.confirm_leader_index().await.map(drop)
+    }
+
+    /// [`Store::confirm_leader`], answering the read index of the confirmation: this replica has
+    /// applied every entry up to it, and a watch subscribed before holds every change up to it
+    /// once drained ([`Watch::try_next_group`]).
+    pub async fn confirm_leader_index(&self) -> Result<u64, StoreError> {
         #[cfg(feature = "test-util")]
         if self.refuse_confirmations.load(Ordering::SeqCst) {
             return Err(StoreError::NotLeader { leader: None });
         }
         let deadline = tokio::time::Instant::now() + self.read_timeout;
         let linearizer = self.leader_linearizer(deadline).await?;
-        self.await_ready(linearizer, deadline).await.map(drop)
+        self.await_ready(linearizer, deadline).await
     }
 
     /// [`Store::confirm_leader`] with a bound on each of its two steps, telling a definite answer
@@ -1318,6 +1419,20 @@ impl std::fmt::Debug for LocalRead {
     }
 }
 
+/// One lead of one replica ([`Store::lead_token`]): openraft's committed leader id, a term and
+/// the replica's id. Opaque: only compared, and handed back to pin a write to the lead
+/// ([`Store::transact_in`]). Two tokens are equal only for the same lead; a lead lost and won
+/// again by the same replica has another one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LeadToken(openraft::alias::CommittedLeaderIdOf<TypeConfig>);
+
+/// Shows the term and the replica: neither is secret.
+impl std::fmt::Debug for LeadToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LeadToken({})", self.0)
+    }
+}
+
 /// What a replica must have applied before it answers a read as of the moment the leader gave
 /// it ([`Store::read_index`]), which [`Store::linearized`] waits for on the replica that reads.
 ///
@@ -1518,6 +1633,19 @@ impl Watch {
             }
         }
         Some(self.take_pending())
+    }
+
+    /// [`Watch::next_group`] if one is already queued, without waiting: `None` once the queue is
+    /// empty. A group is given whole, also the rest of one that [`Watch::next`] began.
+    pub fn try_next_group(&mut self) -> Option<Result<Vec<Event>, StoreError>> {
+        if self.pending.is_empty() {
+            let first = match self.try_next()? {
+                Ok(e) => e,
+                Err(e) => return Some(Err(e)),
+            };
+            self.pending.push_front(first);
+        }
+        Some(Ok(std::mem::take(&mut self.pending).into()))
     }
 
     /// The first change of the group in hand.

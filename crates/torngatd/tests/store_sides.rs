@@ -135,6 +135,7 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/controller/src/reachability.rs", &[Scheduling]),
     ("crates/controller/src/removals.rs", &[Scheduling]),
     ("crates/controller/src/scheduler.rs", &[Scheduling]),
+    ("crates/controller/src/scheduler/", &[Scheduling]),
     ("crates/controller/src/service.rs", &[Serving]),
     ("crates/controller/src/storage.rs", &[Scheduling]),
     ("crates/controller/src/sync_", &[Serving]),

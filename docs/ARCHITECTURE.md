@@ -473,7 +473,10 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   keys, backups, the keys given to a controller member and its `ready` step each run only once
   `Store::confirm_leader` has confirmed, just before, that
   this controller leads (a quorum acknowledged it after the call); a round of the scheduler also
-  stops before its next pass once the replica no longer takes itself for the leader. What was
+  stops before its next pass once the replica no longer takes itself for the leader. The
+  scheduler's placement loop (`scheduler::run`) confirms before each of its passes, builds and
+  uses its view only inside the lead it confirmed, and pins each placement to that lead
+  (`Store::transact_in`): a placement lands in the lead it was decided in or never. What was
   past its confirmation when leadership was lost writes nothing that lands: its reads are
   linearizable and its writes compare-and-swap through Raft, which refuses them on a replica
   that no longer leads. Every controller renews its own certificates. The store can change its
@@ -609,22 +612,31 @@ Node hardware is described by a typed, nested inventory (NUMA nodes, GPUs and pa
 virtual functions), and devices are allocated through claims, so topology-aware placement is part
 of the model from day one.
 
-Placement today (#157): the leader's scheduler decides each pending instance in key order from
+Placement today (#157): the leader's scheduler runs in its own loop (`scheduler::run`, beside the
+rounds, #157 PR B1), a pass at once after one that placed something, else one each tick. It
+decides each pending instance in key order from a view of the nodes and the instances kept in
 memory (the node with the most free memory that takes instances, is live and has a place; among
 equals the last in key order), counts it on that node at once, and writes it without waiting for
 the answer, up to 64 placements in flight on a controller; the store groups writes made together
-into one disk sync. A round reads the instances only once every placement written before it was
-answered, also those of a round stopped in the middle, so that it counts the room they took.
-Each placement is one store transaction on the node's record and the instance as the round read
-them (#181), so a refused one gives its room back and is decided again in a later round.
-Instances with disks still go one at a time, their volumes attached first.
+into one disk sync. Each placement is one store transaction on the node's record and the
+instance as the view holds them (#181), pinned to the lead it was decided in, so a refused one
+gives its room back and is decided again in a later pass.
 
-Limit: a placement whose write ended with an unknown outcome (the store did not commit it within
-its write timeout, `Unavailable`, or it closed or failed) counts as answered and can still commit
-after the next round read the instances; that round counts its room as free, and a node can get
-more than its memory or its count. Up to 64 writes can be in that state (one before #157). #157
-PR B closes it: the room stays assumed until the scheduler's view has applied the write's
-revision, and the view is rebuilt after a barrier write.
+The view (`crates/controller/src/scheduler/view.rs`) is built once per lead and kept by a task
+that applies the store's changes to the nodes and the instances in order. It is used only while
+it is settled: it is built after every placement call of the controller ended, then a barrier
+(`Store::barrier`, a blank entry applied after every write sent before it), then one
+linearizable read, and the lead is compared after the read; so a placement whose answer was
+unknown (`Unavailable`, `Closed`, `Raft`, `Io`) is in it or can never land. Each later pass
+first waits until the view holds every change up to its own confirmation. An unknown answer
+keeps its room and makes the view unsettled, as does a feed that lags or ends, a pass dropped
+with writes in flight, or a view that does not reach the pass's confirmation in time; the next pass
+builds it again. A barrier's success does not prove the lead; the read and the lead compared
+after it do. While the store answers no barrier or read in time, nothing is placed: the
+scheduler is paused (`store_unanswered`), and says so in the log once, then each minute, and
+when it places again. Instances with disks are placed by the same loop, from the `World` the
+round reads and hands it (used by one pass, dropped if read in another lead); one that the
+`World` does not list yet waits. They still go one at a time, their volumes attached first.
 
 A new instance without disks costs four store writes: the API's create (the instance and its
 operation in one transaction), its placement, its node's report, and the operation done with the
@@ -1112,7 +1124,9 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   matched exactly (Q288 a). The controller program knows its caller by the socket and checks the
   kernel's credentials. It offers reads and watches, writes under the caller's list of key
   prefixes, and, to the serving program only, named operations. The scheduling program has no
-  operation.
+  operation. Its scheduler needs two calls of the store beyond reads, watches and conditional
+  writes (#157 PR B1): a barrier (`Store::barrier`) and a write pinned to the lead it confirmed
+  (`Store::lead_token`, `Store::transact_in`); the seam must carry both.
 - **Named operations** (the only way to the keys): `Join.*` (begin, finish, resume, renew with a
   token), `Node.RenewCertificate`, `Member.FirstCertificates`, `Volume.Key`, `Server.Certificate`,
   `Backup.Make`, `Members.*` (grant, remove, renew, set an address), `AdminKeys.Replace`,

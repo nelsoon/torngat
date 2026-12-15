@@ -2237,13 +2237,14 @@ fn wait_applied_is_called_only_where_allowed() {
 /// its node record is as read), the API's join tokens (`crates/apiserver/src/join_tokens.rs`,
 /// #181: a token bound to a name made on the condition that the name has no node record and no
 /// identity), the node index's tests (`crates/controller/src/node_index/tests.rs`: a
-/// transaction's changes reach a node whole) and the leader's operation pass
+/// transaction's changes reach a node whole), the leader's operation pass
 /// (`crates/controller/src/ops.rs`, #157: an operation done and its instance's link cleared in one
-/// write, on the condition that the instance is as read). A change that adds a caller adds its
-/// file here by name.
+/// write, on the condition that the instance is as read) and the scheduler view's tests
+/// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1: a change of two keys in one
+/// entry reaches the view whole). A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 10] = [
+    const ALLOWED: [&str; 11] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
@@ -2254,6 +2255,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/apiserver/src/join_tokens.rs",
         "crates/controller/src/node_index/tests.rs",
         "crates/controller/src/ops.rs",
+        "crates/controller/src/scheduler/view/tests/mod.rs",
     ];
     let found = files_using("transact");
     assert!(
@@ -2288,8 +2290,9 @@ fn transact_is_called_only_where_allowed() {
 /// node (`crates/controller/src/node_refs.rs`, #181, likewise), the API's objects made on a node
 /// (`crates/apiserver/src/crud.rs`, #181, likewise), the API's join tokens
 /// (`crates/apiserver/src/join_tokens.rs`, #181, likewise), the node index's tests
-/// (`crates/controller/src/node_index/tests.rs`) and the leader's operation pass
-/// (`crates/controller/src/ops.rs`, #157, likewise). (A struct literal or
+/// (`crates/controller/src/node_index/tests.rs`), the leader's operation pass
+/// (`crates/controller/src/ops.rs`, #157, likewise) and the scheduler view's tests
+/// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1). (A struct literal or
 /// a decoded entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {
@@ -2307,6 +2310,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/join_tokens.rs"
             || f == "crates/controller/src/node_index/tests.rs"
             || f == "crates/controller/src/ops.rs"
+            || f == "crates/controller/src/scheduler/view/tests/mod.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {
         let found = files_using(ident);
@@ -2327,6 +2331,30 @@ fn a_transaction_entry_is_made_only_where_allowed() {
     ));
     assert!(uses("types::Transaction::new(c, o)", "Transaction::new"));
     assert!(!uses("Command::TransactionX", "Command::Transaction"));
+}
+
+/// `transact_in` (#157 PR B1: a transaction pinned to a lead) is `transact` with a lead; its
+/// callers are pinned by file as `transact`'s: its definition, the store's tests and the
+/// scheduler's placements (`crates/controller/src/node_refs.rs`, `place_in`). A change that adds
+/// a caller adds its file here by name.
+#[test]
+fn transact_in_is_called_only_where_allowed() {
+    const ALLOWED: [&str; 2] = [
+        "crates/store/src/lib.rs",
+        "crates/controller/src/node_refs.rs",
+    ];
+    let found = files_using("transact_in");
+    assert!(
+        found
+            .iter()
+            .all(|f| f.starts_with("crates/store/tests/") || ALLOWED.contains(&f.as_str())),
+        "Store::transact_in used where the design does not allow it: {found:?}"
+    );
+    for f in ALLOWED {
+        assert!(found.iter().any(|x| x == f), "{f}: {found:?}");
+    }
+    assert!(uses("s.transact_in(&t, x)", "transact_in"));
+    assert!(!uses("s.transact(t)", "transact_in"));
 }
 
 /// Readers never see part of a transaction (#258): each view of the state (a local view, a

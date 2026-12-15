@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use torngat_api::Name;
 use torngat_api::node::Node;
-use torngat_store::{Condition, Key, Operation, Store, StoreError, Transaction};
+use torngat_store::{Condition, Key, LeadToken, Operation, Store, StoreError, Transaction};
 use uuid::Uuid;
 
 use crate::keys;
@@ -111,10 +111,37 @@ pub(crate) async fn place(
     store: &Store,
     node: &Name,
     node_rev: u64,
-    (key, rev): (Key, u64),
+    at: (Key, u64),
     value: Vec<u8>,
 ) -> Result<Placed, ScheduleError> {
-    let txn = Transaction::new(
+    let txn = guarded(node, node_rev, at, value)?;
+    placed(store.transact(txn).await)
+}
+
+/// [`place`] pinned to `lead` ([`Store::transact_in`], #157 PR B1, owner's decision Q340 a): the
+/// write lands in that lead or never; under any other lead it is refused with
+/// [`StoreError::NotLeader`] before anything is appended. The scheduler's placements of instances.
+pub(crate) async fn place_in(
+    store: &Store,
+    lead: &LeadToken,
+    node: &Name,
+    node_rev: u64,
+    at: (Key, u64),
+    value: Vec<u8>,
+) -> Result<Placed, ScheduleError> {
+    let txn = guarded(node, node_rev, at, value)?;
+    placed(store.transact_in(lead, txn).await)
+}
+
+/// The transaction of [`place`]: `value` at `key`, on the condition that the node's record is at
+/// `node_rev` and the object at `rev`.
+fn guarded(
+    node: &Name,
+    node_rev: u64,
+    (key, rev): (Key, u64),
+    value: Vec<u8>,
+) -> Result<Transaction, ScheduleError> {
+    Ok(Transaction::new(
         vec![
             Condition::Revision {
                 key: keys::node(node)?,
@@ -126,8 +153,12 @@ pub(crate) async fn place(
             },
         ],
         vec![Operation::Put { key, value }],
-    );
-    match store.transact(txn).await {
+    ))
+}
+
+/// What the store's answer to [`guarded`] says.
+fn placed(answer: Result<u64, StoreError>) -> Result<Placed, ScheduleError> {
+    match answer {
         Ok(_) => Ok(Placed::Done),
         Err(StoreError::ConditionFailed { failed }) if failed.iter().any(|f| f.position == 1) => {
             Ok(Placed::ObjectChanged)
