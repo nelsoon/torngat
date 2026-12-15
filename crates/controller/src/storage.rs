@@ -419,8 +419,14 @@ async fn grow(store: &Store, v: &Volume) -> Result<bool, PlaceError> {
 }
 
 /// The last step of a deletion: no key for the uid again (`Volume.DestroyKey`, which checks that
-/// the volume is being deleted), then the object goes.
-async fn remove_volume(seam: &Seam, v: &Volume) -> Result<(), tonic::Status> {
+/// the volume is being deleted), then the object goes. Both writes give back: never refused by
+/// the node's write budget (#158).
+async fn remove_volume(
+    seam: &Seam,
+    v: &Volume,
+    spend: crate::write_budget::Spend<'_>,
+) -> Result<(), tonic::Status> {
+    spend.exempt();
     seam.destroy_volume_key(&v.metadata.scope, &v.metadata.name, v.metadata.uid)
         .await
         .map_err(crate::service::op_status)?;
@@ -432,6 +438,7 @@ async fn remove_volume(seam: &Seam, v: &Volume) -> Result<(), tonic::Status> {
         if cur.metadata.uid != v.metadata.uid {
             return Ok(());
         }
+        spend.exempt();
         match seam.delete(key.clone(), Precondition::Revision(rev)).await {
             Ok(_) => return Ok(()),
             Err(StoreError::PreconditionFailed { .. }) => continue,
@@ -527,6 +534,7 @@ pub(crate) async fn report_pool(
     node: &crate::identity::Caller,
     name: &Name,
     r: PoolState,
+    spend: crate::write_budget::Spend<'_>,
 ) -> Result<(), tonic::Status> {
     let unit = r.allocation_unit_bytes;
     if r.ready && (!unit.is_power_of_two() || unit > MAX_ALLOCATION_UNIT) {
@@ -610,6 +618,11 @@ pub(crate) async fn report_pool(
         if new == p.status {
             return false;
         }
+        // A pool released gives back: never refused (#158).
+        if let Err(s) = spend.write(r.released) {
+            refusal = Some(s);
+            return false;
+        }
         p.status = new;
         p.metadata.etag = None;
         true
@@ -675,6 +688,7 @@ pub(crate) async fn report_volume(
     scope: &Scope,
     name: &Name,
     r: VolumeState,
+    spend: crate::write_budget::Spend<'_>,
 ) -> Result<(), tonic::Status> {
     let (v, pool_ref) = node_volume(seam, node, scope, name, r.uid).await?;
     if r.deleted {
@@ -690,16 +704,20 @@ pub(crate) async fn report_volume(
             if p.metadata.uid != pool_ref.uid {
                 return false;
             }
+            // A volume deleted gives back, in all three writes: never refused (#158).
+            spend.exempt();
             p.status.release(&r.uid);
             p.metadata.etag = None;
             true
         })
         .await
         .map_err(status)?;
-        return remove_volume(seam, &v).await;
+        return remove_volume(seam, &v, spend).await;
     }
     let key = volume_key(&v).map_err(crate::service::internal)?;
+    let mut refusal = None;
     modify(seam, &key, |cur: &mut Volume| {
+        refusal = None;
         if cur.metadata.uid != r.uid || cur.status.pool.as_ref() != Some(&pool_ref) {
             return false;
         }
@@ -717,13 +735,19 @@ pub(crate) async fn report_volume(
         if new == cur.status {
             return false;
         }
+        // A volume closed gives back: never refused (#158). Not repeatable for free: it must be
+        // reported open again, a charged write, before it closes again.
+        if let Err(s) = spend.write(cur.status.open && !new.open) {
+            refusal = Some(s);
+            return false;
+        }
         cur.status = new;
         cur.metadata.etag = None;
         true
     })
     .await
     .map_err(status)?;
-    Ok(())
+    refusal.map_or(Ok(()), Err)
 }
 
 /// What a node is wanted to hold of storage, encoded (the tests' oracle form).

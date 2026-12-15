@@ -52,6 +52,10 @@ pub struct ControlService {
     /// The control protocol numbers each node was last refused for, to warn once per pair and at
     /// most once a minute per node.
     protocol_faults: Arc<Faults<Speaks>>,
+    /// The store writes each node's calls cause, counted against its budget (#158: count-only).
+    budget: Arc<crate::write_budget::WriteBudget>,
+    /// The places of each node's writing calls in flight.
+    slots: Arc<crate::write_budget::WriteSlots>,
     /// What reaches each node, from which its streams' sets are built.
     index: NodeIndex,
 }
@@ -271,6 +275,23 @@ impl ControlService {
         index.follow_leader(ctl.leader.clone());
         #[cfg(any(test, feature = "test-util"))]
         ctl.note_index(&index);
+        #[cfg(any(test, feature = "test-util"))]
+        let budget = ctl.enforced_budget.map_or_else(
+            crate::write_budget::WriteBudget::count_only,
+            |(burst, every)| {
+                crate::write_budget::WriteBudget::with(
+                    crate::write_budget::Mode::Enforce,
+                    burst,
+                    every,
+                    crate::write_budget::MAX_NODES,
+                    crate::write_budget::LOG_EVERY,
+                )
+            },
+        );
+        #[cfg(not(any(test, feature = "test-util")))]
+        let budget = crate::write_budget::WriteBudget::count_only();
+        let budget = Arc::new(budget);
+        crate::write_budget::log_every_minute(&budget);
         Self {
             sync: crate::sync_service::SyncCtx::new(index.clone(), ctl.seam.clone())
                 .speaking(ctl.control_protocol()),
@@ -280,7 +301,70 @@ impl ControlService {
             host_faults: Arc::default(),
             compute_faults: Arc::default(),
             protocol_faults: Arc::new(Faults::default().spaced(PROTOCOL_FAULT_EVERY)),
+            budget,
+            slots: Arc::default(),
             index,
+        }
+    }
+
+    /// Whether storing `new` over `stored` takes the step that ends the wait of a removal of
+    /// `me`'s controller role that the leader holds: from the leader's own view of the member
+    /// records (a record of `me`, removed, with no cleared mark) and the shared step check of the
+    /// removal pass ([`crate::removals::step_of_removal`]): the stored report was not at the step
+    /// and the new one is. So it cannot be repeated without a charged write in between. Only for
+    /// the write budget (#158, Q319 a): a view that cannot be read says no, and the write is
+    /// charged.
+    async fn takes_a_removal_step(
+        &self,
+        me: &identity::Caller,
+        new: &NodeStatus,
+        stored: &NodeStatus,
+    ) -> bool {
+        use crate::removals::{membership_report_changed, step_of_removal};
+        // The same membership report answers the same for both: no step, and no read.
+        if !membership_report_changed(new, stored) {
+            return false;
+        }
+        // The member view and the pins, never `platform/raft` whole (the serving program's read
+        // list, #144 S2-2; the pins as the node index reads them).
+        let (Ok(view), Ok(pins)) = (
+            torngat_members::view_prefixes(),
+            torngat_members::pins_prefix(),
+        ) else {
+            return false;
+        };
+        let mut prefixes = view.to_vec();
+        prefixes.push(pins);
+        let Ok((rows, _)) = self.ctl.seam.read_prefixes(&prefixes).await else {
+            return false;
+        };
+        let members = torngat_members::Members::from_rows(rows);
+        let cluster = self.ctl.cluster.as_ref().map(ToString::to_string);
+        let uid = cluster.as_deref();
+        members.records().any(|(id, record)| {
+            record.node == me.name
+                && !record.is_current()
+                && matches!(members.cleared(id), Ok(None))
+                && members.pinned(id).is_ok_and(|pinned| {
+                    step_of_removal(id, record, pinned, new, uid).is_some()
+                        && step_of_removal(id, record, pinned, stored, uid).is_none()
+                })
+        })
+    }
+
+    /// A place for a writing call of `me`, waiting for one if 16 of its calls hold them: kept
+    /// until the call ends (#158). By the node's id, so it holds with any number of connections.
+    /// The `None` is unreachable (it means the semaphore was closed, which nothing does): the
+    /// call then goes on without a place.
+    async fn slot(&self, me: &identity::Caller) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.slots.take(me.uid).await
+    }
+
+    /// What the writes of a call of `me` are spent from (#158).
+    fn spend<'a>(&'a self, me: &'a identity::Caller) -> crate::write_budget::Spend<'a> {
+        crate::write_budget::Spend {
+            budget: &self.budget,
+            node: me,
         }
     }
 
@@ -654,6 +738,7 @@ impl Control for ControlService {
         req: Request<RegisterRequest>,
     ) -> Result<Response<RegisterResponse>, Status> {
         let me = identity::authenticate(&self.ctl.seam, &req).await?;
+        let _slot = self.slot(&me).await;
         // When it arrived (once its caller is known): the time a report it carries is stamped with.
         let now = OffsetDateTime::now_utc();
         // Where the node's control connection comes from (the default of its peer address, if it
@@ -765,6 +850,16 @@ impl Control for ControlService {
                 self.ctl.live.touch(&me);
                 return Ok(self.registered());
             }
+            // One token per write proposed, a lost try included. Never refused: the node's first
+            // write (it becomes `active`), and the one that takes the step ending the wait of a
+            // removal of its controller role that the leader holds (#158, Q319 a): a throttled
+            // node must still be able to finish it. Any other change of the compute or the
+            // membership report is charged like every other write.
+            let exempt = matches!(
+                node.status.phase,
+                NodePhase::Provisioning | NodePhase::Joining
+            ) || self.takes_a_removal_step(&me, &status, &node.status).await;
+            self.spend(&me).write(exempt)?;
             node.status = status;
             node.metadata.update_time = Some(OffsetDateTime::now_utc());
             match self
@@ -844,6 +939,7 @@ impl Control for ControlService {
         req: Request<InstanceReport>,
     ) -> Result<Response<ReportResponse>, Status> {
         let me = identity::authenticate(&self.ctl.seam, &req).await?;
+        let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let (scope, name, uid) = project_object(r.org, r.project, r.name, &r.uid)?;
         let phase = match r.phase.as_str() {
@@ -886,6 +982,8 @@ impl Control for ControlService {
             if inst == stored {
                 return Ok(Response::new(ReportResponse {}));
             }
+            // A delete confirmed gives back: never refused (#158).
+            self.spend(&me).write(confirms_delete(&stored, &inst))?;
             match self
                 .ctl
                 .seam
@@ -910,6 +1008,7 @@ impl Control for ControlService {
         req: Request<PoolReport>,
     ) -> Result<Response<ReportResponse>, Status> {
         let me = identity::authenticate(&self.ctl.seam, &req).await?;
+        let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let name = Name::new(r.name).map_err(|_| bad("name"))?;
         let state = storage::PoolState {
@@ -925,7 +1024,7 @@ impl Control for ControlService {
             released: r.released,
             health: r.health.map(pool_health).transpose()?,
         };
-        storage::report_pool(&self.ctl.seam, &me, &name, state).await?;
+        storage::report_pool(&self.ctl.seam, &me, &name, state, self.spend(&me)).await?;
         Ok(Response::new(ReportResponse {}))
     }
 
@@ -934,6 +1033,7 @@ impl Control for ControlService {
         req: Request<VolumeReport>,
     ) -> Result<Response<ReportResponse>, Status> {
         let me = identity::authenticate(&self.ctl.seam, &req).await?;
+        let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
         let state = storage::VolumeState {
@@ -947,7 +1047,7 @@ impl Control for ControlService {
             filled: r.filled,
             message: message(r.message)?,
         };
-        storage::report_volume(&self.ctl.seam, &me, &scope, &name, state).await?;
+        storage::report_volume(&self.ctl.seam, &me, &scope, &name, state, self.spend(&me)).await?;
         Ok(Response::new(ReportResponse {}))
     }
 
@@ -956,6 +1056,7 @@ impl Control for ControlService {
         req: Request<ImageReport>,
     ) -> Result<Response<ReportResponse>, Status> {
         let me = identity::authenticate(&self.ctl.seam, &req).await?;
+        let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
         let format = match r.format.as_str() {
@@ -971,7 +1072,7 @@ impl Control for ControlService {
             failed: r.failed,
             message: message(r.message)?,
         };
-        images::report_image(&self.ctl.seam, &me, &scope, &name, state).await?;
+        images::report_image(&self.ctl.seam, &me, &scope, &name, state, self.spend(&me)).await?;
         Ok(Response::new(ReportResponse {}))
     }
 
@@ -1265,13 +1366,27 @@ impl Control for ControlService {
         req: Request<VolumeKeyRequest>,
     ) -> Result<Response<VolumeKeyResponse>, Status> {
         let me = identity::authenticate(&self.ctl.seam, &req).await?;
+        let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
-        let key = volume_keys::volume_key(&self.ctl, &me, &scope, &name, uid).await?;
+        let key =
+            volume_keys::volume_key(&self.ctl, &me, &scope, &name, uid, self.spend(&me)).await?;
         Ok(Response::new(VolumeKeyResponse {
             key: key.expose().to_vec(),
         }))
     }
+}
+
+/// Whether writing `new` over `stored` confirms the instance's delete (`crate::deletes`): it is
+/// marked, `new` is stopped at the generation that carries the delete or later, and `stored` was
+/// not already. Once confirmed, a report cannot confirm again before it reports the instance
+/// otherwise, so the exemption cannot be repeated for free (#158).
+pub(crate) fn confirms_delete(stored: &Instance, new: &Instance) -> bool {
+    let confirmed = |i: &Instance| {
+        i.status.phase == InstancePhase::Stopped
+            && i.status.observed_generation >= i.metadata.generation
+    };
+    stored.metadata.delete_time.is_some() && confirmed(new) && !confirmed(stored)
 }
 
 /// The instance at `key`, and its revision, if it is this incarnation (`uid`) and assigned to
@@ -1939,6 +2054,176 @@ mod tests {
             }
         }
         s
+    }
+
+    /// Only the calls that write take a place of the node's writing calls (#158), right after
+    /// they authenticate: `Register`, the four reports and `GetVolumeKey`. Never `Heartbeat`, the
+    /// streams or the reads, which must not wait behind them.
+    #[test]
+    fn only_the_writing_calls_take_a_place() {
+        let src = without_comments(include_str!("service.rs"));
+        let src = &src[src
+            .find("impl Control for ControlService {")
+            .expect("the service's impl")..];
+        let src = &src[..src.find("\n}\n").expect("its end")];
+        let writing = [
+            "register",
+            "report_instance",
+            "report_pool",
+            "report_volume",
+            "report_image",
+            "get_volume_key",
+        ];
+        let handlers: Vec<&str> = src.split("    async fn ").skip(1).collect();
+        assert_eq!(handlers.len(), 15);
+        for h in handlers {
+            let name = h.split('(').next().unwrap_or_default();
+            assert_eq!(
+                h.contains("let _slot = self.slot(&me).await;"),
+                writing.contains(&name),
+                "{name}"
+            );
+        }
+    }
+
+    /// Every store write that a control handler can reach passes the node's write budget (#158):
+    /// each function of the files a handler runs in that makes one (`put`, `delete`, `modify`,
+    /// `create_or_get`, a transaction) is either on `SPENDING` and names `spend` in its body, or on
+    /// `OTHER` with its reason. A write in a function on neither list fails this test until it is
+    /// classified. `sync_service`, `links` and `member_certs` (the `Sync`, `Requests`, `Console`
+    /// tasks and the member certificates) make none: the scan finds none there, and a new one
+    /// fails it too.
+    ///
+    /// Not covered: that a function on `SPENDING` spends at every one of its writes (its own tests
+    /// do), and writes through a helper outside these files.
+    #[test]
+    fn every_store_write_of_a_control_call_passes_the_budget() {
+        // (file, function): spends from the node's budget.
+        const SPENDING: [(&str, &str); 8] = [
+            ("service.rs", "register"),
+            ("service.rs", "report_instance"),
+            ("storage.rs", "report_pool"),
+            ("storage.rs", "report_volume"),
+            ("storage.rs", "remove_volume"),
+            ("images.rs", "report_image"),
+            ("volume_keys.rs", "check_and_get"),
+            ("volume_keys.rs", "project_key"),
+        ];
+        // (file, function, why it does not spend).
+        const OTHER: [(&str, &str, &str); 16] = [
+            (
+                "service.rs",
+                "create_first_node",
+                "`torngatd init`, no node's call",
+            ),
+            (
+                "storage.rs",
+                "modify",
+                "the helper: its callers spend in their closures",
+            ),
+            ("storage.rs", "place_volume", "the leader's scheduling"),
+            ("storage.rs", "finish_placing", "the leader's scheduling"),
+            ("storage.rs", "pool_step", "the leader's pool pass"),
+            ("storage.rs", "grow", "the leader's growth of a volume"),
+            ("storage.rs", "sweep", "the leader's sweep of reservations"),
+            ("images.rs", "step", "the leader's image pass"),
+            ("images.rs", "modify_image", "the leader's image pass"),
+            (
+                "volume_keys.rs",
+                "load_platform_key",
+                "startup of the controller",
+            ),
+            (
+                "volume_keys.rs",
+                "create_or_get",
+                "the helper: its callers spend",
+            ),
+            ("volume_keys.rs", "destroy_if_gone", "the leader's pass"),
+            (
+                "volume_keys.rs",
+                "destroy",
+                "its caller `remove_volume` spends exempt per try",
+            ),
+            ("identity.rs", "enroll", "the join, not a control call"),
+            ("identity.rs", "expire_renewal_token", "the leader's pass"),
+            (
+                "identity.rs",
+                "reissue_if",
+                "`RenewCertificate`: one a minute per node (`RenewalLimit`)",
+            ),
+        ];
+        let files = [
+            ("service.rs", include_str!("service.rs")),
+            ("storage.rs", include_str!("storage.rs")),
+            ("images.rs", include_str!("images.rs")),
+            ("volume_keys.rs", include_str!("volume_keys.rs")),
+            ("identity.rs", include_str!("identity.rs")),
+            ("member_certs.rs", include_str!("member_certs.rs")),
+            ("links.rs", include_str!("links.rs")),
+            ("sync_service.rs", include_str!("sync_service.rs")),
+        ];
+        let writes = [
+            ".put(",
+            ".delete(",
+            "modify(",
+            "create_or_get(",
+            ".txn(",
+            ".transaction(",
+        ];
+        let mut found: Vec<(&str, String, bool)> = Vec::new();
+        for (file, src) in files {
+            let code = without_comments(before_test_module(src));
+            let mut starts: Vec<(usize, String)> = Vec::new();
+            let lines: Vec<&str> = code.lines().collect();
+            for (i, l) in lines.iter().enumerate() {
+                let t = l.trim_start();
+                let t = t
+                    .strip_prefix("pub(crate) ")
+                    .or(t.strip_prefix("pub "))
+                    .unwrap_or(t);
+                let t = t.strip_prefix("async ").unwrap_or(t);
+                if let Some(f) = t.strip_prefix("fn ") {
+                    starts.push((i, f.split(['(', '<']).next().unwrap_or_default().to_owned()));
+                }
+            }
+            for (k, (from, name)) in starts.iter().enumerate() {
+                let to = starts.get(k + 1).map_or(lines.len(), |s| s.0);
+                let body = lines[*from..to].join("\n");
+                let calls = body
+                    .lines()
+                    .skip(1)
+                    .any(|l| writes.iter().any(|w| l.contains(w)));
+                if calls {
+                    found.push((file, name.clone(), body.contains("spend")));
+                }
+            }
+        }
+        for (file, name, spends) in &found {
+            let spending = SPENDING.contains(&(*file, name.as_str()));
+            let other = OTHER.iter().any(|(f, n, _)| f == file && n == name);
+            assert!(
+                spending || other,
+                "{file}: `{name}` writes to the store and is on neither list"
+            );
+            assert!(
+                !spending || *spends,
+                "{file}: `{name}` does not name `spend`"
+            );
+        }
+        for (file, name) in SPENDING {
+            assert!(
+                found.iter().any(|(f, n, _)| *f == file && n == name),
+                "{file}: `{name}` is listed but writes nothing"
+            );
+        }
+        for (file, name, why) in OTHER {
+            assert!(
+                found.iter().any(|(f, n, _)| *f == file && n == name),
+                "{file}: `{name}` is listed ({why}) but writes nothing"
+            );
+        }
+        // The matcher itself: the scan sees a write.
+        assert!(writes.iter().any(|w| "store.put(k, v)".contains(w)));
     }
 
     /// Every control RPC authenticates its caller first, with

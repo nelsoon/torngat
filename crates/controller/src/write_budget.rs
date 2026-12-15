@@ -1,0 +1,705 @@
+//! The write budget of a node (#158): a token bucket per node, spent by the store writes its
+//! control calls cause, so that one node changing its reports in a loop cannot flood the store's
+//! log. The arithmetic is that of the `Sync` stream limit ([`crate::sync_service::SyncLimit`]):
+//! whole tokens, one per [`EVERY`], at most [`MAX_NODES`] nodes remembered, and only a full bucket
+//! is ever forgotten, so forgetting gives nothing away.
+//!
+//! - **Charged** writes take a token each: one per store write proposed, a lost compare-and-swap
+//!   try included (the log takes it too). A call that changes nothing proposes none.
+//! - **Exempt** writes are never refused (a write that gives something back: a delete confirmed,
+//!   a volume or a pool released, a volume closed, a node's first registration, and a
+//!   registration only while the leader holds a removal of the node's controller role, and only
+//!   for the one step that ends its wait, `crate::removals::step_of_removal`; any other change of
+//!   the compute or the membership report is charged). They take a token when there is one.
+//! - The bucket is soft state of the leader: a new leader starts every bucket full.
+//! - The bucket knows two modes. [`Mode::Enforce`] refuses a charge on an empty bucket (with the
+//!   time to the next token); [`Mode::CountOnly`] serves it all the same and counts it. The
+//!   product runs in count-only ([`WriteBudget::count_only`]) with no switch: enforcement is a
+//!   later change of its wiring.
+//!
+//! What is counted (never a key, a token or a report's content): writes charged, writes exempt,
+//! charges that found the bucket empty, the nodes in that case, and, in each interval, the lowest
+//! level any bucket reached and the lowest among the nodes that were not over (the margin).
+//! [`WriteBudget::take_summary`] gives what moved since its last call, for one log line a minute; a node over its budget is named in the log at most once a minute.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use uuid::Uuid;
+
+use crate::identity::Caller;
+use crate::service::Faults;
+
+/// Writes a node may cause at once before the rate applies (owner's decision of 2026-12-01 on
+/// #158).
+pub const BURST: u32 = 200;
+
+/// Then, one write per this: 5 a second.
+pub const EVERY: Duration = Duration::from_millis(200);
+
+/// Nodes remembered; past it, those whose bucket is full are forgotten.
+pub const MAX_NODES: usize = 65_536;
+
+/// Writing calls of one node in flight at once; the others wait, they are not refused (a
+/// real agent has about 5 at most). Per node, not per connection: it holds with any number of
+/// connections, and a heartbeat on the same connection never waits behind them.
+pub const WRITES_IN_FLIGHT: usize = 16;
+
+/// The least a refused node is told to wait: with it an honest node that ran dry sends 5 writes,
+/// waits a second, and sends 5 more, which is its rate.
+pub const MIN_RETRY: Duration = Duration::from_secs(1);
+
+/// How often the counters are logged, and a node over its budget is named at most.
+pub const LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// What a charge on an empty bucket does.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "enforcement is wired by a later change (#158)")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Served, and counted.
+    CountOnly,
+    /// Refused, with the time to the next token.
+    Enforce,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens: u32,
+    /// When the last token was counted in.
+    at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    nodes: HashMap<Uuid, Bucket>,
+    /// The nodes found over their budget since the last summary.
+    over: HashSet<Uuid>,
+    /// The lowest level each node's bucket reached since the last summary.
+    low: HashMap<Uuid, u32>,
+}
+
+impl State {
+    fn reached(&mut self, node: Uuid, level: u32) {
+        let low = self.low.entry(node).or_insert(level);
+        *low = (*low).min(level);
+    }
+}
+
+/// What moved since the last summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    /// Charged writes served: with [`Mode::CountOnly`] this includes the `over` ones, which are
+    /// served all the same (in [`Mode::Enforce`] they are refused and not counted here).
+    pub charged: u64,
+    pub exempt: u64,
+    /// Charges that found the bucket empty (refused in [`Mode::Enforce`], served in
+    /// [`Mode::CountOnly`]).
+    pub over: u64,
+    /// Distinct nodes among them.
+    pub nodes_over: usize,
+    /// The lowest level any bucket reached since the last summary (of [`BURST`]).
+    pub lowest_level: u32,
+    /// The lowest level among the nodes that were not over their budget in that time: the margin
+    /// of the nodes that behaved. `None` if every node touched was over.
+    pub lowest_level_not_over: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Totals {
+    charged: u64,
+    exempt: u64,
+    over: u64,
+}
+
+/// The write budget of every node, by the node's id.
+#[derive(Debug)]
+pub struct WriteBudget {
+    mode: Mode,
+    burst: u32,
+    every: Duration,
+    max_nodes: usize,
+    state: Mutex<State>,
+    charged: AtomicU64,
+    exempt: AtomicU64,
+    over: AtomicU64,
+    /// The totals at the last summary.
+    logged: Mutex<Totals>,
+    /// The nodes named in the log for being over, at most once a minute each.
+    named: Faults<u64>,
+}
+
+impl WriteBudget {
+    /// The product's budget: [`BURST`], [`EVERY`], count-only.
+    pub fn count_only() -> Self {
+        Self::with(Mode::CountOnly, BURST, EVERY, MAX_NODES, LOG_EVERY)
+    }
+
+    /// A budget of its own parameters (the tests').
+    pub fn with(
+        mode: Mode,
+        burst: u32,
+        every: Duration,
+        max_nodes: usize,
+        name_every: Duration,
+    ) -> Self {
+        let burst = burst.max(1);
+        Self {
+            mode,
+            burst,
+            every,
+            max_nodes,
+            state: Mutex::default(),
+            charged: AtomicU64::new(0),
+            exempt: AtomicU64::new(0),
+            over: AtomicU64::new(0),
+            logged: Mutex::default(),
+            named: Faults::default().spaced(name_every),
+        }
+    }
+
+    fn refill(&self, b: &mut Bucket, now: Instant) {
+        if self.every.is_zero() {
+            b.tokens = self.burst;
+            b.at = now;
+            return;
+        }
+        let n = now.saturating_duration_since(b.at).as_nanos() / self.every.as_nanos();
+        let n = u32::try_from(n).unwrap_or(u32::MAX);
+        if n > 0 {
+            b.tokens = b.tokens.saturating_add(n).min(self.burst);
+            b.at = if b.tokens == self.burst {
+                now
+            } else {
+                b.at + self.every * n
+            };
+        }
+    }
+
+    /// The bucket of `node` as of `now`, a full one if it has none; making room first, by
+    /// forgetting full buckets only.
+    fn bucket<'a>(&self, st: &'a mut State, node: Uuid, now: Instant) -> &'a mut Bucket {
+        if st.nodes.len() >= self.max_nodes && !st.nodes.contains_key(&node) {
+            st.nodes.retain(|_, b| {
+                let mut b = *b;
+                self.refill(&mut b, now);
+                b.tokens < self.burst
+            });
+        }
+        let b = st.nodes.entry(node).or_insert(Bucket {
+            tokens: self.burst,
+            at: now,
+        });
+        self.refill(b, now);
+        b
+    }
+
+    /// Takes one token of `node` for a write it causes, and says how long to wait if there is
+    /// none: `Err` only in [`Mode::Enforce`]; in [`Mode::CountOnly`] the write goes on and is
+    /// counted. The second is true when the node is to be named in the log (over its budget, and
+    /// not named within the last [`LOG_EVERY`]).
+    fn charge_at(&self, node: Uuid, now: Instant) -> (Result<(), Duration>, bool) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let b = self.bucket(&mut st, node, now);
+        if b.tokens > 0 {
+            b.tokens -= 1;
+            let left = b.tokens;
+            st.reached(node, left);
+            drop(st);
+            self.charged.fetch_add(1, Ordering::Relaxed);
+            return (Ok(()), false);
+        }
+        let wait = (b.at + self.every).saturating_duration_since(now);
+        st.over.insert(node);
+        st.reached(node, 0);
+        drop(st);
+        self.over.fetch_add(1, Ordering::Relaxed);
+        // Any value that changes with the count: the node is named once per interval, not once.
+        let say = self
+            .named
+            .note_at(node, Some(self.over.load(Ordering::Relaxed)), now);
+        match self.mode {
+            Mode::CountOnly => {
+                self.charged.fetch_add(1, Ordering::Relaxed);
+                (Ok(()), say)
+            }
+            Mode::Enforce => (Err(wait), say),
+        }
+    }
+
+    /// Takes one token of `node` for a write that is never refused, if there is one.
+    fn exempt_at(&self, node: Uuid, now: Instant) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let b = self.bucket(&mut st, node, now);
+        b.tokens = b.tokens.saturating_sub(1);
+        let left = b.tokens;
+        st.reached(node, left);
+        drop(st);
+        self.exempt.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A charged write of `node`, about to be proposed: `Err(wait)` when it is to be refused
+    /// ([`Mode::Enforce`] with an empty bucket).
+    pub fn charge(&self, node: &Caller) -> Result<(), Duration> {
+        let (verdict, say) = self.charge_at(node.uid, Instant::now());
+        if say {
+            tracing::warn!(node = %node, "node over its write budget");
+        }
+        verdict
+    }
+
+    /// An exempt write of `node`, about to be proposed: counted, never refused.
+    pub fn exempt(&self, node: &Caller) {
+        self.exempt_at(node.uid, Instant::now());
+    }
+
+    /// What moved since the last call, or `None` if nothing did.
+    pub fn take_summary(&self) -> Option<Summary> {
+        let now = Totals {
+            charged: self.charged.load(Ordering::Relaxed),
+            exempt: self.exempt.load(Ordering::Relaxed),
+            over: self.over.load(Ordering::Relaxed),
+        };
+        let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = std::mem::replace(&mut *logged, now);
+        drop(logged);
+        let (over, low) = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (std::mem::take(&mut st.over), std::mem::take(&mut st.low))
+        };
+        let lowest_level = low.values().copied().min().unwrap_or(self.burst);
+        let lowest_level_not_over = low
+            .iter()
+            .filter(|(n, _)| !over.contains(n))
+            .map(|(_, l)| *l)
+            .min();
+        let moved =
+            now.charged != before.charged || now.exempt != before.exempt || now.over != before.over;
+        moved.then(|| Summary {
+            charged: now.charged - before.charged,
+            exempt: now.exempt - before.exempt,
+            over: now.over - before.over,
+            nodes_over: over.len(),
+            lowest_level,
+            lowest_level_not_over,
+        })
+    }
+
+    /// How many nodes it remembers.
+    #[cfg(test)]
+    fn remembered(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nodes
+            .len()
+    }
+}
+
+/// The places of the writing calls of each node ([`WRITES_IN_FLIGHT`] each), by the node's id.
+/// Only the calls that write take one (`Register`, the four reports, `GetVolumeKey`): never
+/// `Heartbeat`, the streams, or the reads. A node's entry is forgotten only when it has no call
+/// in flight or waiting, so forgetting gives nothing away; past [`MAX_NODES`] idle ones are
+/// dropped when a new node comes.
+#[derive(Debug)]
+pub(crate) struct WriteSlots {
+    per_node: usize,
+    max_nodes: usize,
+    nodes: Mutex<HashMap<Uuid, std::sync::Arc<tokio::sync::Semaphore>>>,
+}
+
+impl Default for WriteSlots {
+    fn default() -> Self {
+        Self::with(WRITES_IN_FLIGHT, MAX_NODES)
+    }
+}
+
+impl WriteSlots {
+    pub(crate) fn with(per_node: usize, max_nodes: usize) -> Self {
+        Self {
+            per_node: per_node.max(1),
+            max_nodes,
+            nodes: Mutex::default(),
+        }
+    }
+
+    /// A place of `node`, waiting for one if its calls hold them all. Given back when the permit
+    /// is dropped: the call ended, failed, or was cut.
+    /// `None` only if the semaphore was closed, which nothing does.
+    pub(crate) async fn take(&self, node: Uuid) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let slots = {
+            let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+            if nodes.len() >= self.max_nodes && !nodes.contains_key(&node) {
+                // Idle: nobody holds or waits on it.
+                nodes.retain(|_, s| std::sync::Arc::strong_count(s) > 1);
+            }
+            nodes
+                .entry(node)
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(self.per_node)))
+                .clone()
+        };
+        slots.acquire_owned().await.ok()
+    }
+
+    #[cfg(test)]
+    fn remembered(&self) -> usize {
+        self.nodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+/// Logs what moved, once a [`LOG_EVERY`], until the budget is dropped. Needs a runtime.
+pub(crate) fn log_every_minute(budget: &std::sync::Arc<WriteBudget>) {
+    let budget = std::sync::Arc::downgrade(budget);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(LOG_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let Some(budget) = budget.upgrade() else {
+                return;
+            };
+            if let Some(s) = budget.take_summary() {
+                tracing::info!(
+                    charged = s.charged,
+                    exempt = s.exempt,
+                    over = s.over,
+                    nodes_over = s.nodes_over,
+                    lowest_level = s.lowest_level,
+                    lowest_level_not_over = s.lowest_level_not_over,
+                    burst = BURST,
+                    "node write budget (count only: nothing is refused)"
+                );
+            }
+        }
+    });
+}
+
+/// The writes of one call of `node`: what a handler spends from.
+#[derive(Clone, Copy)]
+pub(crate) struct Spend<'a> {
+    pub budget: &'a WriteBudget,
+    pub node: &'a Caller,
+}
+
+impl Spend<'_> {
+    /// A charged write is about to be proposed: `RESOURCE_EXHAUSTED` with the time to come back
+    /// (`torngat-retry-after-ms`, at least [`MIN_RETRY`]) if the node's bucket is empty and the
+    /// budget enforces. Count-only always answers `Ok`: the caller's refusal paths are in place
+    /// and never taken.
+    pub fn charged(&self) -> Result<(), tonic::Status> {
+        self.budget.charge(self.node).map_err(|wait| {
+            crate::sync_service::retry_after(
+                tonic::Status::resource_exhausted(
+                    "the node's write budget is used up, retry later",
+                ),
+                wait.max(MIN_RETRY),
+            )
+        })
+    }
+
+    /// A write that gives back is about to be proposed: never refused.
+    pub fn exempt(&self) {
+        self.budget.exempt(self.node);
+    }
+
+    /// [`Spend::exempt`] if `exempt`, else [`Spend::charged`].
+    pub fn write(&self, exempt: bool) -> Result<(), tonic::Status> {
+        if exempt {
+            self.exempt();
+            Ok(())
+        } else {
+            self.charged()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn budget(mode: Mode, burst: u32, max_nodes: usize) -> WriteBudget {
+        WriteBudget::with(
+            mode,
+            burst,
+            Duration::from_millis(200),
+            max_nodes,
+            Duration::from_secs(60),
+        )
+    }
+
+    fn ok(r: (Result<(), Duration>, bool)) -> bool {
+        r.0.is_ok()
+    }
+
+    #[test]
+    fn the_product_budget_is_5_a_second_with_a_burst_of_200() {
+        assert_eq!(BURST, 200);
+        assert_eq!(EVERY * 5, Duration::from_secs(1));
+        assert_eq!(MAX_NODES, 65_536);
+    }
+
+    #[test]
+    fn a_bucket_serves_its_burst_then_one_write_per_200_ms() {
+        let b = budget(Mode::Enforce, 3, 10);
+        let n = Uuid::from_u128(1);
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            assert!(ok(b.charge_at(n, t0)));
+        }
+        let (r, _) = b.charge_at(n, t0);
+        assert_eq!(r, Err(Duration::from_millis(200)));
+        // Whole tokens: 199 ms gives none, 200 ms one, and the wait shrinks as time passes.
+        let (r, _) = b.charge_at(n, t0 + Duration::from_millis(150));
+        assert_eq!(r, Err(Duration::from_millis(50)));
+        assert!(b.charge_at(n, t0 + Duration::from_millis(199)).0.is_err());
+        assert!(ok(b.charge_at(n, t0 + Duration::from_millis(200))));
+        assert!(b.charge_at(n, t0 + Duration::from_millis(200)).0.is_err());
+        // Never more than the burst, however long it waited.
+        let later = t0 + Duration::from_secs(3600);
+        for _ in 0..3 {
+            assert!(ok(b.charge_at(n, later)));
+        }
+        assert!(b.charge_at(n, later).0.is_err());
+    }
+
+    #[test]
+    fn one_node_over_its_budget_leaves_the_others_theirs() {
+        let b = budget(Mode::Enforce, 2, 10);
+        let (a, c) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let t = Instant::now();
+        assert!(ok(b.charge_at(a, t)));
+        assert!(ok(b.charge_at(a, t)));
+        assert!(b.charge_at(a, t).0.is_err());
+        assert!(ok(b.charge_at(c, t)));
+    }
+
+    #[test]
+    fn count_only_serves_an_empty_bucket_and_counts_it() {
+        let b = budget(Mode::CountOnly, 2, 10);
+        let n = Uuid::from_u128(7);
+        let t = Instant::now();
+        for _ in 0..5 {
+            assert!(ok(b.charge_at(n, t)));
+        }
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.charged, s.over, s.nodes_over), (5, 3, 1));
+        assert_eq!(s.lowest_level, 0);
+    }
+
+    #[test]
+    fn enforce_refuses_an_empty_bucket_and_counts_the_refusal_not_a_charge() {
+        let b = budget(Mode::Enforce, 2, 10);
+        let n = Uuid::from_u128(7);
+        let t = Instant::now();
+        for _ in 0..5 {
+            let _ = b.charge_at(n, t);
+        }
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.charged, s.over), (2, 3));
+    }
+
+    #[test]
+    fn an_exempt_write_is_never_refused_and_takes_a_token_when_there_is_one() {
+        for mode in [Mode::CountOnly, Mode::Enforce] {
+            let b = budget(mode, 2, 10);
+            let n = Uuid::from_u128(3);
+            let t = Instant::now();
+            b.exempt_at(n, t);
+            assert!(ok(b.charge_at(n, t)));
+            // Empty now: exempt goes on, takes nothing, and the bucket stays empty (not
+            // negative), so the next charge is over.
+            b.exempt_at(n, t);
+            b.exempt_at(n, t);
+            assert_eq!(ok(b.charge_at(n, t)), mode == Mode::CountOnly);
+            let s = b.take_summary().unwrap();
+            assert_eq!(s.exempt, 3);
+            assert_eq!(s.over, 1);
+            assert_eq!(s.lowest_level, 0);
+        }
+    }
+
+    #[test]
+    fn the_lowest_level_is_what_the_fullest_use_left() {
+        let b = budget(Mode::CountOnly, 10, 10);
+        let t = Instant::now();
+        for _ in 0..3 {
+            let _ = b.charge_at(Uuid::from_u128(1), t);
+        }
+        let _ = b.charge_at(Uuid::from_u128(2), t);
+        let s = b.take_summary().unwrap();
+        assert_eq!(s.lowest_level, 7);
+        assert_eq!((s.charged, s.over, s.nodes_over), (4, 0, 0));
+    }
+
+    #[test]
+    fn the_lowest_levels_are_of_the_interval_and_of_the_nodes_not_over() {
+        let b = budget(Mode::CountOnly, 4, 10);
+        let t = Instant::now();
+        let (calm, noisy) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let _ = b.charge_at(calm, t);
+        for _ in 0..6 {
+            let _ = b.charge_at(noisy, t);
+        }
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.lowest_level, s.lowest_level_not_over), (0, Some(3)));
+        assert_eq!(s.nodes_over, 1);
+        // The next interval starts again: only the calm node, and a higher level.
+        let _ = b.charge_at(calm, t);
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.lowest_level, s.lowest_level_not_over), (2, Some(2)));
+        // Only a node that was over: no margin of nodes that behaved.
+        let _ = b.charge_at(noisy, t);
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.lowest_level, s.lowest_level_not_over), (0, None));
+    }
+
+    #[test]
+    fn the_summary_gives_what_moved_and_nothing_when_nothing_did() {
+        let b = budget(Mode::CountOnly, 1, 10);
+        assert_eq!(b.take_summary(), None);
+        let t = Instant::now();
+        let n = Uuid::from_u128(1);
+        let _ = b.charge_at(n, t);
+        let _ = b.charge_at(n, t);
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.charged, s.over, s.nodes_over), (2, 1, 1));
+        assert_eq!(b.take_summary(), None);
+        b.exempt_at(n, t);
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.charged, s.exempt, s.over, s.nodes_over), (0, 1, 0, 0));
+    }
+
+    #[test]
+    fn a_node_over_its_budget_is_named_once_a_minute() {
+        let b = budget(Mode::CountOnly, 1, 10);
+        let (n, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let t = Instant::now();
+        let _ = b.charge_at(n, t);
+        assert!(b.charge_at(n, t).1, "named the first time");
+        assert!(!b.charge_at(n, t).1);
+        // Refilled, spent, and over again within the minute: not named.
+        let _ = b.charge_at(n, t + Duration::from_secs(59));
+        assert!(!b.charge_at(n, t + Duration::from_secs(59)).1);
+        let _ = b.charge_at(n, t + Duration::from_secs(61));
+        assert!(b.charge_at(n, t + Duration::from_secs(61)).1, "and again");
+        // Another node is named for itself.
+        let _ = b.charge_at(other, t);
+        assert!(b.charge_at(other, t).1);
+    }
+
+    type Permits = Vec<tokio::sync::OwnedSemaphorePermit>;
+
+    async fn held(s: &WriteSlots, n: u128, k: usize) -> Permits {
+        let mut v = Vec::new();
+        for _ in 0..k {
+            v.extend(s.take(Uuid::from_u128(n)).await);
+        }
+        v
+    }
+
+    #[tokio::test]
+    async fn a_call_over_a_nodes_places_waits_and_a_second_node_is_not_slowed() {
+        let s = WriteSlots::with(3, 10);
+        let mut first = held(&s, 1, 3).await;
+        // The 4th of the node waits, it is not refused.
+        let waiting = s.take(Uuid::from_u128(1));
+        tokio::pin!(waiting);
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut waiting).await;
+        assert!(early.is_err(), "waits");
+        // Another node has its own places.
+        let other = tokio::time::timeout(Duration::from_millis(100), held(&s, 2, 3)).await;
+        assert!(other.is_ok(), "a second node is not slowed");
+        // It goes on when a place is given back.
+        first.pop();
+        let got = tokio::time::timeout(Duration::from_secs(2), waiting).await;
+        assert!(got.is_ok(), "gets the place given back");
+    }
+
+    #[tokio::test]
+    async fn a_place_is_given_back_when_the_call_is_cut_or_ends() {
+        let s = std::sync::Arc::new(WriteSlots::with(1, 10));
+        let n = Uuid::from_u128(1);
+        let call = {
+            let s = s.clone();
+            tokio::spawn(async move {
+                let _slot = s.take(n).await;
+                std::future::pending::<()>().await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let blocked = tokio::time::timeout(Duration::from_millis(50), s.take(n)).await;
+        assert!(blocked.is_err());
+        // A call whose future is dropped (as the server timeout does) gives its place back.
+        call.abort();
+        let got = tokio::time::timeout(Duration::from_secs(2), s.take(n)).await;
+        assert!(got.is_ok());
+        // And one that ends with an error: the permit is a value of the handler's scope.
+        drop(got);
+        let again = tokio::time::timeout(Duration::from_secs(2), s.take(n)).await;
+        assert!(again.is_ok());
+    }
+
+    #[tokio::test]
+    async fn only_an_idle_node_is_forgotten_from_the_places() {
+        let s = WriteSlots::with(2, 2);
+        let busy = held(&s, 1, 1).await;
+        drop(held(&s, 2, 1).await);
+        // Node 1 holds a place, node 2 is idle: a third node drops node 2 only.
+        let _third = held(&s, 3, 1).await;
+        assert_eq!(s.remembered(), 2);
+        assert!(!busy.is_empty());
+        let s2 = WriteSlots::with(1, 1);
+        let _kept = held(&s2, 1, 1).await;
+        // Node 1 is still holding its only place: it is not forgotten, and a new call of it
+        // still waits.
+        let _other = held(&s2, 2, 1).await;
+        let again = tokio::time::timeout(Duration::from_millis(50), s2.take(Uuid::from_u128(1)));
+        assert!(again.await.is_err());
+    }
+
+    #[test]
+    fn only_a_full_bucket_is_forgotten() {
+        let b = budget(Mode::Enforce, 2, 2);
+        let t = Instant::now();
+        let (a, c, d) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        // `a` has spent, `c` has not been charged at all but exists through an exempt write that
+        // took one token; both are below full.
+        let _ = b.charge_at(a, t);
+        b.exempt_at(c, t);
+        assert_eq!(b.remembered(), 2);
+        // A third node: nobody is full, nobody is forgotten.
+        let _ = b.charge_at(d, t);
+        assert_eq!(b.remembered(), 3);
+        // Once `a` and `c` have refilled, the next new node makes room: they are forgotten, and
+        // asking again gives a full bucket, which is what they had.
+        let later = t + Duration::from_secs(10);
+        let e = Uuid::from_u128(4);
+        let _ = b.charge_at(e, later);
+        assert_eq!(b.remembered(), 1);
+        assert!(ok(b.charge_at(a, later)));
+        assert!(ok(b.charge_at(a, later)));
+        assert!(b.charge_at(a, later).0.is_err());
+    }
+
+    #[test]
+    fn a_forgotten_node_that_was_not_full_would_have_given_something_away() {
+        // The converse of the above: a bucket that is not full is kept, so a node cannot get a
+        // full one by making others fill the table.
+        let b = budget(Mode::Enforce, 2, 1);
+        let t = Instant::now();
+        let a = Uuid::from_u128(1);
+        let _ = b.charge_at(a, t);
+        let _ = b.charge_at(a, t);
+        let _ = b.charge_at(Uuid::from_u128(2), t);
+        assert!(b.charge_at(a, t).0.is_err());
+    }
+}

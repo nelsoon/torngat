@@ -40,12 +40,18 @@ pub async fn env(tpm_anchors: Vec<Vec<u8>>, tpm_required: bool) -> Env {
 
 /// Without the controller's background passes if `passes` is false: for tests that set states by hand.
 pub async fn env_with(tpm_anchors: Vec<Vec<u8>>, tpm_required: bool, passes: bool) -> Env {
-    env_full(tpm_anchors, tpm_required, passes, true).await
+    env_full(tpm_anchors, tpm_required, passes, true, None).await
+}
+
+/// A controller that refuses a node's writes past a write budget of `burst`, refilled at one a
+/// `every` (#158), with no background passes.
+pub async fn env_enforcing(burst: u32, every: Duration) -> Env {
+    env_full(Vec::new(), false, false, true, Some((burst, every))).await
 }
 
 /// A controller that does not renew certificates (no CA given to it).
 pub async fn env_without_ca() -> Env {
-    env_full(Vec::new(), false, true, false).await
+    env_full(Vec::new(), false, true, false, None).await
 }
 
 async fn env_full(
@@ -53,6 +59,7 @@ async fn env_full(
     tpm_required: bool,
     passes: bool,
     renews: bool,
+    budget: Option<(u32, Duration)>,
 ) -> Env {
     let dir = TempDir::new().unwrap();
     let net = TestNet::default();
@@ -99,6 +106,9 @@ async fn env_full(
     .with_uploads(uploads.clone());
     if renews {
         ctl = ctl.with_ca(ca.clone());
+    }
+    if let Some((burst, every)) = budget {
+        ctl = ctl.with_enforced_write_budget(burst, every);
     }
     let cl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let jl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
