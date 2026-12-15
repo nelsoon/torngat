@@ -54,11 +54,20 @@ pub struct Session {
 }
 
 type Boxed<T> = Pin<Box<dyn Future<Output = Result<T, ConsoleError>> + Send>>;
-type Read = dyn Fn(Name, Uuid, u32) -> Boxed<Vec<u8>> + Send + Sync;
-type Open = dyn Fn(Name, Uuid, bool) -> Boxed<Session> + Send + Sync;
+type Read = dyn Fn(ConsoleNode, Uuid, u32) -> Boxed<Vec<u8>> + Send + Sync;
+type Open = dyn Fn(ConsoleNode, Uuid, bool) -> Boxed<Session> + Send + Sync;
+
+/// The node a console is asked of: its id says which node's link is asked (#181: never another
+/// node of the same name); its name is for messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleNode {
+    pub name: Name,
+    pub uid: Uuid,
+}
 
 /// Reaches instances' consoles on their nodes: reads the end of a console log
-/// `(node, instance uid, max bytes)`, and opens a session `(node, instance uid, may type)`.
+/// `(node, instance uid, max bytes)`, and opens a session `(node, instance uid, may type)`. The
+/// node is asked by its id ([`ConsoleNode`]).
 #[derive(Clone)]
 pub struct Consoles {
     read: Arc<Read>,
@@ -74,8 +83,8 @@ impl std::fmt::Debug for Consoles {
 
 impl Consoles {
     pub fn new<R, O>(
-        read: impl Fn(Name, Uuid, u32) -> R + Send + Sync + 'static,
-        open: impl Fn(Name, Uuid, bool) -> O + Send + Sync + 'static,
+        read: impl Fn(ConsoleNode, Uuid, u32) -> R + Send + Sync + 'static,
+        open: impl Fn(ConsoleNode, Uuid, bool) -> O + Send + Sync + 'static,
     ) -> Self
     where
         R: Future<Output = Result<Vec<u8>, ConsoleError>> + Send + 'static,
@@ -113,27 +122,28 @@ fn api_error(e: ConsoleError) -> ApiError {
     }
 }
 
-/// The node an instance is on, and its uid: only while the node record of that name holds the
-/// instance's `node_uid` (#181), so that a console is never asked of another node of the name.
+/// The node an instance is on (its name and id), and the instance's uid: only while the node
+/// record of that name holds the instance's `node_uid` (#181). The node's link is then asked by
+/// that id, so that a console is never asked of another node of the name.
 async fn placed(
     st: &AppState,
     org: &str,
     project: &str,
     instance: &str,
-) -> Result<(Name, Uuid), ApiError> {
+) -> Result<(ConsoleNode, Uuid), ApiError> {
     let inst = load_instance(st, org, project, instance).await?;
     let node = inst.status.node.ok_or_else(|| {
         ApiError::FailedPrecondition("the instance is not on a node yet: no console".into())
     })?;
     let current = crate::handlers::node_uid(st, &node).await?;
-    if inst.status.node_uid.is_none() || inst.status.node_uid != current {
+    let Some(uid) = inst.status.node_uid.filter(|u| Some(*u) == current) else {
         return Err(ApiError::FailedPrecondition(
             "the instance is on no node (its node no longer exists, or it has no node id): no \
              console"
                 .into(),
         ));
-    }
-    Ok((node, inst.metadata.uid))
+    };
+    Ok((ConsoleNode { name: node, uid }, inst.metadata.uid))
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,7 +214,7 @@ pub async fn console_session(
         .await
         .map_err(api_error)?;
     let what = format!("orgs/{org}/projects/{project}/instances/{instance}");
-    tracing::info!(instance = %what, %node, mode = ?q.mode, "console session opened");
+    tracing::info!(instance = %what, node = %node.name, mode = ?q.mode, "console session opened");
     Ok(ws
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)

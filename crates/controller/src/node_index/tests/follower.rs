@@ -1290,7 +1290,7 @@ async fn a_heartbeat_decides_its_path_once() {
         crate::service::heartbeat_check(&index, &store, &n("n1"), &cert)
             .await
             .unwrap(),
-        As::Follower
+        (As::Follower, node_uid("n1"))
     );
     let (held, hold) = oneshot::channel();
     *reads.hold.lock().unwrap() = Some(held);
@@ -1305,7 +1305,10 @@ async fn a_heartbeat_decides_its_path_once() {
     faults.follower.store(false, SeqCst);
     assert!(index.believes_leader());
     release.send(()).unwrap();
-    assert_eq!(check.await.unwrap().unwrap(), As::Follower);
+    assert_eq!(
+        check.await.unwrap().unwrap(),
+        (As::Follower, node_uid("n1"))
+    );
     store.shutdown().await.unwrap();
 }
 

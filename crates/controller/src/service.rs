@@ -59,16 +59,17 @@ pub struct ControlService {
 const MAX_HOST_FAULTS: usize = 4096;
 
 /// The last fault of each node (why its host status was not accepted, or the control protocol
-/// numbers it was refused for): a warning is logged when it changes, not at every `Register`,
-/// and at most once per `every` for one node (one that changes its fault at every call is not
-/// said at every call). Bounded: past [`MAX_HOST_FAULTS`] nodes an arbitrary one is forgotten
-/// (it may be warned about again), so deleted nodes cannot pile up.
+/// numbers it was refused for), by the node's id (#181: a new node of an old name starts with
+/// none): a warning is logged when it changes, not at every `Register`, and at most once per
+/// `every` for one node (one that changes its fault at every call is not said at every call).
+/// Bounded: past [`MAX_HOST_FAULTS`] nodes an arbitrary one is forgotten (it may be warned about
+/// again), so deleted nodes cannot pile up.
 #[derive(Debug)]
 pub(crate) struct Faults<V> {
     max: usize,
     every: Duration,
     /// Each node's fault last warned about, and when.
-    last: Mutex<HashMap<Name, (V, Instant)>>,
+    last: Mutex<HashMap<Uuid, (V, Instant)>>,
 }
 
 /// Why each node's host status was last not accepted.
@@ -98,33 +99,33 @@ impl<V: Copy + PartialEq> Faults<V> {
     }
 
     /// Records `fault` (`None`: accepted) for `node`; true when it is a new one to warn about.
-    pub(crate) fn note(&self, node: &Name, fault: Option<V>) -> bool {
+    pub(crate) fn note(&self, node: Uuid, fault: Option<V>) -> bool {
         self.note_at(node, fault, Instant::now())
     }
 
     /// [`Faults::note`] at `now`. A new fault within `every` of the last warning is not
     /// recorded: it is warned about once that time has passed, if it is still the node's.
-    pub(crate) fn note_at(&self, node: &Name, fault: Option<V>, now: Instant) -> bool {
+    pub(crate) fn note_at(&self, node: Uuid, fault: Option<V>, now: Instant) -> bool {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(f) = fault else {
-            last.remove(node);
+            last.remove(&node);
             return false;
         };
-        match last.get(node) {
+        match last.get(&node) {
             Some((held, _)) if *held == f => false,
             Some((_, said)) if now.saturating_duration_since(*said) < self.every => false,
             Some(_) => {
-                last.insert(node.clone(), (f, now));
+                last.insert(node, (f, now));
                 true
             }
             None => {
                 if last.len() >= self.max {
-                    let evict = last.keys().next().cloned();
+                    let evict = last.keys().next().copied();
                     if let Some(k) = evict {
                         last.remove(&k);
                     }
                 }
-                last.insert(node.clone(), (f, now));
+                last.insert(node, (f, now));
                 true
             }
         }
@@ -219,10 +220,10 @@ impl Report {
     }
 }
 
-/// At most one certificate request per node (or member) per [`RENEWAL_INTERVAL`], refused or not:
-/// a refused one costs the node its minute too.
+/// At most one certificate request per node (by its id, #181) or member per [`RENEWAL_INTERVAL`],
+/// refused or not: a refused one costs the node its minute too.
 #[derive(Debug)]
-pub(crate) struct RenewalLimit<K = Name>(Mutex<HashMap<K, Instant>>);
+pub(crate) struct RenewalLimit<K = Uuid>(Mutex<HashMap<K, Instant>>);
 
 impl<K> Default for RenewalLimit<K> {
     fn default() -> Self {
@@ -284,12 +285,12 @@ impl ControlService {
     /// this controller's: of their form (else `INVALID_ARGUMENT`) and sharing a number with it
     /// (else the refusal of [`torngat_proto::protocol::refusal`]). A refusal is logged once per
     /// node and announced pair, as numbers only.
-    fn judge(&self, me: &Name, own: u32, oldest: u32) -> Result<Speaks, Status> {
+    fn judge(&self, me: &identity::Caller, own: u32, oldest: u32) -> Result<Speaks, Status> {
         let mine = self.ctl.control_protocol();
         let node = match Speaks::checked(own, oldest) {
             Ok(n) => n,
             Err(e) => {
-                if self.protocol_faults.note(me, Some(e.0)) {
+                if self.protocol_faults.note(me.uid, Some(e.0)) {
                     tracing::warn!(node = %me, node_protocol = own, node_oldest = oldest,
                         "control protocol refused: this node's numbers are not of their form");
                 }
@@ -298,12 +299,12 @@ impl ControlService {
         };
         match torngat_proto::protocol::agree(node, mine) {
             Ok(session) => {
-                self.protocol_faults.note(me, None);
+                self.protocol_faults.note(me.uid, None);
                 tracing::debug!(node = %me, session, "control protocol of a registration");
                 Ok(node)
             }
             Err(_) => {
-                if self.protocol_faults.note(me, Some(node)) {
+                if self.protocol_faults.note(me.uid, Some(node)) {
                     tracing::warn!(node = %me, node_protocol = node.own, node_oldest = node.oldest,
                         controller_protocol = mine.own, controller_oldest = mine.oldest,
                         "control protocol refused: no number in common with this node");
@@ -657,7 +658,7 @@ impl Control for ControlService {
             reported.compute = None;
         }
         if self.compute_faults.note(
-            &me,
+            me.uid,
             compute_fault.as_ref().map(|_| "does_not_pass_its_checks"),
         ) && let Some(e) = &compute_fault
         {
@@ -669,7 +670,7 @@ impl Control for ControlService {
         // decides-nothing: begin (checked and stored as it is, never read for a decision)
         let (host, fault) = accept_host(sent_host);
         reported.host = host;
-        if self.host_faults.note(&me, fault) {
+        if self.host_faults.note(me.uid, fault) {
             tracing::warn!(node = %me, cause = fault.unwrap_or_default(),
                 "host status not accepted: stored as unknown (not_accepted)");
         }
@@ -765,7 +766,9 @@ impl Control for ControlService {
         req: Request<HeartbeatRequest>,
     ) -> Result<Response<HeartbeatResponse>, Status> {
         let (me, der) = identity::presented(&req)?;
-        let served = heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;
+        let (served, uid) = heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;
+        // By the id of the identity that admitted it, as every other call's caller (#181).
+        let me = identity::Caller { name: me, uid };
         // Liveness is the leader's: a member that does not lead counts the heartbeat for the
         // node's stream only (7d), so it places nothing on a node it only heard there once it
         // leads. The path is the check's, decided once: a replica that takes itself for the
@@ -787,7 +790,7 @@ impl Control for ControlService {
     ) -> Result<Response<Self::SyncStream>, Status> {
         let me = stream_caller(&self.index, &self.ctl.store, &req).await?;
         // Each stream costs a full comparison: rate-limited per authenticated node.
-        if let Err(wait) = self.sync.limit.admit(&me) {
+        if let Err(wait) = self.sync.limit.admit(me.uid) {
             tracing::debug!(node = %me, ?wait, "a node opens sync streams too often");
             return Err(crate::sync_service::retry_after(
                 Status::resource_exhausted("too many sync streams, retry later"),
@@ -1147,7 +1150,7 @@ impl Control for ControlService {
             self.ctl.ca.as_ref().ok_or_else(|| {
                 Status::unimplemented("this controller does not renew certificates")
             })?;
-        if !self.renewals.allow(&me, Instant::now()) {
+        if !self.renewals.allow(&me.uid, Instant::now()) {
             return Err(Status::resource_exhausted(
                 "a certificate was asked for less than a minute ago",
             ));
@@ -1195,7 +1198,7 @@ impl Control for ControlService {
         })?;
         // Taken before the records are read, so that calls at once cannot pass it together.
         let taken = Instant::now();
-        if !self.member_certs.allow(&me, taken) {
+        if !self.member_certs.allow(&me.uid, taken) {
             return Err(Status::resource_exhausted(
                 "member certificates were asked for less than a minute ago",
             ));
@@ -1214,7 +1217,7 @@ impl Control for ControlService {
         if let Err(e) = &issued {
             // No answer from the store is neither a certificate nor a refusal.
             if e.code() == tonic::Code::Unavailable {
-                self.member_certs.give_back(&me, taken);
+                self.member_certs.give_back(&me.uid, taken);
             }
             tracing::warn!(node = %me, error = %e.message(), "member certificates refused");
         }
@@ -1325,14 +1328,15 @@ fn not_served(index: &NodeIndex) -> Status {
 /// on the leader, against the store, through `identity::check_enrolled` and a linearizable read
 /// of the node record, refused (`UNAVAILABLE`) if the store does not answer within
 /// [`HEARTBEAT_STORE`]; on a member that does not lead, refused ([`not_served`]; 7d: it never
-/// reads the store for a node). Its answer says under whose rule it was checked: only the leader's
-/// counts for liveness.
+/// reads the store for a node). Its answer says under whose rule it was checked (only the leader's
+/// counts for liveness), and the node's id, of the identity that admitted it (#181: liveness is
+/// counted by it).
 pub(crate) async fn heartbeat_check(
     index: &NodeIndex,
     store: &torngat_store::Store,
     me: &Name,
     der: &[u8],
-) -> Result<As, Status> {
+) -> Result<(As, Uuid), Status> {
     if let Some(checked) = index.heartbeat_served(me, der).await {
         return checked;
     }
@@ -1356,7 +1360,7 @@ pub(crate) async fn heartbeat_check(
         if !registered {
             return Err(Status::failed_precondition("register first"));
         }
-        Ok(As::Leader)
+        Ok((As::Leader, uid))
     };
     tokio::time::timeout(HEARTBEAT_STORE, read)
         .await
@@ -1582,17 +1586,14 @@ mod tests {
     #[test]
     fn a_host_fault_is_warned_once_per_cause() {
         let f = HostFaults::default();
-        let n1 = Name::new("n1").unwrap();
-        let n2 = Name::new("n2").unwrap();
-        assert!(f.note(&n1, Some("form")));
-        assert!(!f.note(&n1, Some("form")), "the same cause again");
-        assert!(f.note(&n2, Some("form")), "per node");
-        assert!(f.note(&n1, Some("does_not_decode")), "another cause");
-        assert!(!f.note(&n1, None));
-        assert!(
-            f.note(&n1, Some("does_not_decode")),
-            "after an accepted one"
-        );
+        let n1 = Uuid::now_v7();
+        let n2 = Uuid::now_v7();
+        assert!(f.note(n1, Some("form")));
+        assert!(!f.note(n1, Some("form")), "the same cause again");
+        assert!(f.note(n2, Some("form")), "per node");
+        assert!(f.note(n1, Some("does_not_decode")), "another cause");
+        assert!(!f.note(n1, None));
+        assert!(f.note(n1, Some("does_not_decode")), "after an accepted one");
     }
 
     #[test]
@@ -1708,17 +1709,59 @@ mod tests {
     #[test]
     fn host_faults_are_bounded() {
         let f = HostFaults::with_max(2);
-        let names: Vec<_> = (0..5)
-            .map(|i| Name::new(format!("n{i}")).unwrap())
-            .collect();
-        for n in &names {
-            assert!(f.note(n, Some("form")));
+        let nodes: Vec<_> = (0..5).map(|_| Uuid::now_v7()).collect();
+        for n in &nodes {
+            assert!(f.note(*n, Some("form")));
         }
         assert_eq!(f.last.lock().unwrap().len(), 2);
         // One already held is not a newcomer: nothing is evicted for it.
-        let held: Vec<_> = f.last.lock().unwrap().keys().cloned().collect();
-        assert!(!f.note(&held[0], Some("form")));
+        let held: Vec<_> = f.last.lock().unwrap().keys().copied().collect();
+        assert!(!f.note(held[0], Some("form")));
         assert_eq!(f.last.lock().unwrap().len(), 2);
+    }
+
+    /// #181: the limits and fault notes of a node's calls are kept by its id, as the handlers key
+    /// them (`me.uid`): a new node of an old name is neither held back by the old node's limits nor
+    /// kept quiet by its fault notes.
+    #[test]
+    fn limits_and_fault_notes_are_per_node_uid() {
+        let name = Name::new("n1").unwrap();
+        let old = identity::Caller {
+            name: name.clone(),
+            uid: Uuid::now_v7(),
+        };
+        let new = identity::Caller {
+            name,
+            uid: Uuid::now_v7(),
+        };
+        let now = Instant::now();
+        // Renewals.
+        let renewals = RenewalLimit::default();
+        assert!(renewals.allow(&old.uid, now));
+        assert!(!renewals.allow(&old.uid, now), "the old node is held back");
+        assert!(renewals.allow(&new.uid, now), "the new node is not");
+        // Sync streams: the old node penalized.
+        let sync = crate::sync_service::SyncLimit::default();
+        sync.penalize(old.uid);
+        assert!(sync.admit(old.uid).is_err(), "the old node is held back");
+        assert_eq!(sync.admit(new.uid), Ok(()), "the new node is not");
+        // Inventories: the old node's, still read, does not keep the new node's out.
+        let reading = Arc::default();
+        let held = crate::sync_service::Reading::take(&reading, old.uid);
+        assert!(held.is_some());
+        assert!(
+            crate::sync_service::Reading::take(&reading, old.uid).is_none(),
+            "one per node"
+        );
+        assert!(
+            crate::sync_service::Reading::take(&reading, new.uid).is_some(),
+            "the new node's own"
+        );
+        // Fault notes: the old node's fault said once, the new node's said too.
+        let faults = Faults::<u32>::default();
+        assert!(faults.note_at(old.uid, Some(1), now));
+        assert!(!faults.note_at(old.uid, Some(1), now), "said once");
+        assert!(faults.note_at(new.uid, Some(1), now), "the new node's own");
     }
 
     /// A node that changes its control protocol numbers at every call is warned about at most
@@ -1727,30 +1770,27 @@ mod tests {
     #[test]
     fn protocol_faults_of_one_node_are_spaced() {
         let f = Faults::with_max(2).spaced(PROTOCOL_FAULT_EVERY);
-        let n1 = Name::new("n1").unwrap();
-        let n2 = Name::new("n2").unwrap();
+        let n1 = Uuid::now_v7();
+        let n2 = Uuid::now_v7();
         let t0 = Instant::now();
         let pair = |own| Speaks { own, oldest: own };
-        assert!(f.note_at(&n1, Some(pair(3)), t0));
+        assert!(f.note_at(n1, Some(pair(3)), t0));
         for own in 4..100 {
-            assert!(!f.note_at(&n1, Some(pair(own)), t0 + Duration::from_secs(1)));
+            assert!(!f.note_at(n1, Some(pair(own)), t0 + Duration::from_secs(1)));
         }
-        assert!(f.note_at(&n2, Some(pair(5)), t0), "per node");
+        assert!(f.note_at(n2, Some(pair(5)), t0), "per node");
         let later = t0 + PROTOCOL_FAULT_EVERY;
-        assert!(!f.note_at(&n1, Some(pair(3)), later), "the pair said");
+        assert!(!f.note_at(n1, Some(pair(3)), later), "the pair said");
         assert!(
-            f.note_at(&n1, Some(pair(7)), later),
+            f.note_at(n1, Some(pair(7)), later),
             "another, a minute later"
         );
         assert!(
-            !f.note_at(&n1, Some(pair(8)), later),
+            !f.note_at(n1, Some(pair(8)), later),
             "and not again at once"
         );
-        assert!(!f.note_at(&n1, None, later));
-        assert!(
-            f.note_at(&n1, Some(pair(8)), later),
-            "after an accepted one"
-        );
+        assert!(!f.note_at(n1, None, later));
+        assert!(f.note_at(n1, Some(pair(8)), later), "after an accepted one");
         assert_eq!(f.last.lock().unwrap().len(), 2, "the bound holds");
     }
 
@@ -1953,7 +1993,7 @@ mod tests {
             let want: &[&str] = match name.as_str() {
                 "heartbeat" => &[
                     "let (me, der) = identity::presented(&req)?;",
-                    "let served = heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;",
+                    "let (served, uid) = heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;",
                 ],
                 "sync" => &["let me = stream_caller(&self.index, &self.ctl.store, &req).await?;"],
                 _ => &["let me = identity::authenticate(&self.ctl.store, &req).await?;"],
@@ -1988,7 +2028,7 @@ mod tests {
                 "if !index.believes_leader()",
                 "return Err(not_served(index));",
                 "identity::check_enrolled(store, me, der).await?;",
-                "Ok(As::Leader)",
+                "Ok((As::Leader, uid))",
             ],
         );
         in_order(

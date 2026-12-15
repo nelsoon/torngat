@@ -35,6 +35,11 @@ node; without them no update can be made.
   An object of the old node (a pool, a host network, an instance, an import) is on no node: nothing is sent to the new
   node for it, and the status of an instance, an image or a pool says "placed on a node that no longer exists: delete
   it and create it again". Delete it and make it again on the new node.
+- A join token for a node's name is refused while a node of that name exists ("the node n2 exists: a token for its
+  name is made once it is removed"). To replace a machine under the same name, remove the node first, then make the
+  token. Removing a node deletes the unused tokens made for its name. A token without a name works as before.
+- What a controller remembers of a node between its calls (whether it is heard, its console connection, how often it
+  may call) belongs to that node: a node joined again under the same name starts afresh.
 - A cluster set up by an earlier release cannot be updated in place: its controller refuses to start ("holds a node
   identity without a node id: it was made by an earlier version; set the cluster up again"), and so does
   `torngatd recover-store`. Set the cluster up again with `torngatd init`.

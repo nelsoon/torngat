@@ -2146,15 +2146,13 @@ impl NodeIndex {
     }
 
     /// [`NodeIndex::heartbeat`], and under whose rule the index answered it ([`As`]): only the
-    /// leader's counts for liveness (7d), decided once, by this check.
+    /// leader's counts for liveness (7d), decided once, by this check; and the node's id.
     pub(crate) async fn heartbeat_served(
         &self,
         node: &Name,
         cert: &[u8],
-    ) -> Option<Result<As, tonic::Status>> {
-        self.checked(node, cert, true)
-            .await
-            .map(|r| r.map(|(served, _)| served))
+    ) -> Option<Result<(As, Uuid), tonic::Status>> {
+        self.checked(node, cert, true).await
     }
 
     /// The 5 s check of an open stream on a member that does not lead (7d, Q147 b): the

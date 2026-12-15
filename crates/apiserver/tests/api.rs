@@ -1324,7 +1324,7 @@ async fn join_tokens_show_the_secret_once() {
         true,
     )
     .await;
-    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(s, StatusCode::OK, "{}", t["error"]);
     let text = t["token"].as_str().unwrap();
     let (tok, ca) = torngat_pki::JoinToken::parse(text).unwrap();
     assert_eq!(ca, torngat_pki::CaHash([7; 32]));
@@ -1351,7 +1351,7 @@ async fn join_tokens_show_the_secret_once() {
         json!({"secret_sha256": "00"}),
     ] {
         let (s, v) = call(&e.app, "POST", T, Some(bad.clone()), true).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} -> {v}");
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} -> {}", v["error"]);
     }
     let (s, _) = call(&e.app, "GET", &format!("{T}/not-an-id"), None, true).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
@@ -1363,6 +1363,175 @@ async fn join_tokens_show_the_secret_once() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _) = call(&e.app, "DELETE", &one, None, true).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A join token bound to `node` (or to none), written straight into the store as a token made
+/// before the node joined, whatever is there now: its id.
+async fn stored_token(store: &Store, node: Option<&str>) -> String {
+    let t = torngat_pki::JoinToken::generate().unwrap();
+    let rec = t.record(
+        node.map(|n| torngat_api::Name::new(n).unwrap()),
+        time::Duration::hours(1),
+        String::new(),
+    );
+    store
+        .put(
+            torngat_store::Key::new("platform", ["jointokens", t.id()]).unwrap(),
+            serde_json::to_vec(&rec).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    t.id().to_owned()
+}
+
+/// The ids of the stored join tokens, as the API lists them, sorted.
+async fn token_ids(e: &Env) -> Vec<String> {
+    let (s, l) = call(
+        &e.app,
+        "GET",
+        "/v1/platform/joinTokens?page_size=1000",
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{l}");
+    let mut ids: Vec<String> = l["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// #181 (owner's decision Q185 a): a join token bound to a name is not made while that name has
+/// a node record or an identity, and nothing is stored; once the node is removed, it is. A token
+/// bound to no name, or to a name only registered in advance, is made as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_is_not_made_for_a_name_in_use() {
+    let e = env().await;
+    const T: &str = "/v1/platform/joinTokens";
+    add_node(&e.store, "n1").await;
+    // An identity without a record (enrolled by an earlier release): in use too.
+    e.store
+        .put(
+            torngat_store::Key::new("platform", ["nodeidentities", "n3"]).unwrap(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    for node in ["n1", "n3"] {
+        let (s, v) = call(&e.app, "POST", T, Some(json!({"node": node})), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{node}: {}", v["error"]);
+        assert_eq!(
+            v["error"]["status"], "FAILED_PRECONDITION",
+            "{node}: {}",
+            v["error"]
+        );
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(&format!("the node {node} exists")), "{msg}");
+        // The answer's secret is never printed, even when this fails.
+        assert!(v.get("token").is_none(), "{node}: a token was made");
+    }
+    assert!(token_ids(&e).await.is_empty(), "nothing stored");
+    // No name, a free name, a name registered in advance: made.
+    let (s, v) = register(&e, "n4", json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for body in [json!({}), json!({"node": "n2"}), json!({"node": "n4"})] {
+        let (s, v) = call(&e.app, "POST", T, Some(body.clone()), true).await;
+        assert_eq!(s, StatusCode::OK, "{body}: {}", v["error"]);
+    }
+    // Once the node is removed, its name takes a token.
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(&e.app, "POST", T, Some(json!({"node": "n1"})), true).await;
+    assert_eq!(s, StatusCode::OK, "{}", v["error"]);
+    assert_eq!(v["node"], "n1");
+    assert_eq!(token_ids(&e).await.len(), 4);
+    e.store.shutdown().await.unwrap();
+}
+
+/// #181 (owner's decision Q185 a): removing a node deletes every join token bound to its name,
+/// more than one page of them included; a token bound to another name, or to none, is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_s_removal_deletes_the_tokens_bound_to_its_name() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    e.store
+        .put(
+            torngat_store::Key::new("platform", ["nodeidentities", "n1"]).unwrap(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    // Made before the node joined (none can be made while it is there).
+    for _ in 0..105 {
+        stored_token(&e.store, Some("n1")).await;
+    }
+    let mut kept = vec![
+        stored_token(&e.store, Some("n2")).await,
+        stored_token(&e.store, None).await,
+    ];
+    kept.sort();
+    assert_eq!(token_ids(&e).await.len(), 107);
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(token_ids(&e).await, kept);
+    e.store.shutdown().await.unwrap();
+}
+
+/// #181: a token record this release cannot decode (as a newer release may write it during an
+/// update) is still deleted with the node its `node` names; one naming another node, or none, is
+/// kept; a record that is not JSON at all refuses the removal (the node is put back), naming its
+/// key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_s_removal_deletes_its_tokens_this_release_cannot_decode() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    let token = |id: &str| torngat_store::Key::new("platform", ["jointokens", id]).unwrap();
+    let put = async |id: &str, value: Vec<u8>| {
+        e.store
+            .put(token(id), value, torngat_store::Precondition::Absent)
+            .await
+            .unwrap();
+    };
+    let newer = |node: Option<&str>| {
+        serde_json::to_vec(&json!({"id": "x", "secret_sha256": "00", "node": node,
+            "description": "", "create_time": "2026-12-15T00:00:00Z",
+            "expire_time": "2026-12-16T00:00:00Z", "a_later_field": true}))
+        .unwrap()
+    };
+    put("00000000000000a1", newer(Some("n1"))).await;
+    put("00000000000000a2", newer(Some("n2"))).await;
+    put("00000000000000a3", newer(None)).await;
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let held = async |id: &str| e.store.get(&token(id)).await.unwrap().is_some();
+    assert!(!held("00000000000000a1").await, "bound to n1: deleted");
+    assert!(held("00000000000000a2").await, "bound to n2: kept");
+    assert!(held("00000000000000a3").await, "bound to none: kept");
+
+    // Not JSON: the removal is refused and the node put back.
+    add_node(&e.store, "n3").await;
+    put("00000000000000a4", b"\x00not json".to_vec()).await;
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n3", None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("platform/jointokens/00000000000000a4"),
+        "{msg}"
+    );
+    // Put back: its phase as before the removal, and not made ineligible.
+    let (s, n3) = call(&e.app, "GET", "/v1/platform/nodes/n3", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{n3}");
+    assert_eq!(n3["status"]["phase"], "provisioning", "{n3}");
+    assert_ne!(n3["spec"]["placement"], "ineligible", "{n3}");
+    assert!(held("00000000000000a4").await);
     e.store.shutdown().await.unwrap();
 }
 
