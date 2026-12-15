@@ -11,15 +11,26 @@ use super::OpError;
 /// `Node.RenewalToken`: puts `record` as node `node`'s renewal token in its identity, in place of
 /// any it had; whether it replaced one. The serving program made the token and sends its record
 /// only (the SHA-256 of its secret and its times), so no secret crosses. Checked on its own reads:
-/// refused for a node with no record, one being removed (decommissioned) or one with no identity,
-/// and for a record that is not one the API makes (a hash that is not SHA-256 in lowercase hex,
-/// an expiry not after its creation or beyond the longest time a token is given). It changes the
-/// token field only, on the condition that the identity is as read.
+/// refused for `own` (the node of this controller: `torngatd run` renews its certificate, no token
+/// is made for it), a node with no record, one being removed (decommissioned) or one with no
+/// identity, and for a record that is not one the API makes (a hash that is not SHA-256 in
+/// lowercase hex, an expiry not after its creation or beyond the longest time a token is given).
+/// It changes the token field only, on the condition that the identity is as read.
+///
+/// Not covered: the write is conditioned on the identity alone, not on the node record it read, so
+/// a node decommissioned between the two reads and the write still gets the token (its identity
+/// goes with the node's removal).
 pub async fn set_renewal_token(
     store: &Store,
+    own: Option<&Name>,
     node: &Name,
     record: RenewalTokenRecord,
 ) -> Result<bool, OpError> {
+    if own == Some(node) {
+        return Err(OpError::Refused(format!(
+            "{node} runs the controller: `torngatd run` renews its certificate"
+        )));
+    }
     let hash = &record.secret_sha256;
     let life = record.expire_time - record.create_time;
     let max = time::Duration::seconds(MAX_TTL_SECONDS.try_into().unwrap_or(i64::MAX));

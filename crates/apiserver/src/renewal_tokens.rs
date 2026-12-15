@@ -36,7 +36,7 @@ pub async fn post_node(
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
     // `torngatd renew` refuses to run there: a token would only wait to expire.
-    if st.controller_node.as_ref() == Some(&n) {
+    if st.seam.node() == Some(&n) {
         return Err(ApiError::FailedPrecondition(format!(
             "{n} runs the controller: `torngatd run` renews its certificate when it starts, also \
              once it has expired; it needs no renewal token"

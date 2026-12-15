@@ -68,7 +68,12 @@
 //! function of another counts for the side that names it. Keys are told apart by keyspace, and by
 //! their first segment in `platform` and `keys` (their second in `platform/settings` and
 //! `platform/raft`); a prefix read whole shows as `platform/raft/`. A function that writes counts
-//! every key it names as written, also those it only reads or puts in a condition.
+//! every key it names as written, also those it only reads or puts in a condition. A store named
+//! by a function that is not a site (it calls no method of the store or the handle and names no
+//! key, such as one that hands the store to another crate) is checked only where a site does it:
+//! the known case is the standby's `ask_leader` (`crates/torngatd/src/standby_api.rs`), which
+//! hands `wired.store` to the peer transport's leader call to ask for its API certificate
+//! (`Server.Certificate`, S2-3a); that file decides no site, so it has no side here.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -2149,8 +2154,9 @@ fn the_serving_side_s_keys_are_on_the_seam_s_lists() {
         reads_off.is_empty() && writes_off.is_empty(),
         "read off the list: {reads_off:?}; written off the list: {writes_off:?}"
     );
-    // Each key named only in a condition: of a serving function that writes and names it, and
-    // readable (the handle checks a condition against the read list).
+    // Each key named only in a condition: of a serving function that writes and names it,
+    // readable (the handle checks a condition against the read list) and not writable (were it,
+    // the entry would hide a real write from the check above).
     for (f, g, fam) in CONDITION_ONLY {
         let site = SCAN.sites.get(&(f.to_string(), g.to_string()));
         assert!(
@@ -2158,6 +2164,10 @@ fn the_serving_side_s_keys_are_on_the_seam_s_lists() {
             "{f} {g}: no longer a write that names {fam}"
         );
         assert!(torngat_seam::SERVING_READS.holds_prefix(fam), "{fam}");
+        assert!(
+            !torngat_seam::SERVING_WRITES.holds_prefix(fam),
+            "{fam} is writable: not a condition only"
+        );
     }
     // The check itself: a key record, the whole of `platform/raft`, an identity written.
     assert!(!torngat_seam::SERVING_READS.holds_prefix("keys/volumes"));

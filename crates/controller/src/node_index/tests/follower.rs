@@ -678,7 +678,7 @@ async fn a_stream_on_a_follower_passes_its_recheck() {
             recheck: Duration::from_millis(200),
             ..crate::sync_service::SyncCtx::new(
                 index.clone(),
-                torngat_seam::Seam::serving(store.clone()),
+                torngat_seam::Seam::serving(store.clone(), None),
             )
         },
         caller("n1"),
@@ -1760,7 +1760,7 @@ async fn a_followers_stream_blocked_when_its_node_becomes_a_member_sends_nothing
             send_wait: Duration::from_secs(60),
             ..crate::sync_service::SyncCtx::new(
                 index.clone(),
-                torngat_seam::Seam::serving(store.clone()),
+                torngat_seam::Seam::serving(store.clone(), None),
             )
         },
         caller("n1"),

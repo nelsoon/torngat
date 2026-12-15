@@ -1411,7 +1411,7 @@ fn stream_as(
             first_sync,
             ..crate::sync_service::SyncCtx::new(
                 index.clone(),
-                torngat_seam::Seam::serving(store.clone()),
+                torngat_seam::Seam::serving(store.clone(), None),
             )
         },
         me,

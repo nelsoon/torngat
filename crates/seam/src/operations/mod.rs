@@ -19,8 +19,12 @@ mod volume;
 
 use torngat_store::StoreError;
 
+#[cfg(test)]
+pub(crate) use remove::remove_between;
 pub use remove::remove_node;
 pub use renewal::set_renewal_token;
+#[cfg(test)]
+pub(crate) use volume::destroy_between;
 pub use volume::{VolumeKeyRecord, destroy_volume_key};
 
 /// Why an operation did not do what it was asked. Its text names no secret: no key material, no

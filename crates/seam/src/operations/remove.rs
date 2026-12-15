@@ -41,6 +41,17 @@ impl Keys {
 /// Not covered (S2-N7, Q330 a): the serving program writes the records `on_node` reads, and the
 /// node's record itself, so it can make a node look empty and decommissioned, then ask.
 pub async fn remove_node(store: &Store, own: Option<&Name>, n: &Name) -> Result<(), OpError> {
+    remove_between(store, own, n, async || {}).await
+}
+
+/// [`remove_node`], with `between` awaited after its reads and before its write (where a test
+/// changes the node's record).
+pub(crate) async fn remove_between(
+    store: &Store,
+    own: Option<&Name>,
+    n: &Name,
+    mut between: impl AsyncFnMut(),
+) -> Result<(), OpError> {
     if own == Some(n) {
         return Err(OpError::Refused(format!(
             "{n} runs the controller: it cannot be removed"
@@ -71,6 +82,7 @@ pub async fn remove_node(store: &Store, own: Option<&Name>, n: &Name) -> Result<
         let removal = crate::compute_removal(store, n)
             .await?
             .map_err(|left| OpError::Holds(vec![left]))?;
+        between().await;
         match store
             .transact(deletion(&keys, node, enrolled, removal))
             .await

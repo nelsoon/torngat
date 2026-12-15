@@ -81,7 +81,10 @@ pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug)]
 pub struct AppState {
     /// The serving program's handle on the store (#144 S2-2): every call checked against its
-    /// lists; the named operations of the controller program through it.
+    /// lists; the named operations of the controller program through it. It also names the node
+    /// this controller runs on (`Seam::node`), which cannot be removed through the API nor be
+    /// given a renewal token. Nodes have no `controller` role yet (#74): once they do, refuse
+    /// removing a node that holds it instead.
     pub seam: torngat_seam::Seam,
     /// The administrator keys as last read, shared by every request ([`admin_keys::KeyCache`]).
     pub admin_keys: admin_keys::KeyCache,
@@ -95,9 +98,6 @@ pub struct AppState {
     pub uploads: Option<torngat_uploads::Uploads>,
     /// Reads instances' console output from their nodes.
     pub consoles: Consoles,
-    /// The node this controller runs on: it cannot be removed through the API. Nodes have no
-    /// `controller` role yet (#74): once they do, refuse removing a node that holds it instead.
-    pub controller_node: Option<torngat_api::Name>,
     /// Who leads the store's group, as this replica sees it: where a request that needs the
     /// leader is sent ([`routes`]).
     pub leader: torngat_members::leader::Leader,

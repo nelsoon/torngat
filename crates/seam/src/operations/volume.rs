@@ -38,14 +38,23 @@ fn volume_key(uid: Uuid) -> Result<Key, KeyError> {
     Key::new("keys", ["volumes", &uid.hyphenated().to_string()])
 }
 
-/// How many times the record is read and written again when it changed between the two.
+/// How many times the records are read and the key record written again when the key record
+/// changed between the two.
 const TRIES: usize = 8;
 
 /// `Volume.DestroyKey`: destroys the key of the volume `name` of `scope` whose uid is `uid`, or
 /// makes sure none is ever made for that uid, before its object is removed (the key first, then
-/// the object). Checked on its own read: the volume must be being deleted under that uid, or be
-/// gone already; otherwise refused, nothing written. It clears the wrapped key or writes the
-/// record without one (a tombstone) and never deletes the record.
+/// the object: `remove_volume` in the controller's `storage.rs`). Checked on its own reads:
+///
+/// - a key record of `uid` names its own volume: one that names another (a scope or a name not
+///   those asked) is refused, so a live volume's key is never destroyed under another name;
+/// - that volume must be being deleted under `uid`, or, when a key record names it, gone (the
+///   leader's pass destroys such keys too);
+/// - with no key record, the volume must be present, under `uid`, being deleted: a deletion writes
+///   the tombstone before it deletes the record, so none is needed for a volume that is gone.
+///
+/// Otherwise refused, nothing written. It clears the wrapped key or writes the record without one
+/// (a tombstone) and never deletes the record.
 ///
 /// Not covered (S2-N7, Q330 a): the serving program writes the volume's record itself, so it can
 /// mark a volume as being deleted and then ask.
@@ -55,27 +64,54 @@ pub async fn destroy_volume_key(
     name: &Name,
     uid: Uuid,
 ) -> Result<(), OpError> {
-    if let Some(v) = store.get(&volume(scope, name)?).await? {
-        let v: Volume = serde_json::from_slice(&v.value)?;
-        if v.metadata.uid != uid || v.status.phase != VolumePhase::Deleting {
-            tracing::warn!(volume = %uid, "Volume.DestroyKey refused: the volume is not being deleted");
-            return Err(OpError::Refused(format!(
-                "the volume {name} is not being deleted under that uid"
-            )));
-        }
-    }
+    destroy_between(store, scope, name, uid, async || {}).await
+}
+
+/// [`destroy_volume_key`], with `between` awaited after its reads and before its write (where a
+/// test changes the key record).
+pub(crate) async fn destroy_between(
+    store: &Store,
+    scope: &Scope,
+    name: &Name,
+    uid: Uuid,
+    mut between: impl AsyncFnMut(),
+) -> Result<(), OpError> {
     let at = volume_key(uid)?;
+    let refused = |why: &str| {
+        tracing::warn!(volume = %uid, why, "Volume.DestroyKey refused");
+        OpError::Refused(format!("the key of {name} under that uid: {why}"))
+    };
     for _ in 0..TRIES {
-        let (rec, pre) = match store.get(&at).await? {
+        let found = store.get(&at).await?;
+        let rec: Option<VolumeKeyRecord> = match &found {
+            Some(v) => Some(serde_json::from_slice(&v.value)?),
+            None => None,
+        };
+        if rec
+            .as_ref()
+            .is_some_and(|r| (&r.scope, &r.name) != (scope, name))
+        {
+            return Err(refused("the key record is another volume's"));
+        }
+        match store.get(&volume(scope, name)?).await? {
             Some(v) => {
-                let mut rec: VolumeKeyRecord = serde_json::from_slice(&v.value)?;
+                let v: Volume = serde_json::from_slice(&v.value)?;
+                if v.metadata.uid != uid || v.status.phase != VolumePhase::Deleting {
+                    return Err(refused("the volume is not being deleted under that uid"));
+                }
+            }
+            None if rec.is_none() => return Err(refused("no such volume is being deleted")),
+            None => {}
+        }
+        let (rec, pre) = match (found, rec) {
+            (Some(v), Some(mut rec)) => {
                 if rec.wrapped.is_none() {
                     return Ok(());
                 }
                 rec.wrapped = None;
                 (rec, Precondition::Revision(v.revision))
             }
-            None => (
+            _ => (
                 VolumeKeyRecord {
                     scope: scope.clone(),
                     name: name.clone(),
@@ -86,6 +122,7 @@ pub async fn destroy_volume_key(
                 Precondition::Absent,
             ),
         };
+        between().await;
         match store.put(at.clone(), serde_json::to_vec(&rec)?, pre).await {
             Ok(_) => {
                 tracing::info!(volume = %uid, "volume key destroyed");
@@ -95,5 +132,7 @@ pub async fn destroy_volume_key(
             Err(e) => return Err(e.into()),
         }
     }
-    Err(StoreError::PreconditionFailed { current: None }.into())
+    Err(OpError::Conflict(
+        "the volume's key record kept changing; retry".into(),
+    ))
 }

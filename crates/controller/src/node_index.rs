@@ -1943,7 +1943,7 @@ impl NodeIndex {
     /// own.
     #[cfg(test)]
     pub(crate) fn start(store: Store) -> Self {
-        let seam = Seam::serving(store);
+        let seam = Seam::serving(store, None);
         let current = Current::new(seam.clone());
         Self::start_with(seam, current, Hooks::default(), None)
     }
@@ -2583,7 +2583,9 @@ async fn run(
         let watch = match shared.seam.watch_any(prefixes.clone()) {
             Ok(w) => w,
             // A prefix off the serving program's read list: a fault of this build, not of the
-            // store; nothing the index could serve.
+            // store; nothing the index could serve. The task ends here without a panic, so
+            // `supervise` does not start it again and the index stays unavailable: `Sync` streams
+            // are refused `UNAVAILABLE` and heartbeats read the store, until the process restarts.
             Err(e) => {
                 tracing::error!(error = %e, "the node index cannot watch its keys");
                 return;
@@ -3064,7 +3066,7 @@ impl Hooks {
 #[cfg(test)]
 impl NodeIndex {
     pub(crate) fn start_faulty(store: Store, faults: Arc<Faults>) -> Self {
-        let seam = Seam::serving(store);
+        let seam = Seam::serving(store, None);
         let current = Current::new(seam.clone());
         Self::start_with(seam, current, Hooks(Some(faults)), None)
     }
@@ -3075,7 +3077,7 @@ impl NodeIndex {
         faults: Arc<Faults>,
         source: Arc<dyn torngat_members::leader::ReadIndexed>,
     ) -> Self {
-        let seam = Seam::serving(store);
+        let seam = Seam::serving(store, None);
         let current = Current::new(seam.clone());
         Self::start_with(seam, current, Hooks(Some(faults)), Some(source))
     }

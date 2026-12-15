@@ -1970,9 +1970,10 @@ mod tests {
     /// the restore (`crates/torngatd/src/backup.rs`), which leaves out the registration of the
     /// name it enrolls; the serving program's handle (`crates/seam/src/lib.rs`, #144 S2-2), whose
     /// read and write lists name the prefix so that the API's registrations pass through it (it
-    /// reads and writes nothing of it itself). Nothing a node sends (`Register`, its reports, its streams) reads or
-    /// changes it. A source check: a signal, not a proof (a key built from parts would pass it;
-    /// the backup, a prefix reader, copies every key, this one included, without naming it).
+    /// reads and writes nothing of it itself). Nothing a node sends (`Register`, its reports, its
+    /// streams) reads or changes it. A source check: a signal, not a proof (a key built from parts
+    /// would pass it; the backup, a prefix reader, copies every key, this one included, without
+    /// naming it).
     #[test]
     fn a_registration_is_named_only_by_the_join_and_the_api() {
         const ALLOWED: [&str; 6] = [

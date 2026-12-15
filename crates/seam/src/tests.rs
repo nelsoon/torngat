@@ -128,7 +128,7 @@ fn the_lists_go_by_whole_segments() {
 async fn a_write_outside_the_list_is_refused() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone());
+    let seam = Seam::serving(store.clone(), None);
     for path in NOT_WRITABLE {
         let k = key(path);
         assert!(
@@ -166,7 +166,7 @@ async fn a_write_outside_the_list_is_refused() {
 async fn a_mixed_transaction_writes_nothing() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone());
+    let seam = Seam::serving(store.clone(), None);
     let allowed = key("platform/nodes/n1");
     let txn = Transaction::new(
         vec![],
@@ -201,7 +201,7 @@ async fn a_mixed_transaction_writes_nothing() {
 async fn conditions_on_readable_keys_are_accepted() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone());
+    let seam = Seam::serving(store.clone(), None);
     let node = key("platform/nodes/n1");
     let txn = Transaction::new(
         vec![
@@ -231,7 +231,7 @@ async fn conditions_on_readable_keys_are_accepted() {
 async fn a_read_of_a_key_record_is_refused() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone());
+    let seam = Seam::serving(store.clone(), None);
     for path in NOT_READABLE {
         let k = key(path);
         assert!(refused(seam.get(&k).await), "get {path}");
@@ -280,7 +280,7 @@ async fn the_member_view_reads_no_pin_and_no_recovery_record() {
     let pin = torngat_members::pin_key(1).unwrap();
     let value = torngat_members::peerkeys::encode_pin(&"ab".repeat(32)).unwrap();
     store.put(pin, value, Precondition::Absent).await.unwrap();
-    let members = torngat_members::read_view(&Seam::serving(store.clone()))
+    let members = torngat_members::read_view(&Seam::serving(store.clone(), None))
         .await
         .unwrap();
     assert_eq!(members.pin(1), None);
@@ -338,7 +338,7 @@ async fn key_of(store: &Store, uid: Uuid) -> Option<VolumeKeyRecord> {
 async fn destroy_key_needs_a_volume_being_deleted_or_gone() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone());
+    let seam = Seam::serving(store.clone(), None);
     let uid: Uuid = UID.parse().unwrap();
     let v = key("storage/volumes/v1");
     let at = key(&format!("keys/volumes/{uid}"));
@@ -384,13 +384,97 @@ async fn destroy_key_needs_a_volume_being_deleted_or_gone() {
         .await
         .unwrap();
     assert_eq!(store.get(&at).await.unwrap().unwrap().revision, before);
-    // A volume that is gone and never had a key: a tombstone.
+    // A volume that is gone, whose key record names it: its key is destroyed (as the leader's pass
+    // would). One gone with no key record gets no tombstone
+    // (`no_tombstone_for_a_uid_whose_volume_is_not_being_deleted`).
+    store.delete(v.clone(), Precondition::None).await.unwrap();
     let other = Uuid::new_v4();
-    seam.destroy_volume_key(&scope, &n("v2"), other)
+    store
+        .put(
+            key(&format!("keys/volumes/{other}")),
+            key_record(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    seam.destroy_volume_key(&scope, &n("v1"), other)
         .await
         .unwrap();
     let rec = key_of(&store, other).await.unwrap();
+    assert!(rec.wrapped.is_none() && rec.name == n("v1"));
+    // A tombstone where the volume is being deleted and never had a key.
+    let third = Uuid::new_v4();
+    store
+        .put(v.clone(), volume(third, "deleting"), Precondition::None)
+        .await
+        .unwrap();
+    seam.destroy_volume_key(&scope, &n("v1"), third)
+        .await
+        .unwrap();
+    let rec = key_of(&store, third).await.unwrap();
     assert!(rec.wrapped.is_none() && rec.project_key.is_nil());
+    store.shutdown().await.unwrap();
+}
+
+/// Round 1 (senior review): the key of a live volume is not destroyed when asked under another
+/// name, one with no volume record: the key record names its own volume, and that one is checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_volume_s_key_is_not_destroyed_under_another_name() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None);
+    let uid: Uuid = UID.parse().unwrap();
+    let at = key(&format!("keys/volumes/{uid}"));
+    store
+        .put(at.clone(), key_record(), Precondition::Absent)
+        .await
+        .unwrap();
+    store
+        .put(
+            key("storage/volumes/v1"),
+            volume(uid, "ready"),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let before = store.get(&at).await.unwrap().unwrap().revision;
+    let r = seam
+        .destroy_volume_key(&torngat_api::Scope::Platform, &n("no-such-name"), uid)
+        .await;
+    assert!(matches!(r, Err(OpError::Refused(_))), "{r:?}");
+    assert!(key_of(&store, uid).await.unwrap().wrapped.is_some());
+    assert_eq!(store.get(&at).await.unwrap().unwrap().revision, before);
+    store.shutdown().await.unwrap();
+}
+
+/// Round 1 (senior review): no tombstone is written for a uid whose volume is not being deleted,
+/// asked under its own name or under one with no volume record: a uid without a key record needs
+/// its volume present, under that uid, being deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_tombstone_for_a_uid_whose_volume_is_not_being_deleted() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None);
+    let uid: Uuid = UID.parse().unwrap();
+    store
+        .put(
+            key("storage/volumes/v1"),
+            volume(uid, "pending"),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let scope = torngat_api::Scope::Platform;
+    for name in ["v1", "no-such-name"] {
+        let r = seam.destroy_volume_key(&scope, &n(name), uid).await;
+        assert!(matches!(r, Err(OpError::Refused(_))), "{name}: {r:?}");
+        assert!(key_of(&store, uid).await.is_none(), "{name}");
+    }
+    // Nor for a uid that no volume has.
+    let other = Uuid::new_v4();
+    let r = seam.destroy_volume_key(&scope, &n("v2"), other).await;
+    assert!(matches!(r, Err(OpError::Refused(_))), "{r:?}");
+    assert!(key_of(&store, other).await.is_none());
     store.shutdown().await.unwrap();
 }
 
@@ -400,7 +484,7 @@ async fn destroy_key_needs_a_volume_being_deleted_or_gone() {
 async fn a_serving_program_that_marks_a_volume_deleting_has_its_key_destroyed() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone());
+    let seam = Seam::serving(store.clone(), None);
     let uid: Uuid = UID.parse().unwrap();
     store
         .put(
@@ -456,7 +540,7 @@ fn token() -> torngat_pki::RenewalTokenRecord {
 async fn a_renewal_token_is_recorded_only_for_an_enrolled_node() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone());
+    let seam = Seam::serving(store.clone(), None);
     let uid = Uuid::new_v4();
     let (nk, ik) = (key("platform/nodes/n1"), key("platform/nodeidentities/n1"));
     let is_refused = |r: Result<bool, OpError>| matches!(r, Err(OpError::Refused(_)));
@@ -558,12 +642,12 @@ async fn a_node_is_removed_only_when_decommissioned_and_empty() {
     let store = open(dir.path()).await;
     let uid = Uuid::new_v4();
     removable(&store, uid).await;
-    let own = Seam::serving(store.clone()).of_node(n("n1"));
+    let own = Seam::serving(store.clone(), Some(n("n1")));
     assert!(matches!(
         own.remove_node(&n("n1")).await,
         Err(OpError::Refused(_))
     ));
-    let seam = Seam::serving(store.clone());
+    let seam = Seam::serving(store.clone(), None);
     store
         .put(
             key("platform/nodes/n1"),
@@ -626,7 +710,7 @@ async fn a_node_is_removed_only_when_decommissioned_and_empty() {
 async fn a_serving_program_that_empties_a_node_has_it_removed() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone());
+    let seam = Seam::serving(store.clone(), None);
     let uid = Uuid::new_v4();
     removable(&store, uid).await;
     store
@@ -653,5 +737,190 @@ async fn a_serving_program_that_empties_a_node_has_it_removed() {
     seam.delete(p, Precondition::None).await.unwrap();
     seam.remove_node(&n("n1")).await.unwrap();
     assert!(gone(&store).await);
+    store.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 1: the own node, the retries, a project's volume.
+
+/// No renewal token for the controller's own node (the node its handle is made for), however
+/// enrolled: `torngatd run` renews its certificate. Nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_renewal_token_for_the_controller_s_own_node() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let uid = Uuid::new_v4();
+    let ik = key("platform/nodeidentities/n1");
+    store
+        .put(
+            key("platform/nodes/n1"),
+            node(uid, "active"),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let rev = store
+        .put(ik.clone(), identity(uid), Precondition::Absent)
+        .await
+        .unwrap();
+    let own = Seam::serving(store.clone(), Some(n("n1")));
+    assert_eq!(own.node(), Some(&n("n1")));
+    let r = own.renewal_token(&n("n1"), token()).await;
+    assert!(matches!(r, Err(OpError::Refused(_))), "{r:?}");
+    assert_eq!(store.get(&ik).await.unwrap().unwrap().revision, rev);
+    // Another node, through the same handle: recorded.
+    let seam = Seam::serving(store.clone(), Some(n("n2")));
+    assert!(!seam.renewal_token(&n("n1"), token()).await.unwrap());
+    store.shutdown().await.unwrap();
+}
+
+/// `Node.Remove` reads again when the node's record changed between its reads and its write: once,
+/// it then removes the node; every time, it gives up with `Conflict`, nothing deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_changed_during_its_removal_is_read_again() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let uid = Uuid::new_v4();
+    removable(&store, uid).await;
+    let nk = key("platform/nodes/n1");
+    let bump = async || {
+        store
+            .put(nk.clone(), node(uid, "decommissioned"), Precondition::None)
+            .await
+            .unwrap();
+    };
+    let r = operations::remove_between(&store, None, &n("n1"), bump).await;
+    assert!(matches!(r, Err(OpError::Conflict(_))), "{r:?}");
+    assert!(store.get(&nk).await.unwrap().is_some());
+    assert!(
+        store
+            .get(&key("platform/nodeidentities/n1"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let mut once = true;
+    let bump_once = async || {
+        if std::mem::take(&mut once) {
+            store
+                .put(nk.clone(), node(uid, "decommissioned"), Precondition::None)
+                .await
+                .unwrap();
+        }
+    };
+    operations::remove_between(&store, None, &n("n1"), bump_once)
+        .await
+        .unwrap();
+    assert!(gone(&store).await);
+    store.shutdown().await.unwrap();
+}
+
+/// `Volume.DestroyKey` reads again when the key record changed between its reads and its write:
+/// once, it then destroys the key; every time, it gives up with `Conflict`, the key kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_record_changed_during_its_destruction_is_read_again() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let uid: Uuid = UID.parse().unwrap();
+    let at = key(&format!("keys/volumes/{uid}"));
+    store
+        .put(at.clone(), key_record(), Precondition::Absent)
+        .await
+        .unwrap();
+    store
+        .put(
+            key("storage/volumes/v1"),
+            volume(uid, "deleting"),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let scope = torngat_api::Scope::Platform;
+    let bump = async || {
+        store
+            .put(at.clone(), key_record(), Precondition::None)
+            .await
+            .unwrap();
+    };
+    let r = operations::destroy_between(&store, &scope, &n("v1"), uid, bump).await;
+    assert!(matches!(r, Err(OpError::Conflict(_))), "{r:?}");
+    assert!(key_of(&store, uid).await.unwrap().wrapped.is_some());
+    let mut once = true;
+    let bump_once = async || {
+        if std::mem::take(&mut once) {
+            store
+                .put(at.clone(), key_record(), Precondition::None)
+                .await
+                .unwrap();
+        }
+    };
+    operations::destroy_between(&store, &scope, &n("v1"), uid, bump_once)
+        .await
+        .unwrap();
+    assert!(key_of(&store, uid).await.unwrap().wrapped.is_none());
+    store.shutdown().await.unwrap();
+}
+
+/// The seam's own copy of the volume key paths (the controller's `keys::volume` and
+/// `keys::volume_key`) for a project's volume: its record at
+/// `storage/orgs/<org>/projects/<project>/volumes/<name>`, its key at `keys/volumes/<uid>`. The key
+/// of a project's volume that is live is kept (its record is found there, and read), and once it
+/// is being deleted, destroyed; asked as the platform's volume of that name, it is refused (the key
+/// record names the project's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_s_volume_key_is_found_by_the_seam_s_paths() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None);
+    let uid: Uuid = UID.parse().unwrap();
+    let scope = torngat_api::Scope::Project {
+        org: n("o1"),
+        project: n("p1"),
+    };
+    let record = serde_json::to_vec(&json!({
+        "scope": {"kind": "project", "org": "o1", "project": "p1"}, "name": "v1",
+        "project_key": Uuid::new_v4(), "wrapped": "00ff",
+    }))
+    .unwrap();
+    store
+        .put(
+            key(&format!("keys/volumes/{uid}")),
+            record,
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let value = |phase: &str| {
+        serde_json::to_vec(&json!({
+            "metadata": {"name": "v1", "scope": {"kind": "project", "org": "o1", "project": "p1"},
+                         "uid": uid},
+            "spec": {"volume_type": "standard", "size_gib": 1},
+            "status": {"phase": phase},
+        }))
+        .unwrap()
+    };
+    let at = key("storage/orgs/o1/projects/p1/volumes/v1");
+    store
+        .put(at.clone(), value("ready"), Precondition::Absent)
+        .await
+        .unwrap();
+    for asked in [scope.clone(), torngat_api::Scope::Platform] {
+        let r = seam.destroy_volume_key(&asked, &n("v1"), uid).await;
+        assert!(matches!(r, Err(OpError::Refused(_))), "{asked:?}: {r:?}");
+        assert!(key_of(&store, uid).await.unwrap().wrapped.is_some());
+    }
+    store
+        .put(at, value("deleting"), Precondition::None)
+        .await
+        .unwrap();
+    let r = seam
+        .destroy_volume_key(&torngat_api::Scope::Platform, &n("v1"), uid)
+        .await;
+    assert!(matches!(r, Err(OpError::Refused(_))), "{r:?}");
+    seam.destroy_volume_key(&scope, &n("v1"), uid)
+        .await
+        .unwrap();
+    let rec = key_of(&store, uid).await.unwrap();
+    assert!(rec.wrapped.is_none() && rec.scope == scope);
     store.shutdown().await.unwrap();
 }

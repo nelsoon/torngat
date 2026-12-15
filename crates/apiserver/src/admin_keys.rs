@@ -640,7 +640,7 @@ mod tests {
             let (cache, store, fp) = (cache.clone(), store.clone(), k.fingerprint);
             async move {
                 cache
-                    .held_here(&Seam::serving(store), &fp)
+                    .held_here(&Seam::serving(store, None), &fp)
                     .await
                     .unwrap_or_else(|e| unreachable!("{e:?}"))
             }
@@ -668,7 +668,7 @@ mod tests {
         .unwrap_or_else(|e| unreachable!("{e}"));
         let r = KeyCache::new()
             .unwrap_or_else(|e| unreachable!("{e}"))
-            .held_here(&Seam::serving(bare.clone()), &a.fingerprint)
+            .held_here(&Seam::serving(bare.clone(), None), &a.fingerprint)
             .await;
         assert!(matches!(r, Err(ApiError::NotCaughtUp)), "{r:?}");
         for s in [store, bare] {

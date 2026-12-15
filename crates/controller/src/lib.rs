@@ -163,7 +163,9 @@ impl std::fmt::Debug for ServedIndex {
 
 impl Controller {
     pub fn new(store: Store, platform_key: Arc<PlatformKey>) -> Self {
-        let seam = torngat_seam::Seam::serving(store.clone());
+        // The controller's own handle serves no node of its own: the API's is made with its node
+        // (`torngatd`'s `serving_seam` and the controller's `AppState`).
+        let seam = torngat_seam::Seam::serving(store.clone(), None);
         Self {
             live: Liveness::default(),
             links: links::Links::default(),

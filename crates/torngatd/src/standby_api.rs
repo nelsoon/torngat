@@ -396,7 +396,6 @@ impl StandbyApi {
                 |_, _, _| async { Err(torngat_apiserver::ConsoleError::Unreachable) },
                 |_, _, _| async { Err(torngat_apiserver::ConsoleError::Unreachable) },
             ),
-            controller_node: Some(node),
             leader: crate::roster_leader(&wired),
             current: torngat_members::leader::Current::new(seam.clone()),
             runs: torngat_apiserver::Runs::NoServices,

@@ -198,7 +198,8 @@ pub enum Unbuilt {
 pub struct Seam {
     store: Store,
     caller: Caller,
-    /// The node of the controller this handle is of, which [`Seam::remove_node`] refuses.
+    /// The node of the controller this handle serves, which [`Seam::remove_node`] and
+    /// [`Seam::renewal_token`] refuse; the one source of it for the API ([`Seam::node`]).
     node: Option<Name>,
 }
 
@@ -211,19 +212,20 @@ impl std::fmt::Debug for Seam {
 }
 
 impl Seam {
-    /// The serving program's handle on `store`.
-    pub fn serving(store: Store) -> Self {
+    /// The serving program's handle on `store`, for the controller on node `node` (`None`: a
+    /// handle that serves no node of its own, such as the controller's internal one or a test's).
+    pub fn serving(store: Store, node: Option<Name>) -> Self {
         Self {
             store,
             caller: Caller::Serving,
-            node: None,
+            node,
         }
     }
 
-    /// The same handle, of the controller on node `node`: its operations refuse to remove it.
-    pub fn of_node(mut self, node: Name) -> Self {
-        self.node = Some(node);
-        self
+    /// The node of the controller this handle serves: the API refuses to remove it or to make a
+    /// renewal token for it, and so do the operations.
+    pub fn node(&self) -> Option<&Name> {
+        self.node.as_ref()
     }
 
     pub fn caller(&self) -> Caller {
@@ -378,7 +380,7 @@ impl Seam {
         node: &Name,
         record: torngat_pki::RenewalTokenRecord,
     ) -> Result<bool, OpError> {
-        operations::set_renewal_token(&self.store, node, record).await
+        operations::set_renewal_token(&self.store, self.node.as_ref(), node, record).await
     }
 
     /// `Node.Remove` ([`operations::remove_node`]).

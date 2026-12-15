@@ -1786,7 +1786,6 @@ fn api_app(three: &Three, id: NodeId) -> axum::Router {
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: None,
         consoles,
-        controller_node: None,
         leader: Leader::new(m.store.clone(), records()).with_ports(three.port, 8443),
         current: m.ctl.current.clone(),
         runs: torngat_apiserver::Runs::Services,

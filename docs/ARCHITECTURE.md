@@ -1128,11 +1128,12 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   serving program can do what the administrator can.
 - **The operations of S2-2** (no key involved; owner's decisions Q320 a, Q322 a, Q323 a,
   Q332 a; built, in `crates/seam/src/operations/`): `Volume.DestroyKey` (the last step of a
-  volume's deletion: refused unless the volume is gone, or of that uid and being deleted; then
+  volume's deletion: refused unless the uid's key record, when there is one, names the volume
+  asked for, and that volume is of that uid and being deleted, or, with a key record, gone; then
   its key record is emptied, or a tombstone written so that no key is ever made for the uid),
   `Node.RenewalToken` (puts a renewal token's record, the hash of its secret and its times, in
-  a node's identity: refused for a node with no record, one being removed, one with no identity,
-  and a record the API does not make) and `Node.Remove` (the last step of a node's removal:
+  a node's identity: refused for the controller's own node, a node with no record, one being
+  removed, one with no identity, and a record the API does not make) and `Node.Remove` (the last step of a node's removal:
   refused for the controller's own node, a node not decommissioned and a node anything is still
   on, checked again on its own reads; then the identity, the boot record, the record and the
   removal record of `compute` go in one write). Limit (Q330 a): the serving program writes the

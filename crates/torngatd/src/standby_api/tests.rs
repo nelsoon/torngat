@@ -385,7 +385,7 @@ async fn a_listener_that_cannot_open_is_tried_again() {
     .await
     .unwrap();
     let state = torngat_apiserver::AppState {
-        seam: torngat_seam::Seam::serving(store.clone()),
+        seam: torngat_seam::Seam::serving(store.clone(), None),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new().unwrap(),
         ca_hash: torngat_pki::CaHash([0; 32]),
         cluster: torngat_store::ClusterUid::from_bytes([7; 16]),
@@ -395,7 +395,6 @@ async fn a_listener_that_cannot_open_is_tried_again() {
             |_, _, _| async { Err(torngat_apiserver::ConsoleError::Unreachable) },
             |_, _, _| async { Err(torngat_apiserver::ConsoleError::Unreachable) },
         ),
-        controller_node: None,
         leader: torngat_members::leader::Leader::unnamed(store.clone()),
         current: torngat_members::leader::Current::new(store.clone()),
         runs: torngat_apiserver::Runs::NoServices,
