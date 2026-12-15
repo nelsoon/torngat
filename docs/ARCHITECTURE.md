@@ -610,10 +610,9 @@ more than its memory or its count. Up to 64 writes can be in that state (one bef
 PR B closes it: the room stays assumed until the scheduler's view has applied the write's
 revision, and the view is rebuilt after a barrier write.
 
-A new instance
-without disks costs four store writes: the API's create (the instance and its operation in one
-transaction), its placement, its node's report, and the operation done with the instance's link
-cleared (one transaction).
+A new instance without disks costs four store writes: the API's create (the instance and its
+operation in one transaction), its placement, its node's report, and the operation done with the
+instance's link cleared (one transaction).
 
 ## Networking
 

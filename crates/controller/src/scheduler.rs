@@ -120,8 +120,10 @@ const WINDOW: usize = 64;
 /// that state (one before #157). #157 PR B closes it: the room stays assumed until the view has
 /// applied the write's revision, and the view is rebuilt after a barrier write.
 ///
-/// The wait holds the whole leader round: at most the store's write timeout plus its read
-/// timeout.
+/// The wait holds the whole leader round. A write's permit is held for its store write (at most
+/// the store's write timeout) and, after a first try refused because its node's record changed,
+/// for the read of that record again (at most the store's read timeout), so the wait is at most
+/// the write timeout plus the read timeout.
 #[derive(Debug, Clone)]
 pub(crate) struct Placing(Arc<Semaphore>);
 
@@ -1057,7 +1059,7 @@ mod tests {
             let held = seed % 2 == 1;
             let stop_after = 1 + rng.below(if held { WINDOW } else { BURST } as u64);
             let writes = ctl.store.op_counts().1;
-            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             if held {
                 ctl.store.stall_apply_until(until).unwrap();
             }
@@ -1070,10 +1072,11 @@ mod tests {
                 until_writes(&ctl.store, writes + stop_after, by).await,
                 "seed {seed}: {stop_after} writes never made"
             );
+            // Counted only while held: an apply that went on may have let the pass end.
             if held && tokio::time::Instant::now() < until {
                 assert!(!pass.is_finished(), "seed {seed}: answered while held");
+                mid_burst += usize::from(!pass.is_finished());
             }
-            mid_burst += usize::from(!pass.is_finished());
             pass.abort();
             let _ = pass.await;
             // Passes again until nothing is left (the first ones may still meet writes of the
@@ -1261,6 +1264,78 @@ mod tests {
             .expect("the pass goes on")
             .unwrap();
         assert_eq!(placed, 1);
+        assert_eq!(on(&ctl, "a").await, Some(n("n1")));
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// #157 (docs/SECURITY-NOTES.md, node references): two placements of one instance in flight
+    /// together, read at the same revision and sent to two nodes, are both written before either
+    /// is answered; exactly one lands, the other is refused as "object changed".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_placements_of_one_instance_in_flight_land_once() {
+        let (_dir, ctl) = patient_controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        put_node(&ctl, "n2", json!({"roles": ["compute"]})).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        let key = crate::node_index::tests::ikey("a");
+        let rev = ctl.store.get(&key).await.unwrap().unwrap().revision;
+        let nodes = read_nodes(&ctl).await.unwrap();
+        let writes = ctl.store.op_counts().1;
+        let held = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        ctl.store.stall_apply_until(held).unwrap();
+        let tries: Vec<_> = nodes
+            .iter()
+            .map(|(node, node_rev)| {
+                let (store, key) = (ctl.store.clone(), key.clone());
+                let (name, node_rev) = (node.metadata.name.clone(), *node_rev);
+                let mut inst: Instance = serde_json::from_slice(&instance("a", None, &[])).unwrap();
+                inst.status.node = Some(name.clone());
+                inst.status.node_uid = Some(node.metadata.uid);
+                let value = serde_json::to_vec(&inst).unwrap();
+                tokio::spawn(async move {
+                    node_refs::place(&store, &name, node_rev, (key, rev), value)
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect();
+        let by = held - std::time::Duration::from_secs(1);
+        assert!(
+            until_writes(&ctl.store, writes + 2, by).await,
+            "both in flight"
+        );
+        let mut answers = Vec::new();
+        for t in tries {
+            answers.push(t.await.unwrap());
+        }
+        answers.sort_by_key(|p| *p != Placed::Done);
+        assert_eq!(answers, [Placed::Done, Placed::ObjectChanged]);
+        assert!(on(&ctl, "a").await.is_some());
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// #157: a refused placement gives its room back in the pass ([`Candidates::release`]). On a
+    /// node with room for one instance, the first write is refused because the node's record
+    /// changed since the pass read it (a report: the same node, still fit); the room it held is
+    /// free again, so the placement tried again in the same pass fits, and lands on that node.
+    /// Kept, that room would fill the node and the instance would wait for the next pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_placement_gives_its_room_back() {
+        let (_dir, ctl) = controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        let read = read_nodes(&ctl).await.unwrap();
+        put_node_reporting(
+            &ctl,
+            "n1",
+            json!({"roles": ["compute"]}),
+            json!({"state": "active", "instances": 0}),
+        )
+        .await;
+        let writes = ctl.store.op_counts().1;
+        assert_eq!(schedule_from(&ctl, read, None, 1).await.unwrap(), 1);
+        // The refused write and the one tried again.
+        assert_eq!(ctl.store.op_counts().1 - writes, 2);
         assert_eq!(on(&ctl, "a").await, Some(n("n1")));
         ctl.store.shutdown().await.unwrap();
     }
