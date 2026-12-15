@@ -246,7 +246,7 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         _ => Arch::X86_64,
     };
     let mut traits = BTreeSet::new();
-    if Path::new("/dev/kvm").exists() {
+    if accelerated(Path::new("/")) {
         traits.insert("kvm".to_owned());
     }
     if Path::new("/dev/tpmrm0").exists() {
@@ -287,8 +287,19 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         membership_time: None,
         // Filled by the session, from what the agent keeps (`Kept::compute_report`).
         compute: None,
+        // Server-set.
+        compute_since: None,
         role_removals: Vec::new(),
+        roles: Vec::new(),
     }
+}
+
+/// Whether the host under `root` (`/`, or a made-up tree in tests) has hardware acceleration for
+/// its guests: `/dev/kvm` exists. It gives the inventory trait `kvm` and, while the roles kept
+/// hold `compute`, the compute report's error [`torngat_api::node::COMPUTE_ERROR_NO_ACCELERATION`]
+/// when it has none (#167, owner's decision Q255 b).
+pub fn accelerated(root: &Path) -> bool {
+    root.join("dev/kvm").exists()
 }
 
 #[cfg(test)]

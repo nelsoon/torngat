@@ -32,15 +32,13 @@ pub enum IdentityError {
 }
 
 /// Whether a node in `phase` is served what a node asks of the controller (a volume key, its host
-/// target). Every phase is listed, so that a new one gets a decision.
+/// target): only an `active` one (#167, owner's decision Q266 a). Every phase is listed, so that a
+/// new one gets a decision.
 pub(crate) fn in_service(phase: torngat_api::node::NodePhase) -> bool {
     use torngat_api::node::NodePhase;
     match phase {
-        NodePhase::Active | NodePhase::Maintenance | NodePhase::Draining => true,
-        NodePhase::Provisioning
-        | NodePhase::Joining
-        | NodePhase::Decommissioned
-        | NodePhase::Failed => false,
+        NodePhase::Active => true,
+        NodePhase::Provisioning | NodePhase::Joining | NodePhase::Decommissioned => false,
     }
 }
 
@@ -52,11 +50,7 @@ pub(crate) fn registered(phase: torngat_api::node::NodePhase) -> bool {
     use torngat_api::node::NodePhase;
     match phase {
         NodePhase::Provisioning | NodePhase::Joining => false,
-        NodePhase::Active
-        | NodePhase::Maintenance
-        | NodePhase::Draining
-        | NodePhase::Decommissioned
-        | NodePhase::Failed => true,
+        NodePhase::Active | NodePhase::Decommissioned => true,
     }
 }
 
@@ -451,19 +445,25 @@ mod tests {
     use super::*;
     use rcgen::{CertificateParams, KeyPair};
 
+    /// #167 PR 6 (owner's decision Q266 a; it replaces `a_node_is_in_service_only_in_three_phases`
+    /// with the phases `maintenance`, `draining` and `failed` gone): only an `active` node is in
+    /// service. A node in maintenance (R4) stays `active`, with a placement.
     #[test]
-    fn a_node_is_in_service_only_in_three_phases() {
+    fn a_node_is_in_service_only_when_active() {
         use torngat_api::node::NodePhase::*;
         for (phase, served) in [
             (Active, true),
-            (Maintenance, true),
-            (Draining, true),
             (Provisioning, false),
             (Joining, false),
             (Decommissioned, false),
-            (Failed, false),
         ] {
             assert_eq!(in_service(phase), served, "{phase:?}");
+        }
+        // The `match` in `in_service` names every phase, so a phase added later does not compile
+        // until it is decided there. The phases gone are not read at all:
+        for word in ["maintenance", "draining", "failed"] {
+            let phase = serde_json::from_value::<torngat_api::node::NodePhase>(word.into());
+            assert!(phase.is_err(), "{word}");
         }
     }
 
@@ -476,10 +476,7 @@ mod tests {
             (Provisioning, false),
             (Joining, false),
             (Active, true),
-            (Maintenance, true),
-            (Draining, true),
             (Decommissioned, true),
-            (Failed, true),
         ] {
             assert_eq!(registered(phase), done, "{phase:?}");
         }
