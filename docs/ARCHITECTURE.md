@@ -450,6 +450,22 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `joining` and `provisioning` (owner's decision Q272 b; the index keeps each record's phase),
   and reports that change nothing (`Register`,
   `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
+- A report the controller refuses for a node's write budget (#158: `RESOURCE_EXHAUSTED` on
+  `ReportInstance`, `ReportPool`, `ReportVolume` or `ReportImage`, with `torngat-retry-after-ms`)
+  does not end the agent's session (`crates/agent/src/budget.rs`). The report is not marked as
+  sent (an image's result stays pending), and no report that costs a write is sent before the
+  hint is over (at most 60 s, at least 1 s, plus up to a quarter at random); then a pass sends the
+  latest state. Reports that give back (an instance being deleted, a volume deleted or closed, a
+  pool released) are sent all the same, and no start or stop waits for a report. `CANCELLED` on
+  a report (the server's timeout) counts as a refusal with no hint, up to the fifth in a row with
+  no report taken in between, which ends the session as any other error does.
+  `RESOURCE_EXHAUSTED` without the header is not the budget's (tonic gives that code itself, for a
+  message too large) and ends the session as before. `Register` keeps its own handling for now.
+  The controller of this release refuses nothing yet.
+- One wait that does follow from a held report: a volume's first format starts only once the
+  controller stored `format_started` (see the volume rules), and that report costs a write. Held
+  back, it delays the format, and so the start of an instance that waits for that new disk, by up
+  to the hint and its spread: about 75 s at most.
 - Work that writes desired state or uses the CA or the platform key is leader-only: the
   scheduler's rounds, the membership reconciler, node and member certificates, joins, volume
   keys, backups, the keys given to a controller member and its `ready` step each run only once
