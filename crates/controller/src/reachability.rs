@@ -86,7 +86,7 @@ pub async fn reachability_once(
     let mut written = 0;
     for (key, v) in list_all(&ctl.store, &keys::nodes()?).await? {
         let Ok(mut node) = serde_json::from_slice::<Node>(&v.value) else {
-            tracing::debug!(key = %key.as_str(), "reachability pass: a node record does not decode");
+            tracing::debug!(key = key.as_str(), "node record does not decode");
             continue;
         };
         if node.status.phase != NodePhase::Active {
