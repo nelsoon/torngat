@@ -66,8 +66,11 @@ pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
 /// A node is recorded `offline` (`status.reachability`, #167 PR 7, owner's decision Q267 a) once
 /// the leader has heard no heartbeat of it for this long, and has itself led for as long: shown to
 /// people and scripts, never decided from ([`LIVENESS_TIMEOUT`] decides). At least three times
-/// the agent's longest wait before it tries again, so that a controller restart or a change of
-/// leader, after which every node comes back spread over that wait, shows no node offline.
+/// the agent's longest backoff between ordinary connection attempts (`Policy::AGENT.max`), so
+/// that a controller restart or a change of leader, after which every node comes back spread over
+/// that wait, shows no node offline. A round refused for the control protocol waits a minute
+/// more (`Policy::AGENT.refused`), outside that bound: nodes refused for a protocol mismatch show
+/// offline, which they are.
 pub const REACHABILITY_OFFLINE_AFTER: Duration = Duration::from_secs(60);
 
 /// In-memory liveness table. Rebuilt from heartbeats after a controller restart or failover.
@@ -243,21 +246,20 @@ impl Controller {
         // offline before it has led for `REACHABILITY_OFFLINE_AFTER` (its table starts empty).
         let mut led: Option<(u64, Instant)> = None;
         loop {
-            match self.store.confirm_leader().await {
+            let confirmed = self.store.confirm_leader().await;
+            // The term after the confirmation: one that moved during it is a new lead.
+            let term = self.store.raft().metrics().borrow_watched().current_term;
+            led = led_since(led, confirmed.as_ref().map(|()| term), Instant::now());
+            match confirmed {
                 Ok(()) => {
                     if std::mem::take(&mut unanswered) {
                         tracing::info!("confirmed as the leader again: scheduler rounds resume");
                     }
-                    let term = self.store.raft().metrics().borrow_watched().current_term;
-                    let since = match led {
-                        Some((t, since)) if t == term => since,
-                        _ => Instant::now(),
-                    };
-                    led = Some((term, since));
+                    let since = led.map_or_else(Instant::now, |(_, since)| since);
                     self.round(&mut last, since).await;
                 }
                 // Another controller leads, or none does yet; or this one is stopping.
-                Err(StoreError::NotLeader { .. } | StoreError::Closed) => led = None,
+                Err(StoreError::NotLeader { .. } | StoreError::Closed) => {}
                 Err(e) => {
                     if !std::mem::replace(&mut unanswered, true) {
                         tracing::warn!(error = %e,
@@ -395,6 +397,50 @@ impl Controller {
                 tracing::warn!(error = %e, "certificate expiry pass failed");
             }
         }
+    }
+}
+
+/// Since when this controller leads, after a confirmation `confirmed` (the term after it, or why
+/// it failed) at `now`, from `prev`, what it was before: the same term keeps its start, another
+/// one starts now, and any failed confirmation forgets it, since no heartbeat was counted while
+/// the lead was not confirmed (the reachability pass calls no node offline before
+/// [`REACHABILITY_OFFLINE_AFTER`] of a lead).
+fn led_since(
+    prev: Option<(u64, Instant)>,
+    confirmed: Result<u64, &StoreError>,
+    now: Instant,
+) -> Option<(u64, Instant)> {
+    match confirmed {
+        Ok(term) => Some(match prev {
+            Some((t, since)) if t == term => (t, since),
+            _ => (term, now),
+        }),
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod led_tests {
+    use super::*;
+
+    /// #167 PR 7, round 1 (M1): the same term keeps the start of the lead, a new term restarts
+    /// it, and every failed confirmation forgets it: a leader that lost its quorum and got it back
+    /// in the same term counted no heartbeat meanwhile, so it starts its minute again.
+    #[test]
+    fn a_lead_is_counted_from_its_last_unbroken_confirmation() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(90);
+        let prev = Some((4, t0));
+        assert_eq!(led_since(prev, Ok(4), later), Some((4, t0)));
+        assert_eq!(led_since(prev, Ok(5), later), Some((5, later)));
+        assert_eq!(led_since(None, Ok(4), later), Some((4, later)));
+        let not_leader = StoreError::NotLeader { leader: Some(2) };
+        assert_eq!(led_since(prev, Err(&not_leader), later), None);
+        assert_eq!(led_since(prev, Err(&StoreError::Closed), later), None);
+        assert_eq!(led_since(prev, Err(&StoreError::Unavailable), later), None);
+        // The quorum back in the same term: the minute starts again.
+        let back = led_since(None, Ok(4), later + Duration::from_secs(1));
+        assert_eq!(back, Some((4, later + Duration::from_secs(1))));
     }
 }
 

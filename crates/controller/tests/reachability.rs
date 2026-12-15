@@ -152,17 +152,17 @@ async fn a_registration_writes_online_with_the_status_in_one_write() {
 }
 
 /// Case 46: the pass writes a node's record only at a change, one write per node, none while
-/// nothing changes; a node that has not registered (`joining`) is left alone.
+/// nothing changes; a node that has not registered (`joining`) or that is being deleted
+/// (`decommissioned`) is left alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reachability_is_written_only_when_it_changes() {
     let e = common::env_with(Vec::new(), false, false).await;
-    let mut cfgs = Vec::new();
     for node in ["n1", "n2", "n3"] {
         let cfg = node_cfg(&e, node, "active").await;
         register(&cfg, json!({})).await;
-        cfgs.push(cfg);
     }
     node_cfg(&e, "j1", "joining").await;
+    node_cfg(&e, "d1", "decommissioned").await;
     let led = Instant::now();
     let count = || e.store.op_counts().1;
     let writes = count();
@@ -176,7 +176,9 @@ async fn reachability_is_written_only_when_it_changes() {
         assert_eq!(pass(&e, led, led + at).await, 0);
     }
     assert_eq!(count(), writes + 3, "none while they stay away");
-    assert_eq!(stored(&e, "j1").await.1.status.reachability, None);
+    for left in ["j1", "d1"] {
+        assert_eq!(stored(&e, left).await.1.status.reachability, None, "{left}");
+    }
     e.store.shutdown().await.unwrap();
 }
 

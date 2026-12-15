@@ -384,9 +384,13 @@ it has heard nothing from it for a minute (a node sends a heartbeat every 2 seco
 connected since this release. `torngat node get <node>` shows it in `status.reachability`: `state`, `since` (when it
 changed), and with `offline`, `last_seen` (when the leader last heard the node; absent if that controller never did).
 
-- A minute is three times the longest a node waits before it connects again: a controller that restarts, or another
-  controller that takes over the lead, shows no node offline. A controller that has just taken over the lead calls no
-  node offline before it has led for a minute; a node that was offline stays so until it is heard.
+- A minute is three times the longest a node waits between its ordinary attempts to connect (20 seconds, see
+  [Connection to the controller](#connection-to-the-controller)): a controller that restarts, or another controller
+  that takes over the lead, shows no node offline. A controller that has just taken over the lead, or that lost its
+  majority for a moment, calls no node offline before it has led again for a minute; a node that was offline stays so
+  until it is heard.
+- A node whose controller refuses its version of the control protocol waits a minute more before each new attempt:
+  while the versions do not match, it shows offline, which it is.
 - The node is `online` again at its next connection, or within seconds of its next heartbeat.
 - While a node is offline, each of its roles shows `unknown` with the reason `node_offline`, its health as last known
   under `last` and the time the leader last heard the node as `last_time`, for example `compute: ineligible (unknown);

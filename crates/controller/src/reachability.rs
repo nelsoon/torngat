@@ -4,12 +4,14 @@
 //! - `offline` once the leader has heard no heartbeat of the node for
 //!   [`REACHABILITY_OFFLINE_AFTER`], and has itself led for at least as long: a new leader starts
 //!   with an empty liveness table and must not call the whole fleet offline. Written with
-//!   `last_seen`, the leader's last heartbeat of the node (absent when it never heard it).
+//!   `last_seen`, the leader's last heartbeat of the node in its current lead (absent when it
+//!   heard none).
 //! - `online` at the node's next `Register`, in that same write ([`online`]), or at the pass after
 //!   its next heartbeat.
 //!
-//! So two writes per outage per node, and none while nothing changes. A node that has not
-//! registered yet (`joining`, `provisioning`: its heartbeats are refused) is left alone.
+//! So two writes per outage per node, and none while nothing changes. Only an `active` node is
+//! looked at: one that has not registered yet (`joining`, `provisioning`: its heartbeats are
+//! refused) or that is being deleted (`decommissioned`) is left alone.
 //!
 //! **No decision reads it.** The scheduler and image imports keep the liveness table
 //! ([`crate::LIVENESS_TIMEOUT`]); the API shows it, and the roles view turns an offline node's
@@ -19,11 +21,11 @@
 use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
-use torngat_api::node::{Node, Reachability, ReachabilityState};
+use torngat_api::node::{Node, NodePhase, Reachability, ReachabilityState};
 use torngat_store::{Precondition, StoreError};
 
 use crate::scheduler::{ScheduleError, list_all};
-use crate::{Controller, REACHABILITY_OFFLINE_AFTER, identity, keys};
+use crate::{Controller, REACHABILITY_OFFLINE_AFTER, keys};
 
 /// How often the leader's pass runs: a node heard again is `online` within this, a silent one
 /// `offline` within this after [`REACHABILITY_OFFLINE_AFTER`].
@@ -64,14 +66,16 @@ fn change(
         Reachability {
             state: ReachabilityState::Offline,
             since: now.1,
-            last_seen: ago
-                .and_then(|a| time::Duration::try_from(a).ok())
+            // A heartbeat of an earlier lead of this controller is not shown: it may be hours old.
+            last_seen: heard
+                .filter(|t| *t >= led_since)
+                .and_then(|t| time::Duration::try_from(now.0.saturating_duration_since(t)).ok())
                 .and_then(|a| now.1.checked_sub(a)),
         }
     })
 }
 
-/// One pass on the leader: writes the reachability of each registered node whose state changed
+/// One pass on the leader: writes the reachability of each `active` node whose state changed
 /// (see the module). Returns how many it wrote. A record changed meanwhile (its write's condition
 /// fails) is left to the next pass.
 pub async fn reachability_once(
@@ -82,9 +86,10 @@ pub async fn reachability_once(
     let mut written = 0;
     for (key, v) in list_all(&ctl.store, &keys::nodes()?).await? {
         let Ok(mut node) = serde_json::from_slice::<Node>(&v.value) else {
+            tracing::debug!(key = %key.as_str(), "reachability pass: a node record does not decode");
             continue;
         };
-        if !identity::registered(node.status.phase) {
+        if node.status.phase != NodePhase::Active {
             continue;
         }
         let heard = ctl.live.last_heard(&node.metadata.name);
@@ -92,8 +97,7 @@ pub async fn reachability_once(
         let Some(to) = change(stored, heard, led_since, now) else {
             continue;
         };
-        tracing::info!(node = %node.metadata.name, state = to.state.name(),
-            "node reachability changed");
+        let state = to.state.name();
         node.status.reachability = Some(to);
         node.metadata.update_time = Some(now.1);
         let value = serde_json::to_vec(&node)?;
@@ -102,7 +106,10 @@ pub async fn reachability_once(
             .put(key, value, Precondition::Revision(v.revision))
             .await
         {
-            Ok(_) => written += 1,
+            Ok(_) => {
+                tracing::info!(node = %node.metadata.name, state, "node reachability changed");
+                written += 1;
+            }
             Err(StoreError::PreconditionFailed { .. }) => {}
             Err(e) => return Err(e.into()),
         }

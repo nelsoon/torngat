@@ -450,3 +450,39 @@ async fn a_follower_runs_no_leader_only_work() {
     scheduler.abort();
     three.stop().await;
 }
+
+/// #167 PR 7, case 47: a member of the store that does not lead writes no reachability, even with
+/// a node it never heard and a lead long enough: its pass is refused at its first read and writes
+/// nothing, while the same pass on the leader records the node `offline`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_does_not_lead_writes_no_reachability() {
+    use std::time::Instant;
+    use torngat_controller::reachability::reachability_once;
+    let mut three = Three::form().await;
+    let node = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
+        "spec": {"roles": []},
+        "status": {"phase": "active",
+                   "reachability": {"state": "online", "since": "2026-12-14T10:00:00Z"}}});
+    let k = keys::node(&name("n1")).unwrap();
+    create(&three, k.clone(), serde_json::to_vec(&node).unwrap()).await;
+    let leader = three.leader().await;
+    let follower = (1..=3)
+        .map(|id| three.store(id).clone())
+        .find(|s| s.id() != leader.id())
+        .unwrap();
+    let platform_key = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
+    let led = Instant::now();
+    let at = (led + Duration::from_secs(600), OffsetDateTime::now_utc());
+    let before = follower.op_counts().1;
+    let ctl = Controller::new(follower.clone(), platform_key.clone());
+    let r = reachability_once(&ctl, led, at).await;
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(follower.op_counts().1, before, "no write");
+    let stored: serde_json::Value =
+        serde_json::from_slice(&leader.get(&k).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(stored["status"]["reachability"]["state"], "online");
+    // The same pass on the leader writes it.
+    let ctl = Controller::new(leader.clone(), platform_key);
+    assert_eq!(reachability_once(&ctl, led, at).await.unwrap(), 1);
+    three.stop().await;
+}
