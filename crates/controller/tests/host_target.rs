@@ -175,11 +175,11 @@ async fn the_target_is_refused_to_a_caller_that_is_not_a_node_in_service() {
         assert_eq!(denied.code(), Code::FailedPrecondition, "{phase}: {denied}");
     }
     // A record that still says `failed` (written by an earlier release) cannot be read: it is
-    // refused too, never served (fails closed).
+    // refused too, as a record that does not decode (`INTERNAL`), never served (fails closed).
     let cfg = node_cfg(&e, "n2", "failed").await;
     let mut c = torngat_agent::connect(&cfg).await.unwrap();
-    let denied = c.get_host_target(HostTargetRequest {}).await;
-    assert!(denied.is_err(), "{denied:?}");
+    let denied = c.get_host_target(HostTargetRequest {}).await.unwrap_err();
+    assert_eq!(denied.code(), Code::Internal, "{denied}");
     let issued = e.ca.issue_node(&n("n4")).unwrap();
     torngat_controller::identity::enroll(
         &e.store,

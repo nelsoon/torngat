@@ -848,14 +848,16 @@ async fn tables_that_cannot_be_emptied_keep_the_removal_in_progress() {
     assert_eq!(ends(first).await, Stopped::Roles);
     let runtime = FakeRuntime::default();
     let datapath = Recording::failing(u32::MAX);
-    let second = tokio::spawn(torngat_agent::run_with(
+    // On a host root with hardware acceleration ([`common::host_root`]), as every agent of these
+    // tests that takes instances.
+    let second = tokio::spawn(torngat_agent::run_kept(
+        torngat_agent::Kept::with_host_root(common::host_root(&cfg)),
         cfg.clone(),
         Some(runtime.clone()),
         torngat_agent::storage::NoDriver,
         torngat_agent::storage::FakeCrypt::default(),
         torngat_agent::import::QemuImg::default(),
         datapath.clone(),
-        None,
     ));
     create_instance(&api, "vm-1").await;
     in_phase(&api, "vm-1", "running").await;
@@ -914,14 +916,16 @@ async fn last_instance_gone_then(datapath: Recording, give_back: bool) -> Record
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(ends(first).await, Stopped::Roles);
     let runtime = FakeRuntime::default();
-    let second = tokio::spawn(torngat_agent::run_with(
+    // On a host root with hardware acceleration ([`common::host_root`]), as every agent of these
+    // tests that takes instances.
+    let second = tokio::spawn(torngat_agent::run_kept(
+        torngat_agent::Kept::with_host_root(common::host_root(&cfg)),
         cfg.clone(),
         Some(runtime.clone()),
         torngat_agent::storage::NoDriver,
         torngat_agent::storage::FakeCrypt::default(),
         torngat_agent::import::QemuImg::default(),
         datapath.clone(),
-        None,
     ));
     create_instance(&api, "vm-1").await;
     in_phase(&api, "vm-1", "running").await;

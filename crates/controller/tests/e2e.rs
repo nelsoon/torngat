@@ -576,6 +576,7 @@ fn agent(
     runtime: &FakeRuntime,
 ) -> tokio::task::JoinHandle<torngat_agent::Stopped> {
     let runtime = runtime.clone();
+    // The rule of `common::host_root`, repeated: this file has no `mod common`.
     let root = cfg.follow.as_ref().map_or("/".into(), |f| {
         let root = f.dir.join("host");
         std::fs::create_dir_all(root.join("dev")).unwrap();

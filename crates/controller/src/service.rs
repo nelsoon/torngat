@@ -1444,7 +1444,8 @@ mod tests {
     /// as one that is not `off` (a scan of their sources). The scan is not the proof that nothing
     /// else decides: since #167 PR 6 a second state does, `active`, which alone lets the scheduler
     /// place on the node; that rule is one function of `api/` (`Node::takes_instances`), so a
-    /// later state closes the node and releases nothing (`a_later_compute_state_closes_and_releases_nothing`).
+    /// later state closes the node and releases nothing
+    /// (`a_later_compute_state_closes_and_releases_nothing`).
     #[test]
     fn a_later_compute_state_is_kept_and_decides_nothing() {
         let json = br#"{"agent_version":"2026.1.0","compute":{"state":"draining","removal":3}}"#;
