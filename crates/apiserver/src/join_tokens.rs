@@ -38,16 +38,27 @@ fn prefix() -> Result<Prefix, ApiError> {
     Prefix::new("platform", ["jointokens"]).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
+/// The node a join token record names, read from its JSON alone: any other field, one this
+/// release does not know included, is ignored ([`JoinTokenRecord`] refuses unknown fields).
+#[derive(serde::Deserialize)]
+struct NodeOf {
+    #[serde(default)]
+    node: Option<Name>,
+}
+
 /// Tokens read at once by [`delete_bound_to`].
 const DELETE_PAGE: usize = 100;
 
 /// Deletes every join token bound to node `n`'s name, each at the revision it was read (#181,
 /// owner's decision Q185 a): called by the node's removal, before its record and identity go, so
-/// that no token outlives its node to admit another node of the name. A token with no name is
-/// bound to no node and is left. One that does not decode is left too, with a warning: the join
-/// cannot use it (it fails on reading it). One
-/// gone meanwhile (redeemed, revoked, expired) is gone already; one that changed fails the call.
-/// Returns how many it deleted.
+/// that no token outlives its node to admit another node of the name. The record's `node` is read
+/// from its JSON alone ([`NodeOf`]), so a record this release cannot decode (one a newer release
+/// wrote, with a field this one does not know) is deleted too when it names `n`. A token with no
+/// name is bound to no node and is left. A record whose `node` cannot be read (not JSON at all)
+/// fails the call, naming its key (its id, never its secret): it may be bound to `n`, and an
+/// administrator deletes it by its id. One gone meanwhile (redeemed, revoked, expired) is gone
+/// already; one that changed fails the call. Each deletion is logged with the token's id. Returns
+/// how many it deleted.
 pub(crate) async fn delete_bound_to(st: &AppState, n: &Name) -> Result<usize, ApiError> {
     let prefix = prefix()?;
     let mut after = None;
@@ -57,20 +68,26 @@ pub(crate) async fn delete_bound_to(st: &AppState, n: &Name) -> Result<usize, Ap
         let full = rows.len() == DELETE_PAGE;
         after = rows.last().map(|(k, _)| k.clone());
         for (k, v) in rows {
-            let bound = match serde_json::from_slice::<JoinTokenRecord>(&v.value) {
-                Ok(r) => r.node.as_ref() == Some(n),
-                Err(_) => {
-                    // Its key holds the token's id only, never its secret.
-                    tracing::warn!(key = %k,
-                        "a join token record that cannot be read: left (no join takes it)");
-                    false
-                }
+            let Ok(record) = serde_json::from_slice::<NodeOf>(&v.value) else {
+                return Err(ApiError::FailedPrecondition(format!(
+                    "the join token record {k} cannot be read, and may be bound to {n}: the \
+                     node is not removed; delete that token, then remove the node again"
+                )));
             };
-            if !bound {
+            if record.node.as_ref() != Some(n) {
                 continue;
             }
-            match st.store.delete(k, Precondition::Revision(v.revision)).await {
-                Ok(_) => deleted += 1,
+            match st
+                .store
+                .delete(k.clone(), Precondition::Revision(v.revision))
+                .await
+            {
+                Ok(_) => {
+                    deleted += 1;
+                    // The token's id only (the key's last segment), never its secret.
+                    let id = k.as_str().rsplit('/').next().unwrap_or_default();
+                    tracing::info!(node = %n, token = %id, "join token bound to the node deleted");
+                }
                 Err(StoreError::PreconditionFailed { current: None }) => {}
                 Err(e) => return Err(e.into()),
             }

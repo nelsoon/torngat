@@ -1606,6 +1606,12 @@ async fn a_stream_ends_when_its_node_record_changes_uid() {
         .unwrap();
     let end = ended(&mut rx, since).await;
     assert!(end == compare_again || end == not_enrolled, "{end:?}");
+    // Ended by its own check ("node is not enrolled"), the stream leaves its slot only once that
+    // status is sent: within a second.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while index.stream_of(&n1).is_some() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(index.stream_of(&n1), None, "the index forgot the name");
 
     // The new node of the name enrolls (an identity of its id) and opens a new stream, compared

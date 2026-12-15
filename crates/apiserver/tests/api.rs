@@ -1324,7 +1324,7 @@ async fn join_tokens_show_the_secret_once() {
         true,
     )
     .await;
-    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(s, StatusCode::OK, "{}", t["error"]);
     let text = t["token"].as_str().unwrap();
     let (tok, ca) = torngat_pki::JoinToken::parse(text).unwrap();
     assert_eq!(ca, torngat_pki::CaHash([7; 32]));
@@ -1351,7 +1351,7 @@ async fn join_tokens_show_the_secret_once() {
         json!({"secret_sha256": "00"}),
     ] {
         let (s, v) = call(&e.app, "POST", T, Some(bad.clone()), true).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} -> {v}");
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} -> {}", v["error"]);
     }
     let (s, _) = call(&e.app, "GET", &format!("{T}/not-an-id"), None, true).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
@@ -1482,6 +1482,56 @@ async fn a_node_s_removal_deletes_the_tokens_bound_to_its_name() {
     let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(token_ids(&e).await, kept);
+    e.store.shutdown().await.unwrap();
+}
+
+/// #181: a token record this release cannot decode (as a newer release may write it during an
+/// update) is still deleted with the node its `node` names; one naming another node, or none, is
+/// kept; a record that is not JSON at all refuses the removal (the node is put back), naming its
+/// key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_s_removal_deletes_its_tokens_this_release_cannot_decode() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    let token = |id: &str| torngat_store::Key::new("platform", ["jointokens", id]).unwrap();
+    let put = async |id: &str, value: Vec<u8>| {
+        e.store
+            .put(token(id), value, torngat_store::Precondition::Absent)
+            .await
+            .unwrap();
+    };
+    let newer = |node: Option<&str>| {
+        serde_json::to_vec(&json!({"id": "x", "secret_sha256": "00", "node": node,
+            "description": "", "create_time": "2026-12-15T00:00:00Z",
+            "expire_time": "2026-12-16T00:00:00Z", "a_later_field": true}))
+        .unwrap()
+    };
+    put("00000000000000a1", newer(Some("n1"))).await;
+    put("00000000000000a2", newer(Some("n2"))).await;
+    put("00000000000000a3", newer(None)).await;
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let held = async |id: &str| e.store.get(&token(id)).await.unwrap().is_some();
+    assert!(!held("00000000000000a1").await, "bound to n1: deleted");
+    assert!(held("00000000000000a2").await, "bound to n2: kept");
+    assert!(held("00000000000000a3").await, "bound to none: kept");
+
+    // Not JSON: the removal is refused and the node put back.
+    add_node(&e.store, "n3").await;
+    put("00000000000000a4", b"\x00not json".to_vec()).await;
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n3", None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("platform/jointokens/00000000000000a4"),
+        "{msg}"
+    );
+    // Put back: its phase as before the removal, and not made ineligible.
+    let (s, n3) = call(&e.app, "GET", "/v1/platform/nodes/n3", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{n3}");
+    assert_eq!(n3["status"]["phase"], "provisioning", "{n3}");
+    assert_ne!(n3["spec"]["placement"], "ineligible", "{n3}");
+    assert!(held("00000000000000a4").await);
     e.store.shutdown().await.unwrap();
 }
 

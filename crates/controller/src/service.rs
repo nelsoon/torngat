@@ -1745,6 +1745,18 @@ mod tests {
         sync.penalize(old.uid);
         assert!(sync.admit(old.uid).is_err(), "the old node is held back");
         assert_eq!(sync.admit(new.uid), Ok(()), "the new node is not");
+        // Inventories: the old node's, still read, does not keep the new node's out.
+        let reading = Arc::default();
+        let held = crate::sync_service::Reading::take(&reading, old.uid);
+        assert!(held.is_some());
+        assert!(
+            crate::sync_service::Reading::take(&reading, old.uid).is_none(),
+            "one per node"
+        );
+        assert!(
+            crate::sync_service::Reading::take(&reading, new.uid).is_some(),
+            "the new node's own"
+        );
         // Fault notes: the old node's fault said once, the new node's said too.
         let faults = Faults::<u32>::default();
         assert!(faults.note_at(old.uid, Some(1), now));

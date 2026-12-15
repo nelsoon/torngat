@@ -481,14 +481,14 @@ impl Drop for Close<'_> {
 }
 
 /// A node's place among the nodes that hold an inventory; given back when dropped.
-struct Reading {
+pub(crate) struct Reading {
     reading: Arc<Mutex<HashSet<Uuid>>>,
     node: Uuid,
 }
 
 impl Reading {
     /// `None` if `node` holds one already.
-    fn take(reading: &Arc<Mutex<HashSet<Uuid>>>, node: Uuid) -> Option<Self> {
+    pub(crate) fn take(reading: &Arc<Mutex<HashSet<Uuid>>>, node: Uuid) -> Option<Self> {
         let fresh = reading
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
