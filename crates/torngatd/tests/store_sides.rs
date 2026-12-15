@@ -44,7 +44,11 @@
 //!
 //! What it misses, said plainly: a write done behind any other method counts only where the store
 //! is called; a key made by a method of another crate is not seen; two methods of one name in a
-//! crate both count; a key put into a value (a transaction) by a function that does not write
+//! crate both count; a free function reached through a re-export
+//! (`torngat_controller::finish_deletes_once`, re-exported from `deletes`) or a glob import is not
+//! followed; functions of one name in one file are one site (their sides, their keys and the
+//! keyless check merged); a store under a type alias or behind an accessor (`ctl.store()`) is not
+//! a binding; a key put into a value (a transaction) by a function that does not write
 //! counts as read only (`platform/bootchecks`, deleted with a node by the API); a store reached
 //! under another name than those above; a key passed as a value from a function of one side to a
 //! function of another counts for the side that names it. Keys are told apart by keyspace, and by
@@ -1443,9 +1447,9 @@ fn read_files(root: &Path) -> Vec<File> {
             let (toks, mods) = strip_tests(&lex(&src));
             let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
             let here = p.parent().unwrap();
-            // Where its `mod x;` files are: beside it for a `mod.rs` or a root of its own
-            // directory, else in the directory of its name.
-            let base = if stem == "mod" || (is_root && (stem == "lib" || stem == "main")) {
+            // Where its `mod x;` files are: beside it for a crate's root (`src/bin/x.rs` too) or a
+            // `mod.rs`, else in the directory of its name.
+            let base = if is_root || stem == "mod" {
                 here.to_path_buf()
             } else {
                 here.join(&stem)
@@ -2138,8 +2142,9 @@ fn the_scan_reads_every_root() {
     for (path, text) in [
         ("lib.rs", "mod a;"),
         ("a.rs", "fn fa() {}"),
+        // A binary's `mod helper;` is beside it; cargo also takes `bin/helper.rs` for a binary.
         ("bin/one.rs", "mod helper; fn main() {}"),
-        ("bin/one/helper.rs", "fn fh() {}"),
+        ("bin/helper.rs", "fn fh() {}"),
         ("bin/two/main.rs", "mod inner; fn main() {}"),
         ("bin/two/inner.rs", "fn fi() {}"),
     ] {
@@ -2154,12 +2159,13 @@ fn the_scan_reads_every_root() {
     found.sort();
     let want = [
         ("crates/k/src/a.rs", "torngat_k", "a"),
-        ("crates/k/src/bin/one.rs", "torngat_k/bin/one", "crate"),
         (
-            "crates/k/src/bin/one/helper.rs",
-            "torngat_k/bin/one",
-            "helper",
+            "crates/k/src/bin/helper.rs",
+            "torngat_k/bin/helper",
+            "crate",
         ),
+        ("crates/k/src/bin/helper.rs", "torngat_k/bin/one", "helper"),
+        ("crates/k/src/bin/one.rs", "torngat_k/bin/one", "crate"),
         (
             "crates/k/src/bin/two/inner.rs",
             "torngat_k/bin/two",

@@ -1112,7 +1112,8 @@ code differs from them:
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
 | `platform/hostnetworks/` | read, write | read, write | read | no |
 | `platform/noderegistrations/`, `platform/jointokens/`, `platform/synchistory` | read, write | read, write | no | no |
-| `platform/settings/` but `adminkeys` and `level` | read, write | read, write | no | no |
+| `platform/settings/` but `adminkeys`, `level`, `tpmroots` and `admintoken` | read, write | read, write | no | no |
+| `platform/settings/tpmroots` (the TPM vendor roots a join checks EK chains against), `platform/settings/admintoken` (a former version's admin token) | no | no (the roots are read by the join operation; the token is only deleted by `set-admin-key` and left out by `restore`) | no | no |
 | `platform/settings/adminkeys`, `platform/settings/level` | read | read (written by operations) | no | no |
 | `platform/nodeidentities/` | read | **read, write**: a renewal token; a node's deletion | no | no |
 | `platform/bootchecks/` | not in the spec's lists | **read, write**: a node's deletion (the scan sees the read only) | no | no |
