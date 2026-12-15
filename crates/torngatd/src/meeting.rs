@@ -28,9 +28,10 @@
 //! - [`Watch::ask`] (on every member, #141): after a sample with no working leader, one round of
 //!   `Cluster.Leader` to the voters this replica knows ([`torngat_peer::leader`]); a leader a
 //!   majority of them name, which its records do not hold, is introduced to its listeners. After
-//!   [`Timing::no_leader`] without a working leader and no agreed leader, the round of the last
-//!   failed sample decides the report ([`Watch::report`], Q273 b); a sample that made none
-//!   reports nothing. Some voter named a leader, none gave an answer it can use, or none could be
+//!   [`Timing::no_leader`] without a working leader and no agreed leader, once its replica has seen
+//!   its own id in its committed membership (Q280 b: a joining member reports nothing), the round
+//!   of the last failed sample decides the report ([`Watch::report`], Q273 b); a sample that made
+//!   none reports nothing. Some voter named a leader, none gave an answer it can use, or none could be
 //!   asked: the member cannot catch up by itself, logged at error once a minute. Every answer
 //!   `NONE`: the cluster has no leader, logged at warn. [`naming`] (on every controller's peer
 //!   listener) answers the call.
@@ -201,7 +202,8 @@ const UNASKED_LINE: &str = "this member has no controller it knows that it can a
 enum Last {
     /// No round since the last read made: that read was made, or the sample's read failed for
     /// another cause than a leader (a store error, no randomness, a member not asked), or this
-    /// replica is noted refused. Nothing to report.
+    /// replica is noted refused, or the round was made before this replica saw its own id in its
+    /// committed membership (Q280 b). Nothing to report.
     #[default]
     None,
     /// A round was due, and no voter could be asked ([`Stuck::Unasked`]).
@@ -353,6 +355,18 @@ impl Watch {
         )
     }
 
+    /// Whether this replica has seen its own id in its committed membership, as a voter or a
+    /// learner ([`Seen`]): a member restarted with a membership that holds it has, at its watch's
+    /// start; a joining one only once its addition is committed and in its copy (Q280 b).
+    fn joined(&self) -> bool {
+        let own = self.wired.store.id();
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .members
+            .contains(&own)
+    }
+
     /// Notes the members of `committed` ([`Watch::committed`]) as seen ([`Seen`]).
     fn see_membership(&self, (voters, members): &(Vec<NodeId>, Vec<NodeId>)) {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -445,6 +459,9 @@ impl Watch {
             return;
         }
         let tally = torngat_peer::leader::round(&self.wired, self.timing.call).await;
+        // Q280 b: a round made before this replica saw its own id in its committed membership is
+        // a joining member's (no voter it could ask yet): never reported, even once it joined.
+        let joined = self.joined();
         let taken = tally
             .as_ref()
             .and_then(|t| t.agreed.as_ref())
@@ -481,7 +498,11 @@ impl Watch {
         if matches!(taken, Some((_, Taken::Known | Taken::Introduced(_)))) {
             rounds.agreed = Some(Instant::now());
         }
-        rounds.last = tally.map_or(Last::Unasked, Last::Made);
+        rounds.last = match tally {
+            _ if !joined => Last::None,
+            None => Last::Unasked,
+            Some(t) => Last::Made(t),
+        };
     }
 
     /// Why this replica cannot catch up by itself, if it cannot ([`Watch::report`]; tests).
@@ -496,7 +517,9 @@ impl Watch {
     /// What this replica reports (Q273 b), once it has had no working leader for
     /// [`Timing::no_leader`], no refusal of it as removed is noted and no round in that time agreed
     /// on a leader (known or introduced; a dropped one is none), from the round of the last
-    /// failed sample only ([`Last`]): none made, nothing; every answer `NONE`, whatever their
+    /// failed sample only ([`Last`]; a round made before this replica saw its own id in its
+    /// committed membership is none, Q280 b: a member still joining reports nothing and its role
+    /// shows `starting`): none made, nothing; every answer `NONE`, whatever their
     /// number, is [`Report::NoLeader`]; some voter naming a leader is [`Stuck::Named`]; no answer it
     /// can use is [`Stuck::Unanswered`]; no voter to ask is [`Stuck::Unasked`].
     fn report(&self) -> Option<Report> {

@@ -2481,6 +2481,58 @@ async fn a_cluster_with_no_leader_is_not_one_this_member_cannot_catch_up() {
     t.stop().await;
 }
 
+/// Q280 b: a member still joining reports nothing. A standby started from the leader, whose
+/// addition is held back for several `no_leader` (a slow join: no append, no membership holding it,
+/// so each round finds no voter to ask), sets no fault and logs no line; its role shows `starting`.
+/// Once its addition is committed in its copy, a fault comes as before: here all three voters it
+/// knows stop, none answers, and it reports that it cannot catch up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_member_reports_nothing_until_its_id_is_committed() {
+    let mut t = Three::form().await;
+    let (ca, uid) = (t.ca.clone(), t.uid);
+    t.m.push(Member::new(uid, 4).await);
+    let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+    let s = t.m[l as usize - 1].store().clone();
+    let record = torngat_members::Record {
+        kind: MemberKind::NonVoting,
+        state: MemberState::Adding,
+        ..t.m[3].record()
+    };
+    s.put(
+        torngat_members::record_key(4).unwrap(),
+        torngat_members::encode(&record).unwrap(),
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    torngat_members::pin(&s, 4, &t.m[3].spki).await.unwrap();
+    let boot = t.m[l as usize - 1].leader();
+    t.m[3].start(&ca, uid, Some(&boot)).await;
+    // The join held back: a round is due at each sample, with no voter to ask.
+    let end = Instant::now() + Q.no_leader * 4;
+    while Instant::now() < end {
+        assert_eq!(t.m[3].fault(), None, "a fault while joining");
+        assert_eq!(t.m[3].stuck_lines(), 0, "a stuck line while joining");
+        assert_eq!(t.m[3].no_leader_lines(), 0);
+        tokio::time::sleep(Q.sample).await;
+    }
+    assert!(t.m[3].watch().without_leader() >= Q.no_leader);
+    s.raft()
+        .add_learner(4, Node::default(), true)
+        .await
+        .unwrap();
+    let last = put(&t.stores(&[1, 2, 3]), "joined-4").await;
+    applied(t.m[3].store(), last).await;
+    assert_eq!(t.m[3].fault(), None, "caught up");
+    for i in [0, 1, 2] {
+        t.m[i].stop().await;
+    }
+    within("it cannot catch up", || t.m[3].stuck()).await;
+    within("logged", || t.m[3].stuck_lines() >= 1).await;
+    assert_eq!(t.m[3].fault(), Some("cannot_catch_up"));
+    t.stop().await;
+}
+
 /// Spec §2.1 row 2 (guard): a controller added while one was away, and a leader the returning
 /// controller knows leads: it catches up from that leader; nothing is introduced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
