@@ -29,6 +29,7 @@ pub mod links;
 pub mod member_certs;
 pub mod membership;
 mod node_index;
+mod node_refs;
 mod ops;
 pub mod reachability;
 pub mod removals;

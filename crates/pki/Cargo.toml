@@ -21,6 +21,8 @@ sha2 = "0.11"
 subtle = "2.6"
 thiserror.workspace = true
 time.workspace = true
+# The node's unique id in its identity (#181): the workspace's, already in the lock file.
+uuid.workspace = true
 x509-parser = "0.18"
 zeroize = "1.9"
 torngat-api = { path = "../../api" }

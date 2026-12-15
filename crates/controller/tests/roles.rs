@@ -477,6 +477,8 @@ async fn put_on(e: &Env, id: &str, node: &str) {
     let mut vm: torngat_api::compute::Instance =
         serde_json::from_slice(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
     vm.status.node = Some(n(node));
+    // On the node by its id, as the scheduler places it (#181).
+    vm.status.node_uid = Some(stored(e, node).await.metadata.uid);
     vm.status.phase = torngat_api::compute::InstancePhase::Scheduled;
     vm.metadata.etag = None;
     e.store

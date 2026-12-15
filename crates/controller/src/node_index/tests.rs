@@ -111,6 +111,31 @@ fn meta(r: &mut Rng, name: &str, scope: &Scope) -> Value {
     m
 }
 
+/// The id a node record under `node`'s key mostly holds (#181): one of the few uids, which
+/// provider networks' allocations often name (egress addresses).
+fn node_uid_of(node: &str) -> Uuid {
+    uid(NODES.iter().position(|x| *x == node).unwrap_or(0))
+}
+
+/// How many node ids [`maybe_node_uid`] gave: its own random numbers, apart from the history's.
+static NODE_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The node id beside the node name `node` (#181): mostly that node's ([`node_uid_of`]), now and
+/// then another node's (an object of an earlier node of the name) or none (an object of an
+/// earlier release). It draws from random numbers of its own, so that the histories make the
+/// same choices as they did before node ids.
+fn maybe_node_uid(node: &Value) -> Value {
+    let Some(node) = node.as_str() else {
+        return Value::Null;
+    };
+    let i = NODES.iter().position(|x| *x == node).unwrap_or(0);
+    match Rng(NODE_IDS.fetch_add(1, SeqCst)).below(20) {
+        0 => Value::Null,
+        1 => json!(uid((i + 1) % NODES.len())),
+        _ => json!(uid(i)),
+    }
+}
+
 fn maybe_node(r: &mut Rng) -> Value {
     if r.chance(20) {
         Value::Null
@@ -244,10 +269,13 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
             let interfaces: Vec<Value> = (0..r.below(3))
                 .map(|_| json!({"network": format!("net{}", r.below(3))}))
                 .collect();
+            let metadata = meta(r, name, scope);
+            let memory_mib = 64 * (1 + r.below(4));
+            let node = maybe_node(r);
             let mut o = json!({
-                "metadata": meta(r, name, scope),
-                "spec": {"vcpus": 1, "memory_mib": 64 * (1 + r.below(4)), "interfaces": interfaces},
-                "status": {"node": maybe_node(r), "phase": "running"},
+                "metadata": metadata,
+                "spec": {"vcpus": 1, "memory_mib": memory_mib, "interfaces": interfaces},
+                "status": {"node": node, "node_uid": maybe_node_uid(&node), "phase": "running"},
             });
             if r.chance(30) {
                 o["spec"]["user_data"] = json!("#cloud-config");
@@ -255,12 +283,17 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
             }
             o
         }
-        Gen::Pool => json!({
+        Gen::Pool => {
             // Few uids, so that volumes often name one of them.
-            "metadata": {"name": name, "scope": scope, "uid": uid(r.below(3)), "generation": 1},
-            "spec": {"node": r.pick(&NODES), "driver": "lvm", "source": "vg"},
-            "status": {"claimed": r.chance(70), "ready": r.chance(50), "capacity_bytes": r.below(9)},
-        }),
+            let pool_uid = uid(r.below(3));
+            let node = json!(r.pick(&NODES));
+            json!({
+                "metadata": {"name": name, "scope": scope, "uid": pool_uid, "generation": 1},
+                "spec": {"node": node, "driver": "lvm", "source": "vg"},
+                "status": {"claimed": r.chance(70), "ready": r.chance(50), "capacity_bytes": r.below(9),
+                           "node_uid": maybe_node_uid(&node)},
+            })
+        }
         Gen::Volume => {
             let phase = *r.pick(&[
                 "pending", "placing", "placed", "ready", "deleting", "failed",
@@ -286,11 +319,13 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
         }
         Gen::Image => {
             let phase = *r.pick(&["pending", "importing", "ready", "failed", "deleting"]);
+            let metadata = meta(r, name, scope);
+            let node = maybe_node(r);
             json!({
-                "metadata": meta(r, name, scope),
+                "metadata": metadata,
                 "spec": {"source": {"url": "https://example.com/i.raw", "checksum": {"sha256": "ab".repeat(32)}},
                          "volume_type": "t0"},
-                "status": {"phase": phase, "node": maybe_node(r)},
+                "status": {"phase": phase, "node": node, "node_uid": maybe_node_uid(&node)},
             })
         }
         Gen::Network => {
@@ -320,15 +355,27 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
                 .map(|i| (format!("203.0.113.{}", 10 + i), json!(uid(r.below(4)))))
                 .collect::<serde_json::Map<String, Value>>()},
         }),
-        Gen::Host => json!({
-            "metadata": meta(r, name, scope),
-            "spec": {"node": r.pick(&NODES), "uplink": "eth1", "roles": ["provider"], "physnet": "phys"},
-        }),
+        Gen::Host => {
+            let metadata = meta(r, name, scope);
+            let node = json!(r.pick(&NODES));
+            json!({
+                "metadata": metadata,
+                "spec": {"node": node, "uplink": "eth1", "roles": ["provider"], "physnet": "phys"},
+                "status": {"node_uid": maybe_node_uid(&node)},
+            })
+        }
         Gen::Node => {
             let named = if r.chance(10) { *r.pick(&NODES) } else { name };
+            // Mostly the id of the node of its key; now and then another, as a node removed and
+            // joined again under the name (#181). The draw it made before node ids is kept, so
+            // that the history is the same.
+            let _ = r.below(3);
+            let node_uid = match maybe_node_uid(&json!(name)) {
+                Value::Null => json!(uid(NODES.len())),
+                other => other,
+            };
             json!({
-                // Few uids, which provider networks' allocations often name (egress addresses).
-                "metadata": {"name": named, "scope": scope, "uid": uid(r.below(3)), "generation": 1},
+                "metadata": {"name": named, "scope": scope, "generation": 1, "uid": node_uid},
                 "spec": {"roles": ["compute"]},
                 "status": {"phase": "active"},
             })
@@ -336,6 +383,7 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
         Gen::Identity => json!({
             "spki_sha256": "00".repeat(32), "key_storage": "file",
             "issue_time": "2026-01-01T00:00:00Z", "not_after": "2027-01-01T00:00:00Z",
+            "node_uid": maybe_node_uid(&json!(name)),
         }),
     }
 }
@@ -552,6 +600,19 @@ async fn history(seed: u64, seen: &mut Seen) {
     let (_dir, store) = store().await;
     let mut r = Rng(seed);
     let universe = universe();
+    // Every node has its record from the start (#181: an object is on a node by the id the
+    // node's record holds); the history then changes, breaks and deletes them as the rest. This
+    // draws nothing from the random numbers.
+    for node in NODES {
+        store
+            .put(
+                keys::node(&n(node)).unwrap(),
+                node_record(node, node_uid_of(node)),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+    }
     let faults = Arc::new(Faults::default());
     let (pause_tx, mut pause) = mpsc::unbounded_channel();
     // The first build, raced too.
@@ -680,7 +741,7 @@ pub(crate) fn instance(name: &str, node: Option<&str>, networks: &[&str]) -> Vec
     serde_json::to_vec(&json!({
         "metadata": {"name": name, "scope": projects()[0], "uid": uid, "generation": 1},
         "spec": {"vcpus": 1, "memory_mib": 64, "interfaces": interfaces},
-        "status": {"node": node, "phase": "running"},
+        "status": {"node": node, "node_uid": node.map(node_uid), "phase": "running"},
     }))
     .unwrap()
 }
@@ -783,6 +844,15 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_waits_for_the_index_to_be_built() {
     let (_dir, store) = store().await;
+    // n1's record, of the id its instances carry (#181).
+    store
+        .put(
+            keys::node(&n("n1")).unwrap(),
+            node_record("n1", node_uid("n1")),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
     store
         .put(
             ikey("a"),
@@ -798,7 +868,7 @@ async fn a_stream_waits_for_the_index_to_be_built() {
     let (point, go) = pause.recv().await.unwrap();
     assert_eq!(point, Point::Subscribed);
     // Not ready: nothing to send, and a stream's first sync waits.
-    assert!(matches!(index.view(&n("n1"), b"cert"), View::Wait));
+    assert!(matches!(index.view(&caller("n1"), b"cert"), View::Wait));
     assert_eq!(index.set_for(&n("n1")), None);
     let sync = tokio::spawn({
         let index = index.clone();
@@ -868,7 +938,7 @@ async fn the_index_fails_closed_when_its_task_ends() {
         let woke = tokio::time::timeout(Duration::from_secs(5), w.changed()).await;
         assert!(woke.is_ok(), "{end}: streams are woken");
         assert!(
-            matches!(index.view(&n("n1"), b"cert"), View::Unavailable),
+            matches!(index.view(&caller("n1"), b"cert"), View::Unavailable),
             "{end}"
         );
         assert_eq!(index.set_for(&n("n1")), None, "{end}");
@@ -887,11 +957,13 @@ async fn a_heartbeat_sees_the_identity_written_just_before() {
     let index = NodeIndex::start(store.clone());
     let ca = torngat_pki::Ca::generate().unwrap();
     let issued = ca.issue_node(&n("n1")).unwrap();
-    let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
+    let identity = issued
+        .identity(torngat_pki::KeyStorage::File, node_uid("n1"))
+        .unwrap();
     let ikey = keys::node_identity(&n("n1")).unwrap();
-    let node = json!({"metadata": {"name": "n1", "scope": Scope::Platform, "uid": uid(0), "generation": 1},
+    let node = json!({"metadata": {"name": "n1", "scope": Scope::Platform, "uid": node_uid("n1"), "generation": 1},
                       "spec": {"roles": ["compute"]}, "status": {"phase": "active"}});
-    let code = |r: Option<Result<(), tonic::Status>>| r.expect("answered").map_err(|s| s.code());
+    let code = |r: Option<Result<Uuid, tonic::Status>>| r.expect("answered").map_err(|s| s.code());
     for _ in 0..50 {
         store
             .put(
@@ -916,7 +988,7 @@ async fn a_heartbeat_sees_the_identity_written_just_before() {
             .unwrap();
         assert_eq!(
             code(index.heartbeat(&n("n1"), &issued.cert_der).await),
-            Ok(())
+            Ok(node_uid("n1"))
         );
         store
             .delete(ikey.clone(), Precondition::None)
@@ -949,7 +1021,7 @@ async fn a_heartbeat_sees_the_identity_written_just_before() {
     store.shutdown().await.unwrap();
 }
 /// A node record for `name` with `uid`.
-fn node_record(name: &str, uid: Uuid) -> Vec<u8> {
+pub(crate) fn node_record(name: &str, uid: Uuid) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "metadata": {"name": name, "scope": Scope::Platform, "uid": uid, "generation": 1},
         "spec": {"roles": ["compute"]}, "status": {"phase": "active"},
@@ -1124,7 +1196,9 @@ async fn the_index_answers_only_while_confirmed_as_leader() {
     let (_dir, store) = store().await;
     let ca = torngat_pki::Ca::generate().unwrap();
     let issued = ca.issue_node(&n("n1")).unwrap();
-    let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
+    let identity = issued
+        .identity(torngat_pki::KeyStorage::File, node_uid("n1"))
+        .unwrap();
     store
         .put(
             keys::node_identity(&n("n1")).unwrap(),
@@ -1136,7 +1210,7 @@ async fn the_index_answers_only_while_confirmed_as_leader() {
     store
         .put(
             keys::node(&n("n1")).unwrap(),
-            node_record("n1", uid(10)),
+            node_record("n1", node_uid("n1")),
             Precondition::None,
         )
         .await
@@ -1146,9 +1220,9 @@ async fn the_index_answers_only_while_confirmed_as_leader() {
     assert!(index.sync().await);
     let n1 = n("n1");
     let beat = || index.heartbeat(&n1, &issued.cert_der);
-    assert!(matches!(beat().await, Some(Ok(()))));
+    assert!(matches!(beat().await, Some(Ok(u)) if u == node_uid("n1")));
     assert!(matches!(
-        index.view(&n("n1"), &issued.cert_der),
+        index.view(&caller("n1"), &issued.cert_der),
         View::Ready(_)
     ));
     let mut w = index.watch(&n("n1"));
@@ -1158,7 +1232,7 @@ async fn the_index_answers_only_while_confirmed_as_leader() {
     let woke = tokio::time::timeout(Duration::from_secs(5), w.changed()).await;
     assert!(woke.is_ok(), "streams are woken");
     assert!(matches!(
-        index.view(&n("n1"), &issued.cert_der),
+        index.view(&caller("n1"), &issued.cert_der),
         View::Unavailable
     ));
     assert!(beat().await.is_none(), "not answered from the index");
@@ -1198,7 +1272,9 @@ async fn an_expired_certificate_is_refused_from_the_index() {
         not_after: now - time::Duration::days(1),
     };
     let issued = ca.sign_node_csr_with(&csr, &n("n1"), past).unwrap();
-    let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
+    let identity = issued
+        .identity(torngat_pki::KeyStorage::File, node_uid("n1"))
+        .unwrap();
     store
         .put(
             keys::node_identity(&n("n1")).unwrap(),
@@ -1210,7 +1286,7 @@ async fn an_expired_certificate_is_refused_from_the_index() {
     store
         .put(
             keys::node(&n("n1")).unwrap(),
-            node_record("n1", uid(10)),
+            node_record("n1", node_uid("n1")),
             Precondition::None,
         )
         .await
@@ -1255,7 +1331,7 @@ pub(crate) fn stream(
             first_sync,
             ..crate::sync_service::SyncCtx::new(index.clone(), store.clone())
         },
-        n(node),
+        caller(node),
         cert,
         tokio_stream::iter(pages),
         tx,
@@ -1351,7 +1427,9 @@ async fn a_stream_ends_when_its_certificate_expires_while_the_index_is_rebuilt()
     let now = now - time::Duration::nanoseconds(now.nanosecond().into());
     let v = torngat_pki::Validity::starting(now, time::Duration::seconds(2));
     let issued = ca.sign_node_csr_with(&csr, &n("n1"), v).unwrap();
-    let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
+    let identity = issued
+        .identity(torngat_pki::KeyStorage::File, node_uid("n1"))
+        .unwrap();
     store
         .put(
             keys::node_identity(&n("n1")).unwrap(),
@@ -1417,7 +1495,9 @@ fn unreachable_bounds() -> Timing {
 /// Enrolls and registers `name` in `store`: its certificate.
 pub(crate) async fn enrolled(store: &Store, ca: &torngat_pki::Ca, name: &str) -> Vec<u8> {
     let issued = ca.issue_node(&n(name)).unwrap();
-    let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
+    let identity = issued
+        .identity(torngat_pki::KeyStorage::File, node_uid(name))
+        .unwrap();
     store
         .put(
             keys::node_identity(&n(name)).unwrap(),
@@ -1435,6 +1515,14 @@ pub(crate) async fn enrolled(store: &Store, ca: &torngat_pki::Ca, name: &str) ->
         .await
         .unwrap();
     issued.cert_der
+}
+
+/// Node `name` as an authenticated caller: with the uid [`enrolled`] gives it (#181).
+pub(crate) fn caller(name: &str) -> crate::identity::Caller {
+    crate::identity::Caller {
+        name: n(name),
+        uid: node_uid(name),
+    }
 }
 
 /// The uid [`enrolled`] gives the node `name`: one of its own per name, as every node has.
@@ -1478,7 +1566,7 @@ async fn a_late_confirmation_holds_streams_without_ending_them() {
     faults.late.store(true, SeqCst);
     // Three times the window: the last confirmation is past it however late the ticks run.
     tokio::time::sleep(timing.confirmed_for * 3).await;
-    assert!(matches!(index.view(&n("n1"), &cert), View::Wait));
+    assert!(matches!(index.view(&caller("n1"), &cert), View::Wait));
     assert!(index.heartbeat(&n("n1"), &cert).await.is_none());
     // A change for n1 wakes its stream, which sends nothing and stays open.
     store
@@ -1499,7 +1587,7 @@ async fn a_late_confirmation_holds_streams_without_ending_them() {
     assert_eq!(set.instances_json.len(), 1, "the change made meanwhile");
     assert!(matches!(
         index.heartbeat(&n("n1"), &cert).await,
-        Some(Ok(()))
+        Some(Ok(u)) if u == node_uid("n1")
     ));
     store.shutdown().await.unwrap();
 }
@@ -1655,7 +1743,7 @@ async fn the_index_is_started_again_after_its_task_panics() {
         index.set_for(&n("n1")),
         Some(oracle::set_for(&store, &n("n1")).await.unwrap())
     );
-    assert!(matches!(index.view(&n("n1"), &cert), View::Ready(_)));
+    assert!(matches!(index.view(&caller("n1"), &cert), View::Ready(_)));
     store.shutdown().await.unwrap();
 }
 
@@ -1714,7 +1802,7 @@ async fn a_cut_off_leader_stops_serving() {
     assert!(index.sync().await);
     assert!(matches!(
         index.heartbeat(&n("n1"), &cert).await,
-        Some(Ok(()))
+        Some(Ok(u)) if u == node_uid("n1")
     ));
     let mut rx = stream(
         &index,
@@ -1735,7 +1823,7 @@ async fn a_cut_off_leader_stops_serving() {
     // Past the window by more than a confirmation's whole bound (quorum and apply, 3 s).
     tokio::time::sleep(timing.confirmed_for + timing.quorum + timing.apply).await;
     assert!(
-        !matches!(index.view(&n("n1"), &cert), View::Ready(_)),
+        !matches!(index.view(&caller("n1"), &cert), View::Ready(_)),
         "not serving"
     );
     // Refused by the store, which answers a read on a leader without a quorum `Unavailable`
@@ -1807,6 +1895,15 @@ impl Drop for Noise {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sync_holds_every_write_answered_before_it() {
     let (_dir, store) = store().await;
+    // n1's record, of the id its instances carry (#181).
+    store
+        .put(
+            keys::node(&n("n1")).unwrap(),
+            node_record("n1", node_uid("n1")),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
     // Nothing is taken from the watch while the index confirms: what a sync must see is still
     // in the store's buffer then.
     let index = NodeIndex::start_faulty(
@@ -1843,13 +1940,17 @@ async fn a_revoked_node_is_refused_by_the_next_heartbeat() {
     let (_dir, store) = store().await;
     let ca = torngat_pki::Ca::generate().unwrap();
     let issued = ca.issue_node(&n("n1")).unwrap();
-    let identity =
-        serde_json::to_vec(&issued.identity(torngat_pki::KeyStorage::File).unwrap()).unwrap();
+    let identity = serde_json::to_vec(
+        &issued
+            .identity(torngat_pki::KeyStorage::File, node_uid("n1"))
+            .unwrap(),
+    )
+    .unwrap();
     let ikey_ = keys::node_identity(&n("n1")).unwrap();
     store
         .put(
             keys::node(&n("n1")).unwrap(),
-            node_record("n1", uid(10)),
+            node_record("n1", node_uid("n1")),
             Precondition::None,
         )
         .await
@@ -1966,7 +2067,7 @@ async fn a_change_made_while_waiting_is_sent_at_the_next_confirmation() {
     );
     assert_eq!(rx.recv().await.unwrap().unwrap().instances_json.len(), 0);
     tokio::time::sleep(timing.confirmed_for * 3).await;
-    assert!(matches!(index.view(&n("n1"), &cert), View::Wait));
+    assert!(matches!(index.view(&caller("n1"), &cert), View::Wait));
     store
         .put(
             ikey("a"),
@@ -2076,12 +2177,20 @@ async fn a_node_is_wanted_only_what_is_its_own_kind_by_kind() {
             .unwrap();
     };
     for (i, node) in [(1, "n1"), (2, "n2")] {
+        store
+            .put(
+                keys::node(&n(node)).unwrap(),
+                node_record(node, node_uid(node)),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
         let pool = format!("p{i}");
         put(
             keys::storage_pool(&n(&pool)).unwrap(),
             json!({"metadata": {"name": pool, "scope": Scope::Platform, "uid": u(i), "generation": 1},
                    "spec": {"node": node, "driver": "lvm", "source": "vg"},
-                   "status": {"claimed": true, "ready": true}}),
+                   "status": {"claimed": true, "ready": true, "node_uid": node_uid(node)}}),
         )
         .await;
         let ty = format!("t{i}");
@@ -2105,7 +2214,7 @@ async fn a_node_is_wanted_only_what_is_its_own_kind_by_kind() {
             json!({"metadata": {"name": img, "scope": p, "uid": u(30 + i), "generation": 1},
                    "spec": {"source": {"url": "https://example.com/i.raw", "checksum": {"sha256": "ab".repeat(32)}},
                             "volume_type": "t1"},
-                   "status": {"phase": "importing", "node": node}}),
+                   "status": {"phase": "importing", "node": node, "node_uid": node_uid(node)}}),
         )
         .await;
         let inst = format!("a{i}");
@@ -2646,7 +2755,7 @@ async fn a_join_reaches_the_node_index_whole() {
             let ident = ca
                 .issue_node(name)
                 .unwrap()
-                .identity(torngat_pki::KeyStorage::File)
+                .identity(torngat_pki::KeyStorage::File, uuid::Uuid::now_v7())
                 .unwrap();
             crate::join::enroll_in_one_write(
                 &store,

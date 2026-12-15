@@ -184,7 +184,9 @@ async fn the_target_is_refused_to_a_caller_that_is_not_a_node_in_service() {
     torngat_controller::identity::enroll(
         &e.store,
         &n("n4"),
-        &issued.identity(torngat_pki::KeyStorage::File).unwrap(),
+        &issued
+            .identity(torngat_pki::KeyStorage::File, common::node_uid("n4"))
+            .unwrap(),
     )
     .await
     .unwrap();

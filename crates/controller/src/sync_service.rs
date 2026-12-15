@@ -535,7 +535,7 @@ fn mib_of(bytes: usize) -> u32 {
 /// does not lead ends, when it no longer serves, with the refusal as not current at once.
 pub(crate) async fn run<S>(
     cx: SyncCtx,
-    me: Name,
+    me: crate::identity::Caller,
     cert: Vec<u8>,
     mut up: S,
     tx: mpsc::Sender<Result<SyncDown, Status>>,
@@ -809,7 +809,7 @@ pub(crate) async fn run<S>(
 /// An open stream, once compared: its node and certificate, its number, and under whose rule it
 /// was last served.
 struct Open<'a> {
-    me: &'a Name,
+    me: &'a crate::identity::Caller,
     cert: &'a [u8],
     stream: u64,
     served: As,
@@ -901,7 +901,8 @@ async fn follow(
                 // behind a read index of the leader asked for it (7d, Q147 b), whose failure is
                 // no refusal (the index's rule stops and ends the stream if it lasts).
                 let checked = if cx.index.believes_leader() {
-                    identity::check_enrolled(&cx.store, me, cert).await
+                    let enrolled = identity::check_enrolled(&cx.store, me, cert).await;
+                    enrolled.and_then(|uid| me.still(uid))
                 } else {
                     cx.index.recheck(me, cert).await
                 };

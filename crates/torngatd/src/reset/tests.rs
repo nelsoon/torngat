@@ -768,6 +768,7 @@ async fn standby_record_of(leader: &Store, node: &str, spki: &str, addr: SocketA
     torngat_controller::create_first_node(
         leader,
         &node,
+        uid_of(spki),
         BTreeSet::from([torngat_api::node::Role::StandbyController]),
     )
     .await
@@ -802,6 +803,11 @@ async fn standby_record_of(leader: &Store, node: &str, spki: &str, addr: SocketA
     id
 }
 
+/// The unique id of the node of key `spki` in these tests: its identity's and its record's (#181).
+fn uid_of(spki: &str) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, spki.as_bytes())
+}
+
 fn identity(spki: &str) -> NodeIdentity {
     let now = OffsetDateTime::now_utc();
     NodeIdentity {
@@ -812,6 +818,7 @@ fn identity(spki: &str) -> NodeIdentity {
         ek_sha256: None,
         ak_sha256: None,
         renewal_token: None,
+        node_uid: Some(uid_of(spki)),
     }
 }
 
@@ -1723,6 +1730,15 @@ async fn recovered(r: &mut Renewal, keep: &BTreeSet<Name>) {
     torngat_members::recovery::recover(s, 1, keep, OffsetDateTime::now_utc())
         .await
         .unwrap();
+    // The recovered controller is enrolled, as `torngatd init` or a restore left it: its record,
+    // made here, takes its identity's node id (#181).
+    s.put(
+        torngat_controller::keys::node_identity(&name("c1")).unwrap(),
+        serde_json::to_vec(&identity("c1")).unwrap(),
+        Precondition::None,
+    )
+    .await
+    .unwrap();
     crate::backup::set_roles(s, &name("c1"), keep, (vec![name("s2")], vec![]), None)
         .await
         .unwrap();

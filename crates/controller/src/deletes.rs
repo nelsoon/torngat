@@ -19,17 +19,30 @@
 //! and the writes conditional, so only the confirmed leader removes anything, and a new leader
 //! finishes what the last one did not.
 
+use std::collections::BTreeMap;
+
+use torngat_api::Name;
 use torngat_api::compute::{Instance, InstancePhase};
+use torngat_api::node::Node;
 use torngat_api::operation::Operation;
 use torngat_store::{Precondition, StoreError};
+use uuid::Uuid;
 
 use crate::scheduler::{ScheduleError, list_all};
 use crate::{Controller, keys, ops};
 
-/// Whether the delete of `i` (marked) is confirmed: it has no node, or its node reported it
-/// stopped at the generation that carries the delete, or later.
-fn confirmed(i: &Instance) -> bool {
+/// Whether the delete of `i` (marked) is confirmed: it has no node, or is on no node (#181: the
+/// node record of its name is gone or holds another id, so no node is sent it; `nodes`: each
+/// record's id, `Err` for one that does not decode, which confirms nothing), or its node reported
+/// it stopped at the generation that carries the delete, or later.
+fn confirmed(i: &Instance, nodes: &BTreeMap<Name, Result<Uuid, ()>>) -> bool {
+    let on_no_node = i.status.node.as_ref().is_some_and(|n| match nodes.get(n) {
+        None => true,
+        Some(Ok(u)) => i.status.node_uid != Some(*u),
+        Some(Err(())) => false,
+    });
     i.status.node.is_none()
+        || on_no_node
         || (i.status.phase == InstancePhase::Stopped
             && i.status.observed_generation >= i.metadata.generation)
 }
@@ -41,6 +54,17 @@ pub async fn finish_deletes_once(ctl: &Controller) -> Result<usize, ScheduleErro
     let mut removed = 0;
     let mut failed = 0;
     let mut first = None;
+    // Read before the instances: a node record made after this read has no instance placed on it
+    // that this pass reads.
+    let nodes: BTreeMap<Name, Result<Uuid, ()>> = list_all(&ctl.store, &keys::nodes()?)
+        .await?
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let name = Name::new(k.as_str().rsplit('/').next()?).ok()?;
+            let uid = serde_json::from_slice::<Node>(&v.value).map(|n| n.metadata.uid);
+            Some((name, uid.map_err(drop)))
+        })
+        .collect();
     for (key, v) in list_all(&ctl.store, &keys::all_instances()?).await? {
         // One that does not decode is left: it may be anything.
         let Ok(inst) = serde_json::from_slice::<Instance>(&v.value) else {
@@ -49,7 +73,7 @@ pub async fn finish_deletes_once(ctl: &Controller) -> Result<usize, ScheduleErro
         if inst.metadata.delete_time.is_none() {
             continue;
         }
-        match finish_one(ctl, key, v.revision, &inst).await {
+        match finish_one(ctl, key, v.revision, &inst, &nodes).await {
             Ok(true) => {
                 tracing::info!(instance = %inst.metadata.uid, "deleted instance removed");
                 removed += 1;
@@ -77,9 +101,10 @@ async fn finish_one(
     key: torngat_store::Key,
     revision: u64,
     inst: &Instance,
+    nodes: &BTreeMap<Name, Result<Uuid, ()>>,
 ) -> Result<bool, ScheduleError> {
     let op = inst.status.pending_operation;
-    let decided = confirmed(inst)
+    let decided = confirmed(inst, nodes)
         || match op {
             Some(id) => ops::is_done(ctl, id).await?,
             None => false,
@@ -145,6 +170,22 @@ mod tests {
         serde_json::to_vec(&v).unwrap()
     }
 
+    /// The record of node `n1`, of the id [`instance`] gives its instances (#181: an instance
+    /// whose node record is gone is on no node, and its delete is confirmed at once).
+    async fn n1(store: &Store) {
+        store
+            .put(
+                keys::node(&crate::node_index::tests::n("n1")).unwrap(),
+                crate::node_index::tests::node_record(
+                    "n1",
+                    crate::node_index::tests::node_uid("n1"),
+                ),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+    }
+
     async fn op_done(store: &Store, op: Uuid) -> bool {
         match store.get(&keys::operation(op).unwrap()).await.unwrap() {
             Some(v) => serde_json::from_slice::<Operation>(&v.value).unwrap().done,
@@ -159,6 +200,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_instance_goes_only_once_its_node_reported_it_stopped_at_the_delete() {
         let (_dir, store) = store().await;
+        n1(&store).await;
         let ctl = ctl(&store);
         let op = Uuid::now_v7();
         let put = |v: Vec<u8>| store.put(ikey("a"), v, Precondition::None);
@@ -257,6 +299,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_operation_done_always_ends_with_the_object_gone() {
         let (_dir, store) = store().await;
+        n1(&store).await;
         let ctl = ctl(&store);
         let op = Uuid::now_v7();
         // Its node's word changed after the operation was written done.
@@ -341,6 +384,7 @@ mod tests {
         };
         let first = leader(None).await;
         let op = Uuid::now_v7();
+        n1(&first).await;
         first
             .put(
                 ikey("a"),

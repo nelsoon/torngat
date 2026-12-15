@@ -105,6 +105,14 @@ pub struct NodeIdentity {
     /// file keys, so that such an identity is stored byte for byte as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ak_sha256: Option<String>,
+    /// The node's unique id (#181, owner's decision Q183 a): made once when the node is enrolled
+    /// and written by the same write as its node record, whose `metadata.uid` is the same. A
+    /// stored reference to the node (`status.node_uid` of an instance, an image, a storage pool, a
+    /// host network) is the node's only while it holds this id. Optional in the type so that the
+    /// forms of earlier releases still decode (their known answers are kept); an identity without
+    /// it admits no caller, and a store or a backup that holds one is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_uid: Option<uuid::Uuid>,
 }
 
 /// How long the certificate a node holds may stay behind the newest one issued to it, past its
@@ -418,6 +426,7 @@ mod tests {
             ek_sha256: None,
             renewal_token: None,
             ak_sha256: None,
+            node_uid: None,
         };
         let warn_from = ident.not_after - ca::LEAF_LIFETIME / 6;
         let s = ident.certificate_status(warn_from - time::Duration::seconds(1), None);
@@ -453,6 +462,7 @@ mod tests {
             ek_sha256: None,
             renewal_token: None,
             ak_sha256: None,
+            node_uid: None,
         };
         let held = Some(old.not_after);
         // Within the grace: the node reports what it holds about every half hour.
@@ -501,6 +511,31 @@ mod tests {
             !serde_json::to_string(&without)
                 .unwrap()
                 .contains("ak_sha256")
+        );
+    }
+
+    /// Known-answer vector (only ever added to; #181, owner's decision Q183 a): an identity with
+    /// the node's unique id, read and written byte for byte. The forms without it
+    /// (`an_identity_without_a_renewal_token_is_stored_as_before`,
+    /// `an_identity_with_an_attestation_key_known_answer`) still decode, with no id.
+    #[test]
+    fn an_identity_with_a_node_uid_known_answer() {
+        let v = r#"{"spki_sha256":"00","key_storage":"file","issue_time":"2026-01-01T00:00:00Z","not_after":"2027-01-01T00:00:00Z","node_uid":"0193a5b0-7e00-7000-8000-000000000001"}"#;
+        let ident: NodeIdentity = serde_json::from_str(v).unwrap();
+        assert_eq!(
+            ident.node_uid,
+            Some(uuid::Uuid::parse_str("0193a5b0-7e00-7000-8000-000000000001").unwrap())
+        );
+        assert_eq!(serde_json::to_string(&ident).unwrap(), v);
+        let tpm = r#"{"spki_sha256":"00","key_storage":"tpm","issue_time":"2026-01-01T00:00:00Z","not_after":"2027-01-01T00:00:00Z","ek_sha256":"11","ak_sha256":"22","node_uid":"0193a5b0-7e00-7000-8000-000000000002"}"#;
+        let ident: NodeIdentity = serde_json::from_str(tpm).unwrap();
+        assert_eq!(ident.ak_sha256.as_deref(), Some("22"));
+        assert_eq!(serde_json::to_string(&ident).unwrap(), tpm);
+        // An earlier release's form: no id (refused where an identity is used, not here).
+        let old = r#"{"spki_sha256":"00","key_storage":"file","issue_time":"2026-01-01T00:00:00Z","not_after":"2027-01-01T00:00:00Z"}"#;
+        assert_eq!(
+            serde_json::from_str::<NodeIdentity>(old).unwrap().node_uid,
+            None
         );
     }
 
@@ -595,6 +630,7 @@ mod tests {
             ek_sha256: None,
             renewal_token: Some(rec.clone()),
             ak_sha256: None,
+            node_uid: None,
         };
         assert!(!ident.drop_expired_renewal_token(at(1_099)));
         assert_eq!(ident.renewal_token, Some(rec));

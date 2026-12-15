@@ -5,8 +5,8 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use serde::Deserialize;
 use torngat_api::network::{
-    HostNetwork, HostNetworkSpec, Network, NetworkError, NetworkSpec, ProviderNetwork,
-    ProviderNetworkSpec,
+    HostNetwork, HostNetworkSpec, HostNetworkStatus, Network, NetworkError, NetworkSpec,
+    ProviderNetwork, ProviderNetworkSpec,
 };
 use torngat_api::{Name, Scope};
 use uuid::Uuid;
@@ -71,8 +71,8 @@ pub async fn create_host_network(
     let n = name("host network", &query(q)?.host_network_id)?;
     let input = body(b)?;
     input.spec.validate()?;
-    let node = &input.spec.node;
-    crate::handlers::require_node(&st, node).await?;
+    let node = input.spec.node.clone();
+    crate::handlers::require_node(&st, &node).await?;
     let spec = input.spec.clone();
     let same = |h: &HostNetwork| {
         h.spec.node == spec.node && h.spec.uplink == spec.uplink && h.spec.vlan == spec.vlan
@@ -91,8 +91,14 @@ pub async fn create_host_network(
             "a host network of this node on this physnet".into(),
         ));
     }
+    // On the node by its id, copied from its record, in a write conditioned on that record (#181).
+    let status = |id| HostNetworkStatus {
+        node_uid: Some(id),
+        ..HostNetworkStatus::default()
+    };
+    let object = (Scope::Platform, n, Uuid::now_v7());
     HOST_NETWORKS
-        .create(&st, Scope::Platform, n, Uuid::now_v7(), input)
+        .create_on_node(&st, object, input, &node, status)
         .await
 }
 

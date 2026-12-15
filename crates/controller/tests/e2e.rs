@@ -172,16 +172,18 @@ fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Conso
 async fn agent_cfg(e: &Env, node: &str) -> AgentConfig {
     let name = torngat_api::Name::new(node).unwrap();
     let issued = e.pki.ca.issue_node(&name).unwrap();
+    // One id for its identity and its record (#181).
+    let uid = uuid::Uuid::now_v7();
     torngat_controller::identity::enroll(
         &e.store,
         &name,
-        &issued.identity(torngat_pki::KeyStorage::File).unwrap(),
+        &issued.identity(torngat_pki::KeyStorage::File, uid).unwrap(),
     )
     .await
     .unwrap();
     let record = json!({
         "metadata": {"name": node, "scope": torngat_api::Scope::Platform,
-                     "uid": uuid::Uuid::now_v7(), "generation": 1},
+                     "uid": uid, "generation": 1},
         "spec": {"roles": []}, "status": {"phase": "joining"}});
     e.store
         .put(

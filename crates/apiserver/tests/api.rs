@@ -769,6 +769,7 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
     // Placed, as the scheduler does.
     edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
         v["status"]["node"] = json!("n1");
+        v["status"]["node_uid"] = json!(uid_of("n1"));
         v["status"]["phase"] = json!("running");
     })
     .await;
@@ -930,6 +931,7 @@ async fn a_delete_cancels_the_pending_create_before_it_marks_the_instance() {
     // Placed, and padded so that the mark (its `delete_time`) no longer fits in a store value.
     edit(&e.store, &segs, "compute", |v| {
         v["status"]["node"] = json!("n1");
+        v["status"]["node_uid"] = json!(uid_of("n1"));
         v["metadata"]["labels"] = json!({"pad": ""});
     })
     .await;
@@ -2029,9 +2031,15 @@ const TYPES: &str = "/v1/platform/volumeTypes";
 const UID: &str = "0193a000-0000-7000-8000-000000000001";
 const VOLUMES: &str = "/v1/orgs/acme/projects/web/volumes";
 
+/// The unique id of test node `node`: its record holds it, and what is placed on it copies it
+/// (#181).
+fn uid_of(node: &str) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, node.as_bytes())
+}
+
 /// Adds a node to the store, as the controller does.
 async fn add_node(store: &Store, n: &str) {
-    let node = json!({"metadata": {"name": n, "scope": {"kind": "platform"}}, "spec": {"roles": ["compute"]}, "status": {}});
+    let node = json!({"metadata": {"name": n, "scope": {"kind": "platform"}, "uid": uid_of(n)}, "spec": {"roles": ["compute"]}, "status": {}});
     store
         .put(
             torngat_store::Key::new("platform", ["nodes", n]).unwrap(),
@@ -2252,7 +2260,8 @@ async fn only_an_admin_sets_roles_and_unknown_roles_are_refused() {
     assert_eq!(s, StatusCode::OK);
     let path = ["orgs", "acme", "projects", "web", "instances", "vm"];
     edit(&e.store, &path, "compute", |v| {
-        v["status"]["node"] = json!("n1")
+        v["status"]["node"] = json!("n1");
+        v["status"]["node_uid"] = json!(uid_of("n1"));
     })
     .await;
     let (s, v) = put(json!({"roles": []})).await;
@@ -2267,7 +2276,8 @@ async fn only_an_admin_sets_roles_and_unknown_roles_are_refused() {
     let (s, v) = put(json!({"roles": ["compute"]})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     edit(&e.store, &path, "compute", |v| {
-        v["status"]["node"] = Value::Null
+        v["status"]["node"] = Value::Null;
+        v["status"]["node_uid"] = Value::Null;
     })
     .await;
     let (s, v) = put(json!({"roles": []})).await;
@@ -2957,6 +2967,7 @@ async fn instance_disks() {
         "compute",
         |v| {
             v["status"]["node"] = json!("n1");
+            v["status"]["node_uid"] = json!(uid_of("n1"));
             v["status"]["phase"] = json!("running");
         },
     )
@@ -3230,6 +3241,147 @@ async fn image_uploads() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #181: `node_uid` is server-set. A client that sends one, on the create or the update of a pool
+/// or a host network, or on the create of an instance, has it ignored: a pool and a host network
+/// take the id of their node's record when they are made, and keep it through an update; an
+/// instance is on no node until the controller places it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_api_strips_a_node_uid_a_client_sends() {
+    let e = storage_env().await;
+    let forged = "0193a000-0000-7000-8000-00000000f00d";
+    let call = async |method: &str, uri: &str, body: Value| {
+        call(&e.app, method, uri, Some(body), true).await
+    };
+    let made = [
+        (
+            "/v1/platform/storagePools?storage_pool_id=p2",
+            "/v1/platform/storagePools/p2",
+            json!({"node": "n1", "driver": "lvm", "source": "other"}),
+        ),
+        (
+            "/v1/platform/hostNetworks?host_network_id=h1",
+            "/v1/platform/hostNetworks/h1",
+            json!({"node": "n1", "uplink": "eno1", "roles": ["platform"]}),
+        ),
+    ];
+    for (create, one, spec) in made {
+        let (s, v) = call(
+            "POST",
+            create,
+            json!({"spec": spec.clone(), "status": {"node_uid": forged}}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["status"]["node_uid"], json!(uid_of("n1")), "{v}");
+        let (s, v) = call(
+            "PATCH",
+            one,
+            json!({"labels": {"a": "b"}, "spec": spec, "status": {"node_uid": forged}}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (_, v) = e_get(&e, one).await;
+        assert_eq!(v["status"]["node_uid"], json!(uid_of("n1")), "{v}");
+    }
+    let (s, v) = call(
+        "POST",
+        &format!("{BASE}?instance_id=vm-1"),
+        json!({"spec": spec(), "status": {"node": "n1", "node_uid": forged}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = e_get(&e, &format!("{BASE}/vm-1")).await;
+    assert!(v["status"].get("node_uid").is_none(), "{v}");
+    assert!(v["status"].get("node").is_none(), "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// #181, owner's decision Q182 a: creating a pool or a host network on a node and removing the
+/// node exclude each other. Each round races creations against the node's removal; after it,
+/// either the node is still there (its removal refused) or nothing was made on it: never a pool
+/// or host network of a node that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pool_or_a_host_network_racing_a_removal_is_refused() {
+    let e = env().await;
+    let (mut removed, mut made, mut refusals) = (0, 0, Vec::new());
+    for round in 0..12 {
+        let node = format!("r{round}");
+        add_node(&e.store, &node).await;
+        // Which side starts first (ms): each wins some rounds, and some rounds race close.
+        let (create_after, remove_after) = [(0, 0), (30, 0), (0, 30), (1, 2)][round % 4];
+        let mut tasks = Vec::new();
+        for j in 0..3 {
+            let pool = (
+                format!("/v1/platform/storagePools?storage_pool_id=p{round}-{j}"),
+                json!({"node": node, "driver": "lvm", "source": format!("vg{j}")}),
+            );
+            let host = (
+                format!("/v1/platform/hostNetworks?host_network_id=h{round}-{j}"),
+                json!({"node": node, "uplink": format!("eno{j}"), "roles": ["platform"]}),
+            );
+            for (uri, spec) in [pool, host] {
+                let app = e.app.clone();
+                tasks.push(tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(create_after)).await;
+                    call(&app, "POST", &uri, Some(json!({"spec": spec})), true).await
+                }));
+            }
+        }
+        let app = e.app.clone();
+        let uri = format!("/v1/platform/nodes/{node}");
+        let removal = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(remove_after)).await;
+            call(&app, "DELETE", &uri, None, true).await
+        });
+        for t in tasks {
+            let (s, v) = t.await.unwrap();
+            assert!(
+                s == StatusCode::OK || s.is_client_error() || s == StatusCode::CONFLICT,
+                "{s}: {v}"
+            );
+            made += usize::from(s == StatusCode::OK);
+        }
+        let (s, v) = removal.await.unwrap();
+        assert!(s == StatusCode::OK || s.is_client_error(), "{s}: {v}");
+        if s != StatusCode::OK {
+            refusals.push(v["error"]["message"].clone());
+        }
+        let gone = e
+            .store
+            .get(&torngat_store::Key::new("platform", ["nodes", node.as_str()]).unwrap())
+            .await
+            .unwrap()
+            .is_none();
+        if gone {
+            removed += 1;
+            for kind in ["storagePools", "hostNetworks"] {
+                let (_, list) = e_get(&e, &format!("/v1/platform/{kind}")).await;
+                let left: Vec<&Value> = list["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|o| o["spec"]["node"] == json!(node))
+                    .collect();
+                assert!(
+                    left.is_empty(),
+                    "round {round}: {kind} of a node removed: {left:?}"
+                );
+            }
+        }
+    }
+    // Both sides won some rounds, or the race was not run (a check that cannot fail is none).
+    assert!(
+        removed > 0 && made > 0,
+        "removed {removed}, made {made}, refused: {refusals:?}"
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+/// `GET uri` as the administrator.
+async fn e_get(e: &Env, uri: &str) -> (StatusCode, Value) {
+    call(&e.app, "GET", uri, None, true).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn networks() {
     let e = storage_env().await;
@@ -3385,6 +3537,46 @@ async fn networks() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #181: an instance placed on an earlier node of the name (its `node_uid` is not the record's)
+/// is on no node: no console session is opened to the new node for it, and the refusal says why.
+/// The control: the same instance with the node's id goes on to the node (which this server
+/// cannot reach here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_node_of_an_old_name_gets_no_console_session_of_the_old_one() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    let (s, op) = call(
+        &e.app,
+        "POST",
+        &format!("{BASE}?instance_id=vm-1"),
+        Some(json!({"spec": spec()})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{op}");
+    let segs = ["orgs", "acme", "projects", "web", "instances", "vm-1"];
+    let console = format!("{BASE}/vm-1/consoleOutput");
+    for old in [json!(uuid::Uuid::now_v7()), Value::Null] {
+        edit(&e.store, &segs, "compute", |v| {
+            v["status"]["node"] = json!("n1");
+            v["status"]["node_uid"] = old.clone();
+        })
+        .await;
+        let (s, v) = call(&e.app, "GET", &console, None, true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("on no node"), "{msg}");
+    }
+    edit(&e.store, &segs, "compute", |v| {
+        v["status"]["node_uid"] = json!(uid_of("n1"));
+    })
+    .await;
+    let (s, v) = call(&e.app, "GET", &console, None, true).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn console_output_needs_a_node() {
     let e = env().await;
@@ -3406,9 +3598,11 @@ async fn console_output_needs_a_node() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
     // On a node that this server cannot reach.
+    add_node(&e.store, "n1").await;
     let segs = ["orgs", "acme", "projects", "web", "instances", "vm-1"];
     edit(&e.store, &segs, "compute", |v| {
-        v["status"]["node"] = json!("n1")
+        v["status"]["node"] = json!("n1");
+        v["status"]["node_uid"] = json!(uid_of("n1"));
     })
     .await;
     let (s, v) = call(&e.app, "GET", &console, None, true).await;
@@ -3436,6 +3630,7 @@ async fn node_status_shows_the_certificate_from_the_identity() {
         ek_sha256: None,
         renewal_token: None,
         ak_sha256: None,
+        node_uid: Some(uuid::Uuid::now_v7()),
     };
     e.store
         .put(
@@ -3518,6 +3713,7 @@ async fn renewal_tokens_are_made_for_enrolled_nodes_only_and_shown_once() {
         ek_sha256: None,
         renewal_token: None,
         ak_sha256: None,
+        node_uid: Some(uuid::Uuid::now_v7()),
     };
     e.store
         .put(
@@ -5844,7 +6040,10 @@ async fn boot_checks_are_shown_to_administrators_only() {
         &e.store,
         &["orgs", "acme", "projects", "web", "instances", "vm-1"],
         "compute",
-        |v| v["status"]["node"] = json!("n1"),
+        |v| {
+            v["status"]["node"] = json!("n1");
+            v["status"]["node_uid"] = json!(uid_of("n1"));
+        },
     )
     .await;
     let (_, vm) = call(&e.app, "GET", &format!("{BASE}/vm-1"), None, true).await;

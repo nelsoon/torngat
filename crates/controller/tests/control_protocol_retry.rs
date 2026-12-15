@@ -144,7 +144,7 @@ async fn a_node_refused_for_its_number_waits_says_it_once_and_stops_nothing() {
         "metadata": {"name": "vm-1", "uid": uid, "generation": 2,
                      "scope": torngat_api::Scope::Project { org: n("acme"), project: n("web") }},
         "spec": {"vcpus": 1, "memory_mib": 64},
-        "status": {"node": "n1", "phase": "running"},
+        "status": {"node": "n1", "node_uid": common::node_uid("n1"), "phase": "running"},
     }))
     .unwrap();
     runtime.start(&inst, &[]).await.unwrap();

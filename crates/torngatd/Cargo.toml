@@ -26,6 +26,8 @@ serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "net", "signal", "process"] }
+# The unique id of the node a controller is set up or restored on (#181).
+uuid.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 torngat-agent = { path = "../agent" }

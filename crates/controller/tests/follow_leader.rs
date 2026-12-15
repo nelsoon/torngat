@@ -437,7 +437,9 @@ impl Three {
         dir: &std::path::Path,
     ) -> (AgentConfig, torngat_pki::NodeIdentity) {
         let issued = self.ca.issue_node(&n(name)).unwrap();
-        let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
+        // One id for its identity and its record (#181).
+        let uid = common::node_uid(name);
+        let identity = issued.identity(torngat_pki::KeyStorage::File, uid).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let leader = self.leader().await;
@@ -451,7 +453,7 @@ impl Three {
         }
         let o = json!({
             "metadata": {"name": name, "scope": torngat_api::Scope::Platform,
-                         "uid": Uuid::now_v7(), "generation": 1},
+                         "uid": uid, "generation": 1},
             "spec": {"roles": ["compute"]}, "status": {"phase": "active"}});
         self.write(
             &keys::node(&n(name)).unwrap(),
@@ -515,7 +517,7 @@ impl Three {
         let o = json!({
             "metadata": {"name": name, "scope": scope(), "uid": uid, "generation": 2},
             "spec": {"vcpus": 1, "memory_mib": 64},
-            "status": {"node": node, "phase": "scheduled"},
+            "status": {"node": node, "node_uid": common::node_uid(node), "phase": "scheduled"},
         });
         self.write(
             &keys::instance(&scope(), &n(name)).unwrap(),
@@ -1853,7 +1855,7 @@ async fn pool_of(three: &Three, name: &str, node: &str) -> serde_json::Value {
         "metadata": {"name": name, "scope": torngat_api::Scope::Platform,
                      "uid": Uuid::now_v7(), "generation": 1},
         "spec": {"node": node, "driver": "lvm", "source": "data"},
-        "status": {},
+        "status": {"node_uid": common::node_uid(node)},
     });
     three
         .write(
@@ -2063,7 +2065,7 @@ async fn a_comparison_cut_by_a_leader_change_stops_nothing() {
             "metadata": {"name": format!("vm-{k}"), "scope": scope(), "uid": Uuid::now_v7(),
                          "generation": 2, "labels": labels},
             "spec": {"vcpus": 1, "memory_mib": 64},
-            "status": {"node": "n1", "phase": "scheduled"},
+            "status": {"node": "n1", "node_uid": common::node_uid("n1"), "phase": "scheduled"},
         });
         three
             .write(
@@ -2234,7 +2236,7 @@ async fn a_report_lost_in_a_leader_change_is_made_again() {
     let stop = json!({
         "metadata": {"name": "vm-1", "scope": scope(), "uid": uid, "generation": 3},
         "spec": {"vcpus": 1, "memory_mib": 64, "power_state": "stopped"},
-        "status": {"node": "n1", "phase": "running", "observed_generation": 2},
+        "status": {"node": "n1", "node_uid": common::node_uid("n1"), "phase": "running", "observed_generation": 2},
     });
     three
         .write(
@@ -3589,7 +3591,7 @@ impl Rogue {
             .unwrap();
         let o = json!({
             "metadata": {"name": name, "scope": torngat_api::Scope::Platform,
-                         "uid": Uuid::now_v7(), "generation": 1},
+                         "uid": identity.node_uid, "generation": 1},
             "spec": {"roles": ["compute"]}, "status": {"phase": "active"}});
         put(
             keys::node(&n(name)).unwrap(),

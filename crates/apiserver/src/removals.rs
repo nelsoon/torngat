@@ -294,13 +294,16 @@ async fn shown(
     Ok(Json(e))
 }
 
-/// The instances assigned to each node, as holders of a removal of `compute`.
+/// The instances assigned to each node, as holders of a removal of `compute`: by the node's id
+/// (#181), so an instance that only names the node (on no node) holds none.
 pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalHolder>>, ApiError> {
     let instances = torngat_store::Prefix::new("compute", ["orgs"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let uids = crate::handlers::node_uids(st).await?;
     let found = std::sync::Mutex::new(BTreeMap::<Name, Vec<RemovalHolder>>::new());
     crate::crud::any(st, &instances, |i: &Instance| {
-        if let (Some(node), Ok(mut f)) = (&i.status.node, found.lock()) {
+        let on = |n: &&Name| uids.get(*n).is_some_and(|u| i.status.node_uid == Some(*u));
+        if let (Some(node), Ok(mut f)) = (i.status.node.as_ref().filter(on), found.lock()) {
             let scope = i.metadata.scope.segments();
             let path = scope
                 .iter()

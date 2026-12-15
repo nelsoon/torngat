@@ -1,0 +1,128 @@
+//! Stored references to a node (#181, owner's decisions of 2026-12-05 and Q182 a, Q183 a): an
+//! instance's, an image's, a storage pool's or a host network's node is its node name and that
+//! node's unique id (`node_uid`), copied from the node's record when the object was placed or
+//! made. The id decides: the object is on the node only while the node's record under that name
+//! holds that id. A node replaced by another of the same name is another node and inherits
+//! nothing. A reference without an id (an object of an earlier release), or whose id no record of
+//! that name holds (its node was removed), is on no node: no node is sent it, no node may report
+//! on it or get its key, and its status says why ([`why_on_no_node`]).
+
+use std::collections::BTreeMap;
+
+use torngat_api::Name;
+use torngat_api::node::Node;
+use torngat_store::{Condition, Key, Operation, Store, StoreError, Transaction};
+use uuid::Uuid;
+
+use crate::keys;
+use crate::scheduler::{ScheduleError, list_all};
+
+/// Shown in the status of an object whose node is gone.
+pub(crate) const GONE: &str =
+    "placed on a node that no longer exists: delete it and create it again";
+
+/// Shown in the status of an object of an earlier release, which names its node by name only.
+pub(crate) const NO_NODE_ID: &str = "has no node id: delete it and create it again";
+
+/// Why a reference with `node_uid` is on no node, the node record of its name holding `current`
+/// (`None`: there is none, or it does not decode); `None` while it is on its node.
+pub(crate) fn why_on_no_node(
+    node_uid: Option<Uuid>,
+    current: Option<Uuid>,
+) -> Option<&'static str> {
+    match node_uid {
+        None => Some(NO_NODE_ID),
+        Some(u) if Some(u) == current => None,
+        Some(_) => Some(GONE),
+    }
+}
+
+/// Whether a reference (`node`, `node_uid`) is to the node whose record is `name` with `uid`.
+pub(crate) fn is_on(node: Option<&Name>, node_uid: Option<Uuid>, on: (&Name, Uuid)) -> bool {
+    node_uid == Some(on.1) && node == Some(on.0)
+}
+
+/// The unique id of every node record, by name. A record that does not decode is left out:
+/// nothing is on its node for the pass that read it.
+pub(crate) async fn node_uids(store: &Store) -> Result<BTreeMap<Name, Uuid>, ScheduleError> {
+    Ok(list_all(store, &keys::nodes()?)
+        .await?
+        .into_iter()
+        .filter_map(|(_, v)| serde_json::from_slice::<Node>(&v.value).ok())
+        .map(|n| (n.metadata.name, n.metadata.uid))
+        .collect())
+}
+
+/// The unique id of the node record of `name`, if it has one that decodes (the tests' oracles of
+/// the node index).
+#[cfg(test)]
+pub(crate) async fn node_uid(store: &Store, name: &Name) -> Result<Option<Uuid>, ScheduleError> {
+    Ok(store
+        .get(&keys::node(name)?)
+        .await?
+        .and_then(|v| serde_json::from_slice::<Node>(&v.value).ok())
+        .map(|n| n.metadata.uid))
+}
+
+/// What a guarded placement's write did ([`place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placed {
+    Done,
+    /// The node's record changed since it was read (a report, its reachability, a role, its
+    /// removal's mark, or another node under the name): nothing was written.
+    NodeChanged,
+    /// The object changed since it was read (with the node's record or not): nothing was written.
+    ObjectChanged,
+}
+
+/// Puts `value` at `key`, an object placed on the node `node`, in one store transaction (#181,
+/// owner's decision Q182 a): on the condition that the node's record is still at `node_rev`, the
+/// revision at which it was read fit to take the object, and the object still at `rev`. So a
+/// placement and a removal of the node exclude each other: the removal first marks the record (a
+/// write, so a placement that read it before fails here), checks again what is on the node, then
+/// deletes it in one write.
+pub(crate) async fn place(
+    store: &Store,
+    node: &Name,
+    node_rev: u64,
+    (key, rev): (Key, u64),
+    value: Vec<u8>,
+) -> Result<Placed, ScheduleError> {
+    let txn = Transaction::new(
+        vec![
+            Condition::Revision {
+                key: keys::node(node)?,
+                revision: node_rev,
+            },
+            Condition::Revision {
+                key: key.clone(),
+                revision: rev,
+            },
+        ],
+        vec![Operation::Put { key, value }],
+    );
+    match store.transact(txn).await {
+        Ok(_) => Ok(Placed::Done),
+        Err(StoreError::ConditionFailed { failed }) if failed.iter().any(|f| f.position == 1) => {
+            Ok(Placed::ObjectChanged)
+        }
+        Err(StoreError::ConditionFailed { .. }) => Ok(Placed::NodeChanged),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The node record of `name` and its revision, as stored now (`None`: none, or one that does not
+/// decode): for a placement whose node changed, read again before its one more try.
+pub(crate) async fn read_node(
+    store: &Store,
+    name: &Name,
+) -> Result<Option<(Node, u64)>, ScheduleError> {
+    Ok(store.get(&keys::node(name)?).await?.and_then(|v| {
+        serde_json::from_slice::<Node>(&v.value)
+            .ok()
+            .map(|n| (n, v.revision))
+    }))
+}
+
+#[cfg(test)]
+mod tests;

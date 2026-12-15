@@ -1000,7 +1000,7 @@ fn exit_status(e: &(dyn std::error::Error + 'static)) -> u8 {
 fn set_up_controller(
     cdata: &Path,
     ca: &Ca,
-    name: &Name,
+    (name, node_uid): (&Name, uuid::Uuid),
     key: &offline::wire::KeyMade,
 ) -> Res<(torngat_pki::NodeIdentity, String)> {
     let pki = cdata.join("pki");
@@ -1010,7 +1010,8 @@ fn set_up_controller(
         certs::issue(&pki, ca, role)?;
     }
     let me = ca.sign_node_csr(&key.csr, name)?;
-    let mut identity = me.identity(key.storage)?;
+    // The node's unique id, which its node record gets too (#181).
+    let mut identity = me.identity(key.storage, node_uid)?;
     identity.ek_sha256.clone_from(&key.ek_sha256);
     Ok((identity, me.chain_pem))
 }
@@ -1072,6 +1073,27 @@ fn check_admin_keys(value: Option<&[u8]>) -> Res<()> {
          voters, restore a backup with --admin-key, or set the cluster up again."
             .into(),
     )
+}
+
+/// Refuses a store (`what`) holding a node identity without a node id (#181): one made by an
+/// earlier release, whose nodes this release would serve no one of (an identity without one
+/// admits no caller). `identities`: the values under [`torngat_controller::keys::node_identities`];
+/// one that does not decode is left to the checks that read it.
+pub(crate) fn check_node_uids<'a>(
+    identities: impl IntoIterator<Item = &'a [u8]>,
+    what: &str,
+) -> Res<()> {
+    let old = identities.into_iter().any(|v| {
+        serde_json::from_slice::<torngat_pki::NodeIdentity>(v).is_ok_and(|i| i.node_uid.is_none())
+    });
+    if old {
+        return Err(format!(
+            "{what} holds a node identity without a node id: it was made by an earlier version; \
+             set the cluster up again"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Refuses a stored `level` whose peer protocol number this member (peer numbers `own` and
@@ -2659,6 +2681,16 @@ async fn start_services(
         async move { read_now(&wired, &k).await.map_err(not_yet) }
     })
     .await?;
+    // And its node identities (#181): read the same way.
+    let identities = linearized(wired)
+        .await
+        .map_err(|e| not_yet(e.into()))?
+        .read_prefixes(&[torngat_controller::keys::node_identities()?])?
+        .0;
+    check_node_uids(
+        identities.iter().map(|(_, v)| v.value.as_slice()),
+        "this controller's store",
+    )?;
     let record = read_now(wired, &torngat_controller::keys::platform_key()?)
         .await
         .map_err(not_yet)?
@@ -4439,6 +4471,51 @@ mod tests {
             assert_eq!(f.member, member, "{cfg:?}");
             assert_eq!(f.own.is_some(), own, "{cfg:?}");
         }
+    }
+
+    /// #181: a controller does not start on a store holding a node identity without a node id
+    /// (made by an earlier release), and says why; a store whose identities all have one, or
+    /// none, starts. `start_services` checks the store's identities before it serves anything
+    /// (before it reads the platform key), and `recover-store` checks them too (its own test,
+    /// `recover_store_refuses_an_identity_without_a_node_uid`).
+    #[test]
+    fn a_store_with_an_identity_without_a_node_uid_is_refused_at_start() {
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let issued = ca
+            .issue_node(&torngat_api::Name::new("n1").unwrap())
+            .unwrap();
+        let with = issued
+            .identity(torngat_pki::KeyStorage::File, uuid::Uuid::now_v7())
+            .unwrap();
+        let mut without = with.clone();
+        without.node_uid = None;
+        let (with, without) = (
+            serde_json::to_vec(&with).unwrap(),
+            serde_json::to_vec(&without).unwrap(),
+        );
+        let what = "this controller's store";
+        check_node_uids([], what).unwrap();
+        check_node_uids([with.as_slice(), b"not json".as_slice()], what).unwrap();
+        let e = check_node_uids([with.as_slice(), without.as_slice()], what)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            "this controller's store holds a node identity without a node id: it was made by an \
+             earlier version; set the cluster up again"
+        );
+        // Where it is checked.
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
+        )
+        .unwrap();
+        let start = item(code_of(&text), "\nasync fn start_services(");
+        let checked = start.find("check_node_uids(");
+        let served = start.find("keys::platform_key()");
+        assert!(
+            checked.is_some() && served.is_some() && checked < served,
+            "start_services checks the identities before anything else"
+        );
     }
 
     /// The non-test code of a source file: what comes before its test module, if it has one.

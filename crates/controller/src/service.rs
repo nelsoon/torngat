@@ -522,14 +522,23 @@ async fn send_bounded<T>(
     )
 }
 
-/// Ends once the node is no longer enrolled (checked every [`ENROLLMENT_CHECK`]), with why.
-async fn revoked(store: &torngat_store::Store, me: &Name, cert: &[u8]) -> Status {
+/// Ends once the node is no longer enrolled (checked every [`ENROLLMENT_CHECK`]), with why: its
+/// identity no longer admits the certificate, or is of another enrollment (#181).
+async fn revoked(store: &torngat_store::Store, me: &identity::Caller, cert: &[u8]) -> Status {
     loop {
         tokio::time::sleep(ENROLLMENT_CHECK).await;
-        if let Err(e) = identity::check_enrolled(store, me, cert).await {
-            return e;
+        match identity::check_enrolled(store, me, cert).await {
+            Err(e) => return e,
+            Ok(uid) if uid != me.uid => return another_enrollment(),
+            Ok(_) => {}
         }
     }
+}
+
+/// The refusal of a caller whose name's record or identity is of another enrollment (#181): the
+/// node it was is gone, and nothing of the new one is its.
+pub(crate) fn another_enrollment() -> Status {
+    Status::permission_denied("node is not enrolled")
 }
 
 type UploadStream = Pin<Box<dyn Stream<Item = Result<UploadChunk, Status>> + Send>>;
@@ -542,14 +551,16 @@ const ENROLLMENT_CHECK: Duration = Duration::from_secs(5);
 
 /// A new node record. `roles` come from an administrator (through the API, or `torngatd init` for
 /// the first node), never from what a node reports. Made only by the join's write (phase
-/// `joining`, [`crate::join`]) and by [`create_first_node`]; `Register` makes none (#167).
-pub(crate) fn new_node(name: &Name, roles: BTreeSet<Role>, status: NodeStatus) -> Node {
+/// `joining`, [`crate::join`]) and by [`create_first_node`]; `Register` makes none (#167). `uid`
+/// is the node's unique id, made by whoever enrolls the node and written into its identity too
+/// (#181): this makes none.
+pub(crate) fn new_node(name: &Name, uid: Uuid, roles: BTreeSet<Role>, status: NodeStatus) -> Node {
     let now = OffsetDateTime::now_utc();
     Object {
         metadata: ObjectMeta {
             name: name.clone(),
             scope: Scope::Platform,
-            uid: Uuid::now_v7(),
+            uid,
             cell: Some(Cell::default_cell()),
             labels: Default::default(),
             generation: 1,
@@ -567,14 +578,15 @@ pub(crate) fn new_node(name: &Name, roles: BTreeSet<Role>, status: NodeStatus) -
 }
 
 /// Records the first node of a cluster (the controller's own machine) with the roles the
-/// operator chose at `torngatd init`. Its agent's registration then finds the record and keeps
-/// its spec.
+/// operator chose at `torngatd init`, and the unique id `uid` its identity holds (#181). Its
+/// agent's registration then finds the record and keeps its spec.
 pub async fn create_first_node(
     store: &torngat_store::Store,
     name: &Name,
+    uid: Uuid,
     roles: BTreeSet<Role>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let node = new_node(name, roles, NodeStatus::default());
+    let node = new_node(name, uid, roles, NodeStatus::default());
     let value = serde_json::to_vec(&node)?;
     store
         .put(keys::node(name)?, value, Precondition::Absent)
@@ -665,10 +677,13 @@ impl Control for ControlService {
         reported.certificate = None;
         // Untrusted: a node cannot hold a certificate expiring after the newest one issued.
         if let Some(held) = reported.held_certificate_expire_time {
+            // The caller's identity only (#181): one of another enrollment of the name gives no
+            // bound, and the time is dropped.
             let newest = identity::identity_record(&self.ctl.store, &me)
                 .await
                 .ok()
                 .and_then(|v| serde_json::from_slice::<torngat_pki::NodeIdentity>(&v.value).ok())
+                .filter(|i| i.node_uid == Some(me.uid))
                 .map(|i| i.not_after);
             if newest.is_none_or(|n| held > n) {
                 reported.held_certificate_expire_time = None;
@@ -684,6 +699,13 @@ impl Control for ControlService {
                 return Err(Status::permission_denied("node is not enrolled"));
             };
             let mut node: Node = serde_json::from_slice(&v.value).map_err(internal)?;
+            // One node, one uid (#181): the record must be of the caller's enrollment. One of
+            // another (the name removed and joined again while this call was on its way) is not
+            // the caller's and is left as it is. The write below is conditional on this record's
+            // revision, so the record written is the one compared.
+            if node.metadata.uid != me.uid {
+                return Err(another_enrollment());
+            }
             // Lifecycle phase is server-set, never taken from the agent.
             let phase = match node.status.phase {
                 NodePhase::Provisioning | NodePhase::Joining => NodePhase::Active,
@@ -1103,8 +1125,9 @@ impl Control for ControlService {
             None => None,
         };
         // As for a volume key: a node that is not registered, or not in service, gets nothing.
+        // Of the caller's enrollment (#181).
         let node = node
-            .filter(|n| identity::in_service(n.status.phase))
+            .filter(|n| n.metadata.uid == me.uid && identity::in_service(n.status.phase))
             .ok_or_else(|| Status::failed_precondition("node is not active"))?;
         Ok(Response::new(HostTarget {
             version: node.spec.host_version.unwrap_or_default(),
@@ -1218,12 +1241,12 @@ impl Control for ControlService {
 }
 
 /// The instance at `key`, and its revision, if it is this incarnation (`uid`) and assigned to
-/// `me`: a node may only see and report on what is assigned to it. Same answer for "missing" and
-/// "not yours": no existence oracle for other nodes.
+/// `me`, by the node's id (#181): a node may only see and report on what is assigned to it. Same
+/// answer for "missing" and "not yours": no existence oracle for other nodes.
 async fn assigned_instance(
     store: &torngat_store::Store,
     key: &torngat_store::Key,
-    me: &Name,
+    me: &identity::Caller,
     uid: Uuid,
 ) -> Result<(Instance, u64), Status> {
     let denied = || Status::permission_denied("instance is not assigned to this node");
@@ -1231,7 +1254,7 @@ async fn assigned_instance(
         return Err(denied());
     };
     let inst: Instance = serde_json::from_slice(&v.value).map_err(internal)?;
-    if inst.metadata.uid != uid || inst.status.node.as_ref() != Some(me) {
+    if inst.metadata.uid != uid || !me.holds(inst.status.node.as_ref(), inst.status.node_uid) {
         return Err(denied());
     }
     Ok((inst, v.revision))
@@ -1240,7 +1263,7 @@ async fn assigned_instance(
 /// What the guest of an instance assigned to `me` gets at its first boot.
 async fn guest_config(
     store: &torngat_store::Store,
-    me: &Name,
+    me: &identity::Caller,
     scope: &Scope,
     name: &Name,
     uid: Uuid,
@@ -1268,13 +1291,13 @@ pub(crate) async fn stream_caller<T>(
     index: &NodeIndex,
     store: &torngat_store::Store,
     req: &Request<T>,
-) -> Result<Name, Status> {
+) -> Result<identity::Caller, Status> {
     if index.believes_leader() {
         return identity::authenticate(store, req).await;
     }
     let (me, der) = identity::presented(req)?;
     match index.heartbeat(&me, &der).await {
-        Some(checked) => checked.map(|()| me),
+        Some(checked) => checked.map(|uid| identity::Caller { name: me, uid }),
         None => Err(not_served(index)),
     }
 }
@@ -1318,13 +1341,15 @@ pub(crate) async fn heartbeat_check(
     // off from its quorum answers `Unavailable` after openraft's lease), and the heartbeat keeps
     // its own limit over both reads together.
     let read = async {
-        identity::check_enrolled(store, me, der).await?;
+        let uid = identity::check_enrolled(store, me, der).await?;
         let key = keys::node(me).map_err(internal)?;
         // Registered, as the index tells it (`World::registered`, owner's decision Q272 b): a
-        // record past `joining` and `provisioning`, or one that does not decode.
+        // record past `joining` and `provisioning`, or one that does not decode; and of the
+        // caller's enrollment (#181: the record's uid is the identity's).
         let registered = store.get(&key).await.map_err(store_err)?.is_some_and(|v| {
-            serde_json::from_slice::<Node>(&v.value)
-                .map_or(true, |n| identity::registered(n.status.phase))
+            serde_json::from_slice::<Node>(&v.value).map_or(true, |n| {
+                n.metadata.uid == uid && identity::registered(n.status.phase)
+            })
         });
         if !registered {
             return Err(Status::failed_precondition("register first"));
@@ -1350,11 +1375,19 @@ pub(crate) async fn assigned_to(
 ) -> Result<Result<Vec<Vec<u8>>, crate::node_index::Held>, torngat_store::StoreError> {
     let prefix = keys::all_instances()
         .map_err(|e| torngat_store::StoreError::Raft(format!("prefix: {e}")))?;
+    // On the node by the id of its record (#181).
+    let me = match crate::node_refs::node_uid(store, node).await {
+        Ok(u) => u,
+        Err(crate::scheduler::ScheduleError::Store(e)) => return Err(e),
+        Err(e) => return Err(torngat_store::StoreError::Raft(e.to_string())),
+    };
     let rows = crate::scheduler::list_all(store, &prefix).await?;
     let mut out = Vec::new();
     for (k, v) in rows {
         let on = match serde_json::from_slice::<Instance>(&v.value) {
-            Ok(i) => i.status.node.as_ref() == Some(node),
+            Ok(i) => me.is_some_and(|u| {
+                crate::node_refs::is_on(i.status.node.as_ref(), i.status.node_uid, (node, u))
+            }),
             // Only the node it may be on is held back.
             Err(e) => {
                 let elsewhere = serde_json::from_slice::<serde_json::Value>(&v.value)
@@ -1963,7 +1996,7 @@ mod tests {
                 "return identity::authenticate(store, req).await;",
                 "let (me, der) = identity::presented(req)?;",
                 "match index.heartbeat(&me, &der).await",
-                "Some(checked) => checked.map(|()| me),",
+                "Some(checked) => checked.map(|uid| identity::Caller { name: me, uid }),",
                 "None => Err(not_served(index)),",
             ],
         );

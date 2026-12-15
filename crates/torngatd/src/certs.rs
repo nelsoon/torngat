@@ -433,7 +433,9 @@ mod tests {
         let key = torngat_pki::ca::node_key().unwrap();
         let csr = torngat_pki::ca::node_csr(&key).unwrap();
         let issued = ca.sign_node_csr_with(&csr, &name, node).unwrap();
-        let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
+        let identity = issued
+            .identity(torngat_pki::KeyStorage::File, uuid::Uuid::now_v7())
+            .unwrap();
         torngat_controller::identity::enroll(&store, &name, &identity)
             .await
             .unwrap();

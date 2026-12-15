@@ -132,7 +132,7 @@ async fn create_or_get<T: Serialize + serde::de::DeserializeOwned>(
 /// The volume's key, if `node` may have it now.
 pub(crate) async fn volume_key(
     ctl: &Controller,
-    node: &Name,
+    node: &crate::identity::Caller,
     scope: &Scope,
     name: &Name,
     uid: Uuid,
@@ -147,10 +147,12 @@ pub(crate) async fn volume_key(
     res
 }
 
-/// The same refusal whether the volume is missing or another node's.
+/// The same refusal whether the volume is missing or another node's. Another node is decided by
+/// the node's id (#181): the volume's pool must hold the caller's in `status.node_uid`, and the
+/// node record of its name be of the caller's enrollment.
 async fn check_and_get(
     ctl: &Controller,
-    node: &Name,
+    node: &crate::identity::Caller,
     scope: &Scope,
     name: &Name,
     uid: Uuid,
@@ -166,13 +168,15 @@ async fn check_and_get(
     };
     let pool_key = keys::storage_pool(&pool_ref.name).map_err(internal)?;
     let pool: Option<StoragePool> = get(store, &pool_key).await?;
-    let on_node = pool.is_some_and(|p| p.metadata.uid == pool_ref.uid && p.spec.node == *node);
+    let on_node = pool.is_some_and(|p| {
+        p.metadata.uid == pool_ref.uid && node.holds(Some(&p.spec.node), p.status.node_uid)
+    });
     if volume.metadata.uid != uid || !on_node {
         return Err(denied());
     }
     let usable = get::<Node>(store, &keys::node(node).map_err(internal)?)
         .await?
-        .is_some_and(|n| crate::identity::in_service(n.status.phase));
+        .is_some_and(|n| n.metadata.uid == node.uid && crate::identity::in_service(n.status.phase));
     if !usable {
         return Err(Status::failed_precondition("node is not active"));
     }

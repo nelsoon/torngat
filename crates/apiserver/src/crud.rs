@@ -10,7 +10,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use torngat_api::meta::Cell;
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
-use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
+use torngat_store::{
+    Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction, Versioned,
+};
 use uuid::Uuid;
 
 use crate::handlers::{
@@ -210,6 +212,89 @@ impl Kind {
             })?;
         obj.metadata.etag = Some(etag(st.cluster, rev));
         Ok(Json(obj))
+    }
+
+    /// [`Kind::create`] for an object made on the node `node` (a storage pool, a host network;
+    /// #181, owner's decision Q182 a): its status is `status(id)`, `id` the node's unique id read
+    /// from its record, and it is written in one store transaction on the condition that the
+    /// node's record is still at the revision at which it was read fit (not being removed,
+    /// `require_node`) and the object absent. So a creation and the node's removal exclude each
+    /// other. When only the node's record changed (its reports write it), it is read again and
+    /// tried again while it is the same node and fit, at most [`CAS_RETRIES`] times; a node
+    /// removed, being removed or replaced by another of that name is refused.
+    pub(crate) async fn create_on_node<S, So>(
+        &self,
+        st: &AppState,
+        (scope, n, uid): (Scope, Name, Uuid),
+        input: Input<S>,
+        node: &Name,
+        status: impl Fn(Uuid) -> So,
+    ) -> Result<Json<Object<S, So>>, ApiError>
+    where
+        S: Serialize,
+        So: Serialize,
+    {
+        let key = self.key(&scope, &n)?;
+        let full_name = self.full_name(&scope, &n);
+        let nkey = crate::handlers::node_key(node)?;
+        let mut obj = Object {
+            metadata: ObjectMeta {
+                name: n,
+                scope,
+                uid,
+                cell: Some(Cell::default_cell()),
+                labels: input.labels,
+                generation: 1,
+                etag: None,
+                create_time: Some(now()),
+                update_time: Some(now()),
+                delete_time: None,
+            },
+            spec: input.spec,
+            status: status(Uuid::nil()),
+        };
+        obj.metadata.validate().map_err(invalid)?;
+        let mut first = None;
+        for _ in 0..CAS_RETRIES {
+            let (record, revision) = crate::handlers::require_node(st, node).await?;
+            let id = record.metadata.uid;
+            if *first.get_or_insert(id) != id {
+                return Err(ApiError::FailedPrecondition(format!(
+                    "node {node} was removed and joined again meanwhile: retry"
+                )));
+            }
+            obj.status = status(id);
+            let txn = Transaction::new(
+                vec![
+                    Condition::Revision {
+                        key: nkey.clone(),
+                        revision,
+                    },
+                    Condition::Absent { key: key.clone() },
+                ],
+                vec![Operation::Put {
+                    key: key.clone(),
+                    value: serde_json::to_vec(&obj)?,
+                }],
+            );
+            match st.store.transact(txn).await {
+                Ok(rev) => {
+                    obj.metadata.etag = Some(etag(st.cluster, rev));
+                    return Ok(Json(obj));
+                }
+                Err(StoreError::ConditionFailed { failed })
+                    if failed.iter().any(|f| f.position == 1) =>
+                {
+                    return Err(ApiError::AlreadyExists(full_name));
+                }
+                // The node's record changed: read again.
+                Err(StoreError::ConditionFailed { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(ApiError::Aborted(format!(
+            "node {node} kept changing: retry"
+        )))
     }
 
     /// `check` sees the object and its new spec. Without an etag, a change of the status by the

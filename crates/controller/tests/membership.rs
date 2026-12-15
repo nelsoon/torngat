@@ -285,7 +285,7 @@ impl Cluster {
             )
             .await
             .unwrap();
-        torngat_controller::create_first_node(leader, &cred.node, role)
+        torngat_controller::create_first_node(leader, &cred.node, uid_of(&cred.node), role)
             .await
             .unwrap();
         let k = torngat_controller::keys::node(&cred.node).unwrap();
@@ -311,6 +311,7 @@ impl Cluster {
             ek_sha256: None,
             renewal_token: None,
             ak_sha256: None,
+            node_uid: Some(uid_of(&cred.node)),
         };
         torngat_controller::identity::enroll(leader, &cred.node, &identity)
             .await
@@ -723,7 +724,7 @@ async fn a_learner_is_added_only_for_an_active_node_enrolled_with_its_records_ke
         spki_sha256: cred.spki.clone(),
     };
     // A node, not active (a record without a node record ends: `a_record_whose_node_is_gone_ends`).
-    torngat_controller::create_first_node(s, &cred.node, standby_role())
+    torngat_controller::create_first_node(s, &cred.node, uid_of(&cred.node), standby_role())
         .await
         .unwrap();
     assert_eq!(torngat_members::create(s, &new, at).await.unwrap(), 2);
@@ -749,6 +750,7 @@ async fn a_learner_is_added_only_for_an_active_node_enrolled_with_its_records_ke
         ek_sha256: None,
         renewal_token: None,
         ak_sha256: None,
+        node_uid: Some(uid_of(&cred.node)),
     };
     torngat_controller::identity::enroll(s, &cred.node, &identity("cd".repeat(32)))
         .await
@@ -1486,7 +1488,7 @@ async fn the_pass_writes_no_administrator() {
     ended(&s, 2).await;
     // m3: a record whose node never joined (no peer key pinned).
     let m3 = &c.creds[&3].node;
-    torngat_controller::create_first_node(&s, m3, standby_role())
+    torngat_controller::create_first_node(&s, m3, uid_of(m3), standby_role())
         .await
         .unwrap();
     let at = OffsetDateTime::now_utc();
@@ -1616,7 +1618,7 @@ async fn the_records_follow_the_roles_and_leave_controller_records_alone() {
     torngat_members::set_state(s, gone, &[MemberState::Adding], MemberState::Learner, at)
         .await
         .unwrap();
-    torngat_controller::create_first_node(s, &name("k2"), BTreeSet::new())
+    torngat_controller::create_first_node(s, &name("k2"), uid_of(&name("k2")), BTreeSet::new())
         .await
         .unwrap();
     let unwanted = torngat_members::create(s, &controller("k2", 8), at)
@@ -1626,7 +1628,7 @@ async fn the_records_follow_the_roles_and_leave_controller_records_alone() {
     // TPM key, boot lists set), whose records are all removed: an earlier standby's and a
     // controller's.
     let role = BTreeSet::from([torngat_api::node::Role::Controller]);
-    torngat_controller::create_first_node(s, &name("k3"), role)
+    torngat_controller::create_first_node(s, &name("k3"), uid_of(&name("k3")), role)
         .await
         .unwrap();
     let k = torngat_controller::keys::node(&name("k3")).unwrap();
@@ -1651,6 +1653,7 @@ async fn the_records_follow_the_roles_and_leave_controller_records_alone() {
         ek_sha256: None,
         renewal_token: None,
         ak_sha256: None,
+        node_uid: Some(uid_of(&name("k3"))),
     };
     torngat_controller::identity::enroll(s, &name("k3"), &identity)
         .await
@@ -2244,6 +2247,11 @@ async fn the_removal_pass_stops_at_the_records_when_every_removal_is_marked() {
 
 /// Node `m<id>` passes a controller's own checks on `s` (its key in its TPM, the boot lists set),
 /// so that only the member gate can refuse it.
+/// The unique id of node `node` in these tests: its identity's and its record's (#181).
+fn uid_of(node: &Name) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, node.as_str().as_bytes())
+}
+
 async fn passes_a_controller_s_checks(c: &Cluster, s: &Store, id: NodeId) {
     let now = OffsetDateTime::now_utc();
     let identity = NodeIdentity {
@@ -2254,6 +2262,7 @@ async fn passes_a_controller_s_checks(c: &Cluster, s: &Store, id: NodeId) {
         ek_sha256: None,
         renewal_token: None,
         ak_sha256: None,
+        node_uid: Some(uid_of(&c.creds[&id].node)),
     };
     s.put(
         Key::new("platform", ["nodeidentities", c.creds[&id].node.as_str()]).unwrap(),

@@ -1354,6 +1354,8 @@ DELETE /v1/platform/nodes/<name>
   if the machine leaves (its volumes are encrypted, their keys were only in the cluster). To join it again, remove
   the file `node.json` and the directory `identity/` from `/var/lib/torngat` and use a new token.
 - Restoring a backup made before the removal brings its identity back: remove it again.
+- A node joined again under the same name gets a new id (`metadata.uid`): it is a new node. Nothing of the removed
+  node passes to it; make its pools and host networks again ([Changes](changes.md#a-node-is-known-by-its-id-not-only-its-name-breaking)).
 - A lost node (dead, its pools and instances cannot be emptied) cannot be removed yet.
 
 ## Connection to the controller

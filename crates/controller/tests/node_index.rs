@@ -36,7 +36,7 @@ async fn instance(e: &common::Env, name: &str, uid: Uuid, node: Option<&str>) {
     let o = json!({
         "metadata": {"name": name, "scope": scope(), "uid": uid, "generation": 2},
         "spec": {"vcpus": 1, "memory_mib": 64},
-        "status": {"node": node, "phase": "scheduled"},
+        "status": {"node": node, "node_uid": node.map(common::node_uid), "phase": "scheduled"},
     });
     e.store
         .put(

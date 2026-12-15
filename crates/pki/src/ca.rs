@@ -62,8 +62,13 @@ impl std::fmt::Debug for Issued {
 }
 
 impl Issued {
-    /// The identity record to store for a node holding this certificate.
-    pub fn identity(&self, key_storage: KeyStorage) -> Result<NodeIdentity, PkiError> {
+    /// The identity record to store for a node holding this certificate, whose unique id is
+    /// `node_uid` (#181: made once by whoever enrolls the node, and given to its node record too).
+    pub fn identity(
+        &self,
+        key_storage: KeyStorage,
+        node_uid: uuid::Uuid,
+    ) -> Result<NodeIdentity, PkiError> {
         Ok(NodeIdentity {
             spki_sha256: spki_sha256(&self.cert_der)?,
             key_storage,
@@ -72,6 +77,7 @@ impl Issued {
             ek_sha256: None,
             renewal_token: None,
             ak_sha256: None,
+            node_uid: Some(node_uid),
         })
     }
 }
@@ -700,8 +706,11 @@ mod tests {
         let n = Name::new("n1").unwrap();
         let a = ca.issue_node(&n).unwrap();
         let b = ca.issue_node(&n).unwrap();
-        let ia = a.identity(KeyStorage::File).unwrap();
+        let uid = uuid::Uuid::now_v7();
+        let ia = a.identity(KeyStorage::File, uid).unwrap();
         assert_eq!(ia.spki_sha256, spki_sha256(&a.cert_der).unwrap());
         assert_ne!(ia.spki_sha256, spki_sha256(&b.cert_der).unwrap());
+        // #181: the identity the CA builds always carries the node's id it was given.
+        assert_eq!(ia.node_uid, Some(uid));
     }
 }

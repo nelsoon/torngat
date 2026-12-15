@@ -472,6 +472,14 @@ impl Held {
             roots: self.value(&torngat_controller::tpm_roots::key()?),
             level: self.value(&torngat_members::level::key()?),
             platform_key: self.platform_key.clone(),
+            identities: {
+                let prefix = keys::node_identities()?;
+                self.rows
+                    .iter()
+                    .filter(|(k, _)| k.has_prefix(&prefix))
+                    .map(|(_, v)| v.clone())
+                    .collect()
+            },
         })
     }
 
@@ -1204,6 +1212,8 @@ struct Stored {
     roots: Option<Vec<u8>>,
     level: Option<Vec<u8>>,
     platform_key: Option<Vec<u8>>,
+    /// The node identities' values (#181: each must have a node id).
+    identities: Vec<Vec<u8>>,
 }
 
 impl Stored {
@@ -1214,13 +1224,20 @@ impl Stored {
             roots: get(torngat_controller::tpm_roots::key()?).await?,
             level: get(torngat_members::level::key()?).await?,
             platform_key: get(keys::platform_key()?).await?,
+            identities: store
+                .read_prefixes(&[keys::node_identities()?])
+                .await?
+                .0
+                .into_iter()
+                .map(|(_, v)| v.value)
+                .collect(),
         })
     }
 }
 
 /// The node holds both keys of this cluster: the CA key of `pki/` is the CA of its
 /// `identity/ca.pem`, and its platform key is the one the store records. Its stored settings are
-/// ones this release reads.
+/// ones this release reads, and its node identities have a node id (#181).
 /// `own_ca`: the node's `identity/ca.pem`, which its node half sent; `data`: the controller's
 /// directory.
 fn check_keys(own_ca: &str, data: &Path, stored: &Stored) -> Res<()> {
@@ -1229,6 +1246,10 @@ fn check_keys(own_ca: &str, data: &Path, stored: &Stored) -> Res<()> {
             roots: stored.roots.as_deref(),
             level: stored.level.as_deref(),
         },
+        "this controller's store",
+    )?;
+    crate::check_node_uids(
+        stored.identities.iter().map(Vec::as_slice),
         "this controller's store",
     )?;
     let ca = Ca::load(&data.join("pki"))?;
