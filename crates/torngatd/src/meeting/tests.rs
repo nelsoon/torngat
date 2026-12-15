@@ -2278,7 +2278,7 @@ impl Member {
     }
 
     /// Whether its replica's watch has made a read behind a working leader since it started.
-    fn read_behind_leader(&self) -> bool {
+    fn has_read_behind_leader(&self) -> bool {
         self.watch().working.lock().unwrap().is_some()
     }
 
@@ -2665,16 +2665,25 @@ async fn no_known_controller_answering_is_one_it_cannot_catch_up() {
 /// reports nothing from an earlier round or from none: no "cannot catch up" line. Before: the
 /// report ran after every failed sample and read no round as no answer.
 ///
-/// The member knows the leader only once its watch has read behind it: until then, its last
-/// sample may be one from before it joined (no leader, no records: [`Last::Unasked`]), and a stall
-/// begun then keeps that sample's round as the last one until the stalled read ends (a flake on
-/// main's CI). So the stall waits for that read.
+/// Its watch starts with the member's process, before it joins: the samples of a slow join have
+/// no leader and no records ([`Last::Unasked`]), and one past `no_leader` logs a stuck line. So
+/// the member is started again once it holds the leader and its records, and the stall waits for
+/// its watch's first read behind the leader: before it, the last sample's round may still be one
+/// made without them, kept as the last one until the stalled read ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_behind_a_leader_it_knows_reports_no_stuck_line() {
-    let t = Three::form().await;
+    let mut t = Three::form().await;
     let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
-    let f = (1..=3).find(|i| *i != l).unwrap() as usize - 1;
-    within("a read behind the leader", || t.m[f].read_behind_leader()).await;
+    let id = (1..=3).find(|i| *i != l).unwrap();
+    let f = id as usize - 1;
+    t.m[f].stop().await;
+    t.start(id).await;
+    within("a read behind the leader", || {
+        t.m[f].has_read_behind_leader()
+    })
+    .await;
+    let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+    assert_ne!(l, id, "the member started again leads");
     let stall = Q.no_leader * 8;
     t.m[f]
         .store()
