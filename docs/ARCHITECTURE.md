@@ -47,7 +47,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
 | `torngat` | Command-line client |
 
 - Desired state and durable status go through Raft (3 or 5 voters; 1 on a single node). Liveness
-  and metrics are soft state kept in memory.
+  and metrics are soft state kept in memory; only a node's reachability, a change of it after
+  a minute, is written (see **Node states: reachability**).
 - Agents connect out to the controller that leads and keep one connection (with HTTP/2 keepalive:
   a ping every 5 s, 5 s for its answer), and a second one to the voter that serves their `Sync`
   stream while the setting below is `voters`. Each keeps the list of controllers the leader sends it
@@ -181,8 +182,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
 - **Node states: health per role** (#167 PR 6; owner's decisions Q255 b, Q266 a and the derived placement).
   `status.roles` lists each role a node holds or that is being removed from it, with `compute`'s placement (`set`,
   `effective`, `from`: `node`, `role` or `health`, and with `health` its `reason`) and each role's health: `state`
-  (`starting`, `ready`, `error`, `removing`, `unknown`; `off` only for PR 7's last report), a pinned lowercase
-  `reason`, `since`, counts and a `message` for people. It is a view: the API builds it at each read
+  (`starting`, `ready`, `error`, `removing`, `unknown`; `off` only in the last health of an offline
+  node's role), a pinned lowercase `reason`, `since`, counts and a `message` for people. It is a view: the API builds it at each read
   (`roles_view` in `api/src/node/health.rs`, called by `with_server_status`) from the node record and
   `status.role_removals`, never stores it and never takes it from input. `compute` is `removing` while its removal is
   not over (the controller's record, so whatever the node reports), else from the node's compute report: `active` is
@@ -195,6 +196,22 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   by name. `since` is the removal's time, or `status.compute_since` (`status.member_fault_since` for the member
   fault), which `Register` stamps when the report's state or error changes. `NodePhase` has `provisioning`, `joining`, `active` and
   `decommissioned`; only `active` is in service (`identity::in_service`).
+- **Node states: reachability** (#167 PR 7; owner's decision Q267 a). `status.reachability` (`state` `online` or
+  `offline`, `since`, and with `offline` `last_seen`) is server-set and display only. The leader's liveness table
+  (soft state, `LIVENESS_TIMEOUT` 10 s) still decides placement and image imports; reachability records only its
+  changes, slower: a pass on the leader (`reachability_once` in `crates/controller/src/reachability.rs`, every 5 s in
+  the scheduler's rounds) writes `offline` once the leader has heard no heartbeat of an `active` node for
+  `REACHABILITY_OFFLINE_AFTER` (60 s, at least three times the agent's longest backoff between ordinary attempts, so
+  a controller restart or a change of leader shows no node offline) and has itself led as long (`led_since` in
+  `run_scheduler`: one term; the minute restarts after any failed confirmation, as a heartbeat counts only once a
+  quorum confirmed the leader for it), with `last_seen` from that table; `online` at the pass after the next
+  heartbeat, or in the node's next `Register` write. Only a heartbeat heard in this lead counts for either. Two
+  writes per outage, none while nothing changes; each is a conditioned write of the node record, so it moves the
+  record's revision like `Register` (an etag read before is refused; RR-6's conditioned writes meet it as they meet
+  a `Register` write). The roles view alone reads it: while `offline`, a role with a health shows `unknown`
+  (`node_offline`) with its health under `last` and `last_seen` as `last_time`, except a role being removed, which
+  stays `removing` with the node's last report under `last`. `Node::health_of` and `Node::takes_instances` do not read
+  it, and a source check pins its readers (`reachability_decides_nothing`). `node list` shows it as `REACHABLE`.
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
   `World::roles_of`), takes them only from a complete comparison and keeps them whole
   (`<data>/roles.json`, `crates/agent/src/roles.rs`). Its guest paths (the QEMU runtime, the

@@ -1,7 +1,8 @@
 //! Torngat controller.
 //!
 //! - Serves the internal control protocol to node agents over mTLS.
-//! - Keeps node liveness as soft state in memory (never in Raft).
+//! - Keeps node liveness as soft state in memory (never in Raft); the leader records only a
+//!   change of a node's reachability, after a minute (`reachability`).
 //! - Schedules pending instances onto live compute nodes.
 //! - Applies agent reports to instance status and completes create operations.
 //! - Removes a deleted instance once its node reported it stopped (`deletes`).
@@ -29,6 +30,7 @@ pub mod member_certs;
 pub mod membership;
 mod node_index;
 mod ops;
+pub mod reachability;
 pub mod removals;
 mod scheduler;
 mod service;
@@ -53,7 +55,7 @@ pub use disks::disks_once;
 pub use images::images_once;
 pub use join::{JoinService, expire_join_tokens_once, serve_join};
 pub use ops::complete_operations_once;
-pub use scheduler::schedule_once;
+pub use scheduler::{ScheduleError, schedule_once};
 pub use service::{ControlService, create_first_node};
 pub use tls::CertSlot;
 pub use volume_keys::destroy_volume_keys_once;
@@ -61,24 +63,46 @@ pub use volume_keys::destroy_volume_keys_once;
 /// A node is considered alive if it sent a heartbeat within this window.
 pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A node is recorded `offline` (`status.reachability`, #167 PR 7, owner's decision Q267 a) once
+/// the leader has heard no heartbeat of it for this long, and has itself led for as long: shown to
+/// people and scripts, never decided from ([`LIVENESS_TIMEOUT`] decides). At least three times
+/// the agent's longest backoff between ordinary connection attempts (`Policy::AGENT.max`), so
+/// that a controller restart or a change of leader, after which every node comes back spread over
+/// that wait, shows no node offline. A round refused for the control protocol waits a minute
+/// more (`Policy::AGENT.refused`), outside that bound: nodes refused for a protocol mismatch show
+/// offline, which they are.
+pub const REACHABILITY_OFFLINE_AFTER: Duration = Duration::from_secs(60);
+
 /// In-memory liveness table. Rebuilt from heartbeats after a controller restart or failover.
 #[derive(Debug, Clone, Default)]
 pub struct Liveness(Arc<Mutex<HashMap<Name, Instant>>>);
 
 impl Liveness {
     pub fn touch(&self, n: &Name) {
+        self.touch_at(n, Instant::now());
+    }
+
+    /// Counts a heartbeat of `n` as heard at `at`. For tests (a heartbeat on a controlled clock):
+    /// the service counts with [`Liveness::touch`], now.
+    pub fn touch_at(&self, n: &Name, at: Instant) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(n.clone(), Instant::now());
+            .insert(n.clone(), at);
     }
 
     pub fn is_live(&self, n: &Name) -> bool {
+        self.last_heard(n)
+            .is_some_and(|t| t.elapsed() < LIVENESS_TIMEOUT)
+    }
+
+    /// When this controller last counted a heartbeat (or a registration) of `n`, if it did.
+    pub fn last_heard(&self, n: &Name) -> Option<Instant> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(n)
-            .is_some_and(|t| t.elapsed() < LIVENESS_TIMEOUT)
+            .copied()
     }
 }
 
@@ -213,33 +237,49 @@ impl Controller {
     /// committed from one whose term has passed), so a pass still running when leadership is lost
     /// writes nothing that lands.
     pub async fn run_scheduler(self, every: Duration) {
-        let mut last = Housekeeping::default();
-        // Whether the last confirmation failed for want of an answer: logged once until it
-        // succeeds again, not at every tick.
-        let mut unanswered = false;
+        let mut rounds = Rounds::default();
         loop {
-            match self.store.confirm_leader().await {
-                Ok(()) => {
-                    if std::mem::take(&mut unanswered) {
-                        tracing::info!("confirmed as the leader again: scheduler rounds resume");
-                    }
-                    self.round(&mut last).await;
-                }
-                // Another controller leads, or none does yet; or this one is stopping.
-                Err(StoreError::NotLeader { .. } | StoreError::Closed) => {}
-                Err(e) => {
-                    if !std::mem::replace(&mut unanswered, true) {
-                        tracing::warn!(error = %e,
-                            "not confirmed as the leader: no scheduler round until it is");
-                    }
-                }
-            }
+            self.scheduler_tick(&mut rounds, &Instant::now).await;
             tokio::time::sleep(every).await;
         }
     }
 
+    /// One tick of [`Controller::run_scheduler`]: the confirmation, then a round if it succeeded.
+    /// `clock` is this process's clock (a test's: a controlled one), for the lead and the
+    /// reachability pass.
+    async fn scheduler_tick(&self, rounds: &mut Rounds, clock: &(dyn Fn() -> Instant + Sync)) {
+        use openraft::async_runtime::WatchReceiver as _;
+        let confirmed = self.store.confirm_leader().await;
+        // The term after the confirmation: one that moved during it is a new lead.
+        let term = self.store.raft().metrics().borrow_watched().current_term;
+        rounds.led = led_since(rounds.led, confirmed.as_ref().map(|()| term), clock());
+        match confirmed {
+            Ok(()) => {
+                if std::mem::take(&mut rounds.unanswered) {
+                    tracing::info!("confirmed as the leader again: scheduler rounds resume");
+                }
+                // The lead as of this round's start (its confirmation), for the whole round.
+                let since = rounds.led.map_or_else(clock, |(_, since)| since);
+                self.round(&mut rounds.last, since, clock).await;
+            }
+            // Another controller leads, or none does yet; or this one is stopping.
+            Err(StoreError::NotLeader { .. } | StoreError::Closed) => {}
+            Err(e) => {
+                if !std::mem::replace(&mut rounds.unanswered, true) {
+                    tracing::warn!(error = %e,
+                        "not confirmed as the leader: no scheduler round until it is");
+                }
+            }
+        }
+    }
+
     /// One round of [`Controller::run_scheduler`], started by the confirmed leader.
-    async fn round(&self, last: &mut Housekeeping) {
+    async fn round(
+        &self,
+        last: &mut Housekeeping,
+        led_since: Instant,
+        clock: &(dyn Fn() -> Instant + Sync),
+    ) {
         let leads = || self.store.believes_leader();
         // First, so that this round's disks and interface passes release what it held.
         if let Err(e) = finish_deletes_once(self).await {
@@ -307,6 +347,20 @@ impl Controller {
         if let Err(e) = complete_operations_once(self).await {
             tracing::warn!(error = %e, "operation pass failed");
         }
+        if !leads() {
+            return;
+        }
+        let at = clock();
+        if last
+            .reachability
+            .is_none_or(|t| at.saturating_duration_since(t) >= reachability::EVERY)
+        {
+            let now = (at, time::OffsetDateTime::now_utc());
+            last.reachability = Some(at);
+            if let Err(e) = reachability::reachability_once(self, led_since, now).await {
+                tracing::warn!(error = %e, "reachability pass failed");
+            }
+        }
         if !leads()
             || last
                 .housekeeping
@@ -354,17 +408,136 @@ impl Controller {
     }
 }
 
+/// Since when this controller leads, after a confirmation `confirmed` (the term after it, or why
+/// it failed) at `now`, from `prev`, what it was before: the same term keeps its start, another
+/// one starts now, and the minute restarts after any failed confirmation (the reachability pass
+/// calls no node offline before [`REACHABILITY_OFFLINE_AFTER`] of a lead). A heartbeat counts
+/// only once a quorum confirmed this leader for it (the index's sync, or the store's linearizable
+/// reads), so while confirmations fail heartbeats may have been refused, not heard.
+fn led_since(
+    prev: Option<(u64, Instant)>,
+    confirmed: Result<u64, &StoreError>,
+    now: Instant,
+) -> Option<(u64, Instant)> {
+    match confirmed {
+        Ok(term) => Some(match prev {
+            Some((t, since)) if t == term => (t, since),
+            _ => (term, now),
+        }),
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod led_tests {
+    use super::*;
+
+    /// #167 PR 7, round 1 (M1): the same term keeps the start of the lead, a new term restarts
+    /// it, and every failed confirmation forgets it: a leader that lost its quorum and got it back
+    /// in the same term may have refused heartbeats meanwhile, so it starts its minute again.
+    #[test]
+    fn a_lead_is_counted_from_its_last_unbroken_confirmation() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(90);
+        let prev = Some((4, t0));
+        assert_eq!(led_since(prev, Ok(4), later), Some((4, t0)));
+        assert_eq!(led_since(prev, Ok(5), later), Some((5, later)));
+        assert_eq!(led_since(None, Ok(4), later), Some((4, later)));
+        let not_leader = StoreError::NotLeader { leader: Some(2) };
+        assert_eq!(led_since(prev, Err(&not_leader), later), None);
+        assert_eq!(led_since(prev, Err(&StoreError::Closed), later), None);
+        assert_eq!(led_since(prev, Err(&StoreError::Unavailable), later), None);
+        // The quorum back in the same term: the minute starts again.
+        let back = led_since(None, Ok(4), later + Duration::from_secs(1));
+        assert_eq!(back, Some((4, later + Duration::from_secs(1))));
+    }
+
+    /// #167 PR 7, round 2: the scheduler's ticks, on a controlled clock, keep the lead as
+    /// [`led_since`] says. A leader that has led 70 s with a node silent since its 50th second has
+    /// one confirmation refused, then confirmed again in the same term: the node is not called
+    /// `offline` before a full minute after that, even when it has been silent for more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_confirmation_restarts_the_minute_of_the_scheduler() {
+        use openraft::async_runtime::WatchReceiver as _;
+        use torngat_api::node::Node;
+        use torngat_api::node::ReachabilityState::{Offline, Online};
+        let (_dir, s) = crate::node_index::tests::store().await;
+        let ctl = Controller::new(
+            s.clone(),
+            Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let n1 = Name::new("n1").unwrap();
+        let key = keys::node(&n1).unwrap();
+        let node = serde_json::json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
+            "spec": {"roles": []},
+            "status": {"phase": "active",
+                       "reachability": {"state": "online", "since": "2026-12-14T10:00:00Z"}}});
+        let value = serde_json::to_vec(&node).unwrap();
+        s.put(key.clone(), value, torngat_store::Precondition::Absent)
+            .await
+            .unwrap();
+        let reachability = || async {
+            let v = s.get(&key).await.unwrap().unwrap();
+            let node: Node = serde_json::from_slice(&v.value).unwrap();
+            node.status.reachability.unwrap()
+        };
+        let t0 = Instant::now();
+        let clock = Mutex::new(t0);
+        let now = || *clock.lock().unwrap_or_else(PoisonError::into_inner);
+        let term = || s.raft().metrics().borrow_watched().current_term;
+        let first = term();
+        let mut rounds = Rounds::default();
+        // Its last heartbeat, 50 s into the lead.
+        ctl.live.touch_at(&n1, t0 + Duration::from_secs(50));
+        // A tick at each second given, its confirmation refused or not, and the state after it:
+        // led 70 s; refused at 80 s; back at 90 s: silent 61 s at 111 s but led only 21 s, and
+        // led 60 s at 150 s. The ticks are at least the pass's 5 s apart.
+        for (at, refused, state) in [
+            (0, false, Online),
+            (70, false, Online),
+            (80, true, Online),
+            (90, false, Online),
+            (111, false, Online),
+            (145, false, Online),
+            (150, false, Offline),
+        ] {
+            *clock.lock().unwrap_or_else(PoisonError::into_inner) = t0 + Duration::from_secs(at);
+            s.refuse_confirmations(refused);
+            ctl.scheduler_tick(&mut rounds, &now).await;
+            assert_eq!(reachability().await.state, state, "{at} s");
+        }
+        assert_eq!(term(), first, "the same term");
+        // Its last heartbeat was before this lead: not shown.
+        assert_eq!(reachability().await.last_seen, None);
+        s.shutdown().await.unwrap();
+    }
+}
+
 /// How often the scheduler's housekeeping passes run (token expiry, destroyed volume keys,
 /// controller members that hold the keys, the cluster level).
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(60);
 /// How often the scheduler warns of nodes whose certificate renewal has not succeeded.
 const CERTIFICATES_EVERY: Duration = Duration::from_secs(24 * 3600);
 
+/// What [`Controller::run_scheduler`] keeps from one tick to the next.
+#[derive(Debug, Default)]
+struct Rounds {
+    last: Housekeeping,
+    /// Whether the last confirmation failed for want of an answer: logged once until it succeeds
+    /// again, not at every tick.
+    unanswered: bool,
+    /// Since when this controller leads, by its term: the reachability pass calls no node offline
+    /// before it has led for `REACHABILITY_OFFLINE_AFTER` (its table starts empty).
+    led: Option<(u64, Instant)>,
+}
+
 /// When the scheduler's periodic passes last ran.
 #[derive(Debug, Default)]
 struct Housekeeping {
     housekeeping: Option<Instant>,
     certificates: Option<Instant>,
+    reachability: Option<Instant>,
 }
 
 /// TLS for the control endpoint.

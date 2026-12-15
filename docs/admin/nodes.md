@@ -368,7 +368,7 @@ of `node`, `role` or `health` closed it; with `health`, a `reason`) and a `healt
 | `ready` | the node runs it; `instances` is how many the node keeps | |
 | `error` | the node says it cannot do the role's work | `no_acceleration` ([below](#a-node-without-hardware-acceleration)); a word a later release adds is shown as it comes; `member_error` for a member role whose membership cannot be told; `cannot_catch_up` for a member role whose copy of the store cannot catch up by itself ([A controller that was away too long](#a-controller-that-was-away-too-long)) |
 | `removing` | the role is being taken away; `removal` and `holders` say where its removal is | `waiting`, `force_waits`, `forced`; `node_still_holds` (the role is gone and the node still keeps its compute side) |
-| `unknown` | it cannot be told | `later_state` (the node reports a state of a later release), `removal_unreadable` (the record of its removal cannot be read) |
+| `unknown` | it cannot be told | `node_offline` (the node is offline, [below](#a-node-that-is-offline)), `later_state` (the node reports a state of a later release), `removal_unreadable` (the record of its removal cannot be read) |
 
 `since` is when the role entered its health (for `removing`, its removal's time), and `message` is a sentence for you:
 scripts should read `state` and `reason`, whose words do not change; the message may. Placement reasons are the health
@@ -376,6 +376,34 @@ state that closed the role (`starting`, `removing`, `error`, `unknown`); `needs_
 role and never shown in this release. The `controller` and `standby-controller` roles show their membership of the
 store (`starting` while it is added or learns, `ready` once it is ready or votes); `storage` and `gateway` are listed by
 name only, as they do nothing yet.
+
+### A node that is offline
+
+`torngat node list` shows in `REACHABLE` whether the controller that leads hears the node: `online`, or `offline` once
+it has heard nothing from it for a minute (a node sends a heartbeat every 2 seconds). `-` is a node that has not
+connected since this release. `torngat node get <node>` shows it in `status.reachability`: `state`, `since` (when it
+changed), and with `offline`, `last_seen` (when the leader last heard the node; absent if that controller never did).
+
+- A minute is three times the longest a node waits between its ordinary attempts to connect (20 seconds, see
+  [Connection to the controller](#connection-to-the-controller)): a controller that restarts, or another controller
+  that takes over the lead, shows no node offline. A controller that has just taken over the lead calls no node
+  offline before it has led for a minute, and the minute restarts after any failed confirmation of its lead (such as
+  a majority lost for a moment); a node that was offline stays so until it is heard.
+- A node whose controller refuses its version of the control protocol waits a minute more before each new attempt:
+  while the versions do not match, it shows offline, which it is.
+- The node is `online` again at its next connection, or within seconds of its next heartbeat.
+- Only an `active` node's reachability is kept up to date. A node being deleted (`decommissioned`) keeps the last one
+  shown until its record is deleted: a node that is leaving is not reported offline.
+- While a node is offline, each of its roles shows `unknown` with the reason `node_offline`, its health as last known
+  under `last` and the time the leader last heard the node as `last_time`, for example `compute: ineligible (unknown);
+  unknown: the node is offline; it was ready`. A role being taken away stays `removing`, with the node's last report
+  under `last` (`off` when it keeps nothing of the role).
+- It is shown only: nothing is decided from it. New instances stopped going to the node 10 seconds after its last
+  heartbeat already, and they go to it again as soon as it is heard. Instances on it are not moved or stopped.
+- It is the leader's view: a node that the leader cannot reach (a network cut between them) and that still runs its
+  instances shows offline.
+- Writing it changes the node's etag, as a node's connection does: an update made with the etag read before is refused
+  with `409`; read the node again.
 
 ### Why a node gets no instance yet
 
@@ -388,9 +416,10 @@ In this order:
      it within seconds once connected. A node of an earlier release reports nothing and never takes new work: update it.
    - `error`: see the reason ([below](#a-node-without-hardware-acceleration)).
    - `removing`: give the role back (`torngat node set-roles`), or let the removal end.
-   - `unknown`: the node runs a later release, or the record of its removal cannot be read (see the controller's log).
+   - `unknown`: the node is offline ([above](#a-node-that-is-offline)), runs a later release, or the record of its
+     removal cannot be read (see the controller's log).
 3. The node is not `active` (it joined and has not connected yet), or the controller has not heard from it for 10
-   seconds.
+   seconds (after a minute it shows `offline`).
 
 Nothing of this is written: the role becomes `eligible` by itself once it is `ready`.
 
@@ -709,7 +738,9 @@ controller program can move that time to its next report). A node still joining 
 has added its member, the role stays `starting` and the log says nothing of this, however long the join takes.
 This is the node's own word and nothing acts on it; it clears once
 the member catches up, or within about half a minute once its controller program stops reporting. A node that cannot
-reach any controller cannot report it: there, its log and `torngat member list` are what you have. Its log says which
+reach any controller cannot report it: it shows `offline` and its role `unknown` (`node_offline`), with its last
+health under `last` ([A node that is offline](#a-node-that-is-offline)); its log and `torngat member list` are what
+you have. Its log says which
 case it is in, once a minute, with how many controllers it knows (`known`), asked (`asked`) and answered
 (`answered`); the role's health is the same for the three error cases below. Meanwhile `torngat member list`, on the leader, shows it
 far `BEHIND`, with a `LAST CONTACT` that keeps growing. Before acting on one of the error lines, first check that

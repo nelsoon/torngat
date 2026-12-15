@@ -1235,6 +1235,53 @@ pub struct NodeStatus {
     /// with the node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles: Vec<RoleStatus>,
+    /// Whether the leader hears the node (#167 PR 7, owner's decision Q267 a). Server-set: written
+    /// by the leader's pass when it changes and `online` by `Register`, carried over otherwise,
+    /// never taken from the agent. Display only: no decision reads it. Absent: the node has not
+    /// registered since this release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachability: Option<Reachability>,
+}
+
+/// `status.reachability` (#167 PR 7): whether the leader hears the node, as it last changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reachability {
+    pub state: ReachabilityState,
+    /// When the state was written, on the clock of the controller that wrote it.
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: time::OffsetDateTime,
+    /// With `offline`: when the leader that wrote it last heard the node. Absent while `online`,
+    /// and when that leader never heard it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub last_seen: Option<time::OffsetDateTime>,
+}
+
+/// `status.reachability.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReachabilityState {
+    /// The leader hears the node's heartbeats.
+    Online,
+    /// The leader has heard no heartbeat of the node for 60 s, and has led for at least as long.
+    Offline,
+    /// A state of a later release: a node record that carries one still reads.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ReachabilityState {
+    /// Its name, as it is sent and shown.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Offline => "offline",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// What a node reports of its compute side (`status.compute`, #240 RR-5). Fields this release does
@@ -4284,6 +4331,43 @@ mod tests {
         }
         let old: Previous = serde_json::from_str(text)?;
         assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
+        Ok(())
+    }
+
+    /// #167 PR 7: `status.reachability` as the leader writes it, `last_seen` only with `offline`;
+    /// a state of a later release reads as `unknown` and the record still decodes. Only ever
+    /// added to.
+    #[test]
+    fn the_reachability_known_answer() -> Result<(), Box<dyn std::error::Error>> {
+        let at = time::OffsetDateTime::from_unix_timestamp;
+        let offline = r#"{"state":"offline","since":"2026-12-14T10:01:00Z","last_seen":"2026-12-14T10:00:00Z"}"#;
+        let r: Reachability = serde_json::from_str(offline)?;
+        assert_eq!(
+            r,
+            Reachability {
+                state: ReachabilityState::Offline,
+                since: at(1_797_242_460)?,
+                last_seen: Some(at(1_797_242_400)?),
+            }
+        );
+        assert_eq!(serde_json::to_string(&r)?, offline);
+        let online = r#"{"state":"online","since":"2026-12-14T10:01:00Z"}"#;
+        let r: Reachability = serde_json::from_str(online)?;
+        assert_eq!((r.state, r.last_seen), (ReachabilityState::Online, None));
+        assert_eq!(serde_json::to_string(&r)?, online);
+        let later: NodeStatus = serde_json::from_str(
+            r#"{"reachability":{"state":"flapping","since":"2026-12-14T10:01:00Z"}}"#,
+        )?;
+        let state = later.reachability.map(|r| r.state);
+        assert_eq!(state, Some(ReachabilityState::Unknown));
+        let names = [
+            ReachabilityState::Online,
+            ReachabilityState::Offline,
+            ReachabilityState::Unknown,
+        ]
+        .map(ReachabilityState::name);
+        assert_eq!(names, ["online", "offline", "unknown"]);
+        assert!(!serde_json::to_string(&NodeStatus::default())?.contains("reachability"));
         Ok(())
     }
 
