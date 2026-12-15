@@ -2391,6 +2391,8 @@ async fn with_one_of_its_two_known_voters_down_it_waits_and_then_catches_up() {
     within("logged", || t.m[0].stuck_lines() >= 1).await;
     // Q273 b: c2 names c4, alone of the three c1 knows.
     assert_eq!(t.m[0].stuck_kind(), Some(crate::meeting::Stuck::Named));
+    // #141 PR 2: and its node's status says so.
+    assert_eq!(t.m[0].watch().fault(), Some("cannot_catch_up"));
     assert!(
         t.m[0]
             .last_stuck_line()
@@ -2402,6 +2404,7 @@ async fn with_one_of_its_two_known_voters_down_it_waits_and_then_catches_up() {
     t.start(3).await;
     applied(t.m[0].store(), last).await;
     within("the condition ends", || !t.m[0].stuck()).await;
+    assert_eq!(t.m[0].watch().fault(), None);
     t.stop().await;
 }
 
@@ -2461,6 +2464,8 @@ async fn a_cluster_with_no_leader_is_not_one_this_member_cannot_catch_up() {
     let end = Instant::now() + Q.no_leader * 4;
     while Instant::now() < end {
         assert!(!t.m[3].stuck());
+        // #141 PR 2: nor does its node's status.
+        assert_eq!(t.m[3].watch().fault(), None);
         assert_eq!(t.m[3].wired().introduced(), None);
         tokio::time::sleep(Q.sample).await;
     }

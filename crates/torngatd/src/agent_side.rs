@@ -493,8 +493,15 @@ impl Local {
             .map(|(r, _)| r.clone())
     }
 
+    /// What the program's last fresh report says is wrong with its copy of the store
+    /// (`status.member_fault`, #141): none without a fresh report.
+    fn member_fault(&self) -> Option<String> {
+        self.last_report().and_then(|r| r.member_fault)
+    }
+
     /// Forgets a report older than [`REPORT_STALE`] (the program stopped or hangs): its services,
-    /// keys and guard no longer count, and the node's status no longer says it runs them.
+    /// keys, guard and member fault no longer count, and the node's status no longer says it runs
+    /// them.
     fn expire(&self) {
         let mut report = self
             .report
@@ -507,6 +514,7 @@ impl Local {
             *report = None;
             torngat_agent::inventory::set_runs_controller(false);
             torngat_agent::inventory::set_controller_keys(None);
+            torngat_agent::inventory::set_member_fault(None);
         }
     }
 
@@ -661,6 +669,9 @@ impl torngat_local::server::Handler for Local {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((r, tokio::time::Instant::now()));
+        // Its replica's word (#141): relayed as it is (checked as a token when the frame was
+        // read), sent at once when it changes.
+        torngat_agent::inventory::set_member_fault(self.member_fault());
         Ok(())
     }
 }
@@ -1290,6 +1301,30 @@ mod tests {
         assert!(member::Allows::allows(&guard, 2, false).is_err(), "stale");
         local.expire();
         assert!(local.report.lock().unwrap().is_none());
+    }
+
+    /// #141 PR 2: the member fault the node's status carries is the controller program's word,
+    /// from its fresh report only: a report with it sets it, one without clears it, and once the
+    /// report is past its time there is none.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_of_the_program_sets_and_clears_the_member_fault() {
+        let data = tempfile::tempdir().unwrap();
+        let (local, _) = local(data.path());
+        assert_eq!(local.member_fault(), None, "no report");
+        let report = |r: Report| {
+            *local.report.lock().unwrap() = Some((r, tokio::time::Instant::now()));
+        };
+        let stuck = || Report {
+            member_fault: Some("cannot_catch_up".into()),
+            ..Report::default()
+        };
+        report(stuck());
+        assert_eq!(local.member_fault().as_deref(), Some("cannot_catch_up"));
+        report(Report::default());
+        assert_eq!(local.member_fault(), None, "cleared by a report without it");
+        report(stuck());
+        tokio::time::advance(REPORT_STALE).await;
+        assert_eq!(local.member_fault(), None, "stale");
     }
 
     /// D1 (owner, #144): the switch to the controller's role reads `keys_held` of a fresh report

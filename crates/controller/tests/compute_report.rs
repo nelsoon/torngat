@@ -1,6 +1,7 @@
 //! A node's compute report (`status.compute`, #240 RR-5) over `Register`: one that fails its
 //! checks is dropped (none stored), not the registration (owner's decision Q262 a); the rest of
-//! the status is stored.
+//! the status is stored. Also the member fault (`status.member_fault`, #141), a token stored as
+//! sent.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -268,6 +269,58 @@ async fn the_compute_report_s_time_is_stamped_by_the_controller_when_it_changes(
             "{compute}: {now:?} after {last:?}"
         );
         last = now;
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// #141 PR 2: `status.member_fault` is the node's word, stored as sent once it passes its check
+/// (a token that does not refuses the registration, as `controller_refusal` does), and
+/// `status.member_fault_since` is server-set: `Register` stamps it when the fault changes (its
+/// absence included) and carries it over otherwise; a report cannot carry it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_member_fault_is_stored_and_its_time_stamped_by_the_controller() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let status = || async { stored(&e, "n1").await.status };
+    let sent = |version: &str, fault: Option<&str>| {
+        json!({"agent_version": version, "member_fault": fault,
+               "member_fault_since": "2000-01-01T00:00:00Z"})
+    };
+    register(&cfg, sent("2026.1.0", None)).await.unwrap();
+    assert_eq!(status().await.member_fault_since, None, "never changed");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    register(&cfg, sent("2026.1.0", Some("cannot_catch_up")))
+        .await
+        .unwrap();
+    let s = status().await;
+    assert_eq!(s.member_fault.as_deref(), Some("cannot_catch_up"));
+    let first = s.member_fault_since;
+    assert!(first.is_some_and(|t| t.year() > 2000), "{first:?}");
+    // The same fault, another version: carried over.
+    register(&cfg, sent("2026.1.1", Some("cannot_catch_up")))
+        .await
+        .unwrap();
+    assert_eq!(status().await.member_fault_since, first);
+    // A token that is not one: the registration is refused, nothing changes.
+    let refused = register(&cfg, sent("2026.1.0", Some("Not a token"))).await;
+    assert_eq!(
+        refused.map_err(|s| s.code()),
+        Err(tonic::Code::InvalidArgument)
+    );
+    assert_eq!(status().await.member_fault_since, first);
+    // A later release's token, then none: each a change.
+    let mut last = first;
+    for fault in [Some("a_later_fault"), None] {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        register(&cfg, sent("2026.1.0", fault)).await.unwrap();
+        let s = status().await;
+        assert_eq!(s.member_fault.as_deref(), fault);
+        assert!(
+            s.member_fault_since.is_some() && s.member_fault_since > last,
+            "{fault:?}: {:?} after {last:?}",
+            s.member_fault_since
+        );
+        last = s.member_fault_since;
     }
     e.store.shutdown().await.unwrap();
 }

@@ -110,7 +110,9 @@ torngat node force-remove n2 standby-controller [--confirm n2] [--drop-report-ti
 `node get` (or `node show`) prints the node's record as JSON. Its `status.controller_refusal`, when there, says why
 the node's controller program refuses to start (`recovery_cut_short`: a `torngatd recover-store` cut short): what the
 node reports, a hint to check on the node ([A recovery cut short](backup.md#a-recovery-cut-short)). Its
-`status.membership` says whether the node holds a membership of the store (`held`), has cleared one that ended
+`status.member_fault`, when there, says what the node reports is wrong with its copy of the store (`cannot_catch_up`:
+[A controller that was away too long](nodes.md#a-controller-that-was-away-too-long)); its role's health shows it too.
+Its `status.membership` says whether the node holds a membership of the store (`held`), has cleared one that ended
 (`cleared`), or not yet (`clearing`, with a reason): see
 [Clear a standby's copy](nodes.md#clear-a-standbys-copy).
 `node list` shows each node's roles (`ROLES`, `-` for none). `node set-roles` replaces a node's roles: a node that joined

@@ -156,6 +156,8 @@ struct Report {
     #[serde(default)]
     controller_refusal: Option<String>,
     #[serde(default)]
+    member_fault: Option<String>,
+    #[serde(default)]
     membership: Option<torngat_api::node::MembershipReport>,
     #[serde(default)]
     compute: Option<torngat_api::node::ComputeReport>,
@@ -191,6 +193,11 @@ impl Report {
             runs_controller: self.runs_controller,
             // Untrusted too, validated with the rest: shown, acted on by nothing.
             controller_refusal: self.controller_refusal,
+            // Untrusted too, validated with the rest (#141): shown in the member role's health,
+            // acted on by nothing.
+            member_fault: self.member_fault,
+            // Server-set: stamped by `register` when the member fault changes.
+            member_fault_since: None,
             // Server-set, never from the agent: when this report was received (#240, Q116 b), on
             // the leader's clock (only a leader writes). The member gate believes a report that
             // holds nothing only if it was stored after an administrator ended a removal's wait;
@@ -695,9 +702,16 @@ impl Control for ControlService {
             } else {
                 Some(now)
             };
+            // Server-set (#141): when the member fault last changed, its absence included.
+            let member_fault_since = if reported.member_fault == node.status.member_fault {
+                node.status.member_fault_since
+            } else {
+                Some(now)
+            };
             let status = NodeStatus {
                 phase,
                 compute_since,
+                member_fault_since,
                 ..reported.clone()
             };
             // Nothing new: nothing is written (nor its update time moved). The same report keeps

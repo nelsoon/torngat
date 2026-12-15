@@ -530,8 +530,8 @@ impl LeaveGuard {
 }
 
 /// Sends `reports` to the agent whenever they change, and every [`REPORT_AGAIN`], with whether
-/// the leave guard allows its member's end now; for ever. A failure is logged once until a report
-/// goes through.
+/// the leave guard allows its member's end now and what its replica says is wrong with its copy
+/// (`member_fault`, #141); for ever. A failure is logged once until a report goes through.
 pub(crate) async fn report(agent: Arc<Agent>, reports: Reports, leave: LeaveGuard) {
     let mut last: Option<(Report, tokio::time::Instant)> = None;
     let mut failing = false;
@@ -539,6 +539,7 @@ pub(crate) async fn report(agent: Arc<Agent>, reports: Reports, leave: LeaveGuar
     loop {
         let mut r = reports.now();
         r.leave_allowed = leave.allowed(&mut recorded);
+        r.member_fault = leave.guard.fault().map(str::to_owned);
         let due = last
             .as_ref()
             .is_none_or(|(l, at)| *l != r || at.elapsed() >= REPORT_AGAIN);

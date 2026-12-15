@@ -366,7 +366,7 @@ of `node`, `role` or `health` closed it; with `health`, a `reason`) and a `healt
 |---|---|---|
 | `starting` | the role is given and the node does not run it yet | `not_reported` (the node has said nothing of it: just given, a report that was refused, or after a restore), `not_started` (the node has not taken the role yet) |
 | `ready` | the node runs it; `instances` is how many the node keeps | |
-| `error` | the node says it cannot do the role's work | `no_acceleration` ([below](#a-node-without-hardware-acceleration)); a word a later release adds is shown as it comes; `member_error` for a member role whose membership cannot be told |
+| `error` | the node says it cannot do the role's work | `no_acceleration` ([below](#a-node-without-hardware-acceleration)); a word a later release adds is shown as it comes; `member_error` for a member role whose membership cannot be told; `cannot_catch_up` for a member role whose copy of the store cannot catch up by itself ([A controller that was away too long](#a-controller-that-was-away-too-long)) |
 | `removing` | the role is being taken away; `removal` and `holders` say where its removal is | `waiting`, `force_waits`, `forced`; `node_still_holds` (the role is gone and the node still keeps its compute side) |
 | `unknown` | it cannot be told | `later_state` (the node reports a state of a later release), `removal_unreadable` (the record of its removal cannot be read) |
 
@@ -702,8 +702,13 @@ up, still controllers, and to name the same leader. In a cluster of three contro
 it was away is enough to stop it: of the three it knows, only one is left to answer, and one of three is not more than
 half. This is on purpose: a single controller never decides alone which leader a returning member takes.
 
-After a minute without a leader, its log says which case it is in, once a minute, with how many controllers it
-knows (`known`), asked (`asked`) and answered (`answered`). Meanwhile `torngat member list`, on the leader, shows it
+After a minute without a leader, its node shows it: the `controller` (or `standby-controller`) role's health is
+`error`, reason `cannot_catch_up` (`torngat node get <node>`, in `status.roles`; the node's own report is in
+`status.member_fault`), since the minute it began. This is the node's own word and nothing acts on it; it clears once
+the member catches up, or within about half a minute once its controller program stops reporting. A node that cannot
+reach any controller cannot report it: there, its log and `torngat member list` are what you have. Its log says which
+case it is in, once a minute, with how many controllers it knows (`known`), asked (`asked`) and answered
+(`answered`); the role's health is the same for the three error cases below. Meanwhile `torngat member list`, on the leader, shows it
 far `BEHIND`, with a `LAST CONTACT` that keeps growing. Before acting on one of the error lines, first check that
 more than half of the controllers are up and have a leader (`torngat member list` answers); during a loss of
 majority do nothing to this member.

@@ -290,6 +290,11 @@ pub struct Report {
     /// meeting rule): the agent writes the node's leave before it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<u64>,
+    /// What is wrong with its copy of the store, as its replica says (#141): a lowercase token,
+    /// [`torngat_api::node::MEMBER_FAULT_CANNOT_CATCH_UP`] now. The agent relays it in the node's
+    /// status (`status.member_fault`) while the report is fresh. Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_fault: Option<String>,
 }
 
 /// An empty body, `{}`.
@@ -445,6 +450,15 @@ impl Report {
         }
     }
 
+    /// The member fault, if any, is a token as the node's status takes it.
+    fn check_member_fault(&self) -> Result<(), MessageError> {
+        self.member_fault
+            .as_deref()
+            .is_none_or(torngat_api::node::reason_text)
+            .then_some(())
+            .ok_or(MessageError::Invalid("member fault of the wrong form"))
+    }
+
     /// Every member id it names is not 0.
     fn check_ids(&self) -> Result<(), MessageError> {
         [self.voters_known, self.leave_allowed, self.left]
@@ -518,6 +532,7 @@ impl Request {
                 let r: Report = serde_json::from_slice(b)?;
                 r.check_controller_keys()?;
                 r.check_ids()?;
+                r.check_member_fault()?;
                 Self::Report(r)
             }
             k => return Err(MessageError::Kind(k)),

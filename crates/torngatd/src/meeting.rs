@@ -515,6 +515,14 @@ impl Watch {
         rounds.last.report()
     }
 
+    /// What this replica reports in its node's status (`status.member_fault`, #141 PR 2): that it
+    /// cannot catch up by itself whenever [`Watch::report`] says so, whatever the cause
+    /// ([`Stuck`]); nothing otherwise, nor when the controllers it reaches have no leader.
+    pub(crate) fn fault(&self) -> Option<&'static str> {
+        matches!(self.report(), Some(Report::Stuck(_)))
+            .then_some(torngat_api::node::MEMBER_FAULT_CANNOT_CATCH_UP)
+    }
+
     /// Logs, at most once per [`Timing::slow_round`], what [`Watch::report`] says: at error that
     /// this replica cannot catch up by itself, with why ([`Stuck`]) and the voters it knows, asked
     /// and that answered; at warn that the controllers it reaches have no leader.
@@ -765,6 +773,15 @@ impl Guard {
                 None => "is not running,".to_owned(),
             }
         )))
+    }
+
+    /// What its replica reports in the node's status ([`Watch::fault`]); nothing without one.
+    pub(crate) fn fault(&self) -> Option<&'static str> {
+        self.replica
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|w| w.fault())
     }
 
     /// How long before an instruction that failed with `e` is tried again: a leave the guard held

@@ -197,14 +197,43 @@ pub fn controller_refusal() -> Option<&'static str> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// What is wrong with the node's copy of the store, as its member's replica says
+/// (`status.member_fault`, #141): set by the daemon from the controller program's fresh report,
+/// `None` without one.
+static MEMBER_FAULT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Sets the member fault reported from now on, sent at once (the status loop is woken) when it
+/// changed.
+pub fn set_member_fault(fault: Option<String>) {
+    let changed = {
+        let mut f = MEMBER_FAULT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = *f != fault;
+        *f = fault;
+        changed
+    };
+    if changed {
+        CHANGED.notify_one();
+    }
+}
+
+/// The member fault, as reported now.
+pub fn member_fault() -> Option<String> {
+    MEMBER_FAULT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// What the node reports of its membership of the store (`status.membership`): set by the daemon
 /// from `node.json` and its wipes of the controller's directory; `None` until it is set (and on a
 /// process that sets none).
 static MEMBERSHIP: std::sync::Mutex<Option<torngat_api::node::MembershipReport>> =
     std::sync::Mutex::new(None);
 
-/// Told when a field of the status that is sent at once changed ([`set_membership`]): the status
-/// loop wakes then, not at its next look.
+/// Told when a field of the status that is sent at once changed ([`set_membership`],
+/// [`set_member_fault`]): the status loop wakes then, not at its next look.
 static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Sets the membership reported from now on, sent at once (the status loop is woken); whether it
@@ -282,6 +311,9 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         controller_keys: controller_keys(),
         runs_controller: runs_controller(),
         controller_refusal: controller_refusal().map(str::to_owned),
+        member_fault: member_fault(),
+        // Server-set: when the controller stored a change of the member fault.
+        member_fault_since: None,
         membership: membership(),
         // Server-set: when the controller stored the report.
         membership_time: None,

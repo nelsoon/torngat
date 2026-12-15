@@ -73,11 +73,14 @@ pub const HEALTH_LATER_STATE: &str = "later_state";
 pub const HEALTH_MEMBER_ERROR: &str = "member_error";
 /// `health.reason`: the removal record of `compute` cannot be read.
 pub const HEALTH_REMOVAL_UNREADABLE: &str = "removal_unreadable";
+/// `health.reason`: the node's copy of the store cannot catch up by itself
+/// (`status.member_fault`, [`super::MEMBER_FAULT_CANNOT_CATCH_UP`]; #141).
+pub const HEALTH_CANNOT_CATCH_UP: &str = super::MEMBER_FAULT_CANNOT_CATCH_UP;
 
-/// Every health reason this release sets, the token of the node's `error` apart (one a later
-/// release adds is shown as it comes), and `node_offline`, which nothing sets before reachability
-/// (#167 PR 7). Only ever added to.
-pub const HEALTH_REASONS: [&str; 11] = [
+/// Every health reason this release sets, the node's tokens apart (one a later release adds to
+/// its compute `error` or its `member_fault` is shown as it comes), and `node_offline`, which
+/// nothing sets before reachability (#167 PR 7). Only ever added to.
+pub const HEALTH_REASONS: [&str; 12] = [
     HEALTH_WAITING,
     HEALTH_FORCE_WAITS,
     HEALTH_FORCED,
@@ -89,6 +92,7 @@ pub const HEALTH_REASONS: [&str; 11] = [
     HEALTH_LATER_STATE,
     HEALTH_MEMBER_ERROR,
     HEALTH_REMOVAL_UNREADABLE,
+    HEALTH_CANNOT_CATCH_UP,
 ];
 
 /// `placement.reason`, reserved (owner's decision Q264): a role that needs configuration before it
@@ -136,12 +140,13 @@ pub struct RolePlacement {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleHealth {
     pub state: HealthState,
-    /// A lowercase token ([`HEALTH_REASONS`], or the node's own `error` token); absent when the
-    /// state says it all.
+    /// A lowercase token ([`HEALTH_REASONS`], or the node's own `error` or `member_fault` token);
+    /// absent when the state says it all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// For `removing`, when the removal entered its state; otherwise when the node's report last
-    /// changed (`status.compute_since`) or the member record entered its state. Absent: not known.
+    /// changed (`status.compute_since`, `status.member_fault_since`) or the member record entered
+    /// its state. Absent: not known.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -315,8 +320,8 @@ impl Node {
         Some(health.since(since))
     }
 
-    /// A member role (`controller`, `standby-controller`), from fields the API already shows:
-    /// display only, no decision reads it.
+    /// A member role (`controller`, `standby-controller`), from fields the API already shows, the
+    /// node's `member_fault` among them: display only, no decision reads it.
     fn member_health(&self, role: Role, removal: Option<&RoleRemoval>) -> Option<RoleHealth> {
         use HealthState as H;
         if let Some(r) = removal {
@@ -338,6 +343,19 @@ impl Node {
                 Some(HEALTH_MEMBER_ERROR),
                 "error: its membership of the store cannot be told".into(),
             ));
+        }
+        // The node's word (#141): shown, nothing decides from it.
+        if let Some(f) = self.status.member_fault.as_deref() {
+            let message = if f == HEALTH_CANNOT_CATCH_UP {
+                "error: this controller's copy of the store cannot catch up by itself; see the \
+                 admin guide, 'A controller that was away too long'"
+                    .into()
+            } else {
+                format!("error: the node reports {f}")
+            };
+            return Some(
+                RoleHealth::new(H::Error, Some(f), message).since(self.status.member_fault_since),
+            );
         }
         let member = self
             .status

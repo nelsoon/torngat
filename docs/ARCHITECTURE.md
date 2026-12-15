@@ -191,7 +191,7 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   is `starting`, kept while not held is `removing` (`node_still_holds`), a later release's state is `unknown`. Only
   `ready` takes work: the scheduler reads the same function on the stored record, which holds no removal list (a role
   being removed is not held). The member roles show `removing`, their member record's state or `error` (display
-  only); `storage` and `gateway` are listed by name. `since` is the removal's time, or `status.compute_since`, which
+  only; `cannot_catch_up` when the node reports `status.member_fault`, #141); `storage` and `gateway` are listed by name. `since` is the removal's time, or `status.compute_since`, which
   `Register` stamps when the report's state or error changes. `NodePhase` has `provisioning`, `joining`, `active` and
   `decommissioned`; only `active` is in service (`identity::in_service`).
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
@@ -781,7 +781,10 @@ of the model from day one.
   catch up by itself, logged at error (the second line says to check the network first),
   and the operator takes its role away and gives it back (docs/admin/nodes.md, "A controller that was away too
   long"); every answer `NONE`, whatever their number, and the cluster has no leader, logged at warn, with no
-  repair.
+  repair. While it cannot catch up, the controller program reports `member_fault: cannot_catch_up` to the agent
+  (`Guard::fault`, at its next report), which relays it from a fresh report only in `status.member_fault`;
+  `Register` stamps `status.member_fault_since` when it changes, and the member role's health shows `error`,
+  `cannot_catch_up` (#141 PR 2, Q261). The node's word: shown, acted on by nothing.
 - Removal of a voter: one rule (`torngat_members::voter_removal`), checked by the API when the role is taken
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a
