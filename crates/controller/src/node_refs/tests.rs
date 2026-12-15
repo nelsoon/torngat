@@ -489,6 +489,12 @@ const BY_NAME: &[(&str, &str, &str)] = &[
         "a join token is bound to the name that joins: no id exists before the join",
     ),
     (
+        "crates/apiserver/src/join_tokens.rs",
+        ".is_ok_and(|r| r.node.as_ref() == Some(n));",
+        "the tokens bound to a removed node's name are deleted with it: a token holds no id, and \
+         none is made while the name has a record or an identity (Q185 a)",
+    ),
+    (
         "crates/controller/src/service.rs",
         "if !r.node.is_empty() && r.node != me.as_str() {",
         "a request's own node field against its authenticated caller, whose id is checked",

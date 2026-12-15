@@ -1933,7 +1933,12 @@ async fn a_controller_member_asks_for_the_keys_on_its_peer_connection() {
             }))
         }
     };
-    let asked = ctl.links.answer_proofs(&node, || async {}, quoting);
+    // Its link, by its id (#181).
+    let caller = torngat_controller::identity::Caller {
+        uid: uid_of(&node),
+        name: node.clone(),
+    };
+    let asked = ctl.links.answer_proofs(&caller, || async {}, quoting);
     let own = torngat_controller::controller_keys::own_ids(&ctl).unwrap();
     let later = Desk::default();
     let _open = later.open(ctl);

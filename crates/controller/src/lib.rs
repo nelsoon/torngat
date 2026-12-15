@@ -50,6 +50,7 @@ use std::time::{Duration, Instant};
 use torngat_api::Name;
 use torngat_keys::PlatformKey;
 use torngat_store::{Store, StoreError};
+use uuid::Uuid;
 
 pub use deletes::finish_deletes_once;
 pub use disks::disks_once;
@@ -74,35 +75,41 @@ pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
 /// offline, which they are.
 pub const REACHABILITY_OFFLINE_AFTER: Duration = Duration::from_secs(60);
 
-/// In-memory liveness table. Rebuilt from heartbeats after a controller restart or failover.
+/// In-memory liveness table, by node id (#181): a node removed and joined again under its name is
+/// a new node, heard only once it sends its own heartbeat. Rebuilt from heartbeats after a
+/// controller restart or failover.
 #[derive(Debug, Clone, Default)]
-pub struct Liveness(Arc<Mutex<HashMap<Name, Instant>>>);
+pub struct Liveness(Arc<Mutex<HashMap<Uuid, Instant>>>);
 
 impl Liveness {
-    pub fn touch(&self, n: &Name) {
-        self.touch_at(n, Instant::now());
+    /// Counts a heartbeat (or a registration) of the authenticated node `n`, now: by the id of
+    /// the identity that admitted it.
+    pub fn touch(&self, n: &identity::Caller) {
+        self.touch_at(n.uid, Instant::now());
     }
 
-    /// Counts a heartbeat of `n` as heard at `at`. For tests (a heartbeat on a controlled clock):
-    /// the service counts with [`Liveness::touch`], now.
-    pub fn touch_at(&self, n: &Name, at: Instant) {
+    /// Counts a heartbeat of the node of id `node` as heard at `at`. For tests (a heartbeat on a
+    /// controlled clock): the service counts with [`Liveness::touch`], now.
+    pub fn touch_at(&self, node: Uuid, at: Instant) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(n.clone(), at);
+            .insert(node, at);
     }
 
-    pub fn is_live(&self, n: &Name) -> bool {
-        self.last_heard(n)
+    /// Whether the node of id `node` was heard within [`LIVENESS_TIMEOUT`].
+    pub fn is_live(&self, node: Uuid) -> bool {
+        self.last_heard(node)
             .is_some_and(|t| t.elapsed() < LIVENESS_TIMEOUT)
     }
 
-    /// When this controller last counted a heartbeat (or a registration) of `n`, if it did.
-    pub fn last_heard(&self, n: &Name) -> Option<Instant> {
+    /// When this controller last counted a heartbeat (or a registration) of the node of id
+    /// `node`, if it did.
+    pub fn last_heard(&self, node: Uuid) -> Option<Instant> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(n)
+            .get(&node)
             .copied()
     }
 }
@@ -470,7 +477,8 @@ mod led_tests {
         );
         let n1 = Name::new("n1").unwrap();
         let key = keys::node(&n1).unwrap();
-        let node = serde_json::json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
+        let uid = Uuid::now_v7();
+        let node = serde_json::json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": uid},
             "spec": {"roles": []},
             "status": {"phase": "active",
                        "reachability": {"state": "online", "since": "2026-12-14T10:00:00Z"}}});
@@ -490,7 +498,7 @@ mod led_tests {
         let first = term();
         let mut rounds = Rounds::default();
         // Its last heartbeat, 50 s into the lead.
-        ctl.live.touch_at(&n1, t0 + Duration::from_secs(50));
+        ctl.live.touch_at(uid, t0 + Duration::from_secs(50));
         // A tick at each second given, its confirmation refused or not, and the state after it:
         // led 70 s; refused at 80 s; back at 90 s: silent 61 s at 111 s but led only 21 s, and
         // led 60 s at 150 s. The ticks are at least the pass's 5 s apart.

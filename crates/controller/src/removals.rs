@@ -1042,8 +1042,14 @@ mod tests {
         );
         node(&s, "n1", &[], report("held", Some(1), None)).await;
         node(&s, "n2", &["compute"], report("active", None, None)).await;
-        ctl.live.touch(&n("n1"));
-        ctl.live.touch(&n("n2"));
+        ctl.live.touch_at(
+            uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, "n1".as_bytes()),
+            std::time::Instant::now(),
+        );
+        ctl.live.touch_at(
+            uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, "n2".as_bytes()),
+            std::time::Instant::now(),
+        );
         // A volume ready on a pool of n1, attached to `app`.
         let pool_uid = uuid::Uuid::now_v7();
         let pool = json!({

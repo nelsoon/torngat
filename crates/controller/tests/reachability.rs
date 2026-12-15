@@ -70,7 +70,7 @@ async fn a_node_is_offline_after_sixty_seconds_without_a_heartbeat() {
     assert_eq!(state(&e, "n1").await, Some(ReachabilityState::Online));
     // Led since `led`; its last heartbeat 100 s later.
     let led = Instant::now();
-    e.ctl.live.touch_at(&n("n1"), led + S(100));
+    e.ctl.live.touch_at(e.uid("n1").await, led + S(100));
     let wall = OffsetDateTime::now_utc();
     assert_eq!(pass_of(&e.ctl, led, led + S(159), wall).await, 0);
     assert_eq!(state(&e, "n1").await, Some(ReachabilityState::Online));
@@ -97,7 +97,10 @@ async fn a_node_is_offline_after_sixty_seconds_without_a_heartbeat() {
     // The wall clock of the write, less the 60 s since the heartbeat.
     assert_eq!(r.last_seen, Some(wall - time::Duration::seconds(60)));
     // Its next heartbeat (the handler counts it so), then the next pass: `online`.
-    e.ctl.live.touch(&n("n1"));
+    e.ctl.live.touch(&torngat_controller::identity::Caller {
+        name: n("n1"),
+        uid: e.uid("n1").await,
+    });
     assert_eq!(pass(&e, led, Instant::now()).await, 1);
     let r = stored(&e, "n1").await.1.status.reachability.unwrap();
     assert_eq!((r.state, r.last_seen), (ReachabilityState::Online, None));
@@ -136,7 +139,7 @@ async fn a_new_leader_calls_no_node_offline_before_it_led_sixty_seconds() {
     for at in [S(1), S(59), S(120)] {
         assert_eq!(pass_of(&ctl, led, led + at, wall).await, 0);
     }
-    ctl.live.touch_at(&n("n2"), led + S(130));
+    ctl.live.touch_at(e.uid("n2").await, led + S(130));
     assert_eq!(pass_of(&ctl, led, led + S(131), wall).await, 1);
     assert_eq!(state(&e, "n1").await, Some(ReachabilityState::Offline));
     assert_eq!(state(&e, "n2").await, Some(ReachabilityState::Online));

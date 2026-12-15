@@ -92,6 +92,7 @@ use torngat_proto::API_VERSION;
 use torngat_proto::protocol::{NOT_OF_FORM, Speaks, agree, refusal};
 use torngat_proto::sync::{KNOWN_KINDS, MAX_HISTORY_BYTES, MAX_ID_BYTES, MAX_OBJECTS_PER_KIND};
 use torngat_proto::v1::{Held, SyncDown, SyncUp};
+use uuid::Uuid;
 
 use crate::identity;
 use crate::node_index::{
@@ -175,7 +176,8 @@ struct Bucket {
     not_before: Option<Instant>,
 }
 
-/// How often each authenticated node may open a stream: a full comparison each.
+/// How often each authenticated node may open a stream: a full comparison each. Kept by the node's
+/// id (#181): a new node of an old name starts with a full allowance and no hold-back.
 #[derive(Debug)]
 pub struct SyncLimit {
     burst: u32,
@@ -183,7 +185,7 @@ pub struct SyncLimit {
     penalty: Duration,
     /// Most nodes remembered.
     max_nodes: usize,
-    nodes: Mutex<HashMap<Name, Bucket>>,
+    nodes: Mutex<HashMap<Uuid, Bucket>>,
 }
 
 impl Default for SyncLimit {
@@ -228,20 +230,20 @@ impl SyncLimit {
     }
 
     /// Takes one opening of `node`, or says how long to wait.
-    pub fn admit(&self, node: &Name) -> Result<(), Duration> {
+    pub fn admit(&self, node: Uuid) -> Result<(), Duration> {
         self.admit_at(node, Instant::now())
     }
 
-    fn admit_at(&self, node: &Name, now: Instant) -> Result<(), Duration> {
+    fn admit_at(&self, node: Uuid, now: Instant) -> Result<(), Duration> {
         let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
-        if nodes.len() >= self.max_nodes && !nodes.contains_key(node) {
+        if nodes.len() >= self.max_nodes && !nodes.contains_key(&node) {
             nodes.retain(|_, b| {
                 let mut b = *b;
                 self.refill(&mut b, now);
                 b.tokens < self.burst || b.not_before.is_some_and(|t| t > now)
             });
         }
-        let b = nodes.entry(node.clone()).or_insert(Bucket {
+        let b = nodes.entry(node).or_insert(Bucket {
             tokens: self.burst,
             at: now,
             not_before: None,
@@ -261,14 +263,14 @@ impl SyncLimit {
     }
 
     /// The node's inventory was refused: it is held back for the penalty.
-    pub fn penalize(&self, node: &Name) {
+    pub fn penalize(&self, node: Uuid) {
         self.penalize_at(node, Instant::now());
     }
 
-    fn penalize_at(&self, node: &Name, now: Instant) {
+    fn penalize_at(&self, node: Uuid, now: Instant) {
         let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
         nodes
-            .entry(node.clone())
+            .entry(node)
             .or_insert(Bucket {
                 tokens: self.burst,
                 at: now,
@@ -295,8 +297,8 @@ pub(crate) struct SyncCtx {
     pub limit: Arc<SyncLimit>,
     /// Inventories held at once ([`MAX_INVENTORIES`]).
     pub inventories: Arc<Semaphore>,
-    /// The nodes that hold an inventory now: one each.
-    pub reading: Arc<Mutex<HashSet<Name>>>,
+    /// The nodes that hold an inventory now, by id (#181): one each.
+    pub reading: Arc<Mutex<HashSet<Uuid>>>,
     /// Comparisons planned at once ([`MAX_PLANS`]).
     pub plans: Arc<Semaphore>,
     /// MiB of answers not sent yet ([`ANSWER_BUDGET_MIB`]).
@@ -480,20 +482,20 @@ impl Drop for Close<'_> {
 
 /// A node's place among the nodes that hold an inventory; given back when dropped.
 struct Reading {
-    reading: Arc<Mutex<HashSet<Name>>>,
-    node: Name,
+    reading: Arc<Mutex<HashSet<Uuid>>>,
+    node: Uuid,
 }
 
 impl Reading {
     /// `None` if `node` holds one already.
-    fn take(reading: &Arc<Mutex<HashSet<Name>>>, node: &Name) -> Option<Self> {
+    fn take(reading: &Arc<Mutex<HashSet<Uuid>>>, node: Uuid) -> Option<Self> {
         let fresh = reading
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(node.clone());
+            .insert(node);
         fresh.then(|| Self {
             reading: reading.clone(),
-            node: node.clone(),
+            node,
         })
     }
 }
@@ -568,7 +570,7 @@ pub(crate) async fn run<S>(
     };
     // One inventory per node at a time: a second stream is refused while the first holds one
     // (it cannot end the first, nor its node's hold-back).
-    let Some(_reading) = Reading::take(&cx.reading, &me) else {
+    let Some(_reading) = Reading::take(&cx.reading, me.uid) else {
         tracing::debug!(node = %me, "a node opens a stream while another reads its inventory");
         return out
             .finish(retry_after(
@@ -587,7 +589,7 @@ pub(crate) async fn run<S>(
     let turn = Instant::now();
     // A refused inventory holds the node back, and ends the stream with why.
     let refuse = async |status: Status| {
-        cx.limit.penalize(&me);
+        cx.limit.penalize(me.uid);
         Counters::add(&counters.refused, 1);
         tracing::warn!(node = %me, code = ?status.code(), reason = status.message(),
             "a node's inventory is refused");

@@ -344,7 +344,8 @@ pub async fn clear(ctl: &Controller, caller: &Caller) -> Result<Cleared, NotGive
     }
     eligible(ctl, node).await?;
     boot_lists(ctl).await?;
-    if ctl.links.stream_of(node) != Some(stream) {
+    // The stream of the node this identity admits, by its id (#181).
+    if after.node_uid.and_then(|u| ctl.links.stream_of(u)) != Some(stream) {
         return Err(Refusal::ConnectionChanged.into());
     }
     confirm(ctl).await?;
@@ -718,6 +719,14 @@ mod tests {
         uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"c2")
     }
 
+    /// `c2` as the control service sees it.
+    fn c2_caller() -> crate::identity::Caller {
+        crate::identity::Caller {
+            name: c2(),
+            uid: c2_uid(),
+        }
+    }
+
     /// Rewrites `c2`'s node record with `change`.
     async fn edit_node(store: &Store, change: impl FnOnce(&mut torngat_api::node::Node)) {
         let k = keys::node(&c2()).unwrap();
@@ -793,7 +802,7 @@ mod tests {
         F: Fn() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send,
     {
-        ctl.links.answer_proofs(&c2(), before, answer)
+        ctl.links.answer_proofs(&c2_caller(), before, answer)
     }
 
     /// `c2` answering with a passing proof, nothing changed meanwhile.
@@ -1199,7 +1208,7 @@ mod tests {
             Refusal::Proof(BootReason::NotAnswered.describe().into()),
         );
         // Not connected: its link closed.
-        drop(f.ctl.links.open(&c2()));
+        drop(f.ctl.links.open(&c2_caller()));
         refused(
             pull(&f.ctl).await,
             Refusal::Proof(BootReason::NotConnected.describe().into()),
@@ -1262,7 +1271,7 @@ mod tests {
         let asked = serve(
             &f.ctl,
             move || {
-                keep.lock().unwrap().push(links.open(&c2()));
+                keep.lock().unwrap().push(links.open(&c2_caller()));
                 async {}
             },
             quoting(f.ak.clone()),

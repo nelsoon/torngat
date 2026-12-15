@@ -213,7 +213,7 @@ async fn a_node_that_announces_no_number_is_served_as_the_previous_release() {
             protocol_oldest: 0
         }
     );
-    assert!(e.ctl.live.is_live(&n("n1")));
+    assert!(e.ctl.live.is_live(e.uid("n1").await));
     let (r, _) = record(&e, "n1").await;
     assert_eq!(r["status"]["agent_version"], "2026.1.0");
     assert!(r["status"].get("control_protocol").is_none(), "{r}");
@@ -237,7 +237,7 @@ async fn a_node_one_number_apart_is_served_in_the_lower_number() {
     let answer = c.register(register(1, 0)).await.unwrap().into_inner();
     assert_eq!((answer.protocol, answer.protocol_oldest), (2, 1));
     assert_eq!(control_protocol(&e, "c4a").await, Some(1));
-    assert!(e.ctl.live.is_live(&n("c4a")));
+    assert!(e.ctl.live.is_live(e.uid("c4a").await));
     let start = compare(&mut c, &mut torngat_agent::Synced::new(), speaks(1, 0))
         .await
         .unwrap();
@@ -321,7 +321,7 @@ async fn a_refused_node_is_not_stored_and_not_live() {
     assert_eq!(s.code(), tonic::Code::FailedPrecondition);
     assert_eq!(record(&e, "n1").await, before, "nothing written");
     assert!(before.0["status"].get("agent_version").is_none());
-    assert!(!e.ctl.live.is_live(&n("n1")));
+    assert!(!e.ctl.live.is_live(e.uid("n1").await));
     e.store.shutdown().await.unwrap();
 }
 
@@ -418,7 +418,7 @@ async fn refused_tries_are_logged_once_and_write_nothing() {
     }
     assert_eq!(record(&e, "c9a").await, before, "nothing written");
     assert_eq!(control_protocol(&e, "c9b").await, Some(3));
-    assert!(e.ctl.live.is_live(&n("c9b")) && !e.ctl.live.is_live(&n("c9a")));
+    assert!(e.ctl.live.is_live(e.uid("c9b").await) && !e.ctl.live.is_live(e.uid("c9a").await));
     let said = events("control protocol refused", "c9a");
     assert_eq!(said.len(), 1, "{said:?}");
     let mut names: Vec<_> = said[0].fields.iter().map(|(k, _)| k.as_str()).collect();
@@ -526,7 +526,7 @@ async fn numbers_not_of_their_form_are_refused_as_malformed() {
         assert!(s.metadata().get(PROTOCOL).is_none());
     }
     assert_eq!(record(&e, "n1").await, before, "nothing written");
-    assert!(!e.ctl.live.is_live(&n("n1")));
+    assert!(!e.ctl.live.is_live(e.uid("n1").await));
     let s = compare(&mut c, &mut torngat_agent::Synced::new(), speaks(1, 2))
         .await
         .unwrap_err();

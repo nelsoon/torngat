@@ -5,11 +5,12 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::IntoResponse;
+use torngat_api::Name;
 use torngat_api::join::{CreateJoinTokenRequest, JoinTokenInfo};
 use torngat_pki::{JoinToken, JoinTokenRecord};
-use torngat_store::{Key, Precondition, Prefix, StoreError};
+use torngat_store::{Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction};
 
-use crate::handlers::{ListQuery, ListResponse, body, query};
+use crate::handlers::{ListQuery, ListResponse, body, identity_key, node_key, query};
 use crate::{ApiError, AppState};
 
 fn key(id: &str) -> Result<Key, ApiError> {
@@ -33,6 +34,81 @@ fn not_found(id: &str) -> ApiError {
     ApiError::NotFound(format!("platform/joinTokens/{id}"))
 }
 
+fn prefix() -> Result<Prefix, ApiError> {
+    Prefix::new("platform", ["jointokens"]).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+/// Tokens read at once by [`delete_bound_to`].
+const DELETE_PAGE: usize = 100;
+
+/// Deletes every join token bound to node `n`'s name, each at the revision it was read (#181,
+/// owner's decision Q185 a): called by the node's removal, before its record and identity go, so
+/// that no token outlives its node to admit another node of the name. A token with no name is
+/// bound to no node and is left. One that does not decode is left too: the join refuses it. One
+/// gone meanwhile (redeemed, revoked, expired) is gone already; one that changed fails the call.
+/// Returns how many it deleted.
+pub(crate) async fn delete_bound_to(st: &AppState, n: &Name) -> Result<usize, ApiError> {
+    let prefix = prefix()?;
+    let mut after = None;
+    let mut deleted = 0;
+    loop {
+        let rows = st.store.list(&prefix, after.as_ref(), DELETE_PAGE).await?;
+        let full = rows.len() == DELETE_PAGE;
+        after = rows.last().map(|(k, _)| k.clone());
+        for (k, v) in rows {
+            let bound = serde_json::from_slice::<JoinTokenRecord>(&v.value)
+                .is_ok_and(|r| r.node.as_ref() == Some(n));
+            if !bound {
+                continue;
+            }
+            match st.store.delete(k, Precondition::Revision(v.revision)).await {
+                Ok(_) => deleted += 1,
+                Err(StoreError::PreconditionFailed { current: None }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !full {
+            return Ok(deleted);
+        }
+    }
+}
+
+/// The positions of [`bound`]'s conditions on the name's node record and identity.
+const NODE_CONDITION: usize = 0;
+const IDENTITY_CONDITION: usize = 1;
+
+/// Stores a token bound to node `n` (#181, owner's decision Q185 a), in one write on the condition
+/// that the name has neither a node record nor an identity: a token never admits another node
+/// than one made after it, and the removal of a node deletes the tokens bound to its name
+/// (`handlers::remove_node`). A registration of the name is neither, and does not refuse it.
+async fn bound(st: &AppState, n: &Name, tkey: Key, value: Vec<u8>) -> Result<(), ApiError> {
+    let txn = Transaction::new(
+        vec![
+            Condition::Absent { key: node_key(n)? },
+            Condition::Absent {
+                key: identity_key(n)?,
+            },
+            Condition::Absent { key: tkey.clone() },
+        ],
+        vec![Operation::Put { key: tkey, value }],
+    );
+    match st.store.transact(txn).await {
+        Ok(_) => Ok(()),
+        Err(StoreError::ConditionFailed { failed })
+            if failed
+                .iter()
+                .any(|f| matches!(f.position, NODE_CONDITION | IDENTITY_CONDITION)) =>
+        {
+            Err(ApiError::FailedPrecondition(format!(
+                "the node {n} exists: a token for its name is made once it is removed \
+                 (`DELETE /v1/platform/nodes/{n}`)"
+            )))
+        }
+        // Else the token's own key, of a random id, was taken.
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub async fn create_join_token(
     State(st): State<AppState>,
     b: Result<Json<CreateJoinTokenRequest>, JsonRejection>,
@@ -42,13 +118,15 @@ pub async fn create_join_token(
     let token = JoinToken::generate().map_err(|e| ApiError::Internal(e.to_string()))?;
     let mut rec = token.record(req.node.clone(), req.ttl(), req.description.clone());
     rec.ek_sha256 = req.ek_sha256.clone();
-    st.store
-        .put(
-            key(token.id())?,
-            serde_json::to_vec(&rec)?,
-            Precondition::Absent,
-        )
-        .await?;
+    let tkey = key(token.id())?;
+    let value = serde_json::to_vec(&rec)?;
+    match &req.node {
+        // Bound to no node: nothing to check.
+        None => {
+            st.store.put(tkey, value, Precondition::Absent).await?;
+        }
+        Some(n) => bound(&st, n, tkey, value).await?,
+    }
     tracing::info!(id = %rec.id, node = ?rec.node, ek = ?rec.ek_sha256, "join token created");
     let text = token.encode(&st.ca_hash);
     // The secret appears in this response only: never cache it.
@@ -69,9 +147,7 @@ pub async fn list_join_tokens(
         Some(_) => return Err(ApiError::InvalidArgument("invalid page_token".into())),
         None => None,
     };
-    let prefix =
-        Prefix::new("platform", ["jointokens"]).map_err(|e| ApiError::Internal(e.to_string()))?;
-    let rows = st.store.list(&prefix, after.as_ref(), size).await?;
+    let rows = st.store.list(&prefix()?, after.as_ref(), size).await?;
     let full = rows.len() == size;
     let next_page_token = full
         .then(|| {

@@ -110,7 +110,8 @@ async fn one_session(
     ));
     let node = n(name);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while e.links.stream_of(&node).is_none() {
+    let uid = e.uid(name).await;
+    while e.links.stream_of(uid).is_none() {
         assert!(tokio::time::Instant::now() < deadline, "never connected");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

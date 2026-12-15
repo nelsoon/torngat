@@ -1366,6 +1366,120 @@ async fn join_tokens_show_the_secret_once() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A join token bound to `node` (or to none), written straight into the store as a token made
+/// before the node joined, whatever is there now: its id.
+async fn stored_token(store: &Store, node: Option<&str>) -> String {
+    let t = torngat_pki::JoinToken::generate().unwrap();
+    let rec = t.record(
+        node.map(|n| torngat_api::Name::new(n).unwrap()),
+        time::Duration::hours(1),
+        String::new(),
+    );
+    store
+        .put(
+            torngat_store::Key::new("platform", ["jointokens", t.id()]).unwrap(),
+            serde_json::to_vec(&rec).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    t.id().to_owned()
+}
+
+/// The ids of the stored join tokens, as the API lists them, sorted.
+async fn token_ids(e: &Env) -> Vec<String> {
+    let (s, l) = call(
+        &e.app,
+        "GET",
+        "/v1/platform/joinTokens?page_size=1000",
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{l}");
+    let mut ids: Vec<String> = l["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// #181 (owner's decision Q185 a): a join token bound to a name is not made while that name has
+/// a node record or an identity, and nothing is stored; once the node is removed, it is. A token
+/// bound to no name, or to a name only registered in advance, is made as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_is_not_made_for_a_name_in_use() {
+    let e = env().await;
+    const T: &str = "/v1/platform/joinTokens";
+    add_node(&e.store, "n1").await;
+    // An identity without a record (enrolled by an earlier release): in use too.
+    e.store
+        .put(
+            torngat_store::Key::new("platform", ["nodeidentities", "n3"]).unwrap(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    for node in ["n1", "n3"] {
+        let (s, v) = call(&e.app, "POST", T, Some(json!({"node": node})), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{node}: {v}");
+        assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{node}: {v}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(&format!("the node {node} exists")), "{msg}");
+        assert!(v.get("token").is_none(), "{v}");
+    }
+    assert!(token_ids(&e).await.is_empty(), "nothing stored");
+    // No name, a free name, a name registered in advance: made.
+    let (s, v) = register(&e, "n4", json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for body in [json!({}), json!({"node": "n2"}), json!({"node": "n4"})] {
+        let (s, v) = call(&e.app, "POST", T, Some(body.clone()), true).await;
+        assert_eq!(s, StatusCode::OK, "{body}: {v}");
+    }
+    // Once the node is removed, its name takes a token.
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(&e.app, "POST", T, Some(json!({"node": "n1"})), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["node"], "n1");
+    assert_eq!(token_ids(&e).await.len(), 4);
+    e.store.shutdown().await.unwrap();
+}
+
+/// #181 (owner's decision Q185 a): removing a node deletes every join token bound to its name,
+/// more than one page of them included; a token bound to another name, or to none, is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_s_removal_deletes_the_tokens_bound_to_its_name() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    e.store
+        .put(
+            torngat_store::Key::new("platform", ["nodeidentities", "n1"]).unwrap(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    // Made before the node joined (none can be made while it is there).
+    for _ in 0..105 {
+        stored_token(&e.store, Some("n1")).await;
+    }
+    let mut kept = vec![
+        stored_token(&e.store, Some("n2")).await,
+        stored_token(&e.store, None).await,
+    ];
+    kept.sort();
+    assert_eq!(token_ids(&e).await.len(), 107);
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(token_ids(&e).await, kept);
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tpm_policy_can_be_read_and_changed() {
     let e = env().await;

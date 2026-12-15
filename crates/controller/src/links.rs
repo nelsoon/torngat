@@ -9,12 +9,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
-use torngat_api::Name;
 use torngat_proto::v1::{
     BootQuote, ConsoleOutputRequest, NodeAnswer, NodeRequest, OpenConsoleRequest, ProveBootRequest,
     console_refused::Reason, node_answer, node_request,
 };
 use uuid::Uuid;
+
+use crate::identity::Caller;
 
 /// How long a node has to answer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,7 +51,7 @@ pub struct ConsoleSession {
 /// Largest piece of console input or output.
 pub const CONSOLE_CHUNK: usize = 4096;
 
-type Waiting = Arc<Mutex<HashMap<(Name, u64), oneshot::Sender<ConsoleSession>>>>;
+type Waiting = Arc<Mutex<HashMap<(Uuid, u64), oneshot::Sender<ConsoleSession>>>>;
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<NodeAnswer>>>>;
 
@@ -62,10 +63,11 @@ struct Link {
     pending: Pending,
 }
 
-/// The open `Requests` stream of each node connected to this controller.
+/// The open `Requests` stream of each node connected to this controller, by the node's id (#181):
+/// a request for one node never goes down the stream of another node of the same name.
 #[derive(Debug, Clone, Default)]
 pub struct Links {
-    links: Arc<Mutex<HashMap<Name, Link>>>,
+    links: Arc<Mutex<HashMap<Uuid, Link>>>,
     ids: Arc<AtomicU64>,
     /// Console sessions asked of a node, until it opens their stream.
     waiting: Waiting,
@@ -74,14 +76,15 @@ pub struct Links {
 /// A node's stream, held by the service while it is open. Dropping it closes the link.
 pub(crate) struct Opened {
     links: Links,
-    node: Name,
+    node: Uuid,
     stream: u64,
     pending: Pending,
 }
 
 impl Links {
-    /// Opens `node`'s link, replacing any older one; requests come out of the receiver.
-    pub(crate) fn open(&self, node: &Name) -> (Opened, mpsc::Receiver<NodeRequest>) {
+    /// Opens the link of the authenticated `node`, by its id, replacing any older one of that id;
+    /// requests come out of the receiver.
+    pub(crate) fn open(&self, node: &Caller) -> (Opened, mpsc::Receiver<NodeRequest>) {
         let (tx, rx) = mpsc::channel(MAX_PENDING);
         let stream = self.ids.fetch_add(1, Ordering::Relaxed);
         let pending = Pending::default();
@@ -91,25 +94,26 @@ impl Links {
             pending: pending.clone(),
         };
         // The older stream's requests go unanswered: their callers see the link closed.
-        self.lock().insert(node.clone(), link);
+        self.lock().insert(node.uid, link);
         let opened = Opened {
             links: self.clone(),
-            node: node.clone(),
+            node: node.uid,
             stream,
             pending,
         };
         (opened, rx)
     }
 
-    /// The id of `node`'s open stream, if it has one: a new one for each of its sessions.
-    pub fn stream_of(&self, node: &Name) -> Option<u64> {
-        self.lock().get(node).map(|l| l.stream)
+    /// The id of the open stream of the node of id `node`, if it has one: a new one for each of
+    /// its sessions.
+    pub fn stream_of(&self, node: Uuid) -> Option<u64> {
+        self.lock().get(&node).map(|l| l.stream)
     }
 
     /// Requests waiting for `node`'s answers (for tests).
     #[cfg(test)]
-    pub(crate) fn pending(&self, node: &Name) -> usize {
-        self.lock().get(node).map_or(0, |l| lock(&l.pending).len())
+    pub(crate) fn pending(&self, node: Uuid) -> usize {
+        self.lock().get(&node).map_or(0, |l| lock(&l.pending).len())
     }
 
     /// For tests, here and in other crates (feature `test-util`): plays `node` on a `Requests`
@@ -119,7 +123,7 @@ impl Links {
     #[cfg(any(test, feature = "test-util"))]
     pub fn answer_proofs<F, Fut>(
         &self,
-        node: &Name,
+        node: &Caller,
         before: F,
         answer: impl Fn(Vec<u8>) -> Option<node_answer::Answer> + Send + 'static,
     ) -> Arc<std::sync::atomic::AtomicUsize>
@@ -148,13 +152,13 @@ impl Links {
         asked
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Name, Link>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Link>> {
         lock(&self.links)
     }
 
     async fn ask(
         &self,
-        node: &Name,
+        node: Uuid,
         request: node_request::Request,
     ) -> Result<NodeAnswer, LinkError> {
         Ok(self.ask_on(node, request).await?.0)
@@ -164,13 +168,13 @@ impl Links {
     /// [`Links::stream_of`] gives while that stream is open).
     async fn ask_on(
         &self,
-        node: &Name,
+        node: Uuid,
         request: node_request::Request,
     ) -> Result<(NodeAnswer, u64), LinkError> {
         let id = self.ids.fetch_add(1, Ordering::Relaxed);
         let (tx, pending, rx, stream) = {
             let links = self.lock();
-            let link = links.get(node).ok_or(LinkError::NotConnected)?;
+            let link = links.get(&node).ok_or(LinkError::NotConnected)?;
             let mut p = lock(&link.pending);
             if p.len() >= MAX_PENDING {
                 return Err(LinkError::Busy);
@@ -203,10 +207,11 @@ impl Links {
         answer.map(|a| (a, stream))
     }
 
-    /// The last `max_bytes` (at most) of the console log of instance `uid`, on `node`.
+    /// The last `max_bytes` (at most) of the console log of instance `uid`, on the node of id
+    /// `node`.
     pub async fn console_output(
         &self,
-        node: &Name,
+        node: Uuid,
         uid: Uuid,
         max_bytes: u32,
     ) -> Result<Vec<u8>, LinkError> {
@@ -224,15 +229,16 @@ impl Links {
         }
     }
 
-    /// Opens a console session on instance `uid`, on `node`; `write`: it may type (one at a time).
+    /// Opens a console session on instance `uid`, on the node of id `node`; `write`: it may type
+    /// (one at a time). Only that node can take the session's stream ([`Links::console_waiting`]).
     pub async fn open_console(
         &self,
-        node: &Name,
+        node: Uuid,
         uid: Uuid,
         write: bool,
     ) -> Result<ConsoleSession, LinkError> {
         let session = self.ids.fetch_add(1, Ordering::Relaxed);
-        let key = (node.clone(), session);
+        let key = (node, session);
         let (tx, mut rx) = oneshot::channel();
         lock(&self.waiting).insert(key.clone(), tx);
         let _forget = Unwait {
@@ -259,12 +265,12 @@ impl Links {
         }
     }
 
-    /// Asks `node` for a proof of its boot over `nonce` ([`crate::boot::prove_boot`] checks it),
+    /// Asks the node of id `node` for a proof of its boot over `nonce` ([`crate::boot::prove_boot`] checks it),
     /// and the stream that carried it. `Failed` when the node could not answer or does not know
     /// the request (an older release).
     pub(crate) async fn prove_boot(
         &self,
-        node: &Name,
+        node: Uuid,
         nonce: &[u8],
     ) -> Result<(BootQuote, u64), LinkError> {
         let request = node_request::Request::ProveBoot(ProveBootRequest {
@@ -277,13 +283,14 @@ impl Links {
         }
     }
 
-    /// Where the stream of console session `session` goes, if `node` was asked to open it.
+    /// Where the stream of console session `session` goes, if the authenticated `node` (by its
+    /// id) was asked to open it.
     pub(crate) fn console_waiting(
         &self,
-        node: &Name,
+        node: &Caller,
         session: u64,
     ) -> Option<oneshot::Sender<ConsoleSession>> {
-        lock(&self.waiting).remove(&(node.clone(), session))
+        lock(&self.waiting).remove(&(node.uid, session))
     }
 }
 
@@ -294,7 +301,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Forgets a console session asked of a node however `open_console` ends.
 struct Unwait<'a> {
     waiting: &'a Waiting,
-    key: &'a (Name, u64),
+    key: &'a (Uuid, u64),
 }
 
 impl Drop for Unwait<'_> {
@@ -345,8 +352,11 @@ mod tests {
     use super::*;
     use torngat_proto::v1::Failed;
 
-    fn node() -> Name {
-        Name::new("n1").unwrap()
+    fn node() -> Caller {
+        Caller {
+            name: torngat_api::Name::new("n1").unwrap(),
+            uid: Uuid::from_u128(1),
+        }
     }
 
     /// Answers each request with `answer(request)`, as a node would.
@@ -381,7 +391,7 @@ mod tests {
         let links = Links::default();
         let uid = Uuid::now_v7();
         assert_eq!(
-            links.console_output(&node(), uid, 10).await,
+            links.console_output(node().uid, uid, 10).await,
             Err(LinkError::NotConnected)
         );
         let (opened, rx) = links.open(&node());
@@ -393,11 +403,11 @@ mod tests {
             _ => Some(node_answer::Answer::Failed(Failed {})),
         });
         assert_eq!(
-            links.console_output(&node(), uid, 5).await.unwrap(),
+            links.console_output(node().uid, uid, 5).await.unwrap(),
             b"hello"
         );
         assert_eq!(
-            links.console_output(&node(), Uuid::now_v7(), 5).await,
+            links.console_output(node().uid, Uuid::now_v7(), 5).await,
             Err(LinkError::Failed)
         );
     }
@@ -408,7 +418,7 @@ mod tests {
         let (opened, rx) = links.open(&node());
         serve(opened, rx, |_| output(b"too long"));
         assert_eq!(
-            links.console_output(&node(), Uuid::now_v7(), 3).await,
+            links.console_output(node().uid, Uuid::now_v7(), 3).await,
             Err(LinkError::Failed)
         );
     }
@@ -420,7 +430,7 @@ mod tests {
         // Never answered: the caller waits until the link closes.
         let ask = tokio::spawn({
             let links = links.clone();
-            async move { links.console_output(&node(), Uuid::now_v7(), 5).await }
+            async move { links.console_output(node().uid, Uuid::now_v7(), 5).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         let (second, rx2) = links.open(&node());
@@ -431,7 +441,7 @@ mod tests {
         serve(second, rx2, |_| output(b"ok"));
         assert_eq!(
             links
-                .console_output(&node(), Uuid::now_v7(), 5)
+                .console_output(node().uid, Uuid::now_v7(), 5)
                 .await
                 .unwrap(),
             b"ok"
@@ -443,9 +453,110 @@ mod tests {
         let links = Links::default();
         let (opened, _rx) = links.open(&node());
         assert_eq!(
-            links.console_output(&node(), Uuid::now_v7(), 5).await,
+            links.console_output(node().uid, Uuid::now_v7(), 5).await,
             Err(LinkError::NoAnswer)
         );
         assert!(opened.pending.lock().unwrap().is_empty());
+    }
+
+    /// Another node of `old`'s name: the one joined after `old` was removed (#181).
+    fn joined_again(old: &Caller) -> Caller {
+        Caller {
+            name: old.name.clone(),
+            uid: Uuid::from_u128(2),
+        }
+    }
+
+    /// #181: what the controller keeps in memory of a node is kept by its id. A node removed and
+    /// joined again under its name (another id) is not live from the old one's heartbeats, and a
+    /// request for one goes down no stream of the other.
+    #[tokio::test]
+    async fn liveness_and_links_are_per_node_uid() {
+        let old = node();
+        let new = joined_again(&old);
+        let live = crate::Liveness::default();
+        live.touch(&old);
+        assert!(live.is_live(old.uid));
+        assert!(!live.is_live(new.uid), "the old node's heartbeat");
+        assert_eq!(live.last_heard(new.uid), None);
+
+        let links = Links::default();
+        let (opened, rx) = links.open(&old);
+        let stream = links.stream_of(old.uid);
+        assert!(stream.is_some());
+        assert_eq!(links.stream_of(new.uid), None, "the old node's stream");
+        assert_eq!(
+            links.console_output(new.uid, Uuid::now_v7(), 5).await,
+            Err(LinkError::NotConnected)
+        );
+        // The new node's stream does not replace the old one's, nor end it.
+        let (_new_opened, _new_rx) = links.open(&new);
+        assert_eq!(links.stream_of(old.uid), stream);
+        serve(opened, rx, |_| output(b"old"));
+        assert_eq!(
+            links
+                .console_output(old.uid, Uuid::now_v7(), 5)
+                .await
+                .unwrap(),
+            b"old"
+        );
+    }
+
+    /// #181: a console session asked of a node is never asked of another node of its name, and
+    /// another node of its name cannot take the session's stream.
+    #[tokio::test]
+    async fn a_new_node_of_an_old_name_gets_no_console_session_of_the_old_one() {
+        let old = node();
+        let new = joined_again(&old);
+        let links = Links::default();
+        // Only the new node is connected: nothing asked of the old one reaches it.
+        let (opened, rx) = links.open(&new);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        serve(opened, rx, move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Some(node_answer::Answer::Failed(Failed {}))
+        });
+        let instance = Uuid::now_v7();
+        assert_eq!(
+            links.open_console(old.uid, instance, true).await.err(),
+            Some(LinkError::NotConnected)
+        );
+        assert_eq!(
+            links.console_output(old.uid, instance, 5).await,
+            Err(LinkError::NotConnected)
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "the new node was asked");
+
+        // The old node connected and asked: the new one cannot take the session's stream.
+        let links = Links::default();
+        let (opened, rx) = links.open(&old);
+        let taken_by_new = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (l, other, own, taken) = (
+            links.clone(),
+            new.clone(),
+            old.clone(),
+            taken_by_new.clone(),
+        );
+        serve(opened, rx, move |r| {
+            let Some(node_request::Request::OpenConsole(o)) = r.request else {
+                return Some(node_answer::Answer::Failed(Failed {}));
+            };
+            if l.console_waiting(&other, o.session).is_some() {
+                taken.store(true, Ordering::SeqCst);
+            }
+            let w = l.console_waiting(&own, o.session)?;
+            let (input, _input_rx) = mpsc::channel(1);
+            let (_output_tx, output) = mpsc::channel(1);
+            w.send(ConsoleSession { input, output }).ok()?;
+            Some(node_answer::Answer::ConsoleOpened(
+                torngat_proto::v1::ConsoleOpened {},
+            ))
+        });
+        assert!(links.open_console(old.uid, instance, true).await.is_ok());
+        assert!(
+            !taken_by_new.load(Ordering::SeqCst),
+            "another node of the name took the session"
+        );
     }
 }

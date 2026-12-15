@@ -1474,6 +1474,19 @@ async fn remove_node(
             }
         }
     }
+    // The join tokens bound to its name go first (#181, owner's decision Q185 a): none is made
+    // while its record or identity is there, so none comes after. A removal that fails from here
+    // on leaves them deleted.
+    match crate::join_tokens::delete_bound_to(&st, &n).await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(node = %n, count, "join tokens bound to the node deleted"),
+        Err(e) => {
+            if let Some((_, was)) = decommissioned {
+                undecommission(st.store.clone(), key, was).await;
+            }
+            return Err(e);
+        }
+    }
     // A node that joins again under this name starts without a check of its boot, and its
     // removals of `compute` from 1.
     finish_removal(&st, &n, key, decommissioned, identity, enrolled).await?;

@@ -227,9 +227,11 @@ async fn a_running_agent_moves_to_its_renewed_certificate() {
     // Connected and registered with the first certificate: its session has a stream, one id per
     // session (opened after the session's registration)...
     let n1 = common::n("n1");
+    // Its link is kept by its id (#181).
+    let uid = e.uid("n1").await;
     let deadline = tokio::time::Instant::now() + until(v.not_after);
     let first = loop {
-        if let Some(s) = e.links.stream_of(&n1) {
+        if let Some(s) = e.links.stream_of(uid) {
             break s;
         }
         assert!(tokio::time::Instant::now() < deadline, "never registered");
@@ -245,7 +247,7 @@ async fn a_running_agent_moves_to_its_renewed_certificate() {
     // certificate may already have been reported by the first session's inventory.
     let deadline = tokio::time::Instant::now() + until(v.not_after) + Duration::from_secs(30);
     loop {
-        let stream = e.links.stream_of(&n1);
+        let stream = e.links.stream_of(uid);
         // Read after the stream: a new one seen before the old certificate expired was opened
         // before then.
         let now = OffsetDateTime::now_utc();

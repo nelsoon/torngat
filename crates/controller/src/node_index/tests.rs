@@ -1537,6 +1537,81 @@ async fn a_stream_ends_when_its_certificate_expires_while_the_index_is_rebuilt()
     );
     store.shutdown().await.unwrap();
 }
+
+/// #181, a guard (the index does it already; this test is added with PR B and passes before it):
+/// a node's record replaced by one of another id under its name (the node removed and another
+/// joined under that name), or removed, ends the name's open stream at once, not by the
+/// five-second re-check: the index forgets the name and ends its stream ("compare again"), and
+/// the stream, woken by the change, finds its identity's id no longer the record's ("node is not
+/// enrolled", PR A); whichever comes first ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_ends_when_its_node_record_changes_uid() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let index = NodeIndex::start(store.clone());
+    assert!(index.sync().await);
+    let record = keys::node(&n("n1")).unwrap();
+    let ended = async |rx: &mut mpsc::Receiver<Result<Holds, tonic::Status>>| {
+        let started = std::time::Instant::now();
+        let end = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("ends")
+            .expect("with a status")
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_millis(4500),
+            "ended at once, not by the re-check: {:?}",
+            started.elapsed()
+        );
+        (end.code(), end.message().to_owned())
+    };
+    let ends = [
+        (tonic::Code::Aborted, "compare again".to_owned()),
+        (
+            tonic::Code::PermissionDenied,
+            "node is not enrolled".to_owned(),
+        ),
+    ];
+
+    // Another id under the name.
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        cert.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    rx.recv().await.unwrap().unwrap();
+    store
+        .put(
+            record.clone(),
+            node_record("n1", Uuid::now_v7()),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let end = ended(&mut rx).await;
+    assert!(ends.contains(&end), "{end:?}");
+
+    // The node's own record back, then removed.
+    store
+        .put(
+            record.clone(),
+            node_record("n1", node_uid("n1")),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(index.sync().await);
+    let mut rx = stream(&index, &store, "n1", cert, crate::service::STREAM_SYNC);
+    rx.recv().await.unwrap().unwrap();
+    store.delete(record, Precondition::None).await.unwrap();
+    let end = ended(&mut rx).await;
+    assert!(ends.contains(&end), "{end:?}");
+    store.shutdown().await.unwrap();
+}
+
 /// Confirmation timing with short windows, ticks every 100 ms.
 pub(crate) fn quick(confirmed_for: Duration, grace: Duration) -> Timing {
     Timing {
@@ -2879,8 +2954,9 @@ async fn a_joined_node_s_heartbeat_is_refused_until_it_registers() {
     let leader = NodeIndex::start_faulty(store.clone(), faults.clone());
     let (_f, _reads, voter) = follower::follower(&store, Faults::default()).await;
     let n1 = n("n1");
-    let got =
-        |r: Result<As, tonic::Status>| r.map(drop).map_err(|s| (s.code(), s.message().to_owned()));
+    let got = |r: Result<(As, Uuid), tonic::Status>| {
+        r.map(drop).map_err(|s| (s.code(), s.message().to_owned()))
+    };
     for phase in ["joining", "provisioning", "active"] {
         let mut record: Value = serde_json::from_slice(&node_record("n1", node_uid("n1"))).unwrap();
         record["status"]["phase"] = json!(phase);
@@ -2921,7 +2997,7 @@ async fn from_the_store(
     store: &Store,
     node: &Name,
     cert: &[u8],
-) -> Result<As, tonic::Status> {
+) -> Result<(As, Uuid), tonic::Status> {
     faults.not_leader.store(true, SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while index.heartbeat(node, cert).await.is_some() {

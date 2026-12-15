@@ -276,6 +276,13 @@ impl Env {
         serde_json::from_slice(&v.value).unwrap()
     }
 
+    /// The id of `node` (its identity's, #181): what the controller keeps its liveness and its
+    /// link by.
+    #[allow(dead_code)]
+    pub async fn uid(&self, node: &str) -> uuid::Uuid {
+        self.identity(node).await.node_uid.unwrap()
+    }
+
     /// Waits until `node` is registered and active.
     pub async fn wait_active(&self, node: &str) {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
