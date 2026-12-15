@@ -44,7 +44,8 @@ const DELETE_PAGE: usize = 100;
 /// Deletes every join token bound to node `n`'s name, each at the revision it was read (#181,
 /// owner's decision Q185 a): called by the node's removal, before its record and identity go, so
 /// that no token outlives its node to admit another node of the name. A token with no name is
-/// bound to no node and is left. One that does not decode is left too: the join refuses it. One
+/// bound to no node and is left. One that does not decode is left too, with a warning: the join
+/// cannot use it (it fails on reading it). One
 /// gone meanwhile (redeemed, revoked, expired) is gone already; one that changed fails the call.
 /// Returns how many it deleted.
 pub(crate) async fn delete_bound_to(st: &AppState, n: &Name) -> Result<usize, ApiError> {
@@ -56,8 +57,15 @@ pub(crate) async fn delete_bound_to(st: &AppState, n: &Name) -> Result<usize, Ap
         let full = rows.len() == DELETE_PAGE;
         after = rows.last().map(|(k, _)| k.clone());
         for (k, v) in rows {
-            let bound = serde_json::from_slice::<JoinTokenRecord>(&v.value)
-                .is_ok_and(|r| r.node.as_ref() == Some(n));
+            let bound = match serde_json::from_slice::<JoinTokenRecord>(&v.value) {
+                Ok(r) => r.node.as_ref() == Some(n),
+                Err(_) => {
+                    // Its key holds the token's id only, never its secret.
+                    tracing::warn!(key = %k,
+                        "a join token record that cannot be read: left (no join takes it)");
+                    false
+                }
+            };
             if !bound {
                 continue;
             }
@@ -73,7 +81,7 @@ pub(crate) async fn delete_bound_to(st: &AppState, n: &Name) -> Result<usize, Ap
     }
 }
 
-/// The positions of [`bound`]'s conditions on the name's node record and identity.
+/// The positions of [`create_bound`]'s conditions on the name's node record and identity.
 const NODE_CONDITION: usize = 0;
 const IDENTITY_CONDITION: usize = 1;
 
@@ -81,7 +89,7 @@ const IDENTITY_CONDITION: usize = 1;
 /// that the name has neither a node record nor an identity: a token never admits another node
 /// than one made after it, and the removal of a node deletes the tokens bound to its name
 /// (`handlers::remove_node`). A registration of the name is neither, and does not refuse it.
-async fn bound(st: &AppState, n: &Name, tkey: Key, value: Vec<u8>) -> Result<(), ApiError> {
+async fn create_bound(st: &AppState, n: &Name, tkey: Key, value: Vec<u8>) -> Result<(), ApiError> {
     let txn = Transaction::new(
         vec![
             Condition::Absent { key: node_key(n)? },
@@ -125,7 +133,7 @@ pub async fn create_join_token(
         None => {
             st.store.put(tkey, value, Precondition::Absent).await?;
         }
-        Some(n) => bound(&st, n, tkey, value).await?,
+        Some(n) => create_bound(&st, n, tkey, value).await?,
     }
     tracing::info!(id = %rec.id, node = ?rec.node, ek = ?rec.ek_sha256, "join token created");
     let text = token.encode(&st.ca_hash);

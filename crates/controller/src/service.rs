@@ -1720,6 +1720,38 @@ mod tests {
         assert_eq!(f.last.lock().unwrap().len(), 2);
     }
 
+    /// #181: the limits and fault notes of a node's calls are kept by its id, as the handlers key
+    /// them (`me.uid`): a new node of an old name is neither held back by the old node's limits nor
+    /// kept quiet by its fault notes.
+    #[test]
+    fn limits_and_fault_notes_are_per_node_uid() {
+        let name = Name::new("n1").unwrap();
+        let old = identity::Caller {
+            name: name.clone(),
+            uid: Uuid::now_v7(),
+        };
+        let new = identity::Caller {
+            name,
+            uid: Uuid::now_v7(),
+        };
+        let now = Instant::now();
+        // Renewals.
+        let renewals = RenewalLimit::default();
+        assert!(renewals.allow(&old.uid, now));
+        assert!(!renewals.allow(&old.uid, now), "the old node is held back");
+        assert!(renewals.allow(&new.uid, now), "the new node is not");
+        // Sync streams: the old node penalized.
+        let sync = crate::sync_service::SyncLimit::default();
+        sync.penalize(old.uid);
+        assert!(sync.admit(old.uid).is_err(), "the old node is held back");
+        assert_eq!(sync.admit(new.uid), Ok(()), "the new node is not");
+        // Fault notes: the old node's fault said once, the new node's said too.
+        let faults = Faults::<u32>::default();
+        assert!(faults.note_at(old.uid, Some(1), now));
+        assert!(!faults.note_at(old.uid, Some(1), now), "said once");
+        assert!(faults.note_at(new.uid, Some(1), now), "the new node's own");
+    }
+
     /// A node that changes its control protocol numbers at every call is warned about at most
     /// once per spacing; a pair still its own once that time passed is then said, and an
     /// accepted registration forgets it.

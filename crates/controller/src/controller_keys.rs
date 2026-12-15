@@ -319,7 +319,9 @@ pub async fn clear(ctl: &Controller, caller: &Caller) -> Result<Cleared, NotGive
     // 9. After the proof: the same identity, the same record for its key, its node still active
     // with the role, the lists still set, the same connection, still the leader.
     let after = identity(ctl, node).await?;
-    let same = after.key_storage == before.key_storage
+    // Its node's id too (#181): another node of the name is another identity.
+    let same = after.node_uid == before.node_uid
+        && after.key_storage == before.key_storage
         && torngat_pki::digest_eq(&after.spki_sha256, &before.spki_sha256)
         && match (&after.ak_sha256, &before.ak_sha256) {
             (Some(a), Some(b)) => torngat_pki::digest_eq(a, b),
@@ -1247,6 +1249,34 @@ mod tests {
                     let v = store.get(&key).await.unwrap().unwrap();
                     let mut i: NodeIdentity = serde_json::from_slice(&v.value).unwrap();
                     i.spki_sha256 = "ee".repeat(32);
+                    store
+                        .put(key, serde_json::to_vec(&i).unwrap(), Precondition::None)
+                        .await
+                        .unwrap();
+                }
+            },
+            quoting(f.ak.clone()),
+        );
+        refused(pull(&f.ctl).await, Refusal::IdentityChanged);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        unmarked(&f).await;
+    }
+
+    /// Check 9, the identity (#181): an identity of the same key for another node of the name (as
+    /// a removal and a join again under it would leave) is another identity, refused as such.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_keys_are_not_given_when_the_identity_s_node_changed_during_the_proof() {
+        let f = fixture().await;
+        let store = f.ctl.store.clone();
+        let asked = serve(
+            &f.ctl,
+            move || {
+                let store = store.clone();
+                async move {
+                    let key = keys::node_identity(&c2()).unwrap();
+                    let v = store.get(&key).await.unwrap().unwrap();
+                    let mut i: NodeIdentity = serde_json::from_slice(&v.value).unwrap();
+                    i.node_uid = Some(uuid::Uuid::now_v7());
                     store
                         .put(key, serde_json::to_vec(&i).unwrap(), Precondition::None)
                         .await

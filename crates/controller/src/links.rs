@@ -505,7 +505,7 @@ mod tests {
     /// #181: a console session asked of a node is never asked of another node of its name, and
     /// another node of its name cannot take the session's stream.
     #[tokio::test]
-    async fn a_new_node_of_an_old_name_gets_no_console_session_of_the_old_one() {
+    async fn a_console_asked_of_one_node_never_reaches_another_of_its_name() {
         let old = node();
         let new = joined_again(&old);
         let links = Links::default();

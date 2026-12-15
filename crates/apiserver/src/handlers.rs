@@ -1802,4 +1802,27 @@ mod tests {
         assert_eq!(st.store.get(&key).await.unwrap().unwrap().value, changed);
         st.store.shutdown().await.unwrap();
     }
+
+    /// #181 (docs/SECURITY-NOTES.md, node identity / join): a node's removal deletes the join
+    /// tokens bound to its name after its second check of what is on it and before the write that
+    /// removes its record and identity; a failure to delete them puts the node back and stops.
+    #[test]
+    fn a_removal_deletes_its_tokens_before_its_record_and_identity_go() {
+        let src = include_str!("handlers.rs");
+        let at = src.find("async fn remove_node(").expect("remove_node");
+        let body = &src[at..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        let mut at = 0;
+        for step in [
+            "match on_node(&st, &n).await {",
+            "match crate::join_tokens::delete_bound_to(&st, &n).await {",
+            "undecommission(st.store.clone(), key, was).await;",
+            "return Err(e);",
+            "finish_removal(&st, &n, key, decommissioned, identity, enrolled).await?;",
+        ] {
+            at += body[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("remove_node lacks {step:?} in its place"));
+        }
+    }
 }
