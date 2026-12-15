@@ -176,7 +176,8 @@ async fn an_unanswered_write_rebuilds_the_view() {
     assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0);
     assert!(ctl.views.current().unwrap().2);
     ctl.live.touch(&caller("n1"));
-    let held = tokio::time::Instant::now() + Duration::from_secs(3);
+    // 6 s: the second pass is checked still waiting after 1 s, with 5 s to spare.
+    let held = tokio::time::Instant::now() + Duration::from_secs(6);
     ctl.store.stall_apply_until(held).unwrap();
     let r = schedule_once(&ctl, None).await;
     assert!(
@@ -387,6 +388,8 @@ async fn a_placement_decided_in_a_lost_lead_is_refused() {
         ctl.views.current().unwrap().2,
         "a refusal leaves it settled"
     );
+    // Heard again: the hand-overs may have taken longer than its liveness lasts.
+    ctl.live.touch(&caller("n1"));
     assert_eq!(schedule_once(&ctl, None).await.unwrap(), 1);
     assert_eq!(on(&ctl, "a").await, Some(n("n1")));
     assert_eq!(settles(&ctl, Why::First).await, 2, "a view per lead");
@@ -800,8 +803,9 @@ async fn a_barrier_that_fails_places_nothing() {
     put_node(&ctl, "n1", 1024, true).await;
     put_instance(&ctl, "a", instance("a", None, &[])).await;
     let t0 = Instant::now();
+    // 6 s against a barrier timeout of 300 ms.
     ctl.store
-        .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(2))
+        .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(6))
         .unwrap();
     let r = loop_pass(&ctl, t0).await;
     assert!(
@@ -965,13 +969,15 @@ async fn other_lead() -> (TempDir, Store, LeadToken) {
 async fn a_world_is_used_by_one_pass_only_and_one_of_another_lead_is_dropped() {
     let (_dir, ctl) = controller().await;
     put_node(&ctl, "n1", 1024, true).await;
-    put_instance_with_volume(&ctl, "app", "n1").await;
     let world = || async {
         crate::disks::World::read(&ctl.store)
             .await
             .unwrap()
             .unwrap()
     };
+    // Read before the instance was made: it does not list it.
+    let early = world().await;
+    put_instance_with_volume(&ctl, "app", "n1").await;
     let lead = ctl.store.lead_token().unwrap();
     let (_odir, other, theirs) = other_lead().await;
     assert_ne!(theirs, lead);
@@ -980,8 +986,9 @@ async fn a_world_is_used_by_one_pass_only_and_one_of_another_lead_is_dropped() {
     assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
     assert!(ctl.views.take_world(&theirs).is_none(), "dropped");
     assert_eq!(on(&ctl, "app").await, None);
-    // Two handed: the second replaces the first; taken by one pass.
-    ctl.views.hand_world(lead, world().await);
+    // Two handed: the second (which lists `app`) replaces the first (which does not, and with
+    // which `app` would wait); taken by one pass.
+    ctl.views.hand_world(lead, early);
     ctl.views.hand_world(lead, world().await);
     assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 1);
     assert!(ctl.views.take_world(&lead).is_none(), "used once");
@@ -1214,6 +1221,56 @@ async fn the_scheduler_places_again_once_a_barrier_is_answered() {
     }
     assert_eq!(ctl.scheduler_state(), Some(SchedulerState::Placing));
     assert_eq!(on(&ctl, "a").await, Some(n("n1")));
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// #157 PR B1 (spec 4.7): a pause belongs to its lead. Paused at t0, the lead lost and won
+/// again, and a try failing at t2: paused since t2, its first try, with a `paused` line (not one
+/// carried from the lost lead).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_of_a_lost_lead_is_not_carried_into_the_next() {
+    let (_dir, s) = store().await;
+    let ctl = controller_of(s.with_timeouts(Duration::from_secs(60), Duration::from_millis(300)));
+    put_node(&ctl, "n1", 1024, true).await;
+    put_instance(&ctl, "a", instance("a", None, &[])).await;
+    let t0 = Instant::now();
+    let stall = |secs| {
+        let until = tokio::time::Instant::now() + Duration::from_secs(secs);
+        ctl.store.stall_apply_until(until).unwrap();
+        until
+    };
+    let until = stall(2);
+    let r = loop_pass(&ctl, t0).await;
+    assert!(matches!(r, Err(ScheduleError::NotSettled(_))), "{r:?}");
+    assert!(
+        matches!(ctl.scheduler_state(), Some(SchedulerState::Paused { since, tries: 1, .. }) if since == t0)
+    );
+    tokio::time::sleep_until(until + Duration::from_millis(500)).await;
+    // The lead lost: no state.
+    ctl.store.refuse_confirmations(true);
+    let r = loop_pass(&ctl, t0 + Duration::from_secs(50)).await;
+    assert!(
+        matches!(r, Err(ScheduleError::Store(StoreError::NotLeader { .. }))),
+        "{r:?}"
+    );
+    assert_eq!(ctl.scheduler_state(), None);
+    // Won again, and a try fails at t2.
+    ctl.store.refuse_confirmations(false);
+    let t2 = t0 + Duration::from_secs(100);
+    stall(6);
+    let r = loop_pass(&ctl, t2).await;
+    assert!(matches!(r, Err(ScheduleError::NotSettled(_))), "{r:?}");
+    assert_eq!(
+        ctl.scheduler_state(),
+        Some(SchedulerState::Paused {
+            reason: STORE_UNANSWERED,
+            since: t2,
+            tries: 1
+        })
+    );
+    let memory = ctl.views.pass().await;
+    assert_eq!(memory.pause.logged, Some(t2), "a `paused` line at t2");
+    drop(memory);
     ctl.store.shutdown().await.unwrap();
 }
 

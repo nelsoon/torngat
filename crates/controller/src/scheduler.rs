@@ -319,8 +319,8 @@ pub(crate) async fn run(ctl: Controller, every: Duration) {
     }
 }
 
-/// One pass (spec #157 B, 4.3), one at a time on a controller: its own confirmation of the lead,
-/// the gate, a settled view of its lead (built, or caught up with its own placements), then the
+/// One pass (spec #157 B, 4.3), one at a time on a controller: the gate, its own confirmation of
+/// the lead, a settled view of its lead (built, or caught up with the confirmation), then the
 /// decisions from one copy of it, each placement pinned to the lead. `nodes`, if given, are used
 /// instead of the view's (a test gives an older reading); `clock` is the leader's clock, for the
 /// paused state.
@@ -332,12 +332,16 @@ async fn pass(
     clock: &(dyn Fn() -> Instant + Sync),
 ) -> Result<usize, ScheduleError> {
     let mut memory = ctl.views.pass().await;
+    // The gate first (it makes no store call): the confirmation's read index is then taken after
+    // every placement call of this controller ended, so a view that holds every change up to it
+    // holds every placement that landed.
+    ctl.placing.answered().await;
     // Nothing before it: no watch, no barrier, no read. On a controller that does not lead it
     // answers at once, from memory.
     let (lead, index) = match confirm(ctl).await {
         Ok(confirmed) => confirmed,
         Err(e @ (StoreError::NotLeader { .. } | StoreError::Closed)) => {
-            ctl.views.forget();
+            lost(ctl, &mut memory);
             return Err(e.into());
         }
         Err(e) => {
@@ -346,7 +350,6 @@ async fn pass(
             return Err(paused(ctl, &mut memory, clock(), e));
         }
     };
-    ctl.placing.answered().await;
     let number = settled_view(ctl, &lead, index, &mut memory, clock).await?;
     let handed;
     let world = match lane {
@@ -452,6 +455,13 @@ async fn pass(
     }
 }
 
+/// The lead is over: the view, its feed, the `World` and the state are dropped, and the paused
+/// state starts again (a pause of the next lead is its own).
+fn lost(ctl: &Controller, memory: &mut Memory) {
+    ctl.views.forget();
+    memory.pause = view::Pause::default();
+}
+
 /// The pass's own confirmation of the lead: the lead it confirmed, and the confirmation's read
 /// index (every write answered before it, the pass's own placements included, is at or below it).
 async fn confirm(ctl: &Controller) -> Result<(LeadToken, u64), StoreError> {
@@ -476,8 +486,10 @@ async fn settled_view(
                 ctl.views.set_state(SchedulerState::Placing);
                 return Ok(number);
             }
-            ctl.views.unsettle(number, Why::Behind);
-            Why::Behind
+            // Its feed may have unsettled it meanwhile (a lag, an end): that reason holds.
+            ctl.views
+                .unsettle(number, Why::Behind)
+                .unwrap_or(Why::Behind)
         }
         Err(why) => why,
     };
@@ -493,7 +505,7 @@ async fn settled_view(
             Ok(number)
         }
         Err(ScheduleError::Store(e @ (StoreError::NotLeader { .. } | StoreError::Closed))) => {
-            ctl.views.forget();
+            lost(ctl, memory);
             Err(e.into())
         }
         Err(ScheduleError::Store(e)) => Err(paused(ctl, memory, clock(), e)),

@@ -164,10 +164,12 @@ impl Drop for Feed {
     }
 }
 
-/// How many views were built, by why, and how many builds failed.
+/// How many views were built, by why, and how many tries failed: a pass whose confirmation,
+/// barrier or read did not answer in time (counted together).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Settles {
     by: [u64; 6],
+    /// Passes whose confirmation, barrier or read failed (not `NotLeader` or `Closed`).
     pub(crate) failed: u64,
 }
 
@@ -198,7 +200,8 @@ impl std::fmt::Display for Settles {
 }
 
 /// The scheduler of the confirmed leader, as it says: placing, or paused with a reason since
-/// when, and how many builds of its view failed since. None on a controller that does not lead.
+/// when, and how many of its tries failed since (a confirmation, a barrier or a read not answered
+/// in time). None on a controller that does not lead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SchedulerState {
     Placing,
@@ -206,6 +209,7 @@ pub(crate) enum SchedulerState {
         /// A lowercase token: `store_unanswered` (#157 PR B1).
         reason: &'static str,
         since: Instant,
+        /// Passes since then whose confirmation, barrier or read failed.
         tries: u64,
     },
 }
@@ -233,7 +237,7 @@ pub(crate) enum Line {
 pub(crate) struct Pause {
     /// Since when the view is not settled (the first pass that found it so).
     unsettled: Option<Instant>,
-    /// Builds failed since then.
+    /// Passes since then whose confirmation, barrier or read failed.
     tries: u64,
     /// Its last line, while paused.
     logged: Option<Instant>,
@@ -245,7 +249,7 @@ impl Pause {
         self.unsettled.get_or_insert(now);
     }
 
-    /// A build failed at `now`: paused, and the line to log if one is due.
+    /// A pass's confirmation, barrier or read failed at `now`: paused, and the line to log if one is due.
     pub(crate) fn failed(&mut self, now: Instant) -> (SchedulerState, Option<Line>) {
         let since = *self.unsettled.get_or_insert(now);
         self.tries += 1;
@@ -359,15 +363,15 @@ impl Views {
             .map(|(_, w)| w)
     }
 
-    /// The view `number` is no longer settled, for `why` (nothing if it is gone or replaced).
-    pub(super) fn unsettle(&self, number: u64, why: Why) {
-        if let Some(v) = lock(&self.0.view)
+    /// The view `number` is no longer settled, for `why` unless it was already for another
+    /// reason; the reason it holds now (none if it is gone or replaced).
+    pub(super) fn unsettle(&self, number: u64, why: Why) -> Option<Why> {
+        let held = lock(&self.0.view)
             .as_mut()
-            .filter(|v| v.number == number && v.unsettled.is_none())
-        {
-            v.unsettled = Some(why);
-        }
+            .filter(|v| v.number == number)
+            .map(|v| *v.unsettled.get_or_insert(why));
         self.0.moved.notify_waiters();
+        held
     }
 
     /// The number of the view, if it is of `lead` and settled; else why it must be built.

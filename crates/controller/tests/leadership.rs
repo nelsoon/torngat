@@ -428,17 +428,6 @@ async fn leadership_moves_while_instances_are_placed_and_each_is_placed_once() {
         .filter_map(|h| h.iter().find_map(|(_, n)| n.clone()))
         .collect();
     assert!(placers.len() >= 2, "placed by {placers:?} only");
-    // No node over its memory (#157 PR B1), from the final placements. With nodes of 1 TiB this
-    // holds by size; the scheduler's own tests make the room bind
-    // (`nothing_is_placed_twice_or_over_a_nodes_room_across_a_kill_and_a_new_view`).
-    let mut on_node: BTreeMap<Name, u64> = BTreeMap::new();
-    for h in history.values() {
-        let node = h.last().and_then(|(_, n)| n.clone()).unwrap();
-        *on_node.entry(node).or_default() += 64;
-    }
-    for (node, mib) in &on_node {
-        assert!(*mib <= 1 << 20, "{node}: {mib} MiB");
-    }
     three.stop().await;
 }
 
