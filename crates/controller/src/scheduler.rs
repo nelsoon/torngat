@@ -102,8 +102,8 @@ fn decode_node(key: &torngat_store::Key, v: &Versioned) -> Option<(Node, u64)> {
     Some((n, v.revision))
 }
 
-/// Most placements written and not answered yet in one pass (#157, owner's decision Q297 a+): the
-/// store groups writes made together into one disk sync, so the pass no longer waits for each.
+/// Most placements written and not answered yet on a controller (#157, owner's decision Q297 a+):
+/// the store groups writes made together into one disk sync, so a pass no longer waits for each.
 /// The lab run of #157 picks the value.
 const WINDOW: usize = 64;
 
