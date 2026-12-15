@@ -315,8 +315,10 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   write, conditioned on the automatic setup and the registration as read, #258, #167), the API
   server's creation of a registration in advance and
   the API server's change of `compute` in a node's roles and its node deletion (the node record and its removal record in one
-  write, #240 RR-6) and the leader's repair open of a removal of `compute` (conditioned on the
-  node record as read), with no gate: the operator must update every controller to a release that
+  write, #240 RR-6), the leader's repair open of a removal of `compute` (conditioned on the
+  node record as read), the API server's creation of an instance with its operation (conditioned
+  on the name being free) and the leader's completion of an operation with its instance's link
+  cleared (conditioned on the instance as read, #157), with no gate: the operator must update every controller to a release that
   reads the entry before the next of them (alpha: all are updated together); nothing checks it. A member on a build before #408 refuses the appends that
   hold it: if they are half or more of the voters, nothing commits from the first join on until
   enough are updated, and the join's write, answered not confirmed, commits then or is dropped if
@@ -450,6 +452,22 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `joining` and `provisioning` (owner's decision Q272 b; the index keeps each record's phase),
   and reports that change nothing (`Register`,
   `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
+- A report the controller refuses for a node's write budget (#158: `RESOURCE_EXHAUSTED` on
+  `ReportInstance`, `ReportPool`, `ReportVolume` or `ReportImage`, with `torngat-retry-after-ms`)
+  does not end the agent's session (`crates/agent/src/budget.rs`). The report is not marked as
+  sent (an image's result stays pending), and no report that costs a write is sent before the
+  hint is over (at most 60 s, at least 1 s, plus up to a quarter at random); then a pass sends the
+  latest state. Reports that give back (an instance being deleted, a volume deleted or closed, a
+  pool released) are sent all the same, and no start or stop waits for a report. `CANCELLED` on
+  a report (the server's timeout) counts as a refusal with no hint, up to the fifth in a row with
+  no report taken in between, which ends the session as any other error does.
+  `RESOURCE_EXHAUSTED` without the header is not the budget's (tonic gives that code itself, for a
+  message too large) and ends the session as before. `Register` keeps its own handling for now.
+  The controller of this release refuses nothing yet.
+- One wait that does follow from a held report: a volume's first format starts only once the
+  controller stored `format_started` (see the volume rules), and that report costs a write. Held
+  back, it delays the format, and so the start of an instance that waits for that new disk, by up
+  to the hint and its spread: about 75 s at most.
 - Work that writes desired state or uses the CA or the platform key is leader-only: the
   scheduler's rounds, the membership reconciler, node and member certificates, joins, volume
   keys, backups, the keys given to a controller member and its `ready` step each run only once
@@ -590,6 +608,27 @@ platform chooses the runtime.
 Node hardware is described by a typed, nested inventory (NUMA nodes, GPUs and partitions, NICs and
 virtual functions), and devices are allocated through claims, so topology-aware placement is part
 of the model from day one.
+
+Placement today (#157): the leader's scheduler decides each pending instance in key order from
+memory (the node with the most free memory that takes instances, is live and has a place; among
+equals the last in key order), counts it on that node at once, and writes it without waiting for
+the answer, up to 64 placements in flight on a controller; the store groups writes made together
+into one disk sync. A round reads the instances only once every placement written before it was
+answered, also those of a round stopped in the middle, so that it counts the room they took.
+Each placement is one store transaction on the node's record and the instance as the round read
+them (#181), so a refused one gives its room back and is decided again in a later round.
+Instances with disks still go one at a time, their volumes attached first.
+
+Limit: a placement whose write ended with an unknown outcome (the store did not commit it within
+its write timeout, `Unavailable`, or it closed or failed) counts as answered and can still commit
+after the next round read the instances; that round counts its room as free, and a node can get
+more than its memory or its count. Up to 64 writes can be in that state (one before #157). #157
+PR B closes it: the room stays assumed until the scheduler's view has applied the write's
+revision, and the view is rebuilt after a barrier write.
+
+A new instance without disks costs four store writes: the API's create (the instance and its
+operation in one transaction), its placement, its node's report, and the operation done with the
+instance's link cleared (one transaction).
 
 ## Networking
 

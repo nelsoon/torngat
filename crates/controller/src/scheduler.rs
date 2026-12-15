@@ -4,7 +4,10 @@
 //! its node until it is removed.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use torngat_api::Name;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::node::Node;
@@ -26,6 +29,9 @@ pub enum ScheduleError {
     Key(#[from] torngat_store::KeyError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    /// The task of a placement's write did not end (a panic): its outcome is unknown.
+    #[error("a placement's write did not end: {0}")]
+    Task(#[from] tokio::task::JoinError),
 }
 
 /// Reads every object under a prefix, page by page.
@@ -96,24 +102,96 @@ fn decode_node(key: &torngat_store::Key, v: &Versioned) -> Option<(Node, u64)> {
     Some((n, v.revision))
 }
 
+/// Most placements written and not answered yet on a controller (#157, owner's decision Q297 a+):
+/// the store groups writes made together into one disk sync, so a pass no longer waits for each.
+/// The lab run of #157 picks the value.
+const WINDOW: usize = 64;
+
+/// A controller's placement writes not answered yet, across passes: each holds one of
+/// [`WINDOW`] permits until its store call ends. A pass waits for all of them before it reads the
+/// instances, so that it counts on each node what the earlier passes placed there, also those of
+/// a pass stopped with writes in flight (whose writes are left to end, not stopped: one stopped
+/// could still land after the next pass read, and that pass would count its room as free).
+///
+/// Limit: a write whose store call ended with an unknown outcome (`Unavailable` when the store
+/// does not commit within its write timeout, or `Closed`, `Raft`, `Io`) has given its permit back
+/// and can still commit after the next pass read the instances: that pass counts its room as
+/// free, and a node can get more than its memory or its count. Up to [`WINDOW`] writes can be in
+/// that state (one before #157). #157 PR B closes it: the room stays assumed until the view has
+/// applied the write's revision, and the view is rebuilt after a barrier write.
+///
+/// The wait holds the whole leader round. A write's permit is held for its store write (at most
+/// the store's write timeout) and, after a first try refused because its node's record changed,
+/// for the read of that record again (at most the store's read timeout), so the wait is at most
+/// the write timeout plus the read timeout.
+#[derive(Debug, Clone)]
+pub(crate) struct Placing(Arc<Semaphore>);
+
+impl Default for Placing {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(WINDOW)))
+    }
+}
+
+impl Placing {
+    /// Once every write taken before is answered.
+    async fn answered(&self) {
+        // Never closed: an error cannot happen, and would only mean there is nothing to wait for.
+        let _all = self.0.acquire_many(WINDOW as u32).await;
+    }
+
+    /// A place for one more write, once there is one.
+    async fn permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.0.clone().acquire_owned().await.ok()
+    }
+}
+
 /// The pass of [`schedule_with`] from `nodes`, as [`read_nodes`] read them (a test gives it a
 /// reading older than a write made since).
+///
+/// Memory decides where, the store decides whether (#157): a placement counts on its node from
+/// its decision on ([`Candidates::assume`]), its write goes out at once, and the next instance is
+/// decided while it is in flight, up to [`WINDOW`] of them. Each write is still the one guarded
+/// transaction of [`node_refs::place`], so a placement and a node's removal exclude each other
+/// however many are in flight. A write refused gives its room back ([`Candidates::release`]). A
+/// replica that no longer takes itself for the leader decides no more; what it wrote lands under
+/// its conditions, or not at all. A store error ends the pass once the writes in flight are
+/// answered. A pass stopped (its task aborted) leaves its writes to be answered ([`Placing`]);
+/// each instance is placed once or not at all, and the next pass reads them once they are. Limit
+/// ([`Placing`]): a write answered with an unknown outcome can still land after the next pass
+/// read, which then counts its room as free; #157 PR B closes it.
 async fn schedule_from(
     ctl: &Controller,
     nodes: Vec<(Node, u64)>,
     world: Option<&World>,
     max_per_node: usize,
 ) -> Result<usize, ScheduleError> {
+    // `world` (the disks pass's reading) was read before this wait. The wait does not make it
+    // staler for what it is used for here: the writes waited for change instance records only,
+    // and the pass reads only volumes, pools and types from `world`.
+    ctl.placing.answered().await;
     let instances = list_all(&ctl.store, &keys::all_instances()?).await?;
     let Tally {
         used,
         count,
         pending,
     } = tally(&nodes, instances);
-    let mut cands = Candidates::new(&nodes, used, count, max_per_node);
-
-    let mut placed = 0;
+    let mut burst = Burst {
+        ctl,
+        nodes: &nodes,
+        world,
+        cands: Candidates::new(&nodes, used, count, max_per_node),
+        writes: JoinSet::new(),
+        placed: 0,
+        failed: None,
+    };
     for (key, rev, mut inst) in pending {
+        while burst.writes.len() >= WINDOW {
+            burst.settle().await;
+        }
+        if burst.failed.is_some() || !ctl.store.believes_leader() {
+            break;
+        }
         let no_disks = inst.spec.boot_disk.is_none() && inst.spec.disks.is_empty();
         let needs = match world {
             _ if no_disks => disks::Needs::default(),
@@ -126,25 +204,19 @@ async fn schedule_from(
                 }
             },
         };
-        // What the instance's volumes ask of node `n`, beyond what the core decides.
-        let volumes_ok = |n: &Node| -> bool {
-            let (name, uid) = (&n.metadata.name, n.metadata.uid);
-            needs
-                .node
-                .as_ref()
-                .is_none_or(|(x, u)| (x, *u) == (name, uid))
-                && (needs.pending.is_empty()
-                    || world.is_some_and(|w| disks::fits(w, (name, uid), &needs.pending)))
-        };
-        let Some(pos) = cands.best(inst.spec.memory_mib, |p| {
+        let mem = inst.spec.memory_mib;
+        let Some(pos) = burst.cands.best(mem, |p| {
             // Liveness is asked now, for this decision, and not kept from before.
-            ctl.live.is_live(nodes[p].0.metadata.uid) && volumes_ok(&nodes[p].0)
+            ctl.live.is_live(nodes[p].0.metadata.uid) && volumes_ok(world, &needs, &nodes[p].0)
         }) else {
             continue;
         };
-        let (node, mut node_rev) = (&nodes[pos].0, nodes[pos].1);
+        let (node, node_rev) = (&nodes[pos].0, nodes[pos].1);
         let (name, uid) = (&node.metadata.name, node.metadata.uid);
-        // Its volumes first: an instance on a node always has them there.
+        // Its volumes first: an instance on a node always has them there. `attach_all` is awaited
+        // here, one instance at a time (#157, owner's decision Q300 a); the placement write that
+        // follows goes into the window like any other, so one instance's placement may still be
+        // in flight while the next instance's `attach_all` runs.
         if let (Some(w), false) = (world, no_disks)
             && let Err(problem) = disks::attach_all(ctl, w, &inst, (name, uid)).await
         {
@@ -156,42 +228,140 @@ async fn schedule_from(
         inst.status.phase = InstancePhase::Scheduled;
         inst.metadata.etag = None;
         let value = serde_json::to_vec(&inst)?;
-        // On the condition that the node's record is as read (#181, Q182 a). Only the record
-        // changed (a report, its reachability): read again and, still the same node and still
-        // fit, tried once more in this pass; otherwise the next pass places it again.
-        for again in [true, false] {
-            match node_refs::place(
-                &ctl.store,
-                name,
-                node_rev,
-                (key.clone(), rev),
-                value.clone(),
-            )
-            .await?
+        burst.cands.assume(pos, mem);
+        let w = Write {
+            pos,
+            mem,
+            key,
+            rev,
+            value,
+            needs,
+            again: true,
+        };
+        burst.write(node_rev, w).await;
+    }
+    while !burst.writes.is_empty() {
+        burst.settle().await;
+    }
+    match burst.failed.take() {
+        Some(e) => Err(e),
+        None => Ok(burst.placed),
+    }
+}
+
+/// Whether what an instance's volumes ask (`needs`) allows node `n`, beyond what the core decides.
+fn volumes_ok(world: Option<&World>, needs: &disks::Needs, n: &Node) -> bool {
+    let (name, uid) = (&n.metadata.name, n.metadata.uid);
+    needs
+        .node
+        .as_ref()
+        .is_none_or(|(x, u)| (x, *u) == (name, uid))
+        && (needs.pending.is_empty()
+            || world.is_some_and(|w| disks::fits(w, (name, uid), &needs.pending)))
+}
+
+/// A placement decided and counted on its node, its write in flight.
+struct Write {
+    /// Its node, by position in the pass's reading.
+    pos: usize,
+    /// The instance's memory, MiB, as counted on the node.
+    mem: u64,
+    /// The instance, the revision it was read at, and its value placed.
+    key: torngat_store::Key,
+    rev: u64,
+    value: Vec<u8>,
+    needs: disks::Needs,
+    /// Whether "node changed" may be tried once more.
+    again: bool,
+}
+
+/// What a placement's write gave.
+enum Answer {
+    Placed(Placed),
+    /// The node's record changed: the record of its name, read again (none: gone, or it does not
+    /// decode).
+    NodeRead(Option<Box<(Node, u64)>>),
+}
+
+/// The placements of one pass, and their writes in flight.
+struct Burst<'a> {
+    ctl: &'a Controller,
+    nodes: &'a [(Node, u64)],
+    world: Option<&'a World>,
+    cands: Candidates,
+    /// Left to end if the pass is dropped ([`Placing`]).
+    writes: JoinSet<(Write, Result<Answer, ScheduleError>)>,
+    placed: usize,
+    /// The first error: nothing more is decided.
+    failed: Option<ScheduleError>,
+}
+
+impl Drop for Burst<'_> {
+    fn drop(&mut self) {
+        self.writes.detach_all();
+    }
+}
+
+impl Burst<'_> {
+    /// Sends `w`'s write, once the controller has fewer than [`WINDOW`] in flight, on the
+    /// condition that its node's record is still at `node_rev` (#181, Q182 a); a first try whose
+    /// node's record changed reads that record again.
+    async fn write(&mut self, node_rev: u64, w: Write) {
+        let permit = self.ctl.placing.permit().await;
+        let store = self.ctl.store.clone();
+        let name = self.nodes[w.pos].0.metadata.name.clone();
+        self.writes.spawn(async move {
+            let _permit = permit;
+            let at = (w.key.clone(), w.rev);
+            let answer = match node_refs::place(&store, &name, node_rev, at, w.value.clone()).await
             {
-                Placed::Done => {
-                    cands.assume(pos, inst.spec.memory_mib);
-                    placed += 1;
-                    break;
-                }
-                Placed::NodeChanged if again => match node_refs::read_node(&ctl.store, name).await?
-                {
-                    Some((n, r))
-                        if n.metadata.uid == uid
-                            && cands.takes_now(&n, ctl.live.is_live(uid), inst.spec.memory_mib)
-                            && volumes_ok(&n) =>
-                    {
-                        node_rev = r;
-                    }
-                    _ => break,
-                },
-                // Changed concurrently (user update or delete; or the node, twice): next pass
-                // will see it.
-                Placed::NodeChanged | Placed::ObjectChanged => break,
+                Ok(Placed::NodeChanged) if w.again => node_refs::read_node(&store, &name)
+                    .await
+                    .map(|read| Answer::NodeRead(read.map(Box::new))),
+                placed => placed.map(Answer::Placed),
+            };
+            (w, answer)
+        });
+    }
+
+    /// Takes the next answer. Only the node's record changed (a report, its reachability), and
+    /// still the same node and still fit: tried once more in this pass. Otherwise the room is given
+    /// back, and the next pass sees the instance again (changed by its user, or still pending).
+    async fn settle(&mut self) {
+        let Some(joined) = self.writes.join_next().await else {
+            return;
+        };
+        let (w, answer) = match joined {
+            Ok(done) => done,
+            Err(e) => {
+                self.failed.get_or_insert(e.into());
+                return;
             }
+        };
+        let read = match answer {
+            Ok(Answer::Placed(Placed::Done)) => {
+                self.placed += 1;
+                return;
+            }
+            Ok(Answer::NodeRead(read)) => read.map(|b| *b),
+            Ok(Answer::Placed(_)) => None,
+            Err(e) => {
+                self.failed.get_or_insert(e);
+                None
+            }
+        };
+        self.cands.release(w.pos, w.mem);
+        let uid = self.nodes[w.pos].0.metadata.uid;
+        if let Some((n, r)) = read
+            && self.failed.is_none()
+            && n.metadata.uid == uid
+            && self.cands.takes_now(&n, self.ctl.live.is_live(uid), w.mem)
+            && volumes_ok(self.world, &w.needs, &n)
+        {
+            self.cands.assume(w.pos, w.mem);
+            self.write(r, Write { again: false, ..w }).await;
         }
     }
-    Ok(placed)
 }
 
 /// What the instances of a pass say, before any placement.
@@ -374,6 +544,16 @@ mod tests {
 
     async fn controller() -> (tempfile::TempDir, Controller) {
         let (dir, store) = store().await;
+        let key = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
+        (dir, Controller::new(store, key))
+    }
+
+    /// [`controller`], its store's reads and writes answered within 60 s: a test may hold the
+    /// apply for longer than the store's read or write timeout.
+    async fn patient_controller() -> (tempfile::TempDir, Controller) {
+        let (dir, store) = store().await;
+        let long = std::time::Duration::from_secs(60);
+        let store = store.with_timeouts(long, long);
         let key = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
         (dir, Controller::new(store, key))
     }
@@ -669,6 +849,494 @@ mod tests {
             on_uid(&ctl, "a").await,
             Some(crate::node_index::tests::node_uid("n1"))
         );
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// Waits until the store was asked `writes` writes in all (refused ones included), before
+    /// `by`. Whether it was.
+    async fn until_writes(
+        store: &torngat_store::Store,
+        writes: u64,
+        by: tokio::time::Instant,
+    ) -> bool {
+        while store.op_counts().1 < writes {
+            if tokio::time::Instant::now() >= by {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        true
+    }
+
+    /// #157: a pass sends its placements without waiting for each answer. With the store's apply
+    /// held, all three are written before the first is answered; once it goes on, all three are
+    /// placed, one write each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn placements_are_written_before_the_first_is_answered() {
+        let (_dir, ctl) = patient_controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        for name in ["a", "b", "c"] {
+            put_instance(&ctl, name, instance(name, None, &[])).await;
+        }
+        let read = read_nodes(&ctl).await.unwrap();
+        let writes = ctl.store.op_counts().1;
+        let held = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        ctl.store.stall_apply_until(held).unwrap();
+        let pass = tokio::spawn({
+            let ctl = ctl.clone();
+            async move { schedule_from(&ctl, read, None, 1000).await.unwrap() }
+        });
+        let by = held - std::time::Duration::from_secs(1);
+        assert!(
+            until_writes(&ctl.store, writes + 3, by).await,
+            "{} of 3 placements written while none is answered",
+            ctl.store.op_counts().1 - writes
+        );
+        assert!(!pass.is_finished(), "answered while the apply was held");
+        assert_eq!(pass.await.unwrap(), 3);
+        assert_eq!(ctl.store.op_counts().1 - writes, 3);
+        for name in ["a", "b", "c"] {
+            assert_eq!(on(&ctl, name).await, Some(n("n1")), "{name}");
+        }
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// #181 with #157 (spec case 2): ten placements decided from a reading taken before the node's
+    /// removal marked its record are all in flight together, and all ten are refused: the record
+    /// read again shows the node unfit, nothing lands after the mark, and every instance waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ten_placements_in_flight_are_refused_after_the_removals_mark() {
+        let (_dir, ctl) = patient_controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        let names: Vec<String> = (0..10).map(|i| format!("i{i}")).collect();
+        for name in &names {
+            put_instance(&ctl, name, instance(name, None, &[])).await;
+        }
+        let read = read_nodes(&ctl).await.unwrap();
+        // The removal's mark (as `a_placement_racing_a_removal_is_refused`).
+        let key = keys::node(&n("n1")).unwrap();
+        let v = ctl.store.get(&key).await.unwrap().unwrap();
+        let mut node: Node = serde_json::from_slice(&v.value).unwrap();
+        node.status.phase = NodePhase::Decommissioned;
+        let marked = ctl
+            .store
+            .put(
+                key.clone(),
+                serde_json::to_vec(&node).unwrap(),
+                Precondition::Revision(v.revision),
+            )
+            .await
+            .unwrap();
+        let writes = ctl.store.op_counts().1;
+        let held = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        ctl.store.stall_apply_until(held).unwrap();
+        let pass = tokio::spawn({
+            let ctl = ctl.clone();
+            async move { schedule_from(&ctl, read, None, 1000).await.unwrap() }
+        });
+        let by = held - std::time::Duration::from_secs(1);
+        assert!(
+            until_writes(&ctl.store, writes + 10, by).await,
+            "{} of 10 placements in flight together",
+            ctl.store.op_counts().1 - writes
+        );
+        assert_eq!(pass.await.unwrap(), 0);
+        // Ten writes, all refused: none tried again on a node unfit.
+        assert_eq!(ctl.store.op_counts().1 - writes, 10);
+        for name in &names {
+            assert_eq!(on(&ctl, name).await, None, "{name}");
+            assert_eq!(on_uid(&ctl, name).await, None, "{name}");
+        }
+        assert_eq!(ctl.store.get(&key).await.unwrap().unwrap().revision, marked);
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// Puts node `name` with `mem_mib` of memory, `compute`, active and live.
+    async fn put_node_of(ctl: &Controller, name: &str, mem_mib: u64) {
+        let node = json!({
+            "metadata": {"name": name, "scope": torngat_api::Scope::Platform, "uid": crate::node_index::tests::node_uid(name), "generation": 1},
+            "spec": {"roles": ["compute"]},
+            "status": {"phase": "active", "compute": {"state": "active"}, "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": mem_mib << 20}]}},
+        });
+        ctl.store
+            .put(
+                keys::node(&n(name)).unwrap(),
+                serde_json::to_vec(&node).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        ctl.live.touch(&crate::node_index::tests::caller(name));
+    }
+
+    /// The nodes of a burst, their memory (MiB), and most instances on one: 32, 40 (by count) and
+    /// 16 instances of 64 MiB, 88 in all.
+    const BURST_NODES: [(&str, u64); 3] = [("n1", 2048), ("n2", 4096), ("n3", 1024)];
+    const BURST_MAX: usize = 40;
+    /// Instances of a burst (of 64 MiB each, [`instance`]): all fit.
+    const BURST: usize = 80;
+
+    /// Every instance of a burst, by name, as a store has it at its end: each on one node, and no
+    /// node over its memory or its count. Also that the changes `placed` saw (by instance, how many
+    /// writes put it on a node) place each once.
+    async fn check_burst(store: &torngat_store::Store, placed: &HashMap<String, usize>) {
+        let mut on_node: HashMap<Uuid, (u64, usize)> = HashMap::new();
+        for i in 0..BURST {
+            let name = format!("i{i:03}");
+            let v = store
+                .get(&crate::node_index::tests::ikey(&name))
+                .await
+                .unwrap()
+                .unwrap();
+            let inst: Instance = serde_json::from_slice(&v.value).unwrap();
+            let uid = inst.status.node_uid.expect("an instance lost");
+            let node = inst.status.node.unwrap();
+            assert_eq!(uid, crate::node_index::tests::node_uid(node.as_str()));
+            let e = on_node.entry(uid).or_default();
+            e.0 += inst.spec.memory_mib;
+            e.1 += 1;
+            assert_eq!(
+                placed.get(&name),
+                Some(&1),
+                "{name}: placed {:?} times",
+                placed.get(&name)
+            );
+        }
+        for (name, mem) in BURST_NODES {
+            let (used, count) = on_node
+                .get(&crate::node_index::tests::node_uid(name))
+                .copied()
+                .unwrap_or_default();
+            assert!(
+                used <= mem && count <= BURST_MAX,
+                "{name}: {used} MiB, {count}"
+            );
+        }
+    }
+
+    /// Counts, from a watch of the instances, the writes that put each on a node.
+    fn count_placements(events: &[torngat_store::Event], placed: &mut HashMap<String, usize>) {
+        for ev in events {
+            let Some(value) = &ev.value else { continue };
+            if let Ok(i) = serde_json::from_slice::<Instance>(value)
+                && i.status.node.is_some()
+            {
+                *placed.entry(i.metadata.name.to_string()).or_default() += 1;
+            }
+        }
+    }
+
+    /// Takes every change the watch has until none comes for `quiet`.
+    async fn drain(
+        watch: &mut torngat_store::Watch,
+        quiet: std::time::Duration,
+        placed: &mut HashMap<String, usize>,
+    ) {
+        while let Ok(group) = tokio::time::timeout(quiet, watch.next_group()).await {
+            count_placements(&group.unwrap(), placed);
+        }
+    }
+
+    /// #157, spec 2.6: a pass stopped in the middle of a burst (its task aborted after a number of
+    /// writes chosen by the seed, with writes in flight: for half of the seeds the store's apply is
+    /// held), then passes run again: every instance is on exactly one node, placed by exactly one
+    /// write, and no node holds more than its memory or its count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_instance_is_placed_twice_or_lost_when_the_scheduler_is_stopped_mid_burst() {
+        let mut mid_burst = 0;
+        for seed in 0..8u64 {
+            let mut rng = torngat_store::testnet::SplitMix64::new(seed);
+            let (_dir, ctl) = patient_controller().await;
+            for (name, mem) in BURST_NODES {
+                put_node_of(&ctl, name, mem).await;
+            }
+            for i in 0..BURST {
+                let name = format!("i{i:03}");
+                put_instance(&ctl, &name, instance(&name, None, &[])).await;
+            }
+            let mut watch = ctl.store.watch(keys::all_instances().unwrap());
+            // Held, the pass writes a window's worth and waits.
+            let held = seed % 2 == 1;
+            let stop_after = 1 + rng.below(if held { WINDOW } else { BURST } as u64);
+            let writes = ctl.store.op_counts().1;
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            if held {
+                ctl.store.stall_apply_until(until).unwrap();
+            }
+            let pass = tokio::spawn({
+                let ctl = ctl.clone();
+                async move { schedule_with(&ctl, None, BURST_MAX).await }
+            });
+            let by = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            assert!(
+                until_writes(&ctl.store, writes + stop_after, by).await,
+                "seed {seed}: {stop_after} writes never made"
+            );
+            // Counted only while held: an apply that went on may have let the pass end.
+            if held && tokio::time::Instant::now() < until {
+                assert!(!pass.is_finished(), "seed {seed}: answered while held");
+                mid_burst += usize::from(!pass.is_finished());
+            }
+            pass.abort();
+            let _ = pass.await;
+            // Passes again until nothing is left (the first ones may still meet writes of the
+            // stopped one that land).
+            for _ in 0..10 {
+                if schedule_with(&ctl, None, BURST_MAX).await.unwrap() == 0 {
+                    break;
+                }
+            }
+            let mut placed = HashMap::new();
+            drain(
+                &mut watch,
+                std::time::Duration::from_millis(300),
+                &mut placed,
+            )
+            .await;
+            check_burst(&ctl.store, &placed).await;
+            ctl.store.shutdown().await.unwrap();
+        }
+        // At least every held seed was stopped with its writes in flight.
+        assert!(mid_burst >= 4, "{mid_burst} of 8 passes stopped mid-burst");
+    }
+
+    /// #157, spec 2.6 (case 6): the same across a real change of leader on three replicas. The
+    /// leader's pass is in the middle of a burst, its apply held so that none of its writes is
+    /// answered, when it is cut off from the others; it goes on deciding, deposed, while the new
+    /// leader's passes place what is left. Once the old one is back: every instance on exactly one
+    /// node, placed by one write, no node over its memory or its count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_instance_is_placed_twice_or_lost_across_a_change_of_leader() {
+        use torngat_store::testnet::TestNet;
+        use torngat_store::{Store, default_config};
+        for seed in 0..3u64 {
+            let mut rng = torngat_store::testnet::SplitMix64::new(seed);
+            let net = TestNet::default();
+            let dirs: Vec<tempfile::TempDir> =
+                (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+            let mut stores = Vec::new();
+            for (i, d) in dirs.iter().enumerate() {
+                let id = i as u64 + 1;
+                let s = Store::open(d.path(), id, default_config(), net.factory(id))
+                    .await
+                    .unwrap();
+                net.register(id, s.raft().clone());
+                stores.push(s);
+            }
+            stores[0]
+                .initialize(
+                    (1..=3)
+                        .map(|id| (id, torngat_store::Node::default()))
+                        .collect(),
+                )
+                .await
+                .unwrap();
+            let leader = |not: Option<u64>| {
+                let stores = stores.clone();
+                async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        loop {
+                            if let Some(s) = stores
+                                .iter()
+                                .find(|s| s.believes_leader() && Some(s.id()) != not)
+                            {
+                                return s.clone();
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    })
+                    .await
+                    .expect("a leader")
+                }
+            };
+            let first = leader(None).await;
+            // Its writes give up after 2 s, so that the deposed pass ends within the test.
+            let old = Controller::new(
+                first.clone().with_timeouts(
+                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(2),
+                ),
+                Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+            );
+            for (name, mem) in BURST_NODES {
+                put_node_of(&old, name, mem).await;
+            }
+            for i in 0..BURST {
+                let name = format!("i{i:03}");
+                put_instance(&old, &name, instance(&name, None, &[])).await;
+            }
+            // A replica that keeps a majority, whichever of the two leads next.
+            let follower = stores.iter().find(|s| s.id() != first.id()).unwrap();
+            let mut watch = follower.watch(keys::all_instances().unwrap());
+            let stop_after = 1 + rng.below(WINDOW as u64);
+            let writes = first.op_counts().1;
+            let held = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            first.stall_apply_until(held).unwrap();
+            let pass = tokio::spawn({
+                let old = old.clone();
+                async move { schedule_with(&old, None, BURST_MAX).await }
+            });
+            let by = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            assert!(
+                until_writes(&first, writes + stop_after, by).await,
+                "seed {seed}"
+            );
+            net.isolate(first.id());
+            assert!(
+                !pass.is_finished(),
+                "seed {seed}: the burst ended before its leader was cut off"
+            );
+            let next = leader(Some(first.id())).await;
+            let new = Controller::new(
+                next.clone(),
+                Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+            );
+            let end = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                for (name, _) in BURST_NODES {
+                    new.live.touch(&crate::node_index::tests::caller(name));
+                }
+                // Its first reads can be refused while it takes over.
+                if let Ok(0) = schedule_with(&new, None, BURST_MAX).await {
+                    let mut all = true;
+                    for i in 0..BURST {
+                        let key = crate::node_index::tests::ikey(&format!("i{i:03}"));
+                        let v = next.get(&key).await.unwrap().unwrap();
+                        all &= serde_json::from_slice::<Instance>(&v.value)
+                            .unwrap()
+                            .status
+                            .node
+                            .is_some();
+                    }
+                    if all {
+                        break;
+                    }
+                }
+                assert!(
+                    tokio::time::Instant::now() < end,
+                    "seed {seed}: never all placed"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            // The deposed pass ends: on its writes' unknown outcome, or once its replica knows it
+            // no longer leads.
+            tokio::time::timeout(std::time::Duration::from_secs(20), pass)
+                .await
+                .expect("the deposed pass ends")
+                .unwrap()
+                .ok();
+            net.heal();
+            let mut placed = HashMap::new();
+            drain(
+                &mut watch,
+                std::time::Duration::from_millis(500),
+                &mut placed,
+            )
+            .await;
+            check_burst(&next, &placed).await;
+            for s in &stores {
+                s.shutdown().await.unwrap();
+            }
+        }
+    }
+
+    /// #157 ([`Placing`]): a pass reads the instances only once every placement write taken before
+    /// it on its controller is answered. With one such write still in flight (its permit held
+    /// here), a pass reads no instance and does not end; once it is answered, the pass goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_waits_for_the_placements_written_before_it() {
+        let (_dir, ctl) = controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        let read = read_nodes(&ctl).await.unwrap();
+        let in_flight = ctl.placing.permit().await.unwrap();
+        let reads = ctl.store.op_counts().0;
+        let pass = tokio::spawn({
+            let ctl = ctl.clone();
+            async move { schedule_from(&ctl, read, None, 1000).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(ctl.store.op_counts().0, reads, "instances read");
+        assert!(!pass.is_finished(), "ended with a write in flight");
+        drop(in_flight);
+        let placed = tokio::time::timeout(std::time::Duration::from_secs(10), pass)
+            .await
+            .expect("the pass goes on")
+            .unwrap();
+        assert_eq!(placed, 1);
+        assert_eq!(on(&ctl, "a").await, Some(n("n1")));
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// #157 (docs/SECURITY-NOTES.md, node references): two placements of one instance in flight
+    /// together, read at the same revision and sent to two nodes, are both written before either
+    /// is answered; exactly one lands, the other is refused as "object changed".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_placements_of_one_instance_in_flight_land_once() {
+        let (_dir, ctl) = patient_controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        put_node(&ctl, "n2", json!({"roles": ["compute"]})).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        let key = crate::node_index::tests::ikey("a");
+        let rev = ctl.store.get(&key).await.unwrap().unwrap().revision;
+        let nodes = read_nodes(&ctl).await.unwrap();
+        let writes = ctl.store.op_counts().1;
+        let held = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        ctl.store.stall_apply_until(held).unwrap();
+        let tries: Vec<_> = nodes
+            .iter()
+            .map(|(node, node_rev)| {
+                let (store, key) = (ctl.store.clone(), key.clone());
+                let (name, node_rev) = (node.metadata.name.clone(), *node_rev);
+                let mut inst: Instance = serde_json::from_slice(&instance("a", None, &[])).unwrap();
+                inst.status.node = Some(name.clone());
+                inst.status.node_uid = Some(node.metadata.uid);
+                let value = serde_json::to_vec(&inst).unwrap();
+                tokio::spawn(async move {
+                    node_refs::place(&store, &name, node_rev, (key, rev), value)
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect();
+        let by = held - std::time::Duration::from_secs(1);
+        assert!(
+            until_writes(&ctl.store, writes + 2, by).await,
+            "both in flight"
+        );
+        let mut answers = Vec::new();
+        for t in tries {
+            answers.push(t.await.unwrap());
+        }
+        answers.sort_by_key(|p| *p != Placed::Done);
+        assert_eq!(answers, [Placed::Done, Placed::ObjectChanged]);
+        assert!(on(&ctl, "a").await.is_some());
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// #157: a refused placement gives its room back in the pass ([`Candidates::release`]). On a
+    /// node with room for one instance, the first write is refused because the node's record
+    /// changed since the pass read it (a report: the same node, still fit); the room it held is
+    /// free again, so the placement tried again in the same pass fits, and lands on that node.
+    /// Kept, that room would fill the node and the instance would wait for the next pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_placement_gives_its_room_back() {
+        let (_dir, ctl) = controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        let read = read_nodes(&ctl).await.unwrap();
+        put_node_reporting(
+            &ctl,
+            "n1",
+            json!({"roles": ["compute"]}),
+            json!({"state": "active", "instances": 0}),
+        )
+        .await;
+        let writes = ctl.store.op_counts().1;
+        assert_eq!(schedule_from(&ctl, read, None, 1).await.unwrap(), 1);
+        // The refused write and the one tried again.
+        assert_eq!(ctl.store.op_counts().1 - writes, 2);
+        assert_eq!(on(&ctl, "a").await, Some(n("n1")));
         ctl.store.shutdown().await.unwrap();
     }
 }

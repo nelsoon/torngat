@@ -2242,7 +2242,9 @@ fn wait_applied_is_called_only_where_allowed() {
 /// its node record is as read), the API's join tokens (`crates/apiserver/src/join_tokens.rs`,
 /// #181: a token bound to a name made on the condition that the name has no node record and no
 /// identity), the node index's tests (`crates/controller/src/node_index/tests.rs`: a
-/// transaction's changes reach a node whole), the serving program's handle
+/// transaction's changes reach a node whole), the leader's operation pass
+/// (`crates/controller/src/ops.rs`, #157: an operation done and its instance's link cleared in one
+/// write, on the condition that the instance is as read), the serving program's handle
 /// (`crates/seam/src/lib.rs`, #144 S2-2: it passes a transaction on once its conditions are on
 /// its read list and its operations on its write list) with its tests (`crates/seam/src/tests.rs`)
 /// and `Node.Remove` (`crates/seam/src/operations/remove.rs`, the API's node deletion of #240 RR-6
@@ -2250,7 +2252,7 @@ fn wait_applied_is_called_only_where_allowed() {
 /// name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 12] = [
+    const ALLOWED: [&str; 13] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
@@ -2260,6 +2262,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/apiserver/src/crud.rs",
         "crates/apiserver/src/join_tokens.rs",
         "crates/controller/src/node_index/tests.rs",
+        "crates/controller/src/ops.rs",
         "crates/seam/src/lib.rs",
         "crates/seam/src/operations/remove.rs",
         "crates/seam/src/tests.rs",
@@ -2297,7 +2300,8 @@ fn transact_is_called_only_where_allowed() {
 /// node (`crates/controller/src/node_refs.rs`, #181, likewise), the API's objects made on a node
 /// (`crates/apiserver/src/crud.rs`, #181, likewise), the API's join tokens
 /// (`crates/apiserver/src/join_tokens.rs`, #181, likewise), the node index's tests
-/// (`crates/controller/src/node_index/tests.rs`), `Node.Remove`
+/// (`crates/controller/src/node_index/tests.rs`), the leader's operation pass
+/// (`crates/controller/src/ops.rs`, #157, likewise), `Node.Remove`
 /// (`crates/seam/src/operations/remove.rs`, #144 S2-2, likewise) and the serving program's
 /// handle's tests (`crates/seam/src/tests.rs`). (A struct literal or
 /// a decoded entry is not caught by a name: those are for tests and the decoders.)
@@ -2316,6 +2320,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/crud.rs"
             || f == "crates/apiserver/src/join_tokens.rs"
             || f == "crates/controller/src/node_index/tests.rs"
+            || f == "crates/controller/src/ops.rs"
             || f == "crates/seam/src/operations/remove.rs"
             || f == "crates/seam/src/tests.rs"
     };
