@@ -199,7 +199,11 @@ pub fn role_lines(v: &Value) -> Vec<String> {
                 match p.get("from").and_then(Value::as_str) {
                     Some("node") => format!("{effective} (set on the node)"),
                     Some("role") => format!("{effective} (set on the role)"),
-                    Some(_) => format!("{effective} ({})", field(p, "/reason")),
+                    // `health`, or a later release's word: its reason, when there is one.
+                    Some(_) => match p.get("reason").and_then(Value::as_str) {
+                        Some(reason) => format!("{effective} ({reason})"),
+                        None => effective,
+                    },
                     None => effective,
                 }
             });
@@ -833,6 +837,8 @@ mod tests {
             {"role": "storage"},
             placed(json!({"effective": "ineligible", "from": "health", "reason": "error"}),
                 "error: the node reports \u{1b}[2J"),
+            // A `from` of a later release, with no reason.
+            placed(json!({"effective": "ineligible", "from": "schedule"}), "ready"),
         ]}});
         assert_eq!(
             role_lines(&v),
@@ -843,6 +849,7 @@ mod tests {
                 "compute: eligible; ready, 12 instance(s)",
                 "controller: ready: voter",
                 "compute: ineligible (error); error: the node reports ^[[2J",
+                "compute: ineligible; ready",
             ]
         );
         assert!(role_lines(&json!({"status": {}})).is_empty());

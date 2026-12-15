@@ -62,7 +62,8 @@ pub const HEALTH_NODE_STILL_HOLDS: &str = "node_still_holds";
 /// `health.reason`: the node is recorded `offline` (`status.reachability`, #167 PR 7); its last
 /// health is under [`RoleHealth::last`]. Set by the view only ([`roles_view`]).
 pub const HEALTH_NODE_OFFLINE: &str = "node_offline";
-/// `health.reason`: the node reports no hardware acceleration ([`super::COMPUTE_ERROR_NO_ACCELERATION`]).
+/// `health.reason`: the node reports no hardware acceleration
+/// ([`super::COMPUTE_ERROR_NO_ACCELERATION`]).
 pub const HEALTH_NO_ACCELERATION: &str = super::COMPUTE_ERROR_NO_ACCELERATION;
 /// `health.reason`: `compute` is held and the node has reported nothing of it (never sent,
 /// dropped as invalid, dropped by a restore).
@@ -78,7 +79,8 @@ pub const HEALTH_MEMBER_ERROR: &str = "member_error";
 pub const HEALTH_REMOVAL_UNREADABLE: &str = "removal_unreadable";
 
 /// Every health reason this release sets, the token of the node's `error` apart (one a later
-/// release adds is shown as it comes). Only ever added to.
+/// release adds is shown as it comes), and `node_offline`, which nothing sets before reachability
+/// (#167 PR 7). Only ever added to.
 pub const HEALTH_REASONS: [&str; 11] = [
     HEALTH_WAITING,
     HEALTH_FORCE_WAITS,
@@ -407,9 +409,10 @@ impl Node {
     }
 
     /// The effective placement of `role` (spec 5.1), computed at each placement and at each read,
-    /// never written: what an administrator set ([`super::NodeSpec::configured_placement`], rows 1 and 2),
-    /// then `ineligible` from the role's health unless it is `ready` (row 3, the derived
-    /// placement). Only `compute` takes a placement in this release.
+    /// never written: what an administrator set ([`super::NodeSpec::configured_placement`], rows
+    /// 1 and 2), then `ineligible` from the role's health unless it is `ready` (row 3, the
+    /// derived placement). Only `compute` takes a placement in this release.
+    /// A decision must call [`Self::takes_instances`]: a role but `compute` is not closed here.
     pub fn placement_of(&self, role: Role) -> EffectivePlacement {
         let set = self.spec.configured_placement(role);
         // Only `compute` takes work by its health: another role's is what was set.

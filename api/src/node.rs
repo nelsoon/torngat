@@ -895,8 +895,8 @@ pub struct NodeSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<crate::Name>,
     /// Whether new work is placed on the node, set by an administrator (#167, owner's decisions
-    /// Q256, Q257 a): the parent of every role's ([`NodeSpec::configured_placement`]). Not written when
-    /// `eligible`. `maintenance` is refused by this release's update (Q258 a).
+    /// Q256, Q257 a): the parent of every role's ([`NodeSpec::configured_placement`]). Not
+    /// written when `eligible`. `maintenance` is refused by this release's update (Q258 a).
     #[serde(default, skip_serializing_if = "Placement::is_eligible")]
     pub placement: Placement,
     /// The placement of a role the node holds, set by an administrator: only `compute` takes one
@@ -1042,8 +1042,8 @@ pub enum PlacementFrom {
     Unknown,
 }
 
-/// A role's effective placement ([`NodeSpec::configured_placement`], [`Node::placement_of`]); `from` is
-/// absent when `eligible`.
+/// A role's effective placement ([`NodeSpec::configured_placement`], [`Node::placement_of`]);
+/// `from` is absent when `eligible`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EffectivePlacement {
     pub state: Placement,
