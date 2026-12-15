@@ -525,13 +525,14 @@ impl Watch {
     }
 
     /// What this replica reports (Q273 b), once it has had no working leader for
-    /// [`Timing::no_leader`] (counted from its join at the earliest, Q283 a), no refusal of it as removed is noted and no round in that time agreed
-    /// on a leader (known or introduced; a dropped one is none), from the round of the last
-    /// failed sample only ([`Last`]; a round made before this replica saw its own id in its
-    /// committed membership is none, Q280 b: a member still joining reports nothing and its role
-    /// shows `starting`): none made, nothing; every answer `NONE`, whatever their number, is
-    /// [`Report::NoLeader`]; some voter naming a leader is [`Stuck::Named`]; no answer it can use
-    /// is [`Stuck::Unanswered`]; no voter to ask is [`Stuck::Unasked`].
+    /// [`Timing::no_leader`] (counted from its join at the earliest, Q283 a), no refusal of it as
+    /// removed is noted and no round in that time agreed on a leader (known or introduced; a
+    /// dropped one is none), from the round of the last failed sample only ([`Last`]; a round made
+    /// before this replica saw its own id in its committed membership is none, Q280 b: a member
+    /// still joining reports nothing and its role shows `starting`): none made, nothing; every
+    /// answer `NONE`, whatever their number, is [`Report::NoLeader`]; some voter naming a leader is
+    /// [`Stuck::Named`]; no answer it can use is [`Stuck::Unanswered`]; no voter to ask is
+    /// [`Stuck::Unasked`].
     fn report(&self) -> Option<Report> {
         // Q283 a: counted from the join at the earliest; a member joined at its watch's start (a
         // restart with a membership that holds it) counts from its start, as before.

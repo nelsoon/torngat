@@ -242,6 +242,8 @@ struct Member {
     config: openraft::Config,
     /// Its listener's answers to `Cluster.Leader` ([`Gated`]).
     answers: Arc<Gated>,
+    /// The rule's durations of its guard and its listener ([`Q`] unless a test sets others).
+    timing: Timing,
 }
 
 /// Tests: a member's answers to `Cluster.Leader` held while closed (open by default), and when the
@@ -321,6 +323,7 @@ impl Member {
             formers: false,
             config: torngat_store::default_config(),
             answers: Arc::default(),
+            timing: Q,
         }
     }
 
@@ -374,12 +377,13 @@ impl Member {
     /// its own addition), its guard following its replica, as `run_controller` does.
     async fn start(&mut self, ca: &Arc<Ca>, uid: ClusterUid, bootstrap: Option<&MemberLeader>) {
         let wired = self.open(ca, uid).await;
-        let guard = Guard::new(Instant::now(), Q);
+        let guard = Guard::new(Instant::now(), self.timing);
         let watch = guard.follow(wired.clone());
         let (left_tx, left) = tokio::sync::watch::channel(false);
         // Which leader it follows, as `run_controller`'s listener answers it (#141).
         let naming = gated(naming(watch.clone()), self.answers.clone());
-        let meeting = OldVoter::new(watch, self.data.path().to_path_buf(), Q, left_tx).meeting();
+        let meeting =
+            OldVoter::new(watch, self.data.path().to_path_buf(), self.timing, left_tx).meeting();
         let listener = match bootstrap {
             None if self.formers => wired.controller_listener(),
             b => wired.listener(b.map(member::bootstrap)),
@@ -2578,9 +2582,15 @@ async fn a_joining_member_reports_nothing_until_its_id_is_committed() {
 /// at once, its time without a leader counted from its start).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_joined_member_s_minute_without_a_leader_counts_from_its_join() {
+    // A longer `no_leader` for the standby, so the three stops fit well within it.
+    let timing = Timing {
+        no_leader: Duration::from_secs(3),
+        ..Q
+    };
     let mut t = Three::form().await;
     let (ca, uid) = (t.ca.clone(), t.uid);
     t.m.push(Member::new(uid, 4).await);
+    t.m[3].timing = timing;
     let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
     let s = t.m[l as usize - 1].store().clone();
     let record = torngat_members::Record {
@@ -2598,21 +2608,22 @@ async fn a_joined_member_s_minute_without_a_leader_counts_from_its_join() {
     torngat_members::pin(&s, 4, &t.m[3].spki).await.unwrap();
     let boot = t.m[l as usize - 1].leader();
     t.m[3].start(&ca, uid, Some(&boot)).await;
-    tokio::time::sleep(Q.no_leader * 2).await;
+    tokio::time::sleep(timing.no_leader * 2).await;
     let w4 = t.m[3].watch();
-    assert!(w4.without_leader() >= Q.no_leader);
+    assert!(w4.without_leader() >= timing.no_leader);
     let raft = s.raft().clone();
     let adding = tokio::spawn(async move { raft.add_learner(4, Node::default(), false).await });
-    within("joined", || w4.committed().1.contains(&4)).await;
-    let joined = Instant::now();
+    within("joined", || w4.joined_at().is_some()).await;
     for i in [0, 1, 2] {
         t.m[i].stop().await;
     }
+    // The watch's own stamp; the window with no report must not shrink to nothing.
+    let quiet = w4.joined_at().unwrap() + timing.no_leader - timing.sample * 2;
     assert!(
-        Instant::now() < joined + Q.no_leader / 2,
+        Instant::now() + timing.no_leader / 2 < quiet,
         "the voters took too long to stop"
     );
-    while Instant::now() < joined + Q.no_leader - Q.sample * 2 {
+    while Instant::now() < quiet {
         assert_eq!(t.m[3].fault(), None, "reported within a minute of its join");
         assert_eq!(
             t.m[3].stuck_lines(),
