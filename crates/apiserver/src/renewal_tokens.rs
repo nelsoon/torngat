@@ -13,10 +13,9 @@ use axum::http::header;
 use axum::response::IntoResponse;
 use torngat_api::join::{CreateRenewalTokenRequest, RenewalTokenInfo};
 use torngat_api::node::{Node, NodePhase};
-use torngat_pki::{NodeIdentity, RenewalToken};
-use torngat_store::{Precondition, StoreError};
+use torngat_pki::RenewalToken;
 
-use crate::handlers::{body, decode, identity_key, name, node_key};
+use crate::handlers::{body, decode, name, node_key};
 use crate::{ApiError, AppState};
 
 /// The custom method on a node: `{node}:renewalToken`.
@@ -44,7 +43,7 @@ pub async fn post_node(
         )));
     }
     let cur = st
-        .store
+        .seam
         .get(&node_key(&n)?)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("platform/nodes/{n}")))?;
@@ -54,31 +53,13 @@ pub async fn post_node(
             "node {n} is being removed"
         )));
     }
-    let ikey = identity_key(&n)?;
-    let Some(iv) = st.store.get(&ikey).await? else {
-        return Err(ApiError::FailedPrecondition(format!(
-            "node {n} has no identity: it was removed, join it again"
-        )));
-    };
-    let mut ident: NodeIdentity = serde_json::from_slice(&iv.value)?;
     let token = RenewalToken::generate(n.clone()).map_err(|e| ApiError::Internal(e.to_string()))?;
     let rec = token.record(time::OffsetDateTime::now_utc(), req.ttl());
-    let replaced = ident.renewal_token.replace(rec.clone()).is_some();
-    // On the identity read: a node removed meanwhile gets no token, and one renewed meanwhile
-    // keeps its new expiry.
-    st.store
-        .put(
-            ikey,
-            serde_json::to_vec(&ident)?,
-            Precondition::Revision(iv.revision),
-        )
-        .await
-        .map_err(|e| match e {
-            StoreError::PreconditionFailed { .. } => {
-                ApiError::Aborted("the node's identity changed; retry".into())
-            }
-            e => e.into(),
-        })?;
+    // `Node.RenewalToken` (owner's decision Q322 a): the controller program checks the node again
+    // and puts the record (the hash of the secret, never the secret) in its identity, on the
+    // identity read: a node removed meanwhile gets no token, and one renewed meanwhile keeps its new
+    // expiry.
+    let replaced = st.seam.renewal_token(&n, rec.clone()).await?;
     tracing::info!(node = %n, expire_time = %rec.expire_time, replaced, "renewal token created");
     // The secret appears in this response only: never cache it.
     Ok((

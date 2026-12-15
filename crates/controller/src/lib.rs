@@ -116,6 +116,10 @@ impl Liveness {
 #[derive(Debug, Clone)]
 pub struct Controller {
     pub store: Store,
+    /// The serving program's handle on [`Controller::store`] (#144 S2-2): what the control
+    /// service and the node index reach the store through, each call checked against the
+    /// serving program's lists.
+    pub seam: torngat_seam::Seam,
     pub live: Liveness,
     /// Requests to the nodes connected to this controller.
     pub links: links::Links,
@@ -157,6 +161,7 @@ impl std::fmt::Debug for ServedIndex {
 
 impl Controller {
     pub fn new(store: Store, platform_key: Arc<PlatformKey>) -> Self {
+        let seam = torngat_seam::Seam::serving(store.clone());
         Self {
             live: Liveness::default(),
             links: links::Links::default(),
@@ -165,11 +170,12 @@ impl Controller {
             ca: None,
             cluster: None,
             boot_nonces: Arc::default(),
-            leader: leader::Leader::unnamed(store.clone()),
-            current: leader::Current::new(store.clone()),
+            leader: leader::Leader::unnamed(seam.clone()),
+            current: leader::Current::new(seam.clone()),
             control_protocol: torngat_proto::protocol::Speaks::THIS_RELEASE,
             #[cfg(any(test, feature = "test-util"))]
             served_index: ServedIndex::default(),
+            seam,
             store,
         }
     }

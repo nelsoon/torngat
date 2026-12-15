@@ -48,6 +48,7 @@ use torngat_api::node::{
 use torngat_members::cleared::How;
 use torngat_members::removal::Removal;
 use torngat_members::{MemberError, Members, removal};
+use torngat_seam::Unbuilt;
 
 use crate::auth::ClientKey;
 use crate::handlers::{body, name, node_key, query};
@@ -119,7 +120,7 @@ async fn force_remove_role(
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
-    if st.store.get(&node_key(&n)?).await?.is_none() {
+    if st.seam.get(&node_key(&n)?).await?.is_none() {
         return Err(ApiError::NotFound(format!("platform/nodes/{n}")));
     }
     match (req.role.member_kind(), req.member) {
@@ -152,7 +153,7 @@ async fn compute_step(
     step: impl Fn(&Removal) -> Option<Removal>,
 ) -> Result<(Option<Removal>, bool), ApiError> {
     let applied = AtomicBool::new(false);
-    let r = removal::change(&st.store, n, Role::Compute, |last| {
+    let r = removal::change(&st.seam, n, Role::Compute, |last| {
         let next = last.and_then(&step);
         applied.store(next.is_some(), Ordering::Relaxed);
         next
@@ -202,7 +203,7 @@ async fn force_compute(
     // role given back past it). A give-back that lands after this read fails its condition on
     // the removal record once the force is written, and is refused.
     // (Only for that removal open: anything else is refused below as for any node.)
-    let holds = match st.store.get(&node_key(n)?).await? {
+    let holds = match st.seam.get(&node_key(n)?).await? {
         Some(v) => serde_json::from_slice::<Node>(&v.value)
             .is_ok_and(|node| node.spec.roles.contains(&Role::Compute)),
         None => false,
@@ -211,7 +212,7 @@ async fn force_compute(
     let open = |v: torngat_store::Versioned| {
         removal::decode_removal(&v.value).is_ok_and(|r| r.number == number && !r.is_over())
     };
-    if holds && st.store.get(&key).await?.is_some_and(open) {
+    if holds && st.seam.get(&key).await?.is_some_and(open) {
         return Err(ApiError::FailedPrecondition(format!(
             "node {n} holds compute: removal {number} of compute is being cancelled, there is \
              nothing to force"
@@ -255,7 +256,7 @@ async fn withdraw_force(
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
-    if st.store.get(&node_key(&n)?).await?.is_none() {
+    if st.seam.get(&node_key(&n)?).await?.is_none() {
         return Err(ApiError::NotFound(format!("platform/nodes/{n}")));
     }
     let number = req.number;
@@ -281,7 +282,7 @@ async fn shown(
     r: &Removal,
     now: OffsetDateTime,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let reported = match st.store.get(&node_key(n)?).await? {
+    let reported = match st.seam.get(&node_key(n)?).await? {
         Some(v) => serde_json::from_slice::<Node>(&v.value)
             .ok()
             .and_then(|node| node.status.compute.and_then(|c| c.removal)),
@@ -350,7 +351,7 @@ pub(crate) async fn compute_entry(
 ) -> Result<Option<RoleRemoval>, ApiError> {
     let n = &node.metadata.name;
     let key = removal::removal_key(n, Role::Compute).map_err(member_err)?;
-    let Some(v) = st.store.get(&key).await? else {
+    let Some(v) = st.seam.get(&key).await? else {
         return Ok(None);
     };
     let r = match removal::decode_removal(&v.value) {
@@ -433,30 +434,35 @@ async fn end(
         now: OffsetDateTime::now_utc(),
         drop_report_time,
     };
-    let (record, mark) = torngat_members::cleared::end_wait_as(&st.store, n, id, ending)
-        .await
-        .map_err(|e| match e {
-            MemberError::NoRecord(id) => ApiError::NotFound(format!("member {id}")),
-            MemberError::NotEnded {
-                id,
-                state: MemberState::Removing,
-            } => ApiError::FailedPrecondition(format!(
-                "member {id} of node {n} is removing: the controller takes it out of the store's \
+    let (record, mark) = torngat_members::cleared::end_wait_as(
+        st.seam.unbuilt_operation(Unbuilt::Members),
+        n,
+        id,
+        ending,
+    )
+    .await
+    .map_err(|e| match e {
+        MemberError::NoRecord(id) => ApiError::NotFound(format!("member {id}")),
+        MemberError::NotEnded {
+            id,
+            state: MemberState::Removing,
+        } => ApiError::FailedPrecondition(format!(
+            "member {id} of node {n} is removing: the controller takes it out of the store's \
                  group first, and its wait can be ended once it is removed (a voter whose removal \
                  waits for a majority in reach: see `torngatd recover-store`)"
-            )),
-            // A current record: no removal of it was asked for.
-            MemberError::NotEnded { id, state } => ApiError::FailedPrecondition(format!(
-                "member {id} is not being removed (it is {} on node {n}): only the wait of a \
+        )),
+        // A current record: no removal of it was asked for.
+        MemberError::NotEnded { id, state } => ApiError::FailedPrecondition(format!(
+            "member {id} is not being removed (it is {} on node {n}): only the wait of a \
                  removed membership is ended",
-                state.name()
-            )),
-            // What the store holds of the node decides nothing: said, not a server error.
-            e @ (MemberError::Duplicate(_) | MemberError::Format { .. }) => {
-                ApiError::FailedPrecondition(e.to_string())
-            }
-            e => member_err(e),
-        })?;
+            state.name()
+        )),
+        // What the store holds of the node decides nothing: said, not a server error.
+        e @ (MemberError::Duplicate(_) | MemberError::Format { .. }) => {
+            ApiError::FailedPrecondition(e.to_string())
+        }
+        e => member_err(e),
+    })?;
     let by = by.0.map_or_else(|| "none".to_owned(), |f| f.to_string());
     tracing::info!(node = %n, member = id, how = how.token(), %by, drop_report_time,
         "the wait for a removed member was ended by an administrator: nothing was erased on its node");
@@ -497,12 +503,12 @@ pub(crate) async fn list(
     };
     let removals_prefix =
         removal::removals_prefix().map_err(|e| ApiError::Internal(e.to_string()))?;
-    let raft = torngat_members::raft_prefix().map_err(|e| ApiError::Internal(e.to_string()))?;
     let node_prefix = torngat_store::Prefix::new("platform", ["nodes"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let prefixes = crate::members::view_and([node_prefix, removals_prefix.clone()])?;
     let (records, rows): (Vec<_>, Vec<_>) = st
-        .store
-        .read_prefixes(&[raft, node_prefix, removals_prefix.clone()])
+        .seam
+        .read_prefixes(&prefixes)
         .await?
         .0
         .into_iter()

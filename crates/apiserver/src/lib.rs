@@ -58,7 +58,6 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
-use torngat_store::Store;
 use tower::ServiceExt;
 
 pub use auth::ClientKey;
@@ -81,7 +80,9 @@ pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct AppState {
-    pub store: Store,
+    /// The serving program's handle on the store (#144 S2-2): every call checked against its
+    /// lists; the named operations of the controller program through it.
+    pub seam: torngat_seam::Seam,
     /// The administrator keys as last read, shared by every request ([`admin_keys::KeyCache`]).
     pub admin_keys: admin_keys::KeyCache,
     /// Pin of the cluster CA, embedded in the join tokens this server hands out.

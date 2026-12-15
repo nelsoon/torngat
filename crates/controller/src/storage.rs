@@ -19,7 +19,8 @@ use torngat_api::storage::{
     Volume, VolumePhase, VolumeType,
 };
 use torngat_api::{Name, Scope};
-use torngat_store::{Key, Precondition, Store, StoreError, Versioned};
+use torngat_seam::Seam;
+use torngat_store::{Key, Kv, Precondition, Store, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::scheduler::{ScheduleError, list_all};
@@ -63,19 +64,19 @@ via_controller!(StoreError, torngat_store::KeyError, serde_json::Error);
 /// Reads, changes and writes back an object with compare-and-swap, retrying on conflicts. `change`
 /// returns false to leave it as it is. `None` if there is no object.
 pub(crate) async fn modify<T: Serialize + DeserializeOwned>(
-    store: &Store,
+    kv: &impl Kv,
     key: &Key,
     mut change: impl FnMut(&mut T) -> bool,
 ) -> Result<Option<T>, PlaceError> {
     for _ in 0..CAS_RETRIES {
-        let Some(v) = store.get(key).await? else {
+        let Some(v) = kv.get(key).await? else {
             return Ok(None);
         };
         let mut obj: T = serde_json::from_slice(&v.value)?;
         if !change(&mut obj) {
             return Ok(Some(obj));
         }
-        match store
+        match kv
             .put(
                 key.clone(),
                 serde_json::to_vec(&obj)?,
@@ -93,10 +94,10 @@ pub(crate) async fn modify<T: Serialize + DeserializeOwned>(
 
 /// An object and its revision. An object that does not decode is an error, never "missing".
 pub(crate) async fn get<T: DeserializeOwned>(
-    store: &Store,
+    kv: &impl Kv,
     key: &Key,
 ) -> Result<Option<(T, u64)>, PlaceError> {
-    match store.get(key).await? {
+    match kv.get(key).await? {
         Some(v) => Ok(Some((serde_json::from_slice(&v.value)?, v.revision))),
         None => Ok(None),
     }
@@ -104,7 +105,7 @@ pub(crate) async fn get<T: DeserializeOwned>(
 
 /// Every object under a prefix, with what was stored. `None` if one does not decode.
 pub(crate) async fn all<T: DeserializeOwned>(
-    store: &Store,
+    store: &impl Kv,
     prefix: &torngat_store::Prefix,
 ) -> Result<Option<Vec<(T, Versioned)>>, ScheduleError> {
     let mut out = Vec::new();
@@ -417,24 +418,27 @@ async fn grow(store: &Store, v: &Volume) -> Result<bool, PlaceError> {
     Ok(granted.is_some())
 }
 
-/// The last step of a deletion: no key for the uid again, then the object goes.
-async fn remove_volume(store: &Store, v: &Volume) -> Result<(), PlaceError> {
-    volume_keys::destroy(store, &v.metadata.scope, &v.metadata.name, v.metadata.uid).await?;
-    let key = volume_key(v)?;
+/// The last step of a deletion: no key for the uid again (`Volume.DestroyKey`, which checks that
+/// the volume is being deleted), then the object goes.
+async fn remove_volume(seam: &Seam, v: &Volume) -> Result<(), tonic::Status> {
+    seam.destroy_volume_key(&v.metadata.scope, &v.metadata.name, v.metadata.uid)
+        .await
+        .map_err(crate::service::op_status)?;
+    let key = volume_key(v).map_err(crate::service::internal)?;
     for _ in 0..CAS_RETRIES {
-        let Some((cur, rev)) = get::<Volume>(store, &key).await? else {
+        let Some((cur, rev)) = get::<Volume>(seam, &key).await.map_err(status)? else {
             return Ok(());
         };
         if cur.metadata.uid != v.metadata.uid {
             return Ok(());
         }
-        match store.delete(key.clone(), Precondition::Revision(rev)).await {
+        match seam.delete(key.clone(), Precondition::Revision(rev)).await {
             Ok(_) => return Ok(()),
             Err(StoreError::PreconditionFailed { .. }) => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(status(e.into())),
         }
     }
-    Err(PlaceError::Conflict)
+    Err(status(PlaceError::Conflict))
 }
 
 /// Releases reservations of volumes that no longer name the pool. The pools were read before the
@@ -519,7 +523,7 @@ pub(crate) struct PoolState {
 /// A node reports on a pool of its own (by the node's id, #181). Never touches the reservations;
 /// the rest of the status, `node_uid` included, is kept as stored.
 pub(crate) async fn report_pool(
-    store: &Store,
+    seam: &Seam,
     node: &crate::identity::Caller,
     name: &Name,
     r: PoolState,
@@ -529,7 +533,7 @@ pub(crate) async fn report_pool(
         return Err(tonic::Status::invalid_argument("invalid allocation unit"));
     }
     let key = keys::storage_pool(name).map_err(crate::service::internal)?;
-    let (pool, _) = get::<StoragePool>(store, &key)
+    let (pool, _) = get::<StoragePool>(seam, &key)
         .await
         .map_err(status)?
         .ok_or_else(denied)?;
@@ -539,7 +543,7 @@ pub(crate) async fn report_pool(
     // Volumes still on it keep their space and their deletion: it cannot be released yet.
     let on_it = if r.released {
         let volumes = all::<Volume>(
-            store,
+            seam,
             &keys::all_volumes().map_err(crate::service::internal)?,
         )
         .await
@@ -549,7 +553,7 @@ pub(crate) async fn report_pool(
         false
     };
     let mut refusal = None;
-    modify(store, &key, |p: &mut StoragePool| {
+    modify(seam, &key, |p: &mut StoragePool| {
         refusal = None;
         if p.metadata.uid != r.uid {
             refusal = Some(denied());
@@ -639,7 +643,7 @@ pub(crate) struct VolumeState {
 
 /// The volume, if it is on one of `node`'s pools.
 async fn node_volume(
-    store: &Store,
+    seam: &Seam,
     node: &crate::identity::Caller,
     scope: &Scope,
     name: &Name,
@@ -647,7 +651,7 @@ async fn node_volume(
 ) -> Result<(Volume, PoolRef), tonic::Status> {
     let internal = crate::service::internal;
     let key = keys::volume(scope, name).map_err(internal)?;
-    let (v, _) = get::<Volume>(store, &key)
+    let (v, _) = get::<Volume>(seam, &key)
         .await
         .map_err(status)?
         .ok_or_else(denied)?;
@@ -655,7 +659,7 @@ async fn node_volume(
         return Err(denied());
     };
     let pool_key = keys::storage_pool(&pool_ref.name).map_err(internal)?;
-    let pool = get::<StoragePool>(store, &pool_key).await.map_err(status)?;
+    let pool = get::<StoragePool>(seam, &pool_key).await.map_err(status)?;
     let on_node = pool.is_some_and(|(p, _)| {
         p.metadata.uid == pool_ref.uid && node.holds(Some(&p.spec.node), p.status.node_uid)
     });
@@ -666,13 +670,13 @@ async fn node_volume(
 }
 
 pub(crate) async fn report_volume(
-    store: &Store,
+    seam: &Seam,
     node: &crate::identity::Caller,
     scope: &Scope,
     name: &Name,
     r: VolumeState,
 ) -> Result<(), tonic::Status> {
-    let (v, pool_ref) = node_volume(store, node, scope, name, r.uid).await?;
+    let (v, pool_ref) = node_volume(seam, node, scope, name, r.uid).await?;
     if r.deleted {
         if v.status.phase != VolumePhase::Deleting {
             return Err(tonic::Status::failed_precondition(
@@ -682,7 +686,7 @@ pub(crate) async fn report_volume(
         // Always written: a growth that comes late then fails, and the sweep takes back a placement
         // that does.
         let pool_key = keys::storage_pool(&pool_ref.name).map_err(crate::service::internal)?;
-        modify(store, &pool_key, |p: &mut StoragePool| {
+        modify(seam, &pool_key, |p: &mut StoragePool| {
             if p.metadata.uid != pool_ref.uid {
                 return false;
             }
@@ -692,10 +696,10 @@ pub(crate) async fn report_volume(
         })
         .await
         .map_err(status)?;
-        return remove_volume(store, &v).await.map_err(status);
+        return remove_volume(seam, &v).await;
     }
     let key = volume_key(&v).map_err(crate::service::internal)?;
-    modify(store, &key, |cur: &mut Volume| {
+    modify(seam, &key, |cur: &mut Volume| {
         if cur.metadata.uid != r.uid || cur.status.pool.as_ref() != Some(&pool_ref) {
             return false;
         }

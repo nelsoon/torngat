@@ -676,7 +676,10 @@ async fn a_stream_on_a_follower_passes_its_recheck() {
     tokio::spawn(crate::sync_service::run(
         crate::sync_service::SyncCtx {
             recheck: Duration::from_millis(200),
-            ..crate::sync_service::SyncCtx::new(index.clone(), store.clone())
+            ..crate::sync_service::SyncCtx::new(
+                index.clone(),
+                torngat_seam::Seam::serving(store.clone()),
+            )
         },
         caller("n1"),
         cert,
@@ -1209,7 +1212,8 @@ fn the_batch_path_asks_a_read_index_and_never_the_copy() {
 }
 
 /// §6: the 5 s check of a stream served by the leader still reads the store
-/// (`identity::check_enrolled`); only a member that does not lead checks its index instead.
+/// (`identity::check_enrolled`, through the serving program's handle since #144 S2-2); only a member
+/// that does not lead checks its index instead.
 #[test]
 fn the_leaders_recheck_still_reads_the_store() {
     let src = include_str!("../../sync_service.rs");
@@ -1220,7 +1224,7 @@ fn the_leaders_recheck_still_reads_the_store() {
     let branch = &src[at..at + end];
     let steps = [
         "if cx.index.believes_leader()",
-        "identity::check_enrolled(&cx.store, me, cert).await",
+        "identity::check_enrolled(&cx.seam, me, cert).await",
         "} else",
         "cx.index.recheck(me, cert).await",
     ];
@@ -1754,7 +1758,10 @@ async fn a_followers_stream_blocked_when_its_node_becomes_a_member_sends_nothing
             first_sync: crate::service::STREAM_SYNC,
             // The transport stays full while the record is written.
             send_wait: Duration::from_secs(60),
-            ..crate::sync_service::SyncCtx::new(index.clone(), store.clone())
+            ..crate::sync_service::SyncCtx::new(
+                index.clone(),
+                torngat_seam::Seam::serving(store.clone()),
+            )
         },
         caller("n1"),
         cert,

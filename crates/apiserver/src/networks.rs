@@ -47,7 +47,7 @@ async fn exists<S: serde::de::DeserializeOwned, St: serde::de::DeserializeOwned 
     scope: &Scope,
     n: &Name,
 ) -> Result<Option<torngat_api::Object<S, St>>, ApiError> {
-    match st.store.get(&kind.key(scope, n)?).await? {
+    match st.seam.get(&kind.key(scope, n)?).await? {
         Some(v) => {
             let o: torngat_api::Object<S, St> = decode(st, v)?;
             Ok(o.metadata.delete_time.is_none().then_some(o))

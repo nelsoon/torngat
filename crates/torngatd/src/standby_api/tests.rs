@@ -385,7 +385,7 @@ async fn a_listener_that_cannot_open_is_tried_again() {
     .await
     .unwrap();
     let state = torngat_apiserver::AppState {
-        store: store.clone(),
+        seam: torngat_seam::Seam::serving(store.clone()),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new().unwrap(),
         ca_hash: torngat_pki::CaHash([0; 32]),
         cluster: torngat_store::ClusterUid::from_bytes([7; 16]),

@@ -1409,7 +1409,10 @@ fn stream_as(
     tokio::spawn(crate::sync_service::run(
         crate::sync_service::SyncCtx {
             first_sync,
-            ..crate::sync_service::SyncCtx::new(index.clone(), store.clone())
+            ..crate::sync_service::SyncCtx::new(
+                index.clone(),
+                torngat_seam::Seam::serving(store.clone()),
+            )
         },
         me,
         cert,

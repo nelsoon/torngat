@@ -18,7 +18,8 @@ use torngat_proto::API_VERSION;
 use torngat_proto::protocol::{NOT_OF_FORM, Speaks};
 use torngat_proto::v1::control_server::Control;
 use torngat_proto::v1::*;
-use torngat_store::{Precondition, StoreError};
+use torngat_seam::{OpError, Seam, Unbuilt};
+use torngat_store::{Kv, Precondition, StoreError};
 use uuid::Uuid;
 
 use torngat_api::storage::StorageCapabilities;
@@ -263,7 +264,7 @@ impl<K: std::hash::Hash + Eq + Clone> RenewalLimit<K> {
 impl ControlService {
     /// The service of `ctl`. Starts its node index on the current runtime.
     pub fn new(ctl: Controller) -> Self {
-        let index = NodeIndex::start_for(ctl.store.clone(), ctl.current.clone());
+        let index = NodeIndex::start_for(ctl.seam.clone(), ctl.current.clone());
         if let Some(uid) = ctl.cluster {
             index.tell_members(uid);
         }
@@ -271,7 +272,7 @@ impl ControlService {
         #[cfg(any(test, feature = "test-util"))]
         ctl.note_index(&index);
         Self {
-            sync: crate::sync_service::SyncCtx::new(index.clone(), ctl.store.clone())
+            sync: crate::sync_service::SyncCtx::new(index.clone(), ctl.seam.clone())
                 .speaking(ctl.control_protocol()),
             ctl,
             renewals: Arc::default(),
@@ -369,6 +370,18 @@ pub(crate) fn store_err(e: StoreError) -> Status {
             Status::unavailable("store unavailable, retry")
         }
         e => internal(e),
+    }
+}
+
+/// The answer to a node for a named operation of the controller program that refused or failed
+/// (`torngat_seam::OpError`): its refusal as `FAILED_PRECONDITION`, a conflict as `ABORTED` (try
+/// again), the store's errors as [`store_err`].
+pub(crate) fn op_status(e: OpError) -> Status {
+    match e {
+        e @ (OpError::Refused(_) | OpError::Holds(_)) => Status::failed_precondition(e.to_string()),
+        OpError::Conflict(m) => Status::aborted(m),
+        OpError::Store(e) => store_err(e),
+        e @ (OpError::Member(_) | OpError::Internal(_)) => internal(e),
     }
 }
 
@@ -533,10 +546,10 @@ async fn send_bounded<T>(
 
 /// Ends once the node is no longer enrolled (checked every [`ENROLLMENT_CHECK`]), with why: its
 /// identity no longer admits the certificate, or is of another enrollment (#181).
-async fn revoked(store: &torngat_store::Store, me: &identity::Caller, cert: &[u8]) -> Status {
+async fn revoked(seam: &Seam, me: &identity::Caller, cert: &[u8]) -> Status {
     loop {
         tokio::time::sleep(ENROLLMENT_CHECK).await;
-        match identity::check_enrolled(store, me, cert).await {
+        match identity::check_enrolled(seam, me, cert).await {
             Err(e) => return e,
             Ok(uid) if uid != me.uid => return another_enrollment(),
             Ok(_) => {}
@@ -627,7 +640,7 @@ impl ControlService {
         if same != *stored {
             return false;
         }
-        torngat_members::read(&self.ctl.store)
+        torngat_members::read_view(&self.ctl.seam)
             .await
             .and_then(|m| Ok(m.ended_by_administrator(me)?.map(|(_, mark)| mark.time)))
             .is_ok_and(|latest| latest.is_none_or(|t| t < kept))
@@ -640,7 +653,7 @@ impl Control for ControlService {
         &self,
         req: Request<RegisterRequest>,
     ) -> Result<Response<RegisterResponse>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         // When it arrived (once its caller is known): the time a report it carries is stamped with.
         let now = OffsetDateTime::now_utc();
         // Where the node's control connection comes from (the default of its peer address, if it
@@ -688,7 +701,7 @@ impl Control for ControlService {
         if let Some(held) = reported.held_certificate_expire_time {
             // The caller's identity only (#181): one of another enrollment of the name gives no
             // bound, and the time is dropped.
-            let newest = identity::identity_record(&self.ctl.store, &me)
+            let newest = identity::identity_record(&self.ctl.seam, &me)
                 .await
                 .ok()
                 .and_then(|v| serde_json::from_slice::<torngat_pki::NodeIdentity>(&v.value).ok())
@@ -704,7 +717,7 @@ impl Control for ControlService {
             // The record is made by the node's join (or `init`), never here (#167, owner's
             // decision Q263 a): with none (an identity an earlier release enrolled, or a node
             // removed while this call was on its way), the node is not enrolled.
-            let Some(v) = self.ctl.store.get(&key).await.map_err(store_err)? else {
+            let Some(v) = self.ctl.seam.get(&key).await.map_err(store_err)? else {
                 return Err(Status::permission_denied("node is not enrolled"));
             };
             let mut node: Node = serde_json::from_slice(&v.value).map_err(internal)?;
@@ -756,7 +769,7 @@ impl Control for ControlService {
             node.metadata.update_time = Some(OffsetDateTime::now_utc());
             match self
                 .ctl
-                .store
+                .seam
                 .put(
                     key.clone(),
                     serde_json::to_vec(&node).map_err(internal)?,
@@ -780,7 +793,7 @@ impl Control for ControlService {
         req: Request<HeartbeatRequest>,
     ) -> Result<Response<HeartbeatResponse>, Status> {
         let (me, der) = identity::presented(&req)?;
-        let (served, uid) = heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;
+        let (served, uid) = heartbeat_check(&self.index, &self.ctl.seam, &me, &der).await?;
         // By the id of the identity that admitted it, as every other call's caller (#181).
         let me = identity::Caller { name: me, uid };
         // Liveness is the leader's: a member that does not lead counts the heartbeat for the
@@ -802,7 +815,7 @@ impl Control for ControlService {
         &self,
         req: Request<tonic::Streaming<SyncUp>>,
     ) -> Result<Response<Self::SyncStream>, Status> {
-        let me = stream_caller(&self.index, &self.ctl.store, &req).await?;
+        let me = stream_caller(&self.index, &self.ctl.seam, &req).await?;
         // Each stream costs a full comparison: rate-limited per authenticated node.
         if let Err(wait) = self.sync.limit.admit(me.uid) {
             tracing::debug!(node = %me, ?wait, "a node opens sync streams too often");
@@ -830,7 +843,7 @@ impl Control for ControlService {
         &self,
         req: Request<InstanceReport>,
     ) -> Result<Response<ReportResponse>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let r = req.into_inner();
         let (scope, name, uid) = project_object(r.org, r.project, r.name, &r.uid)?;
         let phase = match r.phase.as_str() {
@@ -851,7 +864,7 @@ impl Control for ControlService {
         let key = keys::instance(&scope, &name).map_err(internal)?;
 
         for _ in 0..CAS_RETRIES {
-            let (stored, revision) = assigned_instance(&self.ctl.store, &key, &me, uid).await?;
+            let (stored, revision) = assigned_instance(&self.ctl.seam, &key, &me, uid).await?;
             // A generation the instance never had says nothing of the delete's: capped, it would
             // pass for a confirmation (`crate::deletes`). Refused for that instance only, which the
             // agent logs and reports again at its next pass (an honest node reports what it was
@@ -875,7 +888,7 @@ impl Control for ControlService {
             }
             match self
                 .ctl
-                .store
+                .seam
                 .put(
                     key.clone(),
                     serde_json::to_vec(&inst).map_err(internal)?,
@@ -896,7 +909,7 @@ impl Control for ControlService {
         &self,
         req: Request<PoolReport>,
     ) -> Result<Response<ReportResponse>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let r = req.into_inner();
         let name = Name::new(r.name).map_err(|_| bad("name"))?;
         let state = storage::PoolState {
@@ -912,7 +925,7 @@ impl Control for ControlService {
             released: r.released,
             health: r.health.map(pool_health).transpose()?,
         };
-        storage::report_pool(&self.ctl.store, &me, &name, state).await?;
+        storage::report_pool(&self.ctl.seam, &me, &name, state).await?;
         Ok(Response::new(ReportResponse {}))
     }
 
@@ -920,7 +933,7 @@ impl Control for ControlService {
         &self,
         req: Request<VolumeReport>,
     ) -> Result<Response<ReportResponse>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
         let state = storage::VolumeState {
@@ -934,7 +947,7 @@ impl Control for ControlService {
             filled: r.filled,
             message: message(r.message)?,
         };
-        storage::report_volume(&self.ctl.store, &me, &scope, &name, state).await?;
+        storage::report_volume(&self.ctl.seam, &me, &scope, &name, state).await?;
         Ok(Response::new(ReportResponse {}))
     }
 
@@ -942,7 +955,7 @@ impl Control for ControlService {
         &self,
         req: Request<ImageReport>,
     ) -> Result<Response<ReportResponse>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
         let format = match r.format.as_str() {
@@ -958,7 +971,7 @@ impl Control for ControlService {
             failed: r.failed,
             message: message(r.message)?,
         };
-        images::report_image(&self.ctl.store, &me, &scope, &name, state).await?;
+        images::report_image(&self.ctl.seam, &me, &scope, &name, state).await?;
         Ok(Response::new(ReportResponse {}))
     }
 
@@ -968,7 +981,7 @@ impl Control for ControlService {
         &self,
         req: Request<ReadUploadRequest>,
     ) -> Result<Response<Self::ReadUploadStream>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
         let uploads = self
@@ -978,7 +991,7 @@ impl Control for ControlService {
             .ok_or_else(|| Status::unavailable("this controller keeps no uploads"))?;
         let key = keys::image(&scope, &name).map_err(internal)?;
         let image: Option<torngat_api::image::Image> =
-            match self.ctl.store.get(&key).await.map_err(store_err)? {
+            match self.ctl.seam.get(&key).await.map_err(store_err)? {
                 Some(v) => Some(serde_json::from_slice(&v.value).map_err(internal)?),
                 None => None,
             };
@@ -1026,7 +1039,7 @@ impl Control for ControlService {
         req: Request<tonic::Streaming<ConsoleUp>>,
     ) -> Result<Response<Self::ConsoleStream>, Status> {
         use crate::links::{CONSOLE_CHUNK, ConsoleSession};
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let cert = client_cert(&req)?;
         let mut up = req.into_inner();
         let first = tokio::time::timeout(ENROLLMENT_CHECK, up.message())
@@ -1044,7 +1057,7 @@ impl Control for ControlService {
         waiting
             .send(ConsoleSession { input, output })
             .map_err(|_| Status::aborted("the console session was given up"))?;
-        let store = self.ctl.store.clone();
+        let seam = self.ctl.seam.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         // Each direction on its own: a slow end never stops the other one, nor the checks.
         tokio::spawn(async move {
@@ -1066,7 +1079,7 @@ impl Control for ControlService {
             tokio::select! {
                 () = output => {}
                 () = typed => {}
-                e = revoked(&store, &me, &cert) => { send_bounded(&tx, Err(e)).await; }
+                e = revoked(&seam, &me, &cert) => { send_bounded(&tx, Err(e)).await; }
             }
         });
         Ok(Response::new(Box::pin(
@@ -1078,12 +1091,12 @@ impl Control for ControlService {
         &self,
         req: Request<tonic::Streaming<NodeAnswer>>,
     ) -> Result<Response<Self::RequestsStream>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         // Kept to re-check enrollment while the stream is open: revoking a node ends it.
         let cert = client_cert(&req)?;
         let mut answers = req.into_inner();
         let (opened, mut requests) = self.ctl.links.open(&me);
-        let store = self.ctl.store.clone();
+        let seam = self.ctl.seam.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
             // `opened` is held until the stream ends: then the link closes.
@@ -1106,7 +1119,7 @@ impl Control for ControlService {
             tokio::select! {
                 () = answered => {}
                 () = asked => {}
-                e = revoked(&store, &me, &cert) => { send_bounded(&tx, Err(e)).await; }
+                e = revoked(&seam, &me, &cert) => { send_bounded(&tx, Err(e)).await; }
             }
         });
         Ok(Response::new(Box::pin(
@@ -1118,10 +1131,10 @@ impl Control for ControlService {
         &self,
         req: Request<GuestConfigRequest>,
     ) -> Result<Response<GuestConfig>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let r = req.into_inner();
         let (scope, name, uid) = project_object(r.org, r.project, r.name, &r.uid)?;
-        let g = guest_config(&self.ctl.store, &me, &scope, &name, uid).await;
+        let g = guest_config(&self.ctl.seam, &me, &scope, &name, uid).await;
         match &g {
             Ok(_) => tracing::info!(node = %me, instance = %uid, "guest configuration given"),
             Err(e) => {
@@ -1136,9 +1149,9 @@ impl Control for ControlService {
         req: Request<HostTargetRequest>,
     ) -> Result<Response<HostTarget>, Status> {
         // Only the caller's own record: the request carries nothing that names a node.
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let key = keys::node(&me).map_err(internal)?;
-        let node: Option<Node> = match self.ctl.store.get(&key).await.map_err(store_err)? {
+        let node: Option<Node> = match self.ctl.seam.get(&key).await.map_err(store_err)? {
             Some(v) => Some(serde_json::from_slice(&v.value).map_err(internal)?),
             None => None,
         };
@@ -1157,7 +1170,7 @@ impl Control for ControlService {
         &self,
         req: Request<RenewCertificateRequest>,
     ) -> Result<Response<JoinResponse>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let r = req.into_inner();
         check_version(&r.api_version)?;
         let ca =
@@ -1171,19 +1184,20 @@ impl Control for ControlService {
         }
         // Not while it is being removed (decommissioned first, then its identity goes).
         let key = keys::node(&me).map_err(internal)?;
-        if let Some(v) = self.ctl.store.get(&key).await.map_err(store_err)? {
+        if let Some(v) = self.ctl.seam.get(&key).await.map_err(store_err)? {
             let node: Node = serde_json::from_slice(&v.value).map_err(internal)?;
             if node.status.phase == NodePhase::Decommissioned {
                 return Err(Status::permission_denied("node is decommissioned"));
             }
         }
-        let store = &self.ctl.store;
         // The caller's enrollment only (#181), as `Register`.
-        let current = identity::caller_identity(store, &me)
+        let current = identity::caller_identity(&self.ctl.seam, &me)
             .await
             .map_err(resign_status)?;
         let now = OffsetDateTime::now_utc();
-        let issued = identity::reissue(store, ca, &me, &r.csr_der, current, now)
+        // `Node.RenewCertificate` is not built yet (S2-3a): it still takes the store.
+        let renewing = self.ctl.seam.unbuilt_operation(Unbuilt::RenewCertificate);
+        let issued = identity::reissue(renewing, ca, &me, &r.csr_der, current, now)
             .await
             .map_err(resign_status)?;
         tracing::info!(node = %me, not_after = %issued.not_after, "node certificate renewed");
@@ -1196,7 +1210,7 @@ impl Control for ControlService {
         &self,
         req: Request<MemberCertificatesRequest>,
     ) -> Result<Response<MemberCertificates>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         // The node key this connection authenticated with, which the member record names; the
         // peer certificate is for the key of the request's peer CSR, pinned for the member.
         let der = client_cert(&req)?;
@@ -1218,8 +1232,9 @@ impl Control for ControlService {
             ));
         }
         let now = OffsetDateTime::now_utc();
+        // `Member.FirstCertificates` is not built yet (S2-3a): it still takes the store.
         let issued = crate::member_certs::issue(
-            &self.ctl.store,
+            self.ctl.seam.unbuilt_operation(Unbuilt::MemberCertificates),
             ca,
             &me,
             &der,
@@ -1249,7 +1264,7 @@ impl Control for ControlService {
         &self,
         req: Request<VolumeKeyRequest>,
     ) -> Result<Response<VolumeKeyResponse>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
         let key = volume_keys::volume_key(&self.ctl, &me, &scope, &name, uid).await?;
@@ -1263,13 +1278,13 @@ impl Control for ControlService {
 /// `me`, by the node's id (#181): a node may only see and report on what is assigned to it. Same
 /// answer for "missing" and "not yours": no existence oracle for other nodes.
 async fn assigned_instance(
-    store: &torngat_store::Store,
+    seam: &Seam,
     key: &torngat_store::Key,
     me: &identity::Caller,
     uid: Uuid,
 ) -> Result<(Instance, u64), Status> {
     let denied = || Status::permission_denied("instance is not assigned to this node");
-    let Some(v) = store.get(key).await.map_err(store_err)? else {
+    let Some(v) = seam.get(key).await.map_err(store_err)? else {
         return Err(denied());
     };
     let inst: Instance = serde_json::from_slice(&v.value).map_err(internal)?;
@@ -1281,14 +1296,14 @@ async fn assigned_instance(
 
 /// What the guest of an instance assigned to `me` gets at its first boot.
 async fn guest_config(
-    store: &torngat_store::Store,
+    seam: &Seam,
     me: &identity::Caller,
     scope: &Scope,
     name: &Name,
     uid: Uuid,
 ) -> Result<GuestConfig, Status> {
     let key = keys::instance(scope, name).map_err(internal)?;
-    let (inst, _) = assigned_instance(store, &key, me, uid).await?;
+    let (inst, _) = assigned_instance(seam, &key, me, uid).await?;
     Ok(GuestConfig {
         ssh_keys: inst.spec.ssh_keys,
         user_data: inst.spec.user_data,
@@ -1308,11 +1323,11 @@ pub(crate) const STREAM_SYNC: Duration = Duration::from_secs(5);
 /// never a pass, never a store read.
 pub(crate) async fn stream_caller<T>(
     index: &NodeIndex,
-    store: &torngat_store::Store,
+    seam: &impl Kv,
     req: &Request<T>,
 ) -> Result<identity::Caller, Status> {
     if index.believes_leader() {
-        return identity::authenticate(store, req).await;
+        return identity::authenticate(seam, req).await;
     }
     let (me, der) = identity::presented(req)?;
     match index.heartbeat(&me, &der).await {
@@ -1347,7 +1362,7 @@ fn not_served(index: &NodeIndex) -> Status {
 /// counted by it).
 pub(crate) async fn heartbeat_check(
     index: &NodeIndex,
-    store: &torngat_store::Store,
+    seam: &impl Kv,
     me: &Name,
     der: &[u8],
 ) -> Result<(As, Uuid), Status> {
@@ -1361,12 +1376,12 @@ pub(crate) async fn heartbeat_check(
     // off from its quorum answers `Unavailable` after openraft's lease), and the heartbeat keeps
     // its own limit over both reads together.
     let read = async {
-        let uid = identity::check_enrolled(store, me, der).await?;
+        let uid = identity::check_enrolled(seam, me, der).await?;
         let key = keys::node(me).map_err(internal)?;
         // Registered, as the index tells it (`World::registered`, owner's decision Q272 b): a
         // record past `joining` and `provisioning`, or one that does not decode; and of the
         // caller's enrollment (#181: the record's uid is the identity's).
-        let registered = store.get(&key).await.map_err(store_err)?.is_some_and(|v| {
+        let registered = seam.get(&key).await.map_err(store_err)?.is_some_and(|v| {
             serde_json::from_slice::<Node>(&v.value).map_or(true, |n| {
                 n.metadata.uid == uid && identity::registered(n.status.phase)
             })
@@ -1927,7 +1942,7 @@ mod tests {
     }
 
     /// Every control RPC authenticates its caller first, with
-    /// `identity::authenticate(&self.ctl.store, &req).await?`, but `Heartbeat`, the one named
+    /// `identity::authenticate(&self.ctl.seam, &req).await?`, but `Heartbeat`, the one named
     /// exception, which makes the same checks through `heartbeat_check(..).await?` (the node
     /// index's copy, or the store's `identity::check_enrolled`), and `Sync` (7d, the second), which
     /// goes through `stream_caller(..).await?`: `identity::authenticate` on the leader, else the
@@ -2023,10 +2038,10 @@ mod tests {
             let want: &[&str] = match name.as_str() {
                 "heartbeat" => &[
                     "let (me, der) = identity::presented(&req)?;",
-                    "let (served, uid) = heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;",
+                    "let (served, uid) = heartbeat_check(&self.index, &self.ctl.seam, &me, &der).await?;",
                 ],
-                "sync" => &["let me = stream_caller(&self.index, &self.ctl.store, &req).await?;"],
-                _ => &["let me = identity::authenticate(&self.ctl.store, &req).await?;"],
+                "sync" => &["let me = stream_caller(&self.index, &self.ctl.seam, &req).await?;"],
+                _ => &["let me = identity::authenticate(&self.ctl.seam, &req).await?;"],
             };
             assert_eq!(
                 &first[..want.len()],
@@ -2057,7 +2072,7 @@ mod tests {
                 "return checked;",
                 "if !index.believes_leader()",
                 "return Err(not_served(index));",
-                "identity::check_enrolled(store, me, der).await?;",
+                "identity::check_enrolled(seam, me, der).await?;",
                 "Ok((As::Leader, uid))",
             ],
         );
@@ -2065,7 +2080,7 @@ mod tests {
             "pub(crate) async fn stream_caller<T>(",
             &[
                 "if index.believes_leader()",
-                "return identity::authenticate(store, req).await;",
+                "return identity::authenticate(seam, req).await;",
                 "let (me, der) = identity::presented(req)?;",
                 "match index.heartbeat(&me, &der).await",
                 "Some(checked) => checked.map(|uid| identity::Caller { name: me, uid }),",
@@ -2076,7 +2091,7 @@ mod tests {
         // behind the index's batch: no key read, list or enrollment check.
         let caller = body("pub(crate) async fn stream_caller<T>(");
         let off = &caller[caller
-            .find("return identity::authenticate(store, req).await;")
+            .find("return identity::authenticate(seam, req).await;")
             .expect("the leader's path")..];
         let off = &off[off.find('\n').expect("its line")..];
         for read in [
@@ -2084,6 +2099,9 @@ mod tests {
             "store.get",
             "store.list",
             "store.read",
+            "seam.get",
+            "seam.list",
+            "seam.read",
             "read_prefixes",
             "authenticate",
         ] {

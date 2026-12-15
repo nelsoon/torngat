@@ -1,0 +1,654 @@
+//! The seam's checks and the three operations, in one process (spec-144-step2 10.1 test 2, H2,
+//! H3; owner's decisions Q320 a to Q332 a on #144).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde_json::json;
+use tempfile::TempDir;
+use torngat_api::Name;
+use torngat_api::node::Role;
+use torngat_members::removal::{self, Removal};
+use torngat_store::testnet::TestNet;
+use torngat_store::{
+    Condition, Key, Operation, Precondition, Prefix, Store, StoreError, Transaction, default_config,
+};
+use uuid::Uuid;
+
+use super::*;
+
+/// A store of one node, in `dir`, with itself as leader.
+pub(crate) async fn open(dir: &std::path::Path) -> Store {
+    let net = TestNet::default();
+    let store = Store::open(dir, 1, default_config(), net.factory(1))
+        .await
+        .unwrap();
+    net.register(1, store.raft().clone());
+    store
+        .initialize(BTreeMap::from([(1, torngat_store::Node::default())]))
+        .await
+        .unwrap();
+    store
+        .raft()
+        .wait(Some(Duration::from_secs(10)))
+        .current_leader(1, "leader")
+        .await
+        .unwrap();
+    store
+}
+
+fn key(path: &str) -> Key {
+    Key::try_from(path.to_string()).unwrap()
+}
+
+fn prefix(path: &str) -> Prefix {
+    Prefix::from(&key(path))
+}
+
+fn n(s: &str) -> Name {
+    Name::new(s).unwrap()
+}
+
+fn refused<T: std::fmt::Debug>(r: Result<T, StoreError>) -> bool {
+    matches!(r, Err(StoreError::Refused(_)))
+}
+
+/// Keys the serving program may not write, one per part of the store that the controller program
+/// keeps to itself or to its operations (H2): `keys/`, the identities, the boot checks, every part
+/// of `platform/raft`, the administrator keys, the level, the TPM vendor roots, a former admin
+/// token.
+const NOT_WRITABLE: &[&str] = &[
+    "keys/platform",
+    "keys/recovery",
+    "keys/projects/orgs/o",
+    "keys/volumes/0b8d3c2a-5b8f-4e0e-9f2a-6c1d2e3f4a5b",
+    "platform/nodeidentities/n1",
+    "platform/bootchecks/n1",
+    "platform/raft/members/1",
+    "platform/raft/nextid",
+    "platform/raft/first",
+    "platform/raft/cleared/1",
+    "platform/raft/peerkeys/1",
+    "platform/raft/recovery",
+    "platform/settings/adminkeys",
+    "platform/settings/level",
+    "platform/settings/tpmroots",
+    "platform/settings/admintoken",
+];
+
+/// Keys the serving program may not read (H3): key records, the recovery record, the TPM vendor
+/// roots, a former admin token.
+const NOT_READABLE: &[&str] = &[
+    "keys/platform",
+    "keys/recovery",
+    "keys/volumes/0b8d3c2a-5b8f-4e0e-9f2a-6c1d2e3f4a5b",
+    "platform/raft/recovery",
+    "platform/settings/tpmroots",
+    "platform/settings/admintoken",
+];
+
+/// Prefixes wider than the read list, or with a key outside it below them: refused, never cut
+/// down to what the list holds.
+const WIDER: &[&str] = &[
+    "keys",
+    "keys/volumes",
+    "platform",
+    "platform/raft",
+    "platform/settings",
+];
+
+/// The lists by whole segments: a key next to a listed one with a longer last segment is not on
+/// it; a key under an exception is not either.
+#[test]
+fn the_lists_go_by_whole_segments() {
+    let reads = Caller::Serving.reads();
+    assert!(reads.holds_key("platform/nodes/n1") && reads.holds_key("platform/nodes"));
+    assert!(!reads.holds_key("platform/nodesx/n1"));
+    assert!(!reads.holds_key("platform/raft/recovery"));
+    assert!(reads.holds_key("platform/settings/tpm"));
+    assert!(!reads.holds_key("platform/settings/tpmroots"));
+    assert!(reads.holds_prefix("platform/raft/members"));
+    assert!(!reads.holds_prefix("platform/raft"));
+    assert!(!reads.holds_prefix("platform/settings"));
+    let writes = Caller::Serving.writes();
+    assert!(writes.holds_key("platform/settings/tpm") && writes.holds_key("platform/nodes/n1"));
+    assert!(!writes.holds_key("platform/settings/adminkeys"));
+    assert!(!writes.holds_key("platform/nodeidentities/n1"));
+    // Every key the serving program may write it may read: a write on a condition reads its key.
+    for w in SERVING_WRITES.allowed {
+        assert!(reads.holds_prefix(w) || reads.holds_key(w), "{w}");
+    }
+}
+
+/// H2: a put, a delete and a transaction's operation on a key outside the write list are each
+/// refused, and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_outside_the_list_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone());
+    for path in NOT_WRITABLE {
+        let k = key(path);
+        assert!(
+            refused(seam.put(k.clone(), b"x".to_vec(), Precondition::None).await),
+            "put {path}"
+        );
+        assert!(
+            refused(seam.delete(k.clone(), Precondition::None).await),
+            "delete {path}"
+        );
+        let txn = Transaction::new(
+            vec![],
+            vec![Operation::Put {
+                key: k.clone(),
+                value: b"x".to_vec(),
+            }],
+        );
+        assert!(refused(seam.transact(txn).await), "transact {path}");
+        assert_eq!(store.get(&k).await.unwrap(), None, "{path} written");
+    }
+    // A key there already stays as it is under a delete.
+    let k = key("platform/nodeidentities/n1");
+    let rev = store
+        .put(k.clone(), b"kept".to_vec(), Precondition::Absent)
+        .await
+        .unwrap();
+    assert!(refused(seam.delete(k.clone(), Precondition::None).await));
+    assert_eq!(store.get(&k).await.unwrap().unwrap().revision, rev);
+    store.shutdown().await.unwrap();
+}
+
+/// A transaction with one operation outside the write list writes nothing, its other operations
+/// included; one whose condition is on a key outside the read list is refused too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mixed_transaction_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone());
+    let allowed = key("platform/nodes/n1");
+    let txn = Transaction::new(
+        vec![],
+        vec![
+            Operation::Put {
+                key: allowed.clone(),
+                value: b"{}".to_vec(),
+            },
+            Operation::Delete {
+                key: key("platform/nodeidentities/n1"),
+            },
+        ],
+    );
+    assert!(refused(seam.transact(txn).await));
+    let txn = Transaction::new(
+        vec![Condition::Absent {
+            key: key("keys/volumes/0b8d3c2a-5b8f-4e0e-9f2a-6c1d2e3f4a5b"),
+        }],
+        vec![Operation::Put {
+            key: allowed.clone(),
+            value: b"{}".to_vec(),
+        }],
+    );
+    assert!(refused(seam.transact(txn).await));
+    assert_eq!(store.get(&allowed).await.unwrap(), None);
+    store.shutdown().await.unwrap();
+}
+
+/// A transaction whose conditions are on keys the serving program may read but not write (an
+/// identity, a boot check), and whose operations are on its write list, is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conditions_on_readable_keys_are_accepted() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone());
+    let node = key("platform/nodes/n1");
+    let txn = Transaction::new(
+        vec![
+            Condition::Absent {
+                key: key("platform/nodeidentities/n1"),
+            },
+            Condition::Absent {
+                key: key("platform/bootchecks/n1"),
+            },
+            Condition::Absent {
+                key: key("platform/raft/members/1"),
+            },
+        ],
+        vec![Operation::Put {
+            key: node.clone(),
+            value: b"{}".to_vec(),
+        }],
+    );
+    seam.transact(txn).await.unwrap();
+    assert!(store.get(&node).await.unwrap().is_some());
+    store.shutdown().await.unwrap();
+}
+
+/// H3: a read of a key record (and of the recovery record, the TPM vendor roots, a former admin
+/// token) is refused by every reading method; so is a prefix wider than the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_of_a_key_record_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone());
+    for path in NOT_READABLE {
+        let k = key(path);
+        assert!(refused(seam.get(&k).await), "get {path}");
+        assert!(
+            refused(seam.list(&prefix(path), None, 10).await),
+            "list {path}"
+        );
+        assert!(
+            refused(seam.read_prefixes(&[prefix(path)]).await),
+            "read_prefixes {path}"
+        );
+        assert!(refused(seam.watch_any(vec![prefix(path)])), "watch {path}");
+        assert!(refused(seam.local_get(&k)), "local_get {path}");
+    }
+    for path in WIDER {
+        let p = prefix(path);
+        assert!(refused(seam.list(&p, None, 10).await), "list {path}");
+        assert!(refused(seam.read_prefixes(&[p.clone()]).await), "{path}");
+        assert!(refused(seam.watch_any(vec![p])), "watch {path}");
+    }
+    // One prefix refused refuses the read of all of them.
+    assert!(refused(
+        seam.read_prefixes(&[prefix("platform/nodes"), prefix("keys")])
+            .await
+    ));
+    // What the list holds is read.
+    seam.get(&key("platform/nodes/n1")).await.unwrap();
+    seam.read_prefixes(&torngat_members::view_prefixes().unwrap())
+        .await
+        .unwrap();
+    seam.local_get(&key("platform/settings/adminkeys")).unwrap();
+    // `LocalGet` serves the administrator keys alone, also of what the read list holds.
+    assert!(refused(seam.local_get(&key("platform/nodes/n1"))));
+    store.shutdown().await.unwrap();
+}
+
+/// What the serving program reads of `platform/raft`: the member view's four parts (Q324 a); no
+/// pin and no recovery record in what [`torngat_members::read_view`] gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_member_view_reads_no_pin_and_no_recovery_record() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let pin = torngat_members::pin_key(1).unwrap();
+    let value = torngat_members::peerkeys::encode_pin(&"ab".repeat(32)).unwrap();
+    store.put(pin, value, Precondition::Absent).await.unwrap();
+    let members = torngat_members::read_view(&Seam::serving(store.clone()))
+        .await
+        .unwrap();
+    assert_eq!(members.pin(1), None);
+    assert_eq!(
+        torngat_members::read(&store).await.unwrap().pin(1),
+        Some(&*"ab".repeat(32))
+    );
+    for p in torngat_members::view_prefixes().unwrap() {
+        assert!(
+            !p.as_str().starts_with("platform/raft/peerkeys")
+                && !p.as_str().starts_with("platform/raft/recovery"),
+            "{p:?}"
+        );
+    }
+    store.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The operations.
+
+const UID: &str = "0b8d3c2a-5b8f-4e0e-9f2a-6c1d2e3f4a5b";
+
+fn volume(uid: Uuid, phase: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "metadata": {"name": "v1", "scope": {"kind": "platform"}, "uid": uid},
+        "spec": {"volume_type": "standard", "size_gib": 1},
+        "status": {"phase": phase},
+    }))
+    .unwrap()
+}
+
+/// A wrapped key's record, as `Volume.Key` writes one.
+fn key_record() -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "scope": {"kind": "platform"}, "name": "v1",
+        "project_key": Uuid::nil(), "wrapped": "00ff",
+    }))
+    .unwrap()
+}
+
+async fn key_of(store: &Store, uid: Uuid) -> Option<VolumeKeyRecord> {
+    let at = key(&format!("keys/volumes/{uid}"));
+    store
+        .get(&at)
+        .await
+        .unwrap()
+        .map(|v| serde_json::from_slice(&v.value).unwrap())
+}
+
+/// `Volume.DestroyKey` (Q320 a): refused, nothing written, for a volume that is not being deleted
+/// or is under another uid; for one being deleted under that uid, the wrapped key is cleared and
+/// the record kept; for a volume that is gone, a record without a key is written (none is ever
+/// made for that uid again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn destroy_key_needs_a_volume_being_deleted_or_gone() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone());
+    let uid: Uuid = UID.parse().unwrap();
+    let v = key("storage/volumes/v1");
+    let at = key(&format!("keys/volumes/{uid}"));
+    store
+        .put(at.clone(), key_record(), Precondition::Absent)
+        .await
+        .unwrap();
+    let rev = store
+        .put(v.clone(), volume(uid, "ready"), Precondition::Absent)
+        .await
+        .unwrap();
+    let scope = torngat_api::Scope::Platform;
+    for (value, why) in [
+        (volume(uid, "ready"), "not being deleted"),
+        (volume(Uuid::new_v4(), "deleting"), "another uid"),
+    ] {
+        store
+            .put(v.clone(), value, Precondition::None)
+            .await
+            .unwrap();
+        match seam.destroy_volume_key(&scope, &n("v1"), uid).await {
+            Err(OpError::Refused(_)) => {}
+            other => panic!("{why}: {other:?}"),
+        }
+        assert!(
+            key_of(&store, uid).await.unwrap().wrapped.is_some(),
+            "{why}"
+        );
+    }
+    assert!(rev > 0);
+    store
+        .put(v.clone(), volume(uid, "deleting"), Precondition::None)
+        .await
+        .unwrap();
+    seam.destroy_volume_key(&scope, &n("v1"), uid)
+        .await
+        .unwrap();
+    let rec = key_of(&store, uid).await.unwrap();
+    assert!(rec.wrapped.is_none() && rec.name == n("v1"));
+    // Asked again: nothing changes.
+    let before = store.get(&at).await.unwrap().unwrap().revision;
+    seam.destroy_volume_key(&scope, &n("v1"), uid)
+        .await
+        .unwrap();
+    assert_eq!(store.get(&at).await.unwrap().unwrap().revision, before);
+    // A volume that is gone and never had a key: a tombstone.
+    let other = Uuid::new_v4();
+    seam.destroy_volume_key(&scope, &n("v2"), other)
+        .await
+        .unwrap();
+    let rec = key_of(&store, other).await.unwrap();
+    assert!(rec.wrapped.is_none() && rec.project_key.is_nil());
+    store.shutdown().await.unwrap();
+}
+
+/// Not covered, pinned (S2-N7, owner's decision Q330 a): a serving program that writes a volume as
+/// being deleted, through its own handle, then asks `Volume.DestroyKey`, has the key destroyed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_serving_program_that_marks_a_volume_deleting_has_its_key_destroyed() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone());
+    let uid: Uuid = UID.parse().unwrap();
+    store
+        .put(
+            key(&format!("keys/volumes/{uid}")),
+            key_record(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let v = key("storage/volumes/v1");
+    store
+        .put(v.clone(), volume(uid, "ready"), Precondition::Absent)
+        .await
+        .unwrap();
+    // Its own write, on its list.
+    seam.put(v, volume(uid, "deleting"), Precondition::None)
+        .await
+        .unwrap();
+    seam.destroy_volume_key(&torngat_api::Scope::Platform, &n("v1"), uid)
+        .await
+        .unwrap();
+    assert!(key_of(&store, uid).await.unwrap().wrapped.is_none());
+    store.shutdown().await.unwrap();
+}
+
+fn node(uid: Uuid, phase: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": uid},
+        "spec": {"roles": ["compute"]}, "status": {"phase": phase},
+    }))
+    .unwrap()
+}
+
+fn identity(uid: Uuid) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "spki_sha256": "cd".repeat(32), "key_storage": "file",
+        "issue_time": "2026-12-01T00:00:00Z", "not_after": "2027-12-01T00:00:00Z",
+        "node_uid": uid,
+    }))
+    .unwrap()
+}
+
+fn token() -> torngat_pki::RenewalTokenRecord {
+    torngat_pki::RenewalToken::generate(n("n1"))
+        .unwrap()
+        .record(time::OffsetDateTime::now_utc(), time::Duration::hours(1))
+}
+
+/// `Node.RenewalToken` (Q322 a): refused for a node with no record, one being removed, one with no
+/// identity, and for a record that is not one the API makes; otherwise only the token field of
+/// the identity changes, and a second token replaces the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_token_is_recorded_only_for_an_enrolled_node() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone());
+    let uid = Uuid::new_v4();
+    let (nk, ik) = (key("platform/nodes/n1"), key("platform/nodeidentities/n1"));
+    let is_refused = |r: Result<bool, OpError>| matches!(r, Err(OpError::Refused(_)));
+    assert!(
+        is_refused(seam.renewal_token(&n("n1"), token()).await),
+        "no record"
+    );
+    store
+        .put(nk.clone(), node(uid, "active"), Precondition::Absent)
+        .await
+        .unwrap();
+    assert!(
+        is_refused(seam.renewal_token(&n("n1"), token()).await),
+        "no identity"
+    );
+    store
+        .put(ik.clone(), identity(uid), Precondition::Absent)
+        .await
+        .unwrap();
+    let mut bad = token();
+    bad.secret_sha256 = "not a hash".into();
+    assert!(
+        is_refused(seam.renewal_token(&n("n1"), bad).await),
+        "a bad hash"
+    );
+    let mut long = token();
+    long.expire_time =
+        long.create_time + time::Duration::seconds(torngat_api::join::MAX_TTL_SECONDS as i64 + 1);
+    assert!(
+        is_refused(seam.renewal_token(&n("n1"), long).await),
+        "too long"
+    );
+    let first = token();
+    assert!(!seam.renewal_token(&n("n1"), first.clone()).await.unwrap());
+    let stored: torngat_pki::NodeIdentity =
+        serde_json::from_slice(&store.get(&ik).await.unwrap().unwrap().value).unwrap();
+    let mut without = stored.clone();
+    without.renewal_token = None;
+    let before: torngat_pki::NodeIdentity = serde_json::from_slice(&identity(uid)).unwrap();
+    assert_eq!(without, before, "only the token field changes");
+    assert_eq!(stored.renewal_token, Some(first));
+    assert!(
+        seam.renewal_token(&n("n1"), token()).await.unwrap(),
+        "replaced"
+    );
+    store
+        .put(nk, node(uid, "decommissioned"), Precondition::None)
+        .await
+        .unwrap();
+    assert!(
+        is_refused(seam.renewal_token(&n("n1"), token()).await),
+        "being removed"
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// A storage pool of node `n1`, of id `uid`.
+fn pool(uid: Uuid) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "metadata": {"name": "p1", "scope": {"kind": "platform"}, "uid": Uuid::new_v4()},
+        "spec": {"node": "n1", "driver": "lvm", "source": "vg0"},
+        "status": {"node_uid": uid},
+    }))
+    .unwrap()
+}
+
+/// Node `n1` decommissioned, enrolled, with a boot record and an ended removal of `compute`.
+async fn removable(store: &Store, uid: Uuid) {
+    for (k, v) in [
+        ("platform/nodes/n1", node(uid, "decommissioned")),
+        ("platform/nodeidentities/n1", identity(uid)),
+        ("platform/bootchecks/n1", b"{}".to_vec()),
+    ] {
+        store.put(key(k), v, Precondition::Absent).await.unwrap();
+    }
+}
+
+/// The node's four records are gone.
+async fn gone(store: &Store) -> bool {
+    let mut all = true;
+    for k in [
+        "platform/nodes/n1",
+        "platform/nodeidentities/n1",
+        "platform/bootchecks/n1",
+        "platform/roleremovals/compute/n1",
+    ] {
+        all &= store.get(&key(k)).await.unwrap().is_none();
+    }
+    all
+}
+
+/// `Node.Remove` (Q323 a, Q332 a): refused for the controller's own node, for a node that is not
+/// decommissioned and while anything is on it (a pool, a removal of `compute` not over), nothing
+/// written; then the identity, the boot record, the record and the removal record go in one
+/// write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_is_removed_only_when_decommissioned_and_empty() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let uid = Uuid::new_v4();
+    removable(&store, uid).await;
+    let own = Seam::serving(store.clone()).of_node(n("n1"));
+    assert!(matches!(
+        own.remove_node(&n("n1")).await,
+        Err(OpError::Refused(_))
+    ));
+    let seam = Seam::serving(store.clone());
+    store
+        .put(
+            key("platform/nodes/n1"),
+            node(uid, "active"),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        seam.remove_node(&n("n1")).await,
+        Err(OpError::Conflict(_))
+    ));
+    store
+        .put(
+            key("platform/nodes/n1"),
+            node(uid, "decommissioned"),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let p = key("platform/storagepools/p1");
+    store
+        .put(p.clone(), pool(uid), Precondition::Absent)
+        .await
+        .unwrap();
+    match seam.remove_node(&n("n1")).await {
+        Err(OpError::Holds(left)) => assert_eq!(left, vec!["storage pools"]),
+        other => panic!("{other:?}"),
+    }
+    store.delete(p, Precondition::None).await.unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    removal::change(&store, &n("n1"), Role::Compute, |_| {
+        Some(Removal::open(1, now))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        seam.remove_node(&n("n1")).await,
+        Err(OpError::Holds(_))
+    ));
+    assert!(!gone(&store).await);
+    store
+        .delete(
+            removal::removal_key(&n("n1"), Role::Compute).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    seam.remove_node(&n("n1")).await.unwrap();
+    assert!(gone(&store).await);
+    // Asked again: removed already, nothing to do.
+    seam.remove_node(&n("n1")).await.unwrap();
+    store.shutdown().await.unwrap();
+}
+
+/// Not covered, pinned (S2-N7, owner's decision Q330 a): a serving program that decommissions a
+/// node and deletes what is on it, through its own handle, then asks `Node.Remove`, has the node
+/// removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_serving_program_that_empties_a_node_has_it_removed() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone());
+    let uid = Uuid::new_v4();
+    removable(&store, uid).await;
+    store
+        .put(
+            key("platform/nodes/n1"),
+            node(uid, "active"),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let p = key("platform/storagepools/p1");
+    store
+        .put(p.clone(), pool(uid), Precondition::Absent)
+        .await
+        .unwrap();
+    // Its own writes, on its list.
+    seam.put(
+        key("platform/nodes/n1"),
+        node(uid, "decommissioned"),
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    seam.delete(p, Precondition::None).await.unwrap();
+    seam.remove_node(&n("n1")).await.unwrap();
+    assert!(gone(&store).await);
+    store.shutdown().await.unwrap();
+}

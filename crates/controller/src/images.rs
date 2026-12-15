@@ -50,8 +50,8 @@ pub(crate) fn may_read_upload(image: &Image, node: &crate::identity::Caller, uid
 }
 
 /// The operator's image settings.
-pub(crate) async fn settings(store: &Store) -> Result<ImageSettings, PlaceError> {
-    Ok(get::<ImageSettings>(store, &keys::image_settings()?)
+pub(crate) async fn settings(kv: &impl torngat_store::Kv) -> Result<ImageSettings, PlaceError> {
+    Ok(get::<ImageSettings>(kv, &keys::image_settings()?)
         .await?
         .map(|(s, _)| s)
         .unwrap_or_default())
@@ -628,7 +628,7 @@ pub(crate) struct ImageState {
 }
 
 pub(crate) async fn report_image(
-    store: &Store,
+    seam: &torngat_seam::Seam,
     node: &crate::identity::Caller,
     scope: &Scope,
     name: &Name,
@@ -638,7 +638,7 @@ pub(crate) async fn report_image(
     let denied = || Status::permission_denied("the image is not imported by this node");
     let bad = |m: &str| Status::invalid_argument(m.to_owned());
     let key = keys::image(scope, name).map_err(internal)?;
-    let (image, _) = get::<Image>(store, &key)
+    let (image, _) = get::<Image>(seam, &key)
         .await
         .map_err(internal)?
         .ok_or_else(denied)?;
@@ -651,7 +651,7 @@ pub(crate) async fn report_image(
             "the image is not being imported",
         ));
     }
-    let max = settings(store).await.map_err(internal)?.max_image_bytes();
+    let max = settings(seam).await.map_err(internal)?.max_image_bytes();
     let size_ok = |b: u64| (1..=max).contains(&b);
     if r.download_bytes.is_some_and(|b| !size_ok(b)) || r.size_bytes.is_some_and(|b| !size_ok(b)) {
         return Err(bad("size out of range"));
@@ -667,7 +667,7 @@ pub(crate) async fn report_image(
     }
     let target = image_volume(name).map_err(internal)?;
     if r.done {
-        let v = get::<Volume>(store, &keys::volume(scope, &target).map_err(internal)?)
+        let v = get::<Volume>(seam, &keys::volume(scope, &target).map_err(internal)?)
             .await
             .map_err(internal)?;
         let ready = v.is_some_and(|(v, _)| {
@@ -683,7 +683,7 @@ pub(crate) async fn report_image(
     }
 
     let mut refused: Option<Status> = None;
-    let written = modify(store, &key, |i: &mut Image| {
+    let written = modify(seam, &key, |i: &mut Image| {
         if i.metadata.uid != r.uid
             || i.metadata.delete_time.is_some()
             || i.status.phase != ImagePhase::Importing

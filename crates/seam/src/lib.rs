@@ -1,0 +1,537 @@
+//! The seam between the controller program and the serving program (#144 step 2, S2-2;
+//! docs/ARCHITECTURE.md, "The controller's three programs").
+//!
+//! The serving code (the API, the control endpoint's handlers, the node index, the sync streams)
+//! reaches the store only through a [`Seam`], the serving program's handle, and never through
+//! `torngat_store::Store` (`the_serving_side_calls_no_store_but_through_the_seam`,
+//! `crates/torngatd/tests/store_sides.rs`). Each call is checked against the caller's lists of
+//! key prefixes before anything is read or written ([`SERVING_READS`], [`SERVING_WRITES`]): a key
+//! or a prefix outside them is refused ([`StoreError::Refused`]), never filtered, and the refusal
+//! is logged. A transaction's conditions are checked against the read list, its operations
+//! against the write list, all before it is sent: one key outside makes the whole of it refused.
+//!
+//! The writes the lists leave out are the controller program's named operations
+//! ([`operations`]), which check their evidence themselves on the controller program's side:
+//! `Volume.DestroyKey`, `Node.RenewalToken`, `Node.Remove` (owner's decisions Q320 a, Q322 a,
+//! Q323 a, Q331 a, Q332 a on #144). The operations not built yet (S2-3a, S2-3b, S2-3c) still take
+//! the store itself, through [`Seam::unbuilt_operation`] alone.
+//!
+//! In one process until S2-5 puts the seam on a Unix socket: the checks here are the ones the
+//! controller program's server will run for each call that comes in.
+
+#![forbid(unsafe_code)]
+
+mod on_node;
+pub mod operations;
+
+use std::time::Duration;
+
+use openraft::async_runtime::WatchReceiver as _;
+use torngat_api::{Name, Scope};
+use torngat_store::{
+    GroupView, Key, Kv, Leadership, LocalRead, NodeId, Precondition, Prefix, Rows, Store,
+    StoreError, Transaction, TypeConfig, Unconfirmed, Versioned, Watch,
+};
+use uuid::Uuid;
+
+pub use on_node::{compute_removal, on_node};
+pub use operations::{OpError, VolumeKeyRecord};
+
+/// Who calls the controller program through a seam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// The serving program (`torngatd serve`, user `torngat-serving`). The scheduling program
+    /// (`torngatd schedule`) is the second caller, with lists of its own, in S2-4.
+    Serving,
+}
+
+impl Caller {
+    /// What it may read: a get, a list, a read of prefixes, a watch, a transaction's conditions.
+    pub fn reads(self) -> &'static List {
+        match self {
+            Caller::Serving => &SERVING_READS,
+        }
+    }
+
+    /// What it may write: a put, a delete, a transaction's operations.
+    pub fn writes(self) -> &'static List {
+        match self {
+            Caller::Serving => &SERVING_WRITES,
+        }
+    }
+
+    /// What it may read from this replica's copy without asking the leader
+    /// ([`Seam::local_get`]): exact keys.
+    pub fn local_gets(self) -> &'static [&'static str] {
+        match self {
+            Caller::Serving => SERVING_LOCAL_GETS,
+        }
+    }
+}
+
+/// A list of key prefixes, by whole segments (`platform/nodes` holds `platform/nodes/n1`, not
+/// `platform/nodesx`): a key is on it when it lies under one of `allowed` and under none of `but`.
+#[derive(Debug)]
+pub struct List {
+    pub allowed: &'static [&'static str],
+    pub but: &'static [&'static str],
+}
+
+/// Whether `path` is `rule` or lies under it, by whole segments.
+fn under(path: &str, rule: &str) -> bool {
+    path.strip_prefix(rule)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+impl List {
+    /// Whether the key `key` is on the list.
+    pub fn holds_key(&self, key: &str) -> bool {
+        self.allowed.iter().any(|a| under(key, a)) && !self.but.iter().any(|b| under(key, b))
+    }
+
+    /// Whether every key under `prefix` is on the list. A prefix wider than the list (`platform`
+    /// for `platform/nodes`) or with a key of `but` under it (`platform/settings`) is not: such a
+    /// read is refused, never cut down to what the list holds.
+    pub fn holds_prefix(&self, prefix: &str) -> bool {
+        self.allowed.iter().any(|a| under(prefix, a))
+            && !self
+                .but
+                .iter()
+                .any(|b| under(prefix, b) || under(b, prefix))
+    }
+}
+
+/// What the serving program may read (owner's decisions on #144: the planned list of S2-1, with
+/// `platform/bootchecks` (Q323's node removal reads it, and the API's member grant) and, of
+/// `platform/raft`, the member view's four parts (Q324 a)). Not `keys/`, not the recovery record
+/// (`platform/raft/recovery`), not the TPM vendor roots (`platform/settings/tpmroots`) nor a former
+/// version's admin token (`platform/settings/admintoken`).
+///
+/// `platform/raft/peerkeys` is read for one thing only: the node index puts the leader's pinned
+/// peer key (the SHA-256 of its public key) in the instruction a joining member gets. **An open
+/// question for the owner** (Q324 a meant no pin read by the serving program; this need was not
+/// in the scan of S2-1): docs/ARCHITECTURE.md, "The controller's three programs".
+pub const SERVING_READS: List = List {
+    allowed: &[
+        "compute",
+        "images",
+        "network",
+        "ops",
+        "storage",
+        "platform/bootchecks",
+        "platform/hostnetworks",
+        "platform/jointokens",
+        "platform/nodeidentities",
+        "platform/noderegistrations",
+        "platform/nodes",
+        "platform/providernetworks",
+        "platform/raft/cleared",
+        "platform/raft/first",
+        "platform/raft/members",
+        "platform/raft/nextid",
+        "platform/raft/peerkeys",
+        "platform/roleremovals",
+        "platform/settings",
+        "platform/storagepools",
+        "platform/synchistory",
+        "platform/volumetypes",
+    ],
+    but: &["platform/settings/admintoken", "platform/settings/tpmroots"],
+};
+
+/// What the serving program may write (the planned list of S2-1; owner's decision Q331 a: no
+/// exception). Nothing under `keys/`, `platform/nodeidentities`, `platform/bootchecks`,
+/// `platform/raft`, nor the administrator keys and the level: those go through the controller
+/// program's operations.
+pub const SERVING_WRITES: List = List {
+    allowed: &[
+        "compute",
+        "images",
+        "network",
+        "ops",
+        "storage",
+        "platform/hostnetworks",
+        "platform/jointokens",
+        "platform/noderegistrations",
+        "platform/nodes",
+        "platform/providernetworks",
+        "platform/roleremovals",
+        "platform/settings",
+        "platform/storagepools",
+        "platform/synchistory",
+        "platform/volumetypes",
+    ],
+    but: &[
+        "platform/settings/adminkeys",
+        "platform/settings/admintoken",
+        "platform/settings/level",
+        "platform/settings/tpmroots",
+    ],
+};
+
+/// What the serving program may read from its replica's copy without the leader: the
+/// administrator keys, for the API's check on a member that does not lead (SECURITY-NOTES, the
+/// local reads).
+pub const SERVING_LOCAL_GETS: &[&str] = &["platform/settings/adminkeys"];
+
+/// A named operation of the controller program not built yet: the serving code still hands the
+/// store to it, through [`Seam::unbuilt_operation`] only, until the pull request that builds it
+/// (`crates/torngatd/tests/store_sides.rs` lists each use with that pull request). The join
+/// (S2-3a) is the controller program's side and takes no handle; `Volume.Key` (S2-3b) is reached
+/// through the `Controller` until S2-6: neither is here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unbuilt {
+    /// `Node.RenewCertificate` (S2-3a).
+    RenewCertificate,
+    /// `Member.FirstCertificates` (S2-3a).
+    MemberCertificates,
+    /// `Members.*` (S2-3c).
+    Members,
+    /// `AdminKeys.Replace` (S2-3c).
+    AdminKeys,
+    /// `Level.Hold` (S2-3c).
+    LevelHold,
+}
+
+/// The serving program's handle on the store: every call checked against its lists first.
+#[derive(Clone)]
+pub struct Seam {
+    store: Store,
+    caller: Caller,
+    /// The node of the controller this handle is of, which [`Seam::remove_node`] refuses.
+    node: Option<Name>,
+}
+
+impl std::fmt::Debug for Seam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Seam")
+            .field("caller", &self.caller)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Seam {
+    /// The serving program's handle on `store`.
+    pub fn serving(store: Store) -> Self {
+        Self {
+            store,
+            caller: Caller::Serving,
+            node: None,
+        }
+    }
+
+    /// The same handle, of the controller on node `node`: its operations refuse to remove it.
+    pub fn of_node(mut self, node: Name) -> Self {
+        self.node = Some(node);
+        self
+    }
+
+    pub fn caller(&self) -> Caller {
+        self.caller
+    }
+
+    /// `Ok` when `allowed`, else the refusal of `what` on `path`, logged.
+    fn check(&self, allowed: bool, what: &str, path: &str) -> Result<(), StoreError> {
+        if allowed {
+            return Ok(());
+        }
+        tracing::error!(caller = ?self.caller, what, key = path,
+            "a call outside the caller's list was refused");
+        Err(StoreError::Refused(format!(
+            "{:?} may not {what} {path}",
+            self.caller
+        )))
+    }
+
+    fn may_read_key(&self, key: &Key) -> Result<(), StoreError> {
+        let k = key.as_str();
+        self.check(self.caller.reads().holds_key(k), "read", k)
+    }
+
+    fn may_read_prefix(&self, prefix: &Prefix) -> Result<(), StoreError> {
+        let p = prefix.as_str();
+        self.check(self.caller.reads().holds_prefix(p), "read the prefix", p)
+    }
+
+    fn may_write(&self, key: &Key) -> Result<(), StoreError> {
+        let k = key.as_str();
+        self.check(self.caller.writes().holds_key(k), "write", k)
+    }
+
+    /// `Get`: as [`Store::get`].
+    pub async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
+        self.may_read_key(key)?;
+        self.store.get(key).await
+    }
+
+    /// `List`: as [`Store::list`].
+    pub async fn list(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+    ) -> Result<Rows, StoreError> {
+        self.may_read_prefix(prefix)?;
+        self.store.list(prefix, start_after, limit).await
+    }
+
+    /// `ReadPrefixes`: as [`Store::read_prefixes`], every prefix checked before any is read.
+    pub async fn read_prefixes(
+        &self,
+        prefixes: &[Prefix],
+    ) -> Result<(Rows, Option<u64>), StoreError> {
+        for p in prefixes {
+            self.may_read_prefix(p)?;
+        }
+        self.store.read_prefixes(prefixes).await
+    }
+
+    /// `Watch`: as [`Store::watch_any`], every prefix checked first.
+    pub fn watch_any(&self, prefixes: Vec<Prefix>) -> Result<Watch, StoreError> {
+        for p in &prefixes {
+            self.may_read_prefix(p)?;
+        }
+        Ok(self.store.watch_any(prefixes))
+    }
+
+    /// `LocalGet`: as [`Store::local_get`] (not linearizable), for the keys of
+    /// [`Caller::local_gets`] only.
+    pub fn local_get(&self, key: &Key) -> Result<LocalRead, StoreError> {
+        let k = key.as_str();
+        self.check(
+            self.caller.local_gets().contains(&k),
+            "read from its copy",
+            k,
+        )?;
+        self.store.local_get(key)
+    }
+
+    /// `ConfirmLeader`: as [`Store::confirm_leader`].
+    pub async fn confirm_leader(&self) -> Result<(), StoreError> {
+        self.store.confirm_leader().await
+    }
+
+    /// `ConfirmLeader`: as [`Store::confirm_leader_index_within`].
+    pub async fn confirm_leader_index_within(
+        &self,
+        quorum: Duration,
+        apply: Duration,
+    ) -> Result<u64, Unconfirmed> {
+        self.store.confirm_leader_index_within(quorum, apply).await
+    }
+
+    /// `View`: Raft's view of this replica ([`View`]).
+    pub fn view(&self) -> View {
+        View {
+            store: self.store.clone(),
+        }
+    }
+
+    /// `Put`: as [`Store::put`], for a key of the write list.
+    pub async fn put(
+        &self,
+        key: Key,
+        value: Vec<u8>,
+        precondition: Precondition,
+    ) -> Result<u64, StoreError> {
+        self.may_write(&key)?;
+        self.store.put(key, value, precondition).await
+    }
+
+    /// `Delete`: as [`Store::delete`], for a key of the write list.
+    pub async fn delete(&self, key: Key, precondition: Precondition) -> Result<u64, StoreError> {
+        self.may_write(&key)?;
+        self.store.delete(key, precondition).await
+    }
+
+    /// `Transact`: as [`Store::transact`]. Each condition's key must be on the read list and each
+    /// operation's on the write list; one that is not refuses the whole of it, before it is sent.
+    pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
+        for c in &txn.conditions {
+            self.may_read_key(c.key())?;
+        }
+        for o in &txn.operations {
+            self.may_write(o.key())?;
+        }
+        self.store.transact(txn).await
+    }
+
+    /// The store itself, for a named operation that is not built yet ([`Unbuilt`]): the one way
+    /// the serving code still reaches it, until the pull request that builds the operation.
+    pub fn unbuilt_operation(&self, _op: Unbuilt) -> &Store {
+        &self.store
+    }
+
+    /// `Volume.DestroyKey` ([`operations::destroy_volume_key`]).
+    pub async fn destroy_volume_key(
+        &self,
+        scope: &Scope,
+        name: &Name,
+        uid: Uuid,
+    ) -> Result<(), OpError> {
+        operations::destroy_volume_key(&self.store, scope, name, uid).await
+    }
+
+    /// `Node.RenewalToken` ([`operations::set_renewal_token`]): whether it replaced one.
+    pub async fn renewal_token(
+        &self,
+        node: &Name,
+        record: torngat_pki::RenewalTokenRecord,
+    ) -> Result<bool, OpError> {
+        operations::set_renewal_token(&self.store, node, record).await
+    }
+
+    /// `Node.Remove` ([`operations::remove_node`]).
+    pub async fn remove_node(&self, node: &Name) -> Result<(), OpError> {
+        operations::remove_node(&self.store, self.node.as_ref(), node).await
+    }
+}
+
+impl Leadership for Seam {
+    fn id(&self) -> NodeId {
+        self.store.id()
+    }
+    fn known_leader(&self) -> Option<NodeId> {
+        self.store.known_leader()
+    }
+}
+
+impl Kv for Seam {
+    fn get(&self, key: &Key) -> impl Future<Output = Result<Option<Versioned>, StoreError>> + Send {
+        Seam::get(self, key)
+    }
+    fn list(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Rows, StoreError>> + Send {
+        Seam::list(self, prefix, start_after, limit)
+    }
+    fn read_prefixes(
+        &self,
+        prefixes: &[Prefix],
+    ) -> impl Future<Output = Result<(Rows, Option<u64>), StoreError>> + Send {
+        Seam::read_prefixes(self, prefixes)
+    }
+    fn put(
+        &self,
+        key: Key,
+        value: Vec<u8>,
+        precondition: Precondition,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        Seam::put(self, key, value, precondition)
+    }
+    fn delete(
+        &self,
+        key: Key,
+        precondition: Precondition,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        Seam::delete(self, key, precondition)
+    }
+    fn transact(&self, txn: Transaction) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        Seam::transact(self, txn)
+    }
+    fn confirm_leader(&self) -> impl Future<Output = Result<(), StoreError>> + Send {
+        Seam::confirm_leader(self)
+    }
+}
+
+/// Raft's view of one replica, as the serving program may see it: who it is, who leads, whether
+/// it votes, how far it applied. No key and no value; nothing it gives changes Raft.
+#[derive(Clone)]
+pub struct View {
+    store: Store,
+}
+
+impl std::fmt::Debug for View {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("View")
+            .field("id", &self.store.id())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The changes of a replica's Raft view ([`View::changes`]).
+pub struct Changes(openraft::alias::WatchReceiverOf<TypeConfig, openraft::RaftMetrics<TypeConfig>>);
+
+impl std::fmt::Debug for Changes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Changes")
+    }
+}
+
+impl Changes {
+    /// Whether Raft stopped on this replica (the store closes, or a fault): no change comes.
+    pub fn stopped(&self) -> bool {
+        self.0.borrow_watched().running_state.is_err()
+    }
+
+    /// Waits for the next change; an error once none can come.
+    pub async fn changed(&mut self) -> Result<(), ()> {
+        self.0.changed().await.map_err(drop)
+    }
+}
+
+impl View {
+    pub fn id(&self) -> NodeId {
+        self.store.id()
+    }
+
+    /// As [`Store::known_leader`].
+    pub fn known_leader(&self) -> Option<NodeId> {
+        self.store.known_leader()
+    }
+
+    /// As [`Store::believes_leader`].
+    pub fn believes_leader(&self) -> bool {
+        self.store.believes_leader()
+    }
+
+    /// Whether this replica is a voter of the effective membership ([`Store::membership`]).
+    pub fn votes(&self) -> bool {
+        self.store.membership().voters.contains(&self.store.id())
+    }
+
+    /// As [`Store::group`].
+    pub fn group(&self) -> GroupView {
+        self.store.group()
+    }
+
+    /// As [`Store::progress`]: for diagnostics only.
+    pub fn progress(&self) -> (u64, u64, u64) {
+        self.store.progress()
+    }
+
+    /// The longest election timeout of Raft's settings.
+    pub fn election_timeout_max(&self) -> Duration {
+        Duration::from_millis(self.store.raft().config().election_timeout_max)
+    }
+
+    /// The changes of this view, from now.
+    pub fn changes(&self) -> Changes {
+        Changes(self.store.raft().metrics())
+    }
+
+    /// Waits until this replica has applied every entry up to `index`, at most until `deadline`
+    /// (Raft's own wait, as the node index waited before S2-2: it reads nothing after it, so it is
+    /// not the client's wait before a local read, whose callers the store's tests pin). An error at
+    /// the deadline or once Raft stops.
+    pub async fn applied_up_to(
+        &self,
+        index: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), ()> {
+        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.store
+            .raft()
+            .wait(Some(wait))
+            .applied_index_at_least(Some(index), "the identities' read is queued for the watch")
+            .await
+            .map(drop)
+            .map_err(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests;

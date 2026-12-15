@@ -30,16 +30,8 @@ pub struct ProjectKeyRecord {
     pub wrapped: Wrapped,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VolumeKeyRecord {
-    pub scope: Scope,
-    pub name: Name,
-    /// Project key that wraps it.
-    pub project_key: Uuid,
-    /// `None` once the volume is gone: no key is made for its uid again.
-    pub wrapped: Option<Wrapped>,
-}
+/// Defined with `Volume.DestroyKey`, the operation that destroys it (#144 S2-2).
+pub use torngat_seam::VolumeKeyRecord;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformKeyError {
@@ -332,45 +324,4 @@ pub(crate) async fn is_destroyed(store: &Store, uid: Uuid) -> Result<bool, Sched
             .unwrap_or(true),
         None => false,
     })
-}
-
-/// Destroys the key of a volume, or makes sure that none is made: before its object is removed.
-pub(crate) async fn destroy(
-    store: &Store,
-    scope: &Scope,
-    name: &Name,
-    uid: Uuid,
-) -> Result<(), ScheduleError> {
-    let at = keys::volume_key(uid)?;
-    for _ in 0..8 {
-        let (rec, pre) = match store.get(&at).await? {
-            Some(v) => {
-                let mut rec: VolumeKeyRecord = serde_json::from_slice(&v.value)?;
-                if rec.wrapped.is_none() {
-                    return Ok(());
-                }
-                rec.wrapped = None;
-                (rec, Precondition::Revision(v.revision))
-            }
-            None => (
-                VolumeKeyRecord {
-                    scope: scope.clone(),
-                    name: name.clone(),
-                    // There never was one.
-                    project_key: Uuid::nil(),
-                    wrapped: None,
-                },
-                Precondition::Absent,
-            ),
-        };
-        match store.put(at.clone(), serde_json::to_vec(&rec)?, pre).await {
-            Ok(_) => {
-                tracing::info!(volume = %uid, "volume key destroyed");
-                return Ok(());
-            }
-            Err(StoreError::PreconditionFailed { .. }) => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(StoreError::PreconditionFailed { current: None }.into())
 }

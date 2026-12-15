@@ -382,9 +382,9 @@ impl StandbyApi {
         at: At,
         wired: Arc<torngat_peer::Wired>,
     ) -> Res<Self> {
-        let store = wired.store.clone();
+        let seam = crate::serving_seam(&wired, &node);
         let state = torngat_apiserver::AppState {
-            store: store.clone(),
+            seam: seam.clone(),
             admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
             ca_hash: torngat_pki::CaHash::of(ca_der),
             cluster: wired.cluster(),
@@ -398,7 +398,7 @@ impl StandbyApi {
             ),
             controller_node: Some(node),
             leader: crate::roster_leader(&wired),
-            current: torngat_members::leader::Current::new(store.clone()),
+            current: torngat_members::leader::Current::new(seam.clone()),
             runs: torngat_apiserver::Runs::NoServices,
         };
         // A read index of the leader each second, for the follower half of `Current` (#144 8d,
@@ -413,7 +413,8 @@ impl StandbyApi {
                 Box::pin(async move { ask_leader(&w, csr).await })
             }),
             learns: {
-                let (roster, id) = (wired.roster.clone(), wired.store.id());
+                use torngat_store::Leadership as _;
+                let (roster, id) = (wired.roster.clone(), seam.id());
                 Arc::new(move || own_record_learns(&*roster, id))
             },
             slot: tx,

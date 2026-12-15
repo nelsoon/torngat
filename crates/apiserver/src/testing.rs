@@ -137,7 +137,7 @@ pub fn cluster() -> torngat_store::ClusterUid {
 /// `dir/uploads` and consoles that are unreachable.
 pub fn state(store: &Store, dir: &Path) -> AppState {
     AppState {
-        store: store.clone(),
+        seam: torngat_seam::Seam::serving(store.clone()),
         admin_keys: crate::admin_keys::KeyCache::new().unwrap(),
         ca_hash: torngat_pki::CaHash([7; 32]),
         cluster: cluster(),

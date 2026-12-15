@@ -14,7 +14,7 @@
 use ::time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_pki::{NodeIdentity, Validity};
-use torngat_store::Store;
+use torngat_store::{Kv, Store};
 use uuid::Uuid;
 use x509_parser::prelude::*;
 
@@ -132,11 +132,11 @@ impl Caller {
 /// The caller, if its certificate is for the key the node was enrolled with: its name and the
 /// unique id of its identity.
 pub async fn authenticate<T>(
-    store: &Store,
+    kv: &impl Kv,
     req: &tonic::Request<T>,
 ) -> Result<Caller, tonic::Status> {
     let (name, der) = presented(req)?;
-    let uid = check_enrolled(store, &name, &der).await?;
+    let uid = check_enrolled(kv, &name, &der).await?;
     Ok(Caller { name, uid })
 }
 
@@ -152,13 +152,13 @@ pub(crate) fn presented<T>(req: &tonic::Request<T>) -> Result<(Name, Vec<u8>), t
 /// Checks that `cert_der` is valid now and carries the public key recorded for `name`; the
 /// node's unique id, from that identity.
 pub async fn check_enrolled(
-    store: &Store,
+    kv: &impl Kv,
     name: &Name,
     cert_der: &[u8],
 ) -> Result<Uuid, tonic::Status> {
     check_valid(cert_der, OffsetDateTime::now_utc())?;
     let key = crate::keys::node_identity(name).map_err(|_| not_enrolled())?;
-    let rec = store.get(&key).await.map_err(crate::service::store_err)?;
+    let rec = kv.get(&key).await.map_err(crate::service::store_err)?;
     let rec = rec
         .map(|r| serde_json::from_slice::<NodeIdentity>(&r.value))
         .transpose()
@@ -365,21 +365,21 @@ pub async fn expire_renewal_token(
 
 /// The identity record of `name` as stored now, to give to [`reissue`].
 pub async fn identity_record(
-    store: &Store,
+    kv: &impl Kv,
     name: &Name,
 ) -> Result<torngat_store::Versioned, ResignError> {
     let key = crate::keys::node_identity(name).map_err(|e| ResignError::Encoding(e.to_string()))?;
-    store.get(&key).await?.ok_or(ResignError::NotEnrolled)
+    kv.get(&key).await?.ok_or(ResignError::NotEnrolled)
 }
 
 /// [`identity_record`] of `caller`'s enrollment only (#181): an identity of another enrollment of
 /// the name (made since the caller was authenticated, or one without a node id) is refused
 /// ([`ResignError::AnotherEnrollment`]), as `Register` refuses it.
 pub async fn caller_identity(
-    store: &Store,
+    kv: &impl Kv,
     caller: &Caller,
 ) -> Result<torngat_store::Versioned, ResignError> {
-    let current = identity_record(store, caller).await?;
+    let current = identity_record(kv, caller).await?;
     let held = serde_json::from_slice::<NodeIdentity>(&current.value)
         .ok()
         .and_then(|i| i.node_uid);

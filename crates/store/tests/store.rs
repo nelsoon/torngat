@@ -743,18 +743,23 @@ fn files_using(ident: &str) -> Vec<String> {
 /// stored level (`torngat_peer::stored_level`), which is read for the peer protocol number and for
 /// the standby's start-up check of its own numbers against it, and the API's check of the
 /// administrator's key on a controller that does not lead, which only sends the administrator to
-/// the leader or answers its version (`admin_keys::held_here`). Scans the workspace's crates for
-/// any other file that uses the identifier (a call, a path, a method reference, a comment).
+/// the leader or answers its version (`admin_keys::held_here`). The API reaches it through the
+/// serving program's handle (`crates/seam/src/lib.rs`, #144 S2-2), which allows that key alone,
+/// and the handle's tests check so. Scans the workspace's crates for any other file that uses the
+/// identifier (a call, a path, a method reference, a comment).
 #[test]
 fn local_get_is_called_only_where_allowed() {
     // The definition, this test file (which tests it), the peer transport's file that reads the
-    // stored level, and the API's administrator keys. A caller is added here by name in the
-    // change that adds it, and nothing else.
-    const ALLOWED: [&str; 4] = [
+    // stored level, the API's administrator keys, and the serving program's handle the API calls
+    // it through, with its tests. A caller is added here by name in the change that adds it, and
+    // nothing else.
+    const ALLOWED: [&str; 6] = [
         "crates/store/src/lib.rs",
         "crates/store/tests/store.rs",
         "crates/peer/src/stored.rs",
         "crates/apiserver/src/admin_keys.rs",
+        "crates/seam/src/lib.rs",
+        "crates/seam/src/tests.rs",
     ];
     let found = files_using("local_get");
     assert!(
@@ -2236,12 +2241,16 @@ fn wait_applied_is_called_only_where_allowed() {
 /// (`crates/apiserver/src/crud.rs`, #181: a pool or a host network made on the condition that
 /// its node record is as read), the API's join tokens (`crates/apiserver/src/join_tokens.rs`,
 /// #181: a token bound to a name made on the condition that the name has no node record and no
-/// identity) and the node index's tests (`crates/controller/src/node_index/tests.rs`: a
-/// transaction's changes reach a node whole). A change that adds a caller adds its file here by
+/// identity), the node index's tests (`crates/controller/src/node_index/tests.rs`: a
+/// transaction's changes reach a node whole), the serving program's handle
+/// (`crates/seam/src/lib.rs`, #144 S2-2: it passes a transaction on once its conditions are on
+/// its read list and its operations on its write list) with its tests (`crates/seam/src/tests.rs`)
+/// and `Node.Remove` (`crates/seam/src/operations/remove.rs`, the API's node deletion of #240 RR-6
+/// moved to the controller program's side). A change that adds a caller adds its file here by
 /// name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 9] = [
+    const ALLOWED: [&str; 12] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
@@ -2251,6 +2260,9 @@ fn transact_is_called_only_where_allowed() {
         "crates/apiserver/src/crud.rs",
         "crates/apiserver/src/join_tokens.rs",
         "crates/controller/src/node_index/tests.rs",
+        "crates/seam/src/lib.rs",
+        "crates/seam/src/operations/remove.rs",
+        "crates/seam/src/tests.rs",
     ];
     let found = files_using("transact");
     assert!(
@@ -2284,8 +2296,10 @@ fn transact_is_called_only_where_allowed() {
 /// (`crates/apiserver/src/registrations.rs`, #167, likewise), the controller's placements on a
 /// node (`crates/controller/src/node_refs.rs`, #181, likewise), the API's objects made on a node
 /// (`crates/apiserver/src/crud.rs`, #181, likewise), the API's join tokens
-/// (`crates/apiserver/src/join_tokens.rs`, #181, likewise) and the node index's tests
-/// (`crates/controller/src/node_index/tests.rs`). (A struct literal or
+/// (`crates/apiserver/src/join_tokens.rs`, #181, likewise), the node index's tests
+/// (`crates/controller/src/node_index/tests.rs`), `Node.Remove`
+/// (`crates/seam/src/operations/remove.rs`, #144 S2-2, likewise) and the serving program's
+/// handle's tests (`crates/seam/src/tests.rs`). (A struct literal or
 /// a decoded entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {
@@ -2302,6 +2316,8 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/crud.rs"
             || f == "crates/apiserver/src/join_tokens.rs"
             || f == "crates/controller/src/node_index/tests.rs"
+            || f == "crates/seam/src/operations/remove.rs"
+            || f == "crates/seam/src/tests.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {
         let found = files_using(ident);

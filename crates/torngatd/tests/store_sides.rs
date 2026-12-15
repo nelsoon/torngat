@@ -1,12 +1,14 @@
 //! Which of the controller's three programs makes each store call, and which keys each touches
-//! (#144 step 2, S2-1; docs/ARCHITECTURE.md, "The controller's three programs").
+//! (#144 step 2, S2-1 and S2-2; docs/ARCHITECTURE.md, "The controller's three programs").
 //!
-//! Today one program, `torngatd controller`, holds the store and makes every store call. Step 2
-//! splits it: the store and the keys stay in the controller program; the API, the control and
-//! join endpoints and the node index go to the serving program (`torngatd serve`); the leader's
-//! passes over resources go to the scheduling program (`torngatd schedule`). The two new programs
-//! will reach the store only through the controller program, each under a list of the key
-//! prefixes it may read and write, and the keys only through named operations.
+//! One program, `torngatd controller`, still runs it all. Step 2 splits it: the store and the
+//! keys stay in the controller program; the API, the control and join endpoints and the node
+//! index go to the serving program (`torngatd serve`); the leader's passes over resources go to
+//! the scheduling program (`torngatd schedule`). The two new programs reach the store only
+//! through the controller program, each under a list of the key prefixes it may read and write,
+//! and the keys only through named operations. Since S2-2 the serving code reaches the store
+//! through its handle, `torngat_seam::Seam`, which checks each call against the serving
+//! program's lists (`torngat_seam::SERVING_READS`, `SERVING_WRITES`), in one process until S2-5.
 //!
 //! This file is the map for that split, kept true by the code itself:
 //! - every function outside `crates/store` that calls the store, or names a store key, has a side
@@ -17,10 +19,17 @@
 //! - the key prefixes the serving and the scheduling sides read and write are pinned
 //!   ([`SERVING_READS`] and the three others); a change fails
 //!   `the_key_prefixes_of_each_side_are_pinned`, and so does a store call of either side that
-//!   touches keys and names none, unless [`KEYLESS`] says where its keys come from.
+//!   touches keys and names none, unless [`KEYLESS`] says where its keys come from;
+//! - a function of the serving side calls no method of the store and names no store, only its
+//!   handle (`the_serving_side_calls_no_store_but_through_the_seam`), and the serving side's keys
+//!   are on the handle's lists (`the_serving_side_s_keys_are_on_the_seam_s_lists`);
+//! - the serving code still hands the store to the operations not built yet, through
+//!   `Seam::unbuilt_operation` only, each use listed with the pull request that removes it
+//!   ([`UNBUILT`], `each_unbuilt_operation_is_listed_with_the_pr_that_builds_it`).
 //!
-//! A review aid, not a boundary: the lists pin what the code does today, its differences from
-//! the seam's planned lists included, so a passing run enforces nothing of the seam.
+//! A review aid for the scheduling side: its lists pin what the code does today, its differences
+//! from the seam's planned lists included, so a passing run enforces nothing of it (S2-4 moves its
+//! calls). The serving side's boundary is the handle's checks at run time, not this scan.
 //!
 //! It is a scan of text, not of types. What it reads: the production code of every crate under
 //! `crates/` but the store (the module tree from each crate's roots, `src/lib.rs`, `src/main.rs`
@@ -29,7 +38,10 @@
 //! of a method of `torngat_store::Store` on a name bound to a store in that file (`store`, a
 //! parameter, field or `let` whose type holds `Store` anywhere, `&'a Store` and
 //! `Option<Arc<Mutex<Store>>>` alike, a `let` that clones one), or `torngat_store::applied_rows`,
-//! `torngat_store::lock`, `Store::open`. A **key name** is a string literal of a keyspace that
+//! `torngat_store::lock`, `Store::open`; or a call of a method of `torngat_seam::Seam` on a name
+//! bound to a handle (`seam`, or one whose type holds `Seam` or `Kv`: `&impl Kv`, the trait the
+//! store and the handle share). A store call made through a handle is not a call of the store
+//! itself (`direct`). A **key name** is a string literal of a keyspace that
 //! opens a call or a tuple, followed by its segments (`Key::new("platform", ["nodes", ..])`,
 //! `("platform", ["bootchecks", ..])`,
 //! `keyspace: "platform", segment: "nodes"`), or a constant or a key-making function (one that
@@ -37,7 +49,8 @@
 //! and touches no store is not a site; the site is the function that uses the key. A function's
 //! keys are those it names, and those of the key-making functions it calls; it **writes** if it
 //! calls a method of the store that takes a precondition or a transaction (a conditional write),
-//! or calls a function that writes. The store's methods are read from its source.
+//! or calls a function that writes. The store's methods and the handle's are read from their
+//! sources.
 //!
 //! A method or an associated function (`x.f()`, `Type::f()`) is followed by its name only, to
 //! the functions of that name in the crate's `impl` and `trait` blocks: to the key-making ones,
@@ -80,8 +93,9 @@ enum Side {
 
 use Side::{Controller, Op, Scheduling, Serving};
 
-/// The named operations of the controller program, by the spec of step 2 (5.3, part 3). A side
-/// [`Op`] names one of these.
+/// The named operations of the controller program, by the spec of step 2 (5.3, part 3), and the
+/// three of S2-2 (owner's decisions Q320 a, Q322 a, Q323 a, Q332 a on #144). A side [`Op`] names
+/// one of these.
 const OPERATIONS: &[&str] = &[
     "AdminKeys.Replace",
     "Backup.Make",
@@ -91,7 +105,10 @@ const OPERATIONS: &[&str] = &[
     "Members.*",
     "Node.ProveBoot",
     "Node.RenewCertificate",
+    "Node.RenewalToken",
+    "Node.Remove",
     "Server.Certificate",
+    "Volume.DestroyKey",
     "Volume.Key",
 ];
 
@@ -103,6 +120,19 @@ const SIDES: &[(&str, &[Side])] = &[
     // there takes that side without failing; only a key it adds to the serving or the
     // scheduling side is seen.
     ("crates/peer/src/", &[Controller]),
+    // The seam: its checks are the controller program's (the server's side of each call); each
+    // operation is its own; what is on a node is checked by the API and again by `Node.Remove`.
+    ("crates/seam/src/lib.rs", &[Controller]),
+    ("crates/seam/src/on_node.rs", &[Serving, Op("Node.Remove")]),
+    ("crates/seam/src/operations/remove.rs", &[Op("Node.Remove")]),
+    (
+        "crates/seam/src/operations/renewal.rs",
+        &[Op("Node.RenewalToken")],
+    ),
+    (
+        "crates/seam/src/operations/volume.rs",
+        &[Op("Volume.DestroyKey")],
+    ),
     // The daemon by file (start-up, the controllers' meeting, the offline commands' controller
     // half, recovery, the backup), so that a new file there, `serve` and `schedule` (S2-6, S2-8)
     // among them, fails until it is given a side.
@@ -118,7 +148,6 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/torngatd/src/promotion.rs", &[Controller]),
     ("crates/torngatd/src/recover.rs", &[Controller]),
     ("crates/torngatd/src/reset.rs", &[Controller]),
-    ("crates/torngatd/src/standby_api.rs", &[Serving]),
     ("crates/controller/src/boot.rs", &[Controller]),
     ("crates/controller/src/controller_keys.rs", &[Controller]),
     ("crates/controller/src/deletes.rs", &[Scheduling]),
@@ -288,15 +317,10 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         &[Serving],
     ),
     // Volume keys: the release is an operation; the platform key's load and the destruction of
-    // keys whose volume is gone are the controller program's. Two are called from elsewhere and
-    // touch `keys/volumes` (the spec's lists give neither client `keys/`): the last step of a
-    // volume's deletion, in the report handler, destroys its key; the placement of a volume reads
-    // whether its key was destroyed.
-    (
-        "crates/controller/src/volume_keys.rs",
-        "destroy",
-        &[Serving],
-    ),
+    // keys whose volume is gone are the controller program's. The last step of a volume's
+    // deletion destroys its key through `Volume.DestroyKey` (S2-2, `crates/seam`); the placement
+    // of a volume reads whether its key was destroyed (`keys/volumes`, the scheduling side's,
+    // until S2-4).
     (
         "crates/controller/src/volume_keys.rs",
         "destroy_if_gone",
@@ -400,7 +424,8 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "raise",
         &[Controller, Op("Members.*")],
     ),
-    ("crates/members/src/lib.rs", "read", &[Serving, Controller]),
+    ("crates/members/src/lib.rs", "read", &[Controller]),
+    ("crates/members/src/lib.rs", "read_view", &[Serving]),
     (
         "crates/members/src/lib.rs",
         "readable",
@@ -416,26 +441,12 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "change",
         &[Serving, Scheduling],
     ),
-    // The members crate, the rest: who leads is read by the controller and by the API (its
-    // console, its standby's follower); the first member, the level's first write and raise,
-    // the peer key pins, the recovery record and a restore are the controller program's (`init`,
+    // The members crate, the rest: the first member, the level's first write and raise, the peer
+    // key pins, the recovery record and a restore are the controller program's (`init`,
     // `restore`, `recover`, its passes); a member's state is changed by its passes and by the
-    // API's member writes (an operation).
-    (
-        "crates/members/src/leader.rs",
-        "follow_leader",
-        &[Controller, Serving],
-    ),
-    (
-        "crates/members/src/leader.rs",
-        "lead_of",
-        &[Controller, Serving],
-    ),
-    (
-        "crates/members/src/leader.rs",
-        "leading",
-        &[Controller, Serving],
-    ),
+    // API's member writes (an operation). Who leads (`leader.rs`) is read through
+    // `torngat_store::Leadership` since S2-2, of the store or of the serving program's handle: no
+    // store call.
     ("crates/members/src/level.rs", "raise", &[Controller]),
     ("crates/members/src/level.rs", "write_first", &[Controller]),
     (
@@ -464,6 +475,13 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "write_recovery",
         &[Controller],
     ),
+    // The history: made by the node index (serving) and `init`; made again only by a restore and
+    // a recovery, offline.
+    (
+        "crates/controller/src/sync_history.rs",
+        "replace_history",
+        &[Controller],
+    ),
     // The backup is an operation; the restore is an offline command's controller half.
     (
         "crates/torngatd/src/backup.rs",
@@ -472,16 +490,15 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     ),
 ];
 
-// The lists below are what the code does today, not what the seam will allow: where they differ
-// from the lists of the spec of step 2 (5.3), docs/ARCHITECTURE.md says how, and the PR that
-// moves the calls decides. In short: the serving program reads `platform/raft/` whole (the
-// member roster's read, peer key pins and the recovery record included); it reads and writes
-// `keys/volumes` (a volume's deletion destroys its key) and writes `platform/nodeidentities`
-// (a renewal token; a node's deletion). The scheduling program reads `keys/volumes` (whether a
-// volume's key was destroyed) and writes `platform/providernetworks` (address allocations).
-// `platform/volumetypes` in SCHEDULING_WRITES is the scan's over-count (read only, in functions
-// that write); `platform/bootchecks`, deleted with a node, is missing from SERVING_WRITES (the
-// key goes into the transaction through a function that does not write).
+// The lists below are what the code does. The serving side's are held by the handle's lists
+// (`the_serving_side_s_keys_are_on_the_seam_s_lists`); since S2-2 it reads no `keys/` and of
+// `platform/raft` the member view's parts and the peer key pins (the node index tells a joining
+// member the leader's pin: an open question to the owner, docs/ARCHITECTURE.md), and it writes no
+// identity (a renewal token and a node's deletion are `Node.RenewalToken` and `Node.Remove`).
+// The scheduling side's are what the code does today, not what the seam will allow (S2-4 moves
+// its calls): it reads `keys/volumes` (whether a volume's key was destroyed) and writes
+// `platform/providernetworks` (address allocations). `platform/volumetypes` in SCHEDULING_WRITES
+// is the scan's over-count (read only, in functions that write).
 
 /// Functions of the serving or the scheduling side that call a method of the store that touches
 /// keys and name no key: the key comes from a parameter or a value, or the call reads every key,
@@ -517,11 +534,6 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/crud.rs",
         "update",
         "the key of the `Kind` it is a method of, named by the constant it is called on (`IMAGES`, `NETWORKS`, `POOLS`)",
-    ),
-    (
-        "crates/apiserver/src/handlers.rs",
-        "delete_in_one_write",
-        "the node's and its identity's keys, from `delete_node`",
     ),
     (
         "crates/apiserver/src/handlers.rs",
@@ -608,13 +620,19 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "get",
         "the keys `admissible` and `controller_checks` name",
     ),
+    (
+        "crates/seam/src/on_node.rs",
+        "any",
+        "the prefix of its caller, `on_node`: the storage pools', the instances', the host networks', the images'",
+    ),
 ];
 
-/// What the serving program reads today (keys named in its functions).
+/// What the serving program reads (keys named in its functions). Since S2-2 (owner's decisions
+/// Q320 a to Q324 a): no `keys/`, and of `platform/raft` the member view's parts and the peer key
+/// pins, never the whole prefix (no recovery record).
 const SERVING_READS: &[&str] = &[
     "compute",
     "images",
-    "keys/volumes",
     "network",
     "ops",
     "platform/bootchecks",
@@ -624,11 +642,11 @@ const SERVING_READS: &[&str] = &[
     "platform/noderegistrations",
     "platform/nodes",
     "platform/providernetworks",
-    "platform/raft/",
     "platform/raft/cleared",
     "platform/raft/first",
     "platform/raft/members",
     "platform/raft/nextid",
+    // The leader's pin, told to a joining member by the node index: an open question.
     "platform/raft/peerkeys",
     "platform/roleremovals",
     "platform/settings/adminkeys",
@@ -643,15 +661,16 @@ const SERVING_READS: &[&str] = &[
     "platform/volumetypes",
     "storage",
 ];
-/// What the serving program writes today (keys named in its functions that write).
+/// What the serving program writes (keys named in its functions that write). Since S2-2: no
+/// `keys/` and no identity (`Volume.DestroyKey`, `Node.RenewalToken`, `Node.Remove`).
 const SERVING_WRITES: &[&str] = &[
     "compute",
     "images",
-    "keys/volumes",
     "network",
     "ops",
     "platform/hostnetworks",
     "platform/jointokens",
+    // In a condition only ([`CONDITION_ONLY`]): never written.
     "platform/nodeidentities",
     "platform/noderegistrations",
     "platform/nodes",
@@ -713,14 +732,23 @@ struct Method {
 /// seen at once (and so that this file names none of the methods other tests keep to listed
 /// files).
 fn store_methods(src: &str) -> BTreeMap<String, Method> {
+    methods_of(src, "Store")
+}
+
+/// The methods of the serving program's handle, `torngat_seam::Seam`, read from its source as the
+/// store's are.
+fn seam_methods(src: &str) -> BTreeMap<String, Method> {
+    methods_of(src, "Seam")
+}
+
+/// The `pub` functions of `impl <ty>` in `src`, outside test code.
+fn methods_of(src: &str, ty: &str) -> BTreeMap<String, Method> {
     let (t, _) = strip_tests(&lex(src));
     let at = (0..t.len())
         .find(|&i| {
-            is_ident(t.get(i), "impl")
-                && is_ident(t.get(i + 1), "Store")
-                && is_punct(t.get(i + 2), '{')
+            is_ident(t.get(i), "impl") && is_ident(t.get(i + 1), ty) && is_punct(t.get(i + 2), '{')
         })
-        .expect("impl Store");
+        .unwrap_or_else(|| panic!("impl {ty}"));
     let end = close(&t, at + 2);
     let mut out = BTreeMap::new();
     let mut i = at + 3;
@@ -1002,6 +1030,8 @@ fn strip_tests(t: &[Tok]) -> (Vec<Tok>, Vec<String>) {
 
 struct Func {
     name: String,
+    /// Its `fn`: where its signature begins.
+    sig: usize,
     /// The tokens of its body, `{` and `}` included.
     body: (usize, usize),
     /// Returns a key, a prefix or a path of `&str`.
@@ -1061,6 +1091,7 @@ fn functions(t: &[Tok]) -> Vec<Func> {
             names("Key") || names("Prefix") || (names("str") && ret.contains(&Tok::Punct('[')));
         out.push(Func {
             name: name.clone(),
+            sig: i,
             body: (open, close(t, open)),
             maker,
             method: blocks.iter().any(|&(a, b)| a < i && i < b),
@@ -1260,7 +1291,18 @@ fn imports(t: &[Tok]) -> BTreeMap<String, Vec<String>> {
 
 /// The names a file binds to a store.
 fn store_names(t: &[Tok]) -> BTreeSet<String> {
-    let mut names: BTreeSet<String> = ["store".to_string()].into();
+    bound_names(t, "store", &["Store"])
+}
+
+/// The names a file binds to the serving program's handle, or to either the store or the handle
+/// (`&impl Kv`).
+fn seam_names(t: &[Tok]) -> BTreeSet<String> {
+    bound_names(t, "seam", &["Seam", "Kv"])
+}
+
+/// The names a file binds to a value of one of `types`, and `default`.
+fn bound_names(t: &[Tok], default: &str, types: &[&str]) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = [default.to_string()].into();
     for i in 0..t.len() {
         let Some(Tok::Ident(name)) = t.get(i) else {
             continue;
@@ -1281,7 +1323,7 @@ fn store_names(t: &[Tok]) -> BTreeSet<String> {
                 Tok::Punct('>' | ')' | ']') if depth > 0 => depth -= 1,
                 Tok::Punct(',') if depth > 0 => {}
                 Tok::Punct(',' | '>' | ')' | ']' | '=' | ';' | '{' | '}') => break,
-                Tok::Ident(w) if w == "Store" => {
+                Tok::Ident(w) if types.contains(&w.as_str()) => {
                     names.insert(name.clone());
                     break;
                 }
@@ -1315,18 +1357,17 @@ fn store_names(t: &[Tok]) -> BTreeSet<String> {
     names
 }
 
-/// The store calls in `t`, of the store's `methods`: their token index, method and what it does.
-fn store_calls(
+/// The calls in `t` of `methods` on a name of `names`: their token index, method and what it
+/// does.
+fn calls_on(
     t: &[Tok],
     names: &BTreeSet<String>,
     methods: &BTreeMap<String, Method>,
 ) -> Vec<(usize, String, Method)> {
     let mut out = Vec::new();
     for i in 0..t.len() {
-        let Some(Tok::Ident(x)) = t.get(i) else {
-            continue;
-        };
-        if names.contains(x)
+        if let Some(Tok::Ident(x)) = t.get(i)
+            && names.contains(x)
             && is_punct(t.get(i + 1), '.')
             && let Some(Tok::Ident(m)) = t.get(i + 2)
             && (is_punct(t.get(i + 3), '(') || is_punct(t.get(i + 3), ':'))
@@ -1335,6 +1376,21 @@ fn store_calls(
         {
             out.push((i, m.clone(), does));
         }
+    }
+    out
+}
+
+/// The store calls in `t`, of the store's `methods`: their token index, method and what it does.
+fn store_calls(
+    t: &[Tok],
+    names: &BTreeSet<String>,
+    methods: &BTreeMap<String, Method>,
+) -> Vec<(usize, String, Method)> {
+    let mut out = calls_on(t, names, methods);
+    for i in 0..t.len() {
+        let Some(Tok::Ident(x)) = t.get(i) else {
+            continue;
+        };
         if (x == "torngat_store" || x == "Store")
             && is_punct(t.get(i + 1), ':')
             && is_punct(t.get(i + 2), ':')
@@ -1354,6 +1410,7 @@ fn store_calls(
             out.push((i, f.clone(), does));
         }
     }
+    out.sort_by_key(|(i, _, _)| *i);
     out
 }
 
@@ -1393,6 +1450,10 @@ struct Seen {
     writes: bool,
     /// Calls a method of the store that touches keys.
     keyed: bool,
+    /// What [`Site`] says of it.
+    direct: bool,
+    names_store: bool,
+    unbuilt: BTreeSet<String>,
     maker: bool,
     callees: Vec<(usize, usize)>,
 }
@@ -1405,6 +1466,13 @@ struct Site {
     writes: bool,
     /// Calls a method of the store that touches keys.
     keyed: bool,
+    /// Calls a method of the store itself, not through a handle.
+    direct: bool,
+    /// Names a store: the type `Store`, or a name the file binds to one (`store`, a field of that
+    /// name, a parameter), in its signature or its body, but as a method's name (`x.store(..)`).
+    names_store: bool,
+    /// The operations it hands the store to through `Seam::unbuilt_operation` (`Unbuilt::<op>`).
+    unbuilt: BTreeSet<String>,
 }
 
 struct Scan {
@@ -1543,16 +1611,49 @@ fn resolve(files: &[File], from: usize, path: &[String]) -> Vec<(usize, usize)> 
 
 fn scan() -> Scan {
     let files = read_files(&root());
-    let methods =
-        store_methods(&std::fs::read_to_string(root().join("crates/store/src/lib.rs")).unwrap());
+    let read = |p: &str| std::fs::read_to_string(root().join(p)).unwrap();
+    let methods = store_methods(&read("crates/store/src/lib.rs"));
+    let seam = seam_methods(&read("crates/seam/src/lib.rs"));
     Scan {
-        sites: analyze(&files, &methods),
+        sites: analyze(&files, &methods, &seam),
         files: files.len(),
     }
 }
 
-/// The sites of `files`, the store having `methods`.
-fn analyze(files: &[File], methods: &BTreeMap<String, Method>) -> BTreeMap<(String, String), Site> {
+/// Whether the tokens `t` name a store: the type, or a name of `names` but as a method's name.
+fn names_store(t: &[Tok], names: &BTreeSet<String>) -> bool {
+    (0..t.len()).any(|i| match &t[i] {
+        Tok::Ident(w) if w == "Store" => true,
+        Tok::Ident(w) => {
+            names.contains(w)
+                && !(is_punct(t.get(i + 1), '(') && is_punct(t.get(i.wrapping_sub(1)), '.'))
+        }
+        _ => false,
+    })
+}
+
+/// The operations `t` hands the store to: the `<op>` of each `unbuilt_operation(Unbuilt::<op>)`
+/// (an empty name for a call not written that way).
+fn unbuilt_in(t: &[Tok]) -> BTreeSet<String> {
+    (0..t.len())
+        .filter(|&i| {
+            is_ident(t.get(i), "unbuilt_operation")
+                && is_punct(t.get(i + 1), '(')
+                && is_punct(t.get(i.wrapping_sub(1)), '.')
+        })
+        .map(|i| match (t.get(i + 2), t.get(i + 5)) {
+            (Some(Tok::Ident(u)), Some(Tok::Ident(op))) if u == "Unbuilt" => op.clone(),
+            _ => String::new(),
+        })
+        .collect()
+}
+
+/// The sites of `files`, the store having `methods` and the serving program's handle `seam`.
+fn analyze(
+    files: &[File],
+    methods: &BTreeMap<String, Method>,
+    seam: &BTreeMap<String, Method>,
+) -> BTreeMap<(String, String), Site> {
     // Constants that name a key.
     let mut consts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for f in files {
@@ -1581,7 +1682,16 @@ fn analyze(files: &[File], methods: &BTreeMap<String, Method>) -> BTreeMap<(Stri
     let mut seen: Vec<Vec<Seen>> = Vec::new();
     for (fi, f) in files.iter().enumerate() {
         let names = store_names(&f.toks);
-        let found = store_calls(&f.toks, &names, methods);
+        // A name bound to a store calls it directly, also where it is bound to a handle too.
+        let handles: BTreeSet<String> = seam_names(&f.toks).difference(&names).cloned().collect();
+        let found = store_calls(&f.toks, &names, methods)
+            .into_iter()
+            .map(|(at, m, does)| (at, m, does, true))
+            .chain(
+                calls_on(&f.toks, &handles, seam)
+                    .into_iter()
+                    .map(|(at, m, does)| (at, m, does, false)),
+            );
         let mut per: Vec<Seen> = f
             .funcs
             .iter()
@@ -1616,11 +1726,13 @@ fn analyze(files: &[File], methods: &BTreeMap<String, Method>) -> BTreeMap<(Stri
                     families,
                     maker: g.maker,
                     callees,
+                    names_store: names_store(&f.toks[g.sig..g.body.1], &names),
+                    unbuilt: unbuilt_in(body),
                     ..Seen::default()
                 }
             })
             .collect();
-        for (at, method, does) in found {
+        for (at, method, does, direct) in found {
             // The innermost function around the call.
             let inner = f
                 .funcs
@@ -1631,6 +1743,7 @@ fn analyze(files: &[File], methods: &BTreeMap<String, Method>) -> BTreeMap<(Stri
             if let Some((k, _)) = inner {
                 per[k].writes |= does.writes;
                 per[k].keyed |= does.keyed;
+                per[k].direct |= direct;
                 per[k].methods.insert(method);
             } else {
                 panic!("{}: a store call outside any function", f.path);
@@ -1676,6 +1789,9 @@ fn analyze(files: &[File], methods: &BTreeMap<String, Method>) -> BTreeMap<(Stri
                 e.families.extend(s.families.iter().cloned());
                 e.writes |= s.writes;
                 e.keyed |= s.keyed;
+                e.direct |= s.direct;
+                e.names_store |= s.names_store;
+                e.unbuilt.extend(s.unbuilt.iter().cloned());
             }
         }
     }
@@ -1842,6 +1958,243 @@ fn the_key_prefixes_of_each_side_are_pinned() {
         differ += &format!("\nlisted in KEYLESS, no longer a keyless call: {stale:?}");
     }
     assert!(differ.is_empty(), "the lists the scan finds now:{differ}");
+}
+
+/// The uses of `Seam::unbuilt_operation` (#144 S2-2, owner's decision Q331 a: the three
+/// operations of S2-2 are built, the others still take the store): (file, function, the
+/// operation it hands the store to, the pull request of step 2 that builds it and removes the
+/// use).
+const UNBUILT: &[(&str, &str, &str, &str)] = &[
+    (
+        "crates/apiserver/src/admin_keys.rs",
+        "replace",
+        "AdminKeys",
+        "S2-3c",
+    ),
+    (
+        "crates/apiserver/src/members.rs",
+        "follow_roles",
+        "Members",
+        "S2-3c",
+    ),
+    (
+        "crates/apiserver/src/members.rs",
+        "renew",
+        "Members",
+        "S2-3c",
+    ),
+    (
+        "crates/apiserver/src/removals.rs",
+        "end",
+        "Members",
+        "S2-3c",
+    ),
+    (
+        "crates/apiserver/src/settings.rs",
+        "put_level",
+        "LevelHold",
+        "S2-3c",
+    ),
+    (
+        "crates/controller/src/service.rs",
+        "issue_member_certificates",
+        "MemberCertificates",
+        "S2-3a",
+    ),
+    (
+        "crates/controller/src/service.rs",
+        "renew_certificate",
+        "RenewCertificate",
+        "S2-3a",
+    ),
+];
+
+/// Keys a serving function that writes names only in a condition of its transaction, never in
+/// an operation: (file, function, family). The scan counts every key of a function that writes as
+/// written ([`SERVING_WRITES`] shows them); the handle checks a condition against the read list,
+/// so `the_serving_side_s_keys_are_on_the_seam_s_lists` holds these to that list instead.
+const CONDITION_ONLY: &[(&str, &str, &str)] = &[
+    // A token bound to a name, made only while the name has no identity (#181, Q185 a).
+    (
+        "crates/apiserver/src/join_tokens.rs",
+        "create_bound",
+        "platform/nodeidentities",
+    ),
+    // A registration, made only while the name has no identity.
+    (
+        "crates/apiserver/src/registrations.rs",
+        "create_node_registration",
+        "platform/nodeidentities",
+    ),
+];
+
+/// The pull request that builds each operation of `torngat_seam::Unbuilt`.
+const BUILT_BY: &[(&str, &str)] = &[
+    ("AdminKeys", "S2-3c"),
+    ("LevelHold", "S2-3c"),
+    ("MemberCertificates", "S2-3a"),
+    ("Members", "S2-3c"),
+    ("RenewCertificate", "S2-3a"),
+];
+
+/// S2-2 (spec-144-step2 5.3, test 2's ground): no function of the serving side calls a method of
+/// the store itself or names a store (the type, a field or a binding of one): it reaches the
+/// store through its handle, `torngat_seam::Seam`, whose every call is checked against its lists,
+/// or hands it to an operation not built yet through `Seam::unbuilt_operation`, which names no
+/// store. Functions shared with another side count (they take `&impl Kv`).
+#[test]
+fn the_serving_side_calls_no_store_but_through_the_seam() {
+    let serving: Vec<_> = SCAN
+        .sites
+        .iter()
+        .filter(|((f, g), _)| sides_of(f, g).is_some_and(|s| s.contains(&Serving)))
+        .collect();
+    let direct: Vec<_> = serving
+        .iter()
+        .filter(|(_, s)| s.direct || s.names_store)
+        .map(|((f, g), s)| {
+            format!(
+                "\n    {f} {g}: {}{}",
+                if s.direct { "calls the store " } else { "" },
+                if s.names_store { "names a store" } else { "" }
+            )
+        })
+        .collect();
+    assert!(
+        direct.is_empty(),
+        "serving functions that reach the store itself:{}",
+        direct.concat()
+    );
+    // The scan sees the handle's calls: the serving side reads and writes through it.
+    let through = |w: bool| {
+        serving
+            .iter()
+            .any(|(_, s)| !s.methods.is_empty() && s.writes == w)
+    };
+    assert!(
+        through(true) && through(false),
+        "no call through the handle seen"
+    );
+    // And a direct call or a store named in a serving function.
+    let files = [file(
+        "crates/x/src/lib.rs",
+        "torngat_x",
+        "crate",
+        "fn a(st: &S) { st.store.get(&k); } fn b(seam: &Seam) { seam.get(&k); }
+         fn c(s: &Ctl) { f(&s.ctl.store); } fn d(x: &A) { x.store(true, o); }
+         fn e(kv: &impl Kv) { kv.put(k, v, p); }",
+    )];
+    let m: BTreeMap<String, Method> = [
+        ("get".into(), Method::default()),
+        (
+            "put".into(),
+            Method {
+                writes: true,
+                keyed: true,
+            },
+        ),
+    ]
+    .into();
+    let sites = analyze(&files, &m, &m);
+    let at = |g: &str| {
+        let s = sites.get(&("crates/x/src/lib.rs".into(), g.to_string()));
+        s.map(|s| (s.direct, s.names_store, s.writes))
+    };
+    assert_eq!(at("a"), Some((true, true, false)));
+    assert_eq!(at("b"), Some((false, false, false)));
+    assert_eq!(at("e"), Some((false, false, true)));
+    // Not sites (no call of a method of either, no key): seen by the source's other tests.
+    assert_eq!((at("c"), at("d")), (None, None));
+    let t = lex(
+        "fn c(s: &Ctl) { f(&s.ctl.store); } fn d(x: &A) { x.store(true, o); }
+         fn g(s: Option<&torngat_store::Store>) {}",
+    );
+    let names = store_names(&t);
+    let named: Vec<_> = functions(&t)
+        .iter()
+        .map(|g| names_store(&t[g.sig..g.body.1], &names))
+        .collect();
+    assert_eq!(named, [true, false, true]);
+}
+
+/// S2-2: the keys the scan finds on the serving side are on the serving program's lists, the ones
+/// its handle enforces (`torngat_seam::SERVING_READS`, `SERVING_WRITES`): a family read whole
+/// (`platform/raft/`) must be readable whole.
+#[test]
+fn the_serving_side_s_keys_are_on_the_seam_s_lists() {
+    let (reads, _) = families(Serving);
+    let off = |found: &[String], list: &torngat_seam::List| -> Vec<String> {
+        found
+            .iter()
+            .filter(|f| !list.holds_prefix(f.trim_end_matches('/')))
+            .cloned()
+            .collect()
+    };
+    // What each serving function that writes names, but the keys it names only in a condition.
+    let mut writes: BTreeSet<String> = BTreeSet::new();
+    for ((f, g), s) in &SCAN.sites {
+        if s.writes && sides_of(f, g).is_some_and(|x| x.contains(&Serving)) {
+            let only = |fam: &String| {
+                CONDITION_ONLY
+                    .iter()
+                    .any(|(cf, cg, c)| (*cf, *cg, *c) == (f.as_str(), g.as_str(), fam.as_str()))
+            };
+            writes.extend(s.families.iter().filter(|fam| !only(fam)).cloned());
+        }
+    }
+    let writes: Vec<String> = writes.into_iter().collect();
+    let reads_off = off(&reads, &torngat_seam::SERVING_READS);
+    let writes_off = off(&writes, &torngat_seam::SERVING_WRITES);
+    assert!(
+        reads_off.is_empty() && writes_off.is_empty(),
+        "read off the list: {reads_off:?}; written off the list: {writes_off:?}"
+    );
+    // Each key named only in a condition: of a serving function that writes and names it, and
+    // readable (the handle checks a condition against the read list).
+    for (f, g, fam) in CONDITION_ONLY {
+        let site = SCAN.sites.get(&(f.to_string(), g.to_string()));
+        assert!(
+            site.is_some_and(|s| s.writes && s.families.contains(*fam)),
+            "{f} {g}: no longer a write that names {fam}"
+        );
+        assert!(torngat_seam::SERVING_READS.holds_prefix(fam), "{fam}");
+    }
+    // The check itself: a key record, the whole of `platform/raft`, an identity written.
+    assert!(!torngat_seam::SERVING_READS.holds_prefix("keys/volumes"));
+    assert!(!torngat_seam::SERVING_READS.holds_prefix("platform/raft"));
+    assert!(!torngat_seam::SERVING_WRITES.holds_prefix("platform/nodeidentities"));
+}
+
+/// S2-2 (owner's decision Q331 a): every use of `Seam::unbuilt_operation` is listed in
+/// [`UNBUILT`] with the operation it hands the store to and the pull request that builds that
+/// operation ([`BUILT_BY`]); a use not listed, or listed and gone, fails. Only a function of the
+/// serving side or of an operation uses it.
+#[test]
+fn each_unbuilt_operation_is_listed_with_the_pr_that_builds_it() {
+    let mut found: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for ((f, g), s) in &SCAN.sites {
+        for op in &s.unbuilt {
+            found.insert((f.clone(), g.clone(), op.clone()));
+        }
+    }
+    let listed: BTreeSet<(String, String, String)> = UNBUILT
+        .iter()
+        .map(|(f, g, op, _)| (f.to_string(), g.to_string(), op.to_string()))
+        .collect();
+    let new: Vec<_> = found.difference(&listed).collect();
+    let gone: Vec<_> = listed.difference(&found).collect();
+    assert!(
+        new.is_empty() && gone.is_empty(),
+        "uses of `unbuilt_operation` not listed in UNBUILT: {new:?}; listed and gone: {gone:?}"
+    );
+    for (f, g, op, pr) in UNBUILT {
+        let by = BUILT_BY.iter().find(|(o, _)| o == op).map(|(_, p)| *p);
+        assert_eq!(by, Some(*pr), "{f} {g}: {op} is built by {by:?}");
+        assert!(
+            sides_of(f, g).is_some_and(|s| s.iter().all(|x| matches!(x, Serving | Op(_)))),
+            "{f} {g}: not of the serving side or an operation"
+        );
+    }
 }
 
 /// The scan's parts on small sources: what is a store call, a key, a test item, a call.
@@ -2116,7 +2469,7 @@ fn the_scan_follows_calls() {
                fn put_it(store: &Store, k: &Key) { store.put(k, v, p); }"#,
         ),
     ];
-    let sites = analyze(&files, &methods);
+    let sites = analyze(&files, &methods, &BTreeMap::new());
     let at = |f: &str, g: &str| {
         let s = sites
             .get(&(f.to_string(), g.to_string()))

@@ -294,7 +294,7 @@ async fn finish(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>,
         img.status.message = None;
         img.metadata.etag = None;
         match st
-            .store
+            .seam
             .put(
                 IMAGES.key(&scope, &n)?,
                 serde_json::to_vec(&img)?,

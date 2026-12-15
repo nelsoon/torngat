@@ -306,8 +306,8 @@ pub async fn require_admin(
     let checked = match presented {
         None => Ok(false),
         Some(fp) => match check {
-            KeyCheck::Current => state.admin_keys.holds(&state.store, &fp).await,
-            KeyCheck::ThisCopy => state.admin_keys.held_here(&state.store, &fp).await,
+            KeyCheck::Current => state.admin_keys.holds(&state.seam, &fp).await,
+            KeyCheck::ThisCopy => state.admin_keys.held_here(&state.seam, &fp).await,
         }
         .map_err(unchecked),
     };
