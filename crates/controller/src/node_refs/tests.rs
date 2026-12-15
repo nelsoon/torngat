@@ -245,7 +245,13 @@ async fn a_record_and_an_identity_of_two_uids_serve_no_one() {
         store.clone(),
         Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
     );
-    let given = crate::volume_keys::volume_key(&ctl, &c, &project(), &n("v1"), volume_uid).await;
+    let budget = crate::write_budget::WriteBudget::count_only();
+    let spend = crate::write_budget::Spend {
+        budget: &budget,
+        node: &c,
+    };
+    let given =
+        crate::volume_keys::volume_key(&ctl, &c, &project(), &n("v1"), volume_uid, spend).await;
     let Err(e) = given else {
         panic!("a volume key was given");
     };
@@ -503,6 +509,13 @@ const BY_NAME: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/members.rs",
         ".filter(|(_, r)| &r.node == node)",
         MEMBER,
+    ),
+    (
+        "crates/controller/src/service.rs",
+        "record.node == me.name",
+        "the member records of the registering node, for its write budget (#158): MEMBER; the \
+         record of the caller's name is the caller's enrollment's, checked by the registration \
+         before this (the node record holds the caller's id)",
     ),
     (
         // Split: `controller_key_report.rs` takes the file's name, written whole, for a use of
