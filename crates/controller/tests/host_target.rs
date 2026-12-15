@@ -166,17 +166,20 @@ async fn the_target_is_refused_to_a_caller_that_is_not_a_node_in_service() {
     assert_eq!(denied.code(), Code::PermissionDenied, "{denied}");
 
     // Enrolled, but not registered yet (`joining`, or no record: an identity an earlier release
-    // left), or being removed or failed: the same refusal as a volume key's.
-    for (name, phase) in [
-        ("n1", "decommissioned"),
-        ("n2", "failed"),
-        ("n3", "joining"),
-    ] {
+    // left), or being removed: the same refusal as a volume key's. (#167 PR 6, owner's decision
+    // Q266 a: the phase `failed` is gone, and with it its row.)
+    for (name, phase) in [("n1", "decommissioned"), ("n3", "joining")] {
         let cfg = node_cfg(&e, name, phase).await;
         let mut c = torngat_agent::connect(&cfg).await.unwrap();
         let denied = c.get_host_target(HostTargetRequest {}).await.unwrap_err();
         assert_eq!(denied.code(), Code::FailedPrecondition, "{phase}: {denied}");
     }
+    // A record that still says `failed` (written by an earlier release) cannot be read: it is
+    // refused too, as a record that does not decode (`INTERNAL`), never served (fails closed).
+    let cfg = node_cfg(&e, "n2", "failed").await;
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    let denied = c.get_host_target(HostTargetRequest {}).await.unwrap_err();
+    assert_eq!(denied.code(), Code::Internal, "{denied}");
     let issued = e.ca.issue_node(&n("n4")).unwrap();
     torngat_controller::identity::enroll(
         &e.store,

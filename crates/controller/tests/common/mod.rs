@@ -316,6 +316,65 @@ pub async fn set_phase(e: &Env, name: &str, phase: &str) {
         .unwrap();
 }
 
+/// `cfg` for node `name` as `torngatd` runs its agent: it keeps its roles (and its list of
+/// controllers and its fence) in a directory of its own, under the test's. Only such an agent
+/// reports its compute side, and a node's `compute` takes instances only once the node reports it
+/// `active` (#167 PR 6).
+#[allow(dead_code)]
+pub fn keeping(e: &Env, cfg: torngat_agent::AgentConfig, name: &str) -> torngat_agent::AgentConfig {
+    let dir = tempfile::tempdir_in(e._dir.path()).unwrap().keep();
+    torngat_agent::AgentConfig {
+        follow: Some(torngat_agent::controllers::Follow {
+            node: name.into(),
+            dir,
+            own: None,
+            loopback: true,
+            member: false,
+            speaks: torngat_proto::protocol::Speaks::THIS_RELEASE,
+        }),
+        ..cfg
+    }
+}
+
+/// The host root of the agent of `cfg` under test: `host` in the directory it keeps its roles in
+/// ([`keeping`]), holding an empty `dev/kvm`, so that the agent finds hardware acceleration
+/// whether or not the machine running the test has it (#167 PR 6); nothing else of a host is
+/// there (not a host image). `/` for an agent that keeps no roles: it reports no compute side.
+#[allow(dead_code)]
+pub fn host_root(cfg: &torngat_agent::AgentConfig) -> std::path::PathBuf {
+    let Some(f) = &cfg.follow else {
+        return "/".into();
+    };
+    let root = f.dir.join("host");
+    std::fs::create_dir_all(root.join("dev")).unwrap();
+    std::fs::write(root.join("dev/kvm"), b"").unwrap();
+    root
+}
+
+/// The agent of `cfg`, as `torngat_agent::run` runs it, on its [`host_root`].
+#[allow(dead_code)]
+pub async fn run_on<
+    R: torngat_agent::Runtime,
+    D: torngat_agent::storage::Drivers,
+    C: torngat_agent::storage::Crypt,
+>(
+    cfg: torngat_agent::AgentConfig,
+    runtime: R,
+    drivers: D,
+    crypt: C,
+) -> torngat_agent::Stopped {
+    torngat_agent::run_kept(
+        torngat_agent::Kept::with_host_root(host_root(&cfg)),
+        cfg,
+        runtime,
+        drivers,
+        crypt,
+        torngat_agent::import::QemuImg::default(),
+        torngat_agent::net::Off,
+    )
+    .await
+}
+
 /// An enrolled node in `phase`: its credentials.
 pub async fn node_cfg(e: &Env, name: &str, phase: &str) -> torngat_agent::AgentConfig {
     let issued = e.ca.issue_node(&n(name)).unwrap();

@@ -238,7 +238,7 @@ async fn an_empty_role_placement_clears_computes_entry() {
     assert!(v["spec"].get("role_placement").is_none(), "{v}");
     let (n, _) = stored(&e).await;
     assert!(n.spec.role_placement.is_empty(), "{:?}", n.spec);
-    assert!(n.spec.takes_instances());
+    assert!(n.spec.configured_to_take_instances());
     e.store.shutdown().await.unwrap();
 }
 
@@ -452,7 +452,7 @@ async fn a_role_given_back_has_no_placement() {
     assert!(v["spec"].get("role_placement").is_none(), "{v}");
     let (n, _) = stored(&e).await;
     assert!(n.spec.role_placement.is_empty());
-    assert!(n.spec.takes_instances());
+    assert!(n.spec.configured_to_take_instances());
     e.store.shutdown().await.unwrap();
 }
 
@@ -529,7 +529,7 @@ async fn role_changes_never_touch_the_nodes_placement() {
         ok(update(&e, false, |s| s["roles"] = roles.clone()).await);
         let (n, _) = stored(&e).await;
         assert_eq!(n.spec.placement, Placement::Ineligible, "{roles}");
-        assert!(!n.spec.takes_instances());
+        assert!(!n.spec.configured_to_take_instances());
     }
     e.store.shutdown().await.unwrap();
 }

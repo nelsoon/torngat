@@ -1376,7 +1376,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_keys_go_only_to_an_active_node_that_holds_the_role() {
         let changes: [fn(&mut torngat_api::node::Node); 2] = [
-            |n| n.status.phase = NodePhase::Maintenance,
+            |n| n.status.phase = NodePhase::Joining,
             |n| n.spec.roles = std::collections::BTreeSet::from([Role::StandbyController]),
         ];
         for change in changes {

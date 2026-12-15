@@ -64,6 +64,11 @@ votes and can lead, a standby only keeps a copy. See [Standby controllers](nodes
 image imports) or to its `compute` role (new instances). An administrator sets it (`torngat node ineligible`,
 `torngat node eligible`); `eligible` is the default. It stops and moves nothing already on the node, and the role's goes
 with the role. See [Stop placing work on a node or on compute](nodes.md#stop-placing-work-on-a-node-or-on-compute).
+Besides what is set, a role takes new work only when it is *ready*.
+
+<a id="role-health"></a>**Ready, starting** (a role's health): whether a node runs a role it holds. `ready`: it does,
+and the role takes new work; `starting`: given, not run yet; also `error`, `removing` and `unknown`. Shown in a node's
+`status.roles`, never set by hand. See [What a node's states mean](nodes.md#what-a-nodes-states-mean).
 
 <a id="automatic-setup"></a>**Automatic setup**: the roles an administrator sets for new nodes
 (`torngat new-nodes set-roles`). A node receives them once, when it joins; changing the setting later changes no node

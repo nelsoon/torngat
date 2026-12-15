@@ -584,14 +584,17 @@ async fn the_agent_imports_images() {
     let disk: Vec<u8> = (0..3u32 << 20).map(|i| (i % 251) as u8).collect();
     let url = "https://cloud.example/disk.raw";
     tool.files.lock().unwrap().insert(url.into(), disk.clone());
-    tokio::spawn(torngat_agent::run_with(
-        node_cfg(&e, "n1", "active").await,
+    // An agent that keeps its roles, as `torngatd` runs it: it reports `compute` `active`, so
+    // that the instance below is placed on its node (#167 PR 6).
+    let cfg = common::keeping(&e, node_cfg(&e, "n1", "active").await, "n1");
+    tokio::spawn(torngat_agent::run_kept(
+        torngat_agent::Kept::with_host_root(common::host_root(&cfg)),
+        cfg,
         runtime.clone(),
         FileDriver::new(root.path(), 8 * GIB, false),
         crypt.clone(),
         tool,
         torngat_agent::net::Off,
-        None,
     ));
     let o = object(
         "data",

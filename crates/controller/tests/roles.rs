@@ -52,12 +52,18 @@ async fn call(
 /// A node that really joined (token, CSR, certificate) and runs an agent on `runtime`.
 async fn join_and_run(e: &Env, name: &str, runtime: FakeRuntime) -> AgentConfig {
     let cfg = joined(e, name).await;
-    tokio::spawn(torngat_agent::run(
-        cfg.clone(),
-        runtime,
-        torngat_agent::storage::NoDriver,
-        torngat_agent::storage::FakeCrypt::default(),
-    ));
+    // As `torngatd` runs it, keeping its roles and started again when they change: it reports
+    // its compute side, without which its `compute` takes no instance (#167 PR 6). At most 8
+    // times: a test whose agent keeps stopping fails on that and does not spin.
+    let kept = common::keeping(e, cfg.clone(), name);
+    tokio::spawn(async move {
+        for _ in 0..8 {
+            if start(&kept, runtime.clone()).await.ok() != Some(Stopped::Roles) {
+                return;
+            }
+        }
+        panic!("the agent stopped for new roles 8 times");
+    });
     e.wait_active(name).await;
     cfg
 }
@@ -113,9 +119,10 @@ fn keeping(cfg: &AgentConfig, name: &str, dir: &std::path::Path) -> AgentConfig 
 }
 
 /// The agent of `cfg` on `runtime` (`None`: the node constructed no guest path, as `torngatd`
-/// does without `compute`).
+/// does without `compute`), on a host root of its own with hardware acceleration
+/// ([`common::host_root`]).
 fn start<R: Runtime>(cfg: &AgentConfig, runtime: R) -> tokio::task::JoinHandle<Stopped> {
-    tokio::spawn(torngat_agent::run(
+    tokio::spawn(common::run_on(
         cfg.clone(),
         runtime,
         torngat_agent::storage::NoDriver,
@@ -763,6 +770,7 @@ fn compute_report(
         removal: None,
         swept: None,
         unfinished: unfinished.map(str::to_owned),
+        error: None,
     }
 }
 
@@ -840,14 +848,16 @@ async fn tables_that_cannot_be_emptied_keep_the_removal_in_progress() {
     assert_eq!(ends(first).await, Stopped::Roles);
     let runtime = FakeRuntime::default();
     let datapath = Recording::failing(u32::MAX);
-    let second = tokio::spawn(torngat_agent::run_with(
+    // On a host root with hardware acceleration ([`common::host_root`]), as every agent of these
+    // tests that takes instances.
+    let second = tokio::spawn(torngat_agent::run_kept(
+        torngat_agent::Kept::with_host_root(common::host_root(&cfg)),
         cfg.clone(),
         Some(runtime.clone()),
         torngat_agent::storage::NoDriver,
         torngat_agent::storage::FakeCrypt::default(),
         torngat_agent::import::QemuImg::default(),
         datapath.clone(),
-        None,
     ));
     create_instance(&api, "vm-1").await;
     in_phase(&api, "vm-1", "running").await;
@@ -906,14 +916,16 @@ async fn last_instance_gone_then(datapath: Recording, give_back: bool) -> Record
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(ends(first).await, Stopped::Roles);
     let runtime = FakeRuntime::default();
-    let second = tokio::spawn(torngat_agent::run_with(
+    // On a host root with hardware acceleration ([`common::host_root`]), as every agent of these
+    // tests that takes instances.
+    let second = tokio::spawn(torngat_agent::run_kept(
+        torngat_agent::Kept::with_host_root(common::host_root(&cfg)),
         cfg.clone(),
         Some(runtime.clone()),
         torngat_agent::storage::NoDriver,
         torngat_agent::storage::FakeCrypt::default(),
         torngat_agent::import::QemuImg::default(),
         datapath.clone(),
-        None,
     ));
     create_instance(&api, "vm-1").await;
     in_phase(&api, "vm-1", "running").await;
@@ -1174,8 +1186,70 @@ async fn nothing_is_placed_on_a_joining_node() {
     assert_eq!(on_node(&api, "vm-1").await, None);
 
     let runtime = FakeRuntime::default();
-    start(&cfg, runtime.clone());
+    start(&common::keeping(&e, cfg.clone(), "n2"), runtime.clone());
     e.wait_active("n2").await;
+    placed_on(&api, "vm-1", "n2").await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// #167 PR 6: a real agent on a host without hardware acceleration (no `dev/kvm` under its host
+/// root) reports `no_acceleration` once it keeps `compute`; the API shows the error and nothing
+/// is placed on the node. The same node on a host with it takes the instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_without_acceleration_reports_it_and_gets_no_instance() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = common::keeping(&e, joined(&e, "n2").await, "n2");
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    create_instance(&api, "vm-1").await;
+    let bare = tempfile::tempdir().unwrap();
+    let first = tokio::spawn(torngat_agent::run_kept(
+        torngat_agent::Kept::with_host_root(bare.path().to_path_buf()),
+        cfg.clone(),
+        FakeRuntime::default(),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+        torngat_agent::import::QemuImg::default(),
+        torngat_agent::net::Off,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let error = stored_compute(&e, "n2").await.and_then(|c| c.error);
+        if error.as_deref() == Some(torngat_api::node::COMPUTE_ERROR_NO_ACCELERATION) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never reported: {error:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    several_passes().await;
+    assert_eq!(on_node(&api, "vm-1").await, None);
+    let (s, v) = call(&api, "GET", "/v1/platform/nodes/n2", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let compute = &v["status"]["roles"][0];
+    assert_eq!(
+        (
+            &compute["role"],
+            &compute["placement"]["effective"],
+            &compute["placement"]["from"],
+            &compute["health"]["state"],
+            &compute["health"]["reason"],
+        ),
+        (
+            &json!("compute"),
+            &json!("ineligible"),
+            &json!("health"),
+            &json!("error"),
+            &json!("no_acceleration"),
+        ),
+        "{v}"
+    );
+
+    // Its host given acceleration (the agent started again on a root with `dev/kvm`): placed.
+    first.abort();
+    let _ = first.await;
+    start(&cfg, FakeRuntime::default());
     placed_on(&api, "vm-1", "n2").await;
     e.store.shutdown().await.unwrap();
 }
@@ -1207,7 +1281,7 @@ async fn a_new_node_gets_the_roles_of_the_setup() {
     assert_eq!(node.status.phase, torngat_api::node::NodePhase::Joining);
 
     let runtime = FakeRuntime::default();
-    start(&cfg, runtime.clone());
+    start(&common::keeping(&e, cfg.clone(), "n2"), runtime.clone());
     e.wait_active("n2").await;
     create_instance(&api, "vm-1").await;
     placed_on(&api, "vm-1", "n2").await;
@@ -1374,7 +1448,7 @@ async fn a_node_registered_in_advance_joins_with_its_roles_and_labels() {
     assert!(!e.token_exists(&text).await);
 
     let runtime = FakeRuntime::default();
-    start(&cfg, runtime.clone());
+    start(&common::keeping(&e, cfg.clone(), "n2"), runtime.clone());
     e.wait_active("n2").await;
     create_instance(&api, "vm-1").await;
     placed_on(&api, "vm-1", "n2").await;
@@ -1499,7 +1573,11 @@ async fn a_node_report_cannot_change_a_placement() {
         }
     }
     let before = stored(&e, "n2").await;
-    assert!(!before.spec.takes_instances(), "{:?}", before.spec);
+    assert!(
+        !before.spec.configured_to_take_instances(),
+        "{:?}",
+        before.spec
+    );
     let mut c = torngat_agent::connect(&cfg).await.unwrap();
     for status in [
         json!({"agent_version": "9.9.9", "placement": "eligible"}),
