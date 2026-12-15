@@ -274,7 +274,22 @@ impl ControlService {
         index.follow_leader(ctl.leader.clone());
         #[cfg(any(test, feature = "test-util"))]
         ctl.note_index(&index);
-        let budget = Arc::new(crate::write_budget::WriteBudget::count_only());
+        #[cfg(any(test, feature = "test-util"))]
+        let budget = ctl.enforced_budget.map_or_else(
+            crate::write_budget::WriteBudget::count_only,
+            |(burst, every)| {
+                crate::write_budget::WriteBudget::with(
+                    crate::write_budget::Mode::Enforce,
+                    burst,
+                    every,
+                    crate::write_budget::MAX_NODES,
+                    crate::write_budget::LOG_EVERY,
+                )
+            },
+        );
+        #[cfg(not(any(test, feature = "test-util")))]
+        let budget = crate::write_budget::WriteBudget::count_only();
+        let budget = Arc::new(budget);
         crate::write_budget::log_every_minute(&budget);
         Self {
             sync: crate::sync_service::SyncCtx::new(index.clone(), ctl.store.clone())
@@ -293,6 +308,8 @@ impl ControlService {
 
     /// A place for a writing call of `me`, waiting for one if 16 of its calls hold them: kept
     /// until the call ends (#158). By the node's id, so it holds with any number of connections.
+    /// The `None` is unreachable (it means the semaphore was closed, which nothing does): the
+    /// call then goes on without a place.
     async fn slot(&self, me: &identity::Caller) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.slots.take(me.uid).await
     }
@@ -784,7 +801,7 @@ impl Control for ControlService {
                     node.status.phase,
                     NodePhase::Provisioning | NodePhase::Joining
                 ) || changes_removal_state(&reported, &node.status),
-            );
+            )?;
             node.status = status;
             node.metadata.update_time = Some(OffsetDateTime::now_utc());
             match self
@@ -908,7 +925,7 @@ impl Control for ControlService {
                 return Ok(Response::new(ReportResponse {}));
             }
             // A delete confirmed gives back: never refused (#158).
-            self.spend(&me).write(confirms_delete(&stored, &inst));
+            self.spend(&me).write(confirms_delete(&stored, &inst))?;
             match self
                 .ctl
                 .store
@@ -2015,6 +2032,146 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// Every store write that a control handler can reach passes the node's write budget (#158):
+    /// each function of the files a handler runs in that makes one (`put`, `delete`, `modify`,
+    /// `create_or_get`, a transaction) is either on `SPENDING` and names `spend` in its body, or on
+    /// `OTHER` with its reason. A write in a function on neither list fails this test until it is
+    /// classified. `sync_service`, `links` and `member_certs` (the `Sync`, `Requests`, `Console`
+    /// tasks and the member certificates) make none: the scan finds none there, and a new one
+    /// fails it too.
+    ///
+    /// Not covered: that a function on `SPENDING` spends at every one of its writes (its own tests
+    /// do), and writes through a helper outside these files.
+    #[test]
+    fn every_store_write_of_a_control_call_passes_the_budget() {
+        // (file, function): spends from the node's budget.
+        const SPENDING: [(&str, &str); 8] = [
+            ("service.rs", "register"),
+            ("service.rs", "report_instance"),
+            ("storage.rs", "report_pool"),
+            ("storage.rs", "report_volume"),
+            ("storage.rs", "remove_volume"),
+            ("images.rs", "report_image"),
+            ("volume_keys.rs", "check_and_get"),
+            ("volume_keys.rs", "project_key"),
+        ];
+        // (file, function, why it does not spend).
+        const OTHER: [(&str, &str, &str); 16] = [
+            (
+                "service.rs",
+                "create_first_node",
+                "`torngatd init`, no node's call",
+            ),
+            (
+                "storage.rs",
+                "modify",
+                "the helper: its callers spend in their closures",
+            ),
+            ("storage.rs", "place_volume", "the leader's scheduling"),
+            ("storage.rs", "finish_placing", "the leader's scheduling"),
+            ("storage.rs", "pool_step", "the leader's pool pass"),
+            ("storage.rs", "grow", "the leader's growth of a volume"),
+            ("storage.rs", "sweep", "the leader's sweep of reservations"),
+            ("images.rs", "step", "the leader's image pass"),
+            ("images.rs", "modify_image", "the leader's image pass"),
+            (
+                "volume_keys.rs",
+                "load_platform_key",
+                "startup of the controller",
+            ),
+            (
+                "volume_keys.rs",
+                "create_or_get",
+                "the helper: its callers spend",
+            ),
+            ("volume_keys.rs", "destroy_if_gone", "the leader's pass"),
+            (
+                "volume_keys.rs",
+                "destroy",
+                "its caller `remove_volume` spends exempt per try",
+            ),
+            ("identity.rs", "enroll", "the join, not a control call"),
+            ("identity.rs", "expire_renewal_token", "the leader's pass"),
+            (
+                "identity.rs",
+                "reissue_if",
+                "`RenewCertificate`: one a minute per node (`RenewalLimit`)",
+            ),
+        ];
+        let files = [
+            ("service.rs", include_str!("service.rs")),
+            ("storage.rs", include_str!("storage.rs")),
+            ("images.rs", include_str!("images.rs")),
+            ("volume_keys.rs", include_str!("volume_keys.rs")),
+            ("identity.rs", include_str!("identity.rs")),
+            ("member_certs.rs", include_str!("member_certs.rs")),
+            ("links.rs", include_str!("links.rs")),
+            ("sync_service.rs", include_str!("sync_service.rs")),
+        ];
+        let writes = [
+            ".put(",
+            ".delete(",
+            "modify(",
+            "create_or_get(",
+            ".txn(",
+            ".transaction(",
+        ];
+        let mut found: Vec<(&str, String, bool)> = Vec::new();
+        for (file, src) in files {
+            let code = without_comments(before_test_module(src));
+            let mut starts: Vec<(usize, String)> = Vec::new();
+            let lines: Vec<&str> = code.lines().collect();
+            for (i, l) in lines.iter().enumerate() {
+                let t = l.trim_start();
+                let t = t
+                    .strip_prefix("pub(crate) ")
+                    .or(t.strip_prefix("pub "))
+                    .unwrap_or(t);
+                let t = t.strip_prefix("async ").unwrap_or(t);
+                if let Some(f) = t.strip_prefix("fn ") {
+                    starts.push((i, f.split(['(', '<']).next().unwrap_or_default().to_owned()));
+                }
+            }
+            for (k, (from, name)) in starts.iter().enumerate() {
+                let to = starts.get(k + 1).map_or(lines.len(), |s| s.0);
+                let body = lines[*from..to].join("\n");
+                let calls = body
+                    .lines()
+                    .skip(1)
+                    .any(|l| writes.iter().any(|w| l.contains(w)));
+                if calls {
+                    found.push((file, name.clone(), body.contains("spend")));
+                }
+            }
+        }
+        for (file, name, spends) in &found {
+            let spending = SPENDING.contains(&(*file, name.as_str()));
+            let other = OTHER.iter().any(|(f, n, _)| f == file && n == name);
+            assert!(
+                spending || other,
+                "{file}: `{name}` writes to the store and is on neither list"
+            );
+            assert!(
+                !spending || *spends,
+                "{file}: `{name}` does not name `spend`"
+            );
+        }
+        for (file, name) in SPENDING {
+            assert!(
+                found.iter().any(|(f, n, _)| *f == file && n == name),
+                "{file}: `{name}` is listed but writes nothing"
+            );
+        }
+        for (file, name, why) in OTHER {
+            assert!(
+                found.iter().any(|(f, n, _)| *f == file && n == name),
+                "{file}: `{name}` is listed ({why}) but writes nothing"
+            );
+        }
+        // The matcher itself: the scan sees a write.
+        assert!(writes.iter().any(|w| "store.put(k, v)".contains(w)));
     }
 
     /// Every control RPC authenticates its caller first, with

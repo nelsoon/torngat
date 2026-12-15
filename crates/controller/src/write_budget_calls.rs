@@ -75,7 +75,7 @@ async fn pool(store: &Store, deleting: bool) -> Uuid {
             "metadata": metadata,
             "spec": {"node": "n1", "driver": "lvm", "source": "vg"},
             "status": {"node_uid": node_uid("n1"), "claimed": true, "ready": true,
-                       "capacity_bytes": 100 << 30, "allocation_unit_bytes": UNIT},
+                       "capacity_bytes": 100u64 << 30, "allocation_unit_bytes": UNIT},
         }),
     )
     .await;
@@ -176,7 +176,7 @@ async fn a_lost_compare_and_swap_try_is_charged() {
             })
             .unwrap();
         }
-        spend(&b, &me).charged();
+        spend(&b, &me).charged().unwrap();
         p.status.capacity_bytes = 7 << 30;
         p.metadata.uid == uid
     })
@@ -239,21 +239,65 @@ async fn closing_a_volume_is_exempt_and_cannot_be_repeated_for_free() {
             spend(&b, &me),
         )
         .await
-        .unwrap();
+    };
+    let stored_open = async || {
+        let v = store
+            .get(&keys::volume(&project(), &n("v1")).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&v.value).unwrap()["status"]["open"]
+            .as_bool()
+            .unwrap_or(false)
     };
     drain(&b, &me);
     // Open to closed: exempt, with nothing left.
-    report(false).await;
+    report(false).await.unwrap();
     let s = taken(&b);
     assert_eq!((s.charged, s.exempt), (0, 1));
+    assert!(!stored_open().await);
     // Closed again: nothing changes, nothing is spent.
-    report(false).await;
+    report(false).await.unwrap();
     assert_eq!(b.take_summary(), None);
-    // Opening it again is a charged write (the bucket is empty, so it is over), and only then can
-    // it be closed again as an exempt one: the exemption is not free to repeat.
-    report(true).await;
+    // Opening it again is a charged write: refused with an empty bucket, with the time to come
+    // back (at least a second), and nothing is written. So it cannot be closed again for free.
+    let refused = report(true).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    let ms: u64 = refused
+        .metadata()
+        .get(torngat_proto::leader::RETRY_AFTER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(ms >= 1000, "{ms}");
+    assert!(!stored_open().await, "a refused report writes nothing");
     let s = taken(&b);
     assert_eq!((s.charged, s.exempt, s.over), (0, 0, 1));
+}
+
+#[tokio::test]
+async fn a_refused_pool_report_writes_nothing_and_an_exempt_one_goes_through() {
+    let (_dir, store) = store().await;
+    let (me, b) = (caller("n1"), budget(Mode::Enforce));
+    let uid = pool(&store, false).await;
+    drain(&b, &me);
+    let changed = PoolState {
+        capacity_bytes: 99 << 30,
+        ..pool_state(uid, false)
+    };
+    let e = report_pool(&store, &me, &n("p1"), changed, spend(&b, &me))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::ResourceExhausted);
+    let stored = store
+        .get(&keys::storage_pool(&n("p1")).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+    assert_eq!(v["status"]["capacity_bytes"], 100u64 << 30);
 }
 
 #[tokio::test]

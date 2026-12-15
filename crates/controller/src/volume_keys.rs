@@ -229,7 +229,7 @@ async fn check_and_get(
                 project_key: id,
                 wrapped: Some(project_key.wrap(&key, purpose).map_err(internal)?),
             };
-            spend.charged();
+            spend.charged()?;
             create_or_get(store, at, rec).await?
         }
     };
@@ -275,7 +275,7 @@ async fn project_key(
                 platform_key: ctl.platform_key.id().to_owned(),
                 wrapped: platform.wrap(&key, purpose(id)).map_err(internal)?,
             };
-            spend.charged();
+            spend.charged()?;
             create_or_get(&ctl.store, at, rec).await?
         }
     };

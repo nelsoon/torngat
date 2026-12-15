@@ -142,6 +142,8 @@ pub struct Controller {
     /// [`Controller::sync_stream_of`]).
     #[cfg(any(test, feature = "test-util"))]
     served_index: ServedIndex,
+    #[cfg(any(test, feature = "test-util"))]
+    enforced_budget: Option<(u32, Duration)>,
 }
 
 /// The node index of a controller's control service, set when the service starts (tests only).
@@ -171,6 +173,8 @@ impl Controller {
             control_protocol: torngat_proto::protocol::Speaks::THIS_RELEASE,
             #[cfg(any(test, feature = "test-util"))]
             served_index: ServedIndex::default(),
+            #[cfg(any(test, feature = "test-util"))]
+            enforced_budget: None,
             store,
         }
     }
@@ -198,6 +202,14 @@ impl Controller {
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn note_index(&self, index: &node_index::NodeIndex) {
         let _ = self.served_index.0.set(index.clone());
+    }
+
+    /// Makes the control service refuse a node's writes past a write budget of `burst`, refilled
+    /// at one a `every` (tests of what enforcement does: the product only counts, #158).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_enforced_write_budget(mut self, burst: u32, every: Duration) -> Self {
+        self.enforced_budget = Some((burst, every));
+        self
     }
 
     /// Speaks the control protocol numbers `speaks` instead of this release's: for tests of a

@@ -620,7 +620,10 @@ pub(crate) async fn report_pool(
             return false;
         }
         // A pool released gives back: never refused (#158).
-        spend.write(r.released);
+        if let Err(s) = spend.write(r.released) {
+            refusal = Some(s);
+            return false;
+        }
         p.status = new;
         p.metadata.etag = None;
         true
@@ -713,7 +716,9 @@ pub(crate) async fn report_volume(
         return remove_volume(store, &v, spend).await.map_err(status);
     }
     let key = volume_key(&v).map_err(crate::service::internal)?;
+    let mut refusal = None;
     modify(store, &key, |cur: &mut Volume| {
+        refusal = None;
         if cur.metadata.uid != r.uid || cur.status.pool.as_ref() != Some(&pool_ref) {
             return false;
         }
@@ -733,14 +738,17 @@ pub(crate) async fn report_volume(
         }
         // A volume closed gives back: never refused (#158). Not repeatable for free: it must be
         // reported open again, a charged write, before it closes again.
-        spend.write(cur.status.open && !new.open);
+        if let Err(s) = spend.write(cur.status.open && !new.open) {
+            refusal = Some(s);
+            return false;
+        }
         cur.status = new;
         cur.metadata.etag = None;
         true
     })
     .await
     .map_err(status)?;
-    Ok(())
+    refusal.map_or(Ok(()), Err)
 }
 
 /// What a node is wanted to hold of storage, encoded (the tests' oracle form).

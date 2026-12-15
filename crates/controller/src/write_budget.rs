@@ -16,12 +16,12 @@
 //!   later change of its wiring.
 //!
 //! What is counted (never a key, a token or a report's content): writes charged, writes exempt,
-//! charges that found the bucket empty, the nodes in that case, and the lowest level any bucket
-//! reached (the margin). [`WriteBudget::take_summary`] gives what moved since its last call, for
-//! one log line a minute; a node over its budget is named in the log at most once a minute.
+//! charges that found the bucket empty, the nodes in that case, and, in each interval, the lowest
+//! level any bucket reached and the lowest among the nodes that were not over (the margin).
+//! [`WriteBudget::take_summary`] gives what moved since its last call, for one log line a minute; a node over its budget is named in the log at most once a minute.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,10 @@ pub const MAX_NODES: usize = 65_536;
 /// real agent has about 5 at most). Per node, not per connection: it holds with any number of
 /// connections, and a heartbeat on the same connection never waits behind them.
 pub const WRITES_IN_FLIGHT: usize = 16;
+
+/// The least a refused node is told to wait: with it an honest node that ran dry sends 5 writes,
+/// waits a second, and sends 5 more, which is its rate.
+pub const MIN_RETRY: Duration = Duration::from_secs(1);
 
 /// How often the counters are logged, and a node over its budget is named at most.
 pub const LOG_EVERY: Duration = Duration::from_secs(60);
@@ -73,11 +77,22 @@ struct State {
     nodes: HashMap<Uuid, Bucket>,
     /// The nodes found over their budget since the last summary.
     over: HashSet<Uuid>,
+    /// The lowest level each node's bucket reached since the last summary.
+    low: HashMap<Uuid, u32>,
+}
+
+impl State {
+    fn reached(&mut self, node: Uuid, level: u32) {
+        let low = self.low.entry(node).or_insert(level);
+        *low = (*low).min(level);
+    }
 }
 
 /// What moved since the last summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
+    /// Charged writes served: with [`Mode::CountOnly`] this includes the `over` ones, which are
+    /// served all the same (in [`Mode::Enforce`] they are refused and not counted here).
     pub charged: u64,
     pub exempt: u64,
     /// Charges that found the bucket empty (refused in [`Mode::Enforce`], served in
@@ -85,8 +100,11 @@ pub struct Summary {
     pub over: u64,
     /// Distinct nodes among them.
     pub nodes_over: usize,
-    /// The lowest level any bucket reached since the controller started (of [`BURST`]).
+    /// The lowest level any bucket reached since the last summary (of [`BURST`]).
     pub lowest_level: u32,
+    /// The lowest level among the nodes that were not over their budget in that time: the margin
+    /// of the nodes that behaved. `None` if every node touched was over.
+    pub lowest_level_not_over: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -107,7 +125,6 @@ pub struct WriteBudget {
     charged: AtomicU64,
     exempt: AtomicU64,
     over: AtomicU64,
-    lowest: AtomicU32,
     /// The totals at the last summary.
     logged: Mutex<Totals>,
     /// The nodes named in the log for being over, at most once a minute each.
@@ -138,7 +155,6 @@ impl WriteBudget {
             charged: AtomicU64::new(0),
             exempt: AtomicU64::new(0),
             over: AtomicU64::new(0),
-            lowest: AtomicU32::new(burst),
             logged: Mutex::default(),
             named: Faults::default().spaced(name_every),
         }
@@ -190,16 +206,16 @@ impl WriteBudget {
         if b.tokens > 0 {
             b.tokens -= 1;
             let left = b.tokens;
+            st.reached(node, left);
             drop(st);
             self.charged.fetch_add(1, Ordering::Relaxed);
-            self.lowest.fetch_min(left, Ordering::Relaxed);
             return (Ok(()), false);
         }
         let wait = (b.at + self.every).saturating_duration_since(now);
         st.over.insert(node);
+        st.reached(node, 0);
         drop(st);
         self.over.fetch_add(1, Ordering::Relaxed);
-        self.lowest.fetch_min(0, Ordering::Relaxed);
         // Any value that changes with the count: the node is named once per interval, not once.
         let say = self
             .named
@@ -219,9 +235,9 @@ impl WriteBudget {
         let b = self.bucket(&mut st, node, now);
         b.tokens = b.tokens.saturating_sub(1);
         let left = b.tokens;
+        st.reached(node, left);
         drop(st);
         self.exempt.fetch_add(1, Ordering::Relaxed);
-        self.lowest.fetch_min(left, Ordering::Relaxed);
     }
 
     /// A charged write of `node`, about to be proposed: `Err(wait)` when it is to be refused
@@ -249,22 +265,25 @@ impl WriteBudget {
         let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
         let before = std::mem::replace(&mut *logged, now);
         drop(logged);
-        let nodes_over = std::mem::take(
-            &mut self
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .over,
-        )
-        .len();
+        let (over, low) = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (std::mem::take(&mut st.over), std::mem::take(&mut st.low))
+        };
+        let lowest_level = low.values().copied().min().unwrap_or(self.burst);
+        let lowest_level_not_over = low
+            .iter()
+            .filter(|(n, _)| !over.contains(n))
+            .map(|(_, l)| *l)
+            .min();
         let moved =
             now.charged != before.charged || now.exempt != before.exempt || now.over != before.over;
         moved.then(|| Summary {
             charged: now.charged - before.charged,
             exempt: now.exempt - before.exempt,
             over: now.over - before.over,
-            nodes_over,
-            lowest_level: self.lowest.load(Ordering::Relaxed),
+            nodes_over: over.len(),
+            lowest_level,
+            lowest_level_not_over,
         })
     }
 
@@ -352,6 +371,7 @@ pub(crate) fn log_every_minute(budget: &std::sync::Arc<WriteBudget>) {
                     over = s.over,
                     nodes_over = s.nodes_over,
                     lowest_level = s.lowest_level,
+                    lowest_level_not_over = s.lowest_level_not_over,
                     burst = BURST,
                     "node write budget (count only: nothing is refused)"
                 );
@@ -368,10 +388,19 @@ pub(crate) struct Spend<'a> {
 }
 
 impl Spend<'_> {
-    /// A charged write is about to be proposed. Count-only: it is never refused, so nothing is
-    /// returned; enforcement turns this into a refusal of the call.
-    pub fn charged(&self) {
-        let _ = self.budget.charge(self.node);
+    /// A charged write is about to be proposed: `RESOURCE_EXHAUSTED` with the time to come back
+    /// (`torngat-retry-after-ms`, at least [`MIN_RETRY`]) if the node's bucket is empty and the
+    /// budget enforces. Count-only always answers `Ok`: the caller's refusal paths are in place
+    /// and never taken.
+    pub fn charged(&self) -> Result<(), tonic::Status> {
+        self.budget.charge(self.node).map_err(|wait| {
+            crate::sync_service::retry_after(
+                tonic::Status::resource_exhausted(
+                    "the node's write budget is used up, retry later",
+                ),
+                wait.max(MIN_RETRY),
+            )
+        })
     }
 
     /// A write that gives back is about to be proposed: never refused.
@@ -380,11 +409,12 @@ impl Spend<'_> {
     }
 
     /// [`Spend::exempt`] if `exempt`, else [`Spend::charged`].
-    pub fn write(&self, exempt: bool) {
+    pub fn write(&self, exempt: bool) -> Result<(), tonic::Status> {
         if exempt {
             self.exempt();
+            Ok(())
         } else {
-            self.charged();
+            self.charged()
         }
     }
 }
@@ -506,6 +536,28 @@ mod tests {
         let s = b.take_summary().unwrap();
         assert_eq!(s.lowest_level, 7);
         assert_eq!((s.charged, s.over, s.nodes_over), (4, 0, 0));
+    }
+
+    #[test]
+    fn the_lowest_levels_are_of_the_interval_and_of_the_nodes_not_over() {
+        let b = budget(Mode::CountOnly, 4, 10);
+        let t = Instant::now();
+        let (calm, noisy) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let _ = b.charge_at(calm, t);
+        for _ in 0..6 {
+            let _ = b.charge_at(noisy, t);
+        }
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.lowest_level, s.lowest_level_not_over), (0, Some(3)));
+        assert_eq!(s.nodes_over, 1);
+        // The next interval starts again: only the calm node, and a higher level.
+        let _ = b.charge_at(calm, t);
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.lowest_level, s.lowest_level_not_over), (2, Some(2)));
+        // Only a node that was over: no margin of nodes that behaved.
+        let _ = b.charge_at(noisy, t);
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.lowest_level, s.lowest_level_not_over), (0, None));
     }
 
     #[test]

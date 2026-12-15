@@ -738,7 +738,10 @@ pub(crate) async fn report_image(
             new.message.clone_from(&r.message);
         }
         // Even a report with nothing new: the import goes on.
-        spend.charged();
+        if let Err(s) = spend.charged() {
+            refused = Some(s);
+            return false;
+        }
         new.progress_time = Some(now());
         i.status = new;
         i.metadata.etag = None;

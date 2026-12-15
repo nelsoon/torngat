@@ -233,20 +233,29 @@ fn the_limits_are_those_of_the_issue() {
 }
 
 /// The one risk of a limit on the transport: a node's heartbeat must not wait behind its slow
-/// reports until the node looks dead.
+/// reports until the node looks dead. 16 writes are held, 10 more queue behind them, and the
+/// node's `Sync` and `Requests` streams are open, all on one connection.
 #[tokio::test]
 async fn a_heartbeat_is_answered_while_16_reports_wait() {
     let (svc, c) = connect(CONTROL_LIMITS).await;
-    let held = reports(&c, 1, 16);
+    let held = reports(&c, 1, 26);
     until("16 reports are held", || {
         svc.started.load(Ordering::SeqCst) == 16
     })
     .await;
+    let (mut s, mut r) = (c.clone(), c.clone());
+    let sync = s.sync(futures::stream::pending::<SyncUp>()).await.unwrap();
+    let requests = r
+        .requests(futures::stream::pending::<NodeAnswer>())
+        .await
+        .unwrap();
     heartbeat(&c).await.unwrap();
-    svc.release.add_permits(16);
+    assert_eq!(svc.started.load(Ordering::SeqCst), 16, "10 are queued");
+    svc.release.add_permits(26);
     for h in held {
         h.await.unwrap().unwrap();
     }
+    drop((sync, requests));
 }
 
 #[tokio::test]
