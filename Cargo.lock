@@ -3535,7 +3535,6 @@ dependencies = [
  "torngat-api",
  "torngat-pki",
  "torngat-proto",
- "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",
