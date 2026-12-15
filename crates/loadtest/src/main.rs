@@ -501,23 +501,17 @@ async fn run(args: RunArgs) -> Res<()> {
                     None => stats.fail(
                         "SIGHUP: no --controller-pid or --controller-pid-file to kill".into(),
                     ),
-                    // One kill and its recovery at a time.
-                    Some(_) if killing.swap(true, Ordering::SeqCst) => {
-                        stats.count("controller.kill_ignored");
-                        tracing::warn!("SIGHUP ignored: the last kill is still being timed");
-                    }
                     Some(target) => {
-                        let (views, stats, comm, killing) = (
-                            views.clone(),
-                            stats.clone(),
-                            args.controller_comm.clone(),
-                            killing.clone(),
-                        );
-                        let within = Duration::from_secs(args.recover_secs);
-                        tokio::spawn(async move {
-                            kill_controller(&target, &comm, views, stats, within).await;
-                            killing.store(false, Ordering::SeqCst);
-                        });
+                        if let Some(release) = claim_kill(&killing, &stats) {
+                            let (views, stats, comm) =
+                                (views.clone(), stats.clone(), args.controller_comm.clone());
+                            let within = Duration::from_secs(args.recover_secs);
+                            tokio::spawn(async move {
+                                // Held until the task ends, however it ends.
+                                let _release = release;
+                                kill_controller(&target, &comm, views, stats, within).await;
+                            });
+                        }
                     }
                 }
             }
@@ -576,20 +570,52 @@ impl Target {
     }
 }
 
-/// Whether `/proc/<pid>/comm` names `comm` (the kernel keeps 15 bytes of a name).
-fn has_comm(pid: i32, comm: &str) -> Res<()> {
-    let found = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .map_err(|e| format!("process {pid}: cannot read its name: {e}"))?;
-    let want: String = comm.chars().take(15).collect();
-    if found.trim_end() == want {
-        Ok(())
-    } else {
-        Err(format!(
-            "process {pid} is not {comm:?}: it is {:?}",
-            found.trim_end()
-        )
-        .into())
+/// Frees the right to start a kill when dropped (also when the task holding it panics).
+struct KillRelease(Arc<AtomicBool>);
+
+impl Drop for KillRelease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
+}
+
+/// One kill and its recovery at a time: the right to start one, or `None` (counted as
+/// `controller.kill_ignored` and logged) while the last is still being timed.
+fn claim_kill(killing: &Arc<AtomicBool>, stats: &Stats) -> Option<KillRelease> {
+    if killing.swap(true, Ordering::SeqCst) {
+        stats.count("controller.kill_ignored");
+        tracing::warn!("SIGHUP ignored: the last kill is still being timed");
+        None
+    } else {
+        Some(KillRelease(killing.clone()))
+    }
+}
+
+/// Whether process `pid` is alive and its name (`/proc/<pid>/comm`) is `comm`, which the kernel
+/// keeps to 15 bytes. A zombie (dead, not yet reaped by its parent) is not alive: killing it does
+/// nothing, so it is refused rather than reported as killed.
+fn has_comm(pid: i32, comm: &str) -> Res<()> {
+    let found = std::fs::read(format!("/proc/{pid}/comm"))
+        .map_err(|e| format!("process {pid}: cannot read its name: {e}"))?;
+    let found = found.strip_suffix(b"\n").unwrap_or(&found);
+    let want = &comm.as_bytes()[..comm.len().min(15)];
+    if found != want {
+        return Err(format!(
+            "process {pid} is not {comm:?}: it is {:?}",
+            String::from_utf8_lossy(found)
+        )
+        .into());
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|e| format!("process {pid}: cannot read its state: {e}"))?;
+    // `pid (comm) S ...`: the name may hold parentheses, so the state follows the last one.
+    let state = stat
+        .rsplit_once(") ")
+        .and_then(|(_, rest)| rest.chars().next());
+    if state == Some('Z') {
+        return Err(format!("process {pid} is a zombie: it is already dead").into());
+    }
+    Ok(())
 }
 
 /// Kills the controller process of `target` (`SIGKILL`, by its id alone, and only if its name is
@@ -897,6 +923,14 @@ mod tests {
         assert!(!reported(&Phase::default(), out));
     }
 
+    fn which_sleep() -> PathBuf {
+        ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+            .unwrap()
+    }
+
     fn sleeper() -> std::process::Child {
         std::process::Command::new("sleep")
             .arg("60")
@@ -956,6 +990,77 @@ mod tests {
             assert_eq!(p.failures.len(), usize::from(!back), "{:?}", p.failures);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_one_kill_runs_at_a_time_and_a_panicking_one_frees_the_way() {
+        let killing = Arc::new(AtomicBool::new(false));
+        let stats = Stats::default();
+        stats.rotate("kill");
+        let first = claim_kill(&killing, &stats).unwrap();
+        assert!(claim_kill(&killing, &stats).is_none());
+        assert!(claim_kill(&killing, &stats).is_none());
+        drop(first);
+        let third = claim_kill(&killing, &stats);
+        assert!(third.is_some());
+        drop(third);
+        // A task that panics while holding it releases it too.
+        let held = claim_kill(&killing, &stats).unwrap();
+        let panicked = std::thread::spawn(move || {
+            let _held = held;
+            "x".parse::<u8>().unwrap();
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(claim_kill(&killing, &stats).is_some());
+        assert_eq!(stats.rotate("").counts["controller.kill_ignored"], 2);
+    }
+
+    /// A dead process its parent has not reaped is refused, not "killed".
+    #[test]
+    fn a_zombie_is_not_a_controller() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as i32;
+        // Until it has ended and not been waited for, it is a zombie.
+        let start = Instant::now();
+        while has_comm(pid, "true").is_ok() {
+            assert!(start.elapsed() < Duration::from_secs(5), "never a zombie");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let e = has_comm(pid, "true").unwrap_err().to_string();
+        assert!(e.contains("zombie"), "{e}");
+        child.wait().unwrap();
+        // Reaped: gone altogether.
+        assert!(has_comm(pid, "true").is_err());
+    }
+
+    /// The kernel keeps 15 bytes of a name: a longer expected name matches by its first 15.
+    #[test]
+    fn a_name_longer_than_the_kernels_is_cut_to_15_bytes() {
+        let mut child = sleeper();
+        let pid = child.id() as i32;
+        assert!(has_comm(pid, "sleep").is_ok());
+        assert!(has_comm(pid, "sleepx").is_err());
+        assert!(has_comm(pid, "slee").is_err());
+        let mut link = std::env::temp_dir();
+        link.push(format!("loadtest-a-long-name-{}", std::process::id()));
+        std::fs::remove_file(&link).ok();
+        std::os::unix::fs::symlink(which_sleep(), &link).unwrap();
+        let mut long = std::process::Command::new(&link).arg("60").spawn().unwrap();
+        let name = link.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(name.len() > 15);
+        let pid_long = long.id() as i32;
+        assert!(has_comm(pid_long, &name).is_ok(), "the full name");
+        assert!(
+            has_comm(pid_long, &name[..15]).is_ok(),
+            "the kernel's 15 bytes"
+        );
+        assert!(has_comm(pid_long, &name[..14]).is_err());
+        for c in [&mut child, &mut long] {
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
+        std::fs::remove_file(&link).unwrap();
     }
 
     /// A process whose name is not the expected one (a reused id) is left alone.

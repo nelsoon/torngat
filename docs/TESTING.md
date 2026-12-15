@@ -203,7 +203,7 @@ as the load tool, by `--controller-pid PID` (an id of 2 or more that fits a sign
 or, when a supervisor restarts the controller under a new id each time, by `--controller-pid-file
 FILE` (the id, read at each kill; the two options exclude each other). Each `SIGHUP` to `run`
 then checks that `/proc/PID/comm` is `--controller-comm` (`torngatd` by default; a process with
-another name, such as an id reused after a restart, is left alone and the step fails), sends
+another name, such as an id reused after a restart, or a zombie, a dead process not yet reaped, is left alone and the step fails), sends
 `SIGKILL` to that exact process (never one found by name) and records `controller.killed`; the
 controller's own supervisor (`torngatd run --controller-child` starts its controller program
 again) restarts it. Between the check and the kill the id could be reused; the window is the
