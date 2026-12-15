@@ -240,11 +240,21 @@ fn the_scan_finds_fields_not_paths() {
 
 /// The items where the membership report's field (`NodeStatus.membership`, RR-2, #240) is named
 /// after a dot (role removal, RR-3, spec row 3).
-const MEMBERSHIP_READERS: [(&str, &str); 8] = [
+const MEMBERSHIP_READERS: [(&str, &str); 9] = [
     // The member gate's second half.
     ("crates/members/src/admit.rs", "gate"),
-    // The leader's removal pass.
-    ("crates/controller/src/removals.rs", "members_once"),
+    // The step that ends a removal's wait, read from a node's report: the one place of the
+    // leader's removal pass (`members_once`), and of `Register`, which asks it whether the write
+    // it is about to make takes that step, to exempt it from the node's write budget (#158,
+    // owner's decisions Q319 a and Q329 a). Registration reaches the field only through it:
+    // `step_of_removal_has_two_callers` pins its callers.
+    ("crates/controller/src/removals.rs", "step_of_removal"),
+    // Whether a registration's report differs from the stored one, before `Register` reads the
+    // member records (#158): a comparison, which decides nothing about a removal.
+    (
+        "crates/controller/src/removals.rs",
+        "membership_report_changed",
+    ),
     // The decoding of the report: it passes the field on, validated with the rest.
     ("crates/controller/src/service.rs", "split"),
     // What the API shows (`status.role_removals`, the member list's `node_reports`): display.
@@ -286,8 +296,64 @@ fn fields_read(code: &str, name: &str) -> Vec<String> {
     found
 }
 
-/// What a node reports of its membership is read only by the member gate and the leader's removal
-/// pass, besides its decoding and what the API shows (spec row 3, M13). Skipped: the node's agent
+/// The function `step_of_removal` (the one place the node's membership report is read to decide a
+/// removal's step) is called only by the leader's removal pass and by `Register`'s check of the
+/// step for the write budget (#158, Q329 a): anything else would be a new reader that the list
+/// above does not name. The readers list holds 9 entries, as the owner allowed (Q329 a): registration
+/// reaches the field only through this function and the comparison `membership_report_changed`,
+/// both in `removals.rs`.
+#[test]
+fn step_of_removal_has_two_callers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    rust_files(&root.join("crates"), &mut files);
+    let mut callers = Vec::new();
+    for f in files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        if test_module_file(&f) {
+            continue;
+        }
+        let code = code(&std::fs::read_to_string(&f).unwrap());
+        for (at, _) in code.match_indices("step_of_removal(") {
+            let before = &code[..at];
+            // Its definition, not a call.
+            if before.ends_with("fn ") {
+                continue;
+            }
+            let item: String = before
+                .rfind("fn ")
+                .map(|i| &before[i + 3..])
+                .unwrap_or_default()
+                .chars()
+                .take_while(|c| ident(*c))
+                .collect();
+            callers.push((rel.clone(), item));
+        }
+    }
+    callers.sort();
+    callers.dedup();
+    assert_eq!(
+        callers,
+        [
+            (
+                "crates/controller/src/removals.rs".to_owned(),
+                "members_once".to_owned()
+            ),
+            (
+                "crates/controller/src/service.rs".to_owned(),
+                "takes_a_removal_step".to_owned()
+            ),
+        ]
+    );
+}
+
+/// What a node reports of its membership is read only by the 9 readers of `MEMBERSHIP_READERS` (the
+/// member gate, the leader's removal pass through `step_of_removal`, and the others named there),
+/// besides its decoding and what the API shows (spec row 3, M13). Skipped: the node's agent
 /// (`crates/agent`, which sends the report), the report's builder in the daemon
 /// (`crates/torngatd/src/agent_side.rs`), the CLI (it prints answers), `api/` (where the field is
 /// defined, outside `crates/`), and test code: test modules, `tests/` directories, and a file

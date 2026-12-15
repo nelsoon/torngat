@@ -130,6 +130,11 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   rule: the control number is agreed per session; the peer protocol number
   (`torngat_peer::PEER_PROTOCOL`) follows the cluster level; the local protocol
   (`torngat_local::PROTOCOL`) is matched exactly between one node's agent and controller program.
+- The control endpoint bounds a call at 30 s (a stream only until it starts) and a node's writing
+  calls (`Register`, the reports, `GetVolumeKey`) to 16 in flight, by the node's id; more wait.
+  `crates/controller/src/write_budget.rs` counts the store writes each node's calls cause against a
+  bucket of 200, refilled at 5 a second (#158): today it only counts and logs, once a minute when
+  anything moved; nothing is refused.
 - A node is its name and its unique id (#181): its join makes one id and writes it into the node's identity
   (`NodeIdentity.node_uid`) and its record (`metadata.uid`) in the same write; `torngatd init`, for the first node,
   writes one id into both in two writes (an offline command).
