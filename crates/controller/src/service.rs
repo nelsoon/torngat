@@ -2110,7 +2110,7 @@ mod tests {
             ("volume_keys.rs", "project_key"),
         ];
         // (file, function, why it does not spend).
-        const OTHER: [(&str, &str, &str); 16] = [
+        const OTHER: [(&str, &str, &str); 15] = [
             (
                 "service.rs",
                 "create_first_node",
@@ -2138,12 +2138,9 @@ mod tests {
                 "create_or_get",
                 "the helper: its callers spend",
             ),
+            // `destroy` is `Volume.DestroyKey` since #144 S2-2 (`crates/seam`, outside these
+            // files): `remove_volume` spends exempt before it asks.
             ("volume_keys.rs", "destroy_if_gone", "the leader's pass"),
-            (
-                "volume_keys.rs",
-                "destroy",
-                "its caller `remove_volume` spends exempt per try",
-            ),
             ("identity.rs", "enroll", "the join, not a control call"),
             ("identity.rs", "expire_renewal_token", "the leader's pass"),
             (
