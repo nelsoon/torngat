@@ -804,6 +804,77 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// #181: a node record that does not decode is unreadable, not gone: an instance on that node
+    /// gets no volume attached and no message; the same, its record readable, gets its volume.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_attached_on_a_node_whose_record_does_not_decode() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let ctl = Controller::new(
+            store.clone(),
+            std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let scope: Scope = serde_json::from_value(project()).unwrap();
+        let put = |key: torngat_store::Key, v: Vec<u8>| store.put(key, v, Precondition::None);
+        let n1 = crate::node_index::tests::node_uid("n1");
+        let nkey = keys::node(&n("n1")).unwrap();
+        put(nkey.clone(), b"not a node".to_vec()).await.unwrap();
+        let pool: StoragePool = obj(
+            "p1",
+            json!({"kind": "platform"}),
+            json!({"node": "n1", "driver": "lvm", "source": "data"}),
+            json!({"claimed": true, "ready": true, "node_uid": n1}),
+        );
+        put(
+            keys::storage_pool(&n("p1")).unwrap(),
+            serde_json::to_vec(&pool).unwrap(),
+        )
+        .await
+        .unwrap();
+        let data: Volume = obj(
+            "data",
+            project(),
+            json!({"volume_type": "fast", "size_gib": 1}),
+            json!({"phase": "ready", "pool": {"name": "p1", "uid": pool.metadata.uid}}),
+        );
+        let vkey = keys::volume(&scope, &n("data")).unwrap();
+        put(vkey.clone(), serde_json::to_vec(&data).unwrap())
+            .await
+            .unwrap();
+        let app: Instance = obj(
+            "app",
+            project(),
+            json!({"vcpus": 1, "memory_mib": 64, "disks": [{"volume": "data"}]}),
+            json!({"phase": "running", "node": "n1", "node_uid": n1}),
+        );
+        let ikey = keys::instance(&scope, &n("app")).unwrap();
+        put(ikey.clone(), serde_json::to_vec(&app).unwrap())
+            .await
+            .unwrap();
+        let state = async || {
+            let v = store.get(&vkey).await.unwrap().unwrap();
+            let i = store.get(&ikey).await.unwrap().unwrap();
+            (
+                serde_json::from_slice::<Volume>(&v.value)
+                    .unwrap()
+                    .status
+                    .attached_to,
+                serde_json::from_slice::<Instance>(&i.value)
+                    .unwrap()
+                    .status
+                    .message,
+            )
+        };
+        disks_once(&ctl).await.unwrap();
+        assert_eq!(state().await, (None, None));
+        // The control: its record readable.
+        put(nkey, crate::node_index::tests::node_record("n1", n1))
+            .await
+            .unwrap();
+        disks_once(&ctl).await.unwrap();
+        assert_eq!(state().await.0, Some(app.metadata.uid));
+        store.shutdown().await.unwrap();
+    }
+
     #[test]
     fn needs_and_fits() {
         const GIB: u64 = 1 << 30;

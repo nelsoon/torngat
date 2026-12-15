@@ -144,9 +144,10 @@ pub(crate) async fn read_node(
     name: &Name,
 ) -> Result<Option<(Node, u64)>, ScheduleError> {
     Ok(store.get(&keys::node(name)?).await?.and_then(|v| {
-        serde_json::from_slice::<Node>(&v.value)
-            .ok()
-            .map(|n| (n, v.revision))
+        let mut n = serde_json::from_slice::<Node>(&v.value).ok()?;
+        // Named by its key, as everywhere ([`node_name`]).
+        n.metadata.name = name.clone();
+        Some((n, v.revision))
     }))
 }
 

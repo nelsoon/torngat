@@ -369,6 +369,51 @@ async fn a_reference_whose_node_record_does_not_decode_is_neither_on_it_nor_gone
     store.shutdown().await.unwrap();
 }
 
+/// A node whose own record does not decode, still served by its identity: what it is wanted to
+/// hold is unknown, not empty. Its instances and storage are unavailable and its networks held
+/// back, so it stops nothing it runs (an empty set would stop every instance), in the index and
+/// in the full read alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_own_record_does_not_decode_gets_its_sets_unavailable_not_empty() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    enrolled(&store, &ca, "n1").await;
+    put(
+        &store,
+        ikey("a"),
+        &instance_on("a", "n1", Some(node_uid("n1"))),
+    )
+    .await;
+    let index = NodeIndex::start(store.clone());
+    assert!(index.sync().await);
+    assert_eq!(wanted(&index, "n1", K::Instance), [instance_uid("a")]);
+    store
+        .put(
+            keys::node(&n("n1")).unwrap(),
+            b"not a node".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(index.sync().await);
+    let (objects, unavailable) = index.wanted_objects(&n("n1")).unwrap();
+    for kind in [K::Instance, K::Pool, K::Volume, K::Image, K::Networks] {
+        assert!(unavailable.contains(&kind), "{kind:?}: {unavailable:?}");
+    }
+    assert!(
+        !objects.keys().any(|(k, _)| *k == K::Instance),
+        "{objects:?}"
+    );
+    let set = index.set_for(&n("n1")).unwrap();
+    assert!(set.instances.is_err(), "instances: {:?}", set.instances);
+    assert!(set.storage.is_none() && set.networks.is_none());
+    let full = crate::node_index::oracle::set_for(&store, &n("n1"))
+        .await
+        .unwrap();
+    assert_eq!(full, set, "the full read agrees");
+    store.shutdown().await.unwrap();
+}
+
 /// A placement is written on the condition that the node's record is as read: once the record
 /// changed (a mark of its removal, a report), the write fails and nothing is written; the object
 /// changed, likewise.
@@ -578,14 +623,32 @@ fn compares_a_node_name(line: &str) -> bool {
     false
 }
 
+/// `text` up to its inline test module: `mod tests {` under any `#[cfg(..)]` that names `test`
+/// (`#[cfg(test)]`, `#[cfg(all(test, feature = ".."))]`).
+fn production(text: &str) -> &str {
+    let mut from = 0;
+    while let Some(i) = text[from..].find(")]\nmod tests {") {
+        let end = from + i;
+        let line = text[..end].rsplit('\n').next().unwrap_or("");
+        if line.starts_with("#[cfg(") && line.contains("test") {
+            return &text[..end - line.len()];
+        }
+        from = end + 1;
+    }
+    text
+}
+
 /// #181: a node is known by its id. Every comparison with `==` or `!=` of a field `node` (a
 /// stored reference's `status.node` or `spec.node`, a member or removal record's `node`) outside
 /// a test, in the controller, the API server, the node daemon, the members crate and `api/`, is
-/// one of [`BY_NAME`], with its reason. The other lookups by name are not comparisons of that
+/// one of [`BY_NAME`], with its reason. Being a scan of text, line by line, it misses: a
+/// comparison of a copy or a call on the field (`x.node.clone() == n`, `x.node.as_str() == n`), a
+/// lookup in a collection (`.contains(&x.node)`), a pattern (`matches!(.., Some(n) if ..)`), a
+/// closure's test (`x.node.as_ref().is_some_and(|n| n == m)`), a comparison split over lines, and
+/// one made through another name. The other lookups by name are not comparisons of that
 /// field, so this scan does not match them; they are by design: the store keys of the node
 /// record and of the identity (the id inside decides), the certificate's name (the identity's
-/// key and id decide), and the boot record (keyed by the name, deleted with the node). Being a
-/// scan of text, it does not see a comparison split over lines or made through another name.
+/// key and id decide), and the boot record (keyed by the name, deleted with the node).
 #[test]
 fn nodes_are_looked_up_by_name_only_where_listed() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -617,7 +680,7 @@ fn nodes_are_looked_up_by_name_only_where_listed() {
             }
             let text = std::fs::read_to_string(&path).unwrap();
             // An inline test module ends what is checked.
-            let code = text.split("#[cfg(test)]\nmod tests {").next().unwrap_or("");
+            let code = production(&text);
             let rel = path
                 .strip_prefix(&root)
                 .unwrap()
@@ -651,4 +714,8 @@ fn nodes_are_looked_up_by_name_only_where_listed() {
     assert!(compares_a_node_name("if m.node != self.node"));
     assert!(!compares_a_node_name("self.nodes.get(n) == Some(u)"));
     assert!(!compares_a_node_name("x == store.node(n)"));
+    // Test modules are not production code, whatever their cfg.
+    let text = "fn a() {}\n#[cfg(all(test, feature = \"t\"))]\nmod tests {\n x.node == n\n}\n";
+    assert_eq!(production(text), "fn a() {}\n");
+    assert_eq!(production("fn a() {}\n"), "fn a() {}\n");
 }

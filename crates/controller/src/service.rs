@@ -1163,6 +1163,14 @@ impl Control for ControlService {
         let current = identity::identity_record(store, &me)
             .await
             .map_err(resign_status)?;
+        // The caller's enrollment only (#181), as `Register`: an identity of another one of the
+        // name, made since the caller was authenticated, renews nothing for it.
+        let held = serde_json::from_slice::<torngat_pki::NodeIdentity>(&current.value)
+            .ok()
+            .and_then(|i| i.node_uid);
+        if held != Some(me.uid) {
+            return Err(another_enrollment());
+        }
         let now = OffsetDateTime::now_utc();
         let issued = identity::reissue(store, ca, &me, &r.csr_der, current, now)
             .await

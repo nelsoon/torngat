@@ -1256,7 +1256,8 @@ pub(crate) async fn node_uid(st: &AppState, n: &Name) -> Result<Option<Uuid>, Ap
 
 /// The unique id of every node record, by node name: its key's last segment, not the record's
 /// own `metadata.name`, as everywhere a node is looked up by name. A record that does not decode
-/// is an error (nothing is shown from a partial reading).
+/// is an error, on purpose: the listing fails rather than show or miss anything from a partial
+/// reading.
 pub(crate) async fn node_uids(
     st: &AppState,
 ) -> Result<std::collections::BTreeMap<Name, Uuid>, ApiError> {

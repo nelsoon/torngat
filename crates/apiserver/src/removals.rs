@@ -297,7 +297,9 @@ async fn shown(
 /// The instances assigned to each node, as holders of a removal of `compute`: by the node's id
 /// (#181), so an instance that only names the node (on no node) holds none. The instances are
 /// read first, then the nodes: an instance placed on a node removed and joined again after a node
-/// read made first would hold nothing on its new record.
+/// read made first would hold nothing on its new record. A node record that does not decode
+/// fails the whole listing on purpose ([`crate::handlers::node_uids`]): no holder is shown, or
+/// missed, from a partial reading.
 pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalHolder>>, ApiError> {
     let instances = torngat_store::Prefix::new("compute", ["orgs"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;

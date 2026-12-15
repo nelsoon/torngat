@@ -386,13 +386,16 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
         }
         Gen::Node => {
             let named = if r.chance(10) { *r.pick(&NODES) } else { name };
-            // Mostly the id of the node of its key; now and then another, as a node removed and
-            // joined again under the name (#181). The draw it made before node ids is kept, so
-            // that the history is the same.
+            // Mostly the id of the node of its key; often another, as a node removed and joined
+            // again under the name (#181): a new one, or another node's. From the node ids'
+            // stream ([`Rng`]), so the history's own draws stay as they were; the draw it made
+            // before node ids is kept for the same reason.
             let _ = r.below(3);
-            let node_uid = match maybe_node_uid(r, &json!(name)) {
-                Value::Null => json!(uid(NODES.len())),
-                other => other,
+            let i = NODES.iter().position(|x| *x == name).unwrap_or(0);
+            let node_uid = match r.id_below(10) {
+                0 => uid(NODES.len()),
+                1 => uid((i + 1) % NODES.len()),
+                _ => uid(i),
             };
             json!({
                 "metadata": {"name": named, "scope": scope, "generation": 1, "uid": node_uid},
@@ -777,19 +780,13 @@ async fn the_index_equals_a_full_read_after_every_step() {
         ("an egress address", egress),
         ("unavailable networks", networks_unavailable),
         ("an object named with another node id", named_off),
+        ("a node id changed", uid_changed),
     ] {
         assert!(
             count >= least,
             "only {count} sets with {what} (at least {least})"
         );
     }
-    // A node joined again is rarer (a node record is a few keys of many): one comparison in a
-    // hundred.
-    assert!(
-        uid_changed >= least / 2,
-        "only {uid_changed} sets of a node whose id changed (at least {})",
-        least / 2
-    );
 }
 
 impl Faults {

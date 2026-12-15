@@ -185,23 +185,7 @@ impl Kind {
     {
         let key = self.key(&scope, &n)?;
         let full_name = self.full_name(&scope, &n);
-        let mut obj = Object {
-            metadata: ObjectMeta {
-                name: n,
-                scope,
-                uid,
-                cell: Some(Cell::default_cell()),
-                labels: input.labels,
-                generation: 1,
-                etag: None,
-                create_time: Some(now()),
-                update_time: Some(now()),
-                delete_time: None,
-            },
-            spec: input.spec,
-            status: So::default(),
-        };
-        obj.metadata.validate().map_err(invalid)?;
+        let mut obj = new_object((scope, n, uid), input, So::default())?;
         let rev = st
             .store
             .put(key, serde_json::to_vec(&obj)?, Precondition::Absent)
@@ -256,23 +240,7 @@ impl Kind {
         let key = self.key(&scope, &n)?;
         let full_name = self.full_name(&scope, &n);
         let nkey = crate::handlers::node_key(node)?;
-        let mut obj = Object {
-            metadata: ObjectMeta {
-                name: n,
-                scope,
-                uid,
-                cell: Some(Cell::default_cell()),
-                labels: input.labels,
-                generation: 1,
-                etag: None,
-                create_time: Some(now()),
-                update_time: Some(now()),
-                delete_time: None,
-            },
-            spec: input.spec,
-            status: status(Uuid::nil()),
-        };
-        obj.metadata.validate().map_err(invalid)?;
+        let mut obj = new_object((scope, n, uid), input, status(Uuid::nil()))?;
         let first = read.0.metadata.uid;
         let mut read = Some(read);
         for _ in 0..CAS_RETRIES {
@@ -479,6 +447,32 @@ where
     So: DeserializeOwned + Default,
 {
     any_keyed(st, prefix, |_, o| f(o)).await
+}
+
+/// A new object's first version, from what the client gave, its metadata checked.
+fn new_object<S, So>(
+    (scope, name, uid): (Scope, Name, Uuid),
+    input: Input<S>,
+    status: So,
+) -> Result<Object<S, So>, ApiError> {
+    let obj = Object {
+        metadata: ObjectMeta {
+            name,
+            scope,
+            uid,
+            cell: Some(Cell::default_cell()),
+            labels: input.labels,
+            generation: 1,
+            etag: None,
+            create_time: Some(now()),
+            update_time: Some(now()),
+            delete_time: None,
+        },
+        spec: input.spec,
+        status,
+    };
+    obj.metadata.validate().map_err(invalid)?;
+    Ok(obj)
 }
 
 /// [`any`], `f` given each object's key too.

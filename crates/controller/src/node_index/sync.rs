@@ -241,7 +241,9 @@ fn id(uid: Uuid) -> String {
 impl World {
     /// Some instance that may be on `node` does not decode: what is wanted there is not known.
     fn instances_unreadable(&self, node: &Name) -> bool {
-        self.instances_held.any(&None) || self.instances_held.any(&Some(node.clone()))
+        self.instances_held.any(&None)
+            || self.instances_held.any(&Some(node.clone()))
+            || self.own_record_unreadable(node)
     }
 
     /// What `node` is wanted to hold, as [`World::set_for`] gives it, object by object: the
@@ -263,7 +265,8 @@ impl World {
         }
         let storage_bad =
             self.pools.bad + self.volumes.bad + self.volume_types.bad + self.images.bad > 0
-                || matches!(self.settings, Some(Err(())));
+                || matches!(self.settings, Some(Err(())))
+                || self.own_record_unreadable(node);
         if storage_bad {
             unavailable.extend(STORAGE_KINDS);
         } else {

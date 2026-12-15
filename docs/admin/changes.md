@@ -44,8 +44,8 @@ node; without them no update can be made.
   on no node and its status says "has no node id: delete it and create it again".
 - A storage pool on no node that was claimed is never released when you delete it: only its node releases a pool, and
   no node is sent it. It stays `deleting`, and a new pool on the same storage of that machine is refused until it is
-  gone. Only a store edited by hand or a restored backup can hold such a pool (a node with pools cannot be removed);
-  remove it from the store by hand.
+  gone. Only a store edited by hand or a restored backup can hold such a pool (a node with pools cannot be removed).
+  No command removes it: to use that storage again, set the cluster up again.
 
 ## A node shows whether the controller hears it
 

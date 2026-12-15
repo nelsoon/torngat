@@ -303,6 +303,9 @@ async fn step(
                     .await,
                 );
             };
+            // Before the node's record is looked at, on purpose: an import stalled past its
+            // deadline fails also while its node's record does not decode (that decides nothing
+            // else), so it never waits on a record that stays unreadable.
             let stalled = now() - since > PROGRESS_DEADLINE;
             if stalled {
                 return changed(
@@ -763,6 +766,73 @@ mod tests {
             "spec": spec, "status": status,
         }))
         .unwrap()
+    }
+
+    /// #181: a node record that does not decode is unreadable, not gone, and decides nothing: a
+    /// pending image is not placed on its node (whose pool, live and with room, would take it
+    /// once the record reads again).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_import_is_placed_on_a_node_whose_record_does_not_decode() {
+        use crate::node_index::tests::{n, node_record, node_uid, store};
+        let (_dir, store) = store().await;
+        let put = async |k: torngat_store::Key, v: Vec<u8>| {
+            store
+                .put(k, v, torngat_store::Precondition::None)
+                .await
+                .unwrap();
+        };
+        let nkey = keys::node(&n("n1")).unwrap();
+        put(
+            keys::storage_pool(&n("p1")).unwrap(),
+            serde_json::to_vec(&json!({
+                "metadata": {"name": "p1", "scope": {"kind": "platform"}, "uid": Uuid::now_v7(), "generation": 1},
+                "spec": {"node": "n1", "driver": "lvm", "source": "vg"},
+                "status": {"node_uid": node_uid("n1"), "claimed": true, "ready": true,
+                           "capacity_bytes": 100 * GIB},
+            }))
+            .unwrap(),
+        )
+        .await;
+        put(
+            keys::volume_type(&n("fast")).unwrap(),
+            serde_json::to_vec(&json!({
+                "metadata": {"name": "fast", "scope": {"kind": "platform"}, "uid": Uuid::now_v7(), "generation": 1},
+                "spec": {"pools": ["p1"], "description": "d"},
+            }))
+            .unwrap(),
+        )
+        .await;
+        let ikey = keys::image(&Scope::Platform, &n("m")).unwrap();
+        put(
+            ikey.clone(),
+            serde_json::to_vec(&json!({
+                "metadata": {"name": "m", "scope": {"kind": "platform"}, "uid": Uuid::now_v7(), "generation": 1},
+                "spec": {"source": {"checksum": {"sha256": "ab".repeat(32)}}, "volume_type": "fast"},
+                "status": {"phase": "pending", "uploaded": true},
+            }))
+            .unwrap(),
+        )
+        .await;
+        let ctl = Controller::new(
+            store.clone(),
+            std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        ctl.live.touch(&n("n1"));
+        let node_of = async || {
+            let v = store.get(&ikey).await.unwrap().unwrap();
+            serde_json::from_slice::<Image>(&v.value)
+                .unwrap()
+                .status
+                .node
+        };
+        put(nkey.clone(), b"not a node".to_vec()).await;
+        images_once(&ctl).await.unwrap();
+        assert_eq!(node_of().await, None, "placed on an unreadable record");
+        // The same, its record readable: placed (the setup is one that places).
+        put(nkey, node_record("n1", node_uid("n1"))).await;
+        images_once(&ctl).await.unwrap();
+        assert_eq!(node_of().await, Some(n("n1")));
+        store.shutdown().await.unwrap();
     }
 
     /// #181: an image import and a node's removal exclude each other. The removal marks the node

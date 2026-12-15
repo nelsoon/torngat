@@ -1286,7 +1286,10 @@ impl World {
 
     #[cfg(test)]
     fn instances_of(&self, node: &Name) -> Result<Vec<Vec<u8>>, Held> {
-        if self.instances_held.any(&None) || self.instances_held.any(&Some(node.clone())) {
+        if self.instances_held.any(&None)
+            || self.instances_held.any(&Some(node.clone()))
+            || self.own_record_unreadable(node)
+        {
             return Err(Held);
         }
         Ok(self
@@ -1299,7 +1302,9 @@ impl World {
 
     #[cfg(test)]
     fn storage_of(&self, node: &Name) -> Option<NodeStorage> {
-        if self.pools.bad + self.volumes.bad + self.volume_types.bad + self.images.bad > 0 {
+        if self.pools.bad + self.volumes.bad + self.volume_types.bad + self.images.bad > 0
+            || self.own_record_unreadable(node)
+        {
             return None;
         }
         let settings = match &self.settings {
@@ -1402,6 +1407,16 @@ impl World {
             .ok()
             .and_then(|k| self.nodes.ok(&k))
             .map(|r| r.uid)
+    }
+
+    /// Whether the record under `node`'s key is there and does not decode: the node may still be
+    /// served (by its identity), but what it is wanted to hold is unknown, not empty (#181), so its
+    /// instances and storage are unavailable (its networks are held back by any such record).
+    fn own_record_unreadable(&self, node: &Name) -> bool {
+        keys::node(node)
+            .ok()
+            .and_then(|k| self.nodes.rows.get(&k))
+            .is_some_and(Result::is_err)
     }
 
     /// Whether `cert` is valid now and for the key `node` is enrolled with, by its identity here;
@@ -3076,6 +3091,19 @@ pub(crate) mod oracle {
 
     /// What `node` would be sent by reading everything from the store.
     pub(crate) async fn set_for(store: &Store, node: &Name) -> Result<NodeSet, StoreError> {
+        // The node's own record does not decode: nothing of it is known (#181).
+        let key = keys::node(node).map_err(|e| StoreError::Raft(e.to_string()))?;
+        if store
+            .get(&key)
+            .await?
+            .is_some_and(|v| serde_json::from_slice::<torngat_api::node::Node>(&v.value).is_err())
+        {
+            return Ok(NodeSet {
+                instances: Err(Held),
+                storage: None,
+                networks: None,
+            });
+        }
         let instances = crate::service::assigned_to(store, node).await?;
         let storage = match storage::assigned_storage(store, node).await {
             Ok(st) => match crate::images::assigned_images(store, node).await {
