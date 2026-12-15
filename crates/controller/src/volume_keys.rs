@@ -136,8 +136,9 @@ pub(crate) async fn volume_key(
     scope: &Scope,
     name: &Name,
     uid: Uuid,
+    spend: crate::write_budget::Spend<'_>,
 ) -> Result<Secret, Status> {
-    let res = check_and_get(ctl, node, scope, name, uid).await;
+    let res = check_and_get(ctl, node, scope, name, uid, spend).await;
     match &res {
         Ok(_) => tracing::info!(node = %node, volume = %uid, "volume key given"),
         Err(e) => {
@@ -156,6 +157,7 @@ async fn check_and_get(
     scope: &Scope,
     name: &Name,
     uid: Uuid,
+    spend: crate::write_budget::Spend<'_>,
 ) -> Result<Secret, Status> {
     let denied = || Status::permission_denied("volume is not on this node");
     let store = &ctl.store;
@@ -216,7 +218,7 @@ async fn check_and_get(
         return Err(destroyed());
     }
     let purpose = Purpose::Volume { volume: uid };
-    let (id, project_key) = project_key(ctl, scope, old.is_none()).await?;
+    let (id, project_key) = project_key(ctl, scope, old.is_none(), spend).await?;
     let rec = match old {
         Some(r) => r,
         None => {
@@ -227,6 +229,7 @@ async fn check_and_get(
                 project_key: id,
                 wrapped: Some(project_key.wrap(&key, purpose).map_err(internal)?),
             };
+            spend.charged();
             create_or_get(store, at, rec).await?
         }
     };
@@ -252,6 +255,7 @@ async fn project_key(
     ctl: &Controller,
     scope: &Scope,
     create: bool,
+    spend: crate::write_budget::Spend<'_>,
 ) -> Result<(Uuid, Secret), Status> {
     let at = keys::project_key(scope).map_err(internal)?;
     let project = scope.segments().join("/");
@@ -271,6 +275,7 @@ async fn project_key(
                 platform_key: ctl.platform_key.id().to_owned(),
                 wrapped: platform.wrap(&key, purpose(id)).map_err(internal)?,
             };
+            spend.charged();
             create_or_get(&ctl.store, at, rec).await?
         }
     };
@@ -340,6 +345,7 @@ pub(crate) async fn destroy(
     scope: &Scope,
     name: &Name,
     uid: Uuid,
+    spend: crate::write_budget::Spend<'_>,
 ) -> Result<(), ScheduleError> {
     let at = keys::volume_key(uid)?;
     for _ in 0..8 {
@@ -363,6 +369,8 @@ pub(crate) async fn destroy(
                 Precondition::Absent,
             ),
         };
+        // Part of a volume deleted, which gives back: never refused (#158).
+        spend.exempt();
         match store.put(at.clone(), serde_json::to_vec(&rec)?, pre).await {
             Ok(_) => {
                 tracing::info!(volume = %uid, "volume key destroyed");

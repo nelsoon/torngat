@@ -245,7 +245,13 @@ async fn a_record_and_an_identity_of_two_uids_serve_no_one() {
         store.clone(),
         Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
     );
-    let given = crate::volume_keys::volume_key(&ctl, &c, &project(), &n("v1"), volume_uid).await;
+    let budget = crate::write_budget::WriteBudget::count_only();
+    let spend = crate::write_budget::Spend {
+        budget: &budget,
+        node: &c,
+    };
+    let given =
+        crate::volume_keys::volume_key(&ctl, &c, &project(), &n("v1"), volume_uid, spend).await;
     let Err(e) = given else {
         panic!("a volume key was given");
     };

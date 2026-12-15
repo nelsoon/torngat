@@ -240,13 +240,16 @@ fn the_scan_finds_fields_not_paths() {
 
 /// The items where the membership report's field (`NodeStatus.membership`, RR-2, #240) is named
 /// after a dot (role removal, RR-3, spec row 3).
-const MEMBERSHIP_READERS: [(&str, &str); 8] = [
+const MEMBERSHIP_READERS: [(&str, &str); 9] = [
     // The member gate's second half.
     ("crates/members/src/admit.rs", "gate"),
     // The leader's removal pass.
     ("crates/controller/src/removals.rs", "members_once"),
     // The decoding of the report: it passes the field on, validated with the rest.
     ("crates/controller/src/service.rs", "split"),
+    // Only whether a registration changes it, to exempt that write from the node's write budget
+    // (#158, owner's decision Q301 b): it decides nothing about a removal.
+    ("crates/controller/src/service.rs", "changes_removal_state"),
     // What the API shows (`status.role_removals`, the member list's `node_reports`): display.
     ("crates/apiserver/src/handlers.rs", "with_server_status"),
     ("crates/apiserver/src/members.rs", "list"),

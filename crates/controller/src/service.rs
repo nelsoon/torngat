@@ -51,6 +51,10 @@ pub struct ControlService {
     /// The control protocol numbers each node was last refused for, to warn once per pair and at
     /// most once a minute per node.
     protocol_faults: Arc<Faults<Speaks>>,
+    /// The store writes each node's calls cause, counted against its budget (#158: count-only).
+    budget: Arc<crate::write_budget::WriteBudget>,
+    /// The places of each node's writing calls in flight.
+    slots: Arc<crate::write_budget::WriteSlots>,
     /// What reaches each node, from which its streams' sets are built.
     index: NodeIndex,
 }
@@ -270,6 +274,8 @@ impl ControlService {
         index.follow_leader(ctl.leader.clone());
         #[cfg(any(test, feature = "test-util"))]
         ctl.note_index(&index);
+        let budget = Arc::new(crate::write_budget::WriteBudget::count_only());
+        crate::write_budget::log_every_minute(&budget);
         Self {
             sync: crate::sync_service::SyncCtx::new(index.clone(), ctl.store.clone())
                 .speaking(ctl.control_protocol()),
@@ -279,7 +285,23 @@ impl ControlService {
             host_faults: Arc::default(),
             compute_faults: Arc::default(),
             protocol_faults: Arc::new(Faults::default().spaced(PROTOCOL_FAULT_EVERY)),
+            budget,
+            slots: Arc::default(),
             index,
+        }
+    }
+
+    /// A place for a writing call of `me`, waiting for one if 16 of its calls hold them: kept
+    /// until the call ends (#158). By the node's id, so it holds with any number of connections.
+    async fn slot(&self, me: &identity::Caller) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.slots.take(me.uid).await
+    }
+
+    /// What the writes of a call of `me` are spent from (#158).
+    fn spend<'a>(&'a self, me: &'a identity::Caller) -> crate::write_budget::Spend<'a> {
+        crate::write_budget::Spend {
+            budget: &self.budget,
+            node: me,
         }
     }
 
@@ -641,6 +663,7 @@ impl Control for ControlService {
         req: Request<RegisterRequest>,
     ) -> Result<Response<RegisterResponse>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let _slot = self.slot(&me).await;
         // When it arrived (once its caller is known): the time a report it carries is stamped with.
         let now = OffsetDateTime::now_utc();
         // Where the node's control connection comes from (the default of its peer address, if it
@@ -752,6 +775,16 @@ impl Control for ControlService {
                 self.ctl.live.touch(&me);
                 return Ok(self.registered());
             }
+            // One token per write proposed, a lost try included. Never refused: the node's first
+            // write (it becomes `active`), and one that changes what ends a role removal (the
+            // compute and the membership report), which a throttled node must still be able to
+            // finish (#158).
+            self.spend(&me).write(
+                matches!(
+                    node.status.phase,
+                    NodePhase::Provisioning | NodePhase::Joining
+                ) || changes_removal_state(&reported, &node.status),
+            );
             node.status = status;
             node.metadata.update_time = Some(OffsetDateTime::now_utc());
             match self
@@ -831,6 +864,7 @@ impl Control for ControlService {
         req: Request<InstanceReport>,
     ) -> Result<Response<ReportResponse>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let (scope, name, uid) = project_object(r.org, r.project, r.name, &r.uid)?;
         let phase = match r.phase.as_str() {
@@ -873,6 +907,8 @@ impl Control for ControlService {
             if inst == stored {
                 return Ok(Response::new(ReportResponse {}));
             }
+            // A delete confirmed gives back: never refused (#158).
+            self.spend(&me).write(confirms_delete(&stored, &inst));
             match self
                 .ctl
                 .store
@@ -897,6 +933,7 @@ impl Control for ControlService {
         req: Request<PoolReport>,
     ) -> Result<Response<ReportResponse>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let name = Name::new(r.name).map_err(|_| bad("name"))?;
         let state = storage::PoolState {
@@ -912,7 +949,7 @@ impl Control for ControlService {
             released: r.released,
             health: r.health.map(pool_health).transpose()?,
         };
-        storage::report_pool(&self.ctl.store, &me, &name, state).await?;
+        storage::report_pool(&self.ctl.store, &me, &name, state, self.spend(&me)).await?;
         Ok(Response::new(ReportResponse {}))
     }
 
@@ -921,6 +958,7 @@ impl Control for ControlService {
         req: Request<VolumeReport>,
     ) -> Result<Response<ReportResponse>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
         let state = storage::VolumeState {
@@ -934,7 +972,7 @@ impl Control for ControlService {
             filled: r.filled,
             message: message(r.message)?,
         };
-        storage::report_volume(&self.ctl.store, &me, &scope, &name, state).await?;
+        storage::report_volume(&self.ctl.store, &me, &scope, &name, state, self.spend(&me)).await?;
         Ok(Response::new(ReportResponse {}))
     }
 
@@ -943,6 +981,7 @@ impl Control for ControlService {
         req: Request<ImageReport>,
     ) -> Result<Response<ReportResponse>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
         let format = match r.format.as_str() {
@@ -958,7 +997,7 @@ impl Control for ControlService {
             failed: r.failed,
             message: message(r.message)?,
         };
-        images::report_image(&self.ctl.store, &me, &scope, &name, state).await?;
+        images::report_image(&self.ctl.store, &me, &scope, &name, state, self.spend(&me)).await?;
         Ok(Response::new(ReportResponse {}))
     }
 
@@ -1250,13 +1289,35 @@ impl Control for ControlService {
         req: Request<VolumeKeyRequest>,
     ) -> Result<Response<VolumeKeyResponse>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
-        let key = volume_keys::volume_key(&self.ctl, &me, &scope, &name, uid).await?;
+        let key =
+            volume_keys::volume_key(&self.ctl, &me, &scope, &name, uid, self.spend(&me)).await?;
         Ok(Response::new(VolumeKeyResponse {
             key: key.expose().to_vec(),
         }))
     }
+}
+
+/// Whether a registration's report differs from the stored one in the compute or the membership
+/// report: what ends a role removal (RR-5, RR-6). Its only use is to exempt that write from the
+/// node's write budget (#158), so that a throttled node can still finish a removal; it decides
+/// nothing about a removal itself.
+fn changes_removal_state(new: &NodeStatus, stored: &NodeStatus) -> bool {
+    new.compute != stored.compute || new.membership != stored.membership
+}
+
+/// Whether writing `new` over `stored` confirms the instance's delete (`crate::deletes`): it is
+/// marked, `new` is stopped at the generation that carries the delete or later, and `stored` was
+/// not already. Once confirmed, a report cannot confirm again before it reports the instance
+/// otherwise, so the exemption cannot be repeated for free (#158).
+pub(crate) fn confirms_delete(stored: &Instance, new: &Instance) -> bool {
+    let confirmed = |i: &Instance| {
+        i.status.phase == InstancePhase::Stopped
+            && i.status.observed_generation >= i.metadata.generation
+    };
+    stored.metadata.delete_time.is_some() && confirmed(new) && !confirmed(stored)
 }
 
 /// The instance at `key`, and its revision, if it is this incarnation (`uid`) and assigned to
@@ -1924,6 +1985,36 @@ mod tests {
             }
         }
         s
+    }
+
+    /// Only the calls that write take a place of the node's writing calls (#158), right after
+    /// they authenticate: `Register`, the four reports and `GetVolumeKey`. Never `Heartbeat`, the
+    /// streams or the reads, which must not wait behind them.
+    #[test]
+    fn only_the_writing_calls_take_a_place() {
+        let src = without_comments(include_str!("service.rs"));
+        let src = &src[src
+            .find("impl Control for ControlService {")
+            .expect("the service's impl")..];
+        let src = &src[..src.find("\n}\n").expect("its end")];
+        let writing = [
+            "register",
+            "report_instance",
+            "report_pool",
+            "report_volume",
+            "report_image",
+            "get_volume_key",
+        ];
+        let handlers: Vec<&str> = src.split("    async fn ").skip(1).collect();
+        assert_eq!(handlers.len(), 15);
+        for h in handlers {
+            let name = h.split('(').next().unwrap_or_default();
+            assert_eq!(
+                h.contains("let _slot = self.slot(&me).await;"),
+                writing.contains(&name),
+                "{name}"
+            );
+        }
     }
 
     /// Every control RPC authenticates its caller first, with

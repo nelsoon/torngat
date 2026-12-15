@@ -633,6 +633,7 @@ pub(crate) async fn report_image(
     scope: &Scope,
     name: &Name,
     r: ImageState,
+    spend: crate::write_budget::Spend<'_>,
 ) -> Result<(), Status> {
     use crate::service::internal;
     let denied = || Status::permission_denied("the image is not imported by this node");
@@ -737,6 +738,7 @@ pub(crate) async fn report_image(
             new.message.clone_from(&r.message);
         }
         // Even a report with nothing new: the import goes on.
+        spend.charged();
         new.progress_time = Some(now());
         i.status = new;
         i.metadata.etag = None;
