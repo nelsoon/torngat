@@ -240,7 +240,7 @@ impl Links {
         let session = self.ids.fetch_add(1, Ordering::Relaxed);
         let key = (node, session);
         let (tx, mut rx) = oneshot::channel();
-        lock(&self.waiting).insert(key.clone(), tx);
+        lock(&self.waiting).insert(key, tx);
         let _forget = Unwait {
             waiting: &self.waiting,
             key: &key,

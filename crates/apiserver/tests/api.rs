@@ -1426,11 +1426,16 @@ async fn a_token_is_not_made_for_a_name_in_use() {
         .unwrap();
     for node in ["n1", "n3"] {
         let (s, v) = call(&e.app, "POST", T, Some(json!({"node": node})), true).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{node}: {v}");
-        assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{node}: {v}");
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{node}: {}", v["error"]);
+        assert_eq!(
+            v["error"]["status"], "FAILED_PRECONDITION",
+            "{node}: {}",
+            v["error"]
+        );
         let msg = v["error"]["message"].as_str().unwrap();
         assert!(msg.contains(&format!("the node {node} exists")), "{msg}");
-        assert!(v.get("token").is_none(), "{v}");
+        // The answer's secret is never printed, even when this fails.
+        assert!(v.get("token").is_none(), "{node}: a token was made");
     }
     assert!(token_ids(&e).await.is_empty(), "nothing stored");
     // No name, a free name, a name registered in advance: made.
@@ -1438,13 +1443,13 @@ async fn a_token_is_not_made_for_a_name_in_use() {
     assert_eq!(s, StatusCode::OK, "{v}");
     for body in [json!({}), json!({"node": "n2"}), json!({"node": "n4"})] {
         let (s, v) = call(&e.app, "POST", T, Some(body.clone()), true).await;
-        assert_eq!(s, StatusCode::OK, "{body}: {v}");
+        assert_eq!(s, StatusCode::OK, "{body}: {}", v["error"]);
     }
     // Once the node is removed, its name takes a token.
     let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let (s, v) = call(&e.app, "POST", T, Some(json!({"node": "n1"})), true).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(s, StatusCode::OK, "{}", v["error"]);
     assert_eq!(v["node"], "n1");
     assert_eq!(token_ids(&e).await.len(), 4);
     e.store.shutdown().await.unwrap();

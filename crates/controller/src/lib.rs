@@ -47,7 +47,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use torngat_api::Name;
 use torngat_keys::PlatformKey;
 use torngat_store::{Store, StoreError};
 use uuid::Uuid;
@@ -178,14 +177,14 @@ impl Controller {
     /// The number of `node`'s open `Sync` stream on this controller, if it serves one (tests:
     /// which controller serves a node's stream).
     #[cfg(any(test, feature = "test-util"))]
-    pub fn sync_stream_of(&self, node: &Name) -> Option<u64> {
+    pub fn sync_stream_of(&self, node: &torngat_api::Name) -> Option<u64> {
         self.served_index.0.get()?.stream_of(node)
     }
 
     /// Ends `node`'s open `Sync` stream on this controller with `status`, as the controller would
     /// end it (tests: a stream that ends with a given answer). Whether it served one.
     #[cfg(any(test, feature = "test-util"))]
-    pub fn end_sync_stream_of(&self, node: &Name, status: tonic::Status) -> bool {
+    pub fn end_sync_stream_of(&self, node: &torngat_api::Name, status: tonic::Status) -> bool {
         self.served_index
             .0
             .get()
@@ -475,7 +474,7 @@ mod led_tests {
             s.clone(),
             Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
         );
-        let n1 = Name::new("n1").unwrap();
+        let n1 = torngat_api::Name::new("n1").unwrap();
         let key = keys::node(&n1).unwrap();
         let uid = Uuid::now_v7();
         let node = serde_json::json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": uid},
