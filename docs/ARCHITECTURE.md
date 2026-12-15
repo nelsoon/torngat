@@ -602,7 +602,8 @@ of the model from day one.
   of an earlier one, is what lets a controller member take the keys (below).
 - Every TLS connection offers the hybrid key exchange X25519 + ML-KEM-768 first, then the
   classical ones, so that recorded traffic resists later decryption by a quantum computer;
-  signatures and certificates stay classical (ECDSA P-256). One function decides the TLS backend
+  signatures and certificates stay classical (ECDSA P-256). A server chooses by rustls' own rank
+  (a hybrid, then P-384, then X25519 and P-256), not by that order. One function decides the TLS backend
   (rustls on aws-lc-rs) and that list for every configuration (`crates/pki/src/tls.rs`).
 - The members of the store's Raft group are recorded in the store (`crates/members`): a counter of
   Raft ids (`platform/raft/nextid`), and a record per member (`platform/raft/members/<id>`: its node,
