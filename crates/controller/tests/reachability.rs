@@ -18,6 +18,7 @@ use torngat_controller::reachability::reachability_once;
 use torngat_controller::{Controller, REACHABILITY_OFFLINE_AFTER};
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::RegisterRequest;
+use torngat_store::{Precondition, StoreError};
 
 const S: fn(u64) -> Duration = Duration::from_secs;
 
@@ -58,8 +59,9 @@ async fn pass(e: &Env, led: Instant, at: Instant) -> usize {
 }
 
 /// Case 42, on a controlled clock: a node the leader has not heard for 60 s is `offline`, with
-/// `last_seen` its last heartbeat there; 59 s is not enough. Heard again, it is `online` at the
-/// next pass.
+/// `last_seen` its last heartbeat there; 59 s is not enough. The pass's write moves the record's
+/// revision, so a write conditioned on one read before it (an API update with an older etag) is
+/// refused. Heard again, the node is `online` at the next pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_is_offline_after_sixty_seconds_without_a_heartbeat() {
     let e = common::env_with(Vec::new(), false, false).await;
@@ -72,7 +74,23 @@ async fn a_node_is_offline_after_sixty_seconds_without_a_heartbeat() {
     let wall = OffsetDateTime::now_utc();
     assert_eq!(pass_of(&e.ctl, led, led + S(159), wall).await, 0);
     assert_eq!(state(&e, "n1").await, Some(ReachabilityState::Online));
+    let (rev, read) = stored(&e, "n1").await;
     assert_eq!(pass_of(&e.ctl, led, led + S(160), wall).await, 1);
+    let (after, _) = stored(&e, "n1").await;
+    assert!(after > rev, "{after} > {rev}");
+    let key = torngat_controller::keys::node(&n("n1")).unwrap();
+    let stale = e
+        .store
+        .put(
+            key,
+            serde_json::to_vec(&read).unwrap(),
+            Precondition::Revision(rev),
+        )
+        .await;
+    assert!(
+        matches!(stale, Err(StoreError::PreconditionFailed { .. })),
+        "{stale:?}"
+    );
     let r = stored(&e, "n1").await.1.status.reachability.unwrap();
     assert_eq!(r.state, ReachabilityState::Offline);
     assert_eq!(r.since, wall);

@@ -476,7 +476,15 @@ async fn a_member_that_does_not_lead_writes_no_reachability() {
     let before = follower.op_counts().1;
     let ctl = Controller::new(follower.clone(), platform_key.clone());
     let r = reachability_once(&ctl, led, at).await;
-    assert!(r.is_err(), "{r:?}");
+    assert!(
+        matches!(
+            r,
+            Err(torngat_controller::ScheduleError::Store(
+                StoreError::NotLeader { .. }
+            ))
+        ),
+        "{r:?}"
+    );
     assert_eq!(follower.op_counts().1, before, "no write");
     let stored: serde_json::Value =
         serde_json::from_slice(&leader.get(&k).await.unwrap().unwrap().value).unwrap();

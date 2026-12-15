@@ -334,8 +334,10 @@ async fn a_role_given_back_is_eligible_once_ready() {
 /// Spec 5.3, row 1 before row 2 (case 40; #167 PR 7): `compute` taken away from a node with an
 /// instance, then the node recorded `offline` by the leader's pass: the role stays listed
 /// `removing` with its removal, the node's last report under `last` and the leader's last
-/// heartbeat as `last_time`; the node shows its reachability. That write changed the record's
-/// revision: an etag read before it is refused, as after a registration.
+/// heartbeat as `last_time`; the node shows its reachability. The reachability is written here
+/// directly as the pass writes it (a conditioned write of the record, which moves its revision:
+/// the controller's `a_node_is_offline_after_sixty_seconds_without_a_heartbeat`); an etag read
+/// just before it is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_being_removed_is_listed_while_the_node_is_offline() {
     let e = env().await;
@@ -346,12 +348,21 @@ async fn a_role_being_removed_is_listed_while_the_node_is_offline() {
     )
     .await;
     instance_on_n1(&e).await;
-    let before = update(&e, |s| s["roles"] = json!([])).await;
+    update(&e, |s| s["roles"] = json!([])).await;
     // The node takes the roles and keeps the instance, then goes silent: the pass writes this.
     node_status(&e, json!({"state": "held", "instances": 1})).await;
+    let (_, read) = call(&e.app, "GET", N1, None).await;
     let offline = json!({"state": "offline", "since": "2026-12-14T10:02:00Z",
         "last_seen": "2026-12-14T10:01:00Z"});
     set_status(&e, "reachability", offline.clone()).await;
+    // An update with the etag read just before that write, and after every other, is refused.
+    let body = json!({"etag": read["metadata"]["etag"], "spec": read["spec"]});
+    let (s, v) = call(&e.app, "PATCH", N1, Some(body)).await;
+    assert_eq!(
+        (s, v["error"]["status"].as_str()),
+        (StatusCode::CONFLICT, Some("ABORTED")),
+        "{v}"
+    );
     let (_, v) = call(&e.app, "GET", N1, None).await;
     assert_eq!(v["status"]["reachability"], offline, "{v}");
     let removing = (
@@ -380,14 +391,6 @@ async fn a_role_being_removed_is_listed_while_the_node_is_offline() {
     assert_eq!(
         entry(&v, "compute")["health"]["last"],
         json!({"state": "off"})
-    );
-    // An update with the etag read before the pass's write is refused.
-    let body = json!({"etag": before["metadata"]["etag"], "spec": before["spec"]});
-    let (s, v) = call(&e.app, "PATCH", N1, Some(body)).await;
-    assert_eq!(
-        (s, v["error"]["status"].as_str()),
-        (StatusCode::CONFLICT, Some("ABORTED")),
-        "{v}"
     );
     e.store.shutdown().await.unwrap();
 }

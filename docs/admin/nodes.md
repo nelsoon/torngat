@@ -386,12 +386,14 @@ changed), and with `offline`, `last_seen` (when the leader last heard the node; 
 
 - A minute is three times the longest a node waits between its ordinary attempts to connect (20 seconds, see
   [Connection to the controller](#connection-to-the-controller)): a controller that restarts, or another controller
-  that takes over the lead, shows no node offline. A controller that has just taken over the lead, or that lost its
-  majority for a moment, calls no node offline before it has led again for a minute; a node that was offline stays so
-  until it is heard.
+  that takes over the lead, shows no node offline. A controller that has just taken over the lead calls no node
+  offline before it has led for a minute, and the minute restarts after any failed confirmation of its lead (such as
+  a majority lost for a moment); a node that was offline stays so until it is heard.
 - A node whose controller refuses its version of the control protocol waits a minute more before each new attempt:
   while the versions do not match, it shows offline, which it is.
 - The node is `online` again at its next connection, or within seconds of its next heartbeat.
+- Only an `active` node's reachability is kept up to date. A node being deleted (`decommissioned`) keeps the last one
+  shown until its record is deleted: a node that is leaving is not reported offline.
 - While a node is offline, each of its roles shows `unknown` with the reason `node_offline`, its health as last known
   under `last` and the time the leader last heard the node as `last_time`, for example `compute: ineligible (unknown);
   unknown: the node is offline; it was ready`. A role being taken away stays `removing`, with the node's last report

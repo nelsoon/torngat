@@ -68,7 +68,8 @@ fn the_pass_writes_only_a_change() {
 }
 
 /// Round 1 (S1): `last_seen` comes only from a heartbeat of the current lead. One this controller
-/// heard in an earlier lead, maybe hours ago, is not shown; the node is still `offline`.
+/// heard in an earlier lead, maybe hours ago, is not shown; the node is still `offline`. Round 2:
+/// nor does such a heartbeat make an `offline` node `online` again.
 #[test]
 fn last_seen_is_from_the_current_lead_only() {
     let t0 = Instant::now();
@@ -79,6 +80,22 @@ fn last_seen_is_from_the_current_lead_only() {
     // Heard at the very start of the lead: shown.
     let to = change(Some(&online_), Some(led), led, (led + S(60), wall())).unwrap();
     assert_eq!(to.last_seen, Some(wall() - time::Duration::seconds(60)));
+    // Heard 10 s before this lead began, 20 s ago: not heard in this lead, so still `offline`.
+    let offline_ = stored(ReachabilityState::Offline);
+    let before = Some(led - S(10));
+    assert_eq!(
+        change(Some(&offline_), before, led, (led + S(10), wall())),
+        None
+    );
+    // Heard 1 s into it: `online`.
+    let to = change(
+        Some(&offline_),
+        Some(led + S(1)),
+        led,
+        (led + S(10), wall()),
+    )
+    .unwrap();
+    assert_eq!(to.state, ReachabilityState::Online);
 }
 
 /// `Register` writes `online` from its arrival unless the stored state is already `online`, which

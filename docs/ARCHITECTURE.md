@@ -202,11 +202,12 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   the scheduler's rounds) writes `offline` once the leader has heard no heartbeat of an `active` node for
   `REACHABILITY_OFFLINE_AFTER` (60 s, at least three times the agent's longest backoff between ordinary attempts, so
   a controller restart or a change of leader shows no node offline) and has itself led as long (`led_since` in
-  `run_scheduler`: one term with no failed confirmation, since its table counts no heartbeat while unconfirmed), with
-  `last_seen` from that table when heard in this lead; `online` at the pass after the next heartbeat, or in the
-  node's next `Register` write. Two writes per outage, none while nothing changes; each is a conditioned write of the
-  node record, so it moves the record's revision like `Register` (an etag read before is refused; RR-6's
-  conditioned writes meet it as they meet a `Register` write). The roles view alone reads it: while `offline`, a role with a health shows `unknown`
+  `run_scheduler`: one term; the minute restarts after any failed confirmation, as a heartbeat counts only once a
+  quorum confirmed the leader for it), with `last_seen` from that table; `online` at the pass after the next
+  heartbeat, or in the node's next `Register` write. Only a heartbeat heard in this lead counts for either. Two
+  writes per outage, none while nothing changes; each is a conditioned write of the node record, so it moves the
+  record's revision like `Register` (an etag read before is refused; RR-6's conditioned writes meet it as they meet
+  a `Register` write). The roles view alone reads it: while `offline`, a role with a health shows `unknown`
   (`node_offline`) with its health under `last` and `last_seen` as `last_time`, except a role being removed, which
   stays `removing` with the node's last report under `last`. `Node::health_of` and `Node::takes_instances` do not read
   it, and a source check pins its readers (`reachability_decides_nothing`). `node list` shows it as `REACHABLE`.

@@ -1,13 +1,15 @@
 //! A node's reachability (`status.reachability`, #167 PR 7, owner's decision Q267 a): whether the
 //! leader hears it, written only when it changes.
 //!
+//! Only a heartbeat heard in this lead counts: one this controller heard in an earlier lead may be
+//! hours old.
+//!
 //! - `offline` once the leader has heard no heartbeat of the node for
 //!   [`REACHABILITY_OFFLINE_AFTER`], and has itself led for at least as long: a new leader starts
 //!   with an empty liveness table and must not call the whole fleet offline. Written with
-//!   `last_seen`, the leader's last heartbeat of the node in its current lead (absent when it
-//!   heard none).
+//!   `last_seen`, the last heartbeat heard in this lead (absent when it heard none).
 //! - `online` at the node's next `Register`, in that same write ([`online`]), or at the pass after
-//!   its next heartbeat.
+//!   its next heartbeat heard in this lead.
 //!
 //! So two writes per outage per node, and none while nothing changes. Only an `active` node is
 //! looked at: one that has not registered yet (`joining`, `provisioning`: its heartbeats are
@@ -44,15 +46,17 @@ pub(crate) fn online(stored: Option<&Reachability>, now: OffsetDateTime) -> Reac
     }
 }
 
-/// What the pass writes for a node whose stored reachability is `stored` and that this leader
+/// What the pass writes for a node whose stored reachability is `stored` and that this controller
 /// last heard at `heard`, at `now` (this process's clock and the wall clock), this controller
-/// leading since `led_since`; `None`: nothing changes.
+/// leading since `led_since`; `None`: nothing changes. Only a heartbeat heard in this lead counts,
+/// for either state: one of an earlier lead may be hours old.
 fn change(
     stored: Option<&Reachability>,
     heard: Option<Instant>,
     led_since: Instant,
     now: (Instant, OffsetDateTime),
 ) -> Option<Reachability> {
+    let heard = heard.filter(|t| *t >= led_since);
     let state = stored.map(|r| r.state);
     let ago = heard.map(|t| now.0.saturating_duration_since(t));
     if ago.is_some_and(|a| a < REACHABILITY_OFFLINE_AFTER) {
@@ -66,9 +70,7 @@ fn change(
         Reachability {
             state: ReachabilityState::Offline,
             since: now.1,
-            // A heartbeat of an earlier lead of this controller is not shown: it may be hours old.
             last_seen: heard
-                .filter(|t| *t >= led_since)
                 .and_then(|t| time::Duration::try_from(now.0.saturating_duration_since(t)).ok())
                 .and_then(|a| now.1.checked_sub(a)),
         }
