@@ -351,8 +351,9 @@ fn step_of_removal_has_two_callers() {
     );
 }
 
-/// What a node reports of its membership is read only by the member gate and the leader's removal
-/// pass, besides its decoding and what the API shows (spec row 3, M13). Skipped: the node's agent
+/// What a node reports of its membership is read only by the 9 readers of `MEMBERSHIP_READERS` (the
+/// member gate, the leader's removal pass through `step_of_removal`, and the others named there),
+/// besides its decoding and what the API shows (spec row 3, M13). Skipped: the node's agent
 /// (`crates/agent`, which sends the report), the report's builder in the daemon
 /// (`crates/torngatd/src/agent_side.rs`), the CLI (it prints answers), `api/` (where the field is
 /// defined, outside `crates/`), and test code: test modules, `tests/` directories, and a file

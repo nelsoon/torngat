@@ -364,7 +364,9 @@ async fn a_report_that_is_not_the_step_of_the_nodes_own_removal_is_refused() {
     the_step_report_is_refused(&e).await;
     e.store.shutdown().await.unwrap();
 
-    // The node's own, not removed.
+    // The node's own, not removed: refused by the state check of `clears` itself (members
+    // `removal.rs`), not by the controller's `!record.is_current()` guard, which this case does
+    // not pin.
     let e = enforcing().await;
     member_record(&e, "n1", &[]).await;
     the_step_report_is_refused(&e).await;
