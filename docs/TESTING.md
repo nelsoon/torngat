@@ -187,9 +187,6 @@ checked but never acted on; every request the controller sends is answered as fa
 inventory is synthetic. Their traffic therefore understates the controller's write load from
 those reports, and results should be read as a lower bound on it.
 
-The option `run --tcp-nodelay`, an experiment from when the agent's connector left Nagle's
-algorithm on, is gone: the agent's connector, which the fake nodes use, sets `TCP_NODELAY` itself.
-
 A dense run: every node holds 100 instances, to see the controller's load per node as it is for
 a node that reboots with many. Register the nodes with `--memory-mib 102400` on `run` (100 GiB)
 and create instances of 1 GiB with `api ... create --memory-mib 1024 --count 100000` for 1,000
@@ -201,19 +198,27 @@ per node (N nodes): min, median, max, skew`, from the latest set each node got: 
 median (the lower of two middle values) and the most instances any node holds, and the skew, the
 most over the median (1.00 when the nodes hold as many; `-` when the median is 0).
 
-Killing the controller: `run --controller-pid PID` names the controller process, which must run
-on the same machine as the load tool (by exact process id, never by name; the id cannot be
-below 2). Each `SIGHUP` to `run` then sends `SIGKILL` to that process and records
-`controller.killed`; the controller's own supervisor (`torngatd run --controller-child` starts
-its controller program again) restarts it. The time from the kill until every node has received a
-set again is recorded as `controller.recovery`; if some nodes have none after `--recover-secs`
-(120 by default) the phase fails (`controller.not_recovered_nodes` counts them). A `SIGHUP`
-without `--controller-pid`, or a kill that fails, is a failure too. To kill it during a burst,
-start `api ... create` and send `SIGHUP` while it runs, then `SIGUSR2` once it ended: the phase's
-settle check (above) then waits until every instance has a node, and its `check.settled` time is
-the time to all placed; the checks of the phase (no instance twice, none left out) apply as
-always. The id changes at every restart of the controller: send the next `SIGHUP` to a `run`
-started with the new id.
+Killing the controller: `run` names the controller process, which must run on the same machine
+as the load tool, by `--controller-pid PID` (an id of 2 or more that fits a signed 32-bit number)
+or, when a supervisor restarts the controller under a new id each time, by `--controller-pid-file
+FILE` (the id, read at each kill; the two options exclude each other). Each `SIGHUP` to `run`
+then checks that `/proc/PID/comm` is `--controller-comm` (`torngatd` by default; a process with
+another name, such as an id reused after a restart, is left alone and the step fails), sends
+`SIGKILL` to that exact process (never one found by name) and records `controller.killed`; the
+controller's own supervisor (`torngatd run --controller-child` starts its controller program
+again) restarts it. Between the check and the kill the id could be reused; the window is the
+time of one `kill` call. The time from the kill until every node has a set from a session that
+began after the kill is recorded as `controller.recovery` (a set from a session that began
+earlier may be the dying controller's and is not counted; a session that begins in the
+milliseconds between the kill's return and the process being gone could still count); if some
+nodes have none after `--recover-secs` (120 by default) the phase fails
+(`controller.not_recovered_nodes` counts them). A `SIGHUP` with neither option, a pid file that
+holds no id, a name that does not match, or a kill that fails is a failure too. One kill and its
+recovery run at a time: a `SIGHUP` while the last is still being timed is ignored (counted as
+`controller.kill_ignored`, logged). To kill during a burst, start `api ... create` and send
+`SIGHUP` while it runs, then `SIGUSR2` once it ended: the phase's settle check (above) then waits
+until every instance has a node, and its `check.settled` time is the time to all placed; the
+checks of the phase (no instance twice, none left out) apply as always.
 
 The controller's side is read from its debug log
 (`RUST_LOG=...,torngat_controller::node_index=debug,torngat_store::sm=debug`): `node index

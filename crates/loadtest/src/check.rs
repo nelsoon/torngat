@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use time::OffsetDateTime;
 use torngat_api::compute::Instance;
@@ -34,8 +35,10 @@ pub struct NodeView {
     reported: BTreeSet<(Uuid, &'static str)>,
     /// It has received a set since it started.
     pub has_set: bool,
-    /// How many sets it has received.
-    pub sets: u64,
+    /// When its current session started (see [`NodeView::begin_session`]).
+    session_started: Option<Instant>,
+    /// When the session that gave it its latest set started.
+    set_from: Option<Instant>,
 }
 
 /// How many instances the nodes hold: the fewest, the median (the lower of two middle values),
@@ -74,13 +77,16 @@ impl Spread {
     }
 }
 
-/// How many of the nodes whose view had `before` sets have not received one since (`before` is
-/// in the order of `views`): a node that has not is not back from a controller that was killed.
-pub fn without_new_set(views: &[(String, Arc<Mutex<NodeView>>)], before: &[u64]) -> usize {
+/// How many of the nodes have no set from a session that started after `since`: a node whose
+/// latest set came from an older session (one that may have been the dying controller's) is not
+/// back from a controller killed at `since`.
+pub fn without_new_set(views: &[(String, Arc<Mutex<NodeView>>)], since: Instant) -> usize {
     views
         .iter()
-        .zip(before)
-        .filter(|((_, v), b)| v.lock().unwrap_or_else(PoisonError::into_inner).sets <= **b)
+        .filter(|(_, v)| {
+            let set_from = v.lock().unwrap_or_else(PoisonError::into_inner).set_from;
+            !set_from.is_some_and(|t| t > since)
+        })
         .count()
 }
 
@@ -93,6 +99,11 @@ pub struct Delivered {
 }
 
 impl NodeView {
+    /// A session starts (its connection attempt): the sets it gives are from this moment.
+    pub fn begin_session(&mut self, at: Instant) {
+        self.session_started = Some(at);
+    }
+
     /// Takes a set of `instances` for `me`, received at `now`: what reached it for the first
     /// time, and the failures it shows. Instances changed through the API before `since` are not
     /// timed (they were there before the run).
@@ -147,7 +158,7 @@ impl NodeView {
         }
         self.current = next;
         self.has_set = true;
-        self.sets += 1;
+        self.set_from = self.session_started;
         (delivered, failures)
     }
 
@@ -372,23 +383,36 @@ mod tests {
     }
 
     #[test]
-    fn a_node_is_back_when_it_got_a_set_since() {
+    fn a_node_is_back_only_with_a_set_from_a_session_after_the_kill() {
         let t = OffsetDateTime::now_utc();
         let views: Vec<(String, Arc<Mutex<NodeView>>)> = ["n1", "n2"]
             .map(|n| (n.to_owned(), Default::default()))
             .into();
-        let take = |i: usize| {
-            views[i].1.lock().unwrap().take(&views[i].0, &[], t, t);
+        let begin_and_take = |i: usize, at: Instant| {
+            let mut v = views[i].1.lock().unwrap();
+            v.begin_session(at);
+            v.take(&views[i].0, &[], t, t);
         };
-        take(0);
-        take(1);
-        take(1);
-        let before = [1, 2];
-        assert_eq!(without_new_set(&views, &before), 2);
-        take(1);
-        assert_eq!(without_new_set(&views, &before), 1);
-        take(0);
-        assert_eq!(without_new_set(&views, &before), 0);
+        let now = Instant::now();
+        let killed = now + Duration::from_secs(10);
+        // Both nodes have a set, from sessions that started before the kill.
+        begin_and_take(0, now);
+        begin_and_take(1, now);
+        assert_eq!(without_new_set(&views, killed), 2);
+        // Another set of the same old session does not count.
+        views[1].1.lock().unwrap().take("n2", &[], t, t);
+        assert_eq!(without_new_set(&views, killed), 2);
+        // A session that started after the kill, but has no set yet, does not either.
+        views[0]
+            .1
+            .lock()
+            .unwrap()
+            .begin_session(killed + Duration::from_secs(1));
+        assert_eq!(without_new_set(&views, killed), 2);
+        begin_and_take(1, killed + Duration::from_secs(1));
+        assert_eq!(without_new_set(&views, killed), 1);
+        views[0].1.lock().unwrap().take("n1", &[], t, t);
+        assert_eq!(without_new_set(&views, killed), 0);
     }
 
     #[test]

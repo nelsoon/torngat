@@ -187,6 +187,10 @@ impl FakeNode {
         let stats = self.shared.stats.clone();
         self.shared.reconnect.borrow_and_update();
         let started = Instant::now();
+        self.view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_session(started);
         stats.tick("connect.attempt");
         let mut client = match self.connector.connect().await {
             Ok(c) => {

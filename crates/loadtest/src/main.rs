@@ -20,6 +20,7 @@ mod node;
 mod stats;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -179,9 +180,18 @@ struct RunArgs {
     #[arg(long, default_value_t = 1)]
     flap_concurrency: usize,
     /// The process id of the controller to kill (`SIGKILL`) at each `SIGHUP`: this exact process,
-    /// never one found by name. It must run on this machine.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(2..))]
-    controller_pid: Option<u32>,
+    /// never one found by name. It must run on this machine. A restarted controller has another
+    /// id: use `--controller-pid-file` then.
+    #[arg(long, value_parser = clap::value_parser!(i32).range(2..), conflicts_with = "controller_pid_file")]
+    controller_pid: Option<i32>,
+    /// A file holding the controller's process id (a supervisor writes it), read at each
+    /// `SIGHUP`.
+    #[arg(long)]
+    controller_pid_file: Option<PathBuf>,
+    /// The program name (`/proc/<pid>/comm`) the process must have to be killed: a process with
+    /// another name (an id reused after a restart) is left alone and the step fails.
+    #[arg(long, default_value = "torngatd")]
+    controller_comm: String,
     /// How long after the kill every node may take to get a set again, or the run fails.
     #[arg(long, default_value_t = 120)]
     recover_secs: u64,
@@ -450,6 +460,7 @@ async fn run(args: RunArgs) -> Res<()> {
     let mut usr1 = signal(SignalKind::user_defined1())?;
     let mut usr2 = signal(SignalKind::user_defined2())?;
     let mut hup = signal(SignalKind::hangup())?;
+    let killing = Arc::new(AtomicBool::new(false));
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     // Each phase is checked against the API once it has ended, in a task of its own, so that
@@ -480,17 +491,36 @@ async fn run(args: RunArgs) -> Res<()> {
                 stats.count("signal.reconnect_all");
                 reconnect_tx.send_modify(|g| *g += 1);
             }
-            _ = hup.recv() => match args.controller_pid {
-                Some(pid) => {
-                    tokio::spawn(kill_controller(
-                        pid,
-                        views.clone(),
-                        stats.clone(),
-                        Duration::from_secs(args.recover_secs),
-                    ));
+            _ = hup.recv() => {
+                let target = match (args.controller_pid, &args.controller_pid_file) {
+                    (Some(pid), _) => Some(Target::Pid(pid)),
+                    (None, Some(f)) => Some(Target::File(f.clone())),
+                    (None, None) => None,
+                };
+                match target {
+                    None => stats.fail(
+                        "SIGHUP: no --controller-pid or --controller-pid-file to kill".into(),
+                    ),
+                    // One kill and its recovery at a time.
+                    Some(_) if killing.swap(true, Ordering::SeqCst) => {
+                        stats.count("controller.kill_ignored");
+                        tracing::warn!("SIGHUP ignored: the last kill is still being timed");
+                    }
+                    Some(target) => {
+                        let (views, stats, comm, killing) = (
+                            views.clone(),
+                            stats.clone(),
+                            args.controller_comm.clone(),
+                            killing.clone(),
+                        );
+                        let within = Duration::from_secs(args.recover_secs);
+                        tokio::spawn(async move {
+                            kill_controller(&target, &comm, views, stats, within).await;
+                            killing.store(false, Ordering::SeqCst);
+                        });
+                    }
                 }
-                None => stats.fail("SIGHUP: no --controller-pid to kill".into()),
-            },
+            }
             _ = usr2.recv() => {
                 let next = std::fs::read_to_string(&args.phase_file).unwrap_or_default();
                 end_phase(next.trim(), &mut checks);
@@ -521,16 +551,68 @@ async fn run(args: RunArgs) -> Res<()> {
     finish(failed, stats.rotate("after the last phase"), &args.out)
 }
 
-/// Kills the controller process `pid` (`SIGKILL`, by that id alone), then records how long until
-/// every node has received a set again (`controller.recovery`), or a failure if some have not
-/// after `within`. The controller's own restart (`torngatd run --controller-child` starts its
-/// program again) is the system under test, not this tool's work.
+/// Where the controller's process id comes from.
+#[derive(Debug, Clone)]
+enum Target {
+    Pid(i32),
+    /// Read at each kill.
+    File(PathBuf),
+}
+
+impl Target {
+    /// The process id, 2 or more (never 0, 1 or a negative number, which `kill` takes for
+    /// groups or every process).
+    fn pid(&self) -> Res<i32> {
+        match self {
+            Target::Pid(p) => Ok(*p),
+            Target::File(f) => std::fs::read_to_string(f)
+                .map_err(|e| format!("cannot read {}: {e}", f.display()))?
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .filter(|p| *p >= 2)
+                .ok_or_else(|| format!("{} holds no process id of 2 or more", f.display()).into()),
+        }
+    }
+}
+
+/// Whether `/proc/<pid>/comm` names `comm` (the kernel keeps 15 bytes of a name).
+fn has_comm(pid: i32, comm: &str) -> Res<()> {
+    let found = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map_err(|e| format!("process {pid}: cannot read its name: {e}"))?;
+    let want: String = comm.chars().take(15).collect();
+    if found.trim_end() == want {
+        Ok(())
+    } else {
+        Err(format!(
+            "process {pid} is not {comm:?}: it is {:?}",
+            found.trim_end()
+        )
+        .into())
+    }
+}
+
+/// Kills the controller process of `target` (`SIGKILL`, by its id alone, and only if its name is
+/// `comm`), then records how long until every node has a set from a session that started after
+/// the kill (`controller.recovery`), or a failure if some have not after `within`. The
+/// controller's own restart (`torngatd run --controller-child` starts its program again) is the
+/// system under test, not this tool's work. A session that started before the kill is not
+/// counted, as it may have been the dying controller's; one that started after it returned could
+/// only be served by a process that was already going down (a window of milliseconds).
 async fn kill_controller(
-    pid: u32,
+    target: &Target,
+    comm: &str,
     views: Vec<(String, Arc<Mutex<NodeView>>)>,
     stats: Arc<Stats>,
     within: Duration,
 ) {
+    let pid = match target.pid().and_then(|p| has_comm(p, comm).map(|()| p)) {
+        Ok(p) => p,
+        Err(e) => {
+            stats.fail(format!("controller not killed: {e}"));
+            return;
+        }
+    };
     let killed = tokio::process::Command::new("kill")
         .args(["-KILL", "--", &pid.to_string()])
         .stdin(std::process::Stdio::null())
@@ -542,13 +624,8 @@ async fn kill_controller(
     }
     let at = Instant::now();
     stats.count("controller.killed");
-    // The process is gone: a set a node gets from here on comes from its restart.
-    let before: Vec<u64> = views
-        .iter()
-        .map(|(_, v)| v.lock().unwrap_or_else(PoisonError::into_inner).sets)
-        .collect();
     loop {
-        let waiting = without_new_set(&views, &before);
+        let waiting = without_new_set(&views, at);
         if waiting == 0 {
             stats.time("controller.recovery", at.elapsed());
             return;
@@ -820,46 +897,199 @@ mod tests {
         assert!(!reported(&Phase::default(), out));
     }
 
-    /// Kills the process it is given by its id (a `sleep` of the test's own), and is satisfied
-    /// once every node got a set after that, or fails when one did not.
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap()
+    }
+
+    /// Kills the process it is given by its id (a `sleep` of the test's own, by a pid file too),
+    /// and is satisfied once every node has a set from a session that began after, or fails when
+    /// one has not.
     #[tokio::test]
     async fn the_controller_is_killed_by_its_id_and_its_recovery_timed() {
         use std::os::unix::process::ExitStatusExt;
-        for (back, ok) in [(true, true), (false, false)] {
-            let mut child = std::process::Command::new("sleep")
-                .arg("60")
-                .spawn()
-                .unwrap();
+        let dir = std::env::temp_dir().join(format!("loadtest-kill-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (back, by_file) in [(true, false), (false, false), (true, true)] {
+            let mut child = sleeper();
+            let target = if by_file {
+                let f = dir.join("pid");
+                std::fs::write(&f, format!("{}\n", child.id())).unwrap();
+                Target::File(f)
+            } else {
+                Target::Pid(child.id() as i32)
+            };
             let view = Arc::new(Mutex::new(NodeView::default()));
             let views = vec![("n1".to_owned(), view.clone())];
             let stats = Arc::new(Stats::default());
             stats.rotate("kill");
             let t = time::OffsetDateTime::now_utc();
+            // An old session's set is there from before.
+            {
+                let mut v = view.lock().unwrap();
+                v.begin_session(Instant::now());
+                v.take("n1", &[], t, t);
+            }
             let restarted = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 if back {
-                    view.lock().unwrap().take("n1", &[], t, t);
+                    let mut v = view.lock().unwrap();
+                    v.begin_session(Instant::now());
+                    v.take("n1", &[], t, t);
                 }
             });
-            kill_controller(child.id(), views, stats.clone(), Duration::from_secs(3)).await;
+            kill_controller(
+                &target,
+                "sleep",
+                views,
+                stats.clone(),
+                Duration::from_secs(3),
+            )
+            .await;
             restarted.await.unwrap();
             assert_eq!(child.wait().unwrap().signal(), Some(9));
             let p = stats.rotate("");
             assert_eq!(p.counts["controller.killed"], 1);
-            assert_eq!(p.hists.contains_key("controller.recovery"), ok, "{p:?}");
-            assert_eq!(p.failures.len(), usize::from(!ok), "{:?}", p.failures);
+            assert_eq!(p.hists.contains_key("controller.recovery"), back, "{p:?}");
+            assert_eq!(p.failures.len(), usize::from(!back), "{:?}", p.failures);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A process whose name is not the expected one (a reused id) is left alone.
     #[tokio::test]
-    async fn a_controller_that_cannot_be_killed_is_a_failure() {
+    async fn a_process_with_another_name_is_not_killed() {
+        let mut child = sleeper();
         let stats = Arc::new(Stats::default());
         stats.rotate("kill");
-        // A process id no process has (above the largest the kernel gives).
-        kill_controller(u32::MAX - 1, vec![], stats.clone(), Duration::from_secs(1)).await;
+        let target = Target::Pid(child.id() as i32);
+        kill_controller(
+            &target,
+            "torngatd",
+            vec![],
+            stats.clone(),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the process was killed"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
         let p = stats.rotate("");
         assert!(!p.counts.contains_key("controller.killed"));
         assert_eq!(p.failures.len(), 1);
+        assert!(
+            p.failures[0].contains("is not \"torngatd\""),
+            "{:?}",
+            p.failures
+        );
+    }
+
+    /// An id that no process has (one spawned and already reaped) is a failure, and nothing is
+    /// signalled.
+    #[tokio::test]
+    async fn a_controller_that_is_gone_is_a_failure() {
+        let mut child = sleeper();
+        let pid = child.id() as i32;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let stats = Arc::new(Stats::default());
+        stats.rotate("kill");
+        let target = Target::Pid(pid);
+        kill_controller(
+            &target,
+            "sleep",
+            vec![],
+            stats.clone(),
+            Duration::from_secs(1),
+        )
+        .await;
+        let p = stats.rotate("");
+        assert!(!p.counts.contains_key("controller.killed"));
+        assert_eq!(p.failures.len(), 1);
+    }
+
+    /// A pid file that holds anything but an id of 2 or more kills nothing.
+    #[test]
+    fn a_pid_file_must_hold_a_process_id() {
+        let f = std::env::temp_dir().join(format!("loadtest-pidfile-{}", std::process::id()));
+        for bad in ["", "abc", "0", "1", "-1", "-2", "4294967295", "99999999999"] {
+            std::fs::write(&f, bad).unwrap();
+            assert!(Target::File(f.clone()).pid().is_err(), "{bad:?}");
+        }
+        std::fs::write(&f, " 1234\n").unwrap();
+        assert_eq!(Target::File(f.clone()).pid().unwrap(), 1234);
+        std::fs::remove_file(&f).unwrap();
+        assert!(Target::File(f).pid().is_err());
+    }
+
+    /// The process id on the command line is one of 2 or more that fits `pid_t`: a larger value
+    /// would wrap to -1 (every process) or a negative group.
+    #[test]
+    fn the_controller_pid_option_refuses_what_kill_would_misread() {
+        let parse = |pid: &str| {
+            Cli::try_parse_from([
+                "x",
+                "run",
+                "--prefix",
+                "p",
+                "--count",
+                "1",
+                "--dir",
+                "d",
+                "--control",
+                "c",
+                "--out",
+                "o",
+                "--phase-file",
+                "f",
+                "--controller-pid",
+                pid,
+            ])
+        };
+        for bad in [
+            "4294967295",
+            "4294967294",
+            "2147483648",
+            "-1",
+            "-2",
+            "0",
+            "1",
+            "x",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        for good in ["2", "2147483647"] {
+            assert!(parse(good).is_ok(), "{good}");
+        }
+        // One source of the id only.
+        assert!(
+            Cli::try_parse_from([
+                "x",
+                "run",
+                "--prefix",
+                "p",
+                "--count",
+                "1",
+                "--dir",
+                "d",
+                "--control",
+                "c",
+                "--out",
+                "o",
+                "--phase-file",
+                "f",
+                "--controller-pid",
+                "5",
+                "--controller-pid-file",
+                "p",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
