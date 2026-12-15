@@ -244,18 +244,18 @@ struct Member {
     answers: Arc<Gated>,
 }
 
-/// Tests: a member's answers to `Cluster.Leader` held while closed (open by default), and the calls
-/// it got. The answer is made once released, as the listener makes it.
+/// Tests: a member's answers to `Cluster.Leader` held while closed (open by default), and when the
+/// first call came. The answer is made once released, as the listener makes it.
 struct Gated {
     open: tokio::sync::watch::Sender<bool>,
-    calls: std::sync::atomic::AtomicUsize,
+    first: std::sync::OnceLock<Instant>,
 }
 
 impl Default for Gated {
     fn default() -> Self {
         Self {
             open: tokio::sync::watch::Sender::new(true),
-            calls: std::sync::atomic::AtomicUsize::new(0),
+            first: std::sync::OnceLock::new(),
         }
     }
 }
@@ -266,7 +266,8 @@ fn gated(naming: torngat_peer::leader::Naming, held: Arc<Gated>) -> torngat_peer
         // Made once released: `naming`'s future reads nothing until polled.
         let (answer, held) = (naming(), held.clone());
         Box::pin(async move {
-            held.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            held.first.get_or_init(Instant::now);
+            // Cannot fail: `held` owns the sender while this waits.
             let _ = held.open.subscribe().wait_for(|open| *open).await;
             answer.await
         })
@@ -2570,7 +2571,7 @@ async fn a_joining_member_reports_nothing_until_its_id_is_committed() {
     t.stop().await;
 }
 
-/// Q280 b, round 2: a round started before the joining member saw its own id in its committed
+/// Q280 b: a round started before the joining member saw its own id in its committed
 /// membership is never reported, even when it ends after. The standby's addition is held
 /// uncommitted (two voters down), so its copy commits the three voters without it, and its round
 /// asks them; the leader's answer is held past the call, the other two cannot be reached. The two
@@ -2597,6 +2598,7 @@ async fn a_round_started_before_the_join_is_not_reported_after_it() {
     .await
     .unwrap();
     torngat_members::pin(&s, 4, &t.m[3].spki).await.unwrap();
+    // Relies on openraft not stepping the leader down while two voters are down.
     for i in &others {
         t.m[*i as usize - 1].stop().await;
     }
@@ -2611,11 +2613,8 @@ async fn a_round_started_before_the_join_is_not_reported_after_it() {
     let committed = |id: NodeId| w4.committed().1.contains(&id);
     within("the voters committed in its copy", || committed(l)).await;
     assert!(!committed(4));
-    within("a round asked the leader", || {
-        answers.calls.load(std::sync::atomic::Ordering::SeqCst) >= 1
-    })
-    .await;
-    let asked = Instant::now();
+    within("a round asked the leader", || answers.first.get().is_some()).await;
+    let asked = *answers.first.get().unwrap();
     for i in &others {
         t.start(*i).await;
     }
