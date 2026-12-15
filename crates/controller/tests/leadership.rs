@@ -279,7 +279,7 @@ async fn leadership_moves_while_instances_are_placed_and_each_is_placed_once() {
         let n = json!({
             "metadata": {"name": node, "scope": Scope::Platform, "uid": uuid::Uuid::now_v7(), "generation": 1},
             "spec": {"roles": ["compute"]},
-            "status": {"phase": "active", "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
+            "status": {"phase": "active", "compute": {"state": "active"}, "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
         });
         create(
             &three,

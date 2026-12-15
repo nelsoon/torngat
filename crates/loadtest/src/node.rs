@@ -454,10 +454,13 @@ fn connect_error(text: &str) -> &'static str {
 }
 
 /// What a fake node registers with: one NUMA node of `memory_mib`, so that it fits exactly
-/// `memory_mib / instance_mib` instances.
+/// `memory_mib / instance_mib` instances. Its compute side `active` from the start, so that
+/// `compute`, given through the API, is `ready` and takes instances (#167 PR 6: a role takes work
+/// only when `ready`); it keeps no instance until it is given some.
 pub fn status(memory_mib: u64, cert_not_after: Option<OffsetDateTime>) -> serde_json::Value {
     let mut s = serde_json::json!({
         "agent_version": "loadtest",
+        "compute": {"state": "active", "instances": 0},
         "inventory": {
             "arch": "x86_64",
             "numa_nodes": [{"id": 0, "cpus": (0..64).collect::<Vec<u32>>(), "memory_bytes": memory_mib << 20}],

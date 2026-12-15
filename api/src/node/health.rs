@@ -1,0 +1,448 @@
+//! The health of a node's roles and the placement derived from it (`status.roles`, #167 PR 6;
+//! owner's decisions Q255 b, Q264, Q265 c and the derived placement of 2026-12-13).
+//!
+//! A view, never stored: the API builds it at each read ([`roles_view`]) from the node record and
+//! the removals it already shows (`status.role_removals`), and the scheduler asks the same
+//! function whether `compute` takes work ([`Node::takes_instances`]) from the node record alone.
+//! A role takes new work only when its health is `ready`.
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    ComputeState, EffectivePlacement, MemberState, Node, Placement, PlacementFrom, RoleRemoval,
+};
+use crate::node::Role;
+
+/// The health of one of a node's roles (`status.roles[].health.state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthState {
+    /// Given, not working yet: nothing new is placed.
+    Starting,
+    /// Working: the only state in which the role takes new work.
+    Ready,
+    /// Held, and the node says it cannot do the role's work.
+    Error,
+    /// Being taken away, until its removal is over.
+    Removing,
+    /// Neither held nor kept by the node. In the format for the last report of an offline node
+    /// (#167 PR 7); a role that is neither held nor being removed has no entry.
+    Off,
+    /// Cannot be told: a state of a later release, a removal record that cannot be read. A state
+    /// a later release adds reads as this one.
+    #[serde(other)]
+    Unknown,
+}
+
+impl HealthState {
+    /// Its name, as it is sent and shown.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::Error => "error",
+            Self::Removing => "removing",
+            Self::Off => "off",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// `health.reason`: a removal of `compute` waits for its node.
+pub const HEALTH_WAITING: &str = "waiting";
+/// `health.reason`: a force of the removal of `compute` was asked and is not due or started yet.
+pub const HEALTH_FORCE_WAITS: &str = "force_waits";
+/// `health.reason`: the force of the removal of `compute` started.
+pub const HEALTH_FORCED: &str = "forced";
+/// `health.reason`: `compute` is not held and the node still keeps its compute side.
+pub const HEALTH_NODE_STILL_HOLDS: &str = "node_still_holds";
+/// `health.reason`: the node is offline (#167 PR 7). Set by nothing in this PR.
+pub const HEALTH_NODE_OFFLINE: &str = "node_offline";
+/// `health.reason`: the node reports no hardware acceleration
+/// ([`super::COMPUTE_ERROR_NO_ACCELERATION`]).
+pub const HEALTH_NO_ACCELERATION: &str = super::COMPUTE_ERROR_NO_ACCELERATION;
+/// `health.reason`: `compute` is held and the node has reported nothing of it (never sent,
+/// dropped as invalid, dropped by a restore).
+pub const HEALTH_NOT_REPORTED: &str = "not_reported";
+/// `health.reason`: the role is held and the node has not taken it yet.
+pub const HEALTH_NOT_STARTED: &str = "not_started";
+/// `health.reason`: the node reports a compute state of a later release.
+pub const HEALTH_LATER_STATE: &str = "later_state";
+/// `health.reason`: the node's membership of the store cannot be told
+/// (`status.member_error`).
+pub const HEALTH_MEMBER_ERROR: &str = "member_error";
+/// `health.reason`: the removal record of `compute` cannot be read.
+pub const HEALTH_REMOVAL_UNREADABLE: &str = "removal_unreadable";
+
+/// Every health reason this release sets, the token of the node's `error` apart (one a later
+/// release adds is shown as it comes), and `node_offline`, which nothing sets before reachability
+/// (#167 PR 7). Only ever added to.
+pub const HEALTH_REASONS: [&str; 11] = [
+    HEALTH_WAITING,
+    HEALTH_FORCE_WAITS,
+    HEALTH_FORCED,
+    HEALTH_NODE_STILL_HOLDS,
+    HEALTH_NODE_OFFLINE,
+    HEALTH_NO_ACCELERATION,
+    HEALTH_NOT_REPORTED,
+    HEALTH_NOT_STARTED,
+    HEALTH_LATER_STATE,
+    HEALTH_MEMBER_ERROR,
+    HEALTH_REMOVAL_UNREADABLE,
+];
+
+/// `placement.reason`, reserved (owner's decision Q264): a role that needs configuration before it
+/// takes work. No role of this release needs one, and nothing sets it.
+pub const PLACEMENT_NEEDS_CONFIGURATION: &str = "needs_configuration";
+
+/// Every `placement.reason`: the health states that close a role (`from: health`), and the
+/// reserved one. Only ever added to.
+pub const PLACEMENT_REASONS: [&str; 5] = [
+    "starting",
+    "removing",
+    "error",
+    "unknown",
+    PLACEMENT_NEEDS_CONFIGURATION,
+];
+
+/// One role of a node in `status.roles`: a role it holds, or one being removed from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleStatus {
+    pub role: Role,
+    /// For `compute` only (owner's decision Q265 c).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<RolePlacement>,
+    /// Absent for `storage` and `gateway`, which do nothing yet in this release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<RoleHealth>,
+}
+
+/// A role's placement: as an administrator set it, and as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolePlacement {
+    /// The role's own entry (`eligible` without one).
+    pub set: Placement,
+    /// What decides: the stricter of the node's and the role's, then `ineligible` unless the
+    /// role is `ready`.
+    pub effective: Placement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<PlacementFrom>,
+    /// With `from: health`: the health's state ([`PLACEMENT_REASONS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A role's health.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleHealth {
+    pub state: HealthState,
+    /// A lowercase token ([`HEALTH_REASONS`], or the node's own `error` token); absent when the
+    /// state says it all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// For `removing`, when the removal entered its state; otherwise when the node's report last
+    /// changed (`status.compute_since`) or the member record entered its state. Absent: not known.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub since: Option<time::OffsetDateTime>,
+    /// `ready` `compute`: how many instances the node keeps, as it reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<u64>,
+    /// `removing` `compute`: its removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<HealthRemoval>,
+    /// `removing` `compute`: how many instances still hold the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holders: Option<u64>,
+    /// One sentence for a person; it may change in any release (scripts read the fields).
+    pub message: String,
+}
+
+/// The removal of `compute` a `removing` health stands for (`ComputeRemoval`, shown shorter).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthRemoval {
+    pub number: u64,
+    /// When an administrator asked to force it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub forced: Option<time::OffsetDateTime>,
+    /// When that force is due.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub force_at: Option<time::OffsetDateTime>,
+    /// When the force started.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub started: Option<time::OffsetDateTime>,
+}
+
+impl RoleHealth {
+    fn new(state: HealthState, reason: Option<&str>, message: String) -> Self {
+        Self {
+            state,
+            reason: reason.map(str::to_owned),
+            since: None,
+            instances: None,
+            removal: None,
+            holders: None,
+            message,
+        }
+    }
+
+    fn since(self, since: Option<time::OffsetDateTime>) -> Self {
+        Self { since, ..self }
+    }
+}
+
+impl Node {
+    /// The health of `role` on this node, from its record and the removals filled in
+    /// `status.role_removals` (empty in a stored record, which the scheduler reads: there a role
+    /// being removed is not held, see [`Node::takes_instances`]). `None`: the role has no entry
+    /// (neither held nor being removed), or it is `storage` or `gateway`, which have no health in
+    /// this release.
+    pub fn health_of(&self, role: Role) -> Option<RoleHealth> {
+        let removal = self.status.role_removals.iter().find(|r| r.role == role);
+        match role {
+            Role::Compute => self.compute_health(removal),
+            Role::Controller | Role::StandbyController => self.member_health(role, removal),
+            Role::Storage | Role::Gateway => None,
+        }
+    }
+
+    /// The table of `compute` (spec 5.3; row 2, the node offline, comes with reachability, #167
+    /// PR 7). The first row that matches.
+    fn compute_health(&self, removal: Option<&RoleRemoval>) -> Option<RoleHealth> {
+        use HealthState as H;
+        // 1. A removal that is not over: the controller's own record.
+        if let Some(r) = removal {
+            let Some(c) = &r.compute else {
+                return Some(RoleHealth::new(
+                    H::Unknown,
+                    Some(HEALTH_REMOVAL_UNREADABLE),
+                    "unknown: the record of its removal cannot be read".into(),
+                ));
+            };
+            let (reason, how) = match (c.force_started, c.force_asked) {
+                (Some(_), _) => (HEALTH_FORCED, "its force started"),
+                (None, Some(_)) => (HEALTH_FORCE_WAITS, "a force of it waits"),
+                (None, None) => (HEALTH_WAITING, "it waits for the node"),
+            };
+            let holders = u64::try_from(c.holders.len()).unwrap_or(u64::MAX);
+            return Some(RoleHealth {
+                removal: Some(HealthRemoval {
+                    number: c.number,
+                    forced: c.force_asked,
+                    force_at: c.force_at,
+                    started: c.force_started,
+                }),
+                holders: Some(holders),
+                since: Some(r.since),
+                ..RoleHealth::new(
+                    H::Removing,
+                    Some(reason),
+                    format!(
+                        "removing: removal {}, {how}; {holders} instance(s) hold the node",
+                        c.number
+                    ),
+                )
+            });
+        }
+        let held = self.spec.roles.contains(&Role::Compute);
+        let report = self.status.compute.as_ref();
+        let since = self.status.compute_since;
+        let health = match (held, report.map(|c| c.state)) {
+            // 3, 4: held, and the node runs it.
+            (true, Some(ComputeState::Active)) => match report.and_then(|c| c.error.as_deref()) {
+                Some(e) if e == super::COMPUTE_ERROR_NO_ACCELERATION => RoleHealth::new(
+                    H::Error,
+                    Some(e),
+                    "error: hardware acceleration not found".into(),
+                ),
+                Some(e) => {
+                    RoleHealth::new(H::Error, Some(e), format!("error: the node reports {e}"))
+                }
+                None => {
+                    let instances = report.and_then(|c| c.instances);
+                    let message = match instances {
+                        Some(n) => format!("ready, {n} instance(s)"),
+                        None => "ready".into(),
+                    };
+                    RoleHealth {
+                        instances,
+                        ..RoleHealth::new(H::Ready, None, message)
+                    }
+                }
+            },
+            // 5: held, and the node has said nothing of it yet, or has not taken it yet.
+            (true, None) => RoleHealth::new(
+                H::Starting,
+                Some(HEALTH_NOT_REPORTED),
+                "starting: the node has not reported its compute side yet".into(),
+            ),
+            (true, Some(ComputeState::Off | ComputeState::Held)) => RoleHealth::new(
+                H::Starting,
+                Some(HEALTH_NOT_STARTED),
+                "starting: the node has not taken the role yet".into(),
+            ),
+            // 6: not held, and the node still keeps its compute side (a report `active` too:
+            // the node has not taken the roles without it yet).
+            (false, Some(ComputeState::Held | ComputeState::Active)) => RoleHealth::new(
+                H::Removing,
+                Some(HEALTH_NODE_STILL_HOLDS),
+                "removing: the role is taken away and the node still keeps its compute side".into(),
+            ),
+            // 7: a state of a later release.
+            (_, Some(ComputeState::Unknown)) => RoleHealth::new(
+                H::Unknown,
+                Some(HEALTH_LATER_STATE),
+                "unknown: the node reports a state of a later release".into(),
+            ),
+            // 8: neither held nor kept.
+            (false, None | Some(ComputeState::Off)) => return None,
+        };
+        Some(health.since(since))
+    }
+
+    /// A member role (`controller`, `standby-controller`), from fields the API already shows:
+    /// display only, no decision reads it.
+    fn member_health(&self, role: Role, removal: Option<&RoleRemoval>) -> Option<RoleHealth> {
+        use HealthState as H;
+        if let Some(r) = removal {
+            return Some(
+                RoleHealth::new(
+                    H::Removing,
+                    None,
+                    "removing: its removal is not over".into(),
+                )
+                .since(Some(r.since)),
+            );
+        }
+        if !self.spec.roles.contains(&role) {
+            return None;
+        }
+        if self.status.member_error.is_some() {
+            return Some(RoleHealth::new(
+                H::Error,
+                Some(HEALTH_MEMBER_ERROR),
+                "error: its membership of the store cannot be told".into(),
+            ));
+        }
+        let member = self
+            .status
+            .member
+            .as_ref()
+            .filter(|m| Some(m.kind) == role.member_kind());
+        let Some(m) = member else {
+            return Some(RoleHealth::new(
+                H::Starting,
+                Some(HEALTH_NOT_STARTED),
+                "starting: it is not a member of the store yet".into(),
+            ));
+        };
+        let health = match m.state {
+            MemberState::Adding | MemberState::Learner => RoleHealth::new(
+                H::Starting,
+                None,
+                format!("starting: its member of the store is {}", m.state.name()),
+            ),
+            MemberState::Ready | MemberState::Voter => RoleHealth::new(
+                H::Ready,
+                None,
+                format!("ready: its member of the store is {}", m.state.name()),
+            ),
+            MemberState::Removing | MemberState::Removed => RoleHealth::new(
+                H::Removing,
+                None,
+                format!("removing: its member of the store is {}", m.state.name()),
+            ),
+        };
+        Some(health.since(Some(m.since)))
+    }
+
+    /// The effective placement of `role` (spec 5.1), computed at each placement and at each read,
+    /// never written: what an administrator set ([`super::NodeSpec::configured_placement`], rows
+    /// 1 and 2), then `ineligible` from the role's health unless it is `ready` (row 3, the
+    /// derived placement). Only `compute` takes a placement in this release.
+    /// A decision must call [`Self::takes_instances`]: a role but `compute` is not closed here.
+    pub fn placement_of(&self, role: Role) -> EffectivePlacement {
+        let set = self.spec.configured_placement(role);
+        // Only `compute` takes work by its health: another role's is what was set.
+        if role != Role::Compute || !set.state.is_eligible() {
+            return set;
+        }
+        derived(set, self.health_of(role).as_ref())
+    }
+
+    /// Whether the scheduler may place a new instance on this node, from its record alone: it
+    /// holds `compute`, the node's and the role's placement are `eligible`, and the node reports
+    /// `compute` `active` with no `error` (the role is `ready`). It can only close a node.
+    pub fn takes_instances(&self) -> bool {
+        self.spec.roles.contains(&Role::Compute)
+            && self.placement_of(Role::Compute).state.is_eligible()
+    }
+}
+
+/// Row 3 of the effective placement: what an administrator set (`set`), closed from the role's
+/// `health` unless it is `ready`.
+fn derived(set: EffectivePlacement, health: Option<&RoleHealth>) -> EffectivePlacement {
+    if !set.state.is_eligible() || health.is_some_and(|h| h.state == HealthState::Ready) {
+        return set;
+    }
+    EffectivePlacement {
+        state: Placement::Ineligible,
+        from: Some(PlacementFrom::Health),
+    }
+}
+
+/// `status.roles` of `node`: each role it holds, and each one being removed (from
+/// `status.role_removals`, filled first) or that the node still keeps, in [`Role::ALL`]'s order.
+/// `compute` with its placement and its health, a member role with its health, `storage` and
+/// `gateway` by their name alone.
+pub fn roles_view(node: &Node) -> Vec<RoleStatus> {
+    Role::ALL
+        .into_iter()
+        .filter_map(|role| {
+            let health = node.health_of(role);
+            let listed = node.spec.roles.contains(&role) || health.is_some();
+            listed.then(|| RoleStatus {
+                role,
+                placement: (role == Role::Compute).then(|| {
+                    // The health above, not computed a second time.
+                    let effective = derived(node.spec.configured_placement(role), health.as_ref());
+                    let reason = match effective.from {
+                        Some(PlacementFrom::Health) => Some(
+                            health
+                                .as_ref()
+                                .map_or(HealthState::Unknown, |h| h.state)
+                                .name()
+                                .to_owned(),
+                        ),
+                        _ => None,
+                    };
+                    RolePlacement {
+                        set: node.spec.own_placement(role),
+                        effective: effective.state,
+                        from: effective.from,
+                        reason,
+                    }
+                }),
+                health,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

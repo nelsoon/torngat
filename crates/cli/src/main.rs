@@ -643,6 +643,26 @@ fn removal_notes(answer: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// What `set-roles`, `eligible` and `ineligible` tell of the node's roles after the change (#167 PR
+/// 6): each one's placement and health, on standard error ([`output::role_lines`]).
+fn role_notes(answer: &[u8]) {
+    for line in role_note_lines(answer) {
+        eprintln!("{line}");
+    }
+}
+
+/// The lines of [`role_notes`]: none for an answer that is not JSON.
+fn role_note_lines(answer: &[u8]) -> Vec<String> {
+    let Ok(v) = serde_json::from_slice::<Value>(answer) else {
+        return Vec::new();
+    };
+    let node = output::sanitize(output::field(&v, "/metadata/name").as_bytes());
+    output::role_lines(&v)
+        .into_iter()
+        .map(|line| format!("node {node}: {line}"))
+        .collect()
+}
+
 /// What `set-roles` tells when the node's member address was not given: the one recorded for a
 /// member still `adding` (by default the address the node's connection to the controller comes
 /// from, as the controller sees it), so that an address seen through address translation or a
@@ -1851,6 +1871,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
             for note in removal_notes(&out) {
                 eprintln!("{note}");
             }
+            role_notes(&out);
             Ok(())
         }
         Command::Node(NodeCmd::Register {
@@ -1886,11 +1907,17 @@ async fn run(cli: &Cli) -> Result<(), String> {
         }
         Command::Node(NodeCmd::Ineligible { name, role }) => {
             let path = NODE.item_path(None, name)?;
-            patch_spec(c, &path, |spec| set_placement(spec, *role, false)).await
+            role_notes(
+                &patch_spec_answer(c, &path, |spec| set_placement(spec, *role, false)).await?,
+            );
+            Ok(())
         }
         Command::Node(NodeCmd::Eligible { name, role }) => {
             let path = NODE.item_path(None, name)?;
-            patch_spec(c, &path, |spec| set_placement(spec, *role, true)).await
+            role_notes(
+                &patch_spec_answer(c, &path, |spec| set_placement(spec, *role, true)).await?,
+            );
+            Ok(())
         }
         Command::Level(cmd) => level(c, cmd).await,
         Command::Streams(cmd) => streams(c, cmd).await,
@@ -2693,6 +2720,32 @@ mod tests {
 
     fn n(s: &str) -> Name {
         Name::new(s).unwrap()
+    }
+
+    /// #167 PR 6: after `set-roles`, `eligible` and `ineligible`, one line per role of the answer,
+    /// with the node's name; nothing for an answer that is not JSON or shows no role.
+    #[test]
+    fn role_notes_name_the_node_and_each_role() {
+        let answer = serde_json::json!({
+            "metadata": {"name": "n1"},
+            "status": {"roles": [
+                {"role": "compute",
+                 "placement": {"set": "eligible", "effective": "ineligible", "from": "health",
+                               "reason": "starting"},
+                 "health": {"state": "starting", "message": "starting: not reported yet"}},
+                {"role": "controller", "health": {"state": "ready", "message": "ready: voter"}},
+            ]},
+        });
+        assert_eq!(
+            role_note_lines(answer.to_string().as_bytes()),
+            [
+                "node n1: compute: ineligible (starting); starting: not reported yet",
+                "node n1: controller: ready: voter",
+            ]
+        );
+        let none = serde_json::json!({"metadata": {"name": "n1"}, "status": {}});
+        assert!(role_note_lines(none.to_string().as_bytes()).is_empty());
+        assert!(role_note_lines(b"not json").is_empty());
     }
 
     fn create_args(extra: &[&str]) -> InstanceCreate {

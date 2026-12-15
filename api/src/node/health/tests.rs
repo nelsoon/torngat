@@ -1,0 +1,448 @@
+#![allow(clippy::unwrap_used)]
+use serde_json::{Value, json};
+
+use super::*;
+use crate::node::{ComputeRemoval, MemberKind, MemberStatus, RemovalHolder, RemovalState};
+
+fn at(s: i64) -> time::OffsetDateTime {
+    time::OffsetDateTime::from_unix_timestamp(s).unwrap()
+}
+
+/// Node `n1` with `roles` and the compute report `compute` (`null`: none), its report stamped at
+/// 100.
+fn node(roles: &[&str], compute: Value) -> Node {
+    serde_json::from_value(json!({
+        "metadata": {"name": "n1", "scope": {"kind": "platform"}},
+        "spec": {"roles": roles},
+        "status": {"phase": "active", "compute": compute,
+                   "compute_since": "1970-01-01T00:01:40Z"},
+    }))
+    .unwrap()
+}
+
+/// The removal of `compute` of `n1` as the API shows it: number 2, its force `(asked, started)`,
+/// one holder.
+fn removal(force: Option<(i64, Option<i64>)>) -> RoleRemoval {
+    RoleRemoval {
+        node: None,
+        role: Role::Compute,
+        state: RemovalState::Requested,
+        since: at(50),
+        limit: None,
+        member: None,
+        node_reports: None,
+        may_hold: Vec::new(),
+        error: None,
+        how: None,
+        by: None,
+        ended: None,
+        compute: Some(ComputeRemoval {
+            number: 2,
+            force_asked: force.map(|(a, _)| at(a)),
+            force_at: force.map(|(a, _)| at(a + 60)),
+            force_started: force.and_then(|(_, s)| s.map(at)),
+            holders: vec![RemovalHolder {
+                instance: "acme/web/vm".into(),
+                disks: false,
+            }],
+        }),
+    }
+}
+
+fn member(state: MemberState) -> MemberStatus {
+    MemberStatus {
+        id: 1,
+        kind: MemberKind::Controller,
+        state,
+        address: None,
+        since: at(7),
+    }
+}
+
+/// (state, reason) of `compute`'s health, `None` for no entry.
+fn health(n: &Node) -> Option<(HealthState, Option<String>)> {
+    n.health_of(Role::Compute).map(|h| (h.state, h.reason))
+}
+
+fn some(state: HealthState, reason: &str) -> Option<(HealthState, Option<String>)> {
+    Some((state, Some(reason.to_owned())))
+}
+
+/// The table of spec 5.3 for `compute`, row by row (row 2, the node offline, comes with
+/// reachability, #167 PR 7).
+#[test]
+fn the_roles_view_maps_every_compute_report() {
+    use HealthState::*;
+    let active = json!({"state": "active", "instances": 12});
+    // 1. A removal that is not over, also while the node holds the role (case 62): `removing`, the
+    // reason from its force.
+    for (force, reason) in [
+        (None, HEALTH_WAITING),
+        (Some((10, None)), HEALTH_FORCE_WAITS),
+        (Some((10, Some(80))), HEALTH_FORCED),
+    ] {
+        for roles in [&[][..], &["compute"][..]] {
+            let mut n = node(roles, active.clone());
+            n.status.role_removals = vec![removal(force)];
+            assert_eq!(health(&n), some(Removing, reason), "{force:?} {roles:?}");
+            let h = n.health_of(Role::Compute).unwrap();
+            assert_eq!((h.since, h.holders), (Some(at(50)), Some(1)));
+            let r = h.removal.unwrap();
+            assert_eq!(r.number, 2);
+            assert_eq!(r.forced, force.map(|(a, _)| at(a)));
+            assert_eq!(r.force_at, force.map(|(a, _)| at(a + 60)));
+            assert_eq!(r.started, force.and_then(|(_, s)| s.map(at)));
+        }
+    }
+    // 3. Held, `active` with an error: the token, a later release's too (case 36).
+    let n = node(
+        &["compute"],
+        json!({"state": "active", "error": "no_acceleration"}),
+    );
+    assert_eq!(health(&n), some(Error, HEALTH_NO_ACCELERATION));
+    let h = n.health_of(Role::Compute).unwrap();
+    assert_eq!(h.message, "error: hardware acceleration not found");
+    assert_eq!(h.since, Some(at(100)));
+    let n = node(
+        &["compute"],
+        json!({"state": "active", "error": "no_iommu2"}),
+    );
+    assert_eq!(health(&n), some(Error, "no_iommu2"));
+    // 4. Held, `active`: `ready`, with its instances.
+    let n = node(&["compute"], active.clone());
+    assert_eq!(health(&n), Some((Ready, None)));
+    let h = n.health_of(Role::Compute).unwrap();
+    assert_eq!((h.instances, h.since), (Some(12), Some(at(100))));
+    // 5. Held, and nothing reported, or the role not taken yet.
+    let n = node(&["compute"], Value::Null);
+    assert_eq!(health(&n), some(Starting, HEALTH_NOT_REPORTED));
+    for state in ["off", "held"] {
+        let n = node(&["compute"], json!({"state": state, "instances": 0}));
+        assert_eq!(health(&n), some(Starting, HEALTH_NOT_STARTED), "{state}");
+    }
+    // 6. Not held, and the node still keeps its compute side (`active` too: it has not taken the
+    // roles without it yet).
+    for report in [json!({"state": "held"}), active.clone()] {
+        let n = node(&[], report.clone());
+        assert_eq!(
+            health(&n),
+            some(Removing, HEALTH_NODE_STILL_HOLDS),
+            "{report}"
+        );
+    }
+    // 7. A state of a later release, held or not.
+    for roles in [&[][..], &["compute"][..]] {
+        let n = node(roles, json!({"state": "draining"}));
+        assert_eq!(health(&n), some(Unknown, HEALTH_LATER_STATE), "{roles:?}");
+    }
+    // 8. Neither held nor kept: no entry.
+    for report in [Value::Null, json!({"state": "off", "instances": 0})] {
+        let n = node(&[], report);
+        assert_eq!(health(&n), None);
+        assert!(roles_view(&n).is_empty());
+    }
+}
+
+/// Case 63 (spec 12.4): a removal of `compute` whose record cannot be read shows `unknown`,
+/// `removal_unreadable`, with no removal object; the role is closed.
+#[test]
+fn a_removal_that_cannot_be_read_shows_unknown() {
+    for roles in [&[][..], &["compute"][..]] {
+        let mut n = node(roles, json!({"state": "active"}));
+        n.status.role_removals = vec![RoleRemoval {
+            compute: None,
+            error: Some("cannot be read".into()),
+            ..removal(None)
+        }];
+        let h = n.health_of(Role::Compute).unwrap();
+        assert_eq!(h.state, HealthState::Unknown);
+        assert_eq!(h.reason.as_deref(), Some(HEALTH_REMOVAL_UNREADABLE));
+        assert_eq!((h.removal, h.holders), (None, None));
+        let p = roles_view(&n)[0].placement.clone().unwrap();
+        assert_eq!(p.effective, Placement::Ineligible);
+        assert_eq!(p.reason.as_deref(), Some("unknown"));
+    }
+}
+
+/// Spec 5.3, the member roles (display only), `storage` and `gateway` by their name alone, the
+/// view's order, and a placement for `compute` only (Q265 c).
+#[test]
+fn the_roles_view_lists_each_role_held_or_being_removed() {
+    use HealthState::*;
+    let mut n = node(
+        &["controller", "compute", "storage", "gateway"],
+        json!({"state": "active"}),
+    );
+    n.status.member = Some(member(MemberState::Voter));
+    n.status.role_removals = vec![RoleRemoval {
+        role: Role::StandbyController,
+        compute: None,
+        member: Some(2),
+        ..removal(None)
+    }];
+    let view = roles_view(&n);
+    let roles: Vec<Role> = view.iter().map(|r| r.role).collect();
+    assert_eq!(roles, Role::ALL);
+    let state = |i: usize| view[i].health.as_ref().map(|h| h.state);
+    assert_eq!(
+        [state(0), state(1), state(2), state(3), state(4)],
+        [Some(Ready), Some(Ready), None, None, Some(Removing)]
+    );
+    assert_eq!(view[0].health.as_ref().unwrap().since, Some(at(7)));
+    for (i, r) in view.iter().enumerate() {
+        assert_eq!(r.placement.is_some(), i == 1, "{r:?}");
+    }
+    // A member being added, none yet, and a membership that cannot be told.
+    for (m, want) in [
+        (Some(MemberState::Adding), (Starting, None)),
+        (Some(MemberState::Learner), (Starting, None)),
+        (Some(MemberState::Ready), (Ready, None)),
+        (None, (Starting, Some(HEALTH_NOT_STARTED))),
+    ] {
+        n.status.member = m.map(member);
+        let h = n.health_of(Role::Controller).unwrap();
+        assert_eq!((h.state, h.reason.as_deref()), want, "{m:?}");
+    }
+    n.status.member_error = Some("a member record cannot be read".into());
+    let h = n.health_of(Role::Controller).unwrap();
+    assert_eq!(
+        (h.state, h.reason.as_deref()),
+        (Error, Some(HEALTH_MEMBER_ERROR))
+    );
+}
+
+/// The derived placement (owner, 2026-12-13): a role takes new work only when `ready`; any other
+/// health makes it `ineligible` from `health`, the health's state its reason. A setting of an
+/// administrator is named first (spec 12.2, reading 4): the node's, then the role's.
+#[test]
+fn a_role_takes_work_only_when_ready() {
+    use HealthState::*;
+    let cases = [
+        (json!({"state": "active"}), Ready),
+        (Value::Null, Starting),
+        (json!({"state": "off"}), Starting),
+        (json!({"state": "held"}), Starting),
+        (
+            json!({"state": "active", "error": "no_acceleration"}),
+            Error,
+        ),
+        (json!({"state": "draining"}), Unknown),
+    ];
+    for (report, state) in cases {
+        let n = node(&["compute"], report.clone());
+        let view = roles_view(&n);
+        assert_eq!(view[0].health.as_ref().unwrap().state, state, "{report}");
+        let p = view[0].placement.clone().unwrap();
+        if state == Ready {
+            assert_eq!(n.placement_of(Role::Compute), EffectivePlacement::default());
+            assert_eq!(
+                (p.effective, p.from, p.reason),
+                (Placement::Eligible, None, None)
+            );
+        } else {
+            let closed = EffectivePlacement {
+                state: Placement::Ineligible,
+                from: Some(PlacementFrom::Health),
+            };
+            assert_eq!(n.placement_of(Role::Compute), closed, "{report}");
+            assert_eq!(p.reason.as_deref(), Some(state.name()), "{report}");
+            assert!(PLACEMENT_REASONS.contains(&state.name()));
+        }
+        assert_eq!(n.takes_instances(), state == Ready, "{report}");
+        let mut set = n.clone();
+        set.spec.role_placement = [(Role::Compute, Placement::Ineligible)].into();
+        assert_eq!(
+            set.placement_of(Role::Compute).from,
+            Some(PlacementFrom::Role)
+        );
+        set.spec.placement = Placement::Ineligible;
+        assert_eq!(
+            set.placement_of(Role::Compute).from,
+            Some(PlacementFrom::Node)
+        );
+        assert!(!set.takes_instances());
+        let p = roles_view(&set)[0].placement.clone().unwrap();
+        assert_eq!((p.set, p.reason), (Placement::Ineligible, None));
+        // Another role takes no work by its health: its placement is what was set.
+        for role in [Role::Storage, Role::Gateway, Role::Controller] {
+            assert_eq!(n.placement_of(role), n.spec.configured_placement(role));
+            assert_eq!(set.placement_of(role), set.spec.configured_placement(role));
+        }
+    }
+    // A role being removed is not held, and `removing` closes it in the view.
+    let mut n = node(&[], json!({"state": "held"}));
+    n.status.role_removals = vec![removal(None)];
+    let p = roles_view(&n)[0].placement.clone().unwrap();
+    assert_eq!(
+        (p.effective, p.reason.as_deref()),
+        (Placement::Ineligible, Some("removing"))
+    );
+    assert!(!n.takes_instances());
+}
+
+/// The scheduler reads the stored node record (no `role_removals`: never stored); the view, the
+/// record with the removals filled. They agree for every row of an online node: each role set,
+/// compute report, placement set on the node or on the role, and removal (open, or whose record
+/// cannot be read). Case 62 (a held role with an open removal) is outside: no path of this
+/// release writes it, so a removal is listed only while the role is not held (RR-6's writes).
+#[test]
+fn the_view_and_the_scheduler_agree() {
+    let reports = [
+        Value::Null,
+        json!({"state": "active", "instances": 2}),
+        json!({"state": "active", "error": "no_acceleration"}),
+        json!({"state": "active", "error": "a_later_one"}),
+        json!({"state": "off", "instances": 0}),
+        json!({"state": "held", "instances": 1}),
+        json!({"state": "draining"}),
+    ];
+    let placements = [
+        (None, None),
+        (Some(Placement::Ineligible), None),
+        (None, Some(Placement::Ineligible)),
+    ];
+    let unreadable = RoleRemoval {
+        compute: None,
+        ..removal(None)
+    };
+    let mut rows = 0;
+    for roles in [&[][..], &["compute"][..]] {
+        let removals = if roles.is_empty() {
+            vec![None, Some(removal(None)), Some(unreadable.clone())]
+        } else {
+            vec![None]
+        };
+        for report in &reports {
+            for (on_node, on_role) in placements {
+                for removing in &removals {
+                    let mut stored = node(roles, report.clone());
+                    if let Some(p) = on_node {
+                        stored.spec.placement = p;
+                    }
+                    if let Some(p) = on_role {
+                        stored.spec.role_placement.insert(Role::Compute, p);
+                    }
+                    let mut shown = stored.clone();
+                    shown.status.role_removals = removing.iter().cloned().collect();
+                    let effective = roles_view(&shown)
+                        .into_iter()
+                        .find(|r| r.role == Role::Compute)
+                        .and_then(|r| r.placement)
+                        .map(|p| p.effective);
+                    assert_eq!(
+                        stored.takes_instances(),
+                        effective == Some(Placement::Eligible),
+                        "{roles:?} {report} {on_node:?} {on_role:?} {removing:?}"
+                    );
+                    rows += 1;
+                }
+            }
+        }
+    }
+    // Held: 7 reports x 3 placements; not held: the same x 3 (no removal, open, unreadable).
+    assert_eq!(rows, 7 * 3 + 7 * 3 * 3);
+}
+
+/// Spec 5.2: the codes scripts read are pinned, and only ever added to; the message may change in
+/// any release.
+#[test]
+fn the_reason_codes_are_these() {
+    assert_eq!(
+        HEALTH_REASONS,
+        [
+            "waiting",
+            "force_waits",
+            "forced",
+            "node_still_holds",
+            "node_offline",
+            "no_acceleration",
+            "not_reported",
+            "not_started",
+            "later_state",
+            "member_error",
+            "removal_unreadable",
+        ]
+    );
+    assert_eq!(
+        PLACEMENT_REASONS,
+        [
+            "starting",
+            "removing",
+            "error",
+            "unknown",
+            "needs_configuration"
+        ]
+    );
+    for (from, word) in [
+        (PlacementFrom::Node, "node"),
+        (PlacementFrom::Role, "role"),
+        (PlacementFrom::Health, "health"),
+    ] {
+        assert_eq!(serde_json::to_value(from).unwrap(), json!(word));
+    }
+    // A word a later release adds reads as `unknown`.
+    let later: PlacementFrom = serde_json::from_value(json!("schedule")).unwrap();
+    assert_eq!(later, PlacementFrom::Unknown);
+    use HealthState::*;
+    for (state, word) in [
+        (Starting, "starting"),
+        (Ready, "ready"),
+        (Error, "error"),
+        (Removing, "removing"),
+        (Off, "off"),
+        (Unknown, "unknown"),
+    ] {
+        assert_eq!(serde_json::to_value(state).unwrap(), json!(word));
+        assert_eq!(state.name(), word);
+    }
+    // A state a later release adds reads as `unknown`.
+    let later: HealthState = serde_json::from_value(json!("sleeping")).unwrap();
+    assert_eq!(later, Unknown);
+}
+
+/// The view on the wire: a known answer, only ever added to.
+#[test]
+fn the_roles_view_known_answer() {
+    let n = node(
+        &["compute"],
+        json!({"state": "active", "error": "no_acceleration"}),
+    );
+    let text = r#"[{"role":"compute","placement":{"set":"eligible","effective":"ineligible","from":"health","reason":"error"},"health":{"state":"error","reason":"no_acceleration","since":"1970-01-01T00:01:40Z","message":"error: hardware acceleration not found"}}]"#;
+    assert_eq!(serde_json::to_string(&roles_view(&n)).unwrap(), text);
+    let back: Vec<RoleStatus> = serde_json::from_str(text).unwrap();
+    assert_eq!(back, roles_view(&n));
+}
+
+/// Q264: `needs_configuration` is reserved and set by nothing. No source of the workspace names it
+/// but its definition and the list in `api/src/node/health.rs`, and this test (a source check,
+/// so a signal, not a proof: a word built from parts would pass it).
+#[test]
+fn needs_configuration_is_reserved_and_never_set() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut todo = vec![root.join("api/src"), root.join("crates")];
+    let mut seen = 0;
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.push(p);
+                continue;
+            }
+            if p.extension().is_none_or(|x| x != "rs") || p.ends_with("node/health/tests.rs") {
+                continue;
+            }
+            seen += 1;
+            let text = std::fs::read_to_string(&p).unwrap();
+            let (name, word) = (
+                text.matches("NEEDS_CONFIGURATION").count(),
+                text.matches("needs_configuration").count(),
+            );
+            if p.ends_with("api/src/node/health.rs") {
+                assert_eq!((name, word), (2, 1), "its definition and the list");
+            } else {
+                assert_eq!((name, word), (0, 0), "{} names it", p.display());
+            }
+        }
+    }
+    assert!(seen > 100, "{seen}");
+}

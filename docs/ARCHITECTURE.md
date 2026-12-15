@@ -170,12 +170,30 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   update never reopens a node); `maintenance` is in the format and refused. An entry exists only for a role the node
   holds: refused otherwise, and dropped by the API server in the write that takes the role away (RR-6's one
   transaction, the one that opens its removal), so a role given back starts `eligible`. The effective placement of a
-  role is the stricter of the node's and the role's (`NodeSpec::placement_of` in `api/src/node.rs`, computed at each
-  read and never written; #167 PR 6 adds the role's health). The scheduler places a new instance only on a node whose
-  effective `compute` is `eligible` (`NodeSpec::takes_instances`), and a new image import only goes to a pool whose
-  node's own placement is `eligible` (`images_once`). Nothing else reads it: it stops and moves nothing, starts and
-  ends no removal, and the node is not told. A node's deletion closes the node with its phase and puts the earlier
-  placement back if the deletion is refused or fails.
+  role is the stricter of the node's and the role's (`NodeSpec::configured_placement` in `api/src/node.rs`), then
+  `ineligible` unless the role's health is `ready` (the derived placement, `Node::placement_of`); it is computed at
+  each placement and at each read and never written. The scheduler places a new instance only on a node whose
+  effective `compute` is `eligible` (`Node::takes_instances`, from the node record alone), and a new image import
+  only goes to a pool whose node's own placement is `eligible` (`images_once`; the role's health does not close
+  imports). Nothing else reads it: it stops and moves nothing, starts and ends no removal, and the node is not told. A
+  node's deletion closes the node with its phase and puts the earlier placement back if the deletion is refused or
+  fails.
+- **Node states: health per role** (#167 PR 6; owner's decisions Q255 b, Q266 a and the derived placement).
+  `status.roles` lists each role a node holds or that is being removed from it, with `compute`'s placement (`set`,
+  `effective`, `from`: `node`, `role` or `health`, and with `health` its `reason`) and each role's health: `state`
+  (`starting`, `ready`, `error`, `removing`, `unknown`; `off` only for PR 7's last report), a pinned lowercase
+  `reason`, `since`, counts and a `message` for people. It is a view: the API builds it at each read
+  (`roles_view` in `api/src/node/health.rs`, called by `with_server_status`) from the node record and
+  `status.role_removals`, never stores it and never takes it from input. `compute` is `removing` while its removal is
+  not over (the controller's record, so whatever the node reports), else from the node's compute report: `active` is
+  `ready` (with `instances`), `active` with an `error` token is `error` (the agent sets `no_acceleration` while its
+  kept roles hold `compute` and `/dev/kvm` is absent, the test of the trait `kvm`), absent, `off` or `held` while held
+  is `starting`, kept while not held is `removing` (`node_still_holds`), a later release's state is `unknown`. Only
+  `ready` takes work: the scheduler reads the same function on the stored record, which holds no removal list (a role
+  being removed is not held). The member roles show `removing`, their member record's state or `error` (display
+  only); `storage` and `gateway` are listed by name. `since` is the removal's time, or `status.compute_since`, which
+  `Register` stamps when the report's state or error changes. `NodePhase` has `provisioning`, `joining`, `active` and
+  `decommissioned`; only `active` is in service (`identity::in_service`).
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
   `World::roles_of`), takes them only from a complete comparison and keeps them whole
   (`<data>/roles.json`, `crates/agent/src/roles.rs`). Its guest paths (the QEMU runtime, the
