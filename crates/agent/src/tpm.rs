@@ -569,8 +569,8 @@ impl TpmKey {
     }
 
     /// Makes a new attestation key as [`TpmKey::attest`] does (kept loaded in this key's TPM
-    /// context, replacing any other), without the endorsement key: for a TPM without an
-    /// endorsement certificate, whose key `torngatd init` and `restore` take on the operator's
+    /// context, replacing any other), without the endorsement key: for a TPM from which no
+    /// endorsement certificate could be read, whose key `torngatd init` and `restore` take on the operator's
     /// word. Its marshalled `TPMT_PUBLIC` and its blob, to keep beside the node key's.
     pub fn make_ak(&self) -> Result<(Vec<u8>, Vec<u8>), TpmError> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);

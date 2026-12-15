@@ -184,10 +184,11 @@ pub(crate) enum AkProof {
     /// cluster, and the TPM activated the challenge for the attestation key.
     Vendor,
     /// The join's proof, the endorsement certificate taken on the operator's word (no vendor root
-    /// of the cluster signs it): the attestation key lives in the TPM of that endorsement key.
+    /// of the cluster signs it, or it is not valid now): the attestation key lives in the TPM of
+    /// that endorsement key.
     ThisTpm,
-    /// The TPM has no endorsement certificate: the attestation key is taken on the operator's
-    /// word, as the node key is.
+    /// No endorsement certificate could be read from the TPM: the attestation key is taken on the
+    /// operator's word, as the node key is.
     OperatorWord,
 }
 

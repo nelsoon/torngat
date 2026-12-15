@@ -5,13 +5,15 @@
 //! node proves its boot with it later (`torngat_controller::boot::prove_boot`, step 8 of the
 //! giving of the keys a leader needs when it is given the role `controller` back).
 //!
-//! - The TPM has an endorsement certificate: the join's own code (`torngat_attest`). The
-//!   certificate is checked against the cluster's vendor roots (`--tpm-ca`, or the backup's); when
-//!   none signs it, it is taken on the operator's word, as a join token pinned to it would be,
+//! - An endorsement certificate can be read from the TPM: the join's own code
+//!   (`torngat_attest`). The certificate is checked against the cluster's vendor roots
+//!   (`--tpm-ca`, or the backup's); when none signs it, or it is not valid now, it is taken on the
+//!   operator's word, as a join token pinned to it would be,
 //!   since the operator runs this command on this machine. Then the challenge of a join, which
 //!   only the TPM of that endorsement key, holding that attestation key, can activate, and the
 //!   attestation key's certification of the node key over its nonce. A failure refuses the command.
-//! - The TPM has none: the key is taken on the operator's word, as the node key and the boot
+//! - None could be read from the TPM (whether it has none or the read failed): the key is taken
+//!   on the operator's word, as the node key and the boot
 //!   lists are (owner's decision Q328 a), after the checks of its shape the join makes
 //!   ([`torngat_attest::check_keys`]).
 //!
@@ -69,6 +71,9 @@ pub(crate) fn take(talk: &mut dyn Talk, key: &KeyMade, anchors: &[Vec<u8>]) -> R
     }
     let (ek, proof) = match torngat_attest::verify_endorsement(cert, anchors, None) {
         Ok(ek) => (ek, AkProof::Vendor),
+        // No vendor root signs it, or it is not valid now: the operator's word for it. This call
+        // pins the certificate to its own hash, which the call above parsed and found an RSA 2048
+        // key in, so it cannot fail here; it only gives the endorsement key `begin` takes.
         Err(AttestError::UntrustedEndorsement) => (
             torngat_attest::verify_endorsement(cert, &[], Some(&pin)).map_err(refused)?,
             AkProof::ThisTpm,

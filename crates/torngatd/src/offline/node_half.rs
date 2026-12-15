@@ -518,10 +518,11 @@ fn ak_line(proof: Option<AkProof>) -> Option<&'static str> {
         }
         AkProof::ThisTpm => {
             "proven in the TPM of this machine's endorsement key, taken on your word (no vendor \
-             root of the cluster signs its certificate)"
+             root of the cluster signs its certificate, or it is not valid now)"
         }
         AkProof::OperatorWord => {
-            "taken on your word (this TPM has no endorsement certificate to prove it with)"
+            "taken on your word (no endorsement certificate could be read from this TPM to prove \
+             it with)"
         }
     })
 }

@@ -631,9 +631,9 @@ of the model from day one.
 - Boot proof (`crates/attest/src/boot.rs`, `crates/controller/src/boot.rs`): the attestation key a
   node's join proves to live in its TPM is kept by the node (beside its node key) and recorded in
   its identity; the first node's is made and recorded by `init` (or a restore onto a new machine),
-  proven by the join's code where its TPM has an endorsement certificate
-  (`crates/torngatd/src/own_ak.rs`). With it the node quotes PCR 7 and PCR 11 (SHA-256 bank) over the controller's
-  nonce and sends its boot event log; the controller checks the quote, replays the log to the
+  proven by the join's code where an endorsement certificate can be read from its TPM
+  (`crates/torngatd/src/own_ak.rs`). With it the node quotes PCR 7 and PCR 11 (SHA-256 bank)
+  over the controller's nonce and sends its boot event log; the controller checks the quote, replays the log to the
   quoted PCR 7 (`crates/boottrust`), and judges what PCR 7's events show (Secure Boot on; PK, KEK
   and db holding only accepted certificates; every boot component verified by a certificate
   accepted for boot) against the cluster's setting (`platform/settings/boot`). It is done at join
