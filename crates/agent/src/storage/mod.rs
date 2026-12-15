@@ -50,6 +50,7 @@ pub use formats::Formats;
 pub use lvm::LvmDriver;
 pub use zfs::ZfsDriver;
 
+use crate::budget::HeldBack;
 use crate::runtime::Disk;
 use crate::{AgentError, sanitize};
 
@@ -384,13 +385,15 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
 
     /// Brings the node's storage in line with `a`, and tells whether the open volumes or their
     /// sizes changed. Errors end the session; failures of one pool or volume are reported and the
-    /// others go on.
+    /// others go on. Reports are sent only as `holdback` allows ([`crate::budget`]); what the
+    /// controller refuses for its write budget is sent again, at its latest state, by a later pass.
     pub async fn reconcile(
         &mut self,
         client: &mut ControlClient<Channel>,
         a: &Assigned,
         filled: &BTreeSet<Uuid>,
         fill_error: impl Fn(Uuid) -> Option<String>,
+        holdback: &mut HeldBack,
     ) -> Result<bool, AgentError> {
         let mut mine = BTreeMap::new();
         self.scrubs
@@ -400,9 +403,15 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             if !r.released {
                 mine.insert(p.metadata.uid, (self.pool(p), p.spec.driver));
             }
-            report(&mut self.pools_reported, p.metadata.uid, r, |r| {
-                client.report_pool(r)
-            })
+            let gives_back = r.released;
+            report(
+                &mut self.pools_reported,
+                p.metadata.uid,
+                r,
+                gives_back,
+                holdback,
+                |r| client.report_pool(r),
+            )
             .await?;
         }
 
@@ -491,9 +500,15 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             if r.format_started && !v.status.format_started {
                 self.volumes_reported.remove(&v.metadata.uid);
             }
-            report(&mut self.volumes_reported, v.metadata.uid, r, |r| {
-                client.report_volume(r)
-            })
+            let gives_back = volume_gives_back(v, &r);
+            report(
+                &mut self.volumes_reported,
+                v.metadata.uid,
+                r,
+                gives_back,
+                holdback,
+                |r| client.report_volume(r),
+            )
             .await?;
         }
         let changed = self.open != in_use;
@@ -954,19 +969,29 @@ fn on_pool(v: &Volume, pool: Uuid) -> bool {
     v.status.pool.as_ref().is_some_and(|r| r.uid == pool)
 }
 
-/// Sends `r` unless it was the last one sent for `uid`. A report that the controller refused
-/// concerns that object only: the others go on.
+/// Whether `r` gives back the volume `v` as the controller holds it: its blocks gone, or closed
+/// while the controller has it open.
+fn volume_gives_back(v: &Volume, r: &VolumeReport) -> bool {
+    r.deleted || (v.status.open && !r.open)
+}
+
+/// Sends `r` unless it was the last one sent for `uid`, or `holdback` holds it back (it does not
+/// hold back one that `gives_back`). A report that the controller refused concerns that object
+/// only: the others go on. One refused for the write budget is not marked as sent.
 async fn report<R: PartialEq + Clone, F>(
     sent: &mut HashMap<Uuid, R>,
     uid: Uuid,
     r: R,
+    gives_back: bool,
+    holdback: &mut HeldBack,
     send: impl FnOnce(R) -> F,
 ) -> Result<(), AgentError>
 where
     F: std::future::Future<Output = Result<tonic::Response<ReportResponse>, tonic::Status>>,
 {
     use tonic::Code;
-    if sent.get(&uid) == Some(&r) {
+    let now = tokio::time::Instant::now;
+    if sent.get(&uid) == Some(&r) || !holdback.allows(gives_back, now()) {
         return Ok(());
     }
     match send(r.clone()).await {
@@ -974,6 +999,7 @@ where
             sent.insert(uid, r);
             Ok(())
         }
+        Err(s) if holdback.refused(&s, now(), crate::backoff::spread_seed()) => Ok(()),
         Err(s)
             if matches!(
                 s.code(),
@@ -1207,5 +1233,81 @@ mod tests {
         assert_eq!(r.state(), State::Degraded);
         assert_eq!((r.scan.unwrap().percent, r.last_scrub_end), (100, 0));
         assert_eq!(r.message, "a b");
+    }
+
+    /// What [`report`] does with a send that answers `answer`: its result, whether `send` was
+    /// called, and whether the report is now marked as sent.
+    async fn sent_with(
+        holdback: &mut HeldBack,
+        gives_back: bool,
+        answer: Result<(), tonic::Status>,
+    ) -> (bool, bool, bool) {
+        let mut sent = HashMap::new();
+        let uid = Uuid::now_v7();
+        let called = std::cell::Cell::new(false);
+        let r = report(&mut sent, uid, 1u8, gives_back, holdback, |_| {
+            called.set(true);
+            std::future::ready(answer.map(|()| tonic::Response::new(ReportResponse {})))
+        })
+        .await;
+        (r.is_ok(), called.get(), sent.contains_key(&uid))
+    }
+
+    fn exhausted(ms: &str) -> tonic::Status {
+        let mut s = tonic::Status::resource_exhausted("too many writes");
+        let v = ms.parse().unwrap();
+        s.metadata_mut()
+            .insert(torngat_proto::leader::RETRY_AFTER, v);
+        s
+    }
+
+    /// A pool or volume report refused for the write budget (or cut by the controller's timeout)
+    /// does not end the session and is not marked as sent; until the hint is over, no charged
+    /// report is sent, and one that gives back is.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_storage_report_keeps_the_session_and_holds_back_the_charged_ones() {
+        let mut h = HeldBack::default();
+        assert_eq!(
+            sent_with(&mut h, false, Err(exhausted("5000"))).await,
+            (true, true, false)
+        );
+        assert_eq!(sent_with(&mut h, false, Ok(())).await, (true, false, false));
+        assert_eq!(sent_with(&mut h, true, Ok(())).await, (true, true, true));
+        tokio::time::advance(std::time::Duration::from_millis(6250)).await;
+        assert_eq!(sent_with(&mut h, false, Ok(())).await, (true, true, true));
+        let mut h = HeldBack::default();
+        assert_eq!(
+            sent_with(&mut h, false, Err(tonic::Status::cancelled("cut"))).await,
+            (true, true, false)
+        );
+        assert!(h.until().is_some());
+        // Any other error still ends the session, as before.
+        let mut h = HeldBack::default();
+        let r = sent_with(&mut h, false, Err(tonic::Status::unavailable("x"))).await;
+        assert_eq!(r, (false, true, false));
+        assert!(h.until().is_none());
+    }
+
+    /// A volume report gives back once its blocks are gone, or once it is closed while the
+    /// controller has it open; a pool's once it is `released` (in [`Storage::reconcile`]).
+    #[test]
+    fn a_volume_gives_back_when_deleted_or_closed() {
+        let mut v: Volume = object(
+            "v1",
+            serde_json::json!({"volume_type": "fast", "size_gib": 1}),
+            serde_json::json!({"phase": "ready", "open": true}),
+        );
+        let r = |deleted, open| VolumeReport {
+            deleted,
+            open,
+            ..Default::default()
+        };
+        assert!(volume_gives_back(&v, &r(false, false)));
+        assert!(!volume_gives_back(&v, &r(false, true)));
+        assert!(volume_gives_back(&v, &r(true, false)));
+        v.status.open = false;
+        assert!(!volume_gives_back(&v, &r(false, false)));
+        assert!(!volume_gives_back(&v, &r(false, true)));
+        assert!(volume_gives_back(&v, &r(true, false)));
     }
 }

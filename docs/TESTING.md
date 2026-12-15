@@ -144,8 +144,9 @@ that does not lead answers it with an error.
    instances of 64 GiB fit, and none fit a real controller node), a heartbeat every 2 s (with its
    stream's number and digest), the `Sync` stream (with the inventory of what it holds, kept
    across its sessions as the agent keeps it) and the `Requests` stream, `ReportInstance` once per instance, generation and
-   session, and the agent's backoff between sessions (200 ms doubling to 10 s, no jitter, reset
-   after a session of 30 s). Nodes start evenly over `--ramp-secs`.
+   session (held back after a refusal for the write budget as the agent holds it back, each refusal
+   counted as `report_instance.refused`), and the agent's backoff between sessions (200 ms
+   doubling to 10 s, no jitter, reset after a session of 30 s). Nodes start evenly over `--ramp-secs`.
 3. `torngat-loadtest api --api HOST:8443 --ca-file ca.pem --key-file admin.pem --project
    load/p1 create --prefix i- --count 25000` creates instances (64 GiB, one vCPU) through the
    API, 32 at once; `api ... touch --count 1000` gives 1,000 of them a new generation (vCPUs 1 and

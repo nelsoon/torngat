@@ -450,6 +450,15 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   `joining` and `provisioning` (owner's decision Q272 b; the index keeps each record's phase),
   and reports that change nothing (`Register`,
   `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
+- A report the controller refuses for a node's write budget (#158: `RESOURCE_EXHAUSTED` on
+  `ReportInstance`, `ReportPool` or `ReportVolume`, with `torngat-retry-after-ms`) does not end
+  the agent's session (`crates/agent/src/budget.rs`). The report is not marked as sent, and no
+  report that costs a write is sent before the hint is over (at most 60 s, 1 s when absent, plus up
+  to a quarter at random); then a pass sends the latest state. Reports that give back (an
+  instance being deleted, a volume deleted or closed, a pool released) are sent all the same, and
+  no start or stop waits for a report. `CANCELLED` on a report (the server's timeout) counts as a
+  refusal with no hint. `Register` and `ReportImage` keep their own handling for now. The
+  controller of this release refuses nothing yet.
 - Work that writes desired state or uses the CA or the platform key is leader-only: the
   scheduler's rounds, the membership reconciler, node and member certificates, joins, volume
   keys, backups, the keys given to a controller member and its `ready` step each run only once

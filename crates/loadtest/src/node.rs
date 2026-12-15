@@ -4,9 +4,11 @@
 //! [`torngat_agent::HEARTBEAT_EVERY`] (with its stream's numbering and digest), opens the
 //! `Sync` and request streams (listing what it holds, [`torngat_agent::Synced`], kept across its
 //! sessions as the agent keeps it), reports each instance it is wanted to hold as running (or
-//! stopped) once per generation and session, and reconnects after the agent's backoff when its
-//! session ends. What it holds is checked after each comparison and each later change
-//! ([`crate::check`]), and every call timed.
+//! stopped) once per generation and session, honours the controller's refusal of a report for its
+//! write budget as the agent does ([`torngat_agent::budget`], counted as
+//! `report_instance.refused`), and reconnects after the agent's backoff when its session ends.
+//! What it holds is checked after each comparison and each later change ([`crate::check`]), and
+//! every call timed.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -15,10 +17,14 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use tonic::transport::Channel;
 use torngat_agent::Synced;
+use torngat_agent::backoff::spread_seed;
+use torngat_agent::budget::HeldBack;
 use torngat_api::compute::{Instance, PowerState};
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::control_client::ControlClient;
-use torngat_proto::v1::{Failed, InstanceReport, NodeAnswer, RegisterRequest, node_answer};
+use torngat_proto::v1::{
+    Failed, InstanceReport, NodeAnswer, RegisterRequest, ReportResponse, node_answer,
+};
 
 use crate::check::NodeView;
 use crate::stats::Stats;
@@ -128,6 +134,17 @@ async fn timed<T>(
     what: &'static str,
     f: impl std::future::Future<Output = Result<T, tonic::Status>>,
 ) -> Result<T, End> {
+    timed_status(stats, what, f)
+        .await
+        .map_err(|s| End::Rpc(what, s.code()))
+}
+
+/// [`timed`], with the error as it came.
+async fn timed_status<T>(
+    stats: &Stats,
+    what: &'static str,
+    f: impl std::future::Future<Output = Result<T, tonic::Status>>,
+) -> Result<T, tonic::Status> {
     let started = Instant::now();
     let r = {
         let _counted = InFlight::enter(stats);
@@ -144,7 +161,7 @@ async fn timed<T>(
                 tracing::warn!(what, code = ?s.code(), message = s.message(), "call failed");
             }
             stats.count(&format!("{what}.err.{:?}", s.code()));
-            Err(End::Rpc(what, s.code()))
+            Err(s)
         }
     }
 }
@@ -223,9 +240,13 @@ impl FakeNode {
             Err(e) => return e,
         };
         let mut reported = std::collections::HashMap::new();
+        let mut holdback = HeldBack::default();
+        // The latest set's instances, reported again once reports held back may go.
+        let mut instances = Vec::new();
         let mut first = true;
         let mut flapping = None;
         loop {
+            let held_until = holdback.until();
             tokio::select! {
                 down = sets.message() => {
                     let down = match down {
@@ -254,13 +275,21 @@ impl FakeNode {
                             stats.time("session.gap", d.elapsed());
                         }
                     }
-                    let Some(instances) = self.take(&lists) else {
+                    let Some(taken) = self.take(&lists) else {
                         return End::Undecodable;
                     };
+                    instances = taken;
                     if let (Some(flap), None, Some(i)) = (self.flap, &flapping, instances.first()) {
                         flapping = Some(flap_tasks(flap, &client, i, &self.status, &stats));
                     }
-                    if let Err(e) = report(&mut client, &instances, &mut reported, &stats).await {
+                    if let Err(e) = report(&client, &instances, &mut reported, &mut holdback, &stats).await {
+                        return e;
+                    }
+                }
+                () = tokio::time::sleep_until(held_until.unwrap_or_else(tokio::time::Instant::now)),
+                    if held_until.is_some() => {
+                    holdback.release();
+                    if let Err(e) = report(&client, &instances, &mut reported, &mut holdback, &stats).await {
                         return e;
                     }
                 }
@@ -324,37 +353,64 @@ impl FakeNode {
 
 /// Reports each instance once per generation and session, as the agent does after it reconciled
 /// (running if it should run, stopped otherwise: also once it is being deleted, so that the
-/// controller can remove it). A refused report concerns that instance only; another error ends
-/// the session.
+/// controller can remove it). A refused report concerns that instance only; one refused for the
+/// write budget is held back as the agent holds it back (`holdback`; one of an instance being
+/// deleted never is) and counted; another error ends the session.
 async fn report(
-    client: &mut ControlClient<Channel>,
+    client: &ControlClient<Channel>,
     instances: &[Instance],
     reported: &mut std::collections::HashMap<uuid::Uuid, (u64, &'static str)>,
+    holdback: &mut HeldBack,
     stats: &Stats,
 ) -> Result<(), End> {
+    let send = |r| {
+        let mut c = client.clone();
+        async move { c.report_instance(r).await }
+    };
+    report_with(instances, reported, holdback, stats, send).await
+}
+
+/// [`report`], each report sent with `send`.
+async fn report_with<F>(
+    instances: &[Instance],
+    reported: &mut std::collections::HashMap<uuid::Uuid, (u64, &'static str)>,
+    holdback: &mut HeldBack,
+    stats: &Stats,
+    send: impl Fn(InstanceReport) -> F,
+) -> Result<(), End>
+where
+    F: std::future::Future<Output = Result<tonic::Response<ReportResponse>, tonic::Status>>,
+{
     for i in instances {
         let phase = phase(i);
         let now = (i.metadata.generation, phase);
-        if reported.get(&i.metadata.uid) == Some(&now) {
+        let gives_back = i.metadata.delete_time.is_some();
+        if reported.get(&i.metadata.uid) == Some(&now)
+            || !holdback.allows(gives_back, tokio::time::Instant::now())
+        {
             continue;
         }
-        let r = timed(
+        let r = timed_status(
             stats,
             "report_instance",
-            client.report_instance(instance_report(i, phase, String::new())),
+            send(instance_report(i, phase, String::new())),
         )
         .await;
         match r {
             Ok(_) => {
                 reported.insert(i.metadata.uid, now);
             }
-            Err(End::Rpc(
-                _,
-                tonic::Code::InvalidArgument
-                | tonic::Code::PermissionDenied
-                | tonic::Code::NotFound,
-            )) => {}
-            Err(e) => return Err(e),
+            Err(s) if holdback.refused(&s, tokio::time::Instant::now(), spread_seed()) => {
+                stats.count("report_instance.refused");
+            }
+            Err(s)
+                if matches!(
+                    s.code(),
+                    tonic::Code::InvalidArgument
+                        | tonic::Code::PermissionDenied
+                        | tonic::Code::NotFound
+                ) => {}
+            Err(s) => return Err(End::Rpc("report_instance", s.code())),
         }
     }
     Ok(())
@@ -511,5 +567,67 @@ mod tests {
         assert_eq!(phase(&i), "stopped");
         let r = instance_report(&i, phase(&i), String::new());
         assert_eq!((r.phase.as_str(), r.observed_generation), ("stopped", 2));
+    }
+
+    /// A report refused for the write budget does not end the session; it is counted, not marked
+    /// as sent, and held back with the others until the hint is over, except the report of an
+    /// instance being deleted.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_report_is_counted_and_held_back() {
+        let instance = |deleting: bool| {
+            let mut i: Instance = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": "a", "scope": {"kind": "project", "org": "acme", "project": "web"},
+                             "uid": uuid::Uuid::now_v7(), "generation": 1},
+                "spec": {"vcpus": 1, "memory_mib": 64},
+            }))
+            .unwrap();
+            if deleting {
+                i.metadata.delete_time = Some(OffsetDateTime::now_utc());
+            }
+            i
+        };
+        let (one, two) = (instance(false), instance(true));
+        let stats = Stats::default();
+        let mut reported = std::collections::HashMap::new();
+        let mut holdback = HeldBack::default();
+        let sent = Mutex::new(Vec::new());
+        // Refuses the first report with a hint of 3 s, takes the others.
+        let send = |r: InstanceReport| {
+            let mut sent = sent.lock().unwrap();
+            sent.push(r.uid.clone());
+            let answer = if sent.len() == 1 {
+                let mut s = tonic::Status::resource_exhausted("too many writes");
+                s.metadata_mut().insert(
+                    torngat_proto::leader::RETRY_AFTER,
+                    "3000".parse().unwrap(),
+                );
+                Err(s)
+            } else {
+                Ok(tonic::Response::new(ReportResponse {}))
+            };
+            std::future::ready(answer)
+        };
+        let uids = || sent.lock().unwrap().clone();
+        let (a, b) = (one.metadata.uid.to_string(), two.metadata.uid.to_string());
+        let both = [one.clone(), two.clone()];
+        report_with(&both, &mut reported, &mut holdback, &stats, send)
+            .await
+            .unwrap();
+        // One refused; the one being deleted sent all the same.
+        assert_eq!(uids(), [a.clone(), b.clone()]);
+        assert!(!reported.contains_key(&one.metadata.uid));
+        // Held back until the hint is over.
+        report_with(&both, &mut reported, &mut holdback, &stats, send)
+            .await
+            .unwrap();
+        assert_eq!(uids().len(), 2);
+        tokio::time::advance(Duration::from_millis(3750)).await;
+        report_with(&both, &mut reported, &mut holdback, &stats, send)
+            .await
+            .unwrap();
+        assert_eq!(uids(), [a.clone(), b, a]);
+        assert!(reported.contains_key(&one.metadata.uid));
+        let counts = stats.rotate("next").counts;
+        assert_eq!(counts.get("report_instance.refused"), Some(&1));
     }
 }
