@@ -512,13 +512,30 @@ fn the_node_half_checks_the_set_up_its_controller_half_hands_it() {
         member: section(1, MemberKind::NonVoting),
         ..honest(ca, csr, name)
     };
-    let cases: [(Bad, &str); 6] = [
+    // #441: a file key has no attestation key, so no account of one.
+    let ak_vendor = |ca: &torngat_pki::Ca, csr: &[u8], name: &Name| wire::SetUp {
+        ak_proof: Some(AkProof::Vendor),
+        ..honest(ca, csr, name)
+    };
+    let ak_this_tpm = |ca: &torngat_pki::Ca, csr: &[u8], name: &Name| wire::SetUp {
+        ak_proof: Some(AkProof::ThisTpm),
+        ..honest(ca, csr, name)
+    };
+    let ak_word = |ca: &torngat_pki::Ca, csr: &[u8], name: &Name| wire::SetUp {
+        ak_proof: Some(AkProof::OperatorWord),
+        ..honest(ca, csr, name)
+    };
+    let ak = "account of the attestation key";
+    let cases: [(Bad, &str); 9] = [
         (other_key, "for another key"),
         (other_name, "for another name"),
         (other_ca, "the CA did not sign"),
         (no_chain, "none where one was"),
         (renamed, "another node's name"),
         (not_a_controller, "not a controller's"),
+        (ak_vendor, ak),
+        (ak_this_tpm, ak),
+        (ak_word, ak),
     ];
     for (bad, why) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -559,6 +576,47 @@ fn the_node_half_checks_the_set_up_its_controller_half_hands_it() {
         .to_string();
     assert!(e.contains("another CA than this node's"), "{e}");
     assert!(super::super::check_set_up(&in_place, &n1, None, Some(ca.cert_pem())).is_ok());
+}
+
+/// #441: the controller half's `ak_proof` must be what this half did with the attestation key:
+/// taken on the operator's word only if no endorsement certificate was sent, proven only if a
+/// challenge was answered, none only if no attestation key was made. Every other pair refuses.
+#[test]
+fn the_node_half_checks_the_attestation_key_s_account_against_what_it_did() {
+    let proofs = [
+        None,
+        Some(AkProof::Vendor),
+        Some(AkProof::ThisTpm),
+        Some(AkProof::OperatorWord),
+    ];
+    let mut passed = 0;
+    for done in [AkDone::NoKey, AkDone::NoCertificate, AkDone::Challenged] {
+        for proof in proofs {
+            let fits = match done {
+                AkDone::NoKey => proof.is_none(),
+                AkDone::NoCertificate => proof == Some(AkProof::OperatorWord),
+                AkDone::Challenged => {
+                    matches!(proof, Some(AkProof::Vendor | AkProof::ThisTpm))
+                }
+            };
+            match check_ak_proof(done, proof) {
+                Ok(()) => {
+                    assert!(fits, "{done:?} {proof:?} passed");
+                    passed += 1;
+                }
+                Err(e) => {
+                    assert!(!fits, "{done:?} {proof:?} refused: {e}");
+                    let e = e.to_string();
+                    assert!(
+                        e.contains("account of the attestation key")
+                            && e.contains("nothing written"),
+                        "{e}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(passed, 4);
 }
 
 /// M6 (#144 step 1, S1-7b; SECURITY-NOTES, the TPM's file descriptor): tpm2-tss opens the TPM
