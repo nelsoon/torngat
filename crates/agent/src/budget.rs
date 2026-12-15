@@ -62,8 +62,9 @@ impl HeldBack {
         self.until = None;
     }
 
-    /// How many reports the controller refused in this session.
-    pub fn refusals(&self) -> u64 {
+    /// How many reports the controller refused in this session (logged when a hold starts).
+    #[cfg(test)]
+    fn refusals(&self) -> u64 {
         self.refusals
     }
 
@@ -92,14 +93,15 @@ impl HeldBack {
             _ => return false,
         };
         let until = now + wait + crate::backoff::phase(wait / 4, random);
+        self.refusals += 1;
         if self.until.is_none() {
             tracing::info!(
                 wait_ms = u64::try_from((until - now).as_millis()).unwrap_or(u64::MAX),
+                refusals = self.refusals,
                 "the controller refused a report: reports wait"
             );
         }
         self.until = Some(self.until.map_or(until, |u| u.max(until)));
-        self.refusals += 1;
         true
     }
 }

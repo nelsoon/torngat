@@ -353,8 +353,16 @@ impl<T: ImageTool> Importer<T> {
                         let mut f = report_of(image);
                         f.failed = true;
                         f.message = sanitize(&format!("the result was refused: {why}"));
-                        if let Sent::Error(e) = send(client, f, holdback).await {
-                            tracing::warn!(image = %uid, error = %e, "cannot report a failure");
+                        match send(client, f.clone(), holdback).await {
+                            // Sent once the wait is over, as any result held back.
+                            Sent::Held => {
+                                self.pending.insert(uid, (step, f));
+                                continue;
+                            }
+                            Sent::Error(e) => {
+                                tracing::warn!(image = %uid, error = %e, "cannot report a failure");
+                            }
+                            Sent::Delivered | Sent::Refused(_) => {}
                         }
                     }
                     Sent::Refused(_) => {}
@@ -1069,6 +1077,99 @@ mod tests {
             a = l.accept() => a.is_ok(),
         };
         assert!(sent, "the report was not sent");
+    }
+
+    /// A control service that answers each `ReportImage` with the next status of its list, and
+    /// counts them.
+    #[derive(Clone)]
+    struct Answers(Arc<std::sync::Mutex<std::collections::VecDeque<tonic::Status>>>);
+
+    impl tonic::server::NamedService for Answers {
+        const NAME: &'static str = torngat_proto::v1::control_server::SERVICE_NAME;
+    }
+
+    impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for Answers {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+            let next = self.0.lock().unwrap().pop_front();
+            let s = next.unwrap_or_else(|| tonic::Status::internal("no answer left"));
+            std::future::ready(Ok(s.into_http()))
+        }
+    }
+
+    /// A result the controller will not take is followed by a failure report; held back for the
+    /// write budget, that failure stays pending (sent once the wait is over), not dropped with
+    /// the image left importing.
+    #[tokio::test]
+    async fn a_failure_report_held_back_stays_pending() {
+        let mut refusal = tonic::Status::resource_exhausted("too many writes");
+        refusal
+            .metadata_mut()
+            .insert(torngat_proto::leader::RETRY_AFTER, "60000".parse().unwrap());
+        let answers = Answers(Arc::new(std::sync::Mutex::new(
+            [tonic::Status::failed_precondition("not now"), refusal].into(),
+        )));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        let (conns, incoming) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = l.accept().await {
+                if conns.send(Ok::<_, std::io::Error>(tcp)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(answers.clone())
+                .serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(incoming)),
+        );
+        let channel = tonic::transport::Endpoint::from_shared(at)
+            .unwrap()
+            .connect_lazy();
+        let mut client = ControlClient::new(channel);
+        let uid = Uuid::from_u128(9);
+        let image: Image = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "i1", "scope": Scope::Platform, "uid": uid, "generation": 1},
+            "spec": {"source": {"url": "https://example.com/i.raw",
+                                "checksum": {"sha256": "ab".repeat(32)}},
+                     "volume_type": "t0"},
+            "status": {"phase": "importing", "node": "n1"},
+        }))
+        .unwrap();
+        let mut imp = Importer::new(FakeImageTool::default());
+        let mut done = report_of(&image);
+        done.download_bytes = 1024;
+        imp.pending.insert(uid, (Step::Length, done));
+        let mut holdback = HeldBack::default();
+        let settings = ImageSettings::default();
+        let images = std::slice::from_ref(&image);
+        imp.reconcile(&mut client, images, &settings, |_, _| None, &mut holdback)
+            .await;
+        assert!(answers.0.lock().unwrap().is_empty(), "both reports sent");
+        assert!(holdback.until().is_some(), "held back");
+        let failure = imp.pending.get(&uid);
+        assert!(failure.is_some(), "the failure is still to be sent");
+        let (_, failure) = failure.unwrap();
+        assert!(failure.failed);
+        assert!(
+            failure
+                .message
+                .starts_with("the result was refused: not now"),
+            "{}",
+            failure.message
+        );
+        assert!(!imp.importing(uid), "its step is not started again");
     }
 
     #[test]

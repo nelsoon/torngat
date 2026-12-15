@@ -503,7 +503,7 @@ async fn a_storage_report_that_gives_back_is_sent_while_held_back() {
     let volume_key = keys::volume(&project(), &n("v1")).unwrap();
     let pool_now = || read::<StoragePool>(&e, pool_key.clone());
     let volume_now = || read::<Volume>(&e, volume_key.clone());
-    let within = Duration::from_secs(25);
+    let within = Duration::from_secs(15);
 
     // A pool, a volume on it, open for an instance.
     let p = object(
