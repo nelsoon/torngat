@@ -176,3 +176,122 @@ async fn the_first_registration_is_never_refused() {
     assert_eq!(stored.status.phase, torngat_api::node::NodePhase::Active);
     e.store.shutdown().await.unwrap();
 }
+
+/// A `Register` of the report `status` (a JSON object), as the agent sends it.
+async fn register(
+    c: &mut ControlClient<Channel>,
+    status: serde_json::Value,
+) -> Result<(), tonic::Status> {
+    c.register(RegisterRequest {
+        api_version: torngat_proto::API_VERSION.into(),
+        node_status_json: serde_json::to_vec(&status).unwrap(),
+        ..Default::default()
+    })
+    .await
+    .map(|_| ())
+}
+
+/// Registers `status(i)` for `i` in `0..calls`: how many were refused.
+async fn registrations(
+    c: &mut ControlClient<Channel>,
+    calls: usize,
+    status: impl Fn(usize) -> serde_json::Value,
+) -> usize {
+    let mut refused = 0;
+    for i in 0..calls {
+        match register(c, status(i)).await {
+            Ok(()) => {}
+            Err(s) if s.code() == tonic::Code::ResourceExhausted => refused += 1,
+            Err(s) => panic!("{s:?}"),
+        }
+    }
+    refused
+}
+
+/// A node that changes its compute report, or its membership report, at every registration is
+/// charged like any other write, and refused once it is over its budget: only a removal in
+/// progress that the leader holds makes such a write exempt (#158, owner's decision Q319 a).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_repeating_a_compute_or_membership_change_is_charged_and_refused() {
+    let e = enforcing().await;
+    let mut a = client(&e, "n1").await;
+    let mut b = client(&e, "n2").await;
+    let (_, before) = e.store.op_counts();
+    let compute = registrations(
+        &mut a,
+        200,
+        |i| json!({"compute": {"state": "active", "instances": i % 2}}),
+    )
+    .await;
+    let membership = registrations(&mut b, 200, |i| {
+        if i % 2 == 0 {
+            json!({"membership": {}})
+        } else {
+            json!({})
+        }
+    })
+    .await;
+    let (_, after) = e.store.op_counts();
+    // Past the burst, every second report differs from the stored one and is refused (the others
+    // repeat what is stored and write nothing): about 95 of 200.
+    assert!(compute >= 90, "{compute} refused");
+    assert!(membership >= 90, "{membership} refused");
+    assert!(
+        after - before <= 2 * u64::from(BURST),
+        "{} writes",
+        after - before
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+/// A node whose bucket is empty still takes the step that ends the wait for a removed member of
+/// it: the leader holds that removal, and the report is the one its removal pass would act on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_steps_of_a_removal_in_progress_are_never_refused() {
+    use torngat_api::node::{MemberKind, MemberState};
+    let e = enforcing().await;
+    let mut c = client(&e, "n1").await;
+    // n1's member is removed, and the leader waits for the node's report.
+    let now = time::OffsetDateTime::now_utc();
+    let member = |node: &str| torngat_members::NewMember {
+        node: n(node),
+        kind: MemberKind::NonVoting,
+        address: Some("192.0.2.7:7445".parse().unwrap()),
+        spki_sha256: "cd".repeat(32),
+    };
+    torngat_members::init_first(&e.store, member("c0"), now)
+        .await
+        .unwrap();
+    let id = torngat_members::create(&e.store, &member("n1"), now)
+        .await
+        .unwrap();
+    for (from, to) in [
+        (MemberState::Adding, MemberState::Removing),
+        (MemberState::Removing, MemberState::Removed),
+    ] {
+        torngat_members::set_state(&e.store, id, &[from], to, now)
+            .await
+            .unwrap();
+    }
+    // The node uses up its budget with changes of its own choosing.
+    let refused = registrations(
+        &mut c,
+        100,
+        |i| json!({"compute": {"state": "active", "instances": i % 2}}),
+    )
+    .await;
+    assert!(refused > 0, "the bucket is empty");
+    // The report that ends the wait (nothing held, nothing clearing: the member never joined) is
+    // the step: not refused.
+    register(&mut c, json!({"membership": {}})).await.unwrap();
+    // It is not repeatable for free: once stored, a report that only changes its compute part is
+    // charged again.
+    let again = registrations(
+        &mut c,
+        10,
+        |i| json!({"membership": {}, "compute": {"state": "active", "instances": i % 2}}),
+    )
+    .await;
+    assert!(again > 0, "{again}");
+    e.store.shutdown().await.unwrap();
+}

@@ -240,16 +240,17 @@ fn the_scan_finds_fields_not_paths() {
 
 /// The items where the membership report's field (`NodeStatus.membership`, RR-2, #240) is named
 /// after a dot (role removal, RR-3, spec row 3).
-const MEMBERSHIP_READERS: [(&str, &str); 9] = [
+const MEMBERSHIP_READERS: [(&str, &str); 8] = [
     // The member gate's second half.
     ("crates/members/src/admit.rs", "gate"),
-    // The leader's removal pass.
-    ("crates/controller/src/removals.rs", "members_once"),
+    // The step that ends a removal's wait, read from a node's report: the one place of the
+    // leader's removal pass (`members_once`), and of `Register`, which asks it whether the write
+    // it is about to make takes that step, to exempt it from the node's write budget (#158,
+    // owner's decisions Q319 a and Q329 a). Registration reaches the field only through it:
+    // `step_of_removal_has_two_callers` pins its callers.
+    ("crates/controller/src/removals.rs", "step_of_removal"),
     // The decoding of the report: it passes the field on, validated with the rest.
     ("crates/controller/src/service.rs", "split"),
-    // Only whether a registration changes it, to exempt that write from the node's write budget
-    // (#158, owner's decision Q301 b): it decides nothing about a removal.
-    ("crates/controller/src/service.rs", "changes_removal_state"),
     // What the API shows (`status.role_removals`, the member list's `node_reports`): display.
     ("crates/apiserver/src/handlers.rs", "with_server_status"),
     ("crates/apiserver/src/members.rs", "list"),
@@ -287,6 +288,60 @@ fn fields_read(code: &str, name: &str) -> Vec<String> {
         found.extend([item]);
     }
     found
+}
+
+/// The function `step_of_removal` (the one place the node's membership report is read to decide a
+/// removal's step) is called only by the leader's removal pass and by `Register`'s check of the
+/// step for the write budget (#158, Q329 a): anything else would be a new reader that the list
+/// above does not name. The readers list holds 8 entries, one fewer than the owner allowed for
+/// registration reading the field itself: it reaches it only through this function.
+#[test]
+fn step_of_removal_has_two_callers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    rust_files(&root.join("crates"), &mut files);
+    let mut callers = Vec::new();
+    for f in files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        if test_module_file(&f) {
+            continue;
+        }
+        let code = code(&std::fs::read_to_string(&f).unwrap());
+        for (at, _) in code.match_indices("step_of_removal(") {
+            let before = &code[..at];
+            // Its definition, not a call.
+            if before.ends_with("fn ") {
+                continue;
+            }
+            let item: String = before
+                .rfind("fn ")
+                .map(|i| &before[i + 3..])
+                .unwrap_or_default()
+                .chars()
+                .take_while(|c| ident(*c))
+                .collect();
+            callers.push((rel.clone(), item));
+        }
+    }
+    callers.sort();
+    callers.dedup();
+    assert_eq!(
+        callers,
+        [
+            (
+                "crates/controller/src/removals.rs".to_owned(),
+                "members_once".to_owned()
+            ),
+            (
+                "crates/controller/src/service.rs".to_owned(),
+                "takes_a_removal_step".to_owned()
+            ),
+        ]
+    );
 }
 
 /// What a node reports of its membership is read only by the member gate and the leader's removal

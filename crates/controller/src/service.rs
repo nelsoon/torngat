@@ -306,6 +306,40 @@ impl ControlService {
         }
     }
 
+    /// Whether storing `new` over `stored` takes the step that ends the wait of a removal of
+    /// `me`'s controller role that the leader holds: from the leader's own view of the member
+    /// records (a record of `me`, removed, with no cleared mark) and the shared step check of the
+    /// removal pass ([`crate::removals::step_of_removal`]): the stored report was not at the step
+    /// and the new one is. So it cannot be repeated without a charged write in between. Only for
+    /// the write budget (#158, Q319 a): a view that cannot be read says no, and the write is
+    /// charged.
+    async fn takes_a_removal_step(
+        &self,
+        me: &identity::Caller,
+        new: &NodeStatus,
+        stored: &NodeStatus,
+    ) -> bool {
+        use crate::removals::step_of_removal;
+        let Ok(raft) = torngat_members::raft_prefix() else {
+            return false;
+        };
+        let Ok((rows, _)) = self.ctl.store.read_prefixes(&[raft]).await else {
+            return false;
+        };
+        let members = torngat_members::Members::from_rows(rows);
+        let cluster = self.ctl.cluster.as_ref().map(ToString::to_string);
+        let uid = cluster.as_deref();
+        members.records().any(|(id, record)| {
+            record.node == me.name
+                && !record.is_current()
+                && matches!(members.cleared(id), Ok(None))
+                && members.pinned(id).is_ok_and(|pinned| {
+                    step_of_removal(id, record, pinned, new, uid).is_some()
+                        && step_of_removal(id, record, pinned, stored, uid).is_none()
+                })
+        })
+    }
+
     /// A place for a writing call of `me`, waiting for one if 16 of its calls hold them: kept
     /// until the call ends (#158). By the node's id, so it holds with any number of connections.
     /// The `None` is unreachable (it means the semaphore was closed, which nothing does): the
@@ -793,15 +827,15 @@ impl Control for ControlService {
                 return Ok(self.registered());
             }
             // One token per write proposed, a lost try included. Never refused: the node's first
-            // write (it becomes `active`), and one that changes what ends a role removal (the
-            // compute and the membership report), which a throttled node must still be able to
-            // finish (#158).
-            self.spend(&me).write(
-                matches!(
-                    node.status.phase,
-                    NodePhase::Provisioning | NodePhase::Joining
-                ) || changes_removal_state(&reported, &node.status),
-            )?;
+            // write (it becomes `active`), and the one that takes the step ending the wait of a
+            // removal of its controller role that the leader holds (#158, Q319 a): a throttled
+            // node must still be able to finish it. Any other change of the compute or the
+            // membership report is charged like every other write.
+            let exempt = matches!(
+                node.status.phase,
+                NodePhase::Provisioning | NodePhase::Joining
+            ) || self.takes_a_removal_step(&me, &status, &node.status).await;
+            self.spend(&me).write(exempt)?;
             node.status = status;
             node.metadata.update_time = Some(OffsetDateTime::now_utc());
             match self
@@ -1315,14 +1349,6 @@ impl Control for ControlService {
             key: key.expose().to_vec(),
         }))
     }
-}
-
-/// Whether a registration's report differs from the stored one in the compute or the membership
-/// report: what ends a role removal (RR-5, RR-6). Its only use is to exempt that write from the
-/// node's write budget (#158), so that a throttled node can still finish a removal; it decides
-/// nothing about a removal itself.
-fn changes_removal_state(new: &NodeStatus, stored: &NodeStatus) -> bool {
-    new.compute != stored.compute || new.membership != stored.membership
 }
 
 /// Whether writing `new` over `stored` confirms the instance's delete (`crate::deletes`): it is

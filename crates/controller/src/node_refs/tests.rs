@@ -511,6 +511,13 @@ const BY_NAME: &[(&str, &str, &str)] = &[
         MEMBER,
     ),
     (
+        "crates/controller/src/service.rs",
+        "record.node == me.name",
+        "the member records of the registering node, for its write budget (#158): MEMBER; the \
+         record of the caller's name is the caller's enrollment's, checked by the registration \
+         before this (the node record holds the caller's id)",
+    ),
+    (
         // Split: `controller_key_report.rs` takes the file's name, written whole, for a use of
         // the report's field of that name.
         concat!("crates/controller/src/controller", "_keys.rs"),

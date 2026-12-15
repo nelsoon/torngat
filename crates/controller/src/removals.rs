@@ -109,10 +109,7 @@ pub async fn members_once(
             // Its node record is gone: no report to read.
             None => continue,
         };
-        let report = node.status.membership.as_ref();
-        let Some(how) =
-            torngat_members::removal::clears(id, record, pinned, report, uid.as_deref())
-        else {
+        let Some(how) = step_of_removal(id, record, pinned, &node.status, uid.as_deref()) else {
             continue;
         };
         confirm(store).await?;
@@ -134,6 +131,24 @@ pub async fn members_once(
     }
     *last = undecided;
     Ok(written)
+}
+
+/// The step of a removal of a member role that `status`, a node's report as stored, takes: how
+/// the leader's pass ends the wait for removed member `id` (its `record`, `pinned` as the pins
+/// say, `cluster_uid` the store's) from it, or `None` (see `torngat_members::removal::clears`).
+/// The one place the node's membership report is read for this: the removal pass
+/// ([`members_once`]) calls it on the stored record, and `Register` calls it on the status it is
+/// about to store and on the one stored, to exempt the write that takes the step from the node's
+/// write budget (#158, owner's decisions Q319 a and Q329 a). Nothing else calls it
+/// (`step_of_removal_has_two_callers`).
+pub(crate) fn step_of_removal(
+    id: NodeId,
+    record: &torngat_members::Record,
+    pinned: bool,
+    status: &torngat_api::node::NodeStatus,
+    cluster_uid: Option<&str>,
+) -> Option<How> {
+    torngat_members::removal::clears(id, record, pinned, status.membership.as_ref(), cluster_uid)
 }
 
 // ---------- compute (#240 RR-6) ----------
