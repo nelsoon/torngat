@@ -697,6 +697,7 @@ fn redeem_status(e: ResignError) -> Status {
         }
         e @ (ResignError::Encoding(_) | ResignError::Pki(_)) => internal(e),
         ResignError::NotEnrolled
+        | ResignError::AnotherEnrollment
         | ResignError::OtherKey
         | ResignError::NoNode
         | ResignError::Decommissioned

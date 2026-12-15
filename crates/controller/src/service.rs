@@ -327,6 +327,7 @@ fn resign_status(e: identity::ResignError) -> Status {
     use identity::ResignError as E;
     match e {
         E::NotEnrolled => Status::permission_denied("node is not enrolled with this key"),
+        E::AnotherEnrollment => another_enrollment(),
         E::OtherKey => {
             Status::permission_denied("the CSR is not for the key this node is enrolled with")
         }
@@ -1160,17 +1161,10 @@ impl Control for ControlService {
             }
         }
         let store = &self.ctl.store;
-        let current = identity::identity_record(store, &me)
+        // The caller's enrollment only (#181), as `Register`.
+        let current = identity::caller_identity(store, &me)
             .await
             .map_err(resign_status)?;
-        // The caller's enrollment only (#181), as `Register`: an identity of another one of the
-        // name, made since the caller was authenticated, renews nothing for it.
-        let held = serde_json::from_slice::<torngat_pki::NodeIdentity>(&current.value)
-            .ok()
-            .and_then(|i| i.node_uid);
-        if held != Some(me.uid) {
-            return Err(another_enrollment());
-        }
         let now = OffsetDateTime::now_utc();
         let issued = identity::reissue(store, ca, &me, &r.csr_der, current, now)
             .await

@@ -320,7 +320,9 @@ mod tests {
     }
 
     /// A node record that does not decode is unreadable, not gone: the delete of an instance on
-    /// that node is not confirmed (its node may still run it), and the instance stays.
+    /// that node is not confirmed (its node may still run it), and the instance stays. Readable,
+    /// the same record decides: its own node's keeps the instance until it stops it, another
+    /// id's or none confirms the delete.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_is_not_confirmed_while_its_node_record_does_not_decode() {
         let (_dir, store) = store().await;
@@ -345,6 +347,36 @@ mod tests {
         assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0);
         assert!(store.get(&ikey("a")).await.unwrap().is_some());
         assert!(!op_done(&store, op).await);
+        // The controls, its record readable: of its own node, not confirmed (still running);
+        // of another id, or gone, confirmed (no node runs it).
+        let nkey = keys::node(&crate::node_index::tests::n("n1")).unwrap();
+        let record = |uid| crate::node_index::tests::node_record("n1", uid);
+        let own = crate::node_index::tests::node_uid("n1");
+        store
+            .put(nkey.clone(), record(own), Precondition::None)
+            .await
+            .unwrap();
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0, "its own node");
+        store
+            .put(nkey.clone(), record(Uuid::now_v7()), Precondition::None)
+            .await
+            .unwrap();
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1, "another id");
+        assert!(store.get(&ikey("a")).await.unwrap().is_none());
+        assert!(op_done(&store, op).await);
+        let op = Uuid::now_v7();
+        store
+            .put(
+                ikey("b"),
+                deleting("b", Some("n1"), "running", 1, op),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        store.delete(nkey, Precondition::None).await.unwrap();
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1, "gone");
+        assert!(store.get(&ikey("b")).await.unwrap().is_none());
+        assert!(op_done(&store, op).await);
         store.shutdown().await.unwrap();
     }
 

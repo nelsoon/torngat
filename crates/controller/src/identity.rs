@@ -246,6 +246,9 @@ pub async fn enroll(
 pub enum ResignError {
     #[error("node is not enrolled")]
     NotEnrolled,
+    /// The identity is of another enrollment of the name than the caller's (#181).
+    #[error("node is not enrolled")]
+    AnotherEnrollment,
     #[error("the key is not the one the node is enrolled with")]
     OtherKey,
     #[error("the node's identity changed meanwhile, try again")]
@@ -367,6 +370,23 @@ pub async fn identity_record(
 ) -> Result<torngat_store::Versioned, ResignError> {
     let key = crate::keys::node_identity(name).map_err(|e| ResignError::Encoding(e.to_string()))?;
     store.get(&key).await?.ok_or(ResignError::NotEnrolled)
+}
+
+/// [`identity_record`] of `caller`'s enrollment only (#181): an identity of another enrollment of
+/// the name (made since the caller was authenticated, or one without a node id) is refused
+/// ([`ResignError::AnotherEnrollment`]), as `Register` refuses it.
+pub async fn caller_identity(
+    store: &Store,
+    caller: &Caller,
+) -> Result<torngat_store::Versioned, ResignError> {
+    let current = identity_record(store, caller).await?;
+    let held = serde_json::from_slice::<NodeIdentity>(&current.value)
+        .ok()
+        .and_then(|i| i.node_uid);
+    if held != Some(caller.uid) {
+        return Err(ResignError::AnotherEnrollment);
+    }
+    Ok(current)
 }
 
 /// A new certificate for `name`, valid from `now`, for the key it is enrolled with in `current`

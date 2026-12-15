@@ -624,7 +624,8 @@ fn compares_a_node_name(line: &str) -> bool {
 }
 
 /// `text` up to its inline test module: `mod tests {` under any `#[cfg(..)]` that names `test`
-/// (`#[cfg(test)]`, `#[cfg(all(test, feature = ".."))]`).
+/// (`#[cfg(test)]`, `#[cfg(all(test, feature = ".."))]`). It cuts at the first such module:
+/// production code written after it in the same file is not scanned.
 fn production(text: &str) -> &str {
     let mut from = 0;
     while let Some(i) = text[from..].find(")]\nmod tests {") {
