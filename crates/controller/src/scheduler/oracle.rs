@@ -3,11 +3,17 @@
 //! A property test runs generated histories and checks, after every step, that the core places
 //! what the oracle places. "The same" is on a fixed input with no writer in between: under a race
 //! both depend on timing, and the store's conditions decide.
+//!
+//! In this history every write succeeds: each placement is taken as written. The retry after
+//! "node changed" and the path of instances with disks are covered by the tests of
+//! `scheduler.rs` (and `takes_now` by its own test below). A later PR adds failed writes and
+//! `Candidates::release` to the history.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
+use torngat_api::Name;
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::node::{Node, NodePhase};
 use torngat_store::{Key, Versioned};
@@ -20,14 +26,18 @@ use crate::node_index::tests::{ikey, instance, n};
 
 type Rows = Vec<(Key, Versioned)>;
 
-/// What the pass did before the core: the placements it makes, in order, as (instance, node id),
-/// each taken as written. No disks (the pass without a `World`).
+/// A placement: the instance, the node record it goes to, and that node's id.
+type Placement = (Key, Name, Uuid);
+
+/// What the pass did before the core: the placements it makes, in order, each taken as written.
+/// No disks (the pass without a `World`). `is_live(i, id)` is asked when the `i`th pending
+/// instance is decided, for every node, as the pass asked it.
 fn oracle(
     nodes: &[(Node, u64)],
     instances: Rows,
-    is_live: impl Fn(Uuid) -> bool,
+    is_live: impl Fn(usize, Uuid) -> bool,
     max_per_node: usize,
-) -> Vec<(Key, Uuid)> {
+) -> Vec<Placement> {
     let uids: HashMap<_, Uuid> = nodes
         .iter()
         .map(|(n, _)| (&n.metadata.name, n.metadata.uid))
@@ -55,12 +65,12 @@ fn oracle(
         }
     }
     let mut out = Vec::new();
-    for (key, inst) in pending {
+    for (decision, (key, inst)) in pending.into_iter().enumerate() {
         let room = |n: &Node| -> Option<u64> {
             let uid = n.metadata.uid;
             let fit = n.takes_instances()
                 && n.status.phase == NodePhase::Active
-                && is_live(uid)
+                && is_live(decision, uid)
                 && count.get(&uid).copied().unwrap_or(0) < max_per_node;
             let free = node_memory_mib(n).saturating_sub(used.get(&uid).copied().unwrap_or(0));
             (fit && free >= inst.spec.memory_mib).then_some(free)
@@ -73,36 +83,39 @@ fn oracle(
         let uid = node.metadata.uid;
         *used.entry(uid).or_default() += inst.spec.memory_mib;
         *count.entry(uid).or_default() += 1;
-        out.push((key, uid));
+        out.push((key, node.metadata.name.clone(), uid));
     }
     out
 }
 
-/// What the core places from the same input, every placement taken as written.
+/// What the core places from the same input, every placement taken as written, with the pass's
+/// shape: liveness is asked per decision, in the filter of `best`.
 fn decide(
     nodes: &[(Node, u64)],
     instances: Rows,
-    live: &HashSet<Uuid>,
+    is_live: impl Fn(usize, Uuid) -> bool,
     max_per_node: usize,
-) -> Vec<(Key, Uuid)> {
+) -> Vec<Placement> {
     let Tally {
         used,
         count,
         pending,
     } = tally(nodes, instances);
-    let mut cands = Candidates::new(nodes, used, count, live, max_per_node);
+    let mut cands = Candidates::new(nodes, used, count, max_per_node);
     let mut out = Vec::new();
-    for (key, _, inst) in pending {
+    for (decision, (key, _, inst)) in pending.into_iter().enumerate() {
         let mem = inst.spec.memory_mib;
-        if let Some(pos) = cands.best(mem, |_| true) {
+        if let Some(pos) = cands.best(mem, |p| is_live(decision, nodes[p].0.metadata.uid)) {
             cands.assume(pos, mem);
-            out.push((key, nodes[pos].0.metadata.uid));
+            let node = &nodes[pos].0;
+            out.push((key, node.metadata.name.clone(), node.metadata.uid));
         }
     }
     out
 }
 
 /// A node as the generator holds it.
+#[derive(Clone)]
 struct NodeM {
     uid: Uuid,
     mem_mib: u64,
@@ -153,28 +166,35 @@ impl Rng {
     fn chance(&mut self, percent: u64) -> bool {
         self.next() % 100 < percent
     }
+
+    /// An id at random: its order is not the order of the node names.
+    fn uid(&mut self) -> Uuid {
+        Uuid::from_u128((u128::from(self.next()) << 64) | u128::from(self.next()))
+    }
 }
 
+/// Nodes of a history, but for the one seed [`MANY_NODES_SEED`].
 const NODES: usize = 8;
+/// The seed of the history with many nodes.
+const MANY_NODES_SEED: u64 = 5;
+const MANY_NODES: usize = 64;
 /// Memory of the nodes, MiB: few values, so that nodes are often equal.
 const NODE_MEM: [u64; 3] = [1024, 2048, 4096];
-/// Memory of the instances, MiB.
-const INSTANCE_MEM: [u64; 5] = [64, 128, 256, 512, 1024];
+/// Memory of the instances, MiB (an instance has 64 at least: `validate`); 1000 is not a divisor
+/// of the nodes' memory.
+const INSTANCE_MEM: [u64; 6] = [64, 128, 256, 512, 1000, 1024];
 /// Most instances on a node, per step: small values fill nodes by count, the last never does.
 const MAX_PER_NODE: [usize; 5] = [1, 2, 3, 6, 1000];
 
+/// The name of node `i`: in key order, as `i` is.
 fn node_name(i: usize) -> String {
-    format!("n{i}")
-}
-
-fn node_uid(i: usize) -> Uuid {
-    Uuid::from_u128(0x5000 + i as u128)
+    format!("n{i:02}")
 }
 
 impl Model {
-    fn new(rng: &mut Rng) -> Self {
+    fn new(rng: &mut Rng, nodes: usize) -> Self {
         let equal = rng.chance(50);
-        let nodes = (0..NODES)
+        let nodes = (0..nodes)
             .map(|i| {
                 let mem_mib = if equal {
                     NODE_MEM[0]
@@ -182,7 +202,7 @@ impl Model {
                     NODE_MEM[rng.below(NODE_MEM.len())]
                 };
                 let m = NodeM {
-                    uid: node_uid(i),
+                    uid: rng.uid(),
                     mem_mib,
                     compute: true,
                     active: true,
@@ -227,6 +247,14 @@ impl Model {
                     },
                 )
             })
+            .collect()
+    }
+
+    /// The nodes as the pass reads them.
+    fn read_nodes(&self) -> Vec<(Node, u64)> {
+        self.node_rows()
+            .iter()
+            .filter_map(|(k, v)| decode_node(k, v))
             .collect()
     }
 
@@ -278,26 +306,29 @@ impl Model {
             .collect()
     }
 
+    fn new_instance(&mut self, rng: &mut Rng, node: Option<(String, Uuid)>) {
+        let name = format!("i{:04}", self.next_instance);
+        self.next_instance += 1;
+        let mem_mib = INSTANCE_MEM[rng.below(INSTANCE_MEM.len())];
+        self.instances.insert(
+            name,
+            InstM::Good {
+                mem_mib,
+                stopped: node.is_none() && rng.chance(5),
+                node,
+                deleting: false,
+            },
+        );
+    }
+
     /// One event of the history; returns what it was.
     fn event(&mut self, rng: &mut Rng) -> &'static str {
-        let node = node_name(rng.below(NODES));
+        let node = node_name(rng.below(self.nodes.len()));
         let names: Vec<String> = self.instances.keys().cloned().collect();
         let any = |rng: &mut Rng| names.get(rng.below(names.len().max(1))).cloned();
-        match rng.below(14) {
+        match rng.below(17) {
             0..=3 => {
-                // Names grow in key order, but a deleted name never comes back: no reuse.
-                let name = format!("i{:04}", self.next_instance);
-                self.next_instance += 1;
-                let mem_mib = INSTANCE_MEM[rng.below(INSTANCE_MEM.len())];
-                self.instances.insert(
-                    name,
-                    InstM::Good {
-                        mem_mib,
-                        node: None,
-                        deleting: false,
-                        stopped: rng.chance(5),
-                    },
-                );
+                self.new_instance(rng, None);
                 "create"
             }
             4 => {
@@ -365,22 +396,29 @@ impl Model {
                 m.revision += 1;
                 "garbage node"
             }
+            13 => {
+                // Another node under the same id as this one (a record copied, or a restore).
+                let other = node_name(rng.below(self.nodes.len()));
+                let uid = self.nodes[&other].uid;
+                let m = self.nodes.get_mut(&node).unwrap();
+                m.uid = uid;
+                m.revision += 1;
+                "two records, one id"
+            }
+            14 => {
+                // The node joins again: the same name, a new id. What it held under the old id
+                // counts on no node.
+                let uid = rng.uid();
+                let m = self.nodes.get_mut(&node).unwrap();
+                m.uid = uid;
+                m.revision += 1;
+                "rejoin"
+            }
             _ => {
                 // Fill a node: instances put on it, as earlier passes would have.
                 let uid = self.nodes[&node].uid;
                 for _ in 0..rng.below(4) {
-                    let name = format!("i{:04}", self.next_instance);
-                    self.next_instance += 1;
-                    let mem_mib = INSTANCE_MEM[rng.below(INSTANCE_MEM.len())];
-                    self.instances.insert(
-                        name,
-                        InstM::Good {
-                            mem_mib,
-                            node: Some((node.clone(), uid)),
-                            deleting: false,
-                            stopped: false,
-                        },
-                    );
+                    self.new_instance(rng, Some((node.clone(), uid)));
                 }
                 "fill"
             }
@@ -394,9 +432,11 @@ const SEEDS: u64 = 8;
 const STEPS: usize = 150;
 
 /// After every step of generated histories (creates, deletes, nodes that fill up, report, lose
-/// `compute`, change phase or stop being live, equal nodes, instances on no node or on a node
-/// that is not there, records that do not decode), the core places what the old algorithm places,
-/// in the same order, on the same nodes. The failure names its seed and step.
+/// `compute`, change phase or stop being live, also in the middle of a pass; equal nodes; node ids
+/// at random, two records with one id, a node that joins again under a new id; instances on no
+/// node or on a node that is not there; records that do not decode; one history with 64 nodes),
+/// the core places what the old algorithm places, in the same order, on the same nodes. The
+/// failure names its seed and step.
 #[test]
 fn the_core_places_what_the_old_pass_places_after_every_step() {
     // The environment may only raise the count.
@@ -404,40 +444,55 @@ fn the_core_places_what_the_old_pass_places_after_every_step() {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .map_or(SEEDS, |n| n.max(SEEDS));
-    let (mut placed, mut waiting, mut full_steps) = (0, 0, 0);
+    let (mut placed, mut waiting, mut mixed, mut mid_pass) = (0, 0, 0, 0);
     for seed in 0..seeds {
         let mut rng = Rng(seed);
-        let mut model = Model::new(&mut rng);
+        let many = if seed == MANY_NODES_SEED {
+            MANY_NODES
+        } else {
+            NODES
+        };
+        let mut model = Model::new(&mut rng, many);
         for step in 0..STEPS {
             let mut what = Vec::new();
             for _ in 0..=rng.below(3) {
                 what.push(model.event(&mut rng));
             }
             let max = MAX_PER_NODE[rng.below(MAX_PER_NODE.len())];
-            let nodes: Vec<(Node, u64)> = model
-                .node_rows()
-                .iter()
-                .filter_map(|(k, v)| decode_node(k, v))
-                .collect();
+            let nodes = model.read_nodes();
             let live = model.live();
-            let old = oracle(&nodes, model.instance_rows(), |u| live.contains(&u), max);
-            let new = decide(&nodes, model.instance_rows(), &live, max);
+            // A node that is live now may go silent while the pass decides.
+            let silent: Option<(Uuid, usize)> = rng.chance(25).then(|| {
+                let pick = rng.below(model.nodes.len());
+                (model.nodes.values().nth(pick).unwrap().uid, rng.below(20))
+            });
+            let is_live = |decision: usize, uid: Uuid| {
+                live.contains(&uid) && silent.is_none_or(|(s, from)| s != uid || decision < from)
+            };
+            let old = oracle(&nodes, model.instance_rows(), is_live, max);
+            let new = decide(&nodes, model.instance_rows(), is_live, max);
             assert_eq!(
                 new, old,
-                "seed {seed} step {step} ({what:?}, at most {max} a node)"
+                "seed {seed} step {step} ({what:?}, at most {max} a node, silent {silent:?})"
             );
             placed += new.len();
             let pending = tally(&nodes, model.instance_rows()).pending.len();
             waiting += pending - new.len();
-            full_steps += usize::from(!new.is_empty() && pending > new.len());
+            mixed += usize::from(!new.is_empty() && pending > new.len());
+            // Steps where going silent changed what the oracle places.
+            if silent.is_some() {
+                let still = oracle(&nodes, model.instance_rows(), |_, u| live.contains(&u), max);
+                mid_pass += usize::from(still != old);
+            }
         }
     }
-    // The histories reach what they are meant to: placements, instances left waiting, and
-    // steps where some are placed and the rest do not fit.
+    // The histories reach what they are meant to: placements, instances left waiting, steps where
+    // some are placed and the rest do not fit, and a liveness that changes within a pass.
     let steps = (seeds as usize) * STEPS;
     assert!(placed >= steps, "{placed} placements in {steps} steps");
     assert!(waiting >= steps, "{waiting} waiting in {steps} steps");
-    assert!(full_steps >= steps / 20, "{full_steps} steps of {steps}");
+    assert!(mixed >= steps / 20, "{mixed} mixed steps of {steps}");
+    assert!(mid_pass >= 5, "{mid_pass} steps with a node going silent");
 }
 
 /// Nodes with the same free memory are filled from the last in key order, then the one before:
@@ -445,11 +500,10 @@ fn the_core_places_what_the_old_pass_places_after_every_step() {
 #[test]
 fn equal_nodes_are_filled_in_the_old_order() {
     let mut rng = Rng(0);
-    let mut model = Model::new(&mut rng);
+    let mut model = Model::new(&mut rng, NODES);
     for m in model.nodes.values_mut() {
         m.mem_mib = 4096;
     }
-    // 10 instances of the same size, two of them fit on a node, on n0..n7 (key order).
     for i in 0..10 {
         model.instances.insert(
             format!("i{i:04}"),
@@ -461,20 +515,121 @@ fn equal_nodes_are_filled_in_the_old_order() {
             },
         );
     }
-    let nodes: Vec<(Node, u64)> = model
-        .node_rows()
-        .iter()
-        .filter_map(|(k, v)| decode_node(k, v))
-        .collect();
+    let nodes = model.read_nodes();
     let live = model.live();
-    let placed = decide(&nodes, model.instance_rows(), &live, 1000);
-    let names: Vec<String> = placed
-        .iter()
-        .map(|(_, uid)| format!("n{}", uid.as_u128() - 0x5000))
-        .collect();
-    // All equal: n7 first; then n7 has less, so n6, n5 ... n0; then all equal again: n7.
-    let expected = ["n7", "n6", "n5", "n4", "n3", "n2", "n1", "n0", "n7", "n6"];
+    let is_live = |_: usize, u: Uuid| live.contains(&u);
+    let placed = decide(&nodes, model.instance_rows(), is_live, 1000);
+    let names: Vec<String> = placed.iter().map(|(_, name, _)| name.to_string()).collect();
+    // All equal: the last (n07) first; then it has less, so n06, n05 ... n00; then all are equal
+    // again: n07.
+    let expected = [
+        "n07", "n06", "n05", "n04", "n03", "n02", "n01", "n00", "n07", "n06",
+    ];
     assert_eq!(names, expected);
-    let old = oracle(&nodes, model.instance_rows(), |u| live.contains(&u), 1000);
-    assert_eq!(placed, old);
+    assert_eq!(placed, oracle(&nodes, model.instance_rows(), is_live, 1000));
+}
+
+/// `release` is the mirror of `assume`: after any run of placements and their release, in any
+/// order, what is counted and the order of the nodes are exactly as before, also with two records
+/// of one id and with a node that was at its maximum.
+#[test]
+fn release_restores_the_earlier_state() {
+    for seed in 0..SEEDS {
+        let mut rng = Rng(seed);
+        let mut model = Model::new(&mut rng, NODES);
+        for _ in 0..30 {
+            model.event(&mut rng);
+        }
+        let nodes = model.read_nodes();
+        let Tally { used, count, .. } = tally(&nodes, model.instance_rows());
+        let max = MAX_PER_NODE[rng.below(4)];
+        let mut cands = Candidates::new(&nodes, used, count, max);
+        let before = cands.snapshot();
+        let mut done = Vec::new();
+        for _ in 0..40 {
+            let mem = INSTANCE_MEM[rng.below(INSTANCE_MEM.len())];
+            if let Some(pos) = cands.best(mem, |_| true) {
+                cands.assume(pos, mem);
+                done.push((pos, mem));
+            }
+        }
+        assert!(!done.is_empty(), "seed {seed}: nothing was assumed");
+        // Not in the order they were made.
+        while !done.is_empty() {
+            let (pos, mem) = done.swap_remove(rng.below(done.len()));
+            cands.release(pos, mem);
+        }
+        assert!(cands.snapshot() == before, "seed {seed}");
+    }
+}
+
+/// The check of a node read again for a retry (`takes_now`) is the old room check: a node
+/// changed since it was read (its memory, `compute`, its phase, its liveness) is accepted exactly
+/// when the old pass accepted it, with what the pass has assumed on it.
+#[test]
+fn a_node_read_again_is_checked_as_the_old_pass_checked_it() {
+    let mut compared = [0usize; 2];
+    for seed in 0..SEEDS {
+        let mut rng = Rng(seed);
+        let mut model = Model::new(&mut rng, NODES);
+        for _ in 0..40 {
+            model.event(&mut rng);
+        }
+        let nodes = model.read_nodes();
+        let Tally { used, count, .. } = tally(&nodes, model.instance_rows());
+        let max = MAX_PER_NODE[rng.below(MAX_PER_NODE.len())];
+        let mut cands = Candidates::new(&nodes, used.clone(), count.clone(), max);
+        let (mut used, mut count) = (used, count);
+        // The pass assumed some placements.
+        for _ in 0..10 {
+            let mem = INSTANCE_MEM[rng.below(INSTANCE_MEM.len())];
+            if let Some(pos) = cands.best(mem, |_| true) {
+                cands.assume(pos, mem);
+                let uid = nodes[pos].0.metadata.uid;
+                *used.entry(uid).or_default() += mem;
+                *count.entry(uid).or_default() += 1;
+            }
+        }
+        for name in model.nodes.keys().cloned().collect::<Vec<_>>() {
+            let before = model.nodes[&name].clone();
+            for change in 0..6 {
+                let m = model.nodes.get_mut(&name).unwrap();
+                match change {
+                    0 => {}
+                    1 => m.mem_mib = NODE_MEM[rng.below(NODE_MEM.len())],
+                    2 => m.mem_mib /= 2,
+                    3 => m.compute = !m.compute,
+                    4 => m.active = !m.active,
+                    _ => m.live = !m.live,
+                }
+                let live = model.nodes[&name].live;
+                let uid = model.nodes[&name].uid;
+                let rows = model.node_rows();
+                let (key, row) = rows
+                    .iter()
+                    .find(|(k, _)| k.as_str().ends_with(&format!("/{name}")))
+                    .unwrap();
+                if let Some((n, _)) = decode_node(key, row) {
+                    for mem in INSTANCE_MEM {
+                        let old = n.takes_instances()
+                            && n.status.phase == NodePhase::Active
+                            && live
+                            && count.get(&uid).copied().unwrap_or(0) < max
+                            && node_memory_mib(&n)
+                                .saturating_sub(used.get(&uid).copied().unwrap_or(0))
+                                >= mem;
+                        assert_eq!(
+                            cands.takes_now(&n, live, mem),
+                            old,
+                            "seed {seed} node {name} change {change} mem {mem}"
+                        );
+                        compared[usize::from(old)] += 1;
+                    }
+                }
+                *model.nodes.get_mut(&name).unwrap() = before.clone();
+            }
+        }
+    }
+    // Both answers were compared.
+    assert!(compared.iter().all(|&c| c >= 100), "{compared:?}");
 }

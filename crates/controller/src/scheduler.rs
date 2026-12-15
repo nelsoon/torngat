@@ -3,7 +3,7 @@
 //! (claims, NUMA) comes later. An instance being deleted is never placed nor moved, and counts on
 //! its node until it is removed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use torngat_api::Name;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
@@ -110,13 +110,7 @@ async fn schedule_from(
         count,
         pending,
     } = tally(&nodes, instances);
-    // Who is live, asked once for the pass: the decision core takes it as data.
-    let live: HashSet<Uuid> = nodes
-        .iter()
-        .map(|(n, _)| n.metadata.uid)
-        .filter(|u| ctl.live.is_live(*u))
-        .collect();
-    let mut cands = Candidates::new(&nodes, used, count, &live, max_per_node);
+    let mut cands = Candidates::new(&nodes, used, count, max_per_node);
 
     let mut placed = 0;
     for (key, rev, mut inst) in pending {
@@ -142,7 +136,10 @@ async fn schedule_from(
                 && (needs.pending.is_empty()
                     || world.is_some_and(|w| disks::fits(w, (name, uid), &needs.pending)))
         };
-        let Some(pos) = cands.best(inst.spec.memory_mib, |p| volumes_ok(&nodes[p].0)) else {
+        let Some(pos) = cands.best(inst.spec.memory_mib, |p| {
+            // Liveness is asked now, for this decision, and not kept from before.
+            ctl.live.is_live(nodes[p].0.metadata.uid) && volumes_ok(&nodes[p].0)
+        }) else {
             continue;
         };
         let (node, mut node_rev) = (&nodes[pos].0, nodes[pos].1);
