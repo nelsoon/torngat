@@ -3623,6 +3623,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "torngat-api",
+ "uuid",
  "x509-parser",
  "zeroize",
 ]
@@ -3701,6 +3702,7 @@ dependencies = [
  "torngat-uploads",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "zeroize",
 ]
 

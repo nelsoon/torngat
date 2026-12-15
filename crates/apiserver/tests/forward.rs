@@ -1217,8 +1217,20 @@ impl Three {
                 "scope": {"kind": "project", "org": "acme", "project": "web"},
                 "uid": uuid::Uuid::now_v7(), "generation": 1},
             "spec": {"vcpus": 1, "memory_mib": 64},
-            "status": {"node": "n1", "phase": "running"},
+            "status": {"node": "n1", "node_uid": uid_of("n1"), "phase": "running"},
         });
+        // Its node's record (#181: the console goes to the node of that id).
+        let n1 = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": uid_of("n1")},
+            "spec": {"roles": ["compute"]}, "status": {"phase": "active"}});
+        self.leader()
+            .await
+            .put(
+                torngat_store::Key::new("platform", ["nodes", "n1"]).unwrap(),
+                serde_json::to_vec(&n1).unwrap(),
+                torngat_store::Precondition::None,
+            )
+            .await
+            .unwrap();
         let key = torngat_store::Key::new(
             "compute",
             ["orgs", "acme", "projects", "web", "instances", "vm-1"],
@@ -1713,4 +1725,10 @@ async fn a_body_that_keeps_coming_is_dropped_after_the_byte_bound() {
     let head = reader.await.unwrap();
     assert!(head.starts_with("HTTP/1.1 307"), "{head}");
     three.shutdown().await;
+}
+
+/// The unique id of test node `node`: its record holds it, and what is placed on it copies it
+/// (#181).
+fn uid_of(node: &str) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, node.as_bytes())
 }

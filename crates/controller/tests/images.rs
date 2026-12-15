@@ -76,7 +76,7 @@ async fn ready_pool(e: &Env, c: &mut Client, name: &str, node: &str, capacity: u
         name,
         &Scope::Platform,
         json!({"node": node, "driver": "lvm", "source": "data"}),
-        json!({}),
+        json!({"node_uid": common::node_uid(node)}),
     );
     put(&e.store, keys::storage_pool(&n(name)).unwrap(), &o).await;
     let key = || keys::storage_pool(&n(name)).unwrap();
@@ -600,7 +600,7 @@ async fn the_agent_imports_images() {
         "data",
         &Scope::Platform,
         json!({"node": "n1", "driver": "lvm", "source": "data"}),
-        json!({}),
+        json!({"node_uid": common::node_uid("n1")}),
     );
     put(&e.store, keys::storage_pool(&n("data")).unwrap(), &o).await;
     until("pool ready", || async {

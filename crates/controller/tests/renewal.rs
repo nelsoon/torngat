@@ -106,6 +106,41 @@ async fn a_node_renews_its_certificate_for_its_key_only() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #181: a renewal is for the caller's enrollment only. A caller authenticated as one enrollment
+/// of the name (its id) while the identity now holds another's (the name removed and joined again
+/// in between) is refused "node is not enrolled", as `Register` is, and nothing is reissued. The
+/// window is between the authentication's read of the identity and the renewal's, which a call
+/// cannot hold open: the caller is made here with the id of the enrollment before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_of_another_enrollment_of_the_name_is_refused() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg_valid(&e, "n1", "active", late()).await;
+    let before = e.identity("n1").await;
+    let mine = before.node_uid.expect("enrolled with a node id");
+    let earlier = identity::Caller {
+        name: n("n1"),
+        uid: uuid::Uuid::now_v7(),
+    };
+    let r = identity::caller_identity(&e.store, &earlier).await;
+    assert!(
+        matches!(r, Err(identity::ResignError::AnotherEnrollment)),
+        "{r:?}"
+    );
+    assert_eq!(
+        r.err().map(|e| e.to_string()).as_deref(),
+        Some("node is not enrolled")
+    );
+    assert_eq!(e.identity("n1").await, before, "nothing reissued");
+    // The caller of this enrollment: its identity, and a renewal.
+    let me = identity::Caller {
+        name: n("n1"),
+        uid: mine,
+    };
+    identity::caller_identity(&e.store, &me).await.unwrap();
+    renew(&cfg, csr_of(&cfg)).await.unwrap();
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn decommissioned_or_removed_nodes_get_no_certificate() {
     let e = env(Vec::new(), false).await;

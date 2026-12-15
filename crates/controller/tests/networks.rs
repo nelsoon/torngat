@@ -199,8 +199,10 @@ async fn a_deleting_instance_keeps_its_address_until_its_node_stopped_it() {
         keys::instance(&p, &n("a")).unwrap(),
         keys::instance(&p, &n("c")).unwrap(),
     );
+    // n1's record, of the id its instance holds (#181).
+    common::set_phase(&e, "n1", "active").await;
     let mut a = vm("a");
-    a["status"] = json!({"node": "n1", "phase": "stopped", "observed_generation": 1});
+    a["status"] = json!({"node": "n1", "node_uid": common::node_uid("n1"), "phase": "stopped", "observed_generation": 1});
     put(&e, ka.clone(), &a).await;
     let ip_of = |key: Key| {
         let e = &e;
@@ -279,11 +281,12 @@ async fn nodes_get_their_networks() {
         put(&e, keys::provider_network(&n(name)).unwrap(), &o).await;
     }
     for (name, node) in [("n1-eno2", "n1"), ("n2-eno2", "n2")] {
-        let o = object(
+        let mut o = object(
             name,
             &Scope::Platform,
             json!({"node": node, "uplink": "eno2", "roles": ["provider"], "physnet": "physnet1"}),
         );
+        o["status"] = json!({"node_uid": common::node_uid(node)});
         put(&e, keys::host_network(&n(name)).unwrap(), &o).await;
     }
     for (name, spec) in [
@@ -306,7 +309,7 @@ async fn nodes_get_their_networks() {
                "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINQ9QFLifAUDeIhOKWd3Wirj6tesOrGlrJtQ4rm3nxA4"],
                "user_data": "#cloud-config\n"}),
     );
-    vm["status"] = json!({"node": "n1"});
+    vm["status"] = json!({"node": "n1", "node_uid": common::node_uid("n1")});
     put(&e, keys::instance(&p, &n("a")).unwrap(), &vm).await;
 
     let mut c = torngat_agent::connect(&node_cfg(&e, "n1", "active").await)

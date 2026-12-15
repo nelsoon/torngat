@@ -241,7 +241,9 @@ fn id(uid: Uuid) -> String {
 impl World {
     /// Some instance that may be on `node` does not decode: what is wanted there is not known.
     fn instances_unreadable(&self, node: &Name) -> bool {
-        self.instances_held.any(&None) || self.instances_held.any(&Some(node.clone()))
+        self.instances_held.any(&None)
+            || self.instances_held.any(&Some(node.clone()))
+            || self.own_record_unreadable(node)
     }
 
     /// What `node` is wanted to hold, as [`World::set_for`] gives it, object by object: the
@@ -255,7 +257,7 @@ impl World {
         } else {
             for i in self
                 .instances_on
-                .get(node)
+                .on(node, self.node_uid(node))
                 .filter_map(|k| self.instances.ok(k))
             {
                 objects.insert((PKind::Instance, id(i.uid)), (i.rev, i.bytes.clone()));
@@ -263,13 +265,14 @@ impl World {
         }
         let storage_bad =
             self.pools.bad + self.volumes.bad + self.volume_types.bad + self.images.bad > 0
-                || matches!(self.settings, Some(Err(())));
+                || matches!(self.settings, Some(Err(())))
+                || self.own_record_unreadable(node);
         if storage_bad {
             unavailable.extend(STORAGE_KINDS);
         } else {
             let pools: Vec<&Pool> = self
                 .pools_on
-                .get(node)
+                .on(node, self.node_uid(node))
                 .filter_map(|k| self.pools.ok(k))
                 .filter(|p| p.claimed)
                 .collect();
@@ -301,7 +304,7 @@ impl World {
             }
             for i in self
                 .images_on
-                .get(node)
+                .on(node, self.node_uid(node))
                 .filter_map(|k| self.images.ok(k))
                 .filter(|i| i.importing)
             {
@@ -335,10 +338,14 @@ impl World {
             .filter_map(|r| r.as_ref().ok())
             .map(|r| r.name.clone())
             .collect();
-        names.extend(self.instances_on.0.keys().cloned());
-        names.extend(self.pools_on.0.keys().cloned());
-        names.extend(self.images_on.0.keys().cloned());
-        names.extend(self.hosts_on.0.keys().cloned());
+        for on in [
+            &self.instances_on,
+            &self.pools_on,
+            &self.images_on,
+            &self.hosts_on,
+        ] {
+            names.extend(on.0.keys().map(|(n, _)| n.clone()));
+        }
         names
     }
 }
@@ -645,7 +652,7 @@ impl NodeIndex {
     /// see the module docs), is kept at the node's revision.
     pub(crate) fn open_stream(
         &self,
-        node: &Name,
+        node: &crate::identity::Caller,
         cert: &[u8],
         first: (&[u8], &[i32]),
         inventory: &[Held],
@@ -659,7 +666,10 @@ impl NodeIndex {
             Serves::End => return Err(NotOpened::Unavailable),
             Serves::Serve(_) => {}
         }
-        st.world.admits(node, cert).map_err(NotOpened::Refused)?;
+        st.world
+            .admits(node, cert)
+            .and_then(|uid| node.still(uid))
+            .map_err(NotOpened::Refused)?;
         let Some(Ok(history)) = st.world.history.clone() else {
             // A store made before histories existed, or one whose making was lost: made now.
             drop(st);
@@ -751,7 +761,7 @@ impl NodeIndex {
                 excluded: declared.unreadable.clone(),
                 tx,
             };
-            if let Some(mut older) = st.sync.slots.insert(node.clone(), slot) {
+            if let Some(mut older) = st.sync.slots.insert(node.name.clone(), slot) {
                 older.ended(tonic::Status::aborted("replaced by a newer stream"));
             }
             Opened {

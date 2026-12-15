@@ -313,6 +313,7 @@ mod tests {
             ek_sha256: None,
             renewal_token: None,
             ak_sha256: ak.map(|a| torngat_attest::boot::ak_sha256(a.public())),
+            node_uid: Some(uuid::Uuid::now_v7()),
         };
         crate::identity::enroll(&ctl.store, node, &ident)
             .await
@@ -550,6 +551,7 @@ mod tests {
             ek_sha256: None,
             renewal_token: None,
             ak_sha256: Some(torngat_attest::boot::ak_sha256(b"not a TPMT_PUBLIC")),
+            node_uid: Some(uuid::Uuid::now_v7()),
         };
         crate::identity::enroll(&ctl.store, &n("n1"), &ident)
             .await

@@ -275,6 +275,12 @@ pub struct InstanceStatus {
     pub phase: InstancePhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<crate::Name>,
+    /// The unique id of the node `node` names (#181), server-set: copied from that node's
+    /// record when the instance is placed, stripped from what a client sends, cleared with `node`. A reference is
+    /// to the node only while its record under that name holds this id: without it, or with
+    /// another, the instance is on no node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_uid: Option<uuid::Uuid>,
     /// Diagnostic only; not a contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<Runtime>,
@@ -295,6 +301,31 @@ pub struct InstanceStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #181: `node_uid` on the wire, a known answer added: written as a string beside the node,
+    /// left out when empty, and a status of an earlier release (without it) still read.
+    #[test]
+    fn an_instance_status_node_uid_known_answer() {
+        let uid: uuid::Uuid = "0193a5b0-7e00-7000-8000-000000000001"
+            .parse()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let with = InstanceStatus {
+            node_uid: Some(uid),
+            node: Some(crate::Name::new("n1").unwrap_or_else(|e| unreachable!("{e}"))),
+            ..InstanceStatus::default()
+        };
+        let v = serde_json::to_value(&with).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(v["node_uid"], "0193a5b0-7e00-7000-8000-000000000001");
+        let back: InstanceStatus =
+            serde_json::from_value(v).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back, with);
+        let without =
+            serde_json::to_value(InstanceStatus::default()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(without.get("node_uid").is_none(), "{without}");
+        let old: InstanceStatus =
+            serde_json::from_str("{}").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(old.node_uid, None);
+    }
 
     #[test]
     fn validate_bounds() {

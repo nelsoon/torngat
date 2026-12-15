@@ -26,6 +26,27 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A node is known by its id, not only its name (breaking)
+
+- Each node has a unique id, made when it joins, which its record (`metadata.uid`) and its identity hold. An instance,
+  an image being imported, a storage pool and a host network show their node's id in `status.node_uid`, beside the
+  node's name. The id is set by the controller; a `node_uid` you send is ignored.
+- A node removed and joined again under the same name is a new node with a new id: it gets nothing of the old one.
+  An object of the old node (a pool, a host network, an instance, an import) is on no node: nothing is sent to the new
+  node for it, and the status of an instance, an image or a pool says "placed on a node that no longer exists: delete
+  it and create it again". Delete it and make it again on the new node.
+- A cluster set up by an earlier release cannot be updated in place: its controller refuses to start ("holds a node
+  identity without a node id: it was made by an earlier version; set the cluster up again"), and so does
+  `torngatd recover-store`. Set the cluster up again with `torngatd init`.
+- A backup made by an earlier release cannot be restored: `torngatd restore` refuses it before writing anything ("this
+  backup was made before node ids: it cannot be restored by this release"). Restore it with the release that made it.
+- An instance or pool made by an earlier release in a store you edited by hand names its node without an id: it is
+  on no node and its status says "has no node id: delete it and create it again".
+- A storage pool on no node that was claimed is never released when you delete it: only its node releases a pool, and
+  no node is sent it. It stays `deleting`, and a new pool on the same storage of that machine is refused until it is
+  gone. Only a store edited by hand or a restored backup can hold such a pool (a node with pools cannot be removed).
+  No command removes it: to use that storage again, set the cluster up again.
+
 ## A node shows whether the controller hears it
 
 - `torngat node list` has a `REACHABLE` column, and a node a `status.reachability`: `online`, or `offline` once the

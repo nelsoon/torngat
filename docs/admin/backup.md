@@ -82,6 +82,14 @@ given with `--name <node>`, which must not be the name of another node of the ba
 become the new machine's): to make such a node the controller, restore in place on it. In place, the node keeps its
 own name (`--name` is refused).
 
+The restored node keeps the node id (`metadata.uid`) of the backup's record of its name, whatever key it holds now:
+a controller installed again on the same machine, with its data disks, finds its pools and volumes again. Restore
+under the name of the machine you restore on: under another node's name, the restored machine takes that node's
+pools, host networks and instances. A name the backup has no record of gets a new id.
+
+A backup made by an earlier release, whose node identities have no node id, is refused before anything is written:
+"this backup was made before node ids: it cannot be restored by this release".
+
 A restore in place checks everything it reads on the node before it asks you to confirm, and is refused, with nothing
 moved or written, when the node's cluster CA (`identity/ca.pem`) is not the backup's (a node of another cluster), when
 the node's key is in a file while the backup's cluster requires TPMs, when the node holds a cluster CA (`pki/`) or a

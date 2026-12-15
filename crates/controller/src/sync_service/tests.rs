@@ -18,7 +18,7 @@ use torngat_store::{Precondition, Store};
 use super::*;
 use crate::keys;
 use crate::node_index::tests::{
-    bare_store, enrolled, ikey, instance, instance_uid as id, n, quick, store,
+    bare_store, caller, enrolled, ikey, instance, instance_uid as id, n, node_uid, quick, store,
 };
 use crate::node_index::{Faults, NodeIndex, shown};
 
@@ -112,7 +112,7 @@ impl Peer {
         let up: Vec<Result<SyncUp, Status>> = pages.into_iter().map(Ok).collect();
         tokio::spawn(run(
             cx.clone(),
-            n(node),
+            caller(node),
             cert.to_vec(),
             tokio_stream::iter(up),
             tx,
@@ -277,7 +277,7 @@ async fn an_inventory_that_does_not_come_in_time_is_refused() {
     let (tx, mut down) = mpsc::channel(SEND_QUEUE);
     tokio::spawn(run(
         cx.clone(),
-        n("n1"),
+        caller("n1"),
         cert,
         tokio_stream::pending::<Result<SyncUp, Status>>(),
         tx,
@@ -1250,7 +1250,7 @@ async fn a_stream_that_ends_before_its_last_page_is_not_held_back() {
     let pages: Vec<Result<SyncUp, Status>> = vec![Ok(page(3, false))];
     tokio::spawn(run(
         fx.cx.clone(),
-        n("n1"),
+        caller("n1"),
         cert,
         tokio_stream::iter(pages),
         tx,
@@ -1504,7 +1504,7 @@ fn open_raw(cx: &SyncCtx, node: &str, cert: &[u8]) -> Raw {
     let (tx, down) = mpsc::channel(SEND_QUEUE);
     tokio::spawn(run(
         cx.clone(),
-        n(node),
+        caller(node),
         cert.to_vec(),
         tokio_stream::wrappers::ReceiverStream::new(up_rx),
         tx,
@@ -2328,7 +2328,9 @@ async fn an_answer_stops_when_its_certificate_expires() {
     let now = now - time::Duration::nanoseconds(now.nanosecond().into());
     let v = torngat_pki::Validity::starting(now, time::Duration::seconds(2));
     let issued = fx.ca.sign_node_csr_with(&csr, &n("n1"), v).unwrap();
-    let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
+    let identity = issued
+        .identity(torngat_pki::KeyStorage::File, node_uid("n1"))
+        .unwrap();
     fx.store
         .put(
             keys::node_identity(&n("n1")).unwrap(),
@@ -2580,7 +2582,13 @@ async fn an_instance_placed_during_the_comparison_is_not_removed() {
     let kinds = [Kind::Instance as i32];
     let opened = fx
         .index
-        .open_stream(&n("n1"), &cert, (&[], &kinds), &inventory, tx.downgrade())
+        .open_stream(
+            &caller("n1"),
+            &cert,
+            (&[], &kinds),
+            &inventory,
+            tx.downgrade(),
+        )
         .unwrap();
     assert!(!opened.wanted.contains_key(&(Kind::Instance, id("a"))));
     // Placed here before the answer is made.
@@ -2672,7 +2680,13 @@ async fn in_a_rebase_an_instance_placed_during_the_comparison_is_removed_then_pu
     let kinds = [Kind::Instance as i32];
     let opened = fx
         .index
-        .open_stream(&n("n1"), &cert, (&old, &kinds), &inventory, tx.downgrade())
+        .open_stream(
+            &caller("n1"),
+            &cert,
+            (&old, &kinds),
+            &inventory,
+            tx.downgrade(),
+        )
         .unwrap();
     assert!(opened.declared.rebase);
     // Placed here before the answer is made.

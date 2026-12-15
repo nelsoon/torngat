@@ -124,6 +124,19 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   rule: the control number is agreed per session; the peer protocol number
   (`torngat_peer::PEER_PROTOCOL`) follows the cluster level; the local protocol
   (`torngat_local::PROTOCOL`) is matched exactly between one node's agent and controller program.
+- A node is its name and its unique id (#181): its join makes one id and writes it into the node's identity
+  (`NodeIdentity.node_uid`) and its record (`metadata.uid`) in the same write; `torngatd init`, for the first node,
+  writes one id into both in two writes (an offline command).
+  `identity::authenticate` and `stream_caller` return both (`identity::Caller`). `Register` refuses a caller whose id
+  is not the record's ("node is not enrolled", nothing written), and the heartbeat and `Sync` refuse it too. What is
+  placed on or made for a node copies the id (`status.node_uid` of an instance, an image, a storage pool, a host
+  network); every reader compares it (`crates/controller/src/node_refs.rs`), and a reference whose id is not that of
+  the record of its name is on no node: not sent, not served, its status says why. The four writes that place
+  something on a node are store transactions conditioned on the node's record as read (`node_refs::place` for the
+  scheduler and the image pass, `Kind::create_on_node` in `crates/apiserver/src/crud.rs` for pools and host
+  networks), so they and a node's removal exclude each other. `torngatd restore` gives the restored node the id of
+  the backup's record of its name (owner's decision Q244 a) and refuses a backup whose identities have none (Q243 a);
+  the controller and `recover-store` refuse a store that holds such an identity.
 - A node's record is made by the one write of its join (#167, owner's decision Q263 a), in phase
   `joining`, with the roles and labels of its registration in advance, or the roles of the
   automatic setup, or none; the first node's by `torngatd init`,

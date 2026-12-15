@@ -691,6 +691,7 @@ mod tests {
         crate::service::create_first_node(
             &leader,
             &c2(),
+            c2_uid(),
             std::collections::BTreeSet::from([Role::Controller]),
         )
         .await
@@ -710,6 +711,11 @@ mod tests {
             ak,
             _dirs: dirs,
         }
+    }
+
+    /// `c2`'s unique id: its identity's and its record's (#181).
+    fn c2_uid() -> uuid::Uuid {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"c2")
     }
 
     /// Rewrites `c2`'s node record with `change`.
@@ -748,6 +754,7 @@ mod tests {
             ek_sha256: None,
             renewal_token: None,
             ak_sha256: Some(torngat_attest::boot::ak_sha256(ak.public())),
+            node_uid: Some(c2_uid()),
         };
         store
             .put(

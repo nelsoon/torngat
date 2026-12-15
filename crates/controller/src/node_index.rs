@@ -294,6 +294,21 @@ impl<G> Default for Groups<G> {
     }
 }
 
+/// A reference to a node by its name and its unique id (#181): what an object's `node` and
+/// `node_uid` say. An object is on a node only while the node's record under that name holds that
+/// id; one without an id is in no group.
+type NodeRef = (Name, Uuid);
+
+impl Groups<NodeRef> {
+    /// The keys of the objects on the node `name` whose record holds `uid` (`None`: no record that
+    /// decodes, so nothing is on it).
+    fn on(&self, name: &Name, uid: Option<Uuid>) -> impl Iterator<Item = &Key> {
+        uid.and_then(|u| self.0.get(&(name.clone(), u)))
+            .into_iter()
+            .flatten()
+    }
+}
+
 impl<G: Hash + Eq> Groups<G> {
     fn set(&mut self, g: G, key: &Key, add: bool) {
         if add {
@@ -355,6 +370,7 @@ impl<T, B> Table<T, B> {
 /// An instance, as far as its node's set needs it.
 struct Inst {
     node: Option<Name>,
+    node_uid: Option<Uuid>,
     /// The networks of its interfaces, in its project.
     networks: Vec<(Scope, Name)>,
     /// As its node gets it.
@@ -377,6 +393,7 @@ enum Hold {
 
 struct Pool {
     node: Name,
+    node_uid: Option<Uuid>,
     claimed: bool,
     uid: Uuid,
     bytes: Arc<[u8]>,
@@ -402,6 +419,7 @@ struct VType {
 
 struct Img {
     node: Option<Name>,
+    node_uid: Option<Uuid>,
     importing: bool,
     bytes: Arc<[u8]>,
     uid: Uuid,
@@ -419,6 +437,8 @@ pub(crate) struct MemberRow {
 
 /// A node record, as far as nodes need it.
 struct NodeRow {
+    /// The name its key holds (#181: the record under a node's key is that node's, as the
+    /// guarded writes and the full reads take it; what its metadata says is not looked at).
     name: Name,
     uid: Uuid,
     /// What its node is told of its roles ([`World::roles_of`]).
@@ -435,16 +455,33 @@ struct RemovalRow {
     over: bool,
 }
 
-/// Every object that reaches nodes, decoded once, and the node identities' key hashes.
+/// A node identity, as far as the index checks callers with it: its recorded key hash and the
+/// node's unique id (`None`: an identity of an earlier release, which admits no one, #181).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IdentityRow {
+    spki: String,
+    uid: Option<Uuid>,
+}
+
+impl IdentityRow {
+    fn of(i: torngat_pki::NodeIdentity) -> Self {
+        Self {
+            spki: i.spki_sha256,
+            uid: i.node_uid,
+        }
+    }
+}
+
+/// Every object that reaches nodes, decoded once, and the node identities' key hashes and ids.
 #[derive(Default)]
 pub(crate) struct World {
     instances: Table<Inst, Hold>,
-    instances_on: Groups<Name>,
+    instances_on: Groups<NodeRef>,
     instances_with: Groups<(Scope, Name)>,
     instances_held: Groups<Option<Name>>,
     instances_by_uid: Groups<Uuid>,
     pools: Table<Pool>,
-    pools_on: Groups<Name>,
+    pools_on: Groups<NodeRef>,
     pools_by_uid: Groups<Uuid>,
     volumes: Table<Vol>,
     volumes_on: Groups<Uuid>,
@@ -456,19 +493,18 @@ pub(crate) struct World {
     /// that it never goes back.
     settings_rev: u64,
     images: Table<Img>,
-    images_on: Groups<Name>,
+    images_on: Groups<NodeRef>,
     images_by_uid: Groups<Uuid>,
     networks: Table<Network>,
     networks_named: Groups<(Scope, Name)>,
     providers: Table<ProviderNetwork>,
     hosts: Table<HostNetwork>,
-    hosts_on: Groups<Name>,
+    hosts_on: Groups<NodeRef>,
     /// The node records.
     nodes: Table<NodeRow>,
-    nodes_named: Groups<Name>,
     nodes_by_uid: Groups<Uuid>,
-    /// An identity's recorded key hash.
-    identities: Table<String>,
+    /// An identity's recorded key hash and node id.
+    identities: Table<IdentityRow>,
     /// The member records (`torngat_members`), by key, and by their node.
     members: Table<MemberRow>,
     members_of: Groups<Name>,
@@ -617,6 +653,7 @@ impl World {
                 let row = value.map(|v| {
                     unit(decode::<StoragePool>(v).map(|p| Pool {
                         node: p.spec.node,
+                        node_uid: p.status.node_uid,
                         claimed: p.status.claimed,
                         uid: p.metadata.uid,
                         bytes: v.into(),
@@ -694,6 +731,7 @@ impl World {
                         importing: i.status.phase == ImagePhase::Importing
                             && i.metadata.delete_time.is_none(),
                         node: i.status.node,
+                        node_uid: i.status.node_uid,
                         bytes: v.into(),
                         uid: i.metadata.uid,
                         rev: revision,
@@ -762,9 +800,10 @@ impl World {
                 );
             }
             Kind::Node => {
+                let named = crate::node_refs::node_name(key);
                 let row = value.map(|v| {
                     unit(decode::<Node>(v).map(|n| NodeRow {
-                        name: n.metadata.name,
+                        name: named.clone().unwrap_or(n.metadata.name),
                         uid: n.metadata.uid,
                         roles: n.spec.roles,
                         phase: n.status.phase,
@@ -787,13 +826,12 @@ impl World {
                     |_, _| false,
                 );
                 if gone {
-                    let name = key.as_str().rsplit('/').next().unwrap_or_default();
-                    t.node_gone = Name::new(name).ok();
+                    t.node_gone = named;
                 }
             }
             Kind::Identity => {
                 let row = value
-                    .map(|v| unit(decode::<torngat_pki::NodeIdentity>(v).map(|i| i.spki_sha256)));
+                    .map(|v| unit(decode::<torngat_pki::NodeIdentity>(v).map(IdentityRow::of)));
                 let row = self.noted(key, revision, row);
                 self.identities.replace(key, row);
                 // Its node's streams check it again.
@@ -892,14 +930,14 @@ impl World {
 
     /// How many node identities differ between this index and `rows`, a read of every identity
     /// as of the index's own revision (7d, Q147 b): a key on one side only, or a recorded key
-    /// hash that differs, decoded as [`World::apply`] decodes it (a value that does not decode
-    /// equals only another that does not). Both sides come from the store: plain equality.
+    /// hash or node id that differs, decoded as [`World::apply`] decodes it (a value that does not
+    /// decode equals only another that does not). Both sides come from the store: plain equality.
     fn identities_differ(&self, rows: &[(Key, Versioned)]) -> usize {
-        let read: BTreeMap<&Key, Result<String, ()>> = rows
+        let read: BTreeMap<&Key, Result<IdentityRow, ()>> = rows
             .iter()
             .map(|(k, v)| {
                 let hash = decode::<torngat_pki::NodeIdentity>(&v.value)
-                    .map(|i| i.spki_sha256)
+                    .map(IdentityRow::of)
                     .map_err(drop);
                 (k, hash)
             })
@@ -947,8 +985,8 @@ impl World {
     fn link_instance(&mut self, key: &Key, row: &Result<Inst, Hold>, add: bool, t: &mut Touched) {
         match row {
             Ok(i) => {
-                if let Some(n) = &i.node {
-                    self.instances_on.set(n.clone(), key, add);
+                if let (Some(n), Some(u)) = (&i.node, i.node_uid) {
+                    self.instances_on.set((n.clone(), u), key, add);
                 }
                 self.instances_by_uid.set(i.uid, key, add);
                 for r in &i.networks {
@@ -971,7 +1009,9 @@ impl World {
     fn link_pool(&mut self, key: &Key, row: &Result<Pool, ()>, add: bool, t: &mut Touched) {
         match row {
             Ok(p) => {
-                self.pools_on.set(p.node.clone(), key, add);
+                if let Some(u) = p.node_uid {
+                    self.pools_on.set((p.node.clone(), u), key, add);
+                }
                 self.pools_by_uid.set(p.uid, key, add);
                 t.node(Some(&p.node));
             }
@@ -996,8 +1036,8 @@ impl World {
     fn link_image(&mut self, key: &Key, row: &Result<Img, ()>, add: bool, t: &mut Touched) {
         match row {
             Ok(i) => {
-                if let Some(n) = &i.node {
-                    self.images_on.set(n.clone(), key, add);
+                if let (Some(n), Some(u)) = (&i.node, i.node_uid) {
+                    self.images_on.set((n.clone(), u), key, add);
                 }
                 self.images_by_uid.set(i.uid, key, add);
                 t.node(i.node.as_ref());
@@ -1022,7 +1062,9 @@ impl World {
     fn link_host(&mut self, key: &Key, row: &Result<HostNetwork, ()>, add: bool, t: &mut Touched) {
         match row {
             Ok(h) => {
-                self.hosts_on.set(h.spec.node.clone(), key, add);
+                if let Some(u) = h.status.node_uid {
+                    self.hosts_on.set((h.spec.node.clone(), u), key, add);
+                }
                 t.node(Some(&h.spec.node));
             }
             Err(()) => t.all = true,
@@ -1032,7 +1074,6 @@ impl World {
     fn link_node(&mut self, key: &Key, row: &Result<NodeRow, ()>, add: bool, t: &mut Touched) {
         match row {
             Ok(r) => {
-                self.nodes_named.set(r.name.clone(), key, add);
                 self.nodes_by_uid.set(r.uid, key, add);
                 t.node(Some(&r.name));
             }
@@ -1245,12 +1286,15 @@ impl World {
 
     #[cfg(test)]
     fn instances_of(&self, node: &Name) -> Result<Vec<Vec<u8>>, Held> {
-        if self.instances_held.any(&None) || self.instances_held.any(&Some(node.clone())) {
+        if self.instances_held.any(&None)
+            || self.instances_held.any(&Some(node.clone()))
+            || self.own_record_unreadable(node)
+        {
             return Err(Held);
         }
         Ok(self
             .instances_on
-            .get(node)
+            .on(node, self.node_uid(node))
             .filter_map(|k| self.instances.ok(k))
             .map(|i| i.bytes.to_vec())
             .collect())
@@ -1258,7 +1302,9 @@ impl World {
 
     #[cfg(test)]
     fn storage_of(&self, node: &Name) -> Option<NodeStorage> {
-        if self.pools.bad + self.volumes.bad + self.volume_types.bad + self.images.bad > 0 {
+        if self.pools.bad + self.volumes.bad + self.volume_types.bad + self.images.bad > 0
+            || self.own_record_unreadable(node)
+        {
             return None;
         }
         let settings = match &self.settings {
@@ -1269,7 +1315,7 @@ impl World {
         // Deleted ones too, until the node released them.
         let (pools, mine): (Vec<_>, BTreeSet<_>) = self
             .pools_on
-            .get(node)
+            .on(node, self.node_uid(node))
             .filter_map(|k| self.pools.ok(k))
             .filter(|p| p.claimed)
             .map(|p| (p.bytes.to_vec(), p.uid))
@@ -1291,7 +1337,7 @@ impl World {
             .collect();
         let images = self
             .images_on
-            .get(node)
+            .on(node, self.node_uid(node))
             .filter_map(|k| self.images.ok(k))
             .filter(|i| i.importing)
             .map(|i| i.bytes.to_vec())
@@ -1313,9 +1359,10 @@ impl World {
         if bad > 0 {
             return None;
         }
+        let me = self.node_uid(node);
         let named: BTreeSet<&(Scope, Name)> = self
             .instances_on
-            .get(node)
+            .on(node, me)
             .filter_map(|k| self.instances.ok(k))
             .flat_map(|i| &i.networks)
             .collect();
@@ -1345,26 +1392,47 @@ impl World {
             .collect();
         let host_networks = self
             .hosts_on
-            .get(node)
+            .on(node, me)
             .filter_map(|k| self.hosts.ok(k))
             .cloned()
             .collect();
-        let me = self
-            .nodes_named
-            .get(node)
-            .find_map(|k| self.nodes.ok(k))
-            .map(|r| r.uid);
         interfaces::node_networks(networks, provider_networks, host_networks, me).ok()
     }
 
-    /// Whether `cert` is valid now and for the key `node` is enrolled with, by its identity here.
-    fn admits(&self, node: &Name, cert: &[u8]) -> Result<(), tonic::Status> {
+    /// The unique id of the node record of `node` (the one under its key, as the guarded writes
+    /// and the full reads take it), if it decodes (#181): objects are on that node only by this
+    /// id.
+    fn node_uid(&self, node: &Name) -> Option<Uuid> {
+        keys::node(node)
+            .ok()
+            .and_then(|k| self.nodes.ok(&k))
+            .map(|r| r.uid)
+    }
+
+    /// Whether the record under `node`'s key is there and does not decode: the node may still be
+    /// served (by its identity), but what it is wanted to hold is unknown, not empty (#181), so its
+    /// instances and storage are unavailable (its networks are held back by any such record).
+    fn own_record_unreadable(&self, node: &Name) -> bool {
+        keys::node(node)
+            .ok()
+            .and_then(|k| self.nodes.rows.get(&k))
+            .is_some_and(Result::is_err)
+    }
+
+    /// Whether `cert` is valid now and for the key `node` is enrolled with, by its identity here;
+    /// the node's id, from that identity. One node, one uid (#181): a node record of the name
+    /// that holds another id serves no one.
+    fn admits(&self, node: &Name, cert: &[u8]) -> Result<Uuid, tonic::Status> {
         identity::check_valid(cert, OffsetDateTime::now_utc())?;
         let recorded = keys::node_identity(node)
             .ok()
             .and_then(|k| self.identities.rows.get(&k))
-            .map(|r| r.as_ref().map(String::as_str).map_err(|_| ()));
-        identity::admits(cert, recorded)
+            .map(|r| r.as_ref().map(|r| (r.spki.as_str(), r.uid)).map_err(|_| ()));
+        let uid = identity::admits(cert, recorded)?;
+        match self.node_uid(node) {
+            Some(record) if record != uid => Err(crate::service::another_enrollment()),
+            _ => Ok(uid),
+        }
     }
 
     /// Whether `node` registered: it has a record past `joining` and `provisioning`
@@ -1406,6 +1474,7 @@ fn instance_row(v: &[u8], rev: u64) -> Result<Inst, (Hold, Category)> {
                 .map(|f| (i.metadata.scope.clone(), f.network.clone()))
                 .collect(),
             node: i.status.node,
+            node_uid: i.status.node_uid,
             bytes: crate::service::for_node(v).into(),
             uid: i.metadata.uid,
             rev,
@@ -2016,18 +2085,23 @@ impl NodeIndex {
     }
 
     /// What a stream of `node`, whose certificate is `cert`, has now: as [`NodeIndex::serving`],
-    /// and refused once the node's identity no longer admits the certificate.
-    pub(crate) fn view(&self, node: &Name, cert: &[u8]) -> View {
+    /// and refused once the node's identity no longer admits the certificate, or is of another
+    /// enrollment than the stream's (#181).
+    pub(crate) fn view(&self, node: &identity::Caller, cert: &[u8]) -> View {
         let st = self.shared.read();
         match self.may(&st) {
-            View::Ready(served) => match st.world.admits(node, cert) {
-                Err(s) => View::Refused(s),
-                // A member that does not lead serves a member of the store no stream (Q175 a):
-                // it ends as when this replica no longer serves (as not current, for a stream it
-                // served as a member that does not lead).
-                Ok(()) if served == As::Follower && st.world.is_member(node) => View::Unavailable,
-                Ok(()) => View::Ready(served),
-            },
+            View::Ready(served) => {
+                match st.world.admits(node, cert).and_then(|uid| node.still(uid)) {
+                    Err(s) => View::Refused(s),
+                    // A member that does not lead serves a member of the store no stream (Q175 a):
+                    // it ends as when this replica no longer serves (as not current, for a stream it
+                    // served as a member that does not lead).
+                    Ok(()) if served == As::Follower && st.world.is_member(node) => {
+                        View::Unavailable
+                    }
+                    Ok(()) => View::Ready(served),
+                }
+            }
             other => other,
         }
     }
@@ -2060,12 +2134,15 @@ impl NodeIndex {
     /// it. `None` if the index cannot tell now (being built, unavailable, serving no stream under
     /// either rule of [`decide`], or slower than [`HEARTBEAT_SYNC`]): the leader asks the store;
     /// a member that does not lead refuses (7d), and never reads the store.
+    /// Its answer is the node's id, from its identity (#181).
     pub(crate) async fn heartbeat(
         &self,
         node: &Name,
         cert: &[u8],
-    ) -> Option<Result<(), tonic::Status>> {
-        self.heartbeat_served(node, cert).await.map(|r| r.map(drop))
+    ) -> Option<Result<Uuid, tonic::Status>> {
+        self.checked(node, cert, true)
+            .await
+            .map(|r| r.map(|(_, uid)| uid))
     }
 
     /// [`NodeIndex::heartbeat`], and under whose rule the index answered it ([`As`]): only the
@@ -2075,7 +2152,9 @@ impl NodeIndex {
         node: &Name,
         cert: &[u8],
     ) -> Option<Result<As, tonic::Status>> {
-        self.checked(node, cert, true).await
+        self.checked(node, cert, true)
+            .await
+            .map(|r| r.map(|(served, _)| served))
     }
 
     /// The 5 s check of an open stream on a member that does not lead (7d, Q147 b): the
@@ -2083,21 +2162,25 @@ impl NodeIndex {
     /// for it (a read index of the leader asked after the call). A check that cannot be made
     /// (the batch failed, or this replica serves no stream now) is no refusal: `Ok`, and the rule
     /// of [`decide`] stops and ends the stream if this replica stays unable to serve.
-    pub(crate) async fn recheck(&self, node: &Name, cert: &[u8]) -> Result<(), tonic::Status> {
+    pub(crate) async fn recheck(
+        &self,
+        node: &identity::Caller,
+        cert: &[u8],
+    ) -> Result<(), tonic::Status> {
         self.checked(node, cert, false)
             .await
-            .map_or(Ok(()), |r| r.map(drop))
+            .map_or(Ok(()), |r| r.and_then(|(_, uid)| node.still(uid)))
     }
 
     /// `node`'s certificate `cert` checked against the index after a sync made for it (and its
-    /// node record when `registered`), and under whose rule it was served; `None` if it cannot
-    /// tell.
+    /// node record when `registered`), under whose rule it was served and the node's id; `None`
+    /// if it cannot tell.
     async fn checked(
         &self,
         node: &Name,
         cert: &[u8],
         registered: bool,
-    ) -> Option<Result<As, tonic::Status>> {
+    ) -> Option<Result<(As, Uuid), tonic::Status>> {
         if !tokio::time::timeout(self.shared.timing.heartbeat, self.sync())
             .await
             .unwrap_or(false)
@@ -2108,12 +2191,12 @@ impl NodeIndex {
         let Serves::Serve(served) = self.shared.serves(&st) else {
             return None;
         };
-        Some(st.world.admits(node, cert).and_then(|()| {
+        Some(st.world.admits(node, cert).and_then(|uid| {
             if served == As::Follower && st.world.is_member(node) {
                 // A member of the store takes its stream from the leader (Q175 a).
                 Err(crate::leader::not_current())
             } else if !registered || st.world.registered(node) {
-                Ok(served)
+                Ok((served, uid))
             } else {
                 Err(tonic::Status::failed_precondition("register first"))
             }
@@ -3008,6 +3091,19 @@ pub(crate) mod oracle {
 
     /// What `node` would be sent by reading everything from the store.
     pub(crate) async fn set_for(store: &Store, node: &Name) -> Result<NodeSet, StoreError> {
+        // The node's own record does not decode: nothing of it is known (#181).
+        let key = keys::node(node).map_err(|e| StoreError::Raft(e.to_string()))?;
+        if store
+            .get(&key)
+            .await?
+            .is_some_and(|v| serde_json::from_slice::<torngat_api::node::Node>(&v.value).is_err())
+        {
+            return Ok(NodeSet {
+                instances: Err(Held),
+                storage: None,
+                networks: None,
+            });
+        }
         let instances = crate::service::assigned_to(store, node).await?;
         let storage = match storage::assigned_storage(store, node).await {
             Ok(st) => match crate::images::assigned_images(store, node).await {

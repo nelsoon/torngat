@@ -71,7 +71,7 @@ fn removal_key(node: &str) -> Key {
 
 /// Node `node`, holding `compute`, with an instance `vm` on it.
 async fn node_with_an_instance(e: &Env, node: &str) {
-    let record = json!({"metadata": {"name": node, "scope": {"kind": "platform"}},
+    let record = json!({"metadata": {"name": node, "scope": {"kind": "platform"}, "uid": uid_of(node)},
         "spec": {"roles": ["compute"]}, "status": {}});
     e.store
         .put(
@@ -85,7 +85,7 @@ async fn node_with_an_instance(e: &Env, node: &str) {
         "metadata": {"name": "vm", "scope": {"kind": "project", "org": "acme", "project": "web"},
                      "uid": uuid::Uuid::now_v7(), "generation": 1},
         "spec": {"vcpus": 1, "memory_mib": 64},
-        "status": {"node": node, "phase": "running"},
+        "status": {"node": node, "node_uid": uid_of(node), "phase": "running"},
     });
     e.store
         .put(
@@ -168,6 +168,39 @@ async fn taking_compute_away_opens_its_removal_in_the_same_write() {
     assert_eq!(entry["role"], "compute", "{v}");
     assert_eq!(entry["compute"]["number"], 1, "{v}");
     assert_eq!(entry["compute"]["holders"][0]["instance"], "acme/web/vm");
+    e.store.shutdown().await.unwrap();
+}
+
+/// #181: an instance whose `node_uid` is not its node record's id (placed on an earlier node of
+/// the name) is on no node: taking `compute` away opens the removal (it always does) with no
+/// holder, where the same instance with the node's id holds it (the control:
+/// `taking_compute_away_opens_its_removal_in_the_same_write`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_on_no_node_holds_no_removal_in_the_api() {
+    let e = env().await;
+    node_with_an_instance(&e, "n1").await;
+    let key = Key::new(
+        "compute",
+        ["orgs", "acme", "projects", "web", "instances", "vm"],
+    )
+    .unwrap();
+    let mut v: Value =
+        serde_json::from_slice(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
+    v["status"]["node_uid"] = json!(uuid::Uuid::now_v7());
+    e.store
+        .put(key, serde_json::to_vec(&v).unwrap(), Precondition::None)
+        .await
+        .unwrap();
+    let (s, v) = set_roles(&e, "n1", json!([])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let entry = &v["status"]["role_removals"][0];
+    assert_eq!(entry["role"], "compute", "{v}");
+    assert!(
+        entry["compute"]["holders"]
+            .as_array()
+            .is_none_or(|h| h.is_empty()),
+        "{v}"
+    );
     e.store.shutdown().await.unwrap();
 }
 
@@ -602,4 +635,10 @@ async fn compute_taken_from_a_joining_node_opens_no_removal() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(record(&e, "n1").await.map(|(_, r)| r.number), Some(1));
     e.store.shutdown().await.unwrap();
+}
+
+/// The unique id of test node `node`: its record holds it, and what is placed on it copies it
+/// (#181).
+fn uid_of(node: &str) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, node.as_bytes())
 }

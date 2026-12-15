@@ -611,7 +611,12 @@ async fn a_revoked_node_is_refused_by_a_follower() {
     store
         .put(
             identity.clone(),
-            serde_json::to_vec(&other.identity(torngat_pki::KeyStorage::File).unwrap()).unwrap(),
+            serde_json::to_vec(
+                &other
+                    .identity(torngat_pki::KeyStorage::File, node_uid("n1"))
+                    .unwrap(),
+            )
+            .unwrap(),
             Precondition::None,
         )
         .await
@@ -639,7 +644,7 @@ async fn a_stream_on_a_follower_ends_when_its_node_is_revoked() {
     );
     rx.recv().await.unwrap().unwrap();
     assert!(matches!(
-        index.view(&n("n1"), &cert),
+        index.view(&caller("n1"), &cert),
         View::Ready(As::Follower)
     ));
     store
@@ -673,7 +678,7 @@ async fn a_stream_on_a_follower_passes_its_recheck() {
             recheck: Duration::from_millis(200),
             ..crate::sync_service::SyncCtx::new(index.clone(), store.clone())
         },
-        n("n1"),
+        caller("n1"),
         cert,
         tokio_stream::iter(pages),
         tx,
@@ -747,13 +752,13 @@ async fn a_follower_that_is_not_current_sends_nothing() {
     // No leader known: a fresh copy serves nothing; the stream waits.
     *faults.leading.lock().unwrap() = Some(Leading::Nobody);
     assert!(index.sync().await, "the copy is fresh");
-    assert!(matches!(index.view(&n("n1"), &cert), View::Wait));
+    assert!(matches!(index.view(&caller("n1"), &cert), View::Wait));
     assert_eq!(index.off_leader(), OffLeader::NotCurrent);
     assert!(index.heartbeat(&n("n1"), &cert).await.is_none());
     *faults.leading.lock().unwrap() = None;
     assert!(index.sync().await);
     assert!(matches!(
-        index.view(&n("n1"), &cert),
+        index.view(&caller("n1"), &cert),
         View::Ready(As::Follower)
     ));
 
@@ -761,7 +766,7 @@ async fn a_follower_that_is_not_current_sends_nothing() {
     reads.fail.store(true, SeqCst);
     let cut = std::time::Instant::now();
     until("behind", Duration::from_secs(2), || {
-        matches!(index.view(&n("n1"), &cert), View::Wait)
+        matches!(index.view(&caller("n1"), &cert), View::Wait)
     })
     .await;
     store
@@ -808,7 +813,10 @@ async fn a_fresh_member_that_does_not_vote_serves_no_stream() {
     faults.not_voter.store(true, SeqCst);
     assert!(index.sync().await, "fresh");
     assert_eq!(index.shared.current.follow(), Follow::Fresh);
-    assert!(matches!(index.view(&n("n1"), &cert), View::Unavailable));
+    assert!(matches!(
+        index.view(&caller("n1"), &cert),
+        View::Unavailable
+    ));
     assert_eq!(index.off_leader(), crate::leader::OffLeader::NotCurrent);
     let mut rx = stream(&index, &store, "n1", cert, crate::service::STREAM_SYNC);
     let end = rx.recv().await.unwrap().unwrap_err();
@@ -890,8 +898,12 @@ async fn an_identity_written_during_the_read_is_no_difference() {
     assert!(index.sync().await);
     let builds = index.builds();
     let issued = ca.issue_node(&n("n1")).unwrap();
-    let value =
-        serde_json::to_vec(&issued.identity(torngat_pki::KeyStorage::File).unwrap()).unwrap();
+    let value = serde_json::to_vec(
+        &issued
+            .identity(torngat_pki::KeyStorage::File, node_uid("n1"))
+            .unwrap(),
+    )
+    .unwrap();
     let started = std::time::Instant::now();
     let mut writes = 0;
     while started.elapsed() < Duration::from_secs(3) {
@@ -1079,20 +1091,20 @@ async fn a_follower_that_takes_over_keeps_its_streams() {
     );
     rx.recv().await.unwrap().unwrap();
     assert!(matches!(
-        index.view(&n("n1"), &cert),
+        index.view(&caller("n1"), &cert),
         View::Ready(As::Follower)
     ));
     // It takes itself for the leader; its first confirmation has not come yet.
     faults.follower.store(false, SeqCst);
     assert!(matches!(
-        index.view(&n("n1"), &cert),
+        index.view(&caller("n1"), &cert),
         View::Ready(As::Follower)
     ));
     faults.not_leader.store(false, SeqCst);
     assert!(index.sync().await, "confirmed");
     let asked = reads.asked.load(SeqCst);
     assert!(matches!(
-        index.view(&n("n1"), &cert),
+        index.view(&caller("n1"), &cert),
         View::Ready(As::Leader)
     ));
     assert!(index.sync().await);
@@ -1144,7 +1156,7 @@ async fn a_stream_opened_before_the_first_confirmation_goes_on() {
     faults.follower.store(false, SeqCst);
     faults.not_leader.store(false, SeqCst);
     assert!(matches!(
-        index.view(&n("n1"), &cert),
+        index.view(&caller("n1"), &cert),
         View::Ready(As::Follower)
     ));
     let mut rx = stream(
@@ -1156,7 +1168,7 @@ async fn a_stream_opened_before_the_first_confirmation_goes_on() {
     );
     rx.recv().await.unwrap().unwrap();
     assert!(matches!(
-        index.view(&n("n1"), &cert),
+        index.view(&caller("n1"), &cert),
         View::Ready(As::Leader)
     ));
     store
@@ -1347,7 +1359,10 @@ async fn a_removed_controller_is_never_current() {
     reads.fail.store(true, SeqCst);
     assert!(!index.sync().await);
     assert_eq!(index.off_leader(), crate::leader::OffLeader::NotCurrent);
-    assert!(matches!(index.view(&n("n1"), &cert), View::Unavailable));
+    assert!(matches!(
+        index.view(&caller("n1"), &cert),
+        View::Unavailable
+    ));
     let s = crate::service::heartbeat_check(&index, &store, &n("n1"), &cert)
         .await
         .unwrap_err();
@@ -1392,7 +1407,7 @@ async fn a_follower_deposed_soon_after_it_took_over_ends_its_streams() {
     faults.not_leader.store(false, SeqCst);
     assert!(index.sync().await, "confirmed");
     assert!(matches!(
-        index.view(&n("n1"), &cert),
+        index.view(&caller("n1"), &cert),
         View::Ready(As::Leader)
     ));
     // Deposed at once, well within 3 s of its last read index as a follower.
@@ -1454,7 +1469,7 @@ async fn a_leaders_stream_does_not_go_on_as_a_followers() {
     );
     rx.recv().await.unwrap().unwrap();
     assert!(matches!(
-        index.view(&n("n1"), &cert),
+        index.view(&caller("n1"), &cert),
         View::Ready(As::Leader)
     ));
     // The identity read is due long since when it is deposed.
@@ -1469,7 +1484,7 @@ async fn a_leaders_stream_does_not_go_on_as_a_followers() {
     faults.late.store(true, SeqCst);
     faults.follower.store(true, SeqCst);
     until("fresh as a follower", Duration::from_secs(5), || {
-        matches!(index.view(&n("n1"), &cert), View::Ready(As::Follower))
+        matches!(index.view(&caller("n1"), &cert), View::Ready(As::Follower))
     })
     .await;
     let end = tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -1674,7 +1689,7 @@ async fn a_member_record_written_while_a_stream_drains_sends_nothing_more() {
     for served in [As::Leader, As::Follower] {
         let (tx, _rx) = mpsc::channel(crate::sync_service::SEND_QUEUE);
         let opened = index
-            .open_stream(&n("n1"), &cert, (&[], &kinds), &[], tx.downgrade())
+            .open_stream(&caller("n1"), &cert, (&[], &kinds), &[], tx.downgrade())
             .unwrap();
         let plan =
             crate::sync_plan::plan(&opened.wanted, &[], &opened.declared, opened.compared).unwrap();
@@ -1738,7 +1753,7 @@ async fn a_followers_stream_blocked_when_its_node_becomes_a_member_sends_nothing
             send_wait: Duration::from_secs(60),
             ..crate::sync_service::SyncCtx::new(index.clone(), store.clone())
         },
-        n("n1"),
+        caller("n1"),
         cert,
         tokio_stream::iter(pages),
         tx,
@@ -1862,7 +1877,7 @@ async fn a_deposed_leader_ends_its_streams() {
     );
     rx.recv().await.unwrap().unwrap();
     assert!(matches!(
-        index.view(&n("n1"), &cert),
+        index.view(&caller("n1"), &cert),
         View::Ready(As::Leader)
     ));
     *faults.leading.lock().unwrap() = Some(Leading::Other(Known {

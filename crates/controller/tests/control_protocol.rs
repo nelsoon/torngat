@@ -469,7 +469,7 @@ async fn a_node_that_comes_back_one_number_lower_is_served() {
     let o = serde_json::json!({
         "metadata": {"name": "vm-1", "scope": scope, "uid": uid, "generation": 2},
         "spec": {"vcpus": 1, "memory_mib": 64},
-        "status": {"node": "n1", "phase": "scheduled"},
+        "status": {"node": "n1", "node_uid": common::node_uid("n1"), "phase": "scheduled"},
     });
     e.store
         .put(

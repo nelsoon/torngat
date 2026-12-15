@@ -457,6 +457,7 @@ fn rows(k2: &Peer, k3: &Peer) -> Vec<(Key, Vec<u8>)> {
             expire_time: time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(36_500),
         }),
         ak_sha256: None,
+        node_uid: Some(uuid::Uuid::now_v7()),
     };
     let s4: SocketAddr = "192.0.2.4:7445".parse().unwrap();
     let s5: SocketAddr = "192.0.2.5:7445".parse().unwrap();
@@ -1060,6 +1061,86 @@ fn a_void_controller_runs_no_store_and_no_api() {
     assert!(log.contains("this controller stood down"), "{log}");
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
     assert!(!ok && out.contains("stood down"), "{out}");
+}
+
+/// #181: `torngatd init` makes one node id for the first node, in its identity and its record.
+#[test]
+fn init_gives_one_uid_to_the_identity_and_the_record() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("n1");
+    let init = [
+        "init",
+        "--name",
+        "n1",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+        "--admin-key",
+        &KEY.1,
+    ];
+    let o = torngatd(&init, &data, "");
+    assert!(o.status.success(), "{}", said(&o).1);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (identity, record) = rt.block_on(async {
+        let s = Store::open(
+            common::ctl(&data).join("store"),
+            1,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        s.raft()
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(1, "leads alone")
+            .await
+            .unwrap();
+        let get = async |k: Key| s.get(&k).await.unwrap().unwrap().value;
+        let i: torngat_pki::NodeIdentity = serde_json::from_slice(
+            &get(torngat_controller::keys::node_identity(&name("n1")).unwrap()).await,
+        )
+        .unwrap();
+        let r: torngat_api::node::Node =
+            serde_json::from_slice(&get(node_key("n1")).await).unwrap();
+        s.shutdown().await.unwrap();
+        (i.node_uid, r.metadata.uid)
+    });
+    assert_eq!(identity, Some(record));
+    assert_ne!(record, uuid::Uuid::nil());
+}
+
+/// #181: `recover-store` refuses a store that holds a node identity without a node id (made by
+/// an earlier release), before anything is written, with the start's message.
+#[test]
+fn recover_store_refuses_an_identity_without_a_node_uid() {
+    let lost = Lost::with(async |stores, _| {
+        let k = torngat_controller::keys::node_identity(&name("k3")).unwrap();
+        let old = serde_json::json!({
+            "spki_sha256": "00".repeat(32), "key_storage": "file",
+            "issue_time": "2026-01-01T00:00:00Z", "not_after": "2027-01-01T00:00:00Z",
+        });
+        let last = stores[0]
+            .put(k, serde_json::to_vec(&old).unwrap(), Precondition::None)
+            .await
+            .unwrap();
+        for s in &stores[1..] {
+            s.raft()
+                .wait(Some(Duration::from_secs(30)))
+                .applied_index_at_least(Some(last), "applied")
+                .await
+                .unwrap();
+        }
+    });
+    let before = trees(&lost.data);
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(
+        !ok && out.contains("holds a node identity without a node id")
+            && out.contains("set the cluster up again"),
+        "{out}"
+    );
+    assert!(trees(&lost.data) == before, "a refusal changed the node");
 }
 
 /// Row 12: another voter answers the probe: refused, every file of the node as it was. An answer

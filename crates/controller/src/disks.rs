@@ -28,10 +28,12 @@ use crate::scheduler::ScheduleError;
 use crate::storage::{PlaceError, all, get, modify, place_volume, rounded, usable};
 use crate::{Controller, keys};
 
-/// Every instance, pool, type and volume, read once per pass.
+/// Every instance, pool, type and volume, and the id of each node record, read once per pass.
 #[derive(Debug)]
 pub struct World {
     pub instances: Vec<Instance>,
+    /// The unique id of each node record, by name (#181): an object is on a node by this id.
+    nodes: crate::node_refs::NodeUids,
     volumes: BTreeMap<Scope, BTreeMap<Name, Volume>>,
     /// Scope and name of each volume, by uid.
     by_uid: BTreeMap<Uuid, (Scope, Name)>,
@@ -52,6 +54,7 @@ impl World {
         ) else {
             return Ok(None);
         };
+        let nodes = crate::node_refs::node_uids(store).await?;
         let mut by_scope: BTreeMap<Scope, BTreeMap<Name, Volume>> = BTreeMap::new();
         let mut by_uid = BTreeMap::new();
         for (v, _) in volumes {
@@ -66,6 +69,7 @@ impl World {
         }
         Ok(Some(Self {
             instances: instances.into_iter().map(|(i, _)| i).collect(),
+            nodes,
             volumes: by_scope,
             by_uid,
             images: images
@@ -129,13 +133,38 @@ impl World {
         })
     }
 
-    /// The node of a placed volume's pool.
-    fn node_of(&self, v: &Volume) -> Option<&Name> {
+    /// The node of a placed volume's pool, by name and id; `None` also for a pool on no node
+    /// (#181: its node's record under that name holds another id, or none).
+    fn node_of(&self, v: &Volume) -> Option<(&Name, Uuid)> {
         let r = v.status.pool.as_ref()?;
         self.pools
             .get(&r.name)
             .filter(|p| p.metadata.uid == r.uid)
-            .map(|p| &p.spec.node)
+            .and_then(|p| self.pool_node(p))
+    }
+
+    /// The node a pool is on, by name and id (#181), if its record under that name holds the
+    /// pool's `node_uid`.
+    fn pool_node<'a>(&self, p: &'a StoragePool) -> Option<(&'a Name, Uuid)> {
+        let u = p.status.node_uid?;
+        (self.nodes.get(&p.spec.node) == Some(&Ok(u))).then_some((&p.spec.node, u))
+    }
+
+    /// The node an instance is on, by name and id (#181), if its record under that name holds
+    /// the instance's `node_uid`.
+    pub(crate) fn instance_node<'a>(&self, inst: &'a Instance) -> Option<(&'a Name, Uuid)> {
+        let n = inst.status.node.as_ref()?;
+        let u = inst.status.node_uid?;
+        (self.nodes.get(n) == Some(&Ok(u))).then_some((n, u))
+    }
+
+    /// Why an instance that names a node is on no node (#181); `None` while it is on it, or while
+    /// its node's record does not decode (nothing is decided from it).
+    pub(crate) fn instance_off(&self, inst: &Instance) -> Option<&'static str> {
+        let n = inst.status.node.as_ref()?;
+        crate::node_refs::off(&self.nodes, n, inst.status.node_uid)
+            .ok()
+            .flatten()
     }
 }
 
@@ -175,8 +204,8 @@ fn refusal(v: &Volume, inst: &Instance, boot: Option<&Name>) -> Option<String> {
 /// What an instance's volumes ask of its node.
 #[derive(Debug, Default)]
 pub(crate) struct Needs {
-    /// The node that its placed volumes are on.
-    pub node: Option<Name>,
+    /// The node that its placed volumes are on, by name and id (#181).
+    pub node: Option<(Name, Uuid)>,
     /// Volumes still to be placed.
     pub pending: Vec<Volume>,
 }
@@ -197,33 +226,36 @@ pub(crate) fn needs(w: &World, inst: &Instance) -> Result<Needs, String> {
         if v.status.pool.is_none() {
             // Filled on the node that has its image.
             if let Some(f) = v.status.fill {
-                let node = w
+                let (node, uid) = w
                     .volume_by_uid(f.volume)
                     .and_then(|iv| w.node_of(iv))
                     .ok_or_else(|| format!("the image of volume {n} cannot be used now"))?;
                 match &out.node {
-                    Some(other) if other != node => {
+                    Some(other) if (&other.0, other.1) != (node, uid) => {
                         return Err("its volumes are on different nodes".into());
                     }
-                    _ => out.node = Some(node.clone()),
+                    _ => out.node = Some((node.clone(), uid)),
                 }
             }
             out.pending.push(v.clone());
             continue;
         }
-        let Some(node) = w.node_of(v) else {
+        let Some((node, uid)) = w.node_of(v) else {
             return Err(format!("volume {n} is being placed"));
         };
         match &out.node {
-            Some(other) if other != node => return Err("its volumes are on different nodes".into()),
-            _ => out.node = Some(node.clone()),
+            Some(other) if (&other.0, other.1) != (node, uid) => {
+                return Err("its volumes are on different nodes".into());
+            }
+            _ => out.node = Some((node.clone(), uid)),
         }
     }
     Ok(out)
 }
 
-/// Whether `pending` volumes can all be placed on `node` (an estimate: placement decides).
-pub(crate) fn fits(w: &World, node: &Name, pending: &[Volume]) -> bool {
+/// Whether `pending` volumes can all be placed on `node`, by name and id (an estimate: placement
+/// decides).
+pub(crate) fn fits(w: &World, node: (&Name, Uuid), pending: &[Volume]) -> bool {
     let mut taken: HashMap<&Name, u64> = HashMap::new();
     pending.iter().all(|v| {
         let Some(t) = w.types.get(&v.spec.volume_type) else {
@@ -240,7 +272,9 @@ pub(crate) fn fits(w: &World, node: &Name, pending: &[Volume]) -> bool {
                     .capacity_bytes
                     .saturating_sub(p.status.reserved_bytes())
                     .saturating_sub(taken.get(&p.metadata.name).copied().unwrap_or(0));
-                usable(p) && p.spec.node == *node && free >= rounded(p, v.spec.device_bytes())
+                usable(p)
+                    && w.pool_node(p) == Some(node)
+                    && free >= rounded(p, v.spec.device_bytes())
             });
         match pool {
             Some(p) => {
@@ -269,14 +303,14 @@ pub(crate) fn changed<T>(r: Result<T, PlaceError>) -> Result<usize, ScheduleErro
     }
 }
 
-/// Attaches `inst`'s volume `name` on `node`, placing it there first if needed. Returns whether it
-/// changed anything; `w` saves the reads when it is already done.
+/// Attaches `inst`'s volume `name` on `node` (by name and id, #181), placing it there first if
+/// needed. Returns whether it changed anything; `w` saves the reads when it is already done.
 pub(crate) async fn attach(
     ctl: &Controller,
     w: &World,
     inst: &Instance,
     name: &Name,
-    node: &Name,
+    node: (&Name, Uuid),
 ) -> Result<bool, String> {
     let scope = &inst.metadata.scope;
     let me = inst.metadata.uid;
@@ -317,8 +351,10 @@ pub(crate) async fn attach(
             .await
             .map_err(err)?
             .filter(|(p, _)| p.metadata.uid == pool.uid)
-            .map(|(p, _)| p.spec.node);
-        if on.as_ref() != Some(node) {
+            .is_some_and(|(p, _)| {
+                crate::node_refs::is_on(Some(&p.spec.node), p.status.node_uid, node)
+            });
+        if !on {
             return Err(format!("volume {name} is on another node"));
         }
         if v.status.attached_to == Some(me) {
@@ -343,13 +379,14 @@ pub(crate) async fn attach(
     Err(format!("volume {name} changed meanwhile"))
 }
 
-/// Attaches all of `inst`'s volumes on `node`. If one fails while the instance has no node yet,
-/// those this call attached are released again, so that they do not stay bound to it.
+/// Attaches all of `inst`'s volumes on `node` (by name and id). If one fails while the instance
+/// has no node yet, those this call attached are released again, so that they do not stay bound
+/// to it.
 pub(crate) async fn attach_all(
     ctl: &Controller,
     w: &World,
     inst: &Instance,
-    node: &Name,
+    node: (&Name, Uuid),
 ) -> Result<usize, String> {
     let mut done = Vec::new();
     let mut changed = 0;
@@ -394,8 +431,11 @@ pub async fn disks_once(ctl: &Controller) -> Result<(Option<World>, usize), Sche
     {
         let r = async {
             let mut n = boot_disk(ctl, &w, inst).await?;
-            if let Some(node) = &inst.status.node {
+            if let Some(node) = w.instance_node(inst) {
                 n += attach_all(ctl, &w, inst, node).await?;
+            } else if let Some(why) = w.instance_off(inst) {
+                // On no node (#181): nothing is attached for it, and its status says why.
+                return Err(why.to_owned());
             }
             Ok::<_, String>(n)
         }
@@ -667,12 +707,21 @@ mod tests {
         let put = |key: torngat_store::Key, v: serde_json::Value| {
             store.put(key, serde_json::to_vec(&v).unwrap(), Precondition::None)
         };
-        // A volume ready on a pool of n1.
+        // Node n1, and a volume ready on a pool of n1.
+        let n1 = crate::node_index::tests::node_uid("n1");
+        store
+            .put(
+                keys::node(&n("n1")).unwrap(),
+                crate::node_index::tests::node_record("n1", n1),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
         let pool: StoragePool = obj(
             "p1",
             json!({"kind": "platform"}),
             json!({"node": "n1", "driver": "lvm", "source": "data"}),
-            json!({"claimed": true, "ready": true}),
+            json!({"claimed": true, "ready": true, "node_uid": n1}),
         );
         put(
             keys::storage_pool(&n("p1")).unwrap(),
@@ -709,7 +758,7 @@ mod tests {
                 name,
                 project(),
                 spec,
-                json!({"phase": "running", "node": "n1"}),
+                json!({"phase": "running", "node": "n1", "node_uid": n1}),
             ))
             .unwrap();
             v["metadata"]["delete_time"] = json!("2026-12-04T00:00:00Z");
@@ -755,16 +804,89 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// #181: a node record that does not decode is unreadable, not gone: an instance on that node
+    /// gets no volume attached and no message; the same, its record readable, gets its volume.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_attached_on_a_node_whose_record_does_not_decode() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let ctl = Controller::new(
+            store.clone(),
+            std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let scope: Scope = serde_json::from_value(project()).unwrap();
+        let put = |key: torngat_store::Key, v: Vec<u8>| store.put(key, v, Precondition::None);
+        let n1 = crate::node_index::tests::node_uid("n1");
+        let nkey = keys::node(&n("n1")).unwrap();
+        put(nkey.clone(), b"not a node".to_vec()).await.unwrap();
+        let pool: StoragePool = obj(
+            "p1",
+            json!({"kind": "platform"}),
+            json!({"node": "n1", "driver": "lvm", "source": "data"}),
+            json!({"claimed": true, "ready": true, "node_uid": n1}),
+        );
+        put(
+            keys::storage_pool(&n("p1")).unwrap(),
+            serde_json::to_vec(&pool).unwrap(),
+        )
+        .await
+        .unwrap();
+        let data: Volume = obj(
+            "data",
+            project(),
+            json!({"volume_type": "fast", "size_gib": 1}),
+            json!({"phase": "ready", "pool": {"name": "p1", "uid": pool.metadata.uid}}),
+        );
+        let vkey = keys::volume(&scope, &n("data")).unwrap();
+        put(vkey.clone(), serde_json::to_vec(&data).unwrap())
+            .await
+            .unwrap();
+        let app: Instance = obj(
+            "app",
+            project(),
+            json!({"vcpus": 1, "memory_mib": 64, "disks": [{"volume": "data"}]}),
+            json!({"phase": "running", "node": "n1", "node_uid": n1}),
+        );
+        let ikey = keys::instance(&scope, &n("app")).unwrap();
+        put(ikey.clone(), serde_json::to_vec(&app).unwrap())
+            .await
+            .unwrap();
+        let state = async || {
+            let v = store.get(&vkey).await.unwrap().unwrap();
+            let i = store.get(&ikey).await.unwrap().unwrap();
+            (
+                serde_json::from_slice::<Volume>(&v.value)
+                    .unwrap()
+                    .status
+                    .attached_to,
+                serde_json::from_slice::<Instance>(&i.value)
+                    .unwrap()
+                    .status
+                    .message,
+            )
+        };
+        disks_once(&ctl).await.unwrap();
+        assert_eq!(state().await, (None, None));
+        // The control: its record readable.
+        put(nkey, crate::node_index::tests::node_record("n1", n1))
+            .await
+            .unwrap();
+        disks_once(&ctl).await.unwrap();
+        assert_eq!(state().await.0, Some(app.metadata.uid));
+        store.shutdown().await.unwrap();
+    }
+
     #[test]
     fn needs_and_fits() {
         const GIB: u64 = 1 << 30;
+        // Each node's id (#181), which its pools copy.
+        let u = |node: &str| Uuid::new_v5(&Uuid::NAMESPACE_OID, node.as_bytes());
         let pool = |name: &str, node: &str, cap: u64| -> StoragePool {
             obj(
                 name,
                 json!({"kind": "platform"}),
                 json!({"node": node, "driver": "lvm", "source": "data"}),
                 json!({"claimed": true, "ready": true, "capacity_bytes": cap,
-                       "allocation_unit_bytes": 4 << 20}),
+                       "allocation_unit_bytes": 4 << 20, "node_uid": u(node)}),
             )
         };
         let (p1, p2) = (pool("p1", "n1", 3 * GIB), pool("p2", "n2", 10 * GIB));
@@ -808,6 +930,10 @@ mod tests {
                 .map(|p| (p.metadata.name.clone(), p.clone()))
                 .collect(),
             types: [(n("fast"), fast)].into_iter().collect(),
+            nodes: ["n1", "n2", "n3"]
+                .into_iter()
+                .map(|x| (n(x), Ok(u(x))))
+                .collect(),
         };
         let inst = |disks: &[&str]| -> Instance {
             let disks: Vec<_> = disks.iter().map(|d| json!({"volume": d})).collect();
@@ -821,14 +947,15 @@ mod tests {
 
         // A placed volume binds the instance to its node.
         let need = needs(&w, &inst(&["placed", "small"])).unwrap();
-        assert_eq!(need.node, Some(n("n2")));
+        assert_eq!(need.node, Some((n("n2"), u("n2"))));
         assert_eq!(need.pending.len(), 1);
         // Pending volumes: only where they all fit (n1 holds 3 GiB, the two take 3 GiB + 32 MiB).
         let need = needs(&w, &inst(&["small", "big"])).unwrap();
-        assert!(!fits(&w, &n("n1"), &need.pending));
-        assert!(fits(&w, &n("n2"), &need.pending));
-        assert!(fits(&w, &n("n1"), &need.pending[..1]));
-        assert!(!fits(&w, &n("n3"), &need.pending));
+        let (n1, n2, n3) = (n("n1"), n("n2"), n("n3"));
+        assert!(!fits(&w, (&n1, u("n1")), &need.pending));
+        assert!(fits(&w, (&n2, u("n2")), &need.pending));
+        assert!(fits(&w, (&n1, u("n1")), &need.pending[..1]));
+        assert!(!fits(&w, (&n3, u("n3")), &need.pending));
 
         assert!(
             needs(&w, &inst(&["missing"]))
