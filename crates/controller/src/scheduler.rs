@@ -3,17 +3,20 @@
 //! (claims, NUMA) comes later. An instance being deleted is never placed nor moved, and counts on
 //! its node until it is removed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use torngat_api::Name;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
-use torngat_api::node::{Node, NodePhase};
-use torngat_store::{MAX_LIST, StoreError};
+use torngat_api::node::Node;
+use torngat_store::{MAX_LIST, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::disks::{self, World};
 use crate::node_refs::{self, Placed};
 use crate::{Controller, keys};
+
+mod decide;
+use decide::Candidates;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScheduleError {
@@ -82,12 +85,15 @@ async fn read_nodes(ctl: &Controller) -> Result<Vec<(Node, u64)>, ScheduleError>
     Ok(list_all(&ctl.store, &keys::nodes()?)
         .await?
         .into_iter()
-        .filter_map(|(k, v)| {
-            let mut n: Node = serde_json::from_slice(&v.value).ok()?;
-            n.metadata.name = crate::node_refs::node_name(&k)?;
-            Some((n, v.revision))
-        })
+        .filter_map(|(k, v)| decode_node(&k, &v))
         .collect())
+}
+
+/// The node of a record and the revision it was read at; none for a record that does not decode.
+fn decode_node(key: &torngat_store::Key, v: &Versioned) -> Option<(Node, u64)> {
+    let mut n: Node = serde_json::from_slice(&v.value).ok()?;
+    n.metadata.name = crate::node_refs::node_name(key)?;
+    Some((n, v.revision))
 }
 
 /// The pass of [`schedule_with`] from `nodes`, as [`read_nodes`] read them (a test gives it a
@@ -98,39 +104,19 @@ async fn schedule_from(
     world: Option<&World>,
     max_per_node: usize,
 ) -> Result<usize, ScheduleError> {
-    let uids: HashMap<&Name, Uuid> = nodes
-        .iter()
-        .map(|(n, _)| (&n.metadata.name, n.metadata.uid))
-        .collect();
     let instances = list_all(&ctl.store, &keys::all_instances()?).await?;
-
-    // Memory already committed per node, and how many instances each holds, by the node's id
-    // (#181): an instance on no node counts on none. An instance that does not decode may be on
-    // any node: it is not counted (a full node then refuses one, which its operator sees).
-    let mut used: HashMap<Uuid, u64> = HashMap::new();
-    let mut count: HashMap<Uuid, usize> = HashMap::new();
-    let mut pending = Vec::new();
-    for (k, v) in instances {
-        let Ok(i) = serde_json::from_slice::<Instance>(&v.value) else {
-            continue;
-        };
-        // One being deleted counts on its node until it is removed, and is never placed. One on
-        // no node is neither counted nor placed again: its status says why (the disks pass).
-        match &i.status.node {
-            Some(n) => {
-                if let Some(u) = i.status.node_uid.filter(|u| uids.get(n) == Some(u)) {
-                    *used.entry(u).or_default() += i.spec.memory_mib;
-                    *count.entry(u).or_default() += 1;
-                }
-            }
-            None if i.spec.power_state == PowerState::Running
-                && i.metadata.delete_time.is_none() =>
-            {
-                pending.push((k, v.revision, i));
-            }
-            None => {}
-        }
-    }
+    let Tally {
+        used,
+        count,
+        pending,
+    } = tally(&nodes, instances);
+    // Who is live, asked once for the pass: the decision core takes it as data.
+    let live: HashSet<Uuid> = nodes
+        .iter()
+        .map(|(n, _)| n.metadata.uid)
+        .filter(|u| ctl.live.is_live(*u))
+        .collect();
+    let mut cands = Candidates::new(&nodes, used, count, &live, max_per_node);
 
     let mut placed = 0;
     for (key, rev, mut inst) in pending {
@@ -146,33 +132,20 @@ async fn schedule_from(
                 }
             },
         };
-        // Its free memory if `n` can take the instance now, as the filter has it.
-        let room = |n: &Node| -> Option<u64> {
-            let uid = n.metadata.uid;
-            let name = &n.metadata.name;
-            // `compute` held, neither the node nor the role made ineligible, and the role
-            // `ready`: the node reports it `active` with no error (#167). One function of `api/`,
-            // on the node record alone.
-            let fit = n.takes_instances()
-                && n.status.phase == NodePhase::Active
-                && ctl.live.is_live(uid)
-                && count.get(&uid).copied().unwrap_or(0) < max_per_node
-                && needs
-                    .node
-                    .as_ref()
-                    .is_none_or(|(x, u)| (x, *u) == (name, uid))
+        // What the instance's volumes ask of node `n`, beyond what the core decides.
+        let volumes_ok = |n: &Node| -> bool {
+            let (name, uid) = (&n.metadata.name, n.metadata.uid);
+            needs
+                .node
+                .as_ref()
+                .is_none_or(|(x, u)| (x, *u) == (name, uid))
                 && (needs.pending.is_empty()
-                    || world.is_some_and(|w| disks::fits(w, (name, uid), &needs.pending)));
-            let free = node_memory_mib(n).saturating_sub(used.get(&uid).copied().unwrap_or(0));
-            (fit && free >= inst.spec.memory_mib).then_some(free)
+                    || world.is_some_and(|w| disks::fits(w, (name, uid), &needs.pending)))
         };
-        let best = nodes
-            .iter()
-            .filter_map(|(n, rev)| room(n).map(|free| (free, n, *rev)))
-            .max_by_key(|(free, ..)| *free);
-        let Some((_, node, mut node_rev)) = best else {
+        let Some(pos) = cands.best(inst.spec.memory_mib, |p| volumes_ok(&nodes[p].0)) else {
             continue;
         };
+        let (node, mut node_rev) = (&nodes[pos].0, nodes[pos].1);
         let (name, uid) = (&node.metadata.name, node.metadata.uid);
         // Its volumes first: an instance on a node always has them there.
         if let (Some(w), false) = (world, no_disks)
@@ -200,14 +173,19 @@ async fn schedule_from(
             .await?
             {
                 Placed::Done => {
-                    *used.entry(uid).or_default() += inst.spec.memory_mib;
-                    *count.entry(uid).or_default() += 1;
+                    cands.assume(pos, inst.spec.memory_mib);
                     placed += 1;
                     break;
                 }
                 Placed::NodeChanged if again => match node_refs::read_node(&ctl.store, name).await?
                 {
-                    Some((n, r)) if n.metadata.uid == uid && room(&n).is_some() => node_rev = r,
+                    Some((n, r))
+                        if n.metadata.uid == uid
+                            && cands.takes_now(&n, ctl.live.is_live(uid), inst.spec.memory_mib)
+                            && volumes_ok(&n) =>
+                    {
+                        node_rev = r;
+                    }
                     _ => break,
                 },
                 // Changed concurrently (user update or delete; or the node, twice): next pass
@@ -219,12 +197,62 @@ async fn schedule_from(
     Ok(placed)
 }
 
+/// What the instances of a pass say, before any placement.
+struct Tally {
+    /// Memory committed per node id, and how many instances each holds.
+    used: HashMap<Uuid, u64>,
+    count: HashMap<Uuid, usize>,
+    /// The instances to place, in key order, with their revision.
+    pending: Vec<(torngat_store::Key, u64, Instance)>,
+}
+
+/// Counts what is on each node, by the node's id (#181): an instance on no node counts on none.
+/// An instance that does not decode may be on any node: it is not counted (a full node then
+/// refuses one, which its operator sees).
+fn tally(nodes: &[(Node, u64)], instances: Vec<(torngat_store::Key, Versioned)>) -> Tally {
+    let uids: HashMap<&Name, Uuid> = nodes
+        .iter()
+        .map(|(n, _)| (&n.metadata.name, n.metadata.uid))
+        .collect();
+    let mut t = Tally {
+        used: HashMap::new(),
+        count: HashMap::new(),
+        pending: Vec::new(),
+    };
+    for (k, v) in instances {
+        let Ok(i) = serde_json::from_slice::<Instance>(&v.value) else {
+            continue;
+        };
+        // One being deleted counts on its node until it is removed, and is never placed. One on
+        // no node is neither counted nor placed again: its status says why (the disks pass).
+        match &i.status.node {
+            Some(n) => {
+                if let Some(u) = i.status.node_uid.filter(|u| uids.get(n) == Some(u)) {
+                    *t.used.entry(u).or_default() += i.spec.memory_mib;
+                    *t.count.entry(u).or_default() += 1;
+                }
+            }
+            None if i.spec.power_state == PowerState::Running
+                && i.metadata.delete_time.is_none() =>
+            {
+                t.pending.push((k, v.revision, i));
+            }
+            None => {}
+        }
+    }
+    t
+}
+
+#[cfg(test)]
+mod oracle;
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use std::sync::Arc;
 
     use serde_json::json;
+    use torngat_api::node::NodePhase;
     use torngat_store::Precondition;
 
     use super::*;
