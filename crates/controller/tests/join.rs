@@ -821,7 +821,8 @@ async fn a_join_racing_a_removal_gets_a_new_record() {
     // The removal and a join of the name at once: the join lands before the removal (refused,
     // the name in use, its token kept) or after it.
     let text = e.token(None, DAY, None).await;
-    let (removed, joined) = tokio::join!(delete_node(&e, "n2"), join(&e.join, &text, &n("n2")));
+    let n2 = n("n2");
+    let (removed, joined) = tokio::join!(delete_node(&e, "n2"), join(&e.join, &text, &n2));
     assert_eq!(removed, axum::http::StatusCode::OK);
     match joined {
         Ok(_) => {}

@@ -102,7 +102,7 @@ pub async fn images_once(ctl: &Controller) -> Result<usize, ScheduleError> {
     // Each node record's id, the revision it was read at and whether it is open to a new import:
     // its own placement `eligible` (#167; that of `compute` does not close imports) and not being
     // removed. A node record that cannot be read (`Err`) closes its node and decides nothing.
-    let nodes: BTreeMap<Name, Result<NodeRead, ()>> = list_all(store, &keys::nodes()?)
+    let nodes: NodeReads = list_all(store, &keys::nodes()?)
         .await?
         .into_iter()
         .filter_map(|(k, v)| {
@@ -197,6 +197,9 @@ pub async fn images_once(ctl: &Controller) -> Result<usize, ScheduleError> {
     Ok(count)
 }
 
+/// Each node record as the image pass read it, by node name; `Err` for one that does not decode.
+type NodeReads = BTreeMap<Name, Result<NodeRead, ()>>;
+
 /// A node record as the image pass read it (#181).
 #[derive(Debug, Clone, Copy)]
 struct NodeRead {
@@ -223,10 +226,7 @@ async fn step(
     image: &Image,
     revision: u64,
     volumes: &BTreeMap<(&Scope, &Name), &Volume>,
-    (nodes, pools): (
-        &BTreeMap<Name, Result<NodeRead, ()>>,
-        &BTreeMap<Name, StoragePool>,
-    ),
+    (nodes, pools): (&NodeReads, &BTreeMap<Name, StoragePool>),
     types: &BTreeMap<Name, VolumeType>,
     copying: bool,
 ) -> Result<usize, ScheduleError> {

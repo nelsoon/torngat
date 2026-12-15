@@ -563,7 +563,7 @@ mod tests {
         ];
         for (round, change) in changes.into_iter().enumerate() {
             for pool in [true, false] {
-                let what = format!("{change:?} {}", if pool { "pool" } else { "host" });
+                let what = format!("{change:?} {}", if pool { "pool" } else { "host network" });
                 st.store
                     .put(nkey.clone(), record(uid, "active"), Precondition::None)
                     .await

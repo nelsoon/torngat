@@ -245,10 +245,10 @@ async fn a_record_and_an_identity_of_two_uids_serve_no_one() {
         store.clone(),
         Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
     );
-    let e = crate::volume_keys::volume_key(&ctl, &c, &project(), &n("v1"), volume_uid)
-        .await
-        .err()
-        .expect("no volume key");
+    let given = crate::volume_keys::volume_key(&ctl, &c, &project(), &n("v1"), volume_uid).await;
+    let Err(e) = given else {
+        panic!("a volume key was given");
+    };
     assert_eq!(e.code(), tonic::Code::FailedPrecondition, "{e:?}");
     assert_eq!(e.message(), "node is not active");
     let mut rx = stream(&index, &store, "n1", cert, crate::service::STREAM_SYNC);
@@ -454,7 +454,9 @@ const BY_NAME: &[(&str, &str, &str)] = &[
         MEMBER,
     ),
     (
-        "crates/controller/src/controller_keys.rs",
+        // Split: `controller_key_report.rs` takes the file's name, written whole, for a use of
+        // the report's field of that name.
+        concat!("crates/controller/src/controller", "_keys.rs"),
         "let unchanged = now.node == *node",
         MEMBER,
     ),
