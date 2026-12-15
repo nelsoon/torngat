@@ -113,7 +113,8 @@ fn api_error(e: ConsoleError) -> ApiError {
     }
 }
 
-/// The node an instance is on, and its uid.
+/// The node an instance is on, and its uid: only while the node record of that name holds the
+/// instance's `node_uid` (#181), so that a console is never asked of another node of the name.
 async fn placed(
     st: &AppState,
     org: &str,
@@ -124,6 +125,14 @@ async fn placed(
     let node = inst.status.node.ok_or_else(|| {
         ApiError::FailedPrecondition("the instance is not on a node yet: no console".into())
     })?;
+    let current = crate::handlers::node_uid(st, &node).await?;
+    if inst.status.node_uid.is_none() || inst.status.node_uid != current {
+        return Err(ApiError::FailedPrecondition(
+            "the instance is on no node (its node no longer exists, or it has no node id): no \
+             console"
+                .into(),
+        ));
+    }
     Ok((node, inst.metadata.uid))
 }
 

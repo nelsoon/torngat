@@ -8,9 +8,11 @@ use std::collections::HashMap;
 use torngat_api::Name;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::node::{Node, NodePhase};
-use torngat_store::{MAX_LIST, Precondition, StoreError};
+use torngat_store::{MAX_LIST, StoreError};
+use uuid::Uuid;
 
 use crate::disks::{self, World};
+use crate::node_refs::{self, Placed};
 use crate::{Controller, keys};
 
 #[derive(Debug, thiserror::Error)]
@@ -69,28 +71,57 @@ async fn schedule_with(
     world: Option<&World>,
     max_per_node: usize,
 ) -> Result<usize, ScheduleError> {
-    let nodes: Vec<Node> = list_all(&ctl.store, &keys::nodes()?)
+    let nodes = read_nodes(ctl).await?;
+    schedule_from(ctl, nodes, world, max_per_node).await
+}
+
+/// Each node record with the revision it was read at: a placement is written on the condition
+/// that its node's record is still at that revision (#181, owner's decision Q182 a). Named by its
+/// key ([`crate::node_refs::node_name`]), as everywhere a node is looked up by name.
+async fn read_nodes(ctl: &Controller) -> Result<Vec<(Node, u64)>, ScheduleError> {
+    Ok(list_all(&ctl.store, &keys::nodes()?)
         .await?
         .into_iter()
-        .filter_map(|(_, v)| serde_json::from_slice(&v.value).ok())
+        .filter_map(|(k, v)| {
+            let mut n: Node = serde_json::from_slice(&v.value).ok()?;
+            n.metadata.name = crate::node_refs::node_name(&k)?;
+            Some((n, v.revision))
+        })
+        .collect())
+}
+
+/// The pass of [`schedule_with`] from `nodes`, as [`read_nodes`] read them (a test gives it a
+/// reading older than a write made since).
+async fn schedule_from(
+    ctl: &Controller,
+    nodes: Vec<(Node, u64)>,
+    world: Option<&World>,
+    max_per_node: usize,
+) -> Result<usize, ScheduleError> {
+    let uids: HashMap<&Name, Uuid> = nodes
+        .iter()
+        .map(|(n, _)| (&n.metadata.name, n.metadata.uid))
         .collect();
     let instances = list_all(&ctl.store, &keys::all_instances()?).await?;
 
-    // Memory already committed per node, and how many instances each holds. An instance that
-    // does not decode may be on any node: it is not counted (a full node then refuses one, which
-    // its operator sees).
-    let mut used: HashMap<Name, u64> = HashMap::new();
-    let mut count: HashMap<Name, usize> = HashMap::new();
+    // Memory already committed per node, and how many instances each holds, by the node's id
+    // (#181): an instance on no node counts on none. An instance that does not decode may be on
+    // any node: it is not counted (a full node then refuses one, which its operator sees).
+    let mut used: HashMap<Uuid, u64> = HashMap::new();
+    let mut count: HashMap<Uuid, usize> = HashMap::new();
     let mut pending = Vec::new();
     for (k, v) in instances {
         let Ok(i) = serde_json::from_slice::<Instance>(&v.value) else {
             continue;
         };
-        // One being deleted counts on its node until it is removed, and is never placed.
+        // One being deleted counts on its node until it is removed, and is never placed. One on
+        // no node is neither counted nor placed again: its status says why (the disks pass).
         match &i.status.node {
             Some(n) => {
-                *used.entry(n.clone()).or_default() += i.spec.memory_mib;
-                *count.entry(n.clone()).or_default() += 1;
+                if let Some(u) = i.status.node_uid.filter(|u| uids.get(n) == Some(u)) {
+                    *used.entry(u).or_default() += i.spec.memory_mib;
+                    *count.entry(u).or_default() += 1;
+                }
             }
             None if i.spec.power_state == PowerState::Running
                 && i.metadata.delete_time.is_none() =>
@@ -115,52 +146,74 @@ async fn schedule_with(
                 }
             },
         };
+        // Its free memory if `n` can take the instance now, as the filter has it.
+        let room = |n: &Node| -> Option<u64> {
+            let uid = n.metadata.uid;
+            let name = &n.metadata.name;
+            // `compute` held, neither the node nor the role made ineligible, and the role
+            // `ready`: the node reports it `active` with no error (#167). One function of `api/`,
+            // on the node record alone.
+            let fit = n.takes_instances()
+                && n.status.phase == NodePhase::Active
+                && ctl.live.is_live(name)
+                && count.get(&uid).copied().unwrap_or(0) < max_per_node
+                && needs
+                    .node
+                    .as_ref()
+                    .is_none_or(|(x, u)| (x, *u) == (name, uid))
+                && (needs.pending.is_empty()
+                    || world.is_some_and(|w| disks::fits(w, (name, uid), &needs.pending)));
+            let free = node_memory_mib(n).saturating_sub(used.get(&uid).copied().unwrap_or(0));
+            (fit && free >= inst.spec.memory_mib).then_some(free)
+        };
         let best = nodes
             .iter()
-            .filter(|n| {
-                // `compute` held, neither the node nor the role made ineligible, and the role
-                // `ready`: the node reports it `active` with no error (#167). One function of
-                // `api/`, on the node record alone.
-                n.takes_instances()
-                    && n.status.phase == NodePhase::Active
-                    && ctl.live.is_live(&n.metadata.name)
-                    && count.get(&n.metadata.name).copied().unwrap_or(0) < max_per_node
-                    && needs.node.as_ref().is_none_or(|x| *x == n.metadata.name)
-                    && (needs.pending.is_empty()
-                        || world.is_some_and(|w| disks::fits(w, &n.metadata.name, &needs.pending)))
-            })
-            .filter_map(|n| {
-                let free = node_memory_mib(n)
-                    .saturating_sub(used.get(&n.metadata.name).copied().unwrap_or(0));
-                (free >= inst.spec.memory_mib).then_some((free, &n.metadata.name))
-            })
-            .max_by_key(|(free, _)| *free);
-        let Some((_, node)) = best else {
+            .filter_map(|(n, rev)| room(n).map(|free| (free, n, *rev)))
+            .max_by_key(|(free, ..)| *free);
+        let Some((_, node, mut node_rev)) = best else {
             continue;
         };
+        let (name, uid) = (&node.metadata.name, node.metadata.uid);
         // Its volumes first: an instance on a node always has them there.
         if let (Some(w), false) = (world, no_disks)
-            && let Err(problem) = disks::attach_all(ctl, w, &inst, node).await
+            && let Err(problem) = disks::attach_all(ctl, w, &inst, (name, uid)).await
         {
             disks::tell(ctl, &inst, &problem).await?;
             continue;
         }
-        inst.status.node = Some(node.clone());
+        inst.status.node = Some(name.clone());
+        inst.status.node_uid = Some(uid);
         inst.status.phase = InstancePhase::Scheduled;
         inst.metadata.etag = None;
-        match ctl
-            .store
-            .put(key, serde_json::to_vec(&inst)?, Precondition::Revision(rev))
-            .await
-        {
-            Ok(_) => {
-                *used.entry(node.clone()).or_default() += inst.spec.memory_mib;
-                *count.entry(node.clone()).or_default() += 1;
-                placed += 1;
+        let value = serde_json::to_vec(&inst)?;
+        // On the condition that the node's record is as read (#181, Q182 a). Only the record
+        // changed (a report, its reachability): read again and, still the same node and still
+        // fit, tried once more in this pass; otherwise the next pass places it again.
+        for again in [true, false] {
+            match node_refs::place(
+                &ctl.store,
+                name,
+                node_rev,
+                (key.clone(), rev),
+                value.clone(),
+            )
+            .await?
+            {
+                Placed::Done => {
+                    *used.entry(uid).or_default() += inst.spec.memory_mib;
+                    *count.entry(uid).or_default() += 1;
+                    placed += 1;
+                    break;
+                }
+                Placed::NodeChanged if again => match node_refs::read_node(&ctl.store, name).await?
+                {
+                    Some((n, r)) if n.metadata.uid == uid && room(&n).is_some() => node_rev = r,
+                    _ => break,
+                },
+                // Changed concurrently (user update or delete; or the node, twice): next pass
+                // will see it.
+                Placed::NodeChanged | Placed::ObjectChanged => break,
             }
-            // Changed concurrently (user update or delete): next pass will see it.
-            Err(StoreError::PreconditionFailed { .. }) => {}
-            Err(e) => return Err(e.into()),
         }
     }
     Ok(placed)
@@ -172,6 +225,7 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
+    use torngat_store::Precondition;
 
     use super::*;
     use crate::node_index::tests::{instance, n, store};
@@ -185,7 +239,7 @@ mod tests {
             Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
         );
         let node = json!({
-            "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform, "uid": uuid::Uuid::now_v7(), "generation": 1},
+            "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform, "uid": crate::node_index::tests::node_uid("n1"), "generation": 1},
             "spec": {"roles": ["compute"]},
             "status": {"phase": "active", "compute": {"state": "active"}, "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
         });
@@ -224,7 +278,7 @@ mod tests {
             Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
         );
         let node = json!({
-            "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform, "uid": uuid::Uuid::now_v7(), "generation": 1},
+            "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform, "uid": crate::node_index::tests::node_uid("n1"), "generation": 1},
             "spec": {"roles": ["compute"]},
             "status": {"phase": "active", "compute": {"state": "active"}, "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
         });
@@ -278,7 +332,7 @@ mod tests {
         compute: serde_json::Value,
     ) {
         let node = json!({
-            "metadata": {"name": name, "scope": torngat_api::Scope::Platform, "uid": uuid::Uuid::now_v7(), "generation": 1},
+            "metadata": {"name": name, "scope": torngat_api::Scope::Platform, "uid": crate::node_index::tests::node_uid(name), "generation": 1},
             "spec": spec,
             "status": {"phase": "active", "compute": compute, "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
         });
@@ -514,6 +568,82 @@ mod tests {
         let key = removal::removal_key(&n("n2"), Role::Compute).unwrap();
         let v = ctl.store.get(&key).await.unwrap().unwrap();
         assert!(!removal::decode_removal(&v.value).unwrap().is_over());
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// The node instance `name` is on, by its id (#181).
+    async fn on_uid(ctl: &Controller, name: &str) -> Option<uuid::Uuid> {
+        let key = crate::node_index::tests::ikey(name);
+        let v = ctl.store.get(&key).await.unwrap().unwrap();
+        serde_json::from_slice::<Instance>(&v.value)
+            .unwrap()
+            .status
+            .node_uid
+    }
+
+    /// #181: a pass reads the nodes once and each placement is written on the condition that its
+    /// node's record is still as read. `compute` taken away since (the record written), a pass
+    /// from the older reading places nothing there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_placed_from_a_reading_older_than_the_loss_of_compute() {
+        let (_dir, ctl) = controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        let read = read_nodes(&ctl).await.unwrap();
+        put_node(&ctl, "n1", json!({"roles": []})).await;
+        assert_eq!(schedule_from(&ctl, read, None, 2).await.unwrap(), 0);
+        assert_eq!(on(&ctl, "a").await, None);
+        assert_eq!(on_uid(&ctl, "a").await, None);
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// #181: a placement and a node's removal exclude each other. The removal marks the record
+    /// first; a pass that read the node before the mark places nothing on it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_placement_racing_a_removal_is_refused() {
+        let (_dir, ctl) = controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        let read = read_nodes(&ctl).await.unwrap();
+        let key = keys::node(&n("n1")).unwrap();
+        let v = ctl.store.get(&key).await.unwrap().unwrap();
+        let mut node: Node = serde_json::from_slice(&v.value).unwrap();
+        node.status.phase = NodePhase::Decommissioned;
+        ctl.store
+            .put(
+                key,
+                serde_json::to_vec(&node).unwrap(),
+                Precondition::Revision(v.revision),
+            )
+            .await
+            .unwrap();
+        assert_eq!(schedule_from(&ctl, read, None, 2).await.unwrap(), 0);
+        assert_eq!(on(&ctl, "a").await, None);
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// #181: a node's record rewritten by its report alone (same node, still fit) fails the
+    /// placement's condition; the pass reads the node again and places in the same pass, with the
+    /// node's id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_placement_is_tried_again_when_its_node_only_reported() {
+        let (_dir, ctl) = controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        let read = read_nodes(&ctl).await.unwrap();
+        put_node_reporting(
+            &ctl,
+            "n1",
+            json!({"roles": ["compute"]}),
+            json!({"state": "active", "instances": 0}),
+        )
+        .await;
+        assert_eq!(schedule_from(&ctl, read, None, 2).await.unwrap(), 1);
+        assert_eq!(on(&ctl, "a").await, Some(n("n1")));
+        assert_eq!(
+            on_uid(&ctl, "a").await,
+            Some(crate::node_index::tests::node_uid("n1"))
+        );
         ctl.store.shutdown().await.unwrap();
     }
 }

@@ -58,6 +58,8 @@ use torngat_store::{
     Cached, Condition, Key, Operation, Precondition, Store, StoreError, Transaction,
 };
 
+use uuid::Uuid;
+
 use crate::identity::{self, ResignError};
 use crate::keys;
 use crate::service::{RENEWAL_INTERVAL, internal, new_node, store_err};
@@ -559,7 +561,11 @@ fn enrollment(
         ..NodeStatus::default()
     };
     let roles = registered.map_or_else(|| setup.roles.clone(), |r| r.roles().clone());
-    let mut record = new_node(node, roles, status);
+    // One uid, two values, one write (#181): the record's is the identity's.
+    let uid = ident
+        .node_uid
+        .ok_or_else(|| internal("an identity to enroll has no node id"))?;
+    let mut record = new_node(node, uid, roles, status);
     if let Some(r) = registered {
         record.metadata.labels.clone_from(r.labels());
     }
@@ -691,6 +697,7 @@ fn redeem_status(e: ResignError) -> Status {
         }
         e @ (ResignError::Encoding(_) | ResignError::Pki(_)) => internal(e),
         ResignError::NotEnrolled
+        | ResignError::AnotherEnrollment
         | ResignError::OtherKey
         | ResignError::NoNode
         | ResignError::Decommissioned
@@ -778,7 +785,10 @@ impl Join for JoinService {
             ));
         }
         let issued = self.issue(&r.csr_der, &node).await?;
-        let ident = issued.identity(KeyStorage::File).map_err(internal)?;
+        // The node's unique id, made once here, for its identity and its record (#181).
+        let ident = issued
+            .identity(KeyStorage::File, Uuid::now_v7())
+            .map_err(internal)?;
         let token = (rec.id.as_str(), bound(&rec, &node));
         let given = enroll_in_one_write(&self.store, tkey, revision, token, &node, &ident).await?;
         tracing::info!(%node, token = %rec.id, ?peer, key = "file", roles = %given,
@@ -936,7 +946,10 @@ impl Join for JoinService {
             return Err(denied());
         }
         let issued = self.issue(&pending.csr_der, &pending.node).await?;
-        let mut ident = issued.identity(KeyStorage::Tpm).map_err(internal)?;
+        // The node's unique id, made once here, for its identity and its record (#181).
+        let mut ident = issued
+            .identity(KeyStorage::Tpm, Uuid::now_v7())
+            .map_err(internal)?;
         ident.ek_sha256 = Some(pending.ek_sha256.clone());
         ident.ak_sha256 = boot.as_ref().map(|(ak, _)| ak.clone());
         let given = enroll_in_one_write(
@@ -1148,7 +1161,7 @@ mod tests {
         let ident = ca
             .sign_node_csr(&csr, node)
             .unwrap()
-            .identity(KeyStorage::File)
+            .identity(KeyStorage::File, uuid::Uuid::now_v7())
             .unwrap();
         (tkey, revision, ident)
     }
@@ -1522,7 +1535,7 @@ mod tests {
             .unwrap()
             .issue_node(node)
             .unwrap()
-            .identity(KeyStorage::File)
+            .identity(KeyStorage::File, uuid::Uuid::now_v7())
             .unwrap();
         (tkey, revision, ident)
     }

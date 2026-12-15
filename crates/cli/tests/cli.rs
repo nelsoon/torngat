@@ -58,7 +58,7 @@ impl Env {
         let (other, _) = torngat_pki::admin::new_admin_key("other").unwrap();
         write_private(&dir.path().join("other-key"), other.as_bytes());
         // As the controller does.
-        let node = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
+        let node = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": N1_UID},
             "spec": {"roles": ["compute"]}, "status": {}});
         store
             .put(
@@ -320,6 +320,7 @@ async fn cli_against_the_api() {
     let cur = cur.unwrap_or_else(|| panic!("instance key"));
     let mut v: Value = serde_json::from_slice(&cur.value).unwrap();
     v["status"]["node"] = json!("n1");
+    v["status"]["node_uid"] = json!(N1_UID);
     e.store
         .put(
             key,
@@ -952,6 +953,7 @@ async fn renewal_tokens_go_to_a_new_private_file_never_to_the_screen() {
         ek_sha256: None,
         renewal_token: None,
         ak_sha256: None,
+        node_uid: "0193a5b0-7e00-7000-8000-000000000001".parse().ok(),
     };
     e.store
         .put(
@@ -2668,8 +2670,20 @@ async fn the_cli_reads_console_output_through_a_follower() {
             "scope": {"kind": "project", "org": "acme", "project": "web"},
             "uid": "01938f6e-0000-7000-8000-000000000001", "generation": 1},
         "spec": {"vcpus": 1, "memory_mib": 64},
-        "status": {"node": "n1", "phase": "running"},
+        "status": {"node": "n1", "node_uid": N1_UID, "phase": "running"},
     });
+    // Its node's record (#181: the console goes to the node of that id).
+    let n1 = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": N1_UID},
+        "spec": {"roles": ["compute"]}, "status": {"phase": "active"}});
+    three
+        .store(leader)
+        .put(
+            Key::new("platform", ["nodes", "n1"]).unwrap(),
+            serde_json::to_vec(&n1).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
     three
         .store(leader)
         .put(
@@ -3119,3 +3133,7 @@ async fn key_text_is_never_a_confirmation() {
         }
     }
 }
+
+/// The unique id of test node `n1`: its record holds it, and what is placed on it copies it
+/// (#181).
+const N1_UID: &str = "0193a5b0-7e00-7000-8000-0000000000a1";

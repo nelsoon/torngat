@@ -753,6 +753,141 @@ async fn a_join_makes_the_node_record_in_its_one_write() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The node's id (#181): the join makes one, written in the identity and in the record by its one
+/// write; the same name removed and joined again is a new node, with a new id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_gives_the_identity_and_the_record_one_uid() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    let identity_uid = async || {
+        let v = e
+            .store
+            .get(&keys::node_identity(&n("n2")).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice::<torngat_pki::NodeIdentity>(&v.value)
+            .unwrap()
+            .node_uid
+    };
+    let text = e.token(None, DAY, None).await;
+    join(&e.join, &text, &n("n2")).await.unwrap();
+    let first = record(&e, "n2").await.unwrap().metadata.uid;
+    assert_eq!(identity_uid().await, Some(first));
+    assert_ne!(first, uuid::Uuid::nil());
+    // Removed, joined again: another id, the same in both.
+    assert_eq!(delete_node(&e, "n2").await, axum::http::StatusCode::OK);
+    let text = e.token(None, DAY, None).await;
+    join(&e.join, &text, &n("n2")).await.unwrap();
+    let second = record(&e, "n2").await.unwrap().metadata.uid;
+    assert_eq!(identity_uid().await, Some(second));
+    assert_ne!(first, second);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A join of a name racing that name's removal (#181, window D1, closed in the join's write): the
+/// join is refused while the identity or the record of the name is there, and once both are gone
+/// it makes a new enrollment, whose identity and record share a new id. Nothing of the removed
+/// enrollment is served: its credentials are refused, and the new record is left untouched.
+/// Passes before #181 too (a guard, as the spec says).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_racing_a_removal_gets_a_new_record() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    let identity_uid = async || {
+        let v = e.store.get(&keys::node_identity(&n("n2")).unwrap()).await;
+        let v = v.unwrap()?;
+        serde_json::from_slice::<torngat_pki::NodeIdentity>(&v.value)
+            .unwrap()
+            .node_uid
+    };
+    let text = e.token(None, DAY, None).await;
+    let old_key = fresh_key();
+    let old = join_with(&e.join, &text, &n("n2"), &old_key, false)
+        .await
+        .unwrap();
+    let first = record(&e, "n2").await.unwrap().metadata.uid;
+    assert_eq!(identity_uid().await, Some(first));
+    let old_cfg = AgentConfig {
+        controller_url: format!("https://{}", e.control),
+        controller_name: torngat_pki::CONTROLLER_NAME.into(),
+        ca_pem: old.ca_pem.into_bytes(),
+        cert_pem: old.cert_chain_pem.into_bytes(),
+        key: NodeKey::File(old_key.into_bytes()),
+        cert_path: None,
+        reconnect: torngat_agent::backoff::Policy::AGENT,
+        member: None,
+        follow: None,
+    };
+
+    // The removal and a join of the name at once: the join lands before the removal (refused,
+    // the name in use, its token kept) or after it.
+    let text = e.token(None, DAY, None).await;
+    let n2 = n("n2");
+    let (removed, joined) = tokio::join!(delete_node(&e, "n2"), join(&e.join, &text, &n2));
+    assert_eq!(removed, axum::http::StatusCode::OK);
+    match joined {
+        Ok(_) => {}
+        Err(JoinError::Refused(m)) if m.contains("in use") => {
+            assert!(
+                e.token_exists(&text).await,
+                "a refused join keeps its token"
+            );
+            join(&e.join, &text, &n("n2")).await.unwrap();
+        }
+        Err(other) => panic!("{other}"),
+    }
+    let second = record(&e, "n2").await.unwrap();
+    assert_eq!(identity_uid().await, Some(second.metadata.uid));
+    assert_ne!(second.metadata.uid, first);
+    assert_eq!(second.status.phase, torngat_api::node::NodePhase::Joining);
+
+    // The removed enrollment is not served: refused, and nothing written.
+    let at = e
+        .store
+        .get(&keys::node(&n("n2")).unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let s = register(&old_cfg).await.unwrap_err();
+    assert_eq!(s.code(), tonic::Code::PermissionDenied, "{s:?}");
+    let now = e.store.get(&keys::node(&n("n2")).unwrap()).await.unwrap();
+    assert_eq!(now.unwrap().revision, at, "nothing written");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A `Register` of an earlier enrollment of the name, still on its way when the name was removed
+/// and joined again (#181): its identity holds one id and the new `joining` record another. It
+/// is refused "node is not enrolled" and the record stays `joining`, untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_register_of_another_enrollment_leaves_the_new_record_joining() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    let cfg = enrolled_without_a_record(&e, "n2").await;
+    let record_of_another = serde_json::json!({
+        "metadata": {"name": "n2", "scope": torngat_api::Scope::Platform,
+                     "uid": uuid::Uuid::now_v7(), "generation": 1},
+        "spec": {"roles": []}, "status": {"phase": "joining"}});
+    let key = keys::node(&n("n2")).unwrap();
+    let revision = e
+        .store
+        .put(
+            key.clone(),
+            serde_json::to_vec(&record_of_another).unwrap(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let s = register(&cfg).await.unwrap_err();
+    assert_eq!(s.code(), tonic::Code::PermissionDenied, "{s:?}");
+    assert_eq!(s.message(), "node is not enrolled");
+    let v = e.store.get(&key).await.unwrap().unwrap();
+    assert_eq!(v.revision, revision, "nothing written");
+    assert_eq!(
+        record(&e, "n2").await.unwrap().status.phase,
+        torngat_api::node::NodePhase::Joining
+    );
+    e.store.shutdown().await.unwrap();
+}
+
 /// The record the join's write now makes (#167), once that write is committed and its call
 /// dropped: once the disk is back, all of the write is there, the token spent, the identity and
 /// the record in phase `joining`. That the record is there exactly when the identity is (all or
@@ -813,7 +948,9 @@ async fn enrolled_without_a_record(e: &Env, node: &str) -> AgentConfig {
     torngat_controller::identity::enroll(
         &e.store,
         &n(node),
-        &issued.identity(torngat_pki::KeyStorage::File).unwrap(),
+        &issued
+            .identity(torngat_pki::KeyStorage::File, uuid::Uuid::now_v7())
+            .unwrap(),
     )
     .await
     .unwrap();

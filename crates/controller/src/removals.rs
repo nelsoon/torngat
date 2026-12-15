@@ -201,7 +201,9 @@ impl Held {
     /// it).
     fn released(&self, forced: bool) -> Instance {
         let mut i = self.inst.clone();
+        // The name and the id together (#181).
         i.status.node = None;
+        i.status.node_uid = None;
         i.metadata.etag = None;
         if i.metadata.delete_time.is_some() {
             return i;
@@ -353,8 +355,9 @@ fn finish_refused(undecided: BTreeMap<Name, String>) {
     *last = undecided;
 }
 
-/// The instances assigned to each of `nodes`, and whether any instance does not decode (it may be
-/// on any node). Read only when one of them lacks `compute`.
+/// The instances assigned to each of `nodes`, by the node's id (#181: one that only names the
+/// node is on no node, and opens and holds no removal), and whether any instance does not decode
+/// (it may be on any node). Read only when one of them lacks `compute`.
 async fn read_instances(
     store: &Store,
     nodes: &[(Node, u64)],
@@ -366,8 +369,10 @@ async fn read_instances(
     {
         return Ok((by_node, false));
     }
-    let wanted: std::collections::BTreeSet<&Name> =
-        nodes.iter().map(|(n, _)| &n.metadata.name).collect();
+    let wanted: BTreeMap<&Name, uuid::Uuid> = nodes
+        .iter()
+        .map(|(n, _)| (&n.metadata.name, n.metadata.uid))
+        .collect();
     let (rows, _) = store
         .read_prefixes(&[crate::keys::all_instances()?])
         .await
@@ -378,7 +383,12 @@ async fn read_instances(
             unreadable = true;
             continue;
         };
-        if let Some(n) = inst.status.node.clone().filter(|n| wanted.contains(n)) {
+        let on = |n: &&Name| {
+            wanted
+                .get(n)
+                .is_some_and(|u| inst.status.node_uid == Some(*u))
+        };
+        if let Some(n) = inst.status.node.clone().filter(|n| on(&n)) {
             by_node.entry(n).or_default().push(Held {
                 key,
                 revision: v.revision,
@@ -738,7 +748,8 @@ mod tests {
         let v = json!({
             "metadata": {"name": name, "scope": project(), "uid": uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()), "generation": 2},
             "spec": spec,
-            "status": {"node": on, "phase": phase, "observed_generation": observed},
+            "status": {"node": on, "node_uid": on.map(|o| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, o.as_bytes())),
+                       "phase": phase, "observed_generation": observed},
         });
         s.put(
             crate::keys::instance(&scope(), &n(name)).unwrap(),
@@ -1038,7 +1049,8 @@ mod tests {
         let pool = json!({
             "metadata": {"name": "p1", "scope": {"kind": "platform"}, "uid": pool_uid, "generation": 1},
             "spec": {"node": "n1", "driver": "lvm", "source": "data"},
-            "status": {"claimed": true, "ready": true},
+            "status": {"claimed": true, "ready": true,
+                       "node_uid": uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"n1")},
         });
         s.put(
             crate::keys::storage_pool(&n("p1")).unwrap(),
@@ -1179,6 +1191,64 @@ mod tests {
         node(&s, "n1", &["compute"], Value::Null).await;
         assert!(compute_once(&s, at(9)).await.unwrap().is_empty());
         assert!(record(&s, "n1").await.unwrap().force_waits());
+        s.shutdown().await.unwrap();
+    }
+
+    /// Writes `vm`'s `node_uid` as `uid` (#181: what an instance placed on another node of the
+    /// name, since removed, holds).
+    async fn on_uid(s: &Store, uid: Option<uuid::Uuid>) {
+        let key = crate::keys::instance(&scope(), &n("vm")).unwrap();
+        let mut v: Value =
+            serde_json::from_slice(&s.get(&key).await.unwrap().unwrap().value).unwrap();
+        v["status"]["node_uid"] = json!(uid);
+        s.put(key, serde_json::to_vec(&v).unwrap(), Precondition::None)
+            .await
+            .unwrap();
+    }
+
+    /// #181: an instance whose `node_uid` is not the id of its node's record (placed on another
+    /// node of the name, or written before node ids) is on no node: it opens no removal of
+    /// compute, and holds none open (the removal ends `done` with it there). The control: the
+    /// same instance with the node's id opens one and holds it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_on_no_node_opens_and_holds_no_removal_of_compute() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], Value::Null).await;
+        instance(&s, "vm", Some("n1"), "running", "running", 2, json!({})).await;
+        for stale in [Some(uuid::Uuid::now_v7()), None] {
+            on_uid(&s, stale).await;
+            assert!(
+                compute_once(&s, at(5)).await.unwrap().is_empty(),
+                "{stale:?}"
+            );
+            assert_eq!(record(&s, "n1").await, None);
+        }
+        // Held open: the node reports the removal `off`, and the force is due.
+        node(&s, "n1", &[], report("off", Some(1), None)).await;
+        write(&s, "n1", waiting()).await;
+        on_uid(&s, Some(uuid::Uuid::now_v7())).await;
+        let steps = compute_once(&s, at(100)).await.unwrap();
+        assert_eq!(steps, vec![ComputeStep::Ended(n("n1"), 1, End::Done)]);
+        // The control, on another node of its own id.
+        node(&s, "n2", &[], Value::Null).await;
+        instance(&s, "vm", Some("n2"), "running", "running", 2, json!({})).await;
+        let steps = compute_once(&s, at(101)).await.unwrap();
+        assert_eq!(steps, vec![ComputeStep::Opened(n("n2"), 1)]);
+        s.shutdown().await.unwrap();
+    }
+
+    /// #181: whatever takes an instance off its node clears its `node_uid` in the same write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_taken_off_its_node_loses_its_node_uid() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], report("held", Some(1), None)).await;
+        write(&s, "n1", Removal::open(1, at(0))).await;
+        instance(&s, "vm", Some("n1"), "stopped", "stopped", 2, json!({})).await;
+        assert!(get_instance(&s, "vm").await.status.node_uid.is_some());
+        let steps = compute_once(&s, at(1)).await.unwrap();
+        assert_eq!(taken(&steps), 1, "{steps:?}");
+        let vm = get_instance(&s, "vm").await;
+        assert_eq!((vm.status.node, vm.status.node_uid), (None, None));
         s.shutdown().await.unwrap();
     }
 

@@ -73,11 +73,12 @@ async fn node(e: &Env, name: &str, phase: &str) -> Client {
 }
 
 async fn pool(e: &Env, name: &str, node: &str) -> StoragePool {
+    // On the node by its id, as the API makes it (#181).
     let o = object(
         name,
         &Scope::Platform,
         json!({"node": node, "driver": "lvm", "source": "data"}),
-        json!({}),
+        json!({"node_uid": common::node_uid(node)}),
     );
     put(&e.store, keys::storage_pool(&n(name)).unwrap(), &o).await;
     serde_json::from_value(o).unwrap()
@@ -179,6 +180,45 @@ async fn only_the_node_that_has_the_volume_gets_its_key() {
         .await
         .unwrap();
     assert_eq!(key(&mut n2, &x).await, Err(Code::PermissionDenied));
+    e.store.shutdown().await.unwrap();
+}
+
+/// #181: a node removed and another joined under its name inherits nothing of it. A pool written
+/// for the old node (its `node_uid`) is on no node: the new one gets no volume placed there and
+/// no key of a volume in it. The control: the same pool with the new node's id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_node_of_an_old_name_gets_no_pool_no_volume_and_no_volume_key() {
+    let e = env_with(Vec::new(), false, false).await;
+    let mut n1 = node(&e, "n1", "active").await;
+    let p = pool(&e, "n1-data", "n1").await;
+    let pkey = keys::storage_pool(&n("n1-data")).unwrap();
+    let old = Uuid::now_v7();
+    change::<StoragePool>(&e, pkey.clone(), |p| {
+        p.status.node_uid = Some(old);
+        p.status.claimed = true;
+        p.status.ready = true;
+        p.status.capacity_bytes = 10 << 30;
+        p.status.allocation_unit_bytes = 4 << 20;
+    })
+    .await;
+    volume_type(&e, "fast", &["n1-data"]).await;
+    let v = volume(&e, &scope(), "a", &p).await;
+    assert_eq!(key(&mut n1, &v).await, Err(Code::PermissionDenied));
+    let new = pending(&e, "b", 1).await;
+    assert!(
+        matches!(
+            place(&e, &new, Some("n1")).await,
+            Err(PlaceError::NoRoom(_))
+        ),
+        "a volume placed on the old node's pool"
+    );
+    // The control.
+    change::<StoragePool>(&e, pkey, |p| {
+        p.status.node_uid = Some(common::node_uid("n1"));
+    })
+    .await;
+    assert_eq!(key(&mut n1, &v).await.map(|k| k.len()), Ok(32));
+    place(&e, &new, Some("n1")).await.unwrap();
     e.store.shutdown().await.unwrap();
 }
 
@@ -302,7 +342,7 @@ async fn nothing_serves_a_joining_node() {
     let v = volume(&e, &scope(), "a", &p).await;
     let in_phase = |phase: &str| {
         json!({
-            "metadata": {"name": "n1", "scope": Scope::Platform, "uid": Uuid::now_v7(),
+            "metadata": {"name": "n1", "scope": Scope::Platform, "uid": common::node_uid("n1"),
                          "generation": 1},
             "spec": {"roles": ["compute"]},
             "status": {"phase": phase, "compute": {"state": "active", "instances": 0},
@@ -524,15 +564,34 @@ fn ctl(e: &Env) -> Controller {
 }
 
 async fn place(e: &Env, v: &Volume, node: Option<&str>) -> Result<Volume, PlaceError> {
-    let node = node.map(n);
+    let node = node.map(|x| (n(x), common::node_uid(x)));
     place_volume(
         &ctl(e),
         &scope(),
         &v.metadata.name,
         v.metadata.uid,
-        node.as_ref(),
+        node.as_ref().map(|(x, u)| (x, *u)),
     )
     .await
+}
+
+/// #181: whatever rewrites a pool's status keeps its `node_uid`: the claim and the node's report
+/// build the new status from the stored one. (A host network's status has no writer but the
+/// API's update, pinned by `the_api_strips_a_node_uid_a_client_sends` in the API server's tests.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_keeps_the_node_uid_of_a_pool() {
+    let e = env(Vec::new(), false).await;
+    let mut c = node(&e, "n1", "active").await;
+    let p = ready_pool(&e, &mut c, "n1-data", "n1", 10 << 30).await;
+    assert!(p.status.ready && p.status.claimed, "{:?}", p.status);
+    assert_eq!(p.status.node_uid, Some(common::node_uid("n1")));
+    let mut again = report("n1-data", p.metadata.uid, 20 << 30);
+    again.message = "half full".into();
+    c.report_pool(again).await.unwrap();
+    let p = pool_now(&e, "n1-data").await.unwrap();
+    assert_eq!(p.status.capacity_bytes, 20 << 30);
+    assert_eq!(p.status.node_uid, Some(common::node_uid("n1")));
+    e.store.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1055,7 +1114,7 @@ async fn instance(e: &Env, name: &str, node: &str, disks: &[&str]) -> Uuid {
         name,
         &scope(),
         json!({"vcpus": 1, "memory_mib": 256, "disks": disks}),
-        json!({"phase": "scheduled", "node": node}),
+        json!({"phase": "scheduled", "node": node, "node_uid": common::node_uid(node)}),
     );
     put(&e.store, keys::instance(&scope(), &n(name)).unwrap(), &o).await;
     serde_json::from_value(o["metadata"]["uid"].clone()).unwrap()

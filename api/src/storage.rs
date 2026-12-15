@@ -112,9 +112,10 @@ impl StoragePoolSpec {
         }
     }
 
-    /// Whether both name the same storage.
+    /// Whether both name the same storage: the same machine's, by its name (a pool on no node
+    /// that names the machine still blocks its storage until it is deleted).
     pub fn same_storage(&self, other: &Self) -> bool {
-        (&self.node, self.driver, &self.source) == (&other.node, other.driver, &other.source)
+        self.node == other.node && self.driver == other.driver && self.source == other.source
     }
 }
 
@@ -129,6 +130,12 @@ pub struct StorageCapabilities {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoragePoolStatus {
+    /// The unique id of the node `spec.node` names (#181), server-set: copied from that node's
+    /// record when the pool is created, kept by every later write of the status, stripped from
+    /// what a client sends. The pool is on that node only while the node's record under that
+    /// name holds this id: without it, or with another, it is on no node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_uid: Option<Uuid>,
     /// The node may have marked the storage as this pool's. Set before it is asked to, and cleared
     /// after it removed the mark.
     #[serde(default)]
@@ -615,6 +622,30 @@ pub struct VolumeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #181: `node_uid` on the wire, a known answer added: written as a string beside the node,
+    /// left out when empty, and a status of an earlier release (without it) still read.
+    #[test]
+    fn a_storage_pool_status_node_uid_known_answer() {
+        let uid: uuid::Uuid = "0193a5b0-7e00-7000-8000-000000000001"
+            .parse()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let with = StoragePoolStatus {
+            node_uid: Some(uid),
+            ..StoragePoolStatus::default()
+        };
+        let v = serde_json::to_value(&with).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(v["node_uid"], "0193a5b0-7e00-7000-8000-000000000001");
+        let back: StoragePoolStatus =
+            serde_json::from_value(v).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back, with);
+        let without = serde_json::to_value(StoragePoolStatus::default())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(without.get("node_uid").is_none(), "{without}");
+        let old: StoragePoolStatus =
+            serde_json::from_str("{}").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(old.node_uid, None);
+    }
 
     fn name(s: &str) -> Name {
         Name::new(s).unwrap_or_else(|e| unreachable!("{e}"))

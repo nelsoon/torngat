@@ -237,8 +237,10 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
             last: e.spec.pool.last,
         };
         for (node, _) in &nodes {
+            // On the node by its id (#181).
+            let on = (&node.metadata.name, node.metadata.uid);
             let private = instances.iter().any(|(i, _)| {
-                i.status.node.as_ref() == Some(&node.metadata.name)
+                crate::node_refs::is_on(i.status.node.as_ref(), i.status.node_uid, on)
                     && i.spec.interfaces.iter().any(|f| {
                         matches!(
                             nets.get(&(&i.metadata.scope, &f.network)).map(|n| &n.spec),
@@ -308,9 +310,19 @@ pub(crate) async fn assigned_networks(
     let instances = all::<Instance>(store, &keys::all_instances()?)
         .await?
         .ok_or_else(unreadable)?;
+    // As the index: a node record that does not decode could be any node's, and holds every
+    // node's networks back.
+    all::<Node>(store, &keys::nodes()?)
+        .await?
+        .ok_or_else(unreadable)?;
+    // On the node by its id (#181).
+    let me = crate::node_refs::node_uid(store, node).await?;
+    let on = |n: Option<&Name>, u: Option<Uuid>| {
+        me.is_some_and(|me| crate::node_refs::is_on(n, u, (node, me)))
+    };
     let named: BTreeSet<(&Scope, &Name)> = instances
         .iter()
-        .filter(|(i, _)| i.status.node.as_ref() == Some(node))
+        .filter(|(i, _)| on(i.status.node.as_ref(), i.status.node_uid))
         .flat_map(|(i, _)| {
             i.spec
                 .interfaces
@@ -345,14 +357,8 @@ pub(crate) async fn assigned_networks(
         .ok_or_else(unreadable)?
         .into_iter()
         .map(|(h, _)| h)
-        .filter(|h| &h.spec.node == node)
+        .filter(|h| on(Some(&h.spec.node), h.status.node_uid))
         .collect();
-    let me = all::<Node>(store, &keys::nodes()?)
-        .await?
-        .ok_or_else(unreadable)?
-        .into_iter()
-        .find(|(n, _)| &n.metadata.name == node)
-        .map(|(n, _)| n.metadata.uid);
     Ok(node_networks(
         networks,
         provider_networks,

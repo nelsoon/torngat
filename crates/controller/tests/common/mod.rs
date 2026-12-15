@@ -303,7 +303,7 @@ impl Env {
 /// Marks `name` a compute node in `phase`.
 pub async fn set_phase(e: &Env, name: &str, phase: &str) {
     let o = serde_json::json!({
-        "metadata": {"name": name, "scope": torngat_api::Scope::Platform, "uid": uuid::Uuid::now_v7(),
+        "metadata": {"name": name, "scope": torngat_api::Scope::Platform, "uid": node_uid(name),
                      "generation": 1},
         "spec": {"roles": ["compute"]}, "status": {"phase": phase}});
     e.store
@@ -375,13 +375,22 @@ pub async fn run_on<
     .await
 }
 
+/// The unique id of test node `name`: its identity and its record hold the same one (#181), and
+/// what a test places on it copies it.
+#[allow(dead_code)]
+pub fn node_uid(name: &str) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes())
+}
+
 /// An enrolled node in `phase`: its credentials.
 pub async fn node_cfg(e: &Env, name: &str, phase: &str) -> torngat_agent::AgentConfig {
     let issued = e.ca.issue_node(&n(name)).unwrap();
     torngat_controller::identity::enroll(
         &e.store,
         &n(name),
-        &issued.identity(torngat_pki::KeyStorage::File).unwrap(),
+        &issued
+            .identity(torngat_pki::KeyStorage::File, node_uid(name))
+            .unwrap(),
     )
     .await
     .unwrap();
@@ -412,7 +421,9 @@ pub async fn node_cfg_valid(
     torngat_controller::identity::enroll(
         &e.store,
         &n(name),
-        &issued.identity(torngat_pki::KeyStorage::File).unwrap(),
+        &issued
+            .identity(torngat_pki::KeyStorage::File, node_uid(name))
+            .unwrap(),
     )
     .await
     .unwrap();

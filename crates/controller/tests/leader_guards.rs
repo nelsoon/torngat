@@ -43,6 +43,7 @@ async fn a_node_certificate_is_signed_only_by_the_confirmed_leader() {
         ek_sha256: None,
         ak_sha256: None,
         renewal_token: None,
+        node_uid: Some(uuid::Uuid::now_v7()),
     };
     identity::enroll(&e.store, &n("n2"), &ident).await.unwrap();
     let current = identity::identity_record(&e.store, &n("n2")).await.unwrap();

@@ -99,6 +99,15 @@ async fn tpm_join_and_mtls_with_the_tpm_key() {
     assert!(!e.token_exists(&text).await);
     let ident = e.identity("n2").await;
     assert_eq!(ident.key_storage, KeyStorage::Tpm);
+    // #181: the TPM join gives the identity and the record one id.
+    let record = e
+        .store
+        .get(&torngat_controller::keys::node(&n("n2")).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let record: torngat_api::node::Node = serde_json::from_slice(&record.value).unwrap();
+    assert_eq!(ident.node_uid, Some(record.metadata.uid));
     let ek = ident.ek_sha256.clone().unwrap();
 
     // Running with the TPM key: mTLS handshakes are signed inside the TPM.

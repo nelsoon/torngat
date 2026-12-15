@@ -15,6 +15,7 @@ use ::time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_pki::{NodeIdentity, Validity};
 use torngat_store::Store;
+use uuid::Uuid;
 use x509_parser::prelude::*;
 
 pub use torngat_pki::NODE_SAN_SUFFIX;
@@ -86,14 +87,57 @@ pub fn caller<T>(req: &tonic::Request<T>) -> Result<Name, tonic::Status> {
     node_name(&leaf(req)?).map_err(|e| tonic::Status::permission_denied(e.to_string()))
 }
 
-/// The caller's node name, if its certificate is for the key the node was enrolled with.
+/// An authenticated node (#181, owner's decision Q183 a): the name its certificate carries and
+/// the unique id of the identity that admitted it. Whether an object is the caller's is decided on
+/// the id ([`Caller::holds`]); the name is for the store keys and for people. Derefs to the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    pub name: Name,
+    pub uid: Uuid,
+}
+
+impl std::ops::Deref for Caller {
+    type Target = Name;
+
+    fn deref(&self) -> &Name {
+        &self.name
+    }
+}
+
+impl std::fmt::Display for Caller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.name.fmt(f)
+    }
+}
+
+impl Caller {
+    /// Whether a reference to a node (its `node` and `node_uid`) is to this caller: both, the id
+    /// deciding. A reference without an id is on no node.
+    pub fn holds(&self, node: Option<&Name>, node_uid: Option<Uuid>) -> bool {
+        node_uid == Some(self.uid) && node == Some(&self.name)
+    }
+
+    /// Whether `uid`, the id the name's identity admits the caller with now, is still the
+    /// caller's: a stream opened by one enrollment of a name ends when another's identity takes
+    /// the name.
+    pub(crate) fn still(&self, uid: Uuid) -> Result<(), tonic::Status> {
+        if uid == self.uid {
+            Ok(())
+        } else {
+            Err(crate::service::another_enrollment())
+        }
+    }
+}
+
+/// The caller, if its certificate is for the key the node was enrolled with: its name and the
+/// unique id of its identity.
 pub async fn authenticate<T>(
     store: &Store,
     req: &tonic::Request<T>,
-) -> Result<Name, tonic::Status> {
+) -> Result<Caller, tonic::Status> {
     let (name, der) = presented(req)?;
-    check_enrolled(store, &name, &der).await?;
-    Ok(name)
+    let uid = check_enrolled(store, &name, &der).await?;
+    Ok(Caller { name, uid })
 }
 
 /// The node name and the certificate (DER) the caller presented, without checking enrollment:
@@ -105,12 +149,13 @@ pub(crate) fn presented<T>(req: &tonic::Request<T>) -> Result<(Name, Vec<u8>), t
     Ok((name, der))
 }
 
-/// Checks that `cert_der` is valid now and carries the public key recorded for `name`.
+/// Checks that `cert_der` is valid now and carries the public key recorded for `name`; the
+/// node's unique id, from that identity.
 pub async fn check_enrolled(
     store: &Store,
     name: &Name,
     cert_der: &[u8],
-) -> Result<(), tonic::Status> {
+) -> Result<Uuid, tonic::Status> {
     check_valid(cert_der, OffsetDateTime::now_utc())?;
     let key = crate::keys::node_identity(name).map_err(|_| not_enrolled())?;
     let rec = store.get(&key).await.map_err(crate::service::store_err)?;
@@ -118,7 +163,11 @@ pub async fn check_enrolled(
         .map(|r| serde_json::from_slice::<NodeIdentity>(&r.value))
         .transpose()
         .map_err(crate::service::internal)?;
-    admits(cert_der, rec.as_ref().map(|r| Ok(r.spki_sha256.as_str())))
+    admits(
+        cert_der,
+        rec.as_ref()
+            .map(|r| Ok((r.spki_sha256.as_str(), r.node_uid))),
+    )
 }
 
 fn not_enrolled() -> tonic::Status {
@@ -126,23 +175,28 @@ fn not_enrolled() -> tonic::Status {
 }
 
 /// Whether `cert_der` carries the key recorded in a node's identity (`recorded`: its
-/// `spki_sha256`, `Err` if the identity does not decode, `None` if there is none). Compared in
-/// constant time. Its validity is checked apart ([`check_valid`]).
+/// `spki_sha256` and its node id, `Err` if the identity does not decode, `None` if there is
+/// none); the node's id. Compared in constant time. An identity without an id (made by an earlier
+/// release, #181) admits no one. Its validity is checked apart ([`check_valid`]).
 pub(crate) fn admits(
     cert_der: &[u8],
-    recorded: Option<Result<&str, ()>>,
-) -> Result<(), tonic::Status> {
+    recorded: Option<Result<(&str, Option<Uuid>), ()>>,
+) -> Result<Uuid, tonic::Status> {
     let Some(recorded) = recorded else {
         return Err(not_enrolled());
     };
-    let recorded =
+    let (recorded, uid) =
         recorded.map_err(|()| crate::service::internal("a node identity does not decode"))?;
     let spki = torngat_pki::spki_sha256(cert_der).map_err(|_| not_enrolled())?;
-    if torngat_pki::digest_eq(recorded, &spki) {
-        Ok(())
-    } else {
-        Err(not_enrolled())
+    if !torngat_pki::digest_eq(recorded, &spki) {
+        return Err(not_enrolled());
     }
+    uid.ok_or_else(|| {
+        tonic::Status::permission_denied(
+            "the node's identity has no node id (made by an earlier release): set the cluster \
+             up again",
+        )
+    })
 }
 
 /// Refuses a certificate that is not valid at `now` (the controller's clock).
@@ -192,6 +246,9 @@ pub async fn enroll(
 pub enum ResignError {
     #[error("node is not enrolled")]
     NotEnrolled,
+    /// The identity is of another enrollment of the name than the caller's (#181).
+    #[error("node is not enrolled")]
+    AnotherEnrollment,
     #[error("the key is not the one the node is enrolled with")]
     OtherKey,
     #[error("the node's identity changed meanwhile, try again")]
@@ -313,6 +370,23 @@ pub async fn identity_record(
 ) -> Result<torngat_store::Versioned, ResignError> {
     let key = crate::keys::node_identity(name).map_err(|e| ResignError::Encoding(e.to_string()))?;
     store.get(&key).await?.ok_or(ResignError::NotEnrolled)
+}
+
+/// [`identity_record`] of `caller`'s enrollment only (#181): an identity of another enrollment of
+/// the name (made since the caller was authenticated, or one without a node id) is refused
+/// ([`ResignError::AnotherEnrollment`]), as `Register` refuses it.
+pub async fn caller_identity(
+    store: &Store,
+    caller: &Caller,
+) -> Result<torngat_store::Versioned, ResignError> {
+    let current = identity_record(store, caller).await?;
+    let held = serde_json::from_slice::<NodeIdentity>(&current.value)
+        .ok()
+        .and_then(|i| i.node_uid);
+    if held != Some(caller.uid) {
+        return Err(ResignError::AnotherEnrollment);
+    }
+    Ok(current)
 }
 
 /// A new certificate for `name`, valid from `now`, for the key it is enrolled with in `current`

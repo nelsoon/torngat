@@ -68,7 +68,7 @@ fn node_key() -> Key {
 
 /// Node `n1` with `roles`, reporting `compute` (`null`: nothing), as the controller stores it.
 async fn node(e: &Env, roles: Value, compute: Value) {
-    let record = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
+    let record = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": uid_of("n1")},
         "spec": {"roles": roles},
         "status": {"phase": "active", "compute": compute, "compute_since": "2026-12-14T10:00:00Z"}});
     e.store
@@ -87,7 +87,7 @@ async fn instance_on_n1(e: &Env) {
         "metadata": {"name": "vm", "scope": {"kind": "project", "org": "acme", "project": "web"},
                      "uid": uuid::Uuid::now_v7(), "generation": 1},
         "spec": {"vcpus": 1, "memory_mib": 64},
-        "status": {"node": "n1", "phase": "running"},
+        "status": {"node": "n1", "node_uid": uid_of("n1"), "phase": "running"},
     });
     let key = Key::new(
         "compute",
@@ -413,4 +413,10 @@ async fn set_status(e: &Env, field: &str, value: Value) {
         )
         .await
         .unwrap();
+}
+
+/// The unique id of test node `node`: its record holds it, and what is placed on it copies it
+/// (#181).
+fn uid_of(node: &str) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, node.as_bytes())
 }

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::image::Image;
 use torngat_api::storage::{
-    StorageError, StoragePool, StoragePoolSpec, Volume, VolumePhase, VolumeSpec, VolumeType,
-    VolumeTypeSpec,
+    StorageError, StoragePool, StoragePoolSpec, StoragePoolStatus, Volume, VolumePhase, VolumeSpec,
+    VolumeType, VolumeTypeSpec,
 };
 use torngat_api::{Name, Object, Scope};
 use torngat_store::{Key, Precondition, StoreError};
@@ -84,16 +84,21 @@ pub async fn create_pool(
     let n = name("storage pool", &query(q)?.storage_pool_id)?;
     let input = body(b)?;
     input.spec.validate()?;
-    let node = &input.spec.node;
-    crate::handlers::require_node(&st, node).await?;
+    let node = input.spec.node.clone();
     // For a clear answer; the node itself refuses storage that another pool uses.
     let prefix = POOLS.prefix(&Scope::Platform)?;
     let spec = input.spec.clone();
     if any(&st, &prefix, |p: &StoragePool| p.spec.same_storage(&spec)).await? {
         return Err(ApiError::AlreadyExists("a pool with this storage".into()));
     }
+    // On the node by its id, copied from its record, in a write conditioned on that record (#181).
+    let status = |id| StoragePoolStatus {
+        node_uid: Some(id),
+        ..StoragePoolStatus::default()
+    };
+    let object = (Scope::Platform, n, Uuid::now_v7());
     POOLS
-        .create(&st, Scope::Platform, n, Uuid::now_v7(), input)
+        .create_on_node(&st, object, input, &node, status)
         .await
 }
 

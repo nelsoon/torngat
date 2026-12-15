@@ -111,7 +111,7 @@ async fn a_dropped_report_releases_no_instance() {
     let inst = json!({
         "metadata": {"name": "vm", "scope": scope, "uid": uuid::Uuid::now_v7(), "generation": 1},
         "spec": {"vcpus": 1, "memory_mib": 64},
-        "status": {"node": "n1", "phase": "running", "observed_generation": 1},
+        "status": {"node": "n1", "node_uid": common::node_uid("n1"), "phase": "running", "observed_generation": 1},
     });
     e.store
         .put(

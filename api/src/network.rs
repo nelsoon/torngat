@@ -168,6 +168,12 @@ impl HostNetworkSpec {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostNetworkStatus {
+    /// The unique id of the node `spec.node` names (#181), server-set: copied from that node's
+    /// record when the host network is created, kept by every later write of the status, stripped from
+    /// what a client sends. The host network is on that node only while the node's record under that
+    /// name holds this id: without it, or with another, it is on no node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_uid: Option<uuid::Uuid>,
     /// The node set it up.
     #[serde(default)]
     pub ready: bool,
@@ -465,6 +471,30 @@ pub fn mac_of(instance: uuid::Uuid, i: usize) -> String {
 #[cfg(test)]
 mod m1_tests {
     use super::*;
+
+    /// #181: `node_uid` on the wire, a known answer added: written as a string beside the node,
+    /// left out when empty, and a status of an earlier release (without it) still read.
+    #[test]
+    fn a_host_network_status_node_uid_known_answer() {
+        let uid: uuid::Uuid = "0193a5b0-7e00-7000-8000-000000000001"
+            .parse()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let with = HostNetworkStatus {
+            node_uid: Some(uid),
+            ..HostNetworkStatus::default()
+        };
+        let v = serde_json::to_value(&with).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(v["node_uid"], "0193a5b0-7e00-7000-8000-000000000001");
+        let back: HostNetworkStatus =
+            serde_json::from_value(v).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back, with);
+        let without = serde_json::to_value(HostNetworkStatus::default())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(without.get("node_uid").is_none(), "{without}");
+        let old: HostNetworkStatus =
+            serde_json::from_str("{}").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(old.node_uid, None);
+    }
 
     fn n(s: &str) -> crate::Name {
         crate::Name::new(s).unwrap_or_else(|e| unreachable!("{e}"))

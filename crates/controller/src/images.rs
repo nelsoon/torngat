@@ -39,12 +39,12 @@ pub const PROGRESS_DEADLINE: Duration = Duration::from_secs(15 * 60);
 /// An upload that is not finished in this time is removed.
 pub const UPLOAD_STALE: Duration = Duration::from_secs(24 * 3600);
 
-/// Whether `node` may read `image`'s upload now: it imports it.
-pub(crate) fn may_read_upload(image: &Image, node: &Name, uid: Uuid) -> bool {
+/// Whether `node` may read `image`'s upload now: it imports it (by the node's id, #181).
+pub(crate) fn may_read_upload(image: &Image, node: &crate::identity::Caller, uid: Uuid) -> bool {
     image.metadata.uid == uid
         && image.metadata.delete_time.is_none()
         && image.status.phase == ImagePhase::Importing
-        && image.status.node.as_ref() == Some(node)
+        && node.holds(image.status.node.as_ref(), image.status.node_uid)
         && image.status.uploaded
         && image.spec.source.url.is_none()
 }
@@ -61,7 +61,8 @@ fn now() -> OffsetDateTime {
     OffsetDateTime::now_utc()
 }
 
-/// The node with the most room in a usable pool of `volume_type`.
+/// The node with the most room in a usable pool of `volume_type` (`pools` holds only pools on an
+/// open node, by its id).
 fn choose_node(
     pools: &BTreeMap<Name, StoragePool>,
     types: &BTreeMap<Name, VolumeType>,
@@ -98,21 +99,27 @@ pub async fn images_once(ctl: &Controller) -> Result<usize, ScheduleError> {
     let images = all::<Image>(store, &keys::all_images()?)
         .await?
         .ok_or_else(unreadable)?;
-    // A new import goes only to a node whose own placement is `eligible` (#167; that of `compute`
-    // does not close imports). A node record that cannot be read closes its node.
-    let open: BTreeSet<Name> = list_all(store, &keys::nodes()?)
+    // Each node record's id, the revision it was read at and whether it is open to a new import:
+    // its own placement `eligible` (#167; that of `compute` does not close imports) and not being
+    // removed. A node record that cannot be read (`Err`) closes its node and decides nothing.
+    let nodes: NodeReads = list_all(store, &keys::nodes()?)
         .await?
         .into_iter()
-        .filter_map(|(_, v)| serde_json::from_slice::<Node>(&v.value).ok())
-        .filter(|n| n.spec.placement.is_eligible())
-        .map(|n| n.metadata.name)
+        .filter_map(|(k, v)| {
+            let n = serde_json::from_slice::<Node>(&v.value);
+            let read = n.map(|n| NodeRead::of(&n, v.revision)).map_err(drop);
+            Some((crate::node_refs::node_name(&k)?, read))
+        })
         .collect();
-    // The pools a new import may go to (they are read for nothing else).
+    // The pools a new import may go to (they are read for nothing else): on an open node, by its
+    // id (#181).
     let pools: BTreeMap<Name, StoragePool> = all::<StoragePool>(store, &keys::storage_pools()?)
         .await?
         .ok_or_else(unreadable)?
         .into_iter()
-        .filter(|(p, _)| open.contains(&p.spec.node))
+        .filter(|(p, _)| {
+            matches!(nodes.get(&p.spec.node), Some(Ok(n)) if n.open && p.status.node_uid == Some(n.uid))
+        })
         .map(|(p, _)| (p.metadata.name.clone(), p))
         .collect();
     let types: BTreeMap<Name, VolumeType> = all::<VolumeType>(store, &keys::volume_types()?)
@@ -134,7 +141,7 @@ pub async fn images_once(ctl: &Controller) -> Result<usize, ScheduleError> {
             image,
             stored.revision,
             &by_name,
-            &pools,
+            (&nodes, &pools),
             &types,
             copying,
         )
@@ -190,12 +197,36 @@ pub async fn images_once(ctl: &Controller) -> Result<usize, ScheduleError> {
     Ok(count)
 }
 
+/// Each node record as the image pass read it, by node name; `Err` for one that does not decode.
+type NodeReads = BTreeMap<Name, Result<NodeRead, ()>>;
+
+/// A node record as the image pass read it (#181).
+#[derive(Debug, Clone, Copy)]
+struct NodeRead {
+    uid: Uuid,
+    /// The revision it was read at: an import is placed on the condition that it is still there.
+    revision: u64,
+    /// Open to a new import ([`NodeRead::of`]).
+    open: bool,
+}
+
+impl NodeRead {
+    fn of(n: &Node, revision: u64) -> Self {
+        Self {
+            uid: n.metadata.uid,
+            revision,
+            open: n.spec.placement.is_eligible()
+                && n.status.phase != torngat_api::node::NodePhase::Decommissioned,
+        }
+    }
+}
+
 async fn step(
     ctl: &Controller,
     image: &Image,
     revision: u64,
     volumes: &BTreeMap<(&Scope, &Name), &Volume>,
-    pools: &BTreeMap<Name, StoragePool>,
+    (nodes, pools): (&NodeReads, &BTreeMap<Name, StoragePool>),
     types: &BTreeMap<Name, VolumeType>,
     copying: bool,
 ) -> Result<usize, ScheduleError> {
@@ -252,19 +283,10 @@ async fn step(
                 )
                 .await;
             };
-            changed(
-                modify_image(store, image, |i| {
-                    if i.status.phase != ImagePhase::Pending || i.status.node.is_some() {
-                        return false;
-                    }
-                    i.status.node = Some(node.clone());
-                    i.status.progress_time = Some(now());
-                    i.status.phase = ImagePhase::Importing;
-                    i.status.message = None;
-                    true
-                })
-                .await,
-            )
+            let Some(Ok(read)) = nodes.get(&node).copied() else {
+                return Ok(0);
+            };
+            place_import(store, image, revision, &node, read).await
         }
         ImagePhase::Importing => {
             let Some(node) = &image.status.node else {
@@ -281,6 +303,9 @@ async fn step(
                     .await,
                 );
             };
+            // Before the node's record is looked at, on purpose: an import stalled past its
+            // deadline fails also while its node's record does not decode (that decides nothing
+            // else), so it never waits on a record that stays unreadable.
             let stalled = now() - since > PROGRESS_DEADLINE;
             if stalled {
                 return changed(
@@ -300,6 +325,19 @@ async fn step(
                     .await,
                 );
             }
+            // On no node (#181): nothing is placed for it, and its status says why; it fails at
+            // its deadline. Its node's record unreadable: nothing is decided this pass.
+            let uid = match nodes.get(node).copied() {
+                Some(Err(())) => return Ok(0),
+                Some(Ok(n)) => Some(n.uid),
+                None => None,
+            };
+            if let Some(why) = crate::node_refs::why_on_no_node(image.status.node_uid, uid) {
+                return tell(store, image, why).await;
+            }
+            let Some(uid) = uid else {
+                return Ok(0);
+            };
             let mut count = 0;
             let wanted = [
                 (staging, image.status.download_bytes),
@@ -329,7 +367,8 @@ async fn step(
                         if v.status.phase != VolumePhase::Pending {
                             continue;
                         }
-                        match place_volume(ctl, scope, &n, v.metadata.uid, Some(node)).await {
+                        match place_volume(ctl, scope, &n, v.metadata.uid, Some((node, uid))).await
+                        {
                             Ok(_) => {
                                 count += 1 + untell(store, image, NO_ROOM_ON_NODE).await?;
                             }
@@ -366,6 +405,49 @@ async fn step(
         // Set with the delete time, handled above.
         ImagePhase::Deleting => Ok(0),
     }
+}
+
+/// Gives a pending image its node `node`, read as `read`, in one write on the condition that the
+/// node's record and the image are still as read (#181, owner's decision Q182 a): an import never
+/// lands on a node removed, closed or replaced since. When only the node's record changed (a
+/// report, its reachability), it is read again and, still the same node and still open, tried once
+/// more in this pass; otherwise the next pass chooses again.
+async fn place_import(
+    store: &Store,
+    image: &Image,
+    revision: u64,
+    node: &Name,
+    mut read: NodeRead,
+) -> Result<usize, ScheduleError> {
+    if image.status.phase != ImagePhase::Pending || image.status.node.is_some() {
+        return Ok(0);
+    }
+    let key = keys::image(&image.metadata.scope, &image.metadata.name)?;
+    let mut placed = image.clone();
+    placed.status.node = Some(node.clone());
+    placed.status.node_uid = Some(read.uid);
+    placed.status.progress_time = Some(now());
+    placed.status.phase = ImagePhase::Importing;
+    placed.status.message = None;
+    placed.metadata.etag = None;
+    let value = serde_json::to_vec(&placed)?;
+    for again in [true, false] {
+        let at = (key.clone(), revision);
+        match crate::node_refs::place(store, node, read.revision, at, value.clone()).await? {
+            crate::node_refs::Placed::Done => return Ok(1),
+            // Changed since this pass read it: the next pass looks again.
+            crate::node_refs::Placed::ObjectChanged => return Ok(0),
+            crate::node_refs::Placed::NodeChanged if again => {
+                let fresh = crate::node_refs::read_node(store, node).await?;
+                match fresh.map(|(n, rev)| NodeRead::of(&n, rev)) {
+                    Some(f) if f.open && f.uid == read.uid => read = f,
+                    _ => return Ok(0),
+                }
+            }
+            crate::node_refs::Placed::NodeChanged => return Ok(0),
+        }
+    }
+    Ok(0)
 }
 
 async fn modify_image(
@@ -430,6 +512,7 @@ pub(crate) async fn assigned_images(
     store: &Store,
     node: &Name,
 ) -> Result<(Vec<Vec<u8>>, Vec<u8>), ScheduleError> {
+    let on = crate::node_refs::node_uid(store, node).await?;
     let settings = match settings(store).await {
         Ok(s) => serde_json::to_vec(&s)?,
         Err(PlaceError::Controller(e)) => return Err(e),
@@ -441,8 +524,9 @@ pub(crate) async fn assigned_images(
     let images = images
         .into_iter()
         .filter(|(i, _)| {
-            i.status.node.as_ref() == Some(node)
-                && i.status.phase == ImagePhase::Importing
+            on.is_some_and(|u| {
+                crate::node_refs::is_on(i.status.node.as_ref(), i.status.node_uid, (node, u))
+            }) && i.status.phase == ImagePhase::Importing
                 && i.metadata.delete_time.is_none()
         })
         .map(|(_, v)| v.value)
@@ -450,10 +534,11 @@ pub(crate) async fn assigned_images(
     Ok((images, settings))
 }
 
-/// Whether `v` holds or stages an image that `node` imports now: then the node may have its key.
+/// Whether `v` holds or stages an image that `node` imports now (by the node's id, #181): then the
+/// node may have its key.
 pub(crate) async fn importing_on(
     store: &Store,
-    node: &Name,
+    node: &crate::identity::Caller,
     v: &Volume,
 ) -> Result<bool, PlaceError> {
     let (Some(VolumeOwner::Image { image }), Some(name)) =
@@ -467,12 +552,16 @@ pub(crate) async fn importing_on(
     Ok(i.metadata.uid == image
         && i.metadata.delete_time.is_none()
         && i.status.phase == ImagePhase::Importing
-        && i.status.node.as_ref() == Some(node))
+        && node.holds(i.status.node.as_ref(), i.status.node_uid))
 }
 
-/// Whether `v` holds a ready image that a volume on `node` is being filled from: then the node
-/// may have its key, to copy it.
-pub(crate) async fn filling_on(store: &Store, node: &Name, v: &Volume) -> Result<bool, PlaceError> {
+/// Whether `v` holds a ready image that a volume on `node` (by the node's id, #181) is being filled
+/// from: then the node may have its key, to copy it.
+pub(crate) async fn filling_on(
+    store: &Store,
+    node: &crate::identity::Caller,
+    v: &Volume,
+) -> Result<bool, PlaceError> {
     let (Some(VolumeOwner::Image { image }), Some(name)) =
         (v.status.owner, image_of(&v.metadata.name))
     else {
@@ -502,7 +591,9 @@ pub(crate) async fn filling_on(store: &Store, node: &Name, v: &Volume) -> Result
         };
         let on = get::<StoragePool>(store, &keys::storage_pool(&pool.name)?)
             .await?
-            .is_some_and(|(p, _)| p.metadata.uid == pool.uid && p.spec.node == *node);
+            .is_some_and(|(p, _)| {
+                p.metadata.uid == pool.uid && node.holds(Some(&p.spec.node), p.status.node_uid)
+            });
         if on {
             return Ok(true);
         }
@@ -534,7 +625,7 @@ pub(crate) struct ImageState {
 
 pub(crate) async fn report_image(
     store: &Store,
-    node: &Name,
+    node: &crate::identity::Caller,
     scope: &Scope,
     name: &Name,
     r: ImageState,
@@ -547,7 +638,8 @@ pub(crate) async fn report_image(
         .await
         .map_err(internal)?
         .ok_or_else(denied)?;
-    if image.metadata.uid != r.uid || image.status.node.as_ref() != Some(node) {
+    if image.metadata.uid != r.uid || !node.holds(image.status.node.as_ref(), image.status.node_uid)
+    {
         return Err(denied());
     }
     if image.metadata.delete_time.is_some() || image.status.phase != ImagePhase::Importing {
@@ -591,7 +683,7 @@ pub(crate) async fn report_image(
         if i.metadata.uid != r.uid
             || i.metadata.delete_time.is_some()
             || i.status.phase != ImagePhase::Importing
-            || i.status.node.as_ref() != Some(node)
+            || !node.holds(i.status.node.as_ref(), i.status.node_uid)
         {
             refused = Some(Status::failed_precondition(
                 "the image is not being imported",
@@ -674,6 +766,183 @@ mod tests {
             "spec": spec, "status": status,
         }))
         .unwrap()
+    }
+
+    /// #181: a node record that does not decode is unreadable, not gone, and decides nothing: a
+    /// pending image is not placed on its node (whose pool, live and with room, would take it
+    /// once the record reads again).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_import_is_placed_on_a_node_whose_record_does_not_decode() {
+        use crate::node_index::tests::{n, node_record, node_uid, store};
+        let (_dir, store) = store().await;
+        let put = async |k: torngat_store::Key, v: Vec<u8>| {
+            store
+                .put(k, v, torngat_store::Precondition::None)
+                .await
+                .unwrap();
+        };
+        let nkey = keys::node(&n("n1")).unwrap();
+        put(
+            keys::storage_pool(&n("p1")).unwrap(),
+            serde_json::to_vec(&json!({
+                "metadata": {"name": "p1", "scope": {"kind": "platform"}, "uid": Uuid::now_v7(), "generation": 1},
+                "spec": {"node": "n1", "driver": "lvm", "source": "vg"},
+                "status": {"node_uid": node_uid("n1"), "claimed": true, "ready": true,
+                           "capacity_bytes": 100 * GIB},
+            }))
+            .unwrap(),
+        )
+        .await;
+        put(
+            keys::volume_type(&n("fast")).unwrap(),
+            serde_json::to_vec(&json!({
+                "metadata": {"name": "fast", "scope": {"kind": "platform"}, "uid": Uuid::now_v7(), "generation": 1},
+                "spec": {"pools": ["p1"], "description": "d"},
+            }))
+            .unwrap(),
+        )
+        .await;
+        let ikey = keys::image(&Scope::Platform, &n("m")).unwrap();
+        put(
+            ikey.clone(),
+            serde_json::to_vec(&json!({
+                "metadata": {"name": "m", "scope": {"kind": "platform"}, "uid": Uuid::now_v7(), "generation": 1},
+                "spec": {"source": {"checksum": {"sha256": "ab".repeat(32)}}, "volume_type": "fast"},
+                "status": {"phase": "pending", "uploaded": true},
+            }))
+            .unwrap(),
+        )
+        .await;
+        let ctl = Controller::new(
+            store.clone(),
+            std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        ctl.live.touch(&n("n1"));
+        let node_of = async || {
+            let v = store.get(&ikey).await.unwrap().unwrap();
+            serde_json::from_slice::<Image>(&v.value)
+                .unwrap()
+                .status
+                .node
+        };
+        put(nkey.clone(), b"not a node".to_vec()).await;
+        images_once(&ctl).await.unwrap();
+        assert_eq!(node_of().await, None, "placed on an unreadable record");
+        // The same, its record readable: placed (the setup is one that places).
+        put(nkey, node_record("n1", node_uid("n1"))).await;
+        images_once(&ctl).await.unwrap();
+        assert_eq!(node_of().await, Some(n("n1")));
+        store.shutdown().await.unwrap();
+    }
+
+    /// #181: an image import and a node's removal exclude each other. The removal marks the node
+    /// first (decommissioned, ineligible); an image pass that read the node before the mark puts
+    /// no import on it, nor on a node removed or replaced by another of the name since. A node
+    /// rewritten only by its report gets the import, with its id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_racing_a_removal_is_refused() {
+        use crate::node_index::tests::{n, node_uid, store};
+        use torngat_api::node::{NodePhase, Placement};
+        let (_dir, store) = store().await;
+        let nkey = keys::node(&n("n1")).unwrap();
+        let ikey = keys::image(&Scope::Platform, &n("m")).unwrap();
+        let image = json!({
+            "metadata": {"name": "m", "scope": {"kind": "platform"}, "uid": Uuid::now_v7(), "generation": 1},
+            "spec": {"source": {"checksum": {"sha256": "ab".repeat(32)}}, "volume_type": "fast"},
+            "status": {"phase": "pending"},
+        });
+        let image_now = async || -> (Image, u64) {
+            let v = store.get(&ikey).await.unwrap().unwrap();
+            (serde_json::from_slice(&v.value).unwrap(), v.revision)
+        };
+        // Each case: what happens to the node's record after the pass read it.
+        type Change = fn(&mut Option<Node>);
+        let cases: [(&str, Change, bool); 4] = [
+            (
+                "marked for removal",
+                |n| {
+                    let n = n.as_mut().unwrap();
+                    n.status.phase = NodePhase::Decommissioned;
+                    n.spec.placement = Placement::Ineligible;
+                },
+                false,
+            ),
+            ("removed", |n| *n = None, false),
+            (
+                "another node of the name",
+                |n| n.as_mut().unwrap().metadata.uid = Uuid::now_v7(),
+                false,
+            ),
+            (
+                "only its report",
+                |n| n.as_mut().unwrap().status.agent_version = Some("9.9.9".into()),
+                true,
+            ),
+        ];
+        for (what, change, placed) in cases {
+            let record = crate::node_index::tests::node_record("n1", node_uid("n1"));
+            store
+                .put(
+                    nkey.clone(),
+                    record.clone(),
+                    torngat_store::Precondition::None,
+                )
+                .await
+                .unwrap();
+            store
+                .put(
+                    ikey.clone(),
+                    serde_json::to_vec(&image).unwrap(),
+                    torngat_store::Precondition::None,
+                )
+                .await
+                .unwrap();
+            let (node, rev) = crate::node_refs::read_node(&store, &n("n1"))
+                .await
+                .unwrap()
+                .unwrap();
+            let read = NodeRead::of(&node, rev);
+            assert!(read.open, "{what}");
+            let mut after = Some(node);
+            change(&mut after);
+            match after {
+                Some(a) => store
+                    .put(
+                        nkey.clone(),
+                        serde_json::to_vec(&a).unwrap(),
+                        torngat_store::Precondition::None,
+                    )
+                    .await
+                    .map(drop)
+                    .unwrap(),
+                None => store
+                    .delete(nkey.clone(), torngat_store::Precondition::None)
+                    .await
+                    .map(drop)
+                    .unwrap(),
+            }
+            let (i, irev) = image_now().await;
+            let n_placed = place_import(&store, &i, irev, &n("n1"), read)
+                .await
+                .unwrap();
+            let (i, _) = image_now().await;
+            if placed {
+                assert_eq!(n_placed, 1, "{what}");
+                assert_eq!(
+                    (i.status.phase, i.status.node, i.status.node_uid),
+                    (ImagePhase::Importing, Some(n("n1")), Some(node_uid("n1"))),
+                    "{what}"
+                );
+            } else {
+                assert_eq!(n_placed, 0, "{what}");
+                assert_eq!(
+                    (i.status.phase, i.status.node, i.status.node_uid),
+                    (ImagePhase::Pending, None, None),
+                    "{what}: nothing written"
+                );
+            }
+        }
+        store.shutdown().await.unwrap();
     }
 
     #[test]

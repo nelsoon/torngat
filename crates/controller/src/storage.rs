@@ -146,13 +146,14 @@ fn volume_key(v: &Volume) -> Result<Key, torngat_store::KeyError> {
     keys::volume(&v.metadata.scope, &v.metadata.name)
 }
 
-/// Gives a pending volume a pool, on `node` if set: for a volume's first use by an instance there.
+/// Gives a pending volume a pool, on `node` if set (by name and id: a pool is on the node only
+/// while it holds that node's id, #181): for a volume's first use by an instance there.
 pub async fn place_volume(
     ctl: &Controller,
     scope: &Scope,
     name: &Name,
     uid: Uuid,
-    node: Option<&Name>,
+    node: Option<(&Name, Uuid)>,
 ) -> Result<Volume, PlaceError> {
     let store = &ctl.store;
     let key = keys::volume(scope, name)?;
@@ -169,7 +170,7 @@ pub async fn place_volume(
     if volume_keys::is_destroyed(store, uid).await? {
         return Err(PlaceError::Destroyed);
     }
-    let no_room = || PlaceError::NoRoom(node.cloned());
+    let no_room = || PlaceError::NoRoom(node.map(|(n, _)| n.clone()));
     let (t, _) = get::<VolumeType>(store, &keys::volume_type(&volume.spec.volume_type)?)
         .await?
         .ok_or_else(no_room)?;
@@ -178,7 +179,10 @@ pub async fn place_volume(
         let Some((pool, _)) = get::<StoragePool>(store, &keys::storage_pool(p)?).await? else {
             continue;
         };
-        if !usable(&pool) || node.is_some_and(|n| *n != pool.spec.node) {
+        let elsewhere = node.is_some_and(|on| {
+            !crate::node_refs::is_on(Some(&pool.spec.node), pool.status.node_uid, on)
+        });
+        if !usable(&pool) || elsewhere {
             continue;
         }
         let free = pool
@@ -287,12 +291,20 @@ pub async fn storage_once(ctl: &Controller) -> Result<usize, ScheduleError> {
     let Some(pools) = all::<StoragePool>(store, &keys::storage_pools()?).await? else {
         return Ok(0);
     };
+    let nodes = crate::node_refs::node_uids(store).await?;
     for (p, v) in &pools {
         let in_use = types
             .iter()
             .any(|(t, _)| t.spec.pools.contains(&p.metadata.name))
             || volumes.iter().any(|(vol, _)| names(vol, p));
-        changed += usize::from(pool_step(store, p, v.revision, in_use).await?);
+        // On no node (#181): not claimed, and its status says why. Its node's record unreadable:
+        // neither (its delete, which its node does not decide, goes on).
+        let off = match crate::node_refs::off(&nodes, &p.spec.node, p.status.node_uid) {
+            Ok(off) => off,
+            Err(()) if p.metadata.delete_time.is_none() => continue,
+            Err(()) => None,
+        };
+        changed += usize::from(pool_step(store, p, v.revision, in_use, off).await?);
     }
 
     for (v, _) in &volumes {
@@ -320,24 +332,32 @@ fn names(v: &Volume, p: &StoragePool) -> bool {
 }
 
 /// Claims a new pool for its node, or removes a deleted one that its node released and that
-/// nothing uses.
+/// nothing uses. A pool on no node (`off`: why, #181) is not claimed: its status says why.
 async fn pool_step(
     store: &Store,
     p: &StoragePool,
     rev: u64,
     in_use: bool,
+    off: Option<&str>,
 ) -> Result<bool, ScheduleError> {
     let key = keys::storage_pool(&p.metadata.name)?;
     let pre = Precondition::Revision(rev);
     let res = if p.metadata.delete_time.is_none() {
-        if p.status.claimed {
+        if let Some(why) = off.filter(|w| p.status.message.as_deref() != Some(*w)) {
+            let mut told = p.clone();
+            told.status.message = Some(why.to_owned());
+            told.metadata.etag = None;
+            store.put(key, serde_json::to_vec(&told)?, pre).await
+        } else if p.status.claimed || off.is_some() {
             return Ok(false);
+        } else {
+            // Before the node is asked to mark the storage, so that deleting the pool waits for
+            // it.
+            let mut claimed = p.clone();
+            claimed.status.claimed = true;
+            claimed.metadata.etag = None;
+            store.put(key, serde_json::to_vec(&claimed)?, pre).await
         }
-        // Before the node is asked to mark the storage, so that deleting the pool waits for it.
-        let mut claimed = p.clone();
-        claimed.status.claimed = true;
-        claimed.metadata.etag = None;
-        store.put(key, serde_json::to_vec(&claimed)?, pre).await
     } else if p.status.claimed || !p.status.reservations.is_empty() || in_use {
         return Ok(false);
     } else {
@@ -496,10 +516,11 @@ pub(crate) struct PoolState {
     pub health: Option<PoolHealth>,
 }
 
-/// A node reports on a pool of its own. Never touches the reservations.
+/// A node reports on a pool of its own (by the node's id, #181). Never touches the reservations;
+/// the rest of the status, `node_uid` included, is kept as stored.
 pub(crate) async fn report_pool(
     store: &Store,
-    node: &Name,
+    node: &crate::identity::Caller,
     name: &Name,
     r: PoolState,
 ) -> Result<(), tonic::Status> {
@@ -512,7 +533,7 @@ pub(crate) async fn report_pool(
         .await
         .map_err(status)?
         .ok_or_else(denied)?;
-    if pool.metadata.uid != r.uid || pool.spec.node != *node {
+    if pool.metadata.uid != r.uid || !node.holds(Some(&pool.spec.node), pool.status.node_uid) {
         return Err(denied());
     }
     // Volumes still on it keep their space and their deletion: it cannot be released yet.
@@ -619,7 +640,7 @@ pub(crate) struct VolumeState {
 /// The volume, if it is on one of `node`'s pools.
 async fn node_volume(
     store: &Store,
-    node: &Name,
+    node: &crate::identity::Caller,
     scope: &Scope,
     name: &Name,
     uid: Uuid,
@@ -635,7 +656,9 @@ async fn node_volume(
     };
     let pool_key = keys::storage_pool(&pool_ref.name).map_err(internal)?;
     let pool = get::<StoragePool>(store, &pool_key).await.map_err(status)?;
-    let on_node = pool.is_some_and(|(p, _)| p.metadata.uid == pool_ref.uid && p.spec.node == *node);
+    let on_node = pool.is_some_and(|(p, _)| {
+        p.metadata.uid == pool_ref.uid && node.holds(Some(&p.spec.node), p.status.node_uid)
+    });
     if v.metadata.uid != uid || !on_node {
         return Err(denied());
     }
@@ -644,7 +667,7 @@ async fn node_volume(
 
 pub(crate) async fn report_volume(
     store: &Store,
-    node: &Name,
+    node: &crate::identity::Caller,
     scope: &Scope,
     name: &Name,
     r: VolumeState,
@@ -729,10 +752,15 @@ pub(crate) async fn assigned_storage(
     let pools = all::<StoragePool>(store, &keys::storage_pools()?)
         .await?
         .ok_or_else(unreadable)?;
-    // Deleted ones too, until the node released them.
+    let on = crate::node_refs::node_uid(store, node).await?;
+    // Deleted ones too, until the node released them. On the node by its id (#181).
     let (pools, mine): (Vec<_>, BTreeSet<_>) = pools
         .into_iter()
-        .filter(|(p, _)| p.spec.node == *node && p.status.claimed)
+        .filter(|(p, _)| {
+            on.is_some_and(|u| {
+                crate::node_refs::is_on(Some(&p.spec.node), p.status.node_uid, (node, u))
+            }) && p.status.claimed
+        })
         .map(|(p, v)| (v.value, p.metadata.uid))
         .unzip();
     let volumes = all::<Volume>(store, &keys::all_volumes()?)

@@ -393,7 +393,7 @@ fn check_in_place(
 
 /// The identity of the node restored in place: its node certificate as it is (`identity/node.pem`,
 /// `pem`, for the key it holds), never made again. [`fill`] keeps the backup's record instead when
-/// it is for the same key.
+/// it is for the same key. Without a node id: the restore gives it the one of [`Checked`].
 fn identity_in_place(pem: &str, cfg: &NodeConfig) -> Res<NodeIdentity> {
     let file = "identity/node.pem";
     let leaf = torngat_pki::pem_certs(pem.as_bytes())
@@ -412,6 +412,7 @@ fn identity_in_place(pem: &str, cfg: &NodeConfig) -> Res<NodeIdentity> {
         ek_sha256: None,
         renewal_token: None,
         ak_sha256: None,
+        node_uid: None,
     })
 }
 /// The backup's identity record of node `name` (in `rows`), when it is for the key of `identity`:
@@ -646,11 +647,18 @@ pub(crate) async fn restore_half(
         talk.say(&format!("{note}\n"))?;
     }
 
+    // The restored node keeps the unique id of the backup's record of its name, whatever its key
+    // (#181, owner's decision Q244 a); a new one when the backup has none ([`check`]).
+    let node_uid = checked.node_uid;
     let (identity, set_aside, chain_pem) = match &in_place {
         Some(p) => {
             let set_aside = crate::replaced::set_aside(data, &p.cfg, OffsetDateTime::now_utc())?;
             keys_in_place(data, &ca, &platform_key)?;
-            (p.identity.clone(), set_aside, None)
+            let identity = NodeIdentity {
+                node_uid: Some(node_uid),
+                ..p.identity.clone()
+            };
+            (identity, set_aside, None)
         }
         None => {
             // Made by the node half, in the TPM the backup's cluster requires.
@@ -659,7 +667,7 @@ pub(crate) async fn restore_half(
             let path = platform_key_path(data);
             platform_key.save(&path)?;
             PlatformKey::sync(&path)?;
-            let (identity, chain) = set_up_controller(data, &ca, &name, &key)?;
+            let (identity, chain) = set_up_controller(data, &ca, (&name, node_uid), &key)?;
             (identity, None, Some(chain))
         }
     };
@@ -863,12 +871,17 @@ pub(crate) struct Checked {
     pub controllers: Vec<Name>,
     /// Whether the restored node holds the role `controller` in the backup.
     pub holds_controller: bool,
+    /// The unique id the restored node gets (#181, owner's decision Q244 a): that of the backup's
+    /// record of its name, whatever its key; a new one when the backup has no record of it.
+    pub node_uid: uuid::Uuid,
 }
 
 /// The checks of a backup's `rows` for a restore of node `name`, made before the prompt so that a
 /// refusal writes nothing: its members are ones this version restores (any number of voters, of
 /// any node: [`torngat_members::Members::restorable`]), every node record and node identity can
-/// be read (whether a node holds a role must be told, and a renewal token must be dropped), and
+/// be read (whether a node holds a role must be told, and a renewal token must be dropped), every
+/// node identity has a node id (#181, owner's decision Q243 a: a backup made before node ids is
+/// refused by its content; its contents version is the same), and
 /// each node of `keep` is a standby of the backup, other than `name`, whose node holds the role
 /// `standby-controller` (else it would not be made a member again).
 pub(crate) fn check(
@@ -887,7 +900,15 @@ pub(crate) fn check(
     members.keepable(keep, name)?;
     let identities = keys::node_identities()?;
     for (k, v) in rows.iter().filter(|(k, _)| k.has_prefix(&identities)) {
-        identity_of(k, v, ("the backup", "the restore"))?;
+        if identity_of(k, v, ("the backup", "the restore"))?
+            .node_uid
+            .is_none()
+        {
+            return Err(
+                "this backup was made before node ids: it cannot be restored by this release"
+                    .into(),
+            );
+        }
     }
     let holders = role_holders(rows, NodeRole::StandbyController)?;
     let (here, controllers): (Vec<Name>, _) = role_holders(rows, NodeRole::Controller)?
@@ -901,6 +922,23 @@ pub(crate) fn check(
         .into());
     }
     let node = keys::node(name)?;
+    let record = rows.iter().find(|(k, _)| *k == node);
+    let node_uid = match record {
+        Some((k, v)) => {
+            serde_json::from_slice::<torngat_api::node::Node>(v)
+                .map_err(|e| {
+                    format!(
+                        "{}: the backup's node record cannot be read ({:?}): the restore is \
+                         refused",
+                        k.as_str(),
+                        e.classify()
+                    )
+                })?
+                .metadata
+                .uid
+        }
+        None => uuid::Uuid::now_v7(),
+    };
     Ok(Checked {
         restorable,
         members: members
@@ -908,10 +946,11 @@ pub(crate) fn check(
             .filter(|(_, r)| r.is_current())
             .map(|(id, r)| (r.node.clone(), id))
             .collect(),
-        known: rows.iter().any(|(k, _)| *k == node),
+        known: record.is_some(),
         holders,
         controllers,
         holds_controller: !here.is_empty(),
+        node_uid,
     })
 }
 
@@ -955,6 +994,8 @@ pub(crate) async fn fill(
         renewal_token: None,
         // The certificate the node holds now: it may have been renewed since the backup.
         not_after: identity.not_after,
+        // The one the restore gives (Q244 a), which its record holds.
+        node_uid: identity.node_uid,
         ..i
     });
     // This node is enrolled below: a registration of its name in the backup (it joined after the
@@ -1023,9 +1064,18 @@ pub(crate) async fn set_roles(
         controller_roles_taken.extend([node]);
     }
     // This node is the controller: its record holds the role (made for a node that joined after
-    // the backup), and the address given.
+    // the backup, with the node id of its identity, enrolled before: #181), and the address given.
     if store.get(&keys::node(name)?).await?.is_none() {
-        torngat_controller::create_first_node(store, name, [NodeRole::Controller].into()).await?;
+        let ikey = keys::node_identity(name)?;
+        let uid = store
+            .get(&ikey)
+            .await?
+            .map(|v| identity_of(&ikey, &v.value, ("the store", "the role")))
+            .transpose()?
+            .and_then(|i| i.node_uid)
+            .ok_or_else(|| format!("node {name} has no identity with a node id"))?;
+        torngat_controller::create_first_node(store, name, uid, [NodeRole::Controller].into())
+            .await?;
     }
     edit_spec(store, name, |spec| {
         let mut changed = spec.roles.insert(NodeRole::Controller);
@@ -1609,9 +1659,14 @@ mod tests {
     }
 
     /// A node record, with `roles`.
+    /// The unique id of node `n` in these tests (#181).
+    fn uid_of(n: &str) -> uuid::Uuid {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, n.as_bytes())
+    }
+
     fn node_row(n: &str, roles: &[&str]) -> (Key, Vec<u8>) {
         let v = serde_json::json!({
-            "metadata": {"name": n, "scope": {"kind": "platform"}},
+            "metadata": {"name": n, "scope": {"kind": "platform"}, "uid": uid_of(n)},
             "spec": {"roles": roles},
             "status": {"phase": "active"},
         });
@@ -1760,6 +1815,7 @@ mod tests {
             ek_sha256: None,
             ak_sha256: None,
             renewal_token: None,
+            node_uid: Some(checked.node_uid),
         };
         let filled = fill(
             &store,
@@ -1810,6 +1866,7 @@ mod tests {
                 create_time: now,
                 expire_time: now + time::Duration::days(1),
             }),
+            node_uid: Some(uid_of("n6")),
         };
         let (with, without) = (
             serde_json::to_vec(&ident(true)).unwrap(),
@@ -1885,6 +1942,7 @@ mod tests {
             ek_sha256: None,
             ak_sha256: None,
             renewal_token: None,
+            node_uid: Some(checked.node_uid),
         };
         fill(
             &store,
@@ -1947,6 +2005,7 @@ mod tests {
             ek_sha256: None,
             ak_sha256: None,
             renewal_token: None,
+            node_uid: Some(checked.node_uid),
         };
         fill(
             &store,
@@ -2018,6 +2077,7 @@ mod tests {
             ek_sha256: None,
             ak_sha256: None,
             renewal_token: None,
+            node_uid: Some(checked.node_uid),
         };
         fill(
             &store,
@@ -2082,6 +2142,7 @@ mod tests {
             ek_sha256: Some("ee".repeat(32)),
             ak_sha256: Some("aa".repeat(32)),
             renewal_token: None,
+            node_uid: Some(uid_of("c1")),
         };
         let held = torngat_pki::NodeIdentity {
             issue_time: now,
@@ -2135,5 +2196,164 @@ mod tests {
             assert_eq!(got, want, "{spki}");
             store.shutdown().await.unwrap();
         }
+    }
+    /// A node identity of key `spki` with `node_uid`, as a backup holds it.
+    fn ident(spki: &str, node_uid: Option<uuid::Uuid>) -> torngat_pki::NodeIdentity {
+        let now = OffsetDateTime::now_utc();
+        torngat_pki::NodeIdentity {
+            spki_sha256: spki.repeat(32),
+            key_storage: torngat_pki::KeyStorage::File,
+            issue_time: now,
+            not_after: now + time::Duration::days(365),
+            ek_sha256: None,
+            ak_sha256: None,
+            renewal_token: None,
+            node_uid,
+        }
+    }
+
+    /// The identity and the record of `n` in the restored `store`: their node ids.
+    async fn uids_in(store: &Store, n: &str) -> (Option<uuid::Uuid>, uuid::Uuid) {
+        let get = async |k: Key| store.get(&k).await.unwrap().unwrap().value;
+        let i: torngat_pki::NodeIdentity =
+            serde_json::from_slice(&get(keys::node_identity(&name(n)).unwrap()).await).unwrap();
+        let r: torngat_api::node::Node =
+            serde_json::from_slice(&get(keys::node(&name(n)).unwrap()).await).unwrap();
+        (i.node_uid, r.metadata.uid)
+    }
+
+    /// Restores `rows` as node `n`, enrolled with a key of `spki`: the identity and the record of
+    /// `n` that the restored store holds, by their node ids, and the id [`check`] gave.
+    async fn restored_as(
+        rows: Vec<(Key, Vec<u8>)>,
+        n: &str,
+        spki: &str,
+    ) -> ((Option<uuid::Uuid>, uuid::Uuid), uuid::Uuid) {
+        let keep = Default::default();
+        let checked = check(&rows, &name(n), &keep).unwrap();
+        let given = checked.node_uid;
+        let data = tempfile::tempdir().unwrap();
+        let store = crate::open_store(data.path(), Cluster::New, checked.restorable.id)
+            .await
+            .unwrap();
+        let mine = ident(spki, Some(given));
+        fill(
+            &store,
+            rows,
+            &name(n),
+            &mine,
+            (None, &"9a".repeat(32)),
+            &keep,
+            checked,
+        )
+        .await
+        .unwrap();
+        let got = uids_in(&store, n).await;
+        store.shutdown().await.unwrap();
+        (got, given)
+    }
+
+    /// #181, owner's decision Q243 a: a backup whose node identities hold no node id (made
+    /// before node ids) is refused by its content in the checks made before the prompt, so
+    /// nothing is written; with ids, the same backup passes.
+    #[test]
+    fn restore_refuses_a_backup_whose_identities_have_no_node_uid() {
+        let rows = |uid: Option<uuid::Uuid>| {
+            let mut rows = backup(vec![node_row("n6", &["compute"])]);
+            rows.push((
+                keys::node_identity(&name("n6")).unwrap(),
+                serde_json::to_vec(&ident("ab", uid)).unwrap(),
+            ));
+            rows
+        };
+        let keep = Default::default();
+        let e = check(&rows(None), &name("c1"), &keep)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            "this backup was made before node ids: it cannot be restored by this release"
+        );
+        check(&rows(Some(uid_of("n6"))), &name("c1"), &keep).unwrap();
+    }
+
+    /// #181: a backup of this contents version whose identities hold node ids is restored, each
+    /// node's identity and record keeping their one id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_backup_of_contents_version_2_with_node_uids_is_restored() {
+        let mut rows = backup(vec![
+            node_row("c1", &["controller"]),
+            node_row("n6", &["compute"]),
+        ]);
+        rows.push((
+            keys::node_identity(&name("n6")).unwrap(),
+            serde_json::to_vec(&ident("ab", Some(uid_of("n6")))).unwrap(),
+        ));
+        let keep = Default::default();
+        let checked = check(&rows, &name("c1"), &keep).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store = crate::open_store(data.path(), Cluster::New, checked.restorable.id)
+            .await
+            .unwrap();
+        let mine = ident("cd", Some(checked.node_uid));
+        fill(
+            &store,
+            rows,
+            &name("c1"),
+            &mine,
+            (None, &"9a".repeat(32)),
+            &keep,
+            checked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            uids_in(&store, "n6").await,
+            (Some(uid_of("n6")), uid_of("n6"))
+        );
+        assert_eq!(
+            uids_in(&store, "c1").await,
+            (Some(uid_of("c1")), uid_of("c1"))
+        );
+        store.shutdown().await.unwrap();
+    }
+
+    /// #181, owner's decision Q244 a: restored with a key the backup has no identity of (a machine
+    /// installed again), the node keeps the id of the backup's record of its name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_restored_node_keeps_its_record_s_uid_with_a_new_key() {
+        let mut rows = backup(vec![node_row("c1", &["controller"])]);
+        rows.push((
+            keys::node_identity(&name("c1")).unwrap(),
+            serde_json::to_vec(&ident("cd", Some(uid_of("c1")))).unwrap(),
+        ));
+        let ((identity, record), given) = restored_as(rows, "c1", "ef").await;
+        assert_eq!(given, uid_of("c1"));
+        assert_eq!((identity, record), (Some(uid_of("c1")), uid_of("c1")));
+    }
+
+    /// #181, Q244 a: restored in place, with the key of the backup's identity, the node keeps
+    /// that id too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_restored_node_keeps_its_record_s_uid_in_place() {
+        let mut rows = backup(vec![node_row("c1", &["controller"])]);
+        rows.push((
+            keys::node_identity(&name("c1")).unwrap(),
+            serde_json::to_vec(&ident("cd", Some(uid_of("c1")))).unwrap(),
+        ));
+        let ((identity, record), given) = restored_as(rows, "c1", "cd").await;
+        assert_eq!(given, uid_of("c1"));
+        assert_eq!((identity, record), (Some(uid_of("c1")), uid_of("c1")));
+    }
+
+    /// #181, Q244 a: a name the backup has no record of gets a new id, the same in the identity
+    /// and in the record the restore makes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restore_under_a_new_name_makes_one_uid_for_the_identity_and_the_record() {
+        let rows = backup(vec![node_row("n6", &["compute"])]);
+        let ((identity, record), given) = restored_as(rows, "c1", "cd").await;
+        assert_ne!(given, uid_of("c1"));
+        assert_ne!(given, uuid::Uuid::nil());
+        assert_eq!((identity, record), (Some(given), given));
     }
 }

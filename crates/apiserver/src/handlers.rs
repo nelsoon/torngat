@@ -1094,33 +1094,47 @@ async fn with_certificate(st: &AppState, node: &mut Node) -> Result<(), ApiError
     Ok(())
 }
 
-/// What is still on node `n`, by kind: a node is removed only once it has nothing.
+/// What is still on node `n`, by kind: a node is removed only once it has nothing. On it by its
+/// id (#181): an object that only shares the name (on no node) does not keep the node, and its
+/// own status tells the operator to delete it. Without a record (`uid` unknown), nothing is on it.
 async fn on_node(st: &AppState, n: &Name) -> Result<Vec<&'static str>, ApiError> {
     use crate::crud::any;
     use torngat_api::image::{Image, ImagePhase};
     use torngat_api::network::HostNetwork;
     use torngat_api::storage::StoragePool;
     let mut found = Vec::new();
+    let uid = node_uid(st, n).await?;
+    let on = |node: Option<&Name>, node_uid: Option<Uuid>| {
+        uid.is_some() && node_uid == uid && node == Some(n)
+    };
     let pools = crate::storage::POOLS.prefix(&Scope::Platform)?;
-    if any(st, &pools, |p: &StoragePool| p.spec.node == *n).await? {
+    if any(st, &pools, |p: &StoragePool| {
+        on(Some(&p.spec.node), p.status.node_uid)
+    })
+    .await?
+    {
         found.push("storage pools");
     }
     let instances =
         Prefix::new("compute", ["orgs"]).map_err(|e| ApiError::Internal(e.to_string()))?;
     if any(st, &instances, |i: &Instance| {
-        i.status.node.as_ref() == Some(n)
+        on(i.status.node.as_ref(), i.status.node_uid)
     })
     .await?
     {
         found.push("instances");
     }
     let networks = crate::networks::HOST_NETWORKS.prefix(&Scope::Platform)?;
-    if any(st, &networks, |h: &HostNetwork| h.spec.node == *n).await? {
+    if any(st, &networks, |h: &HostNetwork| {
+        on(Some(&h.spec.node), h.status.node_uid)
+    })
+    .await?
+    {
         found.push("host networks");
     }
     // Ready ones are in its pools; failed ones hold nothing.
     if any(st, &crate::images::IMAGES.all()?, |i: &Image| {
-        i.status.node.as_ref() == Some(n)
+        on(i.status.node.as_ref(), i.status.node_uid)
             && matches!(i.status.phase, ImagePhase::Pending | ImagePhase::Importing)
     })
     .await?
@@ -1211,19 +1225,58 @@ async fn undecommission(store: torngat_store::Store, key: Key, before: (NodePhas
 }
 
 /// Refuses a reference to node `n` unless it exists and is not being removed.
-pub(crate) async fn require_node(st: &AppState, n: &Name) -> Result<(), ApiError> {
+/// The node record of `n`, if it can take a new object (not being removed), with the revision it
+/// was read at: what is made on it copies its uid and is written on the condition that the record
+/// is still at that revision (#181, Q182 a).
+pub(crate) async fn require_node(st: &AppState, n: &Name) -> Result<(Node, u64), ApiError> {
     let v = st
         .store
         .get(&node_key(n)?)
         .await?
         .ok_or_else(|| ApiError::InvalidArgument(format!("there is no node {n}")))?;
+    let revision = v.revision;
     let node: Node = decode(st, v)?;
     if node.status.phase == NodePhase::Decommissioned {
         return Err(ApiError::FailedPrecondition(format!(
             "node {n} is being removed"
         )));
     }
-    Ok(())
+    Ok((node, revision))
+}
+
+/// The unique id of the node record of `n` (`None`: there is none, or it does not decode).
+pub(crate) async fn node_uid(st: &AppState, n: &Name) -> Result<Option<Uuid>, ApiError> {
+    Ok(st
+        .store
+        .get(&node_key(n)?)
+        .await?
+        .and_then(|v| serde_json::from_slice::<Node>(&v.value).ok())
+        .map(|node| node.metadata.uid))
+}
+
+/// The unique id of every node record, by node name: its key's last segment, not the record's
+/// own `metadata.name`, as everywhere a node is looked up by name. A record that does not decode
+/// is an error, on purpose: the listing fails rather than show or miss anything from a partial
+/// reading.
+pub(crate) async fn node_uids(
+    st: &AppState,
+) -> Result<std::collections::BTreeMap<Name, Uuid>, ApiError> {
+    let found = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let prefix =
+        Prefix::new("platform", ["nodes"]).map_err(|e| ApiError::Internal(e.to_string()))?;
+    crate::crud::any_keyed(st, &prefix, |k, n: &Node| {
+        let name = k
+            .as_str()
+            .rsplit('/')
+            .next()
+            .and_then(|s| Name::new(s).ok());
+        if let (Some(name), Ok(mut f)) = (name, found.lock()) {
+            f.insert(name, n.metadata.uid);
+        }
+        false
+    })
+    .await?;
+    Ok(found.into_inner().unwrap_or_else(PoisonError::into_inner))
 }
 
 fn still_has(n: &Name, left: &[&str]) -> ApiError {

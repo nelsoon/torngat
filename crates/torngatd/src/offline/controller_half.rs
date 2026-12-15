@@ -273,7 +273,9 @@ async fn init_half(data: &Path, init: &Init, half: &mut Half<'_>) -> Res<(Recove
     torngat_controller::tpm_roots::encode(&roots).map_err(|e| format!("--tpm-ca: {e}"))?;
     let key = half.node_key(init.tpm_required)?;
     let ca = Ca::generate()?;
-    let (identity, chain_pem) = crate::set_up_controller(data, &ca, &init.name, &key)?;
+    // The node's unique id: one for its identity and its record (#181).
+    let node_uid = uuid::Uuid::now_v7();
+    let (identity, chain_pem) = crate::set_up_controller(data, &ca, (&init.name, node_uid), &key)?;
     let store = crate::open_store(data, crate::Cluster::New, torngat_members::FIRST_ID).await?;
     let setup = async {
         // Its own peer key, written durably before its pin (#144, S1-3).
@@ -324,7 +326,8 @@ async fn init_half(data: &Path, init: &Init, half: &mut Half<'_>) -> Res<(Recove
         // The store's history: every node's `Sync` stream names it.
         torngat_controller::sync_history::ensure_history(&store).await?;
         // Server-side, so that the agent's registration only finds it and keeps its roles.
-        torngat_controller::create_first_node(&store, &init.name, init.roles.clone()).await?;
+        torngat_controller::create_first_node(&store, &init.name, node_uid, init.roles.clone())
+            .await?;
         // The join token the node half made: its record only (a hash of its secret).
         put(
             torngat_controller::keys::join_token(&init.join_token.id)?,
