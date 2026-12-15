@@ -2868,9 +2868,10 @@ pub async fn reconcile<R: Runtime>(
         if reported.get(&uid) == Some(&now) {
             continue;
         }
-        // An instance being deleted is given back: its report is never held back.
-        let gives_back = inst.metadata.delete_time.is_some();
-        if !holdback.allows(gives_back, tokio::time::Instant::now()) {
+        if !holdback.allows(
+            instance_gives_back(inst, phase, reported.get(&uid)),
+            tokio::time::Instant::now(),
+        ) {
             continue;
         }
         let (_, _, message) = &now;
@@ -2918,6 +2919,17 @@ pub async fn reconcile<R: Runtime>(
         }
     }
     Ok(waiting)
+}
+
+/// Whether a report of `inst` in `phase` gives back, so is never held back: it is the one that
+/// newly confirms the instance's delete, as the controller exempts it (`confirms_delete`, #158).
+/// That is: marked deleted, stopped (reported at the generation that carries the delete), and not
+/// already reported so (`last`). Any other report of a deleting instance (a stop that failed)
+/// costs a write the controller charges, and waits for the hint like the rest.
+fn instance_gives_back(inst: &Instance, phase: &str, last: Option<&(String, u64, String)>) -> bool {
+    inst.metadata.delete_time.is_some()
+        && phase == "stopped"
+        && last.is_none_or(|(p, g, _)| p != "stopped" || *g < inst.metadata.generation)
 }
 
 /// Longest message the controller accepts.
@@ -3071,6 +3083,48 @@ mod tests {
         assert!(!kept.roles().none_sent, "it keeps roles: not warned");
         assert!(!kept.must_restart(&Some(FakeRuntime::default())));
         assert!(roles::compute(dir.path()));
+    }
+
+    /// Only the report that newly confirms a delete gives back, as the controller's exempt write.
+    #[test]
+    fn only_the_report_that_confirms_a_delete_gives_back() {
+        let inst = |deleting: bool| -> Instance {
+            let mut m = serde_json::json!({"name": "vm-1", "uid": Uuid::now_v7(), "generation": 2,
+                "scope": {"kind": "project", "org": "acme", "project": "web"}});
+            if deleting {
+                m["delete_time"] = "2026-12-04T00:00:00Z".into();
+            }
+            serde_json::from_value(serde_json::json!({
+                "metadata": m, "spec": {"vcpus": 1, "memory_mib": 256},
+            }))
+            .unwrap()
+        };
+        let last = |phase: &str, g: u64| Some((phase.to_owned(), g, String::new()));
+        let deleting = inst(true);
+        // Stopped at the delete's generation, not reported so before: gives back.
+        assert!(instance_gives_back(&deleting, "stopped", None));
+        assert!(instance_gives_back(
+            &deleting,
+            "stopped",
+            last("running", 1).as_ref()
+        ));
+        assert!(instance_gives_back(
+            &deleting,
+            "stopped",
+            last("stopped", 1).as_ref()
+        ));
+        // Stopped at that generation already: not new.
+        assert!(!instance_gives_back(
+            &deleting,
+            "stopped",
+            last("stopped", 2).as_ref()
+        ));
+        // Deleting, but not stopped (a stop that failed, or still going): charged.
+        for phase in ["failed", "running", "starting"] {
+            assert!(!instance_gives_back(&deleting, phase, None), "{phase}");
+        }
+        // Not deleting: charged, stopped or not.
+        assert!(!instance_gives_back(&inst(false), "stopped", None));
     }
 
     /// An instance for the tests of the guest paths, started on `runtime`.
