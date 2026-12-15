@@ -2236,12 +2236,14 @@ fn wait_applied_is_called_only_where_allowed() {
 /// (`crates/apiserver/src/crud.rs`, #181: a pool or a host network made on the condition that
 /// its node record is as read), the API's join tokens (`crates/apiserver/src/join_tokens.rs`,
 /// #181: a token bound to a name made on the condition that the name has no node record and no
-/// identity) and the node index's tests (`crates/controller/src/node_index/tests.rs`: a
-/// transaction's changes reach a node whole). A change that adds a caller adds its file here by
-/// name.
+/// identity), the node index's tests (`crates/controller/src/node_index/tests.rs`: a
+/// transaction's changes reach a node whole) and the leader's operation pass
+/// (`crates/controller/src/ops.rs`, #157: an operation done and its instance's link cleared in one
+/// write, on the condition that the instance is as read). A change that adds a caller adds its
+/// file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 9] = [
+    const ALLOWED: [&str; 10] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
@@ -2251,6 +2253,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/apiserver/src/crud.rs",
         "crates/apiserver/src/join_tokens.rs",
         "crates/controller/src/node_index/tests.rs",
+        "crates/controller/src/ops.rs",
     ];
     let found = files_using("transact");
     assert!(
@@ -2284,8 +2287,9 @@ fn transact_is_called_only_where_allowed() {
 /// (`crates/apiserver/src/registrations.rs`, #167, likewise), the controller's placements on a
 /// node (`crates/controller/src/node_refs.rs`, #181, likewise), the API's objects made on a node
 /// (`crates/apiserver/src/crud.rs`, #181, likewise), the API's join tokens
-/// (`crates/apiserver/src/join_tokens.rs`, #181, likewise) and the node index's tests
-/// (`crates/controller/src/node_index/tests.rs`). (A struct literal or
+/// (`crates/apiserver/src/join_tokens.rs`, #181, likewise), the node index's tests
+/// (`crates/controller/src/node_index/tests.rs`) and the leader's operation pass
+/// (`crates/controller/src/ops.rs`, #157, likewise). (A struct literal or
 /// a decoded entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {
@@ -2302,6 +2306,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/crud.rs"
             || f == "crates/apiserver/src/join_tokens.rs"
             || f == "crates/controller/src/node_index/tests.rs"
+            || f == "crates/controller/src/ops.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {
         let found = files_using(ident);

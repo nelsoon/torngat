@@ -178,17 +178,28 @@ pub async fn create_instance(
                 ..InstanceStatus::default()
             },
         };
-        st.store
-            .put(
-                instance_key(&scope, &n)?,
-                serde_json::to_vec(&obj)?,
-                Precondition::Absent,
-            )
-            .await
-            .map_err(|e| match e {
-                StoreError::PreconditionFailed { .. } => ApiError::AlreadyExists(target.clone()),
-                e => e.into(),
-            })
+        // The instance and its operation in one write (#157, owner's decision Q297 a+): on the
+        // condition that no instance has the name. The operation's id is new: only this
+        // request's own replay can have written it, with the same value.
+        use torngat_store::{Condition, Operation as Write, Transaction};
+        let key = instance_key(&scope, &n)?;
+        let txn = Transaction::new(
+            vec![Condition::Absent { key: key.clone() }],
+            vec![
+                Write::Put {
+                    key,
+                    value: serde_json::to_vec(&obj)?,
+                },
+                Write::Put {
+                    key: op_key(op.id)?,
+                    value: serde_json::to_vec(&op)?,
+                },
+            ],
+        );
+        st.store.transact(txn).await.map_err(|e| match e {
+            StoreError::ConditionFailed { .. } => ApiError::AlreadyExists(target.clone()),
+            e => e.into(),
+        })
     }
     .await;
     if let Err(e) = created {
@@ -201,16 +212,23 @@ pub async fn create_instance(
         }
         return Err(e);
     }
-    put_op_if_absent(&st, &op).await?;
     Ok(Json(op))
+}
+
+/// The key of operation `id`.
+fn op_key(id: Uuid) -> Result<Key, ApiError> {
+    store_key("ops", &["operations", &id.hyphenated().to_string()])
 }
 
 /// Writes `op` unless it already exists.
 async fn put_op_if_absent(st: &AppState, op: &Operation) -> Result<(), ApiError> {
-    let k = store_key("ops", &["operations", &op.id.hyphenated().to_string()])?;
     match st
         .store
-        .put(k, serde_json::to_vec(op)?, Precondition::Absent)
+        .put(
+            op_key(op.id)?,
+            serde_json::to_vec(op)?,
+            Precondition::Absent,
+        )
         .await
     {
         Ok(_) | Err(StoreError::PreconditionFailed { .. }) => Ok(()),
@@ -555,7 +573,7 @@ async fn cancel(st: &AppState, id: Uuid, target: &str) -> Result<(), ApiError> {
         }),
         message: None,
     };
-    let k = store_key("ops", &["operations", &id.hyphenated().to_string()])?;
+    let k = op_key(id)?;
     // Never overwrite an operation that already finished.
     let pre = match st.store.get(&k).await? {
         Some(v) if serde_json::from_slice::<Operation>(&v.value).is_ok_and(|o| o.done) => None,
@@ -573,7 +591,7 @@ async fn cancel(st: &AppState, id: Uuid, target: &str) -> Result<(), ApiError> {
 // ---------- operations ----------
 
 async fn get_op(st: &AppState, id: Uuid) -> Result<Operation, ApiError> {
-    let k = store_key("ops", &["operations", &id.hyphenated().to_string()])?;
+    let k = op_key(id)?;
     let v = st
         .store
         .get(&k)
