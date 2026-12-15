@@ -704,7 +704,8 @@ half. This is on purpose: a single controller never decides alone which leader a
 
 After a minute without a leader, its node shows it: the `controller` (or `standby-controller`) role's health is
 `error`, reason `cannot_catch_up` (`torngat node get <node>`, in `status.roles`; the node's own report is in
-`status.member_fault`), since the minute it began. This is the node's own word and nothing acts on it; it clears once
+`status.member_fault`), since the controller last stored a change of it (a restart of the node's agent or
+controller program can move that time to its next report). This is the node's own word and nothing acts on it; it clears once
 the member catches up, or within about half a minute once its controller program stops reporting. A node that cannot
 reach any controller cannot report it: there, its log and `torngat member list` are what you have. Its log says which
 case it is in, once a minute, with how many controllers it knows (`known`), asked (`asked`) and answered

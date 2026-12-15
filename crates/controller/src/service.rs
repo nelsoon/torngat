@@ -1452,6 +1452,22 @@ mod tests {
         assert_eq!(none.compute, None);
     }
 
+    /// #141 PR 2, the compatibility of `status.member_fault`: a node's report is read without
+    /// refusing a field this controller does not know (`Report` does not deny unknown fields), so a
+    /// field a later agent adds, as `member_fault` was to the previous controller, is skipped and
+    /// the rest of the report read.
+    #[test]
+    fn a_report_with_a_field_of_a_later_release_is_read() {
+        let json =
+            br#"{"agent_version":"2026.1.0","a_later_field":{"x":1},"runs_controller":true}"#;
+        let (status, _) = serde_json::from_slice::<Report>(json)
+            .unwrap()
+            .split(OffsetDateTime::now_utc());
+        assert_eq!(status.agent_version.as_deref(), Some("2026.1.0"));
+        assert_eq!(status.runs_controller, Some(true));
+        assert_eq!(status.validate(), Ok(()));
+    }
+
     /// RR-5 (#240, round 1): a compute state a later release adds is read and kept (it refuses
     /// no registration). The only compute state the code of the controller or of the API server
     /// names is `off` (RR-6: a removal ends `done` on it), so a later release's state is read there

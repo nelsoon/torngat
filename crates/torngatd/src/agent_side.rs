@@ -1273,6 +1273,8 @@ mod tests {
     /// past its time hold it back, tried again at the report's pace.
     #[tokio::test(start_paused = true)]
     async fn the_agent_ends_a_membership_only_when_the_program_s_fresh_report_allows_it() {
+        // It calls `expire`, which reaches the agent's process-wide status.
+        let _one = INVENTORY.lock().await;
         let data = tempfile::tempdir().unwrap();
         let (local, _) = local(data.path());
         let guard = Reported(local.clone());
@@ -1303,28 +1305,40 @@ mod tests {
         assert!(local.report.lock().unwrap().is_none());
     }
 
+    /// The tests of this binary that reach the agent's process-wide status (`inventory`) through
+    /// [`Local::report`] or [`Local::expire`] hold this, one at a time: no other test of this
+    /// binary calls them.
+    static INVENTORY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// #141 PR 2: the member fault the node's status carries is the controller program's word,
-    /// from its fresh report only: a report with it sets it, one without clears it, and once the
-    /// report is past its time there is none.
+    /// relayed from its fresh report only: a report with it sets it, one without clears it, and
+    /// once the report is past its time and forgotten there is none.
     #[tokio::test(start_paused = true)]
     async fn a_report_of_the_program_sets_and_clears_the_member_fault() {
+        use torngat_agent::inventory::member_fault;
+        use torngat_local::server::Handler;
+        let _one = INVENTORY.lock().await;
         let data = tempfile::tempdir().unwrap();
+        write(data.path(), &node(None, Role::Agent));
         let (local, _) = local(data.path());
-        assert_eq!(local.member_fault(), None, "no report");
-        let report = |r: Report| {
-            *local.report.lock().unwrap() = Some((r, tokio::time::Instant::now()));
-        };
+        torngat_agent::inventory::set_member_fault(None);
         let stuck = || Report {
             member_fault: Some("cannot_catch_up".into()),
             ..Report::default()
         };
-        report(stuck());
-        assert_eq!(local.member_fault().as_deref(), Some("cannot_catch_up"));
-        report(Report::default());
-        assert_eq!(local.member_fault(), None, "cleared by a report without it");
-        report(stuck());
+        Handler::report(&*local, stuck()).await.unwrap();
+        assert_eq!(member_fault().as_deref(), Some("cannot_catch_up"));
+        Handler::report(&*local, Report::default()).await.unwrap();
+        assert_eq!(member_fault(), None, "cleared by a report without it");
+        Handler::report(&*local, stuck()).await.unwrap();
+        assert_eq!(member_fault().as_deref(), Some("cannot_catch_up"));
+        tokio::time::advance(REPORT_STALE / 2).await;
+        local.expire();
+        assert_eq!(member_fault().as_deref(), Some("cannot_catch_up"), "fresh");
         tokio::time::advance(REPORT_STALE).await;
-        assert_eq!(local.member_fault(), None, "stale");
+        local.expire();
+        assert_eq!(member_fault(), None, "stale");
+        assert_eq!(local.member_fault(), None);
     }
 
     /// D1 (owner, #144): the switch to the controller's role reads `keys_held` of a fresh report

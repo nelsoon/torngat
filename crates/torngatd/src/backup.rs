@@ -1991,7 +1991,9 @@ mod tests {
                     "membership": {},
                     "membership_time": "2026-12-11T10:00:00Z",
                     "compute": {"state": "active", "instances": 0},
-                    "compute_since": "2026-12-11T10:00:00Z"
+                    "compute_since": "2026-12-11T10:00:00Z",
+                    "member_fault": "cannot_catch_up",
+                    "member_fault_since": "2026-12-11T10:00:00Z"
                 },
             });
             (
@@ -2042,6 +2044,9 @@ mod tests {
         // The compute report and when it last changed go too (#167 PR 6).
         assert_eq!(n6.status.compute, None);
         assert_eq!(n6.status.compute_since, None);
+        // The member fault and its time are kept (#141 PR 2): the node's word, deciding nothing.
+        assert_eq!(n6.status.member_fault.as_deref(), Some("cannot_catch_up"));
+        assert!(n6.status.member_fault_since.is_some());
         assert_eq!(n6.status.agent_version.as_deref(), Some("2026.12.0"));
         assert_eq!(
             n6.spec.roles,

@@ -191,8 +191,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   is `starting`, kept while not held is `removing` (`node_still_holds`), a later release's state is `unknown`. Only
   `ready` takes work: the scheduler reads the same function on the stored record, which holds no removal list (a role
   being removed is not held). The member roles show `removing`, their member record's state or `error` (display
-  only; `cannot_catch_up` when the node reports `status.member_fault`, #141); `storage` and `gateway` are listed by name. `since` is the removal's time, or `status.compute_since`, which
-  `Register` stamps when the report's state or error changes. `NodePhase` has `provisioning`, `joining`, `active` and
+  only; `cannot_catch_up` when the node reports `status.member_fault`, #141); `storage` and `gateway` are listed
+  by name. `since` is the removal's time, or `status.compute_since` (`status.member_fault_since` for the member
+  fault), which `Register` stamps when the report's state or error changes. `NodePhase` has `provisioning`, `joining`, `active` and
   `decommissioned`; only `active` is in service (`identity::in_service`).
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
   `World::roles_of`), takes them only from a complete comparison and keeps them whole

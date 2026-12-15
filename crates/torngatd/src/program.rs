@@ -460,6 +460,15 @@ impl Reports {
         });
     }
 
+    /// What its replica says is wrong with its copy of the store (`member_fault`, #141;
+    /// [`meeting::Guard::fault`]), from now on: kept with the rest, so that every report carries
+    /// it (the one a `left` sends too); a report goes at once only when it changed.
+    pub(crate) fn fault(&self, fault: Option<&str>) {
+        if self.now().member_fault.as_deref() != fault {
+            self.update(|r| r.member_fault = fault.map(str::to_owned));
+        }
+    }
+
     /// Member `id`'s store has applied its own addition: its first leader removed from the copy in
     /// `data` (never taken again, the agent away or not), and reported for the agent to do the
     /// same in `node.json`.
@@ -537,9 +546,9 @@ pub(crate) async fn report(agent: Arc<Agent>, reports: Reports, leave: LeaveGuar
     let mut failing = false;
     let mut recorded = Recorded::default();
     loop {
+        reports.fault(leave.guard.fault());
         let mut r = reports.now();
         r.leave_allowed = leave.allowed(&mut recorded);
-        r.member_fault = leave.guard.fault().map(str::to_owned);
         let due = last
             .as_ref()
             .is_none_or(|(l, at)| *l != r || at.elapsed() >= REPORT_AGAIN);
@@ -802,6 +811,8 @@ pub(crate) mod tests {
         /// `node_chain`, and a report that says `left`, answer only after an hour.
         slow: bool,
         reports: std::sync::atomic::AtomicUsize,
+        /// The last report it took.
+        last: std::sync::Mutex<Option<Report>>,
         /// The node's chain and its key's request, when set.
         pub node: std::sync::Mutex<Option<(Chain, Csr)>>,
         pub node_csrs: std::sync::atomic::AtomicUsize,
@@ -865,6 +876,7 @@ pub(crate) mod tests {
             }
             self.reports
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.last.lock().unwrap() = Some(r);
             Ok(())
         }
     }
@@ -894,6 +906,7 @@ pub(crate) mod tests {
             hellos: Default::default(),
             slow,
             reports: Default::default(),
+            last: Default::default(),
             node: Default::default(),
             node_csrs: Default::default(),
         });
@@ -1313,6 +1326,34 @@ pub(crate) mod tests {
             Kept::read(&args.data).unwrap().unwrap().ended,
             Some(Evidence::Left)
         );
+        assert_eq!(reports.now().left, Some(5));
+    }
+
+    /// #141 PR 2: the member fault its replica says is kept with the reports, so that every report
+    /// carries it, the one a `left` sends included (it does not flap off and on); set again to the
+    /// same, nothing changes; cleared, it goes.
+    #[tokio::test]
+    async fn the_member_fault_is_in_every_report_a_left_s_included() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = held(true, false);
+        let (args, fake) = against_fake(dir.path(), Some(said.clone())).await;
+        fill(&args.data, &said, Some(None));
+        let agent = connected(&args).await;
+        let reports = Reports::default();
+        reports.fault(Some("cannot_catch_up"));
+        assert_eq!(
+            reports.now().member_fault.as_deref(),
+            Some("cannot_catch_up")
+        );
+        reports.fault(Some("cannot_catch_up"));
+        reports.left(&agent, &args.data, 5).await.unwrap();
+        let sent = fake.last.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            (sent.left, sent.member_fault.as_deref()),
+            (Some(5), Some("cannot_catch_up"))
+        );
+        reports.fault(None);
+        assert_eq!(reports.now().member_fault, None);
         assert_eq!(reports.now().left, Some(5));
     }
 

@@ -2260,6 +2260,12 @@ impl Member {
         self.watch().stuck().is_some()
     }
 
+    /// What its guard gives the program's report for the node's status (`member_fault`, #141 PR
+    /// 2), as `program::report` reads it.
+    fn fault(&self) -> Option<&'static str> {
+        self.run.as_ref().unwrap().guard.fault()
+    }
+
     /// Why its replica cannot catch up by itself now, if it cannot.
     fn stuck_kind(&self) -> Option<crate::meeting::Stuck> {
         self.watch().stuck()
@@ -2392,7 +2398,7 @@ async fn with_one_of_its_two_known_voters_down_it_waits_and_then_catches_up() {
     // Q273 b: c2 names c4, alone of the three c1 knows.
     assert_eq!(t.m[0].stuck_kind(), Some(crate::meeting::Stuck::Named));
     // #141 PR 2: and its node's status says so.
-    assert_eq!(t.m[0].watch().fault(), Some("cannot_catch_up"));
+    assert_eq!(t.m[0].fault(), Some("cannot_catch_up"));
     assert!(
         t.m[0]
             .last_stuck_line()
@@ -2404,7 +2410,7 @@ async fn with_one_of_its_two_known_voters_down_it_waits_and_then_catches_up() {
     t.start(3).await;
     applied(t.m[0].store(), last).await;
     within("the condition ends", || !t.m[0].stuck()).await;
-    assert_eq!(t.m[0].watch().fault(), None);
+    assert_eq!(t.m[0].fault(), None);
     t.stop().await;
 }
 
@@ -2432,6 +2438,7 @@ async fn with_one_known_voter_replaced_it_does_not_repair_itself() {
     let before = t.m[0].applied();
     tokio::time::sleep(Q.no_leader * 3).await;
     assert!(t.m[0].stuck());
+    assert_eq!(t.m[0].fault(), Some("cannot_catch_up"));
     assert_eq!(t.m[0].wired().introduced(), None);
     assert_eq!(t.m[0].applied(), before);
     assert!(before < last);
@@ -2465,7 +2472,7 @@ async fn a_cluster_with_no_leader_is_not_one_this_member_cannot_catch_up() {
     while Instant::now() < end {
         assert!(!t.m[3].stuck());
         // #141 PR 2: nor does its node's status.
-        assert_eq!(t.m[3].watch().fault(), None);
+        assert_eq!(t.m[3].fault(), None);
         assert_eq!(t.m[3].wired().introduced(), None);
         tokio::time::sleep(Q.sample).await;
     }
