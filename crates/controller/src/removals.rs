@@ -151,6 +151,17 @@ pub(crate) fn step_of_removal(
     torngat_members::removal::clears(id, record, pinned, status.membership.as_ref(), cluster_uid)
 }
 
+/// Whether `new`'s membership report differs from `stored`'s. When it does not,
+/// [`step_of_removal`] answers the same for both, so no write of it takes a step: `Register` then
+/// need not read the member records (#158, one linearizable read saved per status-changing
+/// registration). A comparison only, decided by nothing else.
+pub(crate) fn membership_report_changed(
+    new: &torngat_api::node::NodeStatus,
+    stored: &torngat_api::node::NodeStatus,
+) -> bool {
+    new.membership != stored.membership
+}
+
 // ---------- compute (#240 RR-6) ----------
 
 /// What an instance released by a started force says when it waits nowhere (owner's decision

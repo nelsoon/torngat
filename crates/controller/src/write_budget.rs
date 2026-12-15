@@ -7,8 +7,10 @@
 //! - **Charged** writes take a token each: one per store write proposed, a lost compare-and-swap
 //!   try included (the log takes it too). A call that changes nothing proposes none.
 //! - **Exempt** writes are never refused (a write that gives something back: a delete confirmed,
-//!   a volume or a pool released, a volume closed, a registration that changes the compute or
-//!   membership report, a node's first registration). They take a token when there is one.
+//!   a volume or a pool released, a volume closed, a node's first registration, and a
+//!   registration only while the leader holds a removal of the node's controller role, and only
+//!   for the one step that ends its wait, `crate::removals::step_of_removal`; any other change of
+//!   the compute or the membership report is charged). They take a token when there is one.
 //! - The bucket is soft state of the leader: a new leader starts every bucket full.
 //! - The bucket knows two modes. [`Mode::Enforce`] refuses a charge on an empty bucket (with the
 //!   time to the next token); [`Mode::CountOnly`] serves it all the same and counts it. The

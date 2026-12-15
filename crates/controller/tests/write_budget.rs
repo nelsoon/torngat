@@ -233,9 +233,10 @@ async fn a_node_repeating_a_compute_or_membership_change_is_charged_and_refused(
     .await;
     let (_, after) = e.store.op_counts();
     // Past the burst, every second report differs from the stored one and is refused (the others
-    // repeat what is stored and write nothing): about 95 of 200.
-    assert!(compute >= 90, "{compute} refused");
-    assert!(membership >= 90, "{membership} refused");
+    // repeat what is stored and write nothing): the burst is spent by reports 0 to 9, then the
+    // even reports 10 to 198 differ from the stored one, 95 of them.
+    assert_eq!(compute, 95);
+    assert_eq!(membership, 95);
     assert!(
         after - before <= 2 * u64::from(BURST),
         "{} writes",
@@ -285,13 +286,101 @@ async fn the_steps_of_a_removal_in_progress_are_never_refused() {
     // the step: not refused.
     register(&mut c, json!({"membership": {}})).await.unwrap();
     // It is not repeatable for free: once stored, a report that only changes its compute part is
-    // charged again.
+    // charged again, and each of the ten differs from what is stored.
     let again = registrations(
         &mut c,
         10,
         |i| json!({"membership": {}, "compute": {"state": "active", "instances": i % 2}}),
     )
     .await;
-    assert!(again > 0, "{again}");
+    assert_eq!(again, 10);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A member record of `node`, moved through `states` (from adding); its id.
+async fn member_record(e: &Env, node: &str, states: &[torngat_api::node::MemberState]) -> u64 {
+    use torngat_api::node::{MemberKind, MemberState};
+    let now = time::OffsetDateTime::now_utc();
+    let member = |node: &str| torngat_members::NewMember {
+        node: n(node),
+        kind: MemberKind::NonVoting,
+        address: Some("192.0.2.7:7445".parse().unwrap()),
+        spki_sha256: "cd".repeat(32),
+    };
+    // Refused when the first controller's record is there already.
+    let _ = torngat_members::init_first(&e.store, member("c0"), now).await;
+    let id = torngat_members::create(&e.store, &member(node), now)
+        .await
+        .unwrap();
+    let mut from = MemberState::Adding;
+    for to in states {
+        torngat_members::set_state(&e.store, id, &[from], *to, now)
+            .await
+            .unwrap();
+        from = *to;
+    }
+    id
+}
+
+/// n1 has an empty bucket, registers the report that would end the wait of a removal (nothing
+/// held, nothing clearing), and is refused: no removal the leader holds makes it a step.
+async fn the_step_report_is_refused(e: &Env) {
+    let mut c = client(e, "n1").await;
+    let refused = registrations(
+        &mut c,
+        100,
+        |i| json!({"compute": {"state": "active", "instances": i % 2}}),
+    )
+    .await;
+    assert!(refused > 0, "the bucket is empty");
+    let err = register(&mut c, json!({"membership": {}}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+}
+
+/// What is not the step of a removal of the node's own controller role, held by the leader, is
+/// charged: another node's removal, a removal already ended by a cleared mark, a member that is
+/// not removed, and a pin that cannot be read (nothing is decided from it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_that_is_not_the_step_of_the_nodes_own_removal_is_refused() {
+    use torngat_api::node::MemberState::{Removed, Removing};
+    // Another node's removal.
+    let e = enforcing().await;
+    member_record(&e, "n2", &[Removing, Removed]).await;
+    the_step_report_is_refused(&e).await;
+    e.store.shutdown().await.unwrap();
+
+    // The node's own, ended: it has a cleared mark.
+    let e = enforcing().await;
+    let id = member_record(&e, "n1", &[Removing, Removed]).await;
+    let mark = torngat_members::cleared::Mark::new(
+        torngat_members::cleared::How::Forced,
+        time::OffsetDateTime::now_utc(),
+    );
+    torngat_members::cleared::mark(&e.store, id, &mark)
+        .await
+        .unwrap();
+    the_step_report_is_refused(&e).await;
+    e.store.shutdown().await.unwrap();
+
+    // The node's own, not removed.
+    let e = enforcing().await;
+    member_record(&e, "n1", &[]).await;
+    the_step_report_is_refused(&e).await;
+    e.store.shutdown().await.unwrap();
+
+    // The node's own, removed, with a pin that cannot be read.
+    let e = enforcing().await;
+    let id = member_record(&e, "n1", &[Removing, Removed]).await;
+    e.store
+        .put(
+            torngat_members::pin_key(id).unwrap(),
+            b"not a pin".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    the_step_report_is_refused(&e).await;
     e.store.shutdown().await.unwrap();
 }

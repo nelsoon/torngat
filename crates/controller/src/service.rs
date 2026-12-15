@@ -319,7 +319,11 @@ impl ControlService {
         new: &NodeStatus,
         stored: &NodeStatus,
     ) -> bool {
-        use crate::removals::step_of_removal;
+        use crate::removals::{membership_report_changed, step_of_removal};
+        // The same membership report answers the same for both: no step, and no read.
+        if !membership_report_changed(new, stored) {
+            return false;
+        }
         let Ok(raft) = torngat_members::raft_prefix() else {
             return false;
         };
