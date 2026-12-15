@@ -1890,7 +1890,11 @@ fn the_scan_sees_what_it_must() {
         .filter(|(_, m)| m.writes)
         .map(|(n, _)| n)
         .collect();
-    assert_eq!(writes.len(), 3, "the store's writes: {real:?}");
+    assert_eq!(
+        writes,
+        ["delete", "put", "transact", "transact_in"],
+        "the store's writes: {real:?}"
+    );
     assert_eq!(
         (
             real["get"],

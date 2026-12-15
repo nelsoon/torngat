@@ -114,7 +114,7 @@ pub(crate) async fn place(
     at: (Key, u64),
     value: Vec<u8>,
 ) -> Result<Placed, ScheduleError> {
-    let txn = guarded(node, node_rev, at, value)?;
+    let txn = guarded(keys::node(node)?, node_rev, at, value);
     placed(store.transact(txn).await)
 }
 
@@ -129,22 +129,17 @@ pub(crate) async fn place_in(
     at: (Key, u64),
     value: Vec<u8>,
 ) -> Result<Placed, ScheduleError> {
-    let txn = guarded(node, node_rev, at, value)?;
+    let txn = guarded(keys::node(node)?, node_rev, at, value);
     placed(store.transact_in(lead, txn).await)
 }
 
-/// The transaction of [`place`]: `value` at `key`, on the condition that the node's record is at
-/// `node_rev` and the object at `rev`.
-fn guarded(
-    node: &Name,
-    node_rev: u64,
-    (key, rev): (Key, u64),
-    value: Vec<u8>,
-) -> Result<Transaction, ScheduleError> {
-    Ok(Transaction::new(
+/// The transaction of [`place`]: `value` at `key`, on the condition that the node's record (at
+/// `node`) is at `node_rev` and the object at `rev`.
+fn guarded(node: Key, node_rev: u64, (key, rev): (Key, u64), value: Vec<u8>) -> Transaction {
+    Transaction::new(
         vec![
             Condition::Revision {
-                key: keys::node(node)?,
+                key: node,
                 revision: node_rev,
             },
             Condition::Revision {
@@ -153,7 +148,7 @@ fn guarded(
             },
         ],
         vec![Operation::Put { key, value }],
-    ))
+    )
 }
 
 /// What the store's answer to [`guarded`] says.
