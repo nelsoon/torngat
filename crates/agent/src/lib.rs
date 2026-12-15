@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backoff;
+pub mod budget;
 pub mod console;
 pub mod controllers;
 pub mod dhcp;
@@ -2245,6 +2246,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             Err(s) => return Err(s.into()),
         };
         let mut reported = Reported::new();
+        // Reports held back after the controller refused one ([`budget`]).
+        let mut holdback = budget::HeldBack::default();
         let mut retry =
             tokio::time::interval_at(tokio::time::Instant::now() + STORAGE_RETRY, STORAGE_RETRY);
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2292,6 +2295,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 }
                 let mut changed = false;
                 let compare_by = Voter::compare_by(&voter);
+                let held_until = holdback.until();
                 tokio::select! {
                     // The stream first: retries can take a while.
                     biased;
@@ -2405,6 +2409,12 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     }
                     _ = retry.tick(), if assigned.is_some() || waiting => {}
                     () = step_done.notified() => {}
+                    // Reports held back may go again: a pass sends the latest state.
+                    () = tokio::time::sleep_until(held_until.unwrap_or_else(tokio::time::Instant::now)),
+                        if held_until.is_some() => {
+                        holdback.release();
+                        changed = known;
+                    }
                     // A forced sweep ended ([`sweep`]): the instances are looked at again, if the
                     // node knows which are assigned to it.
                     () = kept.0.sweeps.ended() => changed = known,
@@ -2426,7 +2436,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     importer.fill(storage.fills(a)).await;
                     let errors = |u| importer.fill_error(u).map(str::to_owned);
                     disks_changed = storage
-                        .reconcile(&mut client, a, importer.filled(), errors)
+                        .reconcile(&mut client, a, importer.filled(), errors, &mut holdback)
                         .await?;
                     let opened = |image: &Image, staging: bool| {
                         let n = &image.metadata.name;
@@ -2438,7 +2448,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         storage.image_volume(a, image, &name.ok()?)
                     };
                     importer
-                        .reconcile(&mut client, &a.images, &a.image_settings, opened)
+                        .reconcile(&mut client, &a.images, &a.image_settings, opened, &mut holdback)
                         .await;
                 }
                 // The guest paths, only on a node that runs them ([`roles`]): without them
@@ -2451,7 +2461,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 if changed || waiting || disks_changed {
                     let disks = |i: &Instance| storage.disks(assigned.as_ref(), i);
                     let held = leaving || kept.holds_starts();
-                    waiting = reconcile(&mut client, runtime, &instances, disks, &mut reported, held).await?;
+                    waiting = reconcile(&mut client, runtime, &instances, disks, &mut reported, held, &mut holdback).await?;
                     // Its last instance gone (forgotten) on a node without `compute`: the agent
                     // starts again without its guest paths, after the network pass below.
                     restart = cfg.follow.is_some() && kept.must_restart(runtime);
@@ -2763,7 +2773,9 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
 /// (`metadata.delete_time`) is stopped as a stopped one is, never started. With `held` (the node's
 /// `compute` is being removed: [`Kept::holds_starts`]) none is started, each reported failed with
 /// [`crate::runtime::COMPUTE_BEING_REMOVED`], while running ones are still managed, stopped and
-/// reported. Returns whether one should be looked at again soon (it waits for its disks, failed
+/// reported. A report is sent only as `holdback` allows ([`budget`]); one the controller refuses
+/// for its write budget is sent again, at its latest state, by a later pass. Starts and stops never
+/// wait for it. Returns whether one should be looked at again soon (it waits for its disks, failed
 /// to start, or the runtime could not tell whether it runs).
 pub async fn reconcile<R: Runtime>(
     client: &mut ControlClient<Channel>,
@@ -2772,6 +2784,7 @@ pub async fn reconcile<R: Runtime>(
     disks: impl Fn(&Instance) -> Disks,
     reported: &mut Reported,
     held: bool,
+    holdback: &mut budget::HeldBack,
 ) -> Result<bool, AgentError> {
     let mut waiting = false;
     let running: BTreeSet<Uuid> = runtime.running().await.into_iter().collect();
@@ -2855,6 +2868,11 @@ pub async fn reconcile<R: Runtime>(
         if reported.get(&uid) == Some(&now) {
             continue;
         }
+        // An instance being deleted is given back: its report is never held back.
+        let gives_back = inst.metadata.delete_time.is_some();
+        if !holdback.allows(gives_back, tokio::time::Instant::now()) {
+            continue;
+        }
         let (_, _, message) = &now;
         let Scope::Project { org, project } = &inst.metadata.scope else {
             continue;
@@ -2878,7 +2896,11 @@ pub async fn reconcile<R: Runtime>(
             .await;
         match report {
             Ok(_) => {
+                holdback.taken();
                 reported.insert(uid, now);
+            }
+            // Refused for the write budget: not marked as sent, the session goes on.
+            Err(s) if holdback.refused(&s, tokio::time::Instant::now(), backoff::spread_seed()) => {
             }
             // A rejected report concerns this instance only (e.g. just reassigned or deleted):
             // keep reconciling the others.
