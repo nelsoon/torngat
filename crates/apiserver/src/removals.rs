@@ -295,15 +295,17 @@ async fn shown(
 }
 
 /// The instances assigned to each node, as holders of a removal of `compute`: by the node's id
-/// (#181), so an instance that only names the node (on no node) holds none.
+/// (#181), so an instance that only names the node (on no node) holds none. The instances are
+/// read first, then the nodes: an instance placed on a node removed and joined again after a node
+/// read made first would hold nothing on its new record.
 pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalHolder>>, ApiError> {
     let instances = torngat_store::Prefix::new("compute", ["orgs"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let uids = crate::handlers::node_uids(st).await?;
-    let found = std::sync::Mutex::new(BTreeMap::<Name, Vec<RemovalHolder>>::new());
+    let found = std::sync::Mutex::new(Vec::new());
     crate::crud::any(st, &instances, |i: &Instance| {
-        let on = |n: &&Name| uids.get(*n).is_some_and(|u| i.status.node_uid == Some(*u));
-        if let (Some(node), Ok(mut f)) = (i.status.node.as_ref().filter(on), found.lock()) {
+        if let (Some(node), Some(uid), Ok(mut f)) =
+            (i.status.node.as_ref(), i.status.node_uid, found.lock())
+        {
             let scope = i.metadata.scope.segments();
             let path = scope
                 .iter()
@@ -312,17 +314,26 @@ pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalH
                 .chain([i.metadata.name.as_str()])
                 .collect::<Vec<_>>()
                 .join("/");
-            f.entry(node.clone()).or_default().push(RemovalHolder {
+            let holder = RemovalHolder {
                 instance: path,
                 disks: i.spec.boot_disk.is_some() || !i.spec.disks.is_empty(),
-            });
+            };
+            f.push((node.clone(), uid, holder));
         }
         false
     })
     .await?;
-    Ok(found
+    let uids = crate::handlers::node_uids(st).await?;
+    let mut by_node = BTreeMap::<Name, Vec<RemovalHolder>>::new();
+    let found = found
         .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (node, uid, holder) in found {
+        if uids.get(&node) == Some(&uid) {
+            by_node.entry(node).or_default().push(holder);
+        }
+    }
+    Ok(by_node)
 }
 
 /// The removal of `compute` of `node` that is not over, as its `status.role_removals` shows it

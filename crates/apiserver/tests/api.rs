@@ -3335,10 +3335,7 @@ async fn a_pool_or_a_host_network_racing_a_removal_is_refused() {
         });
         for t in tasks {
             let (s, v) = t.await.unwrap();
-            assert!(
-                s == StatusCode::OK || s.is_client_error() || s == StatusCode::CONFLICT,
-                "{s}: {v}"
-            );
+            assert!(s == StatusCode::OK || s.is_client_error(), "{s}: {v}");
             made += usize::from(s == StatusCode::OK);
         }
         let (s, v) = removal.await.unwrap();

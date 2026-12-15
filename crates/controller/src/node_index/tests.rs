@@ -24,16 +24,40 @@ const SEEDS: u64 = 8;
 /// Steps of each history.
 const STEPS: usize = 120;
 
-/// SplitMix64: a seed fixes the whole history.
-struct Rng(u64);
+/// SplitMix64: a seed fixes the whole history. Two streams from it: the history's, and the node
+/// ids' (#181, [`maybe_node_uid`]) alone, so that the history makes the same choices as it did
+/// before node ids.
+struct Rng {
+    state: u64,
+    ids: u64,
+}
+
+/// What the seed is mixed with for the node ids' stream (any constant other than 0).
+const NODE_IDS: u64 = 0x6E6F_6465_5F69_6473;
 
 impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed,
+            ids: seed ^ NODE_IDS,
+        }
+    }
+
+    fn step(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
+    }
+
+    fn next(&mut self) -> u64 {
+        Self::step(&mut self.state)
+    }
+
+    /// [`Rng::below`] from the node ids' stream.
+    fn id_below(&mut self, n: usize) -> usize {
+        (Self::step(&mut self.ids) % n as u64) as usize
     }
 
     fn below(&mut self, n: usize) -> usize {
@@ -117,19 +141,15 @@ fn node_uid_of(node: &str) -> Uuid {
     uid(NODES.iter().position(|x| *x == node).unwrap_or(0))
 }
 
-/// How many node ids [`maybe_node_uid`] gave: its own random numbers, apart from the history's.
-static NODE_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// The node id beside the node name `node` (#181): mostly that node's ([`node_uid_of`]), now and
 /// then another node's (an object of an earlier node of the name) or none (an object of an
-/// earlier release). It draws from random numbers of its own, so that the histories make the
-/// same choices as they did before node ids.
-fn maybe_node_uid(node: &Value) -> Value {
+/// earlier release). It draws from the node ids' stream of `r` ([`Rng`]).
+fn maybe_node_uid(r: &mut Rng, node: &Value) -> Value {
     let Some(node) = node.as_str() else {
         return Value::Null;
     };
     let i = NODES.iter().position(|x| *x == node).unwrap_or(0);
-    match Rng(NODE_IDS.fetch_add(1, SeqCst)).below(20) {
+    match r.id_below(20) {
         0 => Value::Null,
         1 => json!(uid((i + 1) % NODES.len())),
         _ => json!(uid(i)),
@@ -275,7 +295,7 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
             let mut o = json!({
                 "metadata": metadata,
                 "spec": {"vcpus": 1, "memory_mib": memory_mib, "interfaces": interfaces},
-                "status": {"node": node, "node_uid": maybe_node_uid(&node), "phase": "running"},
+                "status": {"node": node, "node_uid": maybe_node_uid(r, &node), "phase": "running"},
             });
             if r.chance(30) {
                 o["spec"]["user_data"] = json!("#cloud-config");
@@ -291,7 +311,7 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
                 "metadata": {"name": name, "scope": scope, "uid": pool_uid, "generation": 1},
                 "spec": {"node": node, "driver": "lvm", "source": "vg"},
                 "status": {"claimed": r.chance(70), "ready": r.chance(50), "capacity_bytes": r.below(9),
-                           "node_uid": maybe_node_uid(&node)},
+                           "node_uid": maybe_node_uid(r, &node)},
             })
         }
         Gen::Volume => {
@@ -325,7 +345,7 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
                 "metadata": metadata,
                 "spec": {"source": {"url": "https://example.com/i.raw", "checksum": {"sha256": "ab".repeat(32)}},
                          "volume_type": "t0"},
-                "status": {"phase": phase, "node": node, "node_uid": maybe_node_uid(&node)},
+                "status": {"phase": phase, "node": node, "node_uid": maybe_node_uid(r, &node)},
             })
         }
         Gen::Network => {
@@ -361,7 +381,7 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
             json!({
                 "metadata": metadata,
                 "spec": {"node": node, "uplink": "eth1", "roles": ["provider"], "physnet": "phys"},
-                "status": {"node_uid": maybe_node_uid(&node)},
+                "status": {"node_uid": maybe_node_uid(r, &node)},
             })
         }
         Gen::Node => {
@@ -370,7 +390,7 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
             // joined again under the name (#181). The draw it made before node ids is kept, so
             // that the history is the same.
             let _ = r.below(3);
-            let node_uid = match maybe_node_uid(&json!(name)) {
+            let node_uid = match maybe_node_uid(r, &json!(name)) {
                 Value::Null => json!(uid(NODES.len())),
                 other => other,
             };
@@ -383,7 +403,7 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
         Gen::Identity => json!({
             "spki_sha256": "00".repeat(32), "key_storage": "file",
             "issue_time": "2026-01-01T00:00:00Z", "not_after": "2027-01-01T00:00:00Z",
-            "node_uid": maybe_node_uid(&json!(name)),
+            "node_uid": maybe_node_uid(r, &json!(name)),
         }),
     }
 }
@@ -480,9 +500,50 @@ struct Seen {
     networks: usize,
     egress: usize,
     networks_unavailable: usize,
+    /// Sets of a node that an object names with another node's id: on no node, its node's
+    /// record there (#181).
+    named_off: usize,
+    /// Sets of a node whose record's id changed since the history began (a node removed and
+    /// joined again under the name).
+    uid_changed: usize,
 }
 
 impl Seen {
+    /// What the sets do not show of node ids (#181), from the store as it is at a check:
+    /// [`Seen::named_off`] and [`Seen::uid_changed`].
+    async fn add_ids(&mut self, store: &Store) {
+        let uids = crate::node_refs::node_uids(store).await.unwrap();
+        let mut named = Vec::new();
+        for (prefix, at) in [
+            (keys::all_instances(), "status"),
+            (keys::all_images(), "status"),
+            (keys::storage_pools(), "spec"),
+            (keys::host_networks(), "spec"),
+        ] {
+            for (_, v) in crate::scheduler::list_all(store, &prefix.unwrap())
+                .await
+                .unwrap()
+            {
+                let Ok(o) = serde_json::from_slice::<Value>(&v.value) else {
+                    continue;
+                };
+                let uid = o["status"]["node_uid"]
+                    .as_str()
+                    .and_then(|s| s.parse::<Uuid>().ok());
+                if let (Some(node), Some(uid)) = (o[at]["node"].as_str(), uid) {
+                    named.push((node.to_owned(), uid));
+                }
+            }
+        }
+        for (node, uid) in uids {
+            let Ok(uid) = uid else { continue };
+            let off = named.iter().any(|(x, u)| x == node.as_str() && *u != uid);
+            self.named_off += usize::from(off);
+            // Every record holds its node's own id when the history begins.
+            self.uid_changed += usize::from(uid != node_uid_of(node.as_str()));
+        }
+    }
+
     fn add(&mut self, s: &NodeSet) {
         match &s.instances {
             Ok(i) => self.instances += usize::from(!i.is_empty()),
@@ -567,6 +628,7 @@ async fn check(
         }
         seen.add(&want);
     }
+    seen.add_ids(store).await;
 }
 
 /// Writes made while the index waits at its next build's points, answering them: some before
@@ -598,7 +660,7 @@ async fn race_the_build(
 
 async fn history(seed: u64, seen: &mut Seen) {
     let (_dir, store) = store().await;
-    let mut r = Rng(seed);
+    let mut r = Rng::new(seed);
     let universe = universe();
     // Every node has its record from the start (#181: an object is on a node by the id the
     // node's record holds); the history then changes, breaks and deletes them as the rest. This
@@ -697,9 +759,11 @@ async fn the_index_equals_a_full_read_after_every_step() {
         networks,
         egress,
         networks_unavailable,
+        named_off,
+        uid_changed,
     } = seen;
     eprintln!(
-        "compared sets with: instances {instances}, held {held}, pools {pools}, volumes {volumes}, volume types {volume_types}, images {images}, storage unavailable {storage_unavailable}, networks {networks}, egress {egress}, networks unavailable {networks_unavailable}"
+        "compared sets with: instances {instances}, held {held}, pools {pools}, volumes {volumes}, volume types {volume_types}, images {images}, storage unavailable {storage_unavailable}, networks {networks}, egress {egress}, networks unavailable {networks_unavailable}, named with another node id {named_off}, node id changed {uid_changed}"
     );
     for (what, count) in [
         ("instances", instances),
@@ -712,12 +776,20 @@ async fn the_index_equals_a_full_read_after_every_step() {
         ("networks", networks),
         ("an egress address", egress),
         ("unavailable networks", networks_unavailable),
+        ("an object named with another node id", named_off),
     ] {
         assert!(
             count >= least,
             "only {count} sets with {what} (at least {least})"
         );
     }
+    // A node joined again is rarer (a node record is a few keys of many): one comparison in a
+    // hundred.
+    assert!(
+        uid_changed >= least / 2,
+        "only {uid_changed} sets of a node whose id changed (at least {})",
+        least / 2
+    );
 }
 
 impl Faults {
@@ -824,7 +896,7 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
     .unwrap();
     expect(&mut w, [true, true, true], "the image settings").await;
     // An identity wakes its node, which checks it again: made, and removed (revoked).
-    let mut r = Rng(1);
+    let mut r = Rng::new(1);
     let identity = valid(&mut r, Gen::Identity, "n1", &Scope::Platform);
     let identity_key = keys::node_identity(&n("n1")).unwrap();
     put(identity_key.clone(), serde_json::to_vec(&identity).unwrap())

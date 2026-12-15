@@ -42,15 +42,41 @@ pub(crate) fn is_on(node: Option<&Name>, node_uid: Option<Uuid>, on: (&Name, Uui
     node_uid == Some(on.1) && node == Some(on.0)
 }
 
-/// The unique id of every node record, by name. A record that does not decode is left out:
-/// nothing is on its node for the pass that read it.
-pub(crate) async fn node_uids(store: &Store) -> Result<BTreeMap<Name, Uuid>, ScheduleError> {
+/// The unique id of every node record, by node name: [`node_name`], as everywhere. `Err` for a
+/// record that does not decode: unreadable, not gone ([`off`]).
+pub(crate) type NodeUids = BTreeMap<Name, Result<Uuid, ()>>;
+
+/// The node name a key under `platform/nodes` stores: its last segment. The key decides, not the
+/// record's own `metadata.name`, wherever a node is looked up by name.
+pub(crate) fn node_name(key: &Key) -> Option<Name> {
+    Name::new(key.as_str().rsplit('/').next()?).ok()
+}
+
+/// Every node record's id ([`NodeUids`]).
+pub(crate) async fn node_uids(store: &Store) -> Result<NodeUids, ScheduleError> {
     Ok(list_all(store, &keys::nodes()?)
         .await?
         .into_iter()
-        .filter_map(|(_, v)| serde_json::from_slice::<Node>(&v.value).ok())
-        .map(|n| (n.metadata.name, n.metadata.uid))
+        .filter_map(|(k, v)| {
+            let uid = serde_json::from_slice::<Node>(&v.value).map(|n| n.metadata.uid);
+            Some((node_name(&k)?, uid.map_err(drop)))
+        })
         .collect())
+}
+
+/// Why a reference (`node`, `node_uid`) is on no node, from `nodes` ([`why_on_no_node`]):
+/// `Ok(None)` while it is on its node, `Err` while the record of `node` does not decode, from
+/// which nothing is decided (the reference is neither on its node nor gone).
+pub(crate) fn off(
+    nodes: &NodeUids,
+    node: &Name,
+    node_uid: Option<Uuid>,
+) -> Result<Option<&'static str>, ()> {
+    match nodes.get(node) {
+        Some(Err(())) => Err(()),
+        Some(Ok(u)) => Ok(why_on_no_node(node_uid, Some(*u))),
+        None => Ok(why_on_no_node(node_uid, None)),
+    }
 }
 
 /// The unique id of the node record of `name`, if it has one that decodes (the tests' oracles of

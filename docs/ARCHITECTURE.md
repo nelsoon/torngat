@@ -124,8 +124,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   rule: the control number is agreed per session; the peer protocol number
   (`torngat_peer::PEER_PROTOCOL`) follows the cluster level; the local protocol
   (`torngat_local::PROTOCOL`) is matched exactly between one node's agent and controller program.
-- A node is its name and its unique id (#181): its join, or `torngatd init` for the first node, makes one id and
-  writes it into the node's identity (`NodeIdentity.node_uid`) and its record (`metadata.uid`) in the same write.
+- A node is its name and its unique id (#181): its join makes one id and writes it into the node's identity
+  (`NodeIdentity.node_uid`) and its record (`metadata.uid`) in the same write; `torngatd init`, for the first node,
+  writes one id into both in two writes (an offline command).
   `identity::authenticate` and `stream_caller` return both (`identity::Caller`). `Register` refuses a caller whose id
   is not the record's ("node is not enrolled", nothing written), and the heartbeat and `Sync` refuse it too. What is
   placed on or made for a node copies the id (`status.node_uid` of an instance, an image, a storage pool, a host

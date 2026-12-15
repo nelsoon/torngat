@@ -192,7 +192,8 @@ async fn a_caller_whose_identity_has_no_node_uid_is_refused() {
 }
 
 /// A record and an identity of two ids (an enrollment and a record of another): the node is
-/// served by no path, not a heartbeat (store or index), not a stream.
+/// served by no path, not a heartbeat (store or index), not a stream, not a volume key (also of a
+/// volume in use on a pool that holds the identity's id: refused at the record).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_record_and_an_identity_of_two_uids_serve_no_one() {
     let (_dir, store) = store().await;
@@ -217,6 +218,39 @@ async fn a_record_and_an_identity_of_two_uids_serve_no_one() {
         uid: r,
     };
     assert!(c.uid != old(), "the identity holds the other id");
+    let pool_uid = Uuid::now_v7();
+    put(
+        &store,
+        keys::storage_pool(&n("p1")).unwrap(),
+        &json!({
+            "metadata": {"name": "p1", "scope": Scope::Platform, "uid": pool_uid, "generation": 1},
+            "spec": {"node": "n1", "driver": "lvm", "source": "vg"},
+            "status": {"node_uid": c.uid, "claimed": true, "ready": true},
+        }),
+    )
+    .await;
+    let volume_uid = Uuid::now_v7();
+    put(
+        &store,
+        keys::volume(&project(), &n("v1")).unwrap(),
+        &json!({
+            "metadata": {"name": "v1", "scope": project(), "uid": volume_uid, "generation": 1},
+            "spec": {"volume_type": "t", "size_gib": 1},
+            "status": {"phase": "ready", "pool": {"name": "p1", "uid": pool_uid},
+                       "attached_to": instance_uid("a")},
+        }),
+    )
+    .await;
+    let ctl = Controller::new(
+        store.clone(),
+        Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+    );
+    let e = crate::volume_keys::volume_key(&ctl, &c, &project(), &n("v1"), volume_uid)
+        .await
+        .err()
+        .expect("no volume key");
+    assert_eq!(e.code(), tonic::Code::FailedPrecondition, "{e:?}");
+    assert_eq!(e.message(), "node is not active");
     let mut rx = stream(&index, &store, "n1", cert, crate::service::STREAM_SYNC);
     let end = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
@@ -284,6 +318,57 @@ async fn a_reference_without_a_node_uid_is_on_no_node_and_says_so() {
     store.shutdown().await.unwrap();
 }
 
+/// A node record that does not decode is unreadable, not gone: an instance and a pool on that
+/// node are neither on it (nothing attached, nothing claimed) nor told that their node is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_whose_node_record_does_not_decode_is_neither_on_it_nor_gone() {
+    let (_dir, store) = store().await;
+    store
+        .put(
+            keys::node(&n("n2")).unwrap(),
+            b"not a node".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let ctl = Controller::new(
+        store.clone(),
+        Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+    );
+    put(
+        &store,
+        ikey("a"),
+        &instance_on("a", "n2", Some(node_uid("n2"))),
+    )
+    .await;
+    let pool = keys::storage_pool(&n("p2")).unwrap();
+    put(
+        &store,
+        pool.clone(),
+        &json!({
+            "metadata": {"name": "p2", "scope": Scope::Platform, "uid": Uuid::now_v7(), "generation": 1},
+            "spec": {"node": "n2", "driver": "lvm", "source": "vg"},
+            "status": {"node_uid": node_uid("n2")},
+        }),
+    )
+    .await;
+    crate::disks::disks_once(&ctl).await.unwrap();
+    crate::storage::storage_once(&ctl).await.unwrap();
+    for key in [ikey("a"), pool] {
+        let v: Value =
+            serde_json::from_slice(&store.get(&key).await.unwrap().unwrap().value).unwrap();
+        assert_eq!(v["status"]["message"], Value::Null, "{v}");
+        assert_ne!(v["status"]["claimed"], json!(true), "{v}");
+    }
+    let nodes: NodeUids = [(n("n1"), Ok(node_uid("n1"))), (n("n2"), Err(()))].into();
+    assert_eq!(off(&nodes, &n("n2"), Some(node_uid("n2"))), Err(()));
+    assert_eq!(off(&nodes, &n("n1"), Some(node_uid("n1"))), Ok(None));
+    assert_eq!(off(&nodes, &n("n1"), Some(old())), Ok(Some(GONE)));
+    assert_eq!(off(&nodes, &n("n3"), Some(old())), Ok(Some(GONE)));
+    assert_eq!(off(&nodes, &n("n1"), None), Ok(Some(NO_NODE_ID)));
+    store.shutdown().await.unwrap();
+}
+
 /// A placement is written on the condition that the node's record is as read: once the record
 /// changed (a mark of its removal, a report), the write fails and nothing is written; the object
 /// changed, likewise.
@@ -340,59 +425,165 @@ const BY_NAME: &[(&str, &str, &str)] = &[
     (
         "crates/apiserver/src/networks.rs",
         "h.spec.node == spec.node && h.spec.uplink == spec.uplink && h.spec.vlan == spec.vlan",
-        "two host networks asked of one machine's uplink and VLAN: a refusal only, which a stale \
-         one on no node also gives until it is deleted",
+        "a nuisance only: a stale host network blocks the same uplink until deleted",
     ),
     (
         "crates/apiserver/src/networks.rs",
         "h.spec.node == spec.node && spec.physnet.is_some() && h.spec.physnet == spec.physnet",
-        "one uplink per physnet on one machine: a refusal only, as above",
+        "a nuisance only: a stale host network blocks the same physnet until deleted",
+    ),
+    (
+        "api/src/storage.rs",
+        "self.node == other.node && self.driver == other.driver && self.source == other.source",
+        "same_storage: a pool names a machine's storage; a stale pool blocks that storage until \
+         deleted (a refusal only)",
+    ),
+    (
+        "crates/controller/src/join.rs",
+        "rec.node.as_ref() == Some(node)",
+        "a join token is bound to the name that joins: no id exists before the join",
+    ),
+    (
+        "crates/controller/src/service.rs",
+        "if !r.node.is_empty() && r.node != me.as_str() {",
+        "a request's own node field against its authenticated caller, whose id is checked",
+    ),
+    (
+        "crates/apiserver/src/members.rs",
+        ".filter(|(_, r)| &r.node == node)",
+        MEMBER,
+    ),
+    (
+        "crates/controller/src/controller_keys.rs",
+        "let unchanged = now.node == *node",
+        MEMBER,
+    ),
+    (
+        "crates/controller/src/member_certs.rs",
+        "let removed = members.records().any(|(_, r)| &r.node == node);",
+        MEMBER,
+    ),
+    (
+        "crates/members/src/cleared.rs",
+        "if &record.node != node {",
+        MEMBER,
+    ),
+    (
+        "crates/members/src/lib.rs",
+        "Ok(r) if &r.node == node && r.is_current() => {",
+        MEMBER,
+    ),
+    (
+        "crates/members/src/lib.rs",
+        "if &r.node != node || r.is_current() {",
+        MEMBER,
+    ),
+    (
+        "crates/members/src/lib.rs",
+        "if &r.node == node && !r.is_current() && self.cleared(id)?.is_none() {",
+        MEMBER,
+    ),
+    (
+        "crates/members/src/lib.rs",
+        "let others = |r: &Record| &r.node != node;",
+        MEMBER,
+    ),
+    (
+        "crates/members/src/recovery.rs",
+        ".find(|n| !standbys.contains(*n) || **n == r.node)",
+        MEMBER,
+    ),
+    (
+        "crates/members/src/recovery.rs",
+        "let others = |r: &crate::Record| r.node != node;",
+        MEMBER,
+    ),
+    (
+        "crates/torngatd/src/backup.rs",
+        ".filter(|n| !ended.iter().chain(removing).any(|c| &c.node == *n))",
+        MEMBER,
+    ),
+    (
+        "crates/torngatd/src/backup.rs",
+        ".filter(|n| !standbys.iter().any(|s| &s.node == *n))",
+        MEMBER,
+    ),
+    (
+        "crates/torngatd/src/backup.rs",
+        "r.kind == MemberKind::Controller && r.state != MemberState::Removed && r.node != *name",
+        MEMBER,
+    ),
+    (
+        "crates/torngatd/src/kept.rs",
+        "if m.node != self.node",
+        MEMBER,
+    ),
+    (
+        "crates/torngatd/src/meeting.rs",
+        "&& (at.node != *node || at.spki_sha256 != *spki)",
+        MEMBER,
+    ),
+    (
+        "crates/torngatd/src/recover.rs",
+        "!done.members.controllers.iter().any(|c| &c.node == *n)",
+        MEMBER,
+    ),
+    (
+        "crates/torngatd/src/recover.rs",
+        "&& !done.members.standbys.iter().any(|s| &s.node == *n)",
+        MEMBER,
     ),
 ];
 
-/// Whether `line` compares a stored reference's node name (`status.node` or `spec.node`, not
-/// `node_uid`) with `==` or `!=`, on either side.
+/// The reason of the member and removal records, and of the `node` fields of the member and
+/// removal lists (owner's decision Q184 a, spec 3.8): a member is its Raft id, never given twice,
+/// and the key pinned for that id; the name is for people and for finding the node's report.
+const MEMBER: &str = "a member record names its node by name on purpose (Q184 a): a member is \
+                      its Raft id and its pinned key";
+
+/// Whether `line` compares a field `node` (a stored reference's `status.node` or `spec.node`, a
+/// member or removal record's `node`; not `node_uid`, `nodes` or a method `node(..)`) with `==`
+/// or `!=`, on either side.
 fn compares_a_node_name(line: &str) -> bool {
-    for field in ["status.node", "spec.node"] {
-        let mut from = 0;
-        while let Some(i) = line[from..].find(field) {
-            let at = from + i;
-            let end = at + field.len();
-            from = end;
-            let after = &line[end..];
-            if after.starts_with(|c: char| c == '_' || c.is_alphanumeric()) {
-                continue;
-            }
-            let after = after
-                .strip_prefix(".as_ref()")
-                .or_else(|| after.strip_prefix(".as_deref()"))
-                .unwrap_or(after)
-                .trim_start();
-            // The expression before it: `== x.`, `!= &x.`, `== *x.`.
-            let before = line[..at]
-                .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
-                .trim_end_matches(['&', '*'])
-                .trim_end();
-            if after.starts_with("==")
-                || after.starts_with("!=")
-                || before.ends_with("==")
-                || before.ends_with("!=")
-            {
-                return true;
-            }
+    let field = ".node";
+    let mut from = 0;
+    while let Some(i) = line[from..].find(field) {
+        let at = from + i;
+        let end = at + field.len();
+        from = end;
+        let after = &line[end..];
+        if after.starts_with(|c: char| c == '_' || c == '(' || c.is_alphanumeric()) {
+            continue;
+        }
+        let after = after
+            .strip_prefix(".as_ref()")
+            .or_else(|| after.strip_prefix(".as_deref()"))
+            .unwrap_or(after)
+            .trim_start();
+        // The expression before it: `== x.`, `!= &x.`, `== *x.`.
+        let before = line[..at]
+            .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+            .trim_end_matches(['&', '*'])
+            .trim_end();
+        if after.starts_with("==")
+            || after.starts_with("!=")
+            || before.ends_with("==")
+            || before.ends_with("!=")
+        {
+            return true;
         }
     }
     false
 }
 
-/// #181: a node is known by its id. Every comparison of a stored reference's node name outside
-/// a test, in the controller, the API server and the node daemon, is one of [`BY_NAME`], with
-/// its reason. The other lookups by name, which this scan does not match, are by design: the
-/// store keys of the node record and of the identity (the id inside decides), the certificate's
-/// name (the identity's key and id decide), member and removal records (a member is its Raft
-/// id and pinned key, owner's decision Q184 a; the removal records and the `node` fields of the
-/// member and removal lists likewise), and the boot record (deleted with the node). Being a scan
-/// of text, it does not see a comparison split over lines or made through another name.
+/// #181: a node is known by its id. Every comparison with `==` or `!=` of a field `node` (a
+/// stored reference's `status.node` or `spec.node`, a member or removal record's `node`) outside
+/// a test, in the controller, the API server, the node daemon, the members crate and `api/`, is
+/// one of [`BY_NAME`], with its reason. The other lookups by name are not comparisons of that
+/// field, so this scan does not match them; they are by design: the store keys of the node
+/// record and of the identity (the id inside decides), the certificate's name (the identity's
+/// key and id decide), and the boot record (keyed by the name, deleted with the node). Being a
+/// scan of text, it does not see a comparison split over lines or made through another name.
 #[test]
 fn nodes_are_looked_up_by_name_only_where_listed() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -401,6 +592,8 @@ fn nodes_are_looked_up_by_name_only_where_listed() {
         "crates/controller/src",
         "crates/apiserver/src",
         "crates/torngatd/src",
+        "crates/members/src",
+        "api/src",
     ]
     .iter()
     .map(|d| root.join(d))
@@ -452,4 +645,8 @@ fn nodes_are_looked_up_by_name_only_where_listed() {
     assert!(compares_a_node_name("*n == p.spec.node"));
     assert!(!compares_a_node_name("i.status.node_uid == Some(u)"));
     assert!(!compares_a_node_name("let n = &p.spec.node;"));
+    assert!(compares_a_node_name("&r.node == node"));
+    assert!(compares_a_node_name("if m.node != self.node"));
+    assert!(!compares_a_node_name("self.nodes.get(n) == Some(u)"));
+    assert!(!compares_a_node_name("x == store.node(n)"));
 }

@@ -101,13 +101,14 @@ pub async fn images_once(ctl: &Controller) -> Result<usize, ScheduleError> {
         .ok_or_else(unreadable)?;
     // Each node record's id, the revision it was read at and whether it is open to a new import:
     // its own placement `eligible` (#167; that of `compute` does not close imports) and not being
-    // removed. A node record that cannot be read closes its node.
-    let nodes: BTreeMap<Name, NodeRead> = list_all(store, &keys::nodes()?)
+    // removed. A node record that cannot be read (`Err`) closes its node and decides nothing.
+    let nodes: BTreeMap<Name, Result<NodeRead, ()>> = list_all(store, &keys::nodes()?)
         .await?
         .into_iter()
-        .filter_map(|(_, v)| {
-            let n = serde_json::from_slice::<Node>(&v.value).ok()?;
-            Some((n.metadata.name.clone(), NodeRead::of(&n, v.revision)))
+        .filter_map(|(k, v)| {
+            let n = serde_json::from_slice::<Node>(&v.value);
+            let read = n.map(|n| NodeRead::of(&n, v.revision)).map_err(drop);
+            Some((crate::node_refs::node_name(&k)?, read))
         })
         .collect();
     // The pools a new import may go to (they are read for nothing else): on an open node, by its
@@ -117,9 +118,7 @@ pub async fn images_once(ctl: &Controller) -> Result<usize, ScheduleError> {
         .ok_or_else(unreadable)?
         .into_iter()
         .filter(|(p, _)| {
-            nodes
-                .get(&p.spec.node)
-                .is_some_and(|n| n.open && p.status.node_uid == Some(n.uid))
+            matches!(nodes.get(&p.spec.node), Some(Ok(n)) if n.open && p.status.node_uid == Some(n.uid))
         })
         .map(|(p, _)| (p.metadata.name.clone(), p))
         .collect();
@@ -224,7 +223,10 @@ async fn step(
     image: &Image,
     revision: u64,
     volumes: &BTreeMap<(&Scope, &Name), &Volume>,
-    (nodes, pools): (&BTreeMap<Name, NodeRead>, &BTreeMap<Name, StoragePool>),
+    (nodes, pools): (
+        &BTreeMap<Name, Result<NodeRead, ()>>,
+        &BTreeMap<Name, StoragePool>,
+    ),
     types: &BTreeMap<Name, VolumeType>,
     copying: bool,
 ) -> Result<usize, ScheduleError> {
@@ -281,7 +283,7 @@ async fn step(
                 )
                 .await;
             };
-            let Some(read) = nodes.get(&node).copied() else {
+            let Some(Ok(read)) = nodes.get(&node).copied() else {
                 return Ok(0);
             };
             place_import(store, image, revision, &node, read).await
@@ -321,12 +323,16 @@ async fn step(
                 );
             }
             // On no node (#181): nothing is placed for it, and its status says why; it fails at
-            // its deadline.
-            let current = nodes.get(node).map(|n| n.uid);
-            if let Some(why) = crate::node_refs::why_on_no_node(image.status.node_uid, current) {
+            // its deadline. Its node's record unreadable: nothing is decided this pass.
+            let uid = match nodes.get(node).copied() {
+                Some(Err(())) => return Ok(0),
+                Some(Ok(n)) => Some(n.uid),
+                None => None,
+            };
+            if let Some(why) = crate::node_refs::why_on_no_node(image.status.node_uid, uid) {
                 return tell(store, image, why).await;
             }
-            let Some(uid) = current else {
+            let Some(uid) = uid else {
                 return Ok(0);
             };
             let mut count = 0;
@@ -425,9 +431,9 @@ async fn place_import(
     for again in [true, false] {
         let at = (key.clone(), revision);
         match crate::node_refs::place(store, node, read.revision, at, value.clone()).await? {
-            crate::node_refs::Placed::Done | crate::node_refs::Placed::ObjectChanged => {
-                return Ok(1);
-            }
+            crate::node_refs::Placed::Done => return Ok(1),
+            // Changed since this pass read it: the next pass looks again.
+            crate::node_refs::Placed::ObjectChanged => return Ok(0),
             crate::node_refs::Placed::NodeChanged if again => {
                 let fresh = crate::node_refs::read_node(store, node).await?;
                 match fresh.map(|(n, rev)| NodeRead::of(&n, rev)) {

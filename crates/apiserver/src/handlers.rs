@@ -1254,16 +1254,23 @@ pub(crate) async fn node_uid(st: &AppState, n: &Name) -> Result<Option<Uuid>, Ap
         .map(|node| node.metadata.uid))
 }
 
-/// The unique id of every node record that decodes, by name.
+/// The unique id of every node record, by node name: its key's last segment, not the record's
+/// own `metadata.name`, as everywhere a node is looked up by name. A record that does not decode
+/// is an error (nothing is shown from a partial reading).
 pub(crate) async fn node_uids(
     st: &AppState,
 ) -> Result<std::collections::BTreeMap<Name, Uuid>, ApiError> {
     let found = std::sync::Mutex::new(std::collections::BTreeMap::new());
     let prefix =
         Prefix::new("platform", ["nodes"]).map_err(|e| ApiError::Internal(e.to_string()))?;
-    crate::crud::any(st, &prefix, |n: &Node| {
-        if let Ok(mut f) = found.lock() {
-            f.insert(n.metadata.name.clone(), n.metadata.uid);
+    crate::crud::any_keyed(st, &prefix, |k, n: &Node| {
+        let name = k
+            .as_str()
+            .rsplit('/')
+            .next()
+            .and_then(|s| Name::new(s).ok());
+        if let (Some(name), Ok(mut f)) = (name, found.lock()) {
+            f.insert(name, n.metadata.uid);
         }
         false
     })

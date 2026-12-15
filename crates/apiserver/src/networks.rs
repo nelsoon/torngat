@@ -72,7 +72,6 @@ pub async fn create_host_network(
     let input = body(b)?;
     input.spec.validate()?;
     let node = input.spec.node.clone();
-    crate::handlers::require_node(&st, &node).await?;
     let spec = input.spec.clone();
     let same = |h: &HostNetwork| {
         h.spec.node == spec.node && h.spec.uplink == spec.uplink && h.spec.vlan == spec.vlan

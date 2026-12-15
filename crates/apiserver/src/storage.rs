@@ -85,7 +85,6 @@ pub async fn create_pool(
     let input = body(b)?;
     input.spec.validate()?;
     let node = input.spec.node.clone();
-    crate::handlers::require_node(&st, &node).await?;
     // For a clear answer; the node itself refuses storage that another pool uses.
     let prefix = POOLS.prefix(&Scope::Platform)?;
     let spec = input.spec.clone();

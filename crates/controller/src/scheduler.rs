@@ -76,12 +76,17 @@ async fn schedule_with(
 }
 
 /// Each node record with the revision it was read at: a placement is written on the condition
-/// that its node's record is still at that revision (#181, owner's decision Q182 a).
+/// that its node's record is still at that revision (#181, owner's decision Q182 a). Named by its
+/// key ([`crate::node_refs::node_name`]), as everywhere a node is looked up by name.
 async fn read_nodes(ctl: &Controller) -> Result<Vec<(Node, u64)>, ScheduleError> {
     Ok(list_all(&ctl.store, &keys::nodes()?)
         .await?
         .into_iter()
-        .filter_map(|(_, v)| Some((serde_json::from_slice(&v.value).ok()?, v.revision)))
+        .filter_map(|(k, v)| {
+            let mut n: Node = serde_json::from_slice(&v.value).ok()?;
+            n.metadata.name = crate::node_refs::node_name(&k)?;
+            Some((n, v.revision))
+        })
         .collect())
 }
 

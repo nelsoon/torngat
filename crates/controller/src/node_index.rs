@@ -800,7 +800,7 @@ impl World {
                 );
             }
             Kind::Node => {
-                let named = Name::new(key.as_str().rsplit('/').next().unwrap_or_default()).ok();
+                let named = crate::node_refs::node_name(key);
                 let row = value.map(|v| {
                     unit(decode::<Node>(v).map(|n| NodeRow {
                         name: named.clone().unwrap_or(n.metadata.name),

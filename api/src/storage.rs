@@ -112,9 +112,10 @@ impl StoragePoolSpec {
         }
     }
 
-    /// Whether both name the same storage.
+    /// Whether both name the same storage: the same machine's, by its name (a pool on no node
+    /// that names the machine still blocks its storage until it is deleted).
     pub fn same_storage(&self, other: &Self) -> bool {
-        (&self.node, self.driver, &self.source) == (&other.node, other.driver, &other.source)
+        self.node == other.node && self.driver == other.driver && self.source == other.source
     }
 }
 

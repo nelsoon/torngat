@@ -19,28 +19,25 @@
 //! and the writes conditional, so only the confirmed leader removes anything, and a new leader
 //! finishes what the last one did not.
 
-use std::collections::BTreeMap;
-
-use torngat_api::Name;
 use torngat_api::compute::{Instance, InstancePhase};
-use torngat_api::node::Node;
 use torngat_api::operation::Operation;
 use torngat_store::{Precondition, StoreError};
-use uuid::Uuid;
 
+use crate::node_refs::{NodeUids, node_uids, off};
 use crate::scheduler::{ScheduleError, list_all};
 use crate::{Controller, keys, ops};
 
 /// Whether the delete of `i` (marked) is confirmed: it has no node, or is on no node (#181: the
-/// node record of its name is gone or holds another id, so no node is sent it; `nodes`: each
-/// record's id, `Err` for one that does not decode, which confirms nothing), or its node reported
-/// it stopped at the generation that carries the delete, or later.
-fn confirmed(i: &Instance, nodes: &BTreeMap<Name, Result<Uuid, ()>>) -> bool {
-    let on_no_node = i.status.node.as_ref().is_some_and(|n| match nodes.get(n) {
-        None => true,
-        Some(Ok(u)) => i.status.node_uid != Some(*u),
-        Some(Err(())) => false,
-    });
+/// node record of its name is gone or holds another id, so no node is sent it; a record that does
+/// not decode confirms nothing), or its node reported it stopped at the generation that carries
+/// the delete, or later.
+fn confirmed(i: &Instance, nodes: &NodeUids) -> bool {
+    // Fail-safe: no node is sent an instance on no node (`crate::node_index`), so none can run it.
+    let on_no_node = i
+        .status
+        .node
+        .as_ref()
+        .is_some_and(|n| matches!(off(nodes, n, i.status.node_uid), Ok(Some(_))));
     i.status.node.is_none()
         || on_no_node
         || (i.status.phase == InstancePhase::Stopped
@@ -51,21 +48,26 @@ fn confirmed(i: &Instance, nodes: &BTreeMap<Name, Result<Uuid, ()>>) -> bool {
 /// fails (its operation record does not decode, a store error) is tried again at the next pass,
 /// and does not hold back the others' deletes; the failures are logged once per pass.
 pub async fn finish_deletes_once(ctl: &Controller) -> Result<usize, ScheduleError> {
+    finish_deletes_then(ctl, async {}).await
+}
+
+/// [`finish_deletes_once`], with `between` run after the first read and before the second (a
+/// test's seam for what changes there).
+async fn finish_deletes_then(
+    ctl: &Controller,
+    between: impl Future<Output = ()>,
+) -> Result<usize, ScheduleError> {
     let mut removed = 0;
     let mut failed = 0;
     let mut first = None;
-    // Read before the instances: a node record made after this read has no instance placed on it
-    // that this pass reads.
-    let nodes: BTreeMap<Name, Result<Uuid, ()>> = list_all(&ctl.store, &keys::nodes()?)
-        .await?
-        .into_iter()
-        .filter_map(|(k, v)| {
-            let name = Name::new(k.as_str().rsplit('/').next()?).ok()?;
-            let uid = serde_json::from_slice::<Node>(&v.value).map(|n| n.metadata.uid);
-            Some((name, uid.map_err(drop)))
-        })
-        .collect();
-    for (key, v) in list_all(&ctl.store, &keys::all_instances()?).await? {
+    // The instances first, then the nodes: an instance this pass reads was placed on a node
+    // record that this later read sees, or that is gone by then. Read the other way, a node
+    // removed and joined again after the node read would make an instance placed on its new
+    // record look on no node, and its delete confirmed without the node stopping it.
+    let instances = list_all(&ctl.store, &keys::all_instances()?).await?;
+    between.await;
+    let nodes = node_uids(&ctl.store).await?;
+    for (key, v) in instances {
         // One that does not decode is left: it may be anything.
         let Ok(inst) = serde_json::from_slice::<Instance>(&v.value) else {
             continue;
@@ -101,7 +103,7 @@ async fn finish_one(
     key: torngat_store::Key,
     revision: u64,
     inst: &Instance,
-    nodes: &BTreeMap<Name, Result<Uuid, ()>>,
+    nodes: &NodeUids,
 ) -> Result<bool, ScheduleError> {
     let op = inst.status.pending_operation;
     let decided = confirmed(inst, nodes)
@@ -256,6 +258,64 @@ mod tests {
         assert!(store.get(&ikey("c")).await.unwrap().is_none());
         assert!(op_done(&store, op2).await);
         assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0);
+        store.shutdown().await.unwrap();
+    }
+
+    /// A node removed and joined again (a new id) between the pass's two reads, then given an
+    /// instance whose delete is marked at once: its new node has not stopped it, so the pass does
+    /// not remove it. Read in the other order, the node record of before the join made it look on
+    /// no node. An instance placed on the old record, which no node runs any more, goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_on_a_node_joined_again_during_the_pass_is_not_taken_for_on_no_node() {
+        let (_dir, store) = store().await;
+        n1(&store).await;
+        let ctl = ctl(&store);
+        let (old_op, new_op) = (Uuid::now_v7(), Uuid::now_v7());
+        // On the old record, running: its node is the one that goes.
+        store
+            .put(
+                ikey("old"),
+                deleting("old", Some("n1"), "running", 1, old_op),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        let joined = Uuid::now_v7();
+        let rejoin = async {
+            let node = keys::node(&crate::node_index::tests::n("n1")).unwrap();
+            store
+                .delete(node.clone(), Precondition::None)
+                .await
+                .unwrap();
+            store
+                .put(
+                    node,
+                    crate::node_index::tests::node_record("n1", joined),
+                    Precondition::None,
+                )
+                .await
+                .unwrap();
+            let mut fresh: Value =
+                serde_json::from_slice(&deleting("new", Some("n1"), "running", 1, new_op)).unwrap();
+            fresh["status"]["node_uid"] = json!(joined);
+            store
+                .put(
+                    ikey("new"),
+                    serde_json::to_vec(&fresh).unwrap(),
+                    Precondition::None,
+                )
+                .await
+                .unwrap();
+        };
+        assert_eq!(finish_deletes_then(&ctl, rejoin).await.unwrap(), 1);
+        assert!(store.get(&ikey("new")).await.unwrap().is_some());
+        assert!(!op_done(&store, new_op).await);
+        assert!(store.get(&ikey("old")).await.unwrap().is_none());
+        assert!(op_done(&store, old_op).await);
+        // The next pass reads it, on the node's new record: not stopped, so it stays.
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0);
+        assert!(store.get(&ikey("new")).await.unwrap().is_some());
+        assert!(!op_done(&store, new_op).await);
         store.shutdown().await.unwrap();
     }
 

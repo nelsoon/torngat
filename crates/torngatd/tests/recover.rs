@@ -1063,12 +1063,6 @@ fn a_void_controller_runs_no_store_and_no_api() {
     assert!(!ok && out.contains("stood down"), "{out}");
 }
 
-/// Row 12: another voter answers the probe: refused, every file of the node as it was. An answer
-/// is, at the recorded peer address of a voter (owner's decision, 2026-12-08): the real peer
-/// listener of that voter (its own store, which admits `n1`); a peer certificate of the cluster
-/// that is not the recorded one (k2's at k3's address); a TCP connection accepted then closed
-/// before any TLS byte. A certificate of another CA is no answer. A voter that comes back while
-/// the prompt waits is found by the probe made again before the force.
 /// #181: `torngatd init` makes one node id for the first node, in its identity and its record.
 #[test]
 fn init_gives_one_uid_to_the_identity_and_the_record() {
@@ -1149,6 +1143,12 @@ fn recover_store_refuses_an_identity_without_a_node_uid() {
     assert!(trees(&lost.data) == before, "a refusal changed the node");
 }
 
+/// Row 12: another voter answers the probe: refused, every file of the node as it was. An answer
+/// is, at the recorded peer address of a voter (owner's decision, 2026-12-08): the real peer
+/// listener of that voter (its own store, which admits `n1`); a peer certificate of the cluster
+/// that is not the recorded one (k2's at k3's address); a TCP connection accepted then closed
+/// before any TLS byte. A certificate of another CA is no answer. A voter that comes back while
+/// the prompt waits is found by the probe made again before the force.
 #[test]
 fn a_recovery_is_refused_when_another_voter_answers() {
     let lost = Lost::new();

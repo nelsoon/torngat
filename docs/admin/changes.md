@@ -42,6 +42,10 @@ node; without them no update can be made.
   backup was made before node ids: it cannot be restored by this release"). Restore it with the release that made it.
 - An instance or pool made by an earlier release in a store you edited by hand names its node without an id: it is
   on no node and its status says "has no node id: delete it and create it again".
+- A storage pool on no node that was claimed is never released when you delete it: only its node releases a pool, and
+  no node is sent it. It stays `deleting`, and a new pool on the same storage of that machine is refused until it is
+  gone. Only a store edited by hand or a restored backup can hold such a pool (a node with pools cannot be removed);
+  remove it from the store by hand.
 
 ## A node shows whether the controller hears it
 

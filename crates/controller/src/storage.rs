@@ -297,9 +297,13 @@ pub async fn storage_once(ctl: &Controller) -> Result<usize, ScheduleError> {
             .iter()
             .any(|(t, _)| t.spec.pools.contains(&p.metadata.name))
             || volumes.iter().any(|(vol, _)| names(vol, p));
-        // On no node (#181): not claimed, and its status says why.
-        let off =
-            crate::node_refs::why_on_no_node(p.status.node_uid, nodes.get(&p.spec.node).copied());
+        // On no node (#181): not claimed, and its status says why. Its node's record unreadable:
+        // neither (its delete, which its node does not decide, goes on).
+        let off = match crate::node_refs::off(&nodes, &p.spec.node, p.status.node_uid) {
+            Ok(off) => off,
+            Err(()) if p.metadata.delete_time.is_none() => continue,
+            Err(()) => None,
+        };
         changed += usize::from(pool_step(store, p, v.revision, in_use, off).await?);
     }
 

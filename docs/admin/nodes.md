@@ -1344,7 +1344,8 @@ DELETE /v1/platform/nodes/<name>
   report it cleared ([A removal waits for its node](#a-removal-waits-for-its-node); for a node that is gone, end the
   wait first: [End a removal's wait from the controller](#end-a-removals-wait-from-the-controller)), or a removal of
   `compute` that is not over ([Take compute away from a node](#take-compute-away-from-a-node)). Move or
-  delete them first; the message says what is left.
+  delete them first; the message says what is left. Only what is on this node counts, by its id: a pool, a host
+  network or an instance left by an earlier node of the same name does not hold the removal back.
 - Then it is decommissioned (nothing more is placed there) and checked again; if something was placed on it in
   between, it is put back as it was and the removal is refused. Then its identity goes (it can no longer connect to
   the controller, nor get any volume key, and its name can join again), then its record and its removal record of

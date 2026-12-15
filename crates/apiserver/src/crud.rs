@@ -225,9 +225,28 @@ impl Kind {
     pub(crate) async fn create_on_node<S, So>(
         &self,
         st: &AppState,
-        (scope, n, uid): (Scope, Name, Uuid),
+        object: (Scope, Name, Uuid),
         input: Input<S>,
         node: &Name,
+        status: impl Fn(Uuid) -> So,
+    ) -> Result<Json<Object<S, So>>, ApiError>
+    where
+        S: Serialize,
+        So: Serialize,
+    {
+        let read = crate::handlers::require_node(st, node).await?;
+        self.create_on_node_from(st, object, input, (node, read), status)
+            .await
+    }
+
+    /// [`Kind::create_on_node`] from `read`, the node's record and revision as first read (a test
+    /// gives it a reading older than a write made since).
+    async fn create_on_node_from<S, So>(
+        &self,
+        st: &AppState,
+        (scope, n, uid): (Scope, Name, Uuid),
+        input: Input<S>,
+        (node, read): (&Name, (torngat_api::node::Node, u64)),
         status: impl Fn(Uuid) -> So,
     ) -> Result<Json<Object<S, So>>, ApiError>
     where
@@ -254,11 +273,15 @@ impl Kind {
             status: status(Uuid::nil()),
         };
         obj.metadata.validate().map_err(invalid)?;
-        let mut first = None;
+        let first = read.0.metadata.uid;
+        let mut read = Some(read);
         for _ in 0..CAS_RETRIES {
-            let (record, revision) = crate::handlers::require_node(st, node).await?;
+            let (record, revision) = match read.take() {
+                Some(r) => r,
+                None => crate::handlers::require_node(st, node).await?,
+            };
             let id = record.metadata.uid;
-            if *first.get_or_insert(id) != id {
+            if id != first {
                 return Err(ApiError::FailedPrecondition(format!(
                     "node {node} was removed and joined again meanwhile: retry"
                 )));
@@ -455,18 +478,181 @@ where
     S: DeserializeOwned,
     So: DeserializeOwned + Default,
 {
+    any_keyed(st, prefix, |_, o| f(o)).await
+}
+
+/// [`any`], `f` given each object's key too.
+pub(crate) async fn any_keyed<S, So>(
+    st: &AppState,
+    prefix: &Prefix,
+    f: impl Fn(&Key, &Object<S, So>) -> bool,
+) -> Result<bool, ApiError>
+where
+    S: DeserializeOwned,
+    So: DeserializeOwned + Default,
+{
     let mut after = None;
     loop {
         let rows = st.store.list(prefix, after.as_ref(), SCAN_PAGE).await?;
         let full = rows.len() == SCAN_PAGE;
         after = rows.last().map(|(k, _)| k.clone());
-        for (_, v) in rows {
-            if f(&decode(st, v)?) {
+        for (k, v) in rows {
+            if f(&k, &decode(st, v)?) {
                 return Ok(true);
             }
         }
         if !full {
             return Ok(false);
         }
+    }
+}
+#[cfg(all(test, feature = "test-util"))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use serde_json::json;
+    use torngat_api::network::{HostNetworkSpec, HostNetworkStatus};
+    use torngat_api::storage::{StoragePoolSpec, StoragePoolStatus};
+
+    use super::*;
+    use crate::handlers::{node_key, require_node};
+    use crate::networks::HOST_NETWORKS;
+    use crate::storage::POOLS;
+
+    fn n(s: &str) -> Name {
+        Name::new(s).unwrap()
+    }
+
+    /// The record of node `n1` with `uid`, in `phase`.
+    fn record(uid: Uuid, phase: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": uid},
+            "spec": {"roles": ["compute"]}, "status": {"phase": phase},
+        }))
+        .unwrap()
+    }
+
+    /// What is written to the node's record between the creation's read and its write.
+    #[derive(Debug, Clone, Copy)]
+    enum Meanwhile {
+        /// The node reports (its record written, the same node, still fit): tried again.
+        Report,
+        /// Its removal begins.
+        Decommission,
+        Remove,
+        /// Removed and joined again: another node of that name.
+        Replace,
+    }
+
+    /// A pool and a host network made on `n1` from a reading of its record older than a write
+    /// made since (#181, owner's decision Q182 a): the write is refused when the node is being
+    /// removed, removed or replaced meanwhile, and nothing is written; after a report only, it is
+    /// tried again and made on the node, by the id read first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_creation_on_a_node_changed_since_its_read_is_refused_unless_only_reported() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let node = n("n1");
+        let nkey = node_key(&node).unwrap();
+        let uid = Uuid::now_v7();
+        let changes = [
+            Meanwhile::Report,
+            Meanwhile::Decommission,
+            Meanwhile::Remove,
+            Meanwhile::Replace,
+        ];
+        for (round, change) in changes.into_iter().enumerate() {
+            for pool in [true, false] {
+                let what = format!("{change:?} {}", if pool { "pool" } else { "host" });
+                st.store
+                    .put(nkey.clone(), record(uid, "active"), Precondition::None)
+                    .await
+                    .unwrap();
+                let read = require_node(&st, &node).await.unwrap();
+                match change {
+                    Meanwhile::Report | Meanwhile::Decommission => {
+                        let phase = match change {
+                            Meanwhile::Report => "active",
+                            _ => "decommissioned",
+                        };
+                        let rev = read.1;
+                        st.store
+                            .put(
+                                nkey.clone(),
+                                record(uid, phase),
+                                Precondition::Revision(rev),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    Meanwhile::Remove | Meanwhile::Replace => {
+                        st.store
+                            .delete(nkey.clone(), Precondition::None)
+                            .await
+                            .unwrap();
+                        if matches!(change, Meanwhile::Replace) {
+                            let other = record(Uuid::now_v7(), "active");
+                            st.store
+                                .put(nkey.clone(), other, Precondition::Absent)
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+                let id = n(&format!("o{round}{}", u8::from(pool)));
+                let object = (Scope::Platform, id.clone(), Uuid::now_v7());
+                let at = (&node, read);
+                let (made, key) = if pool {
+                    let input = Input {
+                        labels: BTreeMap::new(),
+                        spec: serde_json::from_value::<StoragePoolSpec>(
+                            json!({"node": "n1", "driver": "lvm", "source": id.as_str()}),
+                        )
+                        .unwrap(),
+                    };
+                    let status = |u| StoragePoolStatus {
+                        node_uid: Some(u),
+                        ..StoragePoolStatus::default()
+                    };
+                    let made = POOLS
+                        .create_on_node_from(&st, object, input, at, status)
+                        .await
+                        .map(|o| o.0.status.node_uid);
+                    (made, POOLS.key(&Scope::Platform, &id).unwrap())
+                } else {
+                    let input = Input {
+                        labels: BTreeMap::new(),
+                        spec: serde_json::from_value::<HostNetworkSpec>(
+                            json!({"node": "n1", "uplink": id.as_str(), "roles": []}),
+                        )
+                        .unwrap(),
+                    };
+                    let status = |u| HostNetworkStatus {
+                        node_uid: Some(u),
+                        ..HostNetworkStatus::default()
+                    };
+                    let made = HOST_NETWORKS
+                        .create_on_node_from(&st, object, input, at, status)
+                        .await
+                        .map(|o| o.0.status.node_uid);
+                    (made, HOST_NETWORKS.key(&Scope::Platform, &id).unwrap())
+                };
+                let stored = st.store.get(&key).await.unwrap();
+                match (change, made) {
+                    (Meanwhile::Report, Ok(on)) => {
+                        assert_eq!(on, Some(uid), "{what}");
+                        assert!(stored.is_some(), "{what}");
+                    }
+                    (Meanwhile::Decommission, Err(ApiError::FailedPrecondition(m)))
+                    | (Meanwhile::Replace, Err(ApiError::FailedPrecondition(m)))
+                    | (Meanwhile::Remove, Err(ApiError::InvalidArgument(m))) => {
+                        assert!(m.contains("n1"), "{what}: {m}");
+                        assert!(stored.is_none(), "{what}");
+                    }
+                    (_, other) => panic!("{what}: {other:?}"),
+                }
+            }
+        }
+        store.shutdown().await.unwrap();
     }
 }

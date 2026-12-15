@@ -33,7 +33,7 @@ use crate::{Controller, keys};
 pub struct World {
     pub instances: Vec<Instance>,
     /// The unique id of each node record, by name (#181): an object is on a node by this id.
-    nodes: BTreeMap<Name, Uuid>,
+    nodes: crate::node_refs::NodeUids,
     volumes: BTreeMap<Scope, BTreeMap<Name, Volume>>,
     /// Scope and name of each volume, by uid.
     by_uid: BTreeMap<Uuid, (Scope, Name)>,
@@ -147,7 +147,7 @@ impl World {
     /// pool's `node_uid`.
     fn pool_node<'a>(&self, p: &'a StoragePool) -> Option<(&'a Name, Uuid)> {
         let u = p.status.node_uid?;
-        (self.nodes.get(&p.spec.node) == Some(&u)).then_some((&p.spec.node, u))
+        (self.nodes.get(&p.spec.node) == Some(&Ok(u))).then_some((&p.spec.node, u))
     }
 
     /// The node an instance is on, by name and id (#181), if its record under that name holds
@@ -155,13 +155,16 @@ impl World {
     pub(crate) fn instance_node<'a>(&self, inst: &'a Instance) -> Option<(&'a Name, Uuid)> {
         let n = inst.status.node.as_ref()?;
         let u = inst.status.node_uid?;
-        (self.nodes.get(n) == Some(&u)).then_some((n, u))
+        (self.nodes.get(n) == Some(&Ok(u))).then_some((n, u))
     }
 
-    /// Why an instance that names a node is on no node (#181); `None` while it is on it.
+    /// Why an instance that names a node is on no node (#181); `None` while it is on it, or while
+    /// its node's record does not decode (nothing is decided from it).
     pub(crate) fn instance_off(&self, inst: &Instance) -> Option<&'static str> {
         let n = inst.status.node.as_ref()?;
-        crate::node_refs::why_on_no_node(inst.status.node_uid, self.nodes.get(n).copied())
+        crate::node_refs::off(&self.nodes, n, inst.status.node_uid)
+            .ok()
+            .flatten()
     }
 }
 
@@ -858,7 +861,7 @@ mod tests {
             types: [(n("fast"), fast)].into_iter().collect(),
             nodes: ["n1", "n2", "n3"]
                 .into_iter()
-                .map(|x| (n(x), u(x)))
+                .map(|x| (n(x), Ok(u(x))))
                 .collect(),
         };
         let inst = |disks: &[&str]| -> Instance {
