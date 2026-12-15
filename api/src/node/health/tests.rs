@@ -68,8 +68,8 @@ fn some(state: HealthState, reason: &str) -> Option<(HealthState, Option<String>
     Some((state, Some(reason.to_owned())))
 }
 
-/// The table of spec 5.3 for `compute`, row by row (row 2, the node offline, comes with
-/// reachability, #167 PR 7).
+/// The table of spec 5.3 for `compute`, row by row (row 2, the node offline, is the view's alone:
+/// `an_offline_nodes_roles_show_unknown_with_the_last_report`).
 #[test]
 fn the_roles_view_maps_every_compute_report() {
     use HealthState::*;
@@ -411,6 +411,139 @@ fn the_roles_view_known_answer() {
     assert_eq!(serde_json::to_string(&roles_view(&n)).unwrap(), text);
     let back: Vec<RoleStatus> = serde_json::from_str(text).unwrap();
     assert_eq!(back, roles_view(&n));
+}
+
+/// `n` recorded `offline` since 200, last heard at `last_seen`.
+fn offline(mut n: Node, last_seen: Option<i64>) -> Node {
+    n.status.reachability = Some(crate::node::Reachability {
+        state: crate::node::ReachabilityState::Offline,
+        since: at(200),
+        last_seen: last_seen.map(at),
+    });
+    n
+}
+
+/// `role`'s entry in the view of `n`.
+fn shown(n: &Node, role: Role) -> Option<RoleStatus> {
+    roles_view(n).into_iter().find(|r| r.role == role)
+}
+
+/// Spec 5.3 row 2, 5.5 (case 42): while the node is recorded `offline`, each role with a health
+/// shows `unknown` / `node_offline` since it went offline, its health as the record gives it under
+/// `last`, and `last_time` the leader's last heartbeat of the node; `compute` is then `ineligible
+/// (unknown)` in the view. Display only: the scheduler's function reads none of it (it decides
+/// from its own liveness table), so it answers as for the same node online.
+#[test]
+fn an_offline_nodes_roles_show_unknown_with_the_last_report() {
+    use HealthState::*;
+    let cases = [
+        (json!({"state": "active", "instances": 3}), Ready, None),
+        (
+            json!({"state": "active", "error": "no_acceleration"}),
+            Error,
+            Some(HEALTH_NO_ACCELERATION),
+        ),
+        (Value::Null, Starting, Some(HEALTH_NOT_REPORTED)),
+        (
+            json!({"state": "draining"}),
+            Unknown,
+            Some(HEALTH_LATER_STATE),
+        ),
+    ];
+    for (report, state, reason) in cases {
+        let online = node(&["compute"], report.clone());
+        let n = offline(online.clone(), Some(150));
+        let c = shown(&n, Role::Compute).unwrap();
+        let h = c.health.unwrap();
+        assert_eq!(
+            (h.state, h.reason.as_deref()),
+            (Unknown, Some(HEALTH_NODE_OFFLINE)),
+            "{report}"
+        );
+        assert_eq!(h.since, Some(at(200)), "{report}");
+        let last = h.last.unwrap();
+        assert_eq!((last.state, last.reason.as_deref()), (state, reason));
+        assert_eq!(h.last_time, Some(at(150)), "{report}");
+        let p = c.placement.unwrap();
+        assert_eq!(
+            (p.effective, p.from, p.reason.as_deref()),
+            (
+                Placement::Ineligible,
+                Some(PlacementFrom::Health),
+                Some("unknown")
+            ),
+            "{report}"
+        );
+        // The scheduler's answer and the health it reads do not change.
+        assert_eq!(n.takes_instances(), online.takes_instances(), "{report}");
+        assert_eq!(n.health_of(Role::Compute), online.health_of(Role::Compute));
+        assert_eq!(
+            n.placement_of(Role::Compute),
+            online.placement_of(Role::Compute)
+        );
+    }
+    // A node that the leader never heard: no `last_time`. A member role too; `storage` stays a
+    // name; a role neither held nor kept has no entry.
+    let mut n = offline(
+        node(
+            &["controller", "storage"],
+            json!({"state": "off", "instances": 0}),
+        ),
+        None,
+    );
+    n.status.member = Some(member(MemberState::Voter));
+    let h = shown(&n, Role::Controller).unwrap().health.unwrap();
+    assert_eq!((h.state, h.last_time), (Unknown, None));
+    assert_eq!(h.last.map(|l| l.state), Some(Ready));
+    assert_eq!(shown(&n, Role::Storage).unwrap().health, None);
+    assert_eq!(shown(&n, Role::Compute), None);
+    // Online, or a state of a later release: the view is as before.
+    for state in [
+        crate::node::ReachabilityState::Online,
+        crate::node::ReachabilityState::Unknown,
+    ] {
+        let mut n = offline(node(&["compute"], json!({"state": "active"})), Some(150));
+        if let Some(r) = n.status.reachability.as_mut() {
+            r.state = state;
+        }
+        let h = shown(&n, Role::Compute).unwrap().health.unwrap();
+        assert_eq!((h.state, h.last), (Ready, None), "{state:?}");
+    }
+    // On the wire: a known answer, only ever added to.
+    let n = offline(node(&["compute"], json!({"state": "active"})), Some(150));
+    let text = r#"[{"role":"compute","placement":{"set":"eligible","effective":"ineligible","from":"health","reason":"unknown"},"health":{"state":"unknown","reason":"node_offline","since":"1970-01-01T00:03:20Z","last":{"state":"ready"},"last_time":"1970-01-01T00:02:30Z","message":"unknown: the node is offline; it was ready"}}]"#;
+    assert_eq!(serde_json::to_string(&roles_view(&n)).unwrap(), text);
+    let back: Vec<RoleStatus> = serde_json::from_str(text).unwrap();
+    assert_eq!(back, roles_view(&n));
+}
+
+/// Spec 5.3, row 1 before row 2 (case 40): a role being removed stays `removing` with its removal
+/// while the node is offline, the node's last report under `last` (`off`: it keeps nothing of the
+/// role), never `unknown`.
+#[test]
+fn a_role_being_removed_stays_removing_while_the_node_is_offline() {
+    use HealthState::*;
+    for (report, last, reason) in [
+        (
+            json!({"state": "held", "instances": 1}),
+            Removing,
+            Some(HEALTH_NODE_STILL_HOLDS),
+        ),
+        (json!({"state": "off", "instances": 0}), Off, None),
+    ] {
+        let mut n = offline(node(&[], report.clone()), Some(150));
+        n.status.role_removals = vec![removal(None)];
+        let h = shown(&n, Role::Compute).unwrap().health.unwrap();
+        assert_eq!(
+            (h.state, h.reason.as_deref()),
+            (Removing, Some(HEALTH_WAITING)),
+            "{report}"
+        );
+        assert_eq!((h.since, h.holders), (Some(at(50)), Some(1)), "{report}");
+        let l = h.last.unwrap();
+        assert_eq!((l.state, l.reason.as_deref()), (last, reason), "{report}");
+        assert_eq!(h.last_time, Some(at(150)));
+    }
 }
 
 /// Q264: `needs_configuration` is reserved and set by nothing. No source of the workspace names it

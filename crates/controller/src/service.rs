@@ -209,6 +209,8 @@ impl Report {
             // Server-set: computed at each read by the API, never stored.
             role_removals: Vec::new(),
             roles: Vec::new(),
+            // Server-set (#167 PR 7): `register` writes it `online`, or carries the stored one.
+            reachability: None,
             // decides-nothing: begin
             host: None,
         };
@@ -698,6 +700,12 @@ impl Control for ControlService {
             let status = NodeStatus {
                 phase,
                 compute_since,
+                // Server-set (#167 PR 7): the node is heard, so `online`, in this same write when
+                // it was not; carried over otherwise, as the phase is.
+                reachability: Some(crate::reachability::online(
+                    node.status.reachability.as_ref(),
+                    now,
+                )),
                 ..reported.clone()
             };
             // Nothing new: nothing is written (nor its update time moved). The same report keeps
