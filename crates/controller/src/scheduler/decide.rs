@@ -167,10 +167,9 @@ impl Candidates {
         self.change(pos, mem, true);
     }
 
-    /// The mirror of [`Candidates::assume`]: the instance is not on the node at `pos` after all.
-    /// Not used by the pass yet (a write that fails after its placement was assumed gives its room
-    /// back: #157 PR A2); the tests hold it to restoring the earlier state exactly.
-    #[cfg(test)]
+    /// The mirror of [`Candidates::assume`]: the instance is not on the node at `pos` after all (its
+    /// write was refused or failed, #157). The tests hold it to restoring the earlier state
+    /// exactly.
     pub(super) fn release(&mut self, pos: usize, mem: u64) {
         self.change(pos, mem, false);
     }

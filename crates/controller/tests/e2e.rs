@@ -922,3 +922,62 @@ async fn console_sessions_through_agent() {
     read_until(&mut w, "third").await;
     e.store.shutdown().await.unwrap();
 }
+
+/// #157 (owner's decision Q297 a+): a new instance without disks costs four store writes from
+/// its create to its operation done, end to end: the API's create (the instance and its operation
+/// together), its placement, its node's `running` report, and the operation done with the
+/// instance's link cleared together. Counted as the log entries that change the instance or its
+/// operation: each write is one entry, whatever it changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_instance_costs_four_store_writes() {
+    let e = env().await;
+    let runtime = FakeRuntime::default();
+    let _agent = agent(agent_cfg(&e, "n1").await, &runtime);
+    give_compute(&e, "n1").await;
+    eventually(&e.api, "/v1/platform/nodes/n1", "node n1", |v| {
+        v["status"]["phase"] == "active"
+    })
+    .await;
+    let scope = torngat_api::Scope::Project {
+        org: torngat_api::Name::new("acme").unwrap(),
+        project: torngat_api::Name::new("web").unwrap(),
+    };
+    let ikey = torngat_controller::keys::instance(&scope, &torngat_api::Name::new("vm-1").unwrap())
+        .unwrap();
+    let mut watch = e.store.watch_any(vec![
+        torngat_store::Prefix::from(&ikey),
+        torngat_store::Prefix::new("ops", ["operations"]).unwrap(),
+    ]);
+    let (s, op) = call(
+        &e.api,
+        "POST",
+        &format!("{BASE}?instance_id=vm-1"),
+        Some(json!({"spec": {"vcpus": 1, "memory_mib": 256}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{op}");
+    let id = uuid::Uuid::parse_str(op["id"].as_str().unwrap()).unwrap();
+    let okey = torngat_controller::keys::operation(id).unwrap();
+    eventually(
+        &e.api,
+        &format!("{BASE}/vm-1"),
+        "vm-1 running, its link cleared",
+        |v| v["status"]["phase"] == "running" && v["status"].get("pending_operation").is_none(),
+    )
+    .await;
+    eventually(&e.api, &format!("/v1/operations/{id}"), "op done", |v| {
+        v["done"] == true
+    })
+    .await;
+    // Every entry so far, and any that came after (none should).
+    let mut entries = std::collections::BTreeSet::new();
+    while let Ok(group) = tokio::time::timeout(Duration::from_secs(1), watch.next_group()).await {
+        for ev in group.unwrap() {
+            if ev.key == ikey || ev.key == okey {
+                entries.insert(ev.revision);
+            }
+        }
+    }
+    assert_eq!(entries.len(), 4, "the log entries of vm-1: {entries:?}");
+    e.store.shutdown().await.unwrap();
+}

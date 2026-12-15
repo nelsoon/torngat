@@ -1,0 +1,2195 @@
+//! Which of the controller's three programs makes each store call, and which keys each touches
+//! (#144 step 2, S2-1; docs/ARCHITECTURE.md, "The controller's three programs").
+//!
+//! Today one program, `torngatd controller`, holds the store and makes every store call. Step 2
+//! splits it: the store and the keys stay in the controller program; the API, the control and
+//! join endpoints and the node index go to the serving program (`torngatd serve`); the leader's
+//! passes over resources go to the scheduling program (`torngatd schedule`). The two new programs
+//! will reach the store only through the controller program, each under a list of the key
+//! prefixes it may read and write, and the keys only through named operations.
+//!
+//! This file is the map for that split, kept true by the code itself:
+//! - every function outside `crates/store` that calls the store, or names a store key, has a side
+//!   ([`SIDES`], [`FUNCTIONS`]); one in a new file that no path of [`SIDES`] covers, or a new
+//!   one in a file without a path there, fails `every_store_call_site_has_a_side` (a path is a
+//!   prefix: a new file under a directory's path, or a new function in a file with a path, takes
+//!   that side without failing);
+//! - the key prefixes the serving and the scheduling sides read and write are pinned
+//!   ([`SERVING_READS`] and the three others); a change fails
+//!   `the_key_prefixes_of_each_side_are_pinned`, and so does a store call of either side that
+//!   touches keys and names none, unless [`KEYLESS`] says where its keys come from.
+//!
+//! A review aid, not a boundary: the lists pin what the code does today, its differences from
+//! the seam's planned lists included, so a passing run enforces nothing of the seam.
+//!
+//! It is a scan of text, not of types. What it reads: the production code of every crate under
+//! `crates/` but the store (the module tree from each crate's roots, `src/lib.rs`, `src/main.rs`
+//! and `src/bin/`, without any item under a `#[cfg(..)]` that names `test`, or under an
+//! attribute whose path ends in `test`, `#[tokio::test(..)]` included). A **store call** is a call
+//! of a method of `torngat_store::Store` on a name bound to a store in that file (`store`, a
+//! parameter, field or `let` whose type holds `Store` anywhere, `&'a Store` and
+//! `Option<Arc<Mutex<Store>>>` alike, a `let` that clones one), or `torngat_store::applied_rows`,
+//! `torngat_store::lock`, `Store::open`. A **key name** is a string literal of a keyspace that
+//! opens a call or a tuple, followed by its segments (`Key::new("platform", ["nodes", ..])`,
+//! `("platform", ["bootchecks", ..])`,
+//! `keyspace: "platform", segment: "nodes"`), or a constant or a key-making function (one that
+//! returns a `Key`, a `Prefix` or a path of `&str`) that holds one. A function that makes a key
+//! and touches no store is not a site; the site is the function that uses the key. A function's
+//! keys are those it names, and those of the key-making functions it calls; it **writes** if it
+//! calls a method of the store that takes a precondition or a transaction (a conditional write),
+//! or calls a function that writes. The store's methods are read from its source.
+//!
+//! A method or an associated function (`x.f()`, `Type::f()`) is followed by its name only, to
+//! the functions of that name in the crate's `impl` and `trait` blocks: to the key-making ones,
+//! or to all of them for a method of a constant that names a key (`NETWORKS.create(..)`).
+//!
+//! What it misses, said plainly: a write done behind any other method counts only where the store
+//! is called; a key made by a method of another crate is not seen; two methods of one name in a
+//! crate both count; a free function reached through a re-export
+//! (`torngat_controller::finish_deletes_once`, re-exported from `deletes`) or a glob import is not
+//! followed; functions of one name in one file are one site (their sides, their keys and the
+//! keyless check merged); a store under a type alias or behind an accessor (`ctl.store()`) is not
+//! a binding; a key put into a value (a transaction) by a function that does not write
+//! counts as read only (`platform/bootchecks`, deleted with a node by the API); a store reached
+//! under another name than those above; a key passed as a value from a function of one side to a
+//! function of another counts for the side that names it. Keys are told apart by keyspace, and by
+//! their first segment in `platform` and `keys` (their second in `platform/settings` and
+//! `platform/raft`); a prefix read whole shows as `platform/raft/`. A function that writes counts
+//! every key it names as written, also those it only reads or puts in a condition.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+/// The program that makes a call once the controller is split (docs/ARCHITECTURE.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    /// `torngatd controller`: its own work (Raft, membership, the keys' housekeeping, the
+    /// offline commands' controller half).
+    Controller,
+    /// `torngatd controller`, as one of its named operations, asked by the serving program
+    /// (one of [`OPERATIONS`]).
+    Op(&'static str),
+    /// `torngatd serve`.
+    Serving,
+    /// `torngatd schedule`.
+    Scheduling,
+}
+
+use Side::{Controller, Op, Scheduling, Serving};
+
+/// The named operations of the controller program, by the spec of step 2 (5.3, part 3). A side
+/// [`Op`] names one of these.
+const OPERATIONS: &[&str] = &[
+    "AdminKeys.Replace",
+    "Backup.Make",
+    "Join.*",
+    "Level.Hold",
+    "Member.FirstCertificates",
+    "Members.*",
+    "Node.ProveBoot",
+    "Node.RenewCertificate",
+    "Server.Certificate",
+    "Volume.Key",
+];
+
+/// The side of every function of the files under each path; the longest path that matches wins.
+/// A file under no path lists each of its functions in [`FUNCTIONS`].
+const SIDES: &[(&str, &[Side])] = &[
+    ("crates/apiserver/src/", &[Serving]),
+    // The peer transport is the controller program's, by its directory: a new file or function
+    // there takes that side without failing; only a key it adds to the serving or the
+    // scheduling side is seen.
+    ("crates/peer/src/", &[Controller]),
+    // The daemon by file (start-up, the controllers' meeting, the offline commands' controller
+    // half, recovery, the backup), so that a new file there, `serve` and `schedule` (S2-6, S2-8)
+    // among them, fails until it is given a side.
+    ("crates/torngatd/src/backup.rs", &[Controller]),
+    ("crates/torngatd/src/main.rs", &[Controller]),
+    ("crates/torngatd/src/meeting.rs", &[Controller]),
+    ("crates/torngatd/src/member.rs", &[Controller]),
+    (
+        "crates/torngatd/src/offline/controller_half.rs",
+        &[Controller],
+    ),
+    ("crates/torngatd/src/program.rs", &[Controller]),
+    ("crates/torngatd/src/promotion.rs", &[Controller]),
+    ("crates/torngatd/src/recover.rs", &[Controller]),
+    ("crates/torngatd/src/reset.rs", &[Controller]),
+    ("crates/torngatd/src/standby_api.rs", &[Serving]),
+    ("crates/controller/src/boot.rs", &[Controller]),
+    ("crates/controller/src/controller_keys.rs", &[Controller]),
+    ("crates/controller/src/deletes.rs", &[Scheduling]),
+    ("crates/controller/src/disks.rs", &[Scheduling]),
+    ("crates/controller/src/images.rs", &[Scheduling]),
+    ("crates/controller/src/interfaces.rs", &[Scheduling]),
+    ("crates/controller/src/join.rs", &[Op("Join.*")]),
+    ("crates/controller/src/level.rs", &[Controller]),
+    ("crates/controller/src/member_certs.rs", &[Controller]),
+    ("crates/controller/src/membership.rs", &[Controller]),
+    ("crates/controller/src/node_index", &[Serving]),
+    ("crates/controller/src/node_refs.rs", &[Scheduling]),
+    ("crates/controller/src/ops.rs", &[Scheduling]),
+    ("crates/controller/src/reachability.rs", &[Scheduling]),
+    ("crates/controller/src/removals.rs", &[Scheduling]),
+    ("crates/controller/src/scheduler.rs", &[Scheduling]),
+    ("crates/controller/src/service.rs", &[Serving]),
+    ("crates/controller/src/storage.rs", &[Scheduling]),
+    ("crates/controller/src/sync_", &[Serving]),
+    ("crates/controller/src/tpm_roots.rs", &[Controller]),
+    ("crates/controller/src/volume_keys.rs", &[Op("Volume.Key")]),
+];
+
+/// Functions whose side is not their path's: (file, function, sides). Functions of one name in
+/// one file are one entry.
+const FUNCTIONS: &[(&str, &str, &[Side])] = &[
+    // The API: the writes the spec makes operations of the controller program.
+    (
+        "crates/apiserver/src/admin_keys.rs",
+        "replace",
+        &[Op("AdminKeys.Replace")],
+    ),
+    (
+        "crates/apiserver/src/members.rs",
+        "follow_roles",
+        &[Op("Members.*")],
+    ),
+    (
+        "crates/apiserver/src/members.rs",
+        "renew",
+        &[Op("Members.*")],
+    ),
+    // The controller's round: the passes that stay with the keys and the resource passes.
+    (
+        "crates/controller/src/lib.rs",
+        "round",
+        &[Controller, Scheduling],
+    ),
+    (
+        "crates/controller/src/lib.rs",
+        "scheduler_tick",
+        &[Controller, Scheduling],
+    ),
+    // Node identities: read by every control call, written by the join, the renewal and the
+    // controller's housekeeping.
+    (
+        "crates/controller/src/identity.rs",
+        "check_enrolled",
+        &[Serving],
+    ),
+    ("crates/controller/src/identity.rs", "enroll", &[Controller]),
+    (
+        "crates/controller/src/identity.rs",
+        "expire_renewal_token",
+        &[Controller],
+    ),
+    (
+        "crates/controller/src/identity.rs",
+        "expire_renewal_tokens_once",
+        &[Controller],
+    ),
+    (
+        "crates/controller/src/identity.rs",
+        "identity_record",
+        &[Serving, Op("Join.*")],
+    ),
+    (
+        "crates/controller/src/identity.rs",
+        "redeem",
+        &[Op("Join.*")],
+    ),
+    (
+        "crates/controller/src/identity.rs",
+        "reissue_if",
+        &[Op("Join.*"), Op("Node.RenewCertificate")],
+    ),
+    (
+        "crates/controller/src/identity.rs",
+        "warn_expiring_once",
+        &[Controller],
+    ),
+    // Images: the report handler is the serving program's; the volume key reads what imports.
+    (
+        "crates/controller/src/images.rs",
+        "filling_on",
+        &[Op("Volume.Key")],
+    ),
+    (
+        "crates/controller/src/images.rs",
+        "importing_on",
+        &[Op("Volume.Key")],
+    ),
+    (
+        "crates/controller/src/images.rs",
+        "report_image",
+        &[Serving],
+    ),
+    ("crates/controller/src/images.rs", "settings", &[Serving]),
+    // Member certificates: the first ones and the server certificates are operations; a peer's
+    // renewal comes in on the peer port.
+    (
+        "crates/controller/src/member_certs.rs",
+        "enrolled",
+        &[Controller, Op("Server.Certificate")],
+    ),
+    (
+        "crates/controller/src/member_certs.rs",
+        "issue",
+        &[Op("Member.FirstCertificates")],
+    ),
+    (
+        "crates/controller/src/member_certs.rs",
+        "issue_api",
+        &[Op("Server.Certificate")],
+    ),
+    // The removal of members stays with the controller program; that of compute is a pass.
+    (
+        "crates/controller/src/removals.rs",
+        "members_once",
+        &[Controller],
+    ),
+    // `create_first_node`: `init` and `restore`, offline.
+    (
+        "crates/controller/src/service.rs",
+        "create_first_node",
+        &[Controller],
+    ),
+    // Storage: the report handlers are the serving program's; two helpers serve both.
+    (
+        "crates/controller/src/storage.rs",
+        "get",
+        &[Serving, Scheduling],
+    ),
+    (
+        "crates/controller/src/storage.rs",
+        "modify",
+        &[Serving, Scheduling],
+    ),
+    (
+        "crates/controller/src/storage.rs",
+        "node_volume",
+        &[Serving],
+    ),
+    (
+        "crates/controller/src/storage.rs",
+        "remove_volume",
+        &[Serving],
+    ),
+    (
+        "crates/controller/src/storage.rs",
+        "report_pool",
+        &[Serving],
+    ),
+    (
+        "crates/controller/src/storage.rs",
+        "report_volume",
+        &[Serving],
+    ),
+    // Volume keys: the release is an operation; the platform key's load and the destruction of
+    // keys whose volume is gone are the controller program's. Two are called from elsewhere and
+    // touch `keys/volumes` (the spec's lists give neither client `keys/`): the last step of a
+    // volume's deletion, in the report handler, destroys its key; the placement of a volume reads
+    // whether its key was destroyed.
+    (
+        "crates/controller/src/volume_keys.rs",
+        "destroy",
+        &[Serving],
+    ),
+    (
+        "crates/controller/src/volume_keys.rs",
+        "destroy_if_gone",
+        &[Controller],
+    ),
+    (
+        "crates/controller/src/volume_keys.rs",
+        "destroy_volume_keys_once",
+        &[Controller],
+    ),
+    (
+        "crates/controller/src/volume_keys.rs",
+        "is_destroyed",
+        &[Scheduling],
+    ),
+    (
+        "crates/controller/src/volume_keys.rs",
+        "load_platform_key",
+        &[Controller],
+    ),
+    // The members crate is a library: each function has its callers' sides.
+    (
+        "crates/members/src/admit.rs",
+        "admissible",
+        &[Serving, Controller],
+    ),
+    (
+        "crates/members/src/admit.rs",
+        "controller_checks",
+        &[Serving, Controller],
+    ),
+    ("crates/members/src/admit.rs", "get", &[Serving, Controller]),
+    (
+        "crates/members/src/cleared.rs",
+        "clear_report_time",
+        &[Op("Members.*")],
+    ),
+    (
+        "crates/members/src/cleared.rs",
+        "end_wait_as",
+        &[Op("Members.*")],
+    ),
+    (
+        "crates/members/src/cleared.rs",
+        "mark",
+        &[Controller, Op("Members.*")],
+    ),
+    (
+        "crates/members/src/cleared.rs",
+        "report_time",
+        &[Op("Members.*")],
+    ),
+    (
+        "crates/members/src/level.rs",
+        "read",
+        &[Serving, Controller],
+    ),
+    (
+        "crates/members/src/level.rs",
+        "set_hold",
+        &[Op("Level.Hold")],
+    ),
+    (
+        "crates/members/src/lib.rs",
+        "cleared",
+        &[Serving, Controller],
+    ),
+    (
+        "crates/members/src/lib.rs",
+        "counter",
+        &[Serving, Controller],
+    ),
+    (
+        "crates/members/src/lib.rs",
+        "create",
+        &[Controller, Op("Members.*")],
+    ),
+    (
+        "crates/members/src/lib.rs",
+        "current",
+        &[Serving, Controller],
+    ),
+    ("crates/members/src/lib.rs", "first", &[Serving, Controller]),
+    (
+        "crates/members/src/lib.rs",
+        "from_rows",
+        &[Serving, Controller],
+    ),
+    (
+        "crates/members/src/lib.rs",
+        "make_controller",
+        &[Op("Members.*")],
+    ),
+    (
+        "crates/members/src/lib.rs",
+        "pinned",
+        &[Serving, Controller],
+    ),
+    (
+        "crates/members/src/lib.rs",
+        "raise",
+        &[Controller, Op("Members.*")],
+    ),
+    ("crates/members/src/lib.rs", "read", &[Serving, Controller]),
+    (
+        "crates/members/src/lib.rs",
+        "readable",
+        &[Serving, Controller],
+    ),
+    (
+        "crates/members/src/lib.rs",
+        "set_address",
+        &[Op("Members.*")],
+    ),
+    (
+        "crates/members/src/removal.rs",
+        "change",
+        &[Serving, Scheduling],
+    ),
+    // The members crate, the rest: who leads is read by the controller and by the API (its
+    // console, its standby's follower); the first member, the level's first write and raise,
+    // the peer key pins, the recovery record and a restore are the controller program's (`init`,
+    // `restore`, `recover`, its passes); a member's state is changed by its passes and by the
+    // API's member writes (an operation).
+    (
+        "crates/members/src/leader.rs",
+        "follow_leader",
+        &[Controller, Serving],
+    ),
+    (
+        "crates/members/src/leader.rs",
+        "lead_of",
+        &[Controller, Serving],
+    ),
+    (
+        "crates/members/src/leader.rs",
+        "leading",
+        &[Controller, Serving],
+    ),
+    ("crates/members/src/level.rs", "raise", &[Controller]),
+    ("crates/members/src/level.rs", "write_first", &[Controller]),
+    (
+        "crates/members/src/lib.rs",
+        "change_state",
+        &[Controller, Op("Members.*")],
+    ),
+    ("crates/members/src/lib.rs", "init_first", &[Controller]),
+    ("crates/members/src/lib.rs", "mark_keys_sent", &[Controller]),
+    ("crates/members/src/lib.rs", "restore", &[Controller]),
+    ("crates/members/src/lib.rs", "set_first", &[Controller]),
+    ("crates/members/src/peerkeys.rs", "pin", &[Controller]),
+    (
+        "crates/members/src/recovery.rs",
+        "read_recovery",
+        &[Controller],
+    ),
+    ("crates/members/src/recovery.rs", "recover", &[Controller]),
+    (
+        "crates/members/src/recovery.rs",
+        "update_recovery",
+        &[Controller],
+    ),
+    (
+        "crates/members/src/recovery.rs",
+        "write_recovery",
+        &[Controller],
+    ),
+    // The backup is an operation; the restore is an offline command's controller half.
+    (
+        "crates/torngatd/src/backup.rs",
+        "make",
+        &[Op("Backup.Make")],
+    ),
+];
+
+// The lists below are what the code does today, not what the seam will allow: where they differ
+// from the lists of the spec of step 2 (5.3), docs/ARCHITECTURE.md says how, and the PR that
+// moves the calls decides. In short: the serving program reads `platform/raft/` whole (the
+// member roster's read, peer key pins and the recovery record included); it reads and writes
+// `keys/volumes` (a volume's deletion destroys its key) and writes `platform/nodeidentities`
+// (a renewal token; a node's deletion). The scheduling program reads `keys/volumes` (whether a
+// volume's key was destroyed) and writes `platform/providernetworks` (address allocations).
+// `platform/volumetypes` in SCHEDULING_WRITES is the scan's over-count (read only, in functions
+// that write); `platform/bootchecks`, deleted with a node, is missing from SERVING_WRITES (the
+// key goes into the transaction through a function that does not write).
+
+/// Functions of the serving or the scheduling side that call a method of the store that touches
+/// keys and name no key: the key comes from a parameter or a value, or the call reads every key,
+/// so the lists below cannot show what it touches. Each says where its keys come from: (file,
+/// function, why).
+const KEYLESS: &[(&str, &str, &str)] = &[
+    (
+        "crates/apiserver/src/crud.rs",
+        "any_keyed",
+        "the prefix of its caller: a `Kind`'s (`any`), the nodes' (`delete_node`)",
+    ),
+    (
+        "crates/apiserver/src/crud.rs",
+        "create",
+        "the key of the `Kind` it is a method of, named by the constant it is called on",
+    ),
+    (
+        "crates/apiserver/src/crud.rs",
+        "delete",
+        "the key of the `Kind` it is a method of, named by the constant it is called on",
+    ),
+    (
+        "crates/apiserver/src/crud.rs",
+        "delete_later",
+        "the key of the `Kind` it is a method of, named by the constant it is called on",
+    ),
+    (
+        "crates/apiserver/src/crud.rs",
+        "find",
+        "the key of the `Kind` it is a method of, named by the constant it is called on",
+    ),
+    (
+        "crates/apiserver/src/crud.rs",
+        "update",
+        "the key of the `Kind` it is a method of, named by the constant it is called on (`IMAGES`, `NETWORKS`, `POOLS`)",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "delete_in_one_write",
+        "the node's and its identity's keys, from `delete_node`",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "list",
+        "the prefix of its caller: a `Kind`'s, the instances', the nodes'",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "remove_node",
+        "the node's and its identity's keys, from `delete_node`",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "replay",
+        "the request record's key, from the create it answers",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "role_write",
+        "the node record's key, from its callers (a node's update, a member's spec)",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "undecommission",
+        "the node's key, from `delete_node` and `remove_node`",
+    ),
+    (
+        "crates/apiserver/src/networks.rs",
+        "exists",
+        "the key of the `Kind` given, named by its caller's constant (`PROVIDER_NETWORKS`)",
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "claim",
+        "the volume request's key, from `create_volume`",
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "request_record",
+        "the volume request's key, from `claim`",
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "require",
+        "a volume type's or a pool's key (`TYPES`, `POOLS`), from its callers",
+    ),
+    (
+        "crates/controller/src/deletes.rs",
+        "finish_one",
+        "an instance's key, from the pass's listing",
+    ),
+    (
+        "crates/controller/src/node_index.rs",
+        "run",
+        "the prefixes of the index's `Layout`, named in `Layout::new`",
+    ),
+    (
+        "crates/controller/src/removals.rs",
+        "take_off",
+        "an instance's key, held from the pass's listing",
+    ),
+    (
+        "crates/controller/src/scheduler.rs",
+        "list_all",
+        "the prefix of its caller, a pass",
+    ),
+    (
+        "crates/controller/src/service.rs",
+        "assigned_instance",
+        "an instance's key, from the report handler",
+    ),
+    (
+        "crates/controller/src/storage.rs",
+        "get",
+        "the key of its caller: the storage pass, the report handlers",
+    ),
+    (
+        "crates/controller/src/storage.rs",
+        "modify",
+        "the key of its caller: the storage pass, the report handlers",
+    ),
+    (
+        "crates/members/src/admit.rs",
+        "get",
+        "the keys `admissible` and `controller_checks` name",
+    ),
+];
+
+/// What the serving program reads today (keys named in its functions).
+const SERVING_READS: &[&str] = &[
+    "compute",
+    "images",
+    "keys/volumes",
+    "network",
+    "ops",
+    "platform/bootchecks",
+    "platform/hostnetworks",
+    "platform/jointokens",
+    "platform/nodeidentities",
+    "platform/noderegistrations",
+    "platform/nodes",
+    "platform/providernetworks",
+    "platform/raft/",
+    "platform/raft/cleared",
+    "platform/raft/first",
+    "platform/raft/members",
+    "platform/raft/nextid",
+    "platform/raft/peerkeys",
+    "platform/roleremovals",
+    "platform/settings/adminkeys",
+    "platform/settings/boot",
+    "platform/settings/images",
+    "platform/settings/level",
+    "platform/settings/newnodes",
+    "platform/settings/nodestreams",
+    "platform/settings/tpm",
+    "platform/storagepools",
+    "platform/synchistory",
+    "platform/volumetypes",
+    "storage",
+];
+/// What the serving program writes today (keys named in its functions that write).
+const SERVING_WRITES: &[&str] = &[
+    "compute",
+    "images",
+    "keys/volumes",
+    "network",
+    "ops",
+    "platform/hostnetworks",
+    "platform/jointokens",
+    "platform/nodeidentities",
+    "platform/noderegistrations",
+    "platform/nodes",
+    "platform/providernetworks",
+    "platform/roleremovals",
+    "platform/settings/boot",
+    "platform/settings/images",
+    "platform/settings/newnodes",
+    "platform/settings/nodestreams",
+    "platform/settings/tpm",
+    "platform/storagepools",
+    "platform/synchistory",
+    "platform/volumetypes",
+    "storage",
+];
+/// What the scheduling program reads today.
+const SCHEDULING_READS: &[&str] = &[
+    "compute",
+    "images",
+    "keys/volumes",
+    "network",
+    "ops",
+    "platform/nodes",
+    "platform/providernetworks",
+    "platform/roleremovals",
+    "platform/storagepools",
+    "platform/volumetypes",
+    "storage",
+];
+/// What the scheduling program writes today.
+const SCHEDULING_WRITES: &[&str] = &[
+    "compute",
+    "images",
+    "network",
+    "ops",
+    "platform/nodes",
+    "platform/providernetworks",
+    "platform/roleremovals",
+    "platform/storagepools",
+    "platform/volumetypes",
+    "storage",
+];
+
+const KEYSPACES: &[&str] = &[
+    "compute", "images", "keys", "network", "ops", "platform", "storage",
+];
+
+/// What a store call does: whether it writes (takes a `Precondition` or a `Transaction`: a
+/// conditional write) and whether it touches keys (its signature names a `Key`, a `Prefix` or a
+/// `Transaction`: a read, a write, a watch, a dump).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Method {
+    writes: bool,
+    keyed: bool,
+}
+
+/// The methods of `torngat_store::Store`, read from its source (the `pub` functions of `impl
+/// Store` outside test code). Read rather than listed, so that a method added to the store is
+/// seen at once (and so that this file names none of the methods other tests keep to listed
+/// files).
+fn store_methods(src: &str) -> BTreeMap<String, Method> {
+    let (t, _) = strip_tests(&lex(src));
+    let at = (0..t.len())
+        .find(|&i| {
+            is_ident(t.get(i), "impl")
+                && is_ident(t.get(i + 1), "Store")
+                && is_punct(t.get(i + 2), '{')
+        })
+        .expect("impl Store");
+    let end = close(&t, at + 2);
+    let mut out = BTreeMap::new();
+    let mut i = at + 3;
+    while i < end {
+        if is_punct(t.get(i), '{') {
+            // A function's body: nothing in it is a method of the store.
+            i = close(&t, i) + 1;
+            continue;
+        }
+        let k = if is_ident(t.get(i + 1), "async") {
+            i + 2
+        } else {
+            i + 1
+        };
+        if let (true, true, Some(Tok::Ident(name))) = (
+            is_ident(t.get(i), "pub"),
+            is_ident(t.get(k), "fn"),
+            t.get(k + 1),
+        ) {
+            // The signature: parameters and return type, up to the body.
+            let body = (k..end).find(|&j| is_punct(t.get(j), '{')).unwrap_or(end);
+            let names = |w: &str| t[k..body].iter().any(|x| is_ident(Some(x), w));
+            out.insert(
+                name.clone(),
+                Method {
+                    writes: names("Precondition") || names("Transaction"),
+                    keyed: names("Key") || names("Prefix") || names("Transaction"),
+                },
+            );
+            i = body;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The scan.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Ident(String),
+    Str(String),
+    Punct(char),
+    /// A number, a char literal, a lifetime.
+    Other,
+}
+
+fn is_ident(t: Option<&Tok>, s: &str) -> bool {
+    matches!(t, Some(Tok::Ident(x)) if x == s)
+}
+
+fn is_punct(t: Option<&Tok>, c: char) -> bool {
+    t == Some(&Tok::Punct(c))
+}
+
+/// The tokens of Rust source, comments dropped.
+fn lex(src: &str) -> Vec<Tok> {
+    let c: Vec<char> = src.chars().collect();
+    let word = |i: usize| c[i].is_alphanumeric() || c[i] == '_';
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        let next = c.get(i + 1).copied();
+        if ch.is_whitespace() {
+            i += 1;
+        } else if ch == '/' && next == Some('/') {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if ch == '/' && next == Some('*') {
+            let mut depth = 0;
+            while i < c.len() {
+                if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if ch.is_alphabetic() || ch == '_' {
+            let s = i;
+            while i < c.len() && word(i) {
+                i += 1;
+            }
+            let w: String = c[s..i].iter().collect();
+            if (w == "r" || w == "br") && matches!(c.get(i), Some('"' | '#')) {
+                let mut hashes = 0;
+                let mut j = i;
+                while c.get(j) == Some(&'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if c.get(j) == Some(&'"') {
+                    let start = j + 1;
+                    let mut end = start;
+                    while end < c.len()
+                        && !(c[end] == '"' && (1..=hashes).all(|k| c.get(end + k) == Some(&'#')))
+                    {
+                        end += 1;
+                    }
+                    out.push(Tok::Str(c[start..end.min(c.len())].iter().collect()));
+                    i = end + 1 + hashes;
+                    continue;
+                }
+            }
+            if w == "b" && matches!(c.get(i), Some('"' | '\'')) {
+                // A byte string or byte: the literal follows.
+                continue;
+            }
+            out.push(Tok::Ident(w));
+        } else if ch.is_ascii_digit() {
+            while i < c.len() && word(i) {
+                i += 1;
+            }
+            out.push(Tok::Other);
+        } else if ch == '"' {
+            i += 1;
+            let start = i;
+            while i < c.len() && c[i] != '"' {
+                if c[i] == '\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            out.push(Tok::Str(c[start..i.min(c.len())].iter().collect()));
+            i += 1;
+        } else if ch == '\'' {
+            if next == Some('\\') {
+                i += 2;
+                while i < c.len() && c[i] != '\'' {
+                    i += 1;
+                }
+                i += 1;
+            } else if c.get(i + 2) == Some(&'\'') {
+                i += 3;
+            } else {
+                // A lifetime or a label.
+                i += 1;
+                while i < c.len() && word(i) {
+                    i += 1;
+                }
+            }
+            out.push(Tok::Other);
+        } else {
+            out.push(Tok::Punct(ch));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The index of the token that closes the bracket opened at `open`.
+fn close(t: &[Tok], open: usize) -> usize {
+    let mut depth = 0i32;
+    for (k, tok) in t.iter().enumerate().skip(open) {
+        match tok {
+            Tok::Punct('(' | '[' | '{') => depth += 1,
+            Tok::Punct(')' | ']' | '}') => {
+                depth -= 1;
+                if depth == 0 {
+                    return k;
+                }
+            }
+            _ => {}
+        }
+    }
+    t.len()
+}
+
+/// The index after the item that starts at `i`: after its `;` (or its `,`: a field, an arm, an
+/// argument), after the `}` of its body, or at the `}` that closes the block around it.
+fn item_end(t: &[Tok], i: usize) -> usize {
+    // A declaration (`fn f<A, B>`) does not end at a comma; a field, an arm, an argument does.
+    let mut s = i;
+    if is_ident(t.get(s), "pub") {
+        s += 1;
+        if is_punct(t.get(s), '(') {
+            s = close(t, s) + 1;
+        }
+    }
+    let declaration = matches!(t.get(s), Some(Tok::Ident(w)) if [
+        "async", "const", "enum", "extern", "fn", "impl", "macro_rules", "mod", "static",
+        "struct", "trait", "type", "unsafe", "use",
+    ]
+    .contains(&w.as_str()));
+    // A comma inside a type's `<..>` (`f: Map<A, B>,`) ends nothing.
+    let mut angle = 0i32;
+    let mut k = i;
+    while k < t.len() {
+        match &t[k] {
+            Tok::Punct('<') => {
+                angle += 1;
+                k += 1;
+            }
+            Tok::Punct('>')
+                if !is_punct(t.get(k.wrapping_sub(1)), '-')
+                    && !is_punct(t.get(k.wrapping_sub(1)), '=') =>
+            {
+                angle = (angle - 1).max(0);
+                k += 1;
+            }
+            Tok::Punct(';') => return k + 1,
+            Tok::Punct(',') if !declaration && angle == 0 => return k + 1,
+            Tok::Punct('}') => return k,
+            Tok::Punct('{') => return close(t, k) + 1,
+            Tok::Punct('(' | '[') => k = close(t, k) + 1,
+            _ => k += 1,
+        }
+    }
+    t.len()
+}
+
+/// Whether the tokens inside `#[..]` make the item test code.
+fn is_test_attr(a: &[Tok]) -> bool {
+    let negated = a.windows(3).any(|w| {
+        is_ident(w.first(), "not") && is_punct(w.get(1), '(') && is_ident(w.get(2), "test")
+    });
+    let names_test = a.iter().any(|x| match x {
+        Tok::Ident(s) => s == "test",
+        Tok::Str(s) => s == "test-util",
+        _ => false,
+    });
+    let cfg = is_ident(a.first(), "cfg");
+    // `#[test]`, `#[tokio::test]`, `#[tokio::test(flavor = "multi_thread")]`: the attribute's
+    // path, before its arguments, ends in `test`.
+    let path = &a[..a
+        .iter()
+        .position(|x| is_punct(Some(x), '(') || is_punct(Some(x), '='))
+        .unwrap_or(a.len())];
+    let test_fn = path.last() == Some(&Tok::Ident("test".into()))
+        && (path.len() == 1 || is_punct(path.get(path.len().wrapping_sub(2)), ':'));
+    test_fn || (cfg && names_test && !negated)
+}
+
+/// `t` without its test items; the names of the modules declared (`mod x;`) outside them.
+fn strip_tests(t: &[Tok]) -> (Vec<Tok>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < t.len() {
+        if is_punct(t.get(i), '#') && is_punct(t.get(i + 1), '[') {
+            let start = i;
+            let mut test = false;
+            while is_punct(t.get(i), '#') && is_punct(t.get(i + 1), '[') {
+                let end = close(t, i + 1);
+                test |= is_test_attr(&t[(i + 2).min(end)..end]);
+                i = end + 1;
+            }
+            if test {
+                i = item_end(t, i);
+            } else {
+                out.extend_from_slice(&t[start..i]);
+            }
+            continue;
+        }
+        out.push(t[i].clone());
+        i += 1;
+    }
+    let mut mods = Vec::new();
+    for k in 0..out.len() {
+        if let (true, Some(Tok::Ident(m)), true) = (
+            is_ident(out.get(k), "mod"),
+            out.get(k + 1),
+            is_punct(out.get(k + 2), ';'),
+        ) {
+            mods.push(m.clone());
+        }
+    }
+    (out, mods)
+}
+
+struct Func {
+    name: String,
+    /// The tokens of its body, `{` and `}` included.
+    body: (usize, usize),
+    /// Returns a key, a prefix or a path of `&str`.
+    maker: bool,
+    /// In an `impl` or a `trait` block: what `x.f()` and `Type::f()` may call.
+    method: bool,
+}
+
+fn functions(t: &[Tok]) -> Vec<Func> {
+    // The `impl` and `trait` blocks: an item that opens one (not `-> impl Trait`), to its `{`.
+    let blocks: Vec<(usize, usize)> = (0..t.len())
+        .filter(|&i| {
+            (is_ident(t.get(i), "impl") || is_ident(t.get(i), "trait"))
+                && (i == 0
+                    || matches!(t.get(i - 1), Some(Tok::Punct('}' | ';' | ']' | '{')))
+                    || is_ident(t.get(i - 1), "unsafe")
+                    || is_ident(t.get(i - 1), "pub"))
+        })
+        .filter_map(|i| {
+            let open =
+                (i..t.len()).find(|&k| is_punct(t.get(k), '{') || is_punct(t.get(k), ';'))?;
+            is_punct(t.get(open), '{').then(|| (open, close(t, open)))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for i in 0..t.len() {
+        let (true, Some(Tok::Ident(name))) = (is_ident(t.get(i), "fn"), t.get(i + 1)) else {
+            continue;
+        };
+        // The signature, up to the body's `{` (none: a declaration). Its return type runs from
+        // the `->` outside any bracket to the `where` or the body.
+        let mut k = i + 2;
+        let mut depth = 0i32;
+        let (mut arrow, mut clause) = (None, None);
+        let open = loop {
+            match t.get(k) {
+                None => break None,
+                Some(Tok::Punct(';')) if depth <= 0 => break None,
+                Some(Tok::Punct('{')) if depth <= 0 => break Some(k),
+                Some(Tok::Punct('(' | '[' | '<')) => depth += 1,
+                Some(Tok::Punct(')' | ']')) => depth -= 1,
+                Some(Tok::Punct('>')) if is_punct(t.get(k - 1), '-') => {
+                    if depth == 0 && clause.is_none() {
+                        arrow = Some(k + 1);
+                    }
+                }
+                Some(Tok::Punct('>')) => depth -= 1,
+                Some(Tok::Ident(w)) if w == "where" && depth == 0 => clause = Some(k),
+                _ => {}
+            }
+            k += 1;
+        };
+        let Some(open) = open else { continue };
+        let ret = arrow.map_or(&[][..], |a| &t[a..clause.unwrap_or(open)]);
+        let names = |s: &str| ret.iter().any(|x| is_ident(Some(x), s));
+        let maker =
+            names("Key") || names("Prefix") || (names("str") && ret.contains(&Tok::Punct('[')));
+        out.push(Func {
+            name: name.clone(),
+            body: (open, close(t, open)),
+            maker,
+            method: blocks.iter().any(|&(a, b)| a < i && i < b),
+        });
+    }
+    out
+}
+
+/// The family of a key: its keyspace, and in `platform` and `keys` its first segment (and its
+/// second in `platform/settings` and `platform/raft`); a prefix of fewer segments ends in `/`.
+fn family(ks: &str, segs: &[&str]) -> String {
+    if ks != "platform" && ks != "keys" {
+        return ks.into();
+    }
+    match segs {
+        [] => format!("{ks}/"),
+        [s, rest @ ..] if ks == "platform" && (*s == "settings" || *s == "raft") => match rest {
+            [] => format!("{ks}/{s}/"),
+            [r, ..] => format!("{ks}/{s}/{r}"),
+        },
+        [s, ..] => format!("{ks}/{s}"),
+    }
+}
+
+/// The key families named by literals in `t`.
+fn literal_families(t: &[Tok]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for i in 0..t.len() {
+        let Some(Tok::Str(ks)) = t.get(i) else {
+            continue;
+        };
+        // The first of a call's arguments or of a tuple, or a kind's keyspace.
+        let opens = i > 0 && is_punct(t.get(i - 1), '(')
+            || i > 1 && is_punct(t.get(i - 1), ':') && is_ident(t.get(i - 2), "keyspace");
+        if !opens || !KEYSPACES.contains(&ks.as_str()) || !is_punct(t.get(i + 1), ',') {
+            continue;
+        }
+        let mut j = i + 2;
+        if is_punct(t.get(j), '&') {
+            j += 1;
+        }
+        let mut segs = Vec::new();
+        if is_punct(t.get(j), '[') {
+            j += 1;
+            while let Some(Tok::Str(s)) = t.get(j) {
+                segs.push(s.as_str());
+                if !is_punct(t.get(j + 1), ',') {
+                    break;
+                }
+                j += 2;
+            }
+        } else if is_ident(t.get(j), "segment")
+            && is_punct(t.get(j + 1), ':')
+            && let Some(Tok::Str(s)) = t.get(j + 2)
+        {
+            segs.push(s.as_str());
+        }
+        out.insert(family(ks, &segs));
+    }
+    out
+}
+
+/// A call in a function's body: its path, the name last.
+fn calls(t: &[Tok]) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for i in 0..t.len() {
+        let Some(Tok::Ident(name)) = t.get(i) else {
+            continue;
+        };
+        let called = is_punct(t.get(i + 1), '(')
+            || (is_punct(t.get(i + 1), ':')
+                && is_punct(t.get(i + 2), ':')
+                && is_punct(t.get(i + 3), '<'));
+        if !called || is_punct(t.get(i + 1), ':') && !turbofish_call(t, i + 3) {
+            continue;
+        }
+        let mut path = vec![name.clone()];
+        let mut k = i;
+        while k >= 3 && is_punct(t.get(k - 1), ':') && is_punct(t.get(k - 2), ':') {
+            let Some(Tok::Ident(seg)) = t.get(k - 3) else {
+                break;
+            };
+            path.insert(0, seg.clone());
+            k -= 3;
+        }
+        if k > 0 && (is_punct(t.get(k - 1), '.') || is_ident(t.get(k - 1), "fn")) {
+            continue;
+        }
+        out.push(path);
+    }
+    out
+}
+
+/// The methods and associated functions called in `t` (`x.f(..)`, `Type::f(..)`), each with
+/// whether it is called on a constant of `consts` (`NETWORKS.create(..)`).
+fn method_calls(t: &[Tok], consts: &BTreeMap<String, BTreeSet<String>>) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for j in 2..t.len() {
+        let (Some(Tok::Ident(m)), true) = (t.get(j), is_punct(t.get(j + 1), '(')) else {
+            continue;
+        };
+        if is_punct(t.get(j - 1), '.') {
+            let on_const = matches!(t.get(j - 2), Some(Tok::Ident(c)) if consts.contains_key(c));
+            out.push((m.clone(), on_const));
+        } else if j >= 3
+            && is_punct(t.get(j - 1), ':')
+            && is_punct(t.get(j - 2), ':')
+            && matches!(t.get(j - 3), Some(Tok::Ident(ty)) if ty.starts_with(char::is_uppercase))
+        {
+            out.push((m.clone(), false));
+        }
+    }
+    out
+}
+
+/// Whether the `<` at `open` closes and a `(` follows.
+fn turbofish_call(t: &[Tok], open: usize) -> bool {
+    let mut depth = 0;
+    for k in open..t.len() {
+        match &t[k] {
+            Tok::Punct('<') => depth += 1,
+            Tok::Punct('>') if !is_punct(t.get(k - 1), '-') => {
+                depth -= 1;
+                if depth == 0 {
+                    return is_punct(t.get(k + 1), '(');
+                }
+            }
+            Tok::Punct(';' | '{') => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The paths a file's `use` items bring in, by the name they are known under.
+fn imports(t: &[Tok]) -> BTreeMap<String, Vec<String>> {
+    fn walk(
+        t: &[Tok],
+        mut k: usize,
+        end: usize,
+        base: Vec<String>,
+        out: &mut BTreeMap<String, Vec<String>>,
+    ) {
+        let mut path = base.clone();
+        while k < end {
+            match &t[k] {
+                Tok::Ident(w) if w == "as" => {
+                    if let Some(Tok::Ident(alias)) = t.get(k + 1) {
+                        out.insert(alias.clone(), path.clone());
+                        path = base.clone();
+                    }
+                    k += 2;
+                    continue;
+                }
+                Tok::Ident(w) => path.push(w.clone()),
+                Tok::Punct('{') => {
+                    let c = close(t, k);
+                    walk(t, k + 1, c, path.clone(), out);
+                    path = base.clone();
+                    k = c + 1;
+                    continue;
+                }
+                Tok::Punct(',') => {
+                    record(&path, &base, out);
+                    path = base.clone();
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        record(&path, &base, out);
+    }
+    fn record(path: &[String], base: &[String], out: &mut BTreeMap<String, Vec<String>>) {
+        if path.len() <= base.len() {
+            return;
+        }
+        let mut p = path.to_vec();
+        if p.last().is_some_and(|l| l == "self") {
+            p.pop();
+        }
+        if let Some(last) = p.last() {
+            out.insert(last.clone(), p.clone());
+        }
+    }
+    let mut out = BTreeMap::new();
+    for i in 0..t.len() {
+        if is_ident(t.get(i), "use") {
+            // A `use` item holds no `;` but its last.
+            let end = (i..t.len())
+                .find(|&k| is_punct(t.get(k), ';'))
+                .unwrap_or(t.len());
+            walk(t, i + 1, end, Vec::new(), &mut out);
+        }
+    }
+    out
+}
+
+/// The names a file binds to a store.
+fn store_names(t: &[Tok]) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = ["store".to_string()].into();
+    for i in 0..t.len() {
+        let Some(Tok::Ident(name)) = t.get(i) else {
+            continue;
+        };
+        if !is_punct(t.get(i + 1), ':')
+            || is_punct(t.get(i + 2), ':')
+            || (i > 0 && is_punct(t.get(i - 1), ':'))
+        {
+            continue;
+        }
+        // The type, up to a `,` outside its brackets, or a bracket it did not open, `=`, `;` or
+        // `{`: a store anywhere in it (`&'a Store`, `Option<Arc<Mutex<Store>>>`,
+        // `Box<torngat_store::Store>`).
+        let mut depth = 0i32;
+        for x in &t[i + 2..] {
+            match x {
+                Tok::Punct('<' | '(' | '[') => depth += 1,
+                Tok::Punct('>' | ')' | ']') if depth > 0 => depth -= 1,
+                Tok::Punct(',') if depth > 0 => {}
+                Tok::Punct(',' | '>' | ')' | ']' | '=' | ';' | '{' | '}') => break,
+                Tok::Ident(w) if w == "Store" => {
+                    names.insert(name.clone());
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    // `let s = <a store>.clone();`
+    for i in 0..t.len() {
+        if !is_ident(t.get(i), "let") {
+            continue;
+        }
+        let mut k = i + 1;
+        if is_ident(t.get(k), "mut") {
+            k += 1;
+        }
+        let (Some(Tok::Ident(x)), true) = (t.get(k), is_punct(t.get(k + 1), '=')) else {
+            continue;
+        };
+        let end = item_end(t, k);
+        let rhs = &t[k + 2..end.min(t.len())];
+        let n = rhs.len();
+        if n >= 6
+            && is_ident(rhs.get(n - 4), "clone")
+            && is_punct(rhs.get(n - 5), '.')
+            && matches!(rhs.get(n - 6), Some(Tok::Ident(s)) if names.contains(s))
+        {
+            names.insert(x.clone());
+        }
+    }
+    names
+}
+
+/// The store calls in `t`, of the store's `methods`: their token index, method and what it does.
+fn store_calls(
+    t: &[Tok],
+    names: &BTreeSet<String>,
+    methods: &BTreeMap<String, Method>,
+) -> Vec<(usize, String, Method)> {
+    let mut out = Vec::new();
+    for i in 0..t.len() {
+        let Some(Tok::Ident(x)) = t.get(i) else {
+            continue;
+        };
+        if names.contains(x)
+            && is_punct(t.get(i + 1), '.')
+            && let Some(Tok::Ident(m)) = t.get(i + 2)
+            && (is_punct(t.get(i + 3), '(') || is_punct(t.get(i + 3), ':'))
+            && let Some(&does) = methods.get(m)
+            && !is_punct(t.get(i.wrapping_sub(1)), ':')
+        {
+            out.push((i, m.clone(), does));
+        }
+        if (x == "torngat_store" || x == "Store")
+            && is_punct(t.get(i + 1), ':')
+            && is_punct(t.get(i + 2), ':')
+            && is_punct(t.get(i + 4), '(')
+            && let Some(Tok::Ident(f)) = t.get(i + 3)
+            && (if x == "Store" {
+                f == "open"
+            } else {
+                f == "applied_rows" || f == "lock"
+            })
+        {
+            // `applied_rows` reads the rows of a prefix from a stopped store's files.
+            let does = Method {
+                writes: false,
+                keyed: f == "applied_rows",
+            };
+            out.push((i, f.clone(), does));
+        }
+    }
+    out
+}
+
+struct File {
+    /// From the repository's root.
+    path: String,
+    /// `torngat_<dir>`, or `torngatd`.
+    krate: String,
+    /// The name a path calls the module by: its stem, its directory's for `mod.rs`, `crate` for
+    /// a crate's root.
+    module: String,
+    toks: Vec<Tok>,
+    funcs: Vec<Func>,
+    imports: BTreeMap<String, Vec<String>>,
+}
+
+impl File {
+    fn new(path: String, krate: String, module: String, toks: Vec<Tok>) -> File {
+        let funcs = functions(&toks);
+        let imports = imports(&toks);
+        File {
+            path,
+            krate,
+            module,
+            toks,
+            funcs,
+            imports,
+        }
+    }
+}
+
+/// One function, as the scan sees it.
+#[derive(Default)]
+struct Seen {
+    methods: BTreeSet<String>,
+    families: BTreeSet<String>,
+    writes: bool,
+    /// Calls a method of the store that touches keys.
+    keyed: bool,
+    maker: bool,
+    callees: Vec<(usize, usize)>,
+}
+
+/// A site: a function that calls the store or names a key (not a key-making function alone).
+#[derive(Default)]
+struct Site {
+    methods: BTreeSet<String>,
+    families: BTreeSet<String>,
+    writes: bool,
+    /// Calls a method of the store that touches keys.
+    keyed: bool,
+}
+
+struct Scan {
+    /// (file, function) -> what it does.
+    sites: BTreeMap<(String, String), Site>,
+    files: usize,
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Every production file of every crate but the store, by its module tree.
+fn read_files(root: &Path) -> Vec<File> {
+    let mut out = Vec::new();
+    let mut crates: Vec<_> = std::fs::read_dir(root.join("crates"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    crates.sort();
+    for dir in crates {
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        if name == "store" {
+            continue;
+        }
+        let krate = if name == "torngatd" {
+            name.clone()
+        } else {
+            format!("torngat_{}", name.replace('-', "_"))
+        };
+        // The roots: the library and the main binary (one crate for paths), and each other
+        // binary (`src/bin/x.rs`, `src/bin/x/main.rs`), a crate of its own. (file, crate, root)
+        let mut todo: Vec<(PathBuf, String, bool)> = ["src/lib.rs", "src/main.rs"]
+            .iter()
+            .map(|r| (dir.join(r), krate.clone(), true))
+            .filter(|(p, _, _)| p.exists())
+            .collect();
+        if let Ok(bins) = std::fs::read_dir(dir.join("src/bin")) {
+            for e in bins {
+                let p = e.unwrap().path();
+                let file = if p.is_dir() {
+                    p.join("main.rs")
+                } else {
+                    p.clone()
+                };
+                let bin = p.file_stem().unwrap().to_string_lossy().into_owned();
+                if file.extension().is_some_and(|x| x == "rs") && file.exists() {
+                    todo.push((file, format!("{krate}/bin/{bin}"), true));
+                }
+            }
+        }
+        while let Some((p, krate, is_root)) = todo.pop() {
+            let src = std::fs::read_to_string(&p).unwrap();
+            let (toks, mods) = strip_tests(&lex(&src));
+            let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+            let here = p.parent().unwrap();
+            // Where its `mod x;` files are: beside it for a crate's root (`src/bin/x.rs` too) or a
+            // `mod.rs`, else in the directory of its name.
+            let base = if is_root || stem == "mod" {
+                here.to_path_buf()
+            } else {
+                here.join(&stem)
+            };
+            for m in mods {
+                let file = base.join(format!("{m}.rs"));
+                let modrs = base.join(&m).join("mod.rs");
+                let found = [file, modrs].into_iter().find(|f| f.exists());
+                let found =
+                    found.unwrap_or_else(|| panic!("{}: `mod {m};` has no file", p.display()));
+                todo.push((found, krate.clone(), false));
+            }
+            let module = if is_root {
+                "crate".to_string()
+            } else if stem == "mod" {
+                here.file_name().unwrap().to_string_lossy().into_owned()
+            } else {
+                stem
+            };
+            let path = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            out.push(File::new(path, krate, module, toks));
+        }
+    }
+    out
+}
+
+/// The functions a call of `path` from file `from` may be: by its module path and the file's
+/// `use` items. A call through a method or a type (`x.f()`, `T::f()`) is not followed.
+fn resolve(files: &[File], from: usize, path: &[String]) -> Vec<(usize, usize)> {
+    let f = &files[from];
+    let mut p: Vec<String> = path.to_vec();
+    if let Some(full) = f.imports.get(&p[0]) {
+        let mut q = full.clone();
+        q.extend(p.drain(1..));
+        p = q;
+    } else if p.len() == 1 {
+        // A bare call: this file's own function.
+        return f
+            .funcs
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.name == p[0])
+            .map(|(k, _)| (from, k))
+            .collect();
+    }
+    if p[0].starts_with(|c: char| c.is_uppercase()) || p.len() < 2 {
+        return Vec::new();
+    }
+    let (krate, rest): (&str, &[String]) = match p[0].as_str() {
+        "crate" | "super" => (&f.krate, &p[1..]),
+        "self" | "Self" => return Vec::new(),
+        c if c.starts_with("torngat_") || c == "torngatd" => (c, &p[1..]),
+        _ => (&f.krate, &p[..]),
+    };
+    let name = &p[p.len() - 1];
+    let module = if rest.len() >= 2 {
+        rest[rest.len() - 2].as_str()
+    } else {
+        "crate"
+    };
+    if module.starts_with(|c: char| c.is_uppercase()) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, g) in files.iter().enumerate() {
+        if g.krate != krate || g.module != module {
+            continue;
+        }
+        for (k, h) in g.funcs.iter().enumerate() {
+            if &h.name == name {
+                out.push((i, k));
+            }
+        }
+    }
+    out
+}
+
+fn scan() -> Scan {
+    let files = read_files(&root());
+    let methods =
+        store_methods(&std::fs::read_to_string(root().join("crates/store/src/lib.rs")).unwrap());
+    Scan {
+        sites: analyze(&files, &methods),
+        files: files.len(),
+    }
+}
+
+/// The sites of `files`, the store having `methods`.
+fn analyze(files: &[File], methods: &BTreeMap<String, Method>) -> BTreeMap<(String, String), Site> {
+    // Constants that name a key.
+    let mut consts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for f in files {
+        let t = &f.toks;
+        for i in 0..t.len() {
+            if let (true, Some(Tok::Ident(n))) = (is_ident(t.get(i), "const"), t.get(i + 1)) {
+                let fams = literal_families(&t[i..item_end(t, i)]);
+                if !fams.is_empty() {
+                    consts.entry(n.clone()).or_default().extend(fams);
+                }
+            }
+        }
+    }
+    // The functions of each crate's `impl` and `trait` blocks, by (crate, name): what a method or
+    // an associated function may call.
+    let mut by_name: BTreeMap<(&str, &str), Vec<(usize, usize)>> = BTreeMap::new();
+    for (gi, h) in files.iter().enumerate() {
+        for (k, func) in h.funcs.iter().enumerate().filter(|(_, g)| g.method) {
+            by_name
+                .entry((h.krate.as_str(), func.name.as_str()))
+                .or_default()
+                .push((gi, k));
+        }
+    }
+    // Each function: its store calls, the keys it names, what it calls.
+    let mut seen: Vec<Vec<Seen>> = Vec::new();
+    for (fi, f) in files.iter().enumerate() {
+        let names = store_names(&f.toks);
+        let found = store_calls(&f.toks, &names, methods);
+        let mut per: Vec<Seen> = f
+            .funcs
+            .iter()
+            .map(|g| {
+                let body = &f.toks[g.body.0..g.body.1];
+                let mut families = literal_families(body);
+                for x in body {
+                    if let Tok::Ident(n) = x
+                        && let Some(c) = consts.get(n)
+                    {
+                        families.extend(c.iter().cloned());
+                    }
+                }
+                let mut callees: Vec<_> = calls(body)
+                    .iter()
+                    .flat_map(|p| resolve(files, fi, p))
+                    .collect();
+                // A method or an associated function, by its name among those of the crate's
+                // `impl` and `trait` blocks: every one of that name for a method of a constant
+                // that names a key (`NETWORKS.create(..)`), the key-making ones for any other
+                // (`x.node_key()`, `Kind::key(..)`).
+                for (m, on_const) in method_calls(body, &consts) {
+                    let named = by_name.get(&(f.krate.as_str(), m.as_str()));
+                    callees.extend(
+                        named
+                            .into_iter()
+                            .flatten()
+                            .filter(|&&(gi, k)| on_const || files[gi].funcs[k].maker),
+                    );
+                }
+                Seen {
+                    families,
+                    maker: g.maker,
+                    callees,
+                    ..Seen::default()
+                }
+            })
+            .collect();
+        for (at, method, does) in found {
+            // The innermost function around the call.
+            let inner = f
+                .funcs
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| g.body.0 < at && at < g.body.1)
+                .min_by_key(|(_, g)| g.body.1 - g.body.0);
+            if let Some((k, _)) = inner {
+                per[k].writes |= does.writes;
+                per[k].keyed |= does.keyed;
+                per[k].methods.insert(method);
+            } else {
+                panic!("{}: a store call outside any function", f.path);
+            }
+        }
+        seen.push(per);
+    }
+    // Keys of the key-making functions called, and writes of the functions called.
+    loop {
+        let mut changed = false;
+        for fi in 0..seen.len() {
+            for k in 0..seen[fi].len() {
+                for n in 0..seen[fi][k].callees.len() {
+                    let (cf, ck) = seen[fi][k].callees[n];
+                    let (c, me) = (&seen[cf][ck], &seen[fi][k]);
+                    let writes = c.writes && !me.writes;
+                    let families = (c.maker && !c.families.is_subset(&me.families))
+                        .then(|| c.families.clone());
+                    let me = &mut seen[fi][k];
+                    if writes {
+                        me.writes = true;
+                        changed = true;
+                    }
+                    if let Some(f) = families {
+                        me.families.extend(f);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut sites: BTreeMap<(String, String), Site> = BTreeMap::new();
+    for (fi, f) in files.iter().enumerate() {
+        for (k, g) in f.funcs.iter().enumerate() {
+            let s = &seen[fi][k];
+            let site = !s.methods.is_empty() || (!s.families.is_empty() && !s.maker);
+            if site {
+                let e = sites.entry((f.path.clone(), g.name.clone())).or_default();
+                e.methods.extend(s.methods.iter().cloned());
+                e.families.extend(s.families.iter().cloned());
+                e.writes |= s.writes;
+                e.keyed |= s.keyed;
+            }
+        }
+    }
+    sites
+}
+
+static SCAN: LazyLock<Scan> = LazyLock::new(scan);
+
+/// The sides of a site, from [`FUNCTIONS`] or else the longest path of [`SIDES`].
+fn sides_of(file: &str, func: &str) -> Option<&'static [Side]> {
+    listed(file, func).or_else(|| path_of(file).map(|(_, s)| *s))
+}
+
+/// The sides [`FUNCTIONS`] gives a function.
+fn listed(file: &str, func: &str) -> Option<&'static [Side]> {
+    FUNCTIONS
+        .iter()
+        .find(|(f, g, _)| *f == file && *g == func)
+        .map(|(_, _, s)| *s)
+}
+
+/// The entry of [`SIDES`] that decides a file: its longest path that matches.
+fn path_of(file: &str) -> Option<&'static (&'static str, &'static [Side])> {
+    SIDES
+        .iter()
+        .filter(|(p, _)| file.starts_with(p))
+        .max_by_key(|(p, _)| p.len())
+}
+
+fn show(sites: &[(&String, &String, &Site)]) -> String {
+    sites
+        .iter()
+        .map(|(f, g, s)| {
+            format!(
+                "\n    (\"{f}\", \"{g}\", &[..]),  // {} {:?} {:?}",
+                if s.writes { "writes" } else { "reads" },
+                s.methods,
+                s.families
+            )
+        })
+        .collect()
+}
+
+/// S2-1 (spec-144-step2, test 3): every function outside `crates/store` that calls the store or
+/// names a store key has a side: the program that makes the call once the controller is split.
+/// One in a new file that no path covers, or in a file without a path, fails until it is given
+/// one; an entry
+/// whose function or path is gone fails too, so that the map stays the code's.
+#[test]
+fn every_store_call_site_has_a_side() {
+    let scan = &*SCAN;
+    assert!(scan.files > 100, "the scan read {} files", scan.files);
+    let unsided: Vec<_> = scan
+        .sites
+        .iter()
+        .filter(|((f, g), _)| sides_of(f, g).is_none())
+        .map(|((f, g), s)| (f, g, s))
+        .collect();
+    assert!(
+        unsided.is_empty(),
+        "a store call or key with no side; give it one in FUNCTIONS or SIDES:{}",
+        show(&unsided)
+    );
+    let gone: Vec<_> = FUNCTIONS
+        .iter()
+        .filter(|(f, g, _)| {
+            !scan
+                .sites
+                .contains_key(&((*f).to_string(), (*g).to_string()))
+        })
+        .collect();
+    assert!(
+        gone.is_empty(),
+        "listed in FUNCTIONS, no longer a site: {gone:?}"
+    );
+    let unused: Vec<_> = SIDES
+        .iter()
+        .filter(|(p, _)| {
+            !scan
+                .sites
+                .keys()
+                .any(|(f, g)| listed(f, g).is_none() && path_of(f).is_some_and(|(q, _)| q == p))
+        })
+        .collect();
+    assert!(
+        unused.is_empty(),
+        "a path of SIDES that decides no site: {unused:?}"
+    );
+    let all = SIDES
+        .iter()
+        .map(|(_, s)| s)
+        .chain(FUNCTIONS.iter().map(|(_, _, s)| s));
+    assert!(all.clone().all(|s| !s.is_empty()), "an entry with no side");
+    for side in all.flat_map(|s| s.iter()) {
+        if let Op(name) = side {
+            assert!(OPERATIONS.contains(name), "{name} is not a named operation");
+        }
+    }
+}
+
+/// The families a side reads (every key its functions name) and writes (those of its functions
+/// that write).
+fn families(side: Side) -> (Vec<String>, Vec<String>) {
+    let mut reads = BTreeSet::new();
+    let mut writes = BTreeSet::new();
+    for ((f, g), s) in &SCAN.sites {
+        if sides_of(f, g).is_some_and(|sides| sides.contains(&side)) {
+            reads.extend(s.families.iter().cloned());
+            if s.writes {
+                writes.extend(s.families.iter().cloned());
+            }
+        }
+    }
+    (reads.into_iter().collect(), writes.into_iter().collect())
+}
+
+/// S2-1: the key prefixes the serving and the scheduling programs read and write today, as the
+/// scan finds them (docs/ARCHITECTURE.md, "The controller's three programs", for each list and
+/// how it differs from the lists the seam will enforce). A change of what a side touches fails
+/// here, so that it is seen in review and the seam's lists follow.
+#[test]
+fn the_key_prefixes_of_each_side_are_pinned() {
+    let (serving_reads, serving_writes) = families(Serving);
+    let (scheduling_reads, scheduling_writes) = families(Scheduling);
+    let found = [
+        ("SERVING_READS", serving_reads, SERVING_READS),
+        ("SERVING_WRITES", serving_writes, SERVING_WRITES),
+        ("SCHEDULING_READS", scheduling_reads, SCHEDULING_READS),
+        ("SCHEDULING_WRITES", scheduling_writes, SCHEDULING_WRITES),
+    ];
+    let mut differ: String = found
+        .iter()
+        .filter(|(_, now, pinned)| now != pinned)
+        .map(|(n, now, _)| format!("\n{n}: {now:?}"))
+        .collect();
+    // A call that touches keys the lists cannot see: listed with its reason, or a failure.
+    let keyless: Vec<_> = SCAN
+        .sites
+        .iter()
+        .filter(|((f, g), s)| {
+            s.keyed
+                && s.families.is_empty()
+                && sides_of(f, g).is_some_and(|x| x.contains(&Serving) || x.contains(&Scheduling))
+        })
+        .map(|((f, g), s)| (f, g, s))
+        .collect();
+    let unlisted: Vec<_> = keyless
+        .iter()
+        .filter(|(f, g, _)| !KEYLESS.iter().any(|(kf, kg, _)| kf == f && kg == g))
+        .copied()
+        .collect();
+    if !unlisted.is_empty() {
+        differ += &format!(
+            "\na store call with no key it names; list it in KEYLESS with where its keys come \
+             from:{}",
+            show(&unlisted)
+        );
+    }
+    let stale: Vec<_> = KEYLESS
+        .iter()
+        .filter(|(kf, kg, _)| !keyless.iter().any(|(f, g, _)| kf == f && kg == g))
+        .collect();
+    if !stale.is_empty() {
+        differ += &format!("\nlisted in KEYLESS, no longer a keyless call: {stale:?}");
+    }
+    assert!(differ.is_empty(), "the lists the scan finds now:{differ}");
+}
+
+/// The scan's parts on small sources: what is a store call, a key, a test item, a call.
+#[test]
+fn the_scan_sees_what_it_must() {
+    // The store's methods, from its source: a write takes a precondition or a transaction, a
+    // keyed method names a key, a prefix or a transaction; a test helper and a function's body
+    // are not methods.
+    let methods = store_methods(
+        "pub struct Store; impl Store {
+            pub async fn get(&self, key: &Key) -> R { let x = 1; }
+            pub async fn put(&self, key: Key, v: Vec<u8>, p: Precondition) -> R { fn inner() {} }
+            pub async fn apply(&self, txn: Transaction) -> R { x }
+            pub async fn dump(&self) -> Vec<(Key, V)> { x }
+            pub fn id<N>(&self) -> u64 where N: Into<u64> { 1 }
+            #[cfg(feature = \"test-util\")]
+            pub fn stall(&self) {}
+            fn private(&self) {}
+        }",
+    );
+    let (r, rw, none) = (
+        Method {
+            writes: false,
+            keyed: true,
+        },
+        Method {
+            writes: true,
+            keyed: true,
+        },
+        Method::default(),
+    );
+    let expected: BTreeMap<String, Method> = [
+        ("apply".into(), rw),
+        ("dump".into(), r),
+        ("get".into(), r),
+        ("id".into(), none),
+        ("put".into(), rw),
+    ]
+    .into();
+    assert_eq!(methods, expected);
+    let real =
+        store_methods(&std::fs::read_to_string(root().join("crates/store/src/lib.rs")).unwrap());
+    let writes: Vec<_> = real
+        .iter()
+        .filter(|(_, m)| m.writes)
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(writes.len(), 3, "the store's writes: {real:?}");
+    assert_eq!(
+        (
+            real["get"],
+            real["put"],
+            real["delete"],
+            real["export"],
+            real["id"]
+        ),
+        (r, rw, rw, r, none)
+    );
+    let methods: BTreeMap<String, Method> = [
+        ("get".into(), r),
+        ("put".into(), rw),
+        ("delete".into(), rw),
+        ("list".into(), r),
+        ("id".into(), none),
+    ]
+    .into();
+    // Comments and strings hide nothing and show nothing; test items are dropped.
+    let src = r#"
+        // store.put(k, v)
+        /* store.delete(k) */
+        fn a(store: &Store) { let x = "store.put("; store.get(&k); }
+        #[cfg(test)]
+        mod tests { fn b(store: &Store) { store.put(k, v, p); } }
+        #[cfg(not(test))]
+        fn c(kv: &torngat_store::Store) { kv.delete(k, p); kv.clone(); }
+        #[test]
+        fn d() { store.delete(k, p); }
+        #[cfg(any(test, feature = "test-util"))]
+        mod testing;
+        mod real;
+        struct S { #[cfg(test)] f: u8, g: u8 }
+        #[cfg(test)]
+        fn generic<A, B>(store: &Store) { store.put(k); }
+        fn after(store: &Store) { store.list(&p); }
+    "#;
+    let (t, mods) = strip_tests(&lex(src));
+    assert_eq!(mods, ["real"]);
+    let names = store_names(&t);
+    assert!(names.contains("kv"));
+    let found: Vec<_> = store_calls(&t, &names, &methods)
+        .into_iter()
+        .map(|(_, m, does)| (m, does))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("get".into(), r),
+            ("delete".into(), rw),
+            ("list".to_string(), r)
+        ]
+    );
+    // A test field ends at its comma: the struct and what follows it are kept whole.
+    let after: Vec<_> = functions(&t).into_iter().map(|f| f.name).collect();
+    assert_eq!(after, ["a", "c", "after"]);
+    assert!(t.contains(&Tok::Ident("g".into())));
+    // A store under another name, by a clone.
+    let t = lex("fn e(c: &Ctl) { let s = c.store.clone(); s.list(&p); }");
+    let found: Vec<_> = store_calls(&t, &store_names(&t), &methods)
+        .into_iter()
+        .map(|(_, m, _)| m)
+        .collect();
+    assert_eq!(found, ["list"]);
+    // Keys: literals, kinds, paths; families.
+    let t = lex(
+        r#"Key::new("platform", ["nodes", n.as_str()]); Prefix::new("compute", ["orgs"]);
+           Kind { keyspace: "storage", segment: "volumes" }; ("platform", ["settings", "tpm"]);
+           Prefix::new("platform", ["raft"]); Key::new("keys", ["volumes", &u]); x == "platform";
+           json!({"role": "compute", "number": 1}); ["images", "ops"];"#,
+    );
+    let fams: Vec<_> = literal_families(&t).into_iter().collect();
+    assert_eq!(
+        fams,
+        [
+            "compute",
+            "keys/volumes",
+            "platform/nodes",
+            "platform/raft/",
+            "platform/settings/tpm",
+            "storage"
+        ]
+    );
+    // Calls: paths, turbofish; not methods, not definitions.
+    let t = lex("fn f() { keys::node(&n); get::<T>(s, &k); x.put(k); crate::a::b(1); g(); }");
+    let c = calls(&t);
+    assert_eq!(
+        c,
+        [
+            vec!["keys".to_string(), "node".into()],
+            vec!["get".into()],
+            vec!["crate".into(), "a".into(), "b".into()],
+            vec!["g".into()],
+        ]
+    );
+    // Makers: by what they return.
+    let t = lex(
+        "fn k(n: &Name) -> Result<Key, E> { x } fn p(n: &Name) -> (&'static str, [&str; 2]) { y } fn q() -> u8 { 1 }",
+    );
+    let makers: Vec<_> = functions(&t)
+        .iter()
+        .map(|f| (f.name.clone(), f.maker))
+        .collect();
+    assert_eq!(
+        makers,
+        [("k".into(), true), ("p".into(), true), ("q".into(), false)]
+    );
+    // Imports: nested, renamed.
+    let t =
+        lex("use torngat_members::{level, removal::{self, Removal}}; use crate::keys::node as nk;");
+    let i = imports(&t);
+    assert_eq!(i["level"], ["torngat_members", "level"]);
+    assert_eq!(i["removal"], ["torngat_members", "removal"]);
+    assert_eq!(i["nk"], ["crate", "keys", "node"]);
+    // A char literal is not a lifetime; a lifetime does not eat the code after it.
+    let t = lex("fn g<'a>(x: &'a str) { let c = '{'; store.put(k); }");
+    assert_eq!(functions(&t).len(), 1);
+    assert_eq!(store_calls(&t, &store_names(&t), &methods).len(), 1);
+    // A store anywhere in a parameter's or a field's type; not a type that only holds the word.
+    let t = lex(
+        "fn h<'a, T: Tr>(a: &'a Store, b: Option<Arc<Store>>, c: &Mutex<torngat_store::Store>,
+            d: Box<dyn Fn(&Store) -> u8>, e: StoreError, f: Map<K, V>, g: u8) {}
+         struct W<'a> { kv: Arc<tokio::sync::RwLock<Store>>, n: &'a str }
+         let x: Option<&Store> = None;",
+    );
+    let names = store_names(&t);
+    for n in ["a", "b", "c", "d", "kv", "x"] {
+        assert!(names.contains(n), "{n}: {names:?}");
+    }
+    for n in ["e", "f", "g", "n", "T"] {
+        assert!(!names.contains(n), "{n}: {names:?}");
+    }
+    // Test functions under any attribute path, with or without arguments.
+    for attr in [
+        "test",
+        "tokio::test",
+        "tokio::test(flavor = \"multi_thread\", worker_threads = 2)",
+        "cfg(test)",
+        "cfg(all(test, feature = \"x\"))",
+    ] {
+        let (t, _) = strip_tests(&lex(&format!(
+            "#[{attr}] fn t(store: &Store) {{ store.put(k); }} fn kept() {{}}"
+        )));
+        let names: Vec<_> = functions(&t).into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["kept"], "{attr}");
+    }
+    for attr in [
+        "cfg(not(test))",
+        "attest",
+        "my::test_helper",
+        "cfg(feature = \"x\")",
+    ] {
+        let (t, _) = strip_tests(&lex(&format!("#[{attr}] fn t() {{}}")));
+        assert_eq!(functions(&t).len(), 1, "{attr}");
+    }
+    // A test field whose type holds a comma ends at the comma after it.
+    let (t, _) = strip_tests(&lex(
+        "struct S { #[cfg(test)] f: Map<A, B>, g: u8 } fn after() {}",
+    ));
+    assert!(t.contains(&Tok::Ident("g".into())) && !t.contains(&Tok::Ident("A".into())));
+    assert_eq!(functions(&t).len(), 1);
+}
+
+/// A file of the self-tests: in crate `krate`, module `module`.
+fn file(path: &str, krate: &str, module: &str, src: &str) -> File {
+    let (toks, _) = strip_tests(&lex(src));
+    File::new(path.into(), krate.into(), module.into(), toks)
+}
+
+/// The scan across files: calls resolved by path, import and alias; methods and associated
+/// functions counted by name; keys and writes carried up the calls.
+#[test]
+fn the_scan_follows_calls() {
+    let methods = store_methods(
+        "impl Store {
+            pub async fn get(&self, key: &Key) -> R {}
+            pub async fn put(&self, key: Key, v: V, p: Precondition) -> R {}
+            pub fn id(&self) -> u64 {}
+        }",
+    );
+    let files = [
+        file(
+            "crates/a/src/lib.rs",
+            "torngat_a",
+            "crate",
+            r#"
+            use crate::keys::node as nk;
+            use torngat_b::write;
+            const NETS: Kind = Kind { keyspace: "network", segment: "nets" };
+            fn by_path(store: &Store) { store.get(&keys::node(n)); }
+            fn by_alias(store: &Store) { store.get(&nk(n)); }
+            fn by_method(store: &Store, x: &X) { store.get(&x.pool_key()); }
+            fn by_type(store: &Store) { store.get(&Volume::key(u)); }
+            fn on_const(s: &S) { NETS.create(s); }
+            fn across(n: &Name) { write(n); keys::node(n); }
+            fn keyless(store: &Store, k: &Key) { store.get(k); }
+            fn no_key(store: &Store) { store.id(); }
+            fn maker_only() -> Key { Key::new("ops", ["x"]) }
+            "#,
+        ),
+        file(
+            "crates/a/src/keys.rs",
+            "torngat_a",
+            "keys",
+            r#"pub fn node(n: &str) -> Key { Key::new("platform", ["nodes", n]) }
+               pub fn key(u: &U) -> Key { Key::new("images", ["x"]) }"#,
+        ),
+        file(
+            "crates/a/src/kinds.rs",
+            "torngat_a",
+            "kinds",
+            r#"
+            impl X { fn pool_key(&self) -> Key { Key::new("storage", ["pools"]) } }
+            impl Volume { fn key(u: &U) -> Key { Key::new("keys", ["volumes", u]) } }
+            impl Kind { fn create(&self, store: &Store) { store.put(k, v, p); } }
+            "#,
+        ),
+        file(
+            "crates/b/src/lib.rs",
+            "torngat_b",
+            "crate",
+            r#"pub fn write(n: &Name) { put_it(&key(n)); }
+               fn key(n: &Name) -> Key { Key::new("compute", ["x"]) }
+               fn put_it(store: &Store, k: &Key) { store.put(k, v, p); }"#,
+        ),
+    ];
+    let sites = analyze(&files, &methods);
+    let at = |f: &str, g: &str| {
+        let s = sites
+            .get(&(f.to_string(), g.to_string()))
+            .unwrap_or_else(|| panic!("{f} {g}: no site; {:?}", sites.keys()));
+        let fams: Vec<_> = s.families.iter().map(String::as_str).collect();
+        (fams.join(" "), s.writes, s.keyed)
+    };
+    let a = "crates/a/src/lib.rs";
+    assert_eq!(at(a, "by_path"), ("platform/nodes".into(), false, true));
+    assert_eq!(at(a, "by_alias"), ("platform/nodes".into(), false, true));
+    assert_eq!(at(a, "by_method"), ("storage".into(), false, true));
+    assert_eq!(at(a, "by_type"), ("keys/volumes".into(), false, true));
+    // A method of a key-naming constant: its keys, and its write.
+    assert_eq!(at(a, "on_const"), ("network".into(), true, false));
+    // Across crates: the write of the function called, and the key it makes for it.
+    assert_eq!(at(a, "across"), ("platform/nodes".into(), true, false));
+    assert_eq!(
+        at("crates/b/src/lib.rs", "write"),
+        ("compute".into(), true, false)
+    );
+    // A key from a parameter: keyed, with no key family.
+    assert_eq!(at(a, "keyless"), (String::new(), false, true));
+    assert_eq!(
+        at("crates/b/src/lib.rs", "put_it"),
+        (String::new(), true, true)
+    );
+    assert_eq!(at(a, "no_key"), (String::new(), false, false));
+    assert!(!sites.contains_key(&(a.to_string(), "maker_only".to_string())));
+}
+
+/// The roots of the scan: a crate's library, its main binary and each other binary, with their
+/// module trees.
+#[test]
+fn the_scan_reads_every_root() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("store_sides_roots");
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("crates/k/src");
+    for (path, text) in [
+        ("lib.rs", "mod a;"),
+        ("a.rs", "fn fa() {}"),
+        // A binary's `mod helper;` is beside it; cargo also takes `bin/helper.rs` for a binary.
+        ("bin/one.rs", "mod helper; fn main() {}"),
+        ("bin/helper.rs", "fn fh() {}"),
+        ("bin/two/main.rs", "mod inner; fn main() {}"),
+        ("bin/two/inner.rs", "fn fi() {}"),
+    ] {
+        let p = src.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let mut found: Vec<_> = read_files(&dir)
+        .into_iter()
+        .map(|f| (f.path, f.krate, f.module))
+        .collect();
+    found.sort();
+    let want = [
+        ("crates/k/src/a.rs", "torngat_k", "a"),
+        (
+            "crates/k/src/bin/helper.rs",
+            "torngat_k/bin/helper",
+            "crate",
+        ),
+        ("crates/k/src/bin/helper.rs", "torngat_k/bin/one", "helper"),
+        ("crates/k/src/bin/one.rs", "torngat_k/bin/one", "crate"),
+        (
+            "crates/k/src/bin/two/inner.rs",
+            "torngat_k/bin/two",
+            "inner",
+        ),
+        ("crates/k/src/bin/two/main.rs", "torngat_k/bin/two", "crate"),
+        ("crates/k/src/lib.rs", "torngat_k", "crate"),
+    ]
+    .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()));
+    assert_eq!(found, want);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

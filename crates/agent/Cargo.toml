@@ -53,6 +53,8 @@ tokio-tun = "1"
 [dev-dependencies]
 tempfile = "3.4"
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "test-util"] }
+# A fake control service in the unit tests (`Server::add_service`).
+tonic = { version = "0.14", default-features = false, features = ["router"] }
 
 [lints]
 workspace = true
