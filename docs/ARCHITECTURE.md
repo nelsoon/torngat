@@ -1038,11 +1038,87 @@ Binding the keys to the controller program through the TPM is issue 223.
 
 ### The later steps
 
-- **Step 2:** the controller program is split into a replication core and a serving side.
+- **Step 2:** the controller program is split into three programs: the store and the keys,
+  serving, and the leader's passes over resources (below).
 - **Step 3:** storage moves out of the agent. The agent then no longer needs `CAP_SYS_ADMIN`
   for storage. Network namespaces keep the need until step 4.
 - **Step 4:** compute and network move out of the agent. The agent then no longer asks PID 1
   to run programs for it, and can stop being root.
+
+### The controller's three programs (step 2)
+
+**Status: planned. Nothing of it runs today.** On a controller one program, `torngatd
+controller`, still holds the store, the keys, both API listeners, the control and join
+endpoints, the node index and the leader's passes, and makes every store call. What exists of
+step 2 is this description and a test that maps today's code onto it
+(`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
+step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
+(the names), Q309 to Q313.
+
+"Controller" stays the node role. The three programs are one executable:
+
+| | Controller program | Serving program | Scheduling program |
+|---|---|---|---|
+| Command | `torngatd controller` (unchanged) | `torngatd serve` | `torngatd schedule` |
+| Unit | `torngat-controller.service` (unchanged) | `torngat-controller-serve.service` | `torngat-controller-schedule.service` |
+| User | `torngat-controller` (unchanged) | `torngat-serving` | `torngat-scheduling` |
+| State directory | `/var/lib/torngat-controller` (unchanged): the store, the CA key, the platform key, the member key, the recovery state | `/var/lib/torngat-controller-serve`: its two server keys, uploads | none |
+| Network | the peer port only | the API's two listeners, the control endpoint, the join endpoint | none |
+| Holds | Raft, the state machine, both keys, the member roster | the node index, the links to nodes, the administrator-key cache, the per-address limits | the leader's passes (scheduler, deletes, disks, storage, interfaces, images, operations, the removal of compute, reachability) and the liveness table |
+| Never | a listener a client or a node can reach | a store file, a Raft vote, the CA key, the platform key | any key, any store file, any listener, any network socket |
+| Started by | the agent | the controller program's unit | the controller program's unit |
+
+- **The seam.** The serving and scheduling programs reach the store only through the controller
+  program, over gRPC on a Unix socket of their own, made by systemd, the version of the three
+  matched exactly (Q288 a). The controller program knows its caller by the socket and checks the
+  kernel's credentials. It offers reads and watches, writes under the caller's list of key
+  prefixes, and, to the serving program only, named operations. The scheduling program has no
+  operation.
+- **Named operations** (the only way to the keys): `Join.*` (begin, finish, resume, renew with a
+  token), `Node.RenewCertificate`, `Member.FirstCertificates`, `Volume.Key`, `Server.Certificate`,
+  `Backup.Make`, `Members.*` (grant, remove, renew, set an address), `AdminKeys.Replace`,
+  `Level.Hold`, and `Node.ProveBoot` asked the other way, by the controller program of the
+  serving program, which relays it to the node. The controller program checks each one's
+  evidence itself. It takes the serving program's word for the rest (Q286 a): a taken-over
+  serving program can do what the administrator can.
+- **Liveness** lives in the scheduling program; the serving program streams which nodes it
+  heard, every 500 ms, on a socket of its own (Q311 a).
+- **Leadership.** The leader's controller program hands leadership to a caught-up voter after
+  10 s without its serving program, at most once a minute (Q287 a). It does not for its
+  scheduling program: systemd restarts it, and the node's status and the log show the fault
+  (Q310 b).
+
+**The lists, today and planned.** `every_store_call_site_has_a_side` gives every function
+outside `crates/store` that calls the store or names a store key a side: the controller
+program, one of its named operations, the serving program or the scheduling program. A new one
+fails until it is given one. `the_key_prefixes_of_each_side_are_pinned` pins the key prefixes
+the serving and the scheduling sides read and write today. Both are scans of the source, not of
+types; the file says what they miss. The lists the seam will enforce are the step 2 spec's; the
+scan shows where today's code differs from them:
+
+| Prefix | Serving, planned | Serving, today | Scheduling, planned | Scheduling, today |
+|---|---|---|---|---|
+| `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
+| `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
+| `platform/providernetworks/` | read, write | read, write | read | **read, write** (address allocations) |
+| `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
+| `platform/hostnetworks/` | read, write | read, write | read | no |
+| `platform/noderegistrations/`, `platform/jointokens/`, `platform/synchistory` | read, write | read, write | no | no |
+| `platform/settings/` but `adminkeys` and `level` | read, write | read, write | no | no |
+| `platform/settings/adminkeys`, `platform/settings/level` | read | read (written by operations) | no | no |
+| `platform/nodeidentities/` | read | **read, write**: a renewal token; a node's deletion | no | no |
+| `platform/bootchecks/` | not in the spec's lists | **read, write**: a node's deletion (the scan sees the read only) | no | no |
+| `platform/raft/` but `peerkeys/` (members, the id counter, the first controller, cleared marks, the recovery record) | read | read (written by operations) | no | no |
+| `platform/raft/peerkeys/` | no | **read**: the roster is read as the whole `platform/raft/` prefix | no | no |
+| `keys/volumes/` | no | **read, write**: a volume's deletion destroys its key | no | **read**: a volume's placement asks whether its key was destroyed |
+| `keys/` otherwise | no | no | no | no |
+
+The differences in bold are for the pull requests that move the calls (S2-2 for the serving
+program, S2-4 for the scheduling program) to settle, by an operation or a change of the list.
+Each is a decision for the owner. Two more findings of the same reading: no pass module names
+the platform key, the CA, `torngat_pki`, `torngat_attest`, `torngat_boottrust` or the links to
+nodes (a search of their source, not a test); and `crates/controller/src/node_refs.rs` is called
+by passes only, so it is the scheduling program's alone (the spec had it shared).
 
 ### The requirement and the threats
 
