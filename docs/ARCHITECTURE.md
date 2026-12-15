@@ -191,11 +191,12 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   kept roles hold `compute` and `/dev/kvm` is absent, the test of the trait `kvm`), absent, `off` or `held` while held
   is `starting`, kept while not held is `removing` (`node_still_holds`), a later release's state is `unknown`. Only
   `ready` takes work: the scheduler reads the same function on the stored record, which holds no removal list (a role
-  being removed is not held). The member roles show `removing`, their member record's state or `error` (display
-  only; `cannot_catch_up` when the node reports `status.member_fault`, #141); `storage` and `gateway` are listed
-  by name. `since` is the removal's time, or `status.compute_since` (`status.member_fault_since` for the member
-  fault), which `Register` stamps when the report's state or error changes. `NodePhase` has `provisioning`, `joining`, `active` and
-  `decommissioned`; only `active` is in service (`identity::in_service`).
+  being removed is not held). The member roles show `removing` (their removal not over), `error` (display only:
+  `member_error`, then `cannot_catch_up` when the node reports `status.member_fault`, #141, before the member
+  record's state, its `removing` and `removed` included), else their member record's state; `storage` and
+  `gateway` are listed by name. `since` is the removal's time, or `status.compute_since` (`status.member_fault_since`
+  for the member fault), which `Register` stamps when the report's state or error changes. `NodePhase` has
+  `provisioning`, `joining`, `active` and `decommissioned`; only `active` is in service (`identity::in_service`).
 - **Node states: reachability** (#167 PR 7; owner's decision Q267 a). `status.reachability` (`state` `online` or
   `offline`, `since`, and with `offline` `last_seen`) is server-set and display only. The leader's liveness table
   (soft state, `LIVENESS_TIMEOUT` 10 s) still decides placement and image imports; reachability records only its
@@ -794,8 +795,9 @@ of the model from day one.
   too when its record is another node's or key's, or ended, and when a round agrees on another leader (one the
   records take, or one dropped). After 60 s without a working leader, and with no agreed leader (a dropped one
   is none) in that time, once its replica has seen its own id in its committed membership (Q280 b: a member still
-  joining reports nothing and logs no line), the round of the last sample decides what the member reports, once a minute (Q273 b; a
-  sample whose read failed for another cause, such as a store error, makes no round and reports nothing): some
+  joining reports nothing and logs no line, and a round started before that is never reported), the round of the
+  last sample decides what the member reports, once a minute (Q273 b; a sample whose read failed for another
+  cause, such as a store error, makes no round and reports nothing): some
   voter named a leader but none a majority named could be taken (one of three voters replaced while it was away,
   or down, or a leader its records refuse), none gave an answer it can use, or none could be asked, and it cannot
   catch up by itself, logged at error (the second line says to check the network first),

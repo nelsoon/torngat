@@ -31,10 +31,10 @@
 //!   [`Timing::no_leader`] without a working leader and no agreed leader, once its replica has seen
 //!   its own id in its committed membership (Q280 b: a joining member reports nothing), the round
 //!   of the last failed sample decides the report ([`Watch::report`], Q273 b); a sample that made
-//!   none reports nothing. Some voter named a leader, none gave an answer it can use, or none could be
-//!   asked: the member cannot catch up by itself, logged at error once a minute. Every answer
-//!   `NONE`: the cluster has no leader, logged at warn. [`naming`] (on every controller's peer
-//!   listener) answers the call.
+//!   none reports nothing. Some voter named a leader, none gave an answer it can use, or none
+//!   could be asked: the member cannot catch up by itself, logged at error once a minute. Every
+//!   answer `NONE`: the cluster has no leader, logged at warn. [`naming`] (on every controller's
+//!   peer listener) answers the call.
 //! - [`lineage`] (on every controller): reads the recovery record. On the forced controller,
 //!   while it leads and the record is active, it calls every old voter still `waiting`, every
 //!   [`Timing::round`] (every [`Timing::slow_round`] after [`Timing::slow_after`]); the first
@@ -458,10 +458,11 @@ impl Watch {
                 .last = Last::None;
             return;
         }
-        let tally = torngat_peer::leader::round(&self.wired, self.timing.call).await;
-        // Q280 b: a round made before this replica saw its own id in its committed membership is
-        // a joining member's (no voter it could ask yet): never reported, even once it joined.
+        // Q280 b: a round started before this replica saw its own id in its committed membership
+        // is a joining member's (no voter it could ask yet): never reported, even once it joined.
+        // Read before the round, so that one ending after the join is not taken for a member's.
         let joined = self.joined();
+        let tally = torngat_peer::leader::round(&self.wired, self.timing.call).await;
         let taken = tally
             .as_ref()
             .and_then(|t| t.agreed.as_ref())
@@ -519,9 +520,9 @@ impl Watch {
     /// on a leader (known or introduced; a dropped one is none), from the round of the last
     /// failed sample only ([`Last`]; a round made before this replica saw its own id in its
     /// committed membership is none, Q280 b: a member still joining reports nothing and its role
-    /// shows `starting`): none made, nothing; every answer `NONE`, whatever their
-    /// number, is [`Report::NoLeader`]; some voter naming a leader is [`Stuck::Named`]; no answer it
-    /// can use is [`Stuck::Unanswered`]; no voter to ask is [`Stuck::Unasked`].
+    /// shows `starting`): none made, nothing; every answer `NONE`, whatever their number, is
+    /// [`Report::NoLeader`]; some voter naming a leader is [`Stuck::Named`]; no answer it can use
+    /// is [`Stuck::Unanswered`]; no voter to ask is [`Stuck::Unasked`].
     fn report(&self) -> Option<Report> {
         if self.refused.load(std::sync::atomic::Ordering::SeqCst)
             || self.without_leader() < self.timing.no_leader

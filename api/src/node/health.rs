@@ -82,8 +82,7 @@ pub const HEALTH_REMOVAL_UNREADABLE: &str = "removal_unreadable";
 pub const HEALTH_CANNOT_CATCH_UP: &str = super::MEMBER_FAULT_CANNOT_CATCH_UP;
 
 /// Every health reason this release sets, the node's tokens apart (one a later release adds to
-/// its compute `error` or its `member_fault` is shown as it comes), and `node_offline`, which
-/// nothing sets before reachability (#167 PR 7). Only ever added to.
+/// its compute `error` or its `member_fault` is shown as it comes). Only ever added to.
 pub const HEALTH_REASONS: [&str; 12] = [
     HEALTH_WAITING,
     HEALTH_FORCE_WAITS,
