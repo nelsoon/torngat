@@ -240,6 +240,40 @@ struct Member {
     formers: bool,
     /// Its store's Raft configuration.
     config: openraft::Config,
+    /// Its listener's answers to `Cluster.Leader` ([`Gated`]).
+    answers: Arc<Gated>,
+    /// The rule's durations of its guard and its listener ([`Q`] unless a test sets others).
+    timing: Timing,
+}
+
+/// Tests: a member's answers to `Cluster.Leader` held while closed (open by default), and when the
+/// first call came. The answer is made once released, as the listener makes it.
+struct Gated {
+    open: tokio::sync::watch::Sender<bool>,
+    first: std::sync::OnceLock<Instant>,
+}
+
+impl Default for Gated {
+    fn default() -> Self {
+        Self {
+            open: tokio::sync::watch::Sender::new(true),
+            first: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+/// `naming` answering only while `held` is open ([`Gated`]).
+fn gated(naming: torngat_peer::leader::Naming, held: Arc<Gated>) -> torngat_peer::leader::Naming {
+    Arc::new(move || {
+        // Made once released: `naming`'s future reads nothing until polled.
+        let (answer, held) = (naming(), held.clone());
+        Box::pin(async move {
+            held.first.get_or_init(Instant::now);
+            // Cannot fail: `held` owns the sender while this waits.
+            let _ = held.open.subscribe().wait_for(|open| *open).await;
+            answer.await
+        })
+    })
 }
 
 struct Run {
@@ -288,6 +322,8 @@ impl Member {
             run: None,
             formers: false,
             config: torngat_store::default_config(),
+            answers: Arc::default(),
+            timing: Q,
         }
     }
 
@@ -341,12 +377,13 @@ impl Member {
     /// its own addition), its guard following its replica, as `run_controller` does.
     async fn start(&mut self, ca: &Arc<Ca>, uid: ClusterUid, bootstrap: Option<&MemberLeader>) {
         let wired = self.open(ca, uid).await;
-        let guard = Guard::new(Instant::now(), Q);
+        let guard = Guard::new(Instant::now(), self.timing);
         let watch = guard.follow(wired.clone());
         let (left_tx, left) = tokio::sync::watch::channel(false);
         // Which leader it follows, as `run_controller`'s listener answers it (#141).
-        let naming = naming(watch.clone());
-        let meeting = OldVoter::new(watch, self.data.path().to_path_buf(), Q, left_tx).meeting();
+        let naming = gated(naming(watch.clone()), self.answers.clone());
+        let meeting =
+            OldVoter::new(watch, self.data.path().to_path_buf(), self.timing, left_tx).meeting();
         let listener = match bootstrap {
             None if self.formers => wired.controller_listener(),
             b => wired.listener(b.map(member::bootstrap)),
@@ -2260,6 +2297,12 @@ impl Member {
         self.watch().stuck().is_some()
     }
 
+    /// What its guard gives the program's report for the node's status (`member_fault`, #141 PR
+    /// 2), as `program::report` reads it.
+    fn fault(&self) -> Option<&'static str> {
+        self.run.as_ref().unwrap().guard.fault()
+    }
+
     /// Why its replica cannot catch up by itself now, if it cannot.
     fn stuck_kind(&self) -> Option<crate::meeting::Stuck> {
         self.watch().stuck()
@@ -2396,6 +2439,8 @@ async fn with_one_of_its_two_known_voters_down_it_waits_and_then_catches_up() {
     within("logged", || t.m[0].stuck_lines() >= 1).await;
     // Q273 b: c2 names c4, alone of the three c1 knows.
     assert_eq!(t.m[0].stuck_kind(), Some(crate::meeting::Stuck::Named));
+    // #141 PR 2: and its node's status says so.
+    assert_eq!(t.m[0].fault(), Some("cannot_catch_up"));
     assert!(
         t.m[0]
             .last_stuck_line()
@@ -2407,6 +2452,7 @@ async fn with_one_of_its_two_known_voters_down_it_waits_and_then_catches_up() {
     t.start(3).await;
     applied(t.m[0].store(), last).await;
     within("the condition ends", || !t.m[0].stuck()).await;
+    assert_eq!(t.m[0].fault(), None);
     t.stop().await;
 }
 
@@ -2434,6 +2480,7 @@ async fn with_one_known_voter_replaced_it_does_not_repair_itself() {
     let before = t.m[0].applied();
     tokio::time::sleep(Q.no_leader * 3).await;
     assert!(t.m[0].stuck());
+    assert_eq!(t.m[0].fault(), Some("cannot_catch_up"));
     assert_eq!(t.m[0].wired().introduced(), None);
     assert_eq!(t.m[0].applied(), before);
     assert!(before < last);
@@ -2466,11 +2513,191 @@ async fn a_cluster_with_no_leader_is_not_one_this_member_cannot_catch_up() {
     let end = Instant::now() + Q.no_leader * 4;
     while Instant::now() < end {
         assert!(!t.m[3].stuck());
+        // #141 PR 2: nor does its node's status.
+        assert_eq!(t.m[3].fault(), None);
         assert_eq!(t.m[3].wired().introduced(), None);
         tokio::time::sleep(Q.sample).await;
     }
     assert_eq!(t.m[3].stuck_lines(), 0);
     assert!(!t.m[3].holds(5), "it still knows only the voters it knew");
+    t.stop().await;
+}
+
+/// Q280 b: a member still joining reports nothing. A standby started from the leader, whose
+/// addition is held back for several `no_leader` (a slow join: no append, no membership holding it,
+/// so each round finds no voter to ask), sets no fault and logs no line; its role shows `starting`.
+/// Once its addition is committed in its copy, a fault comes as before: here all three voters it
+/// knows stop, none answers, and it reports that it cannot catch up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_member_reports_nothing_until_its_id_is_committed() {
+    let mut t = Three::form().await;
+    let (ca, uid) = (t.ca.clone(), t.uid);
+    t.m.push(Member::new(uid, 4).await);
+    let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+    let s = t.m[l as usize - 1].store().clone();
+    let record = torngat_members::Record {
+        kind: MemberKind::NonVoting,
+        state: MemberState::Adding,
+        ..t.m[3].record()
+    };
+    s.put(
+        torngat_members::record_key(4).unwrap(),
+        torngat_members::encode(&record).unwrap(),
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    torngat_members::pin(&s, 4, &t.m[3].spki).await.unwrap();
+    let boot = t.m[l as usize - 1].leader();
+    t.m[3].start(&ca, uid, Some(&boot)).await;
+    // The join held back: a round is due at each sample, with no voter to ask.
+    let end = Instant::now() + Q.no_leader * 4;
+    while Instant::now() < end {
+        assert_eq!(t.m[3].fault(), None, "a fault while joining");
+        assert_eq!(t.m[3].stuck_lines(), 0, "a stuck line while joining");
+        assert_eq!(t.m[3].no_leader_lines(), 0);
+        tokio::time::sleep(Q.sample).await;
+    }
+    assert!(t.m[3].watch().without_leader() >= Q.no_leader);
+    s.raft()
+        .add_learner(4, Node::default(), true)
+        .await
+        .unwrap();
+    let last = put(&t.stores(&[1, 2, 3]), "joined-4").await;
+    applied(t.m[3].store(), last).await;
+    assert_eq!(t.m[3].fault(), None, "caught up");
+    for i in [0, 1, 2] {
+        t.m[i].stop().await;
+    }
+    within("it cannot catch up", || t.m[3].stuck()).await;
+    within("logged", || t.m[3].stuck_lines() >= 1).await;
+    assert_eq!(t.m[3].fault(), Some("cannot_catch_up"));
+    t.stop().await;
+}
+
+/// Q283 a: a joined member's minute without a leader counts from its join (the first time its
+/// replica saw its own id in its committed membership), not from its start. A standby whose
+/// addition is held back for twice `no_leader`, then cut off from all three voters as soon as it
+/// joined, reports nothing for `no_leader` after its join, then that it cannot catch up (before:
+/// at once, its time without a leader counted from its start).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_member_s_minute_without_a_leader_counts_from_its_join() {
+    // A longer `no_leader` for the standby, so the three stops fit well within it.
+    let timing = Timing {
+        no_leader: Duration::from_secs(3),
+        ..Q
+    };
+    let mut t = Three::form().await;
+    let (ca, uid) = (t.ca.clone(), t.uid);
+    t.m.push(Member::new(uid, 4).await);
+    t.m[3].timing = timing;
+    let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+    let s = t.m[l as usize - 1].store().clone();
+    let record = torngat_members::Record {
+        kind: MemberKind::NonVoting,
+        state: MemberState::Adding,
+        ..t.m[3].record()
+    };
+    s.put(
+        torngat_members::record_key(4).unwrap(),
+        torngat_members::encode(&record).unwrap(),
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    torngat_members::pin(&s, 4, &t.m[3].spki).await.unwrap();
+    let boot = t.m[l as usize - 1].leader();
+    t.m[3].start(&ca, uid, Some(&boot)).await;
+    tokio::time::sleep(timing.no_leader * 2).await;
+    let w4 = t.m[3].watch();
+    assert!(w4.without_leader() >= timing.no_leader);
+    let raft = s.raft().clone();
+    let adding = tokio::spawn(async move { raft.add_learner(4, Node::default(), false).await });
+    within("joined", || w4.joined_at().is_some()).await;
+    for i in [0, 1, 2] {
+        t.m[i].stop().await;
+    }
+    // The watch's own stamp; the window with no report must not shrink to nothing.
+    let quiet = w4.joined_at().unwrap() + timing.no_leader - timing.sample * 2;
+    assert!(
+        Instant::now() + timing.no_leader / 2 < quiet,
+        "the voters took too long to stop"
+    );
+    while Instant::now() < quiet {
+        assert_eq!(t.m[3].fault(), None, "reported within a minute of its join");
+        assert_eq!(
+            t.m[3].stuck_lines(),
+            0,
+            "logged within a minute of its join"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    within("it cannot catch up", || t.m[3].stuck()).await;
+    assert_eq!(t.m[3].fault(), Some("cannot_catch_up"));
+    let _ = adding.await;
+    t.stop().await;
+}
+
+/// Q280 b: a round started before the joining member saw its own id in its committed
+/// membership is never reported, even when it ends after. The standby's addition is held
+/// uncommitted (two voters down), so its copy commits the three voters without it, and its round
+/// asks them; the leader's answer is held past the call, the other two cannot be reached. The two
+/// come back, the addition is committed in its copy, then the round ends with no answer: no fault,
+/// no line (before: `Unanswered`, logged at once).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_started_before_the_join_is_not_reported_after_it() {
+    let mut t = Three::form().await;
+    let (ca, uid) = (t.ca.clone(), t.uid);
+    t.m.push(Member::new(uid, 4).await);
+    let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+    let others: Vec<NodeId> = (1..=3).filter(|i| *i != l).collect();
+    let s = t.m[l as usize - 1].store().clone();
+    let record = torngat_members::Record {
+        kind: MemberKind::NonVoting,
+        state: MemberState::Adding,
+        ..t.m[3].record()
+    };
+    s.put(
+        torngat_members::record_key(4).unwrap(),
+        torngat_members::encode(&record).unwrap(),
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    torngat_members::pin(&s, 4, &t.m[3].spki).await.unwrap();
+    // Relies on openraft not stepping the leader down while two voters are down.
+    for i in &others {
+        t.m[*i as usize - 1].stop().await;
+    }
+    let answers = t.m[l as usize - 1].answers.clone();
+    answers.open.send_replace(false);
+    let boot = t.m[l as usize - 1].leader();
+    t.m[3].start(&ca, uid, Some(&boot)).await;
+    // Its addition, committed once a majority is back.
+    let raft = s.raft().clone();
+    let adding = tokio::spawn(async move { raft.add_learner(4, Node::default(), false).await });
+    let w4 = t.m[3].watch();
+    let committed = |id: NodeId| w4.committed().1.contains(&id);
+    within("the voters committed in its copy", || committed(l)).await;
+    assert!(!committed(4));
+    within("a round asked the leader", || answers.first.get().is_some()).await;
+    let asked = *answers.first.get().unwrap();
+    for i in &others {
+        t.start(*i).await;
+    }
+    within("its addition committed in its copy", || committed(4)).await;
+    assert!(
+        Instant::now() < asked + Q.call,
+        "joined after the round ended"
+    );
+    // The round held at the leader ends at the call's limit, after the join.
+    while Instant::now() < asked + Q.call + Q.no_leader * 2 {
+        assert_eq!(t.m[3].fault(), None, "a round before the join reported");
+        assert_eq!(t.m[3].stuck_lines(), 0, "a round before the join logged");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    answers.open.send_replace(true);
+    adding.await.unwrap().unwrap();
     t.stop().await;
 }
 

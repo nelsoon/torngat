@@ -157,6 +157,8 @@ struct Report {
     #[serde(default)]
     controller_refusal: Option<String>,
     #[serde(default)]
+    member_fault: Option<String>,
+    #[serde(default)]
     membership: Option<torngat_api::node::MembershipReport>,
     #[serde(default)]
     compute: Option<torngat_api::node::ComputeReport>,
@@ -192,6 +194,11 @@ impl Report {
             runs_controller: self.runs_controller,
             // Untrusted too, validated with the rest: shown, acted on by nothing.
             controller_refusal: self.controller_refusal,
+            // Untrusted too, validated with the rest (#141): shown in the member role's health,
+            // acted on by nothing.
+            member_fault: self.member_fault,
+            // Server-set: stamped by `register` when the member fault changes.
+            member_fault_since: None,
             // Server-set, never from the agent: when this report was received (#240, Q116 b), on
             // the leader's clock (only a leader writes). The member gate believes a report that
             // holds nothing only if it was stored after an administrator ended a removal's wait;
@@ -721,9 +728,16 @@ impl Control for ControlService {
             } else {
                 Some(now)
             };
+            // Server-set (#141): when the member fault last changed, its absence included.
+            let member_fault_since = if reported.member_fault == node.status.member_fault {
+                node.status.member_fault_since
+            } else {
+                Some(now)
+            };
             let status = NodeStatus {
                 phase,
                 compute_since,
+                member_fault_since,
                 // Server-set (#167 PR 7): the node is heard, so `online`, in this same write when
                 // it was not; carried over otherwise, as the phase is.
                 reachability: Some(crate::reachability::online(
@@ -1483,6 +1497,22 @@ mod tests {
             .unwrap()
             .split(OffsetDateTime::now_utc());
         assert_eq!(none.compute, None);
+    }
+
+    /// #141 PR 2, the compatibility of `status.member_fault`: a node's report is read without
+    /// refusing a field this controller does not know (`Report` does not deny unknown fields), so a
+    /// field a later agent adds, as `member_fault` was to the previous controller, is skipped and
+    /// the rest of the report read.
+    #[test]
+    fn a_report_with_a_field_of_a_later_release_is_read() {
+        let json =
+            br#"{"agent_version":"2026.1.0","a_later_field":{"x":1},"runs_controller":true}"#;
+        let (status, _) = serde_json::from_slice::<Report>(json)
+            .unwrap()
+            .split(OffsetDateTime::now_utc());
+        assert_eq!(status.agent_version.as_deref(), Some("2026.1.0"));
+        assert_eq!(status.runs_controller, Some(true));
+        assert_eq!(status.validate(), Ok(()));
     }
 
     /// RR-5 (#240, round 1): a compute state a later release adds is read and kept (it refuses

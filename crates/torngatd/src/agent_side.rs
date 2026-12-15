@@ -493,8 +493,15 @@ impl Local {
             .map(|(r, _)| r.clone())
     }
 
+    /// What the program's last fresh report says is wrong with its copy of the store
+    /// (`status.member_fault`, #141): none without a fresh report.
+    fn member_fault(&self) -> Option<String> {
+        self.last_report().and_then(|r| r.member_fault)
+    }
+
     /// Forgets a report older than [`REPORT_STALE`] (the program stopped or hangs): its services,
-    /// keys and guard no longer count, and the node's status no longer says it runs them.
+    /// keys, guard and member fault no longer count, and the node's status no longer says it runs
+    /// them.
     fn expire(&self) {
         let mut report = self
             .report
@@ -507,6 +514,7 @@ impl Local {
             *report = None;
             torngat_agent::inventory::set_runs_controller(false);
             torngat_agent::inventory::set_controller_keys(None);
+            torngat_agent::inventory::set_member_fault(None);
         }
     }
 
@@ -661,6 +669,9 @@ impl torngat_local::server::Handler for Local {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((r, tokio::time::Instant::now()));
+        // Its replica's word (#141): relayed as it is (checked as a token when the frame was
+        // read), sent at once when it changes.
+        torngat_agent::inventory::set_member_fault(self.member_fault());
         Ok(())
     }
 }
@@ -1262,6 +1273,8 @@ mod tests {
     /// past its time hold it back, tried again at the report's pace.
     #[tokio::test(start_paused = true)]
     async fn the_agent_ends_a_membership_only_when_the_program_s_fresh_report_allows_it() {
+        // It calls `expire`, which reaches the agent's process-wide status.
+        let _one = INVENTORY.lock().await;
         let data = tempfile::tempdir().unwrap();
         let (local, _) = local(data.path());
         let guard = Reported(local.clone());
@@ -1290,6 +1303,42 @@ mod tests {
         assert!(member::Allows::allows(&guard, 2, false).is_err(), "stale");
         local.expire();
         assert!(local.report.lock().unwrap().is_none());
+    }
+
+    /// The tests of this binary that reach the agent's process-wide status (`inventory`) through
+    /// [`Local::report`] or [`Local::expire`] hold this, one at a time: no other test of this
+    /// binary calls them.
+    static INVENTORY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// #141 PR 2: the member fault the node's status carries is the controller program's word,
+    /// relayed from its fresh report only: a report with it sets it, one without clears it, and
+    /// once the report is past its time and forgotten there is none.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_of_the_program_sets_and_clears_the_member_fault() {
+        use torngat_agent::inventory::member_fault;
+        use torngat_local::server::Handler;
+        let _one = INVENTORY.lock().await;
+        let data = tempfile::tempdir().unwrap();
+        write(data.path(), &node(None, Role::Agent));
+        let (local, _) = local(data.path());
+        torngat_agent::inventory::set_member_fault(None);
+        let stuck = || Report {
+            member_fault: Some("cannot_catch_up".into()),
+            ..Report::default()
+        };
+        Handler::report(&*local, stuck()).await.unwrap();
+        assert_eq!(member_fault().as_deref(), Some("cannot_catch_up"));
+        Handler::report(&*local, Report::default()).await.unwrap();
+        assert_eq!(member_fault(), None, "cleared by a report without it");
+        Handler::report(&*local, stuck()).await.unwrap();
+        assert_eq!(member_fault().as_deref(), Some("cannot_catch_up"));
+        tokio::time::advance(REPORT_STALE / 2).await;
+        local.expire();
+        assert_eq!(member_fault().as_deref(), Some("cannot_catch_up"), "fresh");
+        tokio::time::advance(REPORT_STALE).await;
+        local.expire();
+        assert_eq!(member_fault(), None, "stale");
+        assert_eq!(local.member_fault(), None);
     }
 
     /// D1 (owner, #144): the switch to the controller's role reads `keys_held` of a fresh report

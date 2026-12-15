@@ -201,19 +201,22 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
 - **Node states: health per role** (#167 PR 6; owner's decisions Q255 b, Q266 a and the derived placement).
   `status.roles` lists each role a node holds or that is being removed from it, with `compute`'s placement (`set`,
   `effective`, `from`: `node`, `role` or `health`, and with `health` its `reason`) and each role's health: `state`
-  (`starting`, `ready`, `error`, `removing`, `unknown`; `off` only in the last health of an offline
-  node's role), a pinned lowercase `reason`, `since`, counts and a `message` for people. It is a view: the API builds it at each read
-  (`roles_view` in `api/src/node/health.rs`, called by `with_server_status`) from the node record and
-  `status.role_removals`, never stores it and never takes it from input. `compute` is `removing` while its removal is
-  not over (the controller's record, so whatever the node reports), else from the node's compute report: `active` is
-  `ready` (with `instances`), `active` with an `error` token is `error` (the agent sets `no_acceleration` while its
-  kept roles hold `compute` and `/dev/kvm` is absent, the test of the trait `kvm`), absent, `off` or `held` while held
-  is `starting`, kept while not held is `removing` (`node_still_holds`), a later release's state is `unknown`. Only
-  `ready` takes work: the scheduler reads the same function on the stored record, which holds no removal list (a role
-  being removed is not held). The member roles show `removing`, their member record's state or `error` (display
-  only); `storage` and `gateway` are listed by name. `since` is the removal's time, or `status.compute_since`, which
-  `Register` stamps when the report's state or error changes. `NodePhase` has `provisioning`, `joining`, `active` and
-  `decommissioned`; only `active` is in service (`identity::in_service`).
+  (`starting`, `ready`, `error`, `removing`, `unknown`; `off` only in the last health of an offline node's role), a
+  pinned lowercase `reason`, `since`, counts and a `message` for people. It is a view: the API builds it at each
+  read (`roles_view` in `api/src/node/health.rs`, called by `with_server_status`) from the node record and
+  `status.role_removals`, never stores it and never takes it from input. `compute` is `removing` while its removal
+  is not over (the controller's record, so whatever the node reports), else from the node's compute report: `active`
+  is `ready` (with `instances`), `active` with an `error` token is `error` (the agent sets `no_acceleration` while
+  its kept roles hold `compute` and `/dev/kvm` is absent, the test of the trait `kvm`), absent, `off` or `held`
+  while held is `starting`, kept while not held is `removing` (`node_still_holds`), a later release's state is
+  `unknown`. Only `ready` takes work: the scheduler reads the same function on the stored record, which holds no
+  removal list (a role being removed is not held). The member roles show `removing` (their removal not over),
+  `error` (display only: `member_error`, then `cannot_catch_up` when the node reports `status.member_fault`, #141,
+  before the member record's state, its `removing` and `removed` included), else their member record's state;
+  `storage` and `gateway` are listed by name. `since` is the removal's time, or `status.compute_since`
+  (`status.member_fault_since` for the member fault), which `Register` stamps when the report's state or error
+  changes. `NodePhase` has `provisioning`, `joining`, `active` and `decommissioned`; only `active` is in service
+  (`identity::in_service`).
 - **Node states: reachability** (#167 PR 7; owner's decision Q267 a). `status.reachability` (`state` `online` or
   `offline`, `since`, and with `offline` `last_seen`) is server-set and display only. The leader's liveness table
   (soft state, `LIVENESS_TIMEOUT` 10 s) still decides placement and image imports; reachability records only its
@@ -796,29 +799,34 @@ of the model from day one.
   first, and its store and keys are wiped at its next start as a plain node, whose agent dials its list
   (a `node.json` without a `controller` address takes the list's first other controller as its
   address).
-- A member that was away (#141, `torngat_peer::leader`, `Watch::ask` in `crates/torngatd/src/meeting.rs`): a
-  replica that missed the whole addition of a controller refuses that controller (its records do not hold it),
-  so when that controller leads, the replica asks, at each 10 s sample without a working leader, every voter of
-  its committed membership (the union of both sets of a joint one) it holds as a controller (`Cluster.Leader`, over the dialer's kept connection to each)
-  which leader it follows; only a controller that votes in its own committed membership names one, from a read
-  behind its leader's read index. A leader the replica's records do not take (its record a controller's, pinned
-  with its key, and its id a voter here) is introduced only when more than half of those voters (the replica
-  itself counted when it votes, never as an answer) name the same id, node, address and key hash in one round,
-  and its key is pinned for no other record here; with no record of its id, its id must also not be below the id
-  counter, and with one, that record must be its node's, neither removed nor removing, unpinned or pinned with its
-  key (a snapshot or the appends can bring it before its promotion; the bootstrap rule's test for a named leader,
-  Q153 a). It is held in memory for 60 s from the last round that agreed on it (a sample without a leader takes at
-  most about 31 s), and may send only appends and snapshots, under its own id, until the records take it; it ends
-  too when its record is another node's or key's, or ended, and when a round agrees on another leader (one the
-  records take, or one dropped). After 60 s without a working leader, and with no agreed leader (a dropped one
-  is none) in that time, the round of the last sample decides what the member reports, once a minute (Q273 b; a
-  sample whose read failed for another cause, such as a store error, makes no round and reports nothing): some
-  voter named a leader but none a majority named could be taken (one of three voters replaced while it was away,
-  or down, or a leader its records refuse), none gave an answer it can use, or none could be asked, and it cannot
-  catch up by itself, logged at error (the second line says to check the network first),
-  and the operator takes its role away and gives it back (docs/admin/nodes.md, "A controller that was away too
-  long"); every answer `NONE`, whatever their number, and the cluster has no leader, logged at warn, with no
-  repair.
+- A member that was away (#141, `torngat_peer::leader`, `Watch::ask` in `crates/torngatd/src/meeting.rs`): a replica
+  that missed the whole addition of a controller refuses that controller (its records do not hold it), so when that
+  controller leads, the replica asks, at each 10 s sample without a working leader, every voter of its committed
+  membership (the union of both sets of a joint one) it holds as a controller (`Cluster.Leader`, over the dialer's
+  kept connection to each) which leader it follows; only a controller that votes in its own committed membership
+  names one, from a read behind its leader's read index. A leader the replica's records do not take (its record a
+  controller's, pinned with its key, and its id a voter here) is introduced only when more than half of those voters
+  (the replica itself counted when it votes, never as an answer) name the same id, node, address and key hash in one
+  round, and its key is pinned for no other record here; with no record of its id, its id must also not be below the
+  id counter, and with one, that record must be its node's, neither removed nor removing, unpinned or pinned with
+  its key (a snapshot or the appends can bring it before its promotion; the bootstrap rule's test for a named
+  leader, Q153 a). It is held in memory for 60 s from the last round that agreed on it (a sample without a leader
+  takes at most about 31 s), and may send only appends and snapshots, under its own id, until the records take it;
+  it ends too when its record is another node's or key's, or ended, and when a round agrees on another leader (one
+  the records take, or one dropped). After 60 s without a working leader, and with no agreed leader (a dropped one
+  is none) in that time, once its replica has seen its own id in its committed membership (Q280 b: a member still
+  joining reports nothing and logs no line, a round started before that is never reported, and its 60 s count from
+  then at the earliest, Q283 a), the round of the last sample decides what the member reports, once a minute (Q273
+  b; a sample whose read failed for another cause, such as a store error, makes no round and reports nothing): some
+  voter named a leader but none a majority named could be taken (one of three voters replaced while it was away, or
+  down, or a leader its records refuse), none gave an answer it can use, or none could be asked, and it cannot catch
+  up by itself, logged at error (the second line says to check the network first), and the operator takes its role
+  away and gives it back (docs/admin/nodes.md, "A controller that was away too long"); every answer `NONE`, whatever
+  their number, and the cluster has no leader, logged at warn, with no repair. While it cannot catch up, the
+  controller program reports `member_fault: cannot_catch_up` to the agent (`Guard::fault`, at its next report),
+  which relays it from a fresh report only in `status.member_fault`; `Register` stamps `status.member_fault_since`
+  when it changes, and the member role's health shows `error`, `cannot_catch_up` (#141 PR 2, Q261). The node's word:
+  shown, acted on by nothing.
 - Removal of a voter: one rule (`torngat_members::voter_removal`), checked by the API when the role is taken
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a

@@ -361,6 +361,7 @@ fn the_reason_codes_are_these() {
             "later_state",
             "member_error",
             "removal_unreadable",
+            "cannot_catch_up",
         ]
     );
     assert_eq!(
@@ -578,4 +579,138 @@ fn needs_configuration_is_reserved_and_never_set() {
         }
     }
     assert!(seen > 100, "{seen}");
+}
+
+/// #141 PR 2 (Q261): a member role whose node reports that its copy of the store cannot catch up
+/// by itself shows `error`, reason `cannot_catch_up`, since the controller stamped the report,
+/// with a message that points to the admin guide; for `controller` and for `standby-controller`.
+/// A removal comes first (the controller's own record), and so does a membership that cannot be
+/// told (the controller's own reading); otherwise the fault comes before the member record's
+/// state. A token a later release adds is shown as it comes. Display only: no placement.
+#[test]
+fn a_member_that_cannot_catch_up_shows_error_on_its_role() {
+    use HealthState::*;
+    for (role, kind) in [
+        (Role::Controller, MemberKind::Controller),
+        (Role::StandbyController, MemberKind::NonVoting),
+    ] {
+        let mut n = node(&[role.name()], Value::Null);
+        for state in [MemberState::Voter, MemberState::Learner, MemberState::Ready] {
+            n.status.member = Some(MemberStatus {
+                kind,
+                ..member(state)
+            });
+            n.status.member_fault = Some(crate::node::MEMBER_FAULT_CANNOT_CATCH_UP.into());
+            n.status.member_fault_since = Some(at(300));
+            let h = n.health_of(role).unwrap();
+            assert_eq!(
+                (h.state, h.reason.as_deref(), h.since),
+                (Error, Some(HEALTH_CANNOT_CATCH_UP), Some(at(300))),
+                "{role:?} {state:?}"
+            );
+            assert!(
+                h.message.contains(
+                    "cannot catch up by itself; see the admin guide, 'A controller that was away \
+                     too long'"
+                ),
+                "{}",
+                h.message
+            );
+            let view = roles_view(&n);
+            assert_eq!(view.len(), 1);
+            assert_eq!(view[0].placement, None);
+            assert_eq!(view[0].health.as_ref(), Some(&h));
+            // None: the member record's state again.
+            n.status.member_fault = None;
+            assert_ne!(
+                n.health_of(role).unwrap().state,
+                Error,
+                "{role:?} {state:?}"
+            );
+        }
+        // A token of a later release: shown as it comes.
+        n.status.member_fault = Some("a_later_fault".into());
+        let h = n.health_of(role).unwrap();
+        assert_eq!(
+            (h.state, h.reason.as_deref()),
+            (Error, Some("a_later_fault"))
+        );
+        assert_eq!(h.message, "error: the node reports a_later_fault");
+        // A membership that cannot be told comes first.
+        n.status.member_fault = Some(HEALTH_CANNOT_CATCH_UP.into());
+        n.status.member_error = Some("a member record cannot be read".into());
+        let h = n.health_of(role).unwrap();
+        assert_eq!(h.reason.as_deref(), Some(HEALTH_MEMBER_ERROR));
+        n.status.member_error = None;
+        // A removal comes first.
+        n.status.role_removals = vec![RoleRemoval {
+            role,
+            compute: None,
+            member: Some(1),
+            ..removal(None)
+        }];
+        let h = n.health_of(role).unwrap();
+        assert_eq!(
+            (h.state, h.reason.as_deref(), h.since),
+            (Removing, None, Some(at(50)))
+        );
+        // A role the node does not hold, with no removal: no entry, whatever the node says.
+        n.status.role_removals.clear();
+        n.spec.roles.clear();
+        assert_eq!(n.health_of(role), None);
+        assert!(roles_view(&n).is_empty());
+    }
+}
+
+/// #141 PR 2 with #167 PR 7 (spec 4.7): the node offline (row 2) comes before its fault. An
+/// offline node's member role shows `unknown` / `node_offline` even with `cannot_catch_up` stored,
+/// and the fault under `last`; `health_of`, which no decision reads offline, still gives the fault.
+#[test]
+fn an_offline_node_s_controller_role_shows_unknown_with_its_fault_last() {
+    use HealthState::*;
+    for (role, kind) in [
+        (Role::Controller, MemberKind::Controller),
+        (Role::StandbyController, MemberKind::NonVoting),
+    ] {
+        let mut n = node(&[role.name()], Value::Null);
+        n.status.member = Some(MemberStatus {
+            kind,
+            ..member(MemberState::Voter)
+        });
+        n.status.member_fault = Some(crate::node::MEMBER_FAULT_CANNOT_CATCH_UP.into());
+        n.status.member_fault_since = Some(at(100));
+        let n = offline(n, Some(150));
+        let h = shown(&n, role).unwrap().health.unwrap();
+        assert_eq!(
+            (h.state, h.reason.as_deref(), h.since),
+            (Unknown, Some(HEALTH_NODE_OFFLINE), Some(at(200))),
+            "{role:?}"
+        );
+        let last = h.last.unwrap();
+        assert_eq!(
+            (last.state, last.reason.as_deref()),
+            (Error, Some(HEALTH_CANNOT_CATCH_UP)),
+            "{role:?}"
+        );
+        assert_eq!(h.last_time, Some(at(150)), "{role:?}");
+        let own = n.health_of(role).unwrap();
+        assert_eq!(
+            (own.state, own.reason.as_deref()),
+            (Error, Some(HEALTH_CANNOT_CATCH_UP))
+        );
+    }
+}
+
+/// #141 PR 2: the member role's health with the fault on the wire: a known answer, only ever
+/// added to.
+#[test]
+fn the_cannot_catch_up_known_answer() {
+    let mut n = node(&["controller"], Value::Null);
+    n.status.member = Some(member(MemberState::Voter));
+    n.status.member_fault = Some("cannot_catch_up".into());
+    n.status.member_fault_since = Some(at(300));
+    let text = r#"[{"role":"controller","health":{"state":"error","reason":"cannot_catch_up","since":"1970-01-01T00:05:00Z","message":"error: this controller's copy of the store cannot catch up by itself; see the admin guide, 'A controller that was away too long'"}}]"#;
+    assert_eq!(serde_json::to_string(&roles_view(&n)).unwrap(), text);
+    let back: Vec<RoleStatus> = serde_json::from_str(text).unwrap();
+    assert_eq!(back, roles_view(&n));
 }

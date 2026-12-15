@@ -373,7 +373,7 @@ of `node`, `role` or `health` closed it; with `health`, a `reason`) and a `healt
 |---|---|---|
 | `starting` | the role is given and the node does not run it yet | `not_reported` (the node has said nothing of it: just given, a report that was refused, or after a restore), `not_started` (the node has not taken the role yet) |
 | `ready` | the node runs it; `instances` is how many the node keeps | |
-| `error` | the node says it cannot do the role's work | `no_acceleration` ([below](#a-node-without-hardware-acceleration)); a word a later release adds is shown as it comes; `member_error` for a member role whose membership cannot be told |
+| `error` | the node says it cannot do the role's work | `no_acceleration` ([below](#a-node-without-hardware-acceleration)); a word a later release adds is shown as it comes; `member_error` for a member role whose membership cannot be told; `cannot_catch_up` for a member role whose copy of the store cannot catch up by itself ([A controller that was away too long](#a-controller-that-was-away-too-long)) |
 | `removing` | the role is being taken away; `removal` and `holders` say where its removal is | `waiting`, `force_waits`, `forced`; `node_still_holds` (the role is gone and the node still keeps its compute side) |
 | `unknown` | it cannot be told | `node_offline` (the node is offline, [below](#a-node-that-is-offline)), `later_state` (the node reports a state of a later release), `removal_unreadable` (the record of its removal cannot be read) |
 
@@ -738,11 +738,22 @@ up, still controllers, and to name the same leader. In a cluster of three contro
 it was away is enough to stop it: of the three it knows, only one is left to answer, and one of three is not more than
 half. This is on purpose: a single controller never decides alone which leader a returning member takes.
 
-After a minute without a leader, its log says which case it is in, once a minute, with how many controllers it
-knows (`known`), asked (`asked`) and answered (`answered`). Meanwhile `torngat member list`, on the leader, shows it
-far `BEHIND`, with a `LAST CONTACT` that keeps growing. Before acting on one of the error lines, first check that
-more than half of the controllers are up and have a leader (`torngat member list` answers); during a loss of
-majority do nothing to this member.
+After a minute without a leader, its node shows it: the `controller` (or `standby-controller`) role's health is
+`error`, reason `cannot_catch_up` (`torngat node get <node>`, in `status.roles`; the node's own report is in
+`status.member_fault`), since the controller last stored a change of it (a restart of the node's agent or controller
+program can move that time to its next report). A node still joining never shows it: until the cluster has added its
+member, the role stays `starting` and the log says nothing of this, however long the join takes. Once added, its
+minute without a leader counts from then. This is the node's own word and nothing acts on it; it clears once the
+member catches up, or within about half a minute once its controller program stops reporting. After all its voters
+were down for more than a minute, a member may still show `cannot_catch_up` for up to about 11 seconds once a leader
+is back (until its next check, every 10 seconds, plus the second its report takes), then it clears. A node that cannot
+reach any controller cannot report it: it shows `offline` and its role `unknown` (`node_offline`), with its last
+health under `last` ([A node that is offline](#a-node-that-is-offline)); its log and `torngat member list` are what
+you have. Its log says which case it is in, once a minute, with how many controllers it knows (`known`), asked
+(`asked`) and answered (`answered`); the role's health is the same for the three error cases below. Meanwhile `torngat
+member list`, on the leader, shows it far `BEHIND`, with a `LAST CONTACT` that keeps growing. Before acting on one of
+the error lines, first check that more than half of the controllers are up and have a leader (`torngat member list`
+answers); during a loss of majority do nothing to this member.
 
 - At error: `no leader a majority of the controllers this member knows name could be taken: it cannot catch up by
   itself; see the admin guide, 'A controller that was away too long'`. Some of the controllers it knows name a

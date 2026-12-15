@@ -1887,10 +1887,10 @@ async fn report(
 }
 
 /// Keeps the controller's copy of the node's status current, from what the session registered
-/// (`last`): the host status at once and every [`HOST_EVERY`], and as soon as the membership or
-/// the compute report changes; the inventory at once (the session registers without asking the
-/// disks, which can take a while), then every [`INVENTORY_EVERY`]. Only a status that changed is
-/// sent.
+/// (`last`): the host status at once and every [`HOST_EVERY`], and as soon as the membership, the
+/// member fault or the compute report changes; the inventory at once (the session registers
+/// without asking the disks, which can take a while), then every [`INVENTORY_EVERY`]. Only a
+/// status that changed is sent.
 async fn refresh_inventory(
     mut client: ControlClient<Channel>,
     mut last: torngat_api::node::NodeStatus,
@@ -1910,12 +1910,14 @@ async fn refresh_inventory(
         let keys = inventory::controller_keys();
         let runs = inventory::runs_controller();
         let refusal = inventory::controller_refusal().map(str::to_owned);
+        let fault = inventory::member_fault();
         let membership = inventory::membership();
         let compute = kept.compute_report();
         if host != last.host
             || keys != last.controller_keys
             || runs != last.runs_controller
             || refusal != last.controller_refusal
+            || fault != last.member_fault
             || membership != last.membership
             || compute != last.compute
         {
@@ -1924,6 +1926,7 @@ async fn refresh_inventory(
                 controller_keys: keys,
                 runs_controller: runs,
                 controller_refusal: refusal,
+                member_fault: fault,
                 membership,
                 compute: compute.clone(),
                 ..last.clone()
@@ -1944,8 +1947,9 @@ async fn refresh_inventory(
         kept.0
             .looks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // The membership is sent at once when it changes (`inventory::set_membership`), and so
-        // is the compute report (`Kept::compute_report`).
+        // The membership and the member fault are sent at once when they change
+        // (`inventory::set_membership`, `inventory::set_member_fault`), and so is the compute
+        // report (`Kept::compute_report`).
         tokio::select! {
             () = tokio::time::sleep(HOST_EVERY) => {}
             () = inventory::changed() => {}

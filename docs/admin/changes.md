@@ -26,6 +26,15 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A controller that cannot catch up shows it in its role's health
+
+- A controller or a standby whose copy of the store cannot catch up by itself
+  ([A controller that was away too long](nodes.md#a-controller-that-was-away-too-long)) now shows it on its node: the
+  `controller` or `standby-controller` role's health is `error`, reason `cannot_catch_up`. Before, only its log and
+  `torngat member list` said so.
+- `status.member_fault` (the node's report, `cannot_catch_up` now) and `status.member_fault_since` (set by the server)
+  are new. They are shown only: nothing acts on them. A controller of the previous version ignores them.
+
 ## A node is known by its id, not only its name (breaking)
 
 - Each node has a unique id, made when it joins, which its record (`metadata.uid`) and its identity hold. An instance,
