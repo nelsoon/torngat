@@ -2869,7 +2869,11 @@ pub async fn reconcile<R: Runtime>(
             continue;
         }
         if !holdback.allows(
-            instance_gives_back(inst, phase, reported.get(&uid)),
+            instance_gives_back(
+                inst,
+                phase,
+                reported.get(&uid).map(|(p, g, _)| (p.as_str(), *g)),
+            ),
             tokio::time::Instant::now(),
         ) {
             continue;
@@ -2924,12 +2928,13 @@ pub async fn reconcile<R: Runtime>(
 /// Whether a report of `inst` in `phase` gives back, so is never held back: it is the one that
 /// newly confirms the instance's delete, as the controller exempts it (`confirms_delete`, #158).
 /// That is: marked deleted, stopped (reported at the generation that carries the delete), and not
-/// already reported so (`last`). Any other report of a deleting instance (a stop that failed)
-/// costs a write the controller charges, and waits for the hint like the rest.
-fn instance_gives_back(inst: &Instance, phase: &str, last: Option<&(String, u64, String)>) -> bool {
+/// already reported so (`last`: the phase and generation last sent). Any other report of a deleting
+/// instance (a stop that failed) costs a write the controller charges, and waits for the hint like
+/// the rest. Public for the load tool's fake nodes, which hold back as the agent does.
+pub fn instance_gives_back(inst: &Instance, phase: &str, last: Option<(&str, u64)>) -> bool {
     inst.metadata.delete_time.is_some()
         && phase == "stopped"
-        && last.is_none_or(|(p, g, _)| p != "stopped" || *g < inst.metadata.generation)
+        && last.is_none_or(|(p, g)| p != "stopped" || g < inst.metadata.generation)
 }
 
 /// Longest message the controller accepts.
@@ -3099,25 +3104,24 @@ mod tests {
             }))
             .unwrap()
         };
-        let last = |phase: &str, g: u64| Some((phase.to_owned(), g, String::new()));
         let deleting = inst(true);
         // Stopped at the delete's generation, not reported so before: gives back.
         assert!(instance_gives_back(&deleting, "stopped", None));
         assert!(instance_gives_back(
             &deleting,
             "stopped",
-            last("running", 1).as_ref()
+            Some(("running", 1))
         ));
         assert!(instance_gives_back(
             &deleting,
             "stopped",
-            last("stopped", 1).as_ref()
+            Some(("stopped", 1))
         ));
         // Stopped at that generation already: not new.
         assert!(!instance_gives_back(
             &deleting,
             "stopped",
-            last("stopped", 2).as_ref()
+            Some(("stopped", 2))
         ));
         // Deleting, but not stopped (a stop that failed, or still going): charged.
         for phase in ["failed", "running", "starting"] {

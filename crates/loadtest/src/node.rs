@@ -402,10 +402,10 @@ where
     for i in instances {
         let phase = phase(i);
         let now = (i.metadata.generation, phase);
-        let gives_back = i.metadata.delete_time.is_some();
-        if reported.get(&i.metadata.uid) == Some(&now)
-            || !holdback.allows(gives_back, tokio::time::Instant::now())
-        {
+        let last = reported.get(&i.metadata.uid);
+        // As the agent: only the report that newly confirms a delete gives back.
+        let gives_back = torngat_agent::instance_gives_back(i, phase, last.map(|&(g, p)| (p, g)));
+        if last == Some(&now) || !holdback.allows(gives_back, tokio::time::Instant::now()) {
             continue;
         }
         let r = timed_status(
