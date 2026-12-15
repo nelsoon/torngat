@@ -137,6 +137,8 @@ pub struct Controller {
     /// The control protocol numbers this controller speaks (this release's, unless a test builds
     /// a controller of another number: [`Controller::with_control_protocol`]).
     control_protocol: torngat_proto::protocol::Speaks,
+    /// The scheduler's placements in flight ([`scheduler::Placing`]).
+    placing: scheduler::Placing,
     /// The node index of the control service serving it, once one does (tests only:
     /// [`Controller::sync_stream_of`]).
     #[cfg(any(test, feature = "test-util"))]
@@ -168,6 +170,7 @@ impl Controller {
             leader: leader::Leader::unnamed(store.clone()),
             current: leader::Current::new(store.clone()),
             control_protocol: torngat_proto::protocol::Speaks::THIS_RELEASE,
+            placing: scheduler::Placing::default(),
             #[cfg(any(test, feature = "test-util"))]
             served_index: ServedIndex::default(),
             store,

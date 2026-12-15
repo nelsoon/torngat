@@ -38,6 +38,18 @@ fn oracle(
     is_live: impl Fn(usize, Uuid) -> bool,
     max_per_node: usize,
 ) -> Vec<Placement> {
+    oracle_refusing(nodes, instances, is_live, max_per_node, |_| false)
+}
+
+/// [`oracle`], the write of the `i`th pending instance refused when `refused(i)` (its instance
+/// changed since read): the old pass counted nothing for it and went on.
+fn oracle_refusing(
+    nodes: &[(Node, u64)],
+    instances: Rows,
+    is_live: impl Fn(usize, Uuid) -> bool,
+    max_per_node: usize,
+    refused: impl Fn(usize) -> bool,
+) -> Vec<Placement> {
     let uids: HashMap<_, Uuid> = nodes
         .iter()
         .map(|(n, _)| (&n.metadata.name, n.metadata.uid))
@@ -80,6 +92,9 @@ fn oracle(
             .filter_map(|(n, _)| room(n).map(|free| (free, n)))
             .max_by_key(|(free, _)| *free);
         let Some((_, node)) = best else { continue };
+        if refused(decision) {
+            continue;
+        }
         let uid = node.metadata.uid;
         *used.entry(uid).or_default() += inst.spec.memory_mib;
         *count.entry(uid).or_default() += 1;
@@ -112,6 +127,53 @@ fn decide(
         }
     }
     out
+}
+
+/// What the core places with writes in flight, as the pass does (#157 PR A2): each placement is
+/// assumed when decided; its answer comes once `window` placements are in flight (1: before the
+/// next decision), in the order they were sent; a refused one (`refused(i)` for the `i`th pending
+/// instance) is released. The placements written, in order of their answers, and the core after
+/// the last answer.
+fn decide_in_flight(
+    nodes: &[(Node, u64)],
+    instances: Rows,
+    is_live: impl Fn(usize, Uuid) -> bool,
+    max_per_node: usize,
+    refused: impl Fn(usize) -> bool,
+    window: usize,
+) -> (Vec<Placement>, Candidates) {
+    let Tally {
+        used,
+        count,
+        pending,
+    } = tally(nodes, instances);
+    let mut cands = Candidates::new(nodes, used, count, max_per_node);
+    let mut in_flight = std::collections::VecDeque::new();
+    let mut out = Vec::new();
+    let mut answer = |cands: &mut Candidates,
+                      (decision, pos, mem, key): (usize, usize, u64, Key)| {
+        if refused(decision) {
+            cands.release(pos, mem);
+        } else {
+            let node = &nodes[pos].0;
+            out.push((key, node.metadata.name.clone(), node.metadata.uid));
+        }
+    };
+    for (decision, (key, _, inst)) in pending.into_iter().enumerate() {
+        let mem = inst.spec.memory_mib;
+        if let Some(pos) = cands.best(mem, |p| is_live(decision, nodes[p].0.metadata.uid)) {
+            cands.assume(pos, mem);
+            in_flight.push_back((decision, pos, mem, key));
+        }
+        while in_flight.len() >= window {
+            let first = in_flight.pop_front().unwrap();
+            answer(&mut cands, first);
+        }
+    }
+    while let Some(first) = in_flight.pop_front() {
+        answer(&mut cands, first);
+    }
+    (out, cands)
 }
 
 /// A node as the generator holds it.
@@ -632,4 +694,92 @@ fn a_node_read_again_is_checked_as_the_old_pass_checked_it() {
     }
     // Both answers were compared.
     assert!(compared.iter().all(|&c| c >= 100), "{compared:?}");
+}
+/// Windows of writes in flight tried (#157 PR A2): 1 is an answer before the next decision; 64 is
+/// the pass's own.
+const WINDOWS: [usize; 4] = [1, 2, 8, super::WINDOW];
+
+/// #157 PR A2, the history of [`the_core_places_what_the_old_pass_places_after_every_step`] with
+/// writes in flight, some refused (their instance changed since read) and their room given back
+/// ([`Candidates::release`]):
+/// - with no write refused, the core places what the old algorithm places whatever the window:
+///   writes in flight change no decision;
+/// - with an answer before the next decision (window 1), it places what the old algorithm places
+///   when it counts nothing for a refused write;
+/// - in every window, after the last answer, what the core counts and the order of its nodes are
+///   exactly those of the placements written: a refused write leaves nothing behind.
+///
+/// The failure names its seed, step and window.
+#[test]
+fn writes_in_flight_and_refused_change_nothing_but_what_was_refused() {
+    let (mut refusals, mut differs) = (0, 0);
+    for seed in 0..SEEDS {
+        let mut rng = Rng(seed ^ 0xA2);
+        let mut model = Model::new(&mut rng, NODES);
+        for step in 0..STEPS {
+            for _ in 0..=rng.below(3) {
+                model.event(&mut rng);
+            }
+            let max = MAX_PER_NODE[rng.below(MAX_PER_NODE.len())];
+            let nodes = model.read_nodes();
+            let live = model.live();
+            let is_live = |_: usize, u: Uuid| live.contains(&u);
+            let pending = tally(&nodes, model.instance_rows()).pending.len();
+            let refused: HashSet<usize> = (0..pending).filter(|_| rng.chance(20)).collect();
+            let refuses = |i: usize| refused.contains(&i);
+            let old = oracle(&nodes, model.instance_rows(), is_live, max);
+            let old_refusing =
+                oracle_refusing(&nodes, model.instance_rows(), is_live, max, refuses);
+            for window in WINDOWS {
+                let at = format!("seed {seed} step {step} window {window}");
+                let (all, _) = decide_in_flight(
+                    &nodes,
+                    model.instance_rows(),
+                    is_live,
+                    max,
+                    |_| false,
+                    window,
+                );
+                assert_eq!(all, old, "{at}, none refused");
+                let (written, cands) =
+                    decide_in_flight(&nodes, model.instance_rows(), is_live, max, refuses, window);
+                if window == 1 {
+                    assert_eq!(written, old_refusing, "{at}");
+                } else {
+                    differs += usize::from(written != old_refusing);
+                }
+                // What is counted: what was there, and what was written.
+                let Tally {
+                    mut used,
+                    mut count,
+                    pending,
+                } = tally(&nodes, model.instance_rows());
+                let mem: HashMap<Key, u64> = pending
+                    .into_iter()
+                    .map(|(k, _, i)| (k, i.spec.memory_mib))
+                    .collect();
+                for (key, _, uid) in &written {
+                    *used.entry(*uid).or_default() += mem[key];
+                    *count.entry(*uid).or_default() += 1;
+                }
+                let fresh = Candidates::new(&nodes, used, count, max);
+                assert!(
+                    cands.snapshot() == fresh.snapshot(),
+                    "{at}: room left behind"
+                );
+            }
+            refusals += refused.len();
+        }
+    }
+    // The histories refuse writes, and with a wider window a refusal learnt late changes what
+    // follows (the room it held was counted meanwhile).
+    let steps = (SEEDS as usize) * STEPS;
+    assert!(
+        refusals >= steps / 2,
+        "{refusals} refusals in {steps} steps"
+    );
+    assert!(
+        differs >= 1,
+        "no window changed what was placed after a refusal"
+    );
 }
