@@ -735,7 +735,8 @@ After a minute without a leader, its node shows it: the `controller` (or `standb
 `error`, reason `cannot_catch_up` (`torngat node get <node>`, in `status.roles`; the node's own report is in
 `status.member_fault`), since the controller last stored a change of it (a restart of the node's agent or
 controller program can move that time to its next report). A node still joining never shows it: until the cluster
-has added its member, the role stays `starting` and the log says nothing of this, however long the join takes.
+has added its member, the role stays `starting` and the log says nothing of this, however long the join takes. Once
+added, its minute without a leader counts from then.
 This is the node's own word and nothing acts on it; it clears once
 the member catches up, or within about half a minute once its controller program stops reporting. A node that cannot
 reach any controller cannot report it: it shows `offline` and its role `unknown` (`node_offline`), with its last

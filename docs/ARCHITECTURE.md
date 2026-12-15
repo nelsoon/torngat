@@ -795,7 +795,8 @@ of the model from day one.
   too when its record is another node's or key's, or ended, and when a round agrees on another leader (one the
   records take, or one dropped). After 60 s without a working leader, and with no agreed leader (a dropped one
   is none) in that time, once its replica has seen its own id in its committed membership (Q280 b: a member still
-  joining reports nothing and logs no line, and a round started before that is never reported), the round of the
+  joining reports nothing and logs no line, a round started before that is never reported, and its 60 s count from
+  then at the earliest, Q283 a), the round of the
   last sample decides what the member reports, once a minute (Q273 b; a sample whose read failed for another
   cause, such as a store error, makes no round and reports nothing): some
   voter named a leader but none a majority named could be taken (one of three voters replaced while it was away,

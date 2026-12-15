@@ -256,6 +256,9 @@ struct Rounds {
 struct Seen {
     voters: std::collections::BTreeSet<NodeId>,
     members: std::collections::BTreeSet<NodeId>,
+    /// When this replica first saw its own id in `members` (Q283 a: a joined member's time
+    /// without a leader is counted from then at the earliest, [`Watch::report`]).
+    joined: Option<Instant>,
 }
 
 /// What a replica is now, confirmed ([`Watch::now`]).
@@ -359,12 +362,15 @@ impl Watch {
     /// learner ([`Seen`]): a member restarted with a membership that holds it has, at its watch's
     /// start; a joining one only once its addition is committed and in its copy (Q280 b).
     fn joined(&self) -> bool {
-        let own = self.wired.store.id();
+        self.joined_at().is_some()
+    }
+
+    /// When [`Watch::joined`] first held ([`Seen`]).
+    fn joined_at(&self) -> Option<Instant> {
         self.seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .members
-            .contains(&own)
+            .joined
     }
 
     /// Notes the members of `committed` ([`Watch::committed`]) as seen ([`Seen`]).
@@ -372,6 +378,9 @@ impl Watch {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         seen.voters.extend(voters);
         seen.members.extend(members);
+        if seen.joined.is_none() && seen.members.contains(&self.wired.store.id()) {
+            seen.joined = Some(Instant::now());
+        }
     }
 
     /// A read behind the leader's read index, now: a working leader if it is made, and the member
@@ -516,7 +525,7 @@ impl Watch {
     }
 
     /// What this replica reports (Q273 b), once it has had no working leader for
-    /// [`Timing::no_leader`], no refusal of it as removed is noted and no round in that time agreed
+    /// [`Timing::no_leader`] (counted from its join at the earliest, Q283 a), no refusal of it as removed is noted and no round in that time agreed
     /// on a leader (known or introduced; a dropped one is none), from the round of the last
     /// failed sample only ([`Last`]; a round made before this replica saw its own id in its
     /// committed membership is none, Q280 b: a member still joining reports nothing and its role
@@ -524,8 +533,11 @@ impl Watch {
     /// [`Report::NoLeader`]; some voter naming a leader is [`Stuck::Named`]; no answer it can use
     /// is [`Stuck::Unanswered`]; no voter to ask is [`Stuck::Unasked`].
     fn report(&self) -> Option<Report> {
+        // Q283 a: counted from the join at the earliest; a member joined at its watch's start (a
+        // restart with a membership that holds it) counts from its start, as before.
+        let since_joined = self.joined_at().map_or(Duration::ZERO, |j| j.elapsed());
         if self.refused.load(std::sync::atomic::Ordering::SeqCst)
-            || self.without_leader() < self.timing.no_leader
+            || self.without_leader().min(since_joined) < self.timing.no_leader
         {
             return None;
         }

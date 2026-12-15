@@ -2571,6 +2571,62 @@ async fn a_joining_member_reports_nothing_until_its_id_is_committed() {
     t.stop().await;
 }
 
+/// Q283 a: a joined member's minute without a leader counts from its join (the first time its
+/// replica saw its own id in its committed membership), not from its start. A standby whose
+/// addition is held back for twice `no_leader`, then cut off from all three voters as soon as it
+/// joined, reports nothing for `no_leader` after its join, then that it cannot catch up (before:
+/// at once, its time without a leader counted from its start).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_member_s_minute_without_a_leader_counts_from_its_join() {
+    let mut t = Three::form().await;
+    let (ca, uid) = (t.ca.clone(), t.uid);
+    t.m.push(Member::new(uid, 4).await);
+    let l = leader_of(&t.stores(&[1, 2, 3]), None).await;
+    let s = t.m[l as usize - 1].store().clone();
+    let record = torngat_members::Record {
+        kind: MemberKind::NonVoting,
+        state: MemberState::Adding,
+        ..t.m[3].record()
+    };
+    s.put(
+        torngat_members::record_key(4).unwrap(),
+        torngat_members::encode(&record).unwrap(),
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    torngat_members::pin(&s, 4, &t.m[3].spki).await.unwrap();
+    let boot = t.m[l as usize - 1].leader();
+    t.m[3].start(&ca, uid, Some(&boot)).await;
+    tokio::time::sleep(Q.no_leader * 2).await;
+    let w4 = t.m[3].watch();
+    assert!(w4.without_leader() >= Q.no_leader);
+    let raft = s.raft().clone();
+    let adding = tokio::spawn(async move { raft.add_learner(4, Node::default(), false).await });
+    within("joined", || w4.committed().1.contains(&4)).await;
+    let joined = Instant::now();
+    for i in [0, 1, 2] {
+        t.m[i].stop().await;
+    }
+    assert!(
+        Instant::now() < joined + Q.no_leader / 2,
+        "the voters took too long to stop"
+    );
+    while Instant::now() < joined + Q.no_leader - Q.sample * 2 {
+        assert_eq!(t.m[3].fault(), None, "reported within a minute of its join");
+        assert_eq!(
+            t.m[3].stuck_lines(),
+            0,
+            "logged within a minute of its join"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    within("it cannot catch up", || t.m[3].stuck()).await;
+    assert_eq!(t.m[3].fault(), Some("cannot_catch_up"));
+    let _ = adding.await;
+    t.stop().await;
+}
+
 /// Q280 b: a round started before the joining member saw its own id in its committed
 /// membership is never reported, even when it ends after. The standby's addition is held
 /// uncommitted (two voters down), so its copy commits the three voters without it, and its round
