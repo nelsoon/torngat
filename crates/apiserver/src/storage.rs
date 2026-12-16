@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use crate::crud::{Input, Kind, Params, Update, any, invalid};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, body, decode, name, project_scope, query, store_key,
+    DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, name, project_scope, query,
+    store_key,
 };
 use crate::{ApiError, AppState};
 
@@ -361,6 +362,21 @@ pub async fn create_volume(
     segs.extend(scope.segments());
     segs.push(&rid);
     let key = store_key("ops", &segs)?;
+    // From the claim on in a task of its own (#157, owner's decision Q352 a): a client that goes
+    // away must not stop an attempt between its create and its undo.
+    in_own_task(create_requested(st, scope, n, input, key))
+        .await
+        .map(Json)
+}
+
+/// The rest of [`create_volume`] for a request with a request id, whose record is at `key`.
+async fn create_requested(
+    st: AppState,
+    scope: Scope,
+    n: Name,
+    input: Input<VolumeSpec>,
+    key: Key,
+) -> Result<Volume, ApiError> {
     let target = VOLUMES.full_name(&scope, &n);
     let rec = VolumeRequest {
         target: target.clone(),
@@ -399,13 +415,13 @@ pub async fn create_volume(
             )
             .await
         {
-            Ok(_) => return Ok(Json(volume)),
+            Ok(_) => return Ok(volume),
             Err(StoreError::PreconditionFailed { .. }) => rec = request_record(&st, &key).await?.0,
             Err(e) => return Err(e.into()),
         }
     }
     if rec.created == volume.metadata.create_time {
-        return Ok(Json(volume));
+        return Ok(volume);
     }
     // Another attempt's volume was deleted while this one was about to create it: undo.
     if mine {
