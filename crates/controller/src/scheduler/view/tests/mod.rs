@@ -250,6 +250,7 @@ fn every_store_error_is_refused_or_unknown() {
         (StoreError::InvalidTransaction(String::new()), Refused),
         (StoreError::TransactionTooLarge, Refused),
         (StoreError::NotLeader { leader: None }, Refused),
+        (StoreError::Refused(String::new()), Refused),
         (StoreError::WatchLagged, Unknown),
         (StoreError::Closed, Unknown),
         (StoreError::Unavailable, Unknown),
