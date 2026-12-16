@@ -864,18 +864,21 @@ impl Store {
         }
         #[cfg(feature = "test-util")]
         let held = key.clone();
-        let written = self
-            .write(Command::Put {
-                key,
-                value,
-                precondition,
-            })
-            .await;
+        let put = Command::Put {
+            key,
+            value,
+            precondition,
+        };
+        #[cfg(not(feature = "test-util"))]
+        return self.write(put).await;
         #[cfg(feature = "test-util")]
-        if written.is_ok() {
-            Pause::hold(&self.put_pause, &held).await;
+        {
+            let written = self.write(put).await;
+            if written.is_ok() {
+                Pause::hold(&self.put_pause, &held).await;
+            }
+            written
         }
-        written
     }
 
     /// Deletes `key` if `precondition` holds. Deleting a missing key with

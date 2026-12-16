@@ -70,13 +70,25 @@ pub(crate) fn now() -> OffsetDateTime {
 }
 
 /// Runs `work` in a task of its own and returns its result: hyper drops a request's future when
-/// its client goes away, which does not stop `work` halfway. A panic in it is an internal error.
+/// its client goes away, which does not stop `work` halfway. A panic in it is an internal error
+/// (its text is logged, never sent). An error that no client waits for any more is logged.
 pub(crate) async fn in_own_task<T: Send + 'static>(
     work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
-    tokio::spawn(work)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let done = tokio::spawn(work)
+            .await
+            .unwrap_or_else(|e| Err(ApiError::Internal(e.to_string())));
+        if let Err(Err(e)) = answer.send(done) {
+            e.log_unanswered();
+        }
+    });
+    answered.await.unwrap_or_else(|_| {
+        Err(ApiError::Internal(
+            "a request's task ended without its result".into(),
+        ))
+    })
 }
 
 // ---------- instances ----------
@@ -1603,6 +1615,28 @@ pub async fn list_nodes(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    /// A panic in a request's own task is an internal error, and its text does not reach the
+    /// client.
+    #[tokio::test]
+    async fn a_panic_in_a_requests_task_is_an_internal_error_and_its_text_stays_here() {
+        let fail = std::hint::black_box(true);
+        let work = async move {
+            if fail {
+                panic!("the panic's own text");
+            }
+            Ok(())
+        };
+        let e = in_own_task(work).await.unwrap_err();
+        assert!(matches!(e, ApiError::Internal(_)), "{e:?}");
+        let resp = axum::response::IntoResponse::into_response(e);
+        assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(!body.contains("panic"), "{body}");
+    }
     use serde_json::json;
     use torngat_members::removal::{self, Removal};
     use torngat_store::Precondition;
