@@ -157,6 +157,19 @@ pub fn default_config() -> Config {
     }
 }
 
+/// [`default_config`] for a store opened by an offline command that refuses before it writes
+/// (`torngatd set-admin-key`, `new-recovery-code`): leader restore off, so that opening a store
+/// whose vote is this node's, committed (it was the leader of several voters), saves no vote of
+/// the next term (openraft `Config::enable_leader_restore`; `None`, its default at the time of
+/// writing, means on). A refusal then leaves the store as it was (#235). A single voter whose
+/// vote names itself still leads at once (openraft `Engine::elect_if_due`).
+pub fn offline_config() -> Config {
+    Config {
+        enable_leader_restore: Some(false),
+        ..default_config()
+    }
+}
+
 /// The most a linearizable read waits before it answers [`StoreError::Unavailable`]: for the
 /// leader's read index (a quorum acknowledges that it still leads) and for this replica to apply
 /// what was committed before the read began, both within this one bound.
@@ -1818,9 +1831,26 @@ mod tests {
         assert_eq!(c.install_snapshot_timeout, 10_000);
         assert_eq!(c.max_payload_entries, 16);
         assert_eq!(c.enable_pre_vote, Some(true));
+        assert_eq!(c.enable_leader_restore, None, "on: openraft's default");
         // The bound an append can reach, which the peer transport's message limit must take.
         let max_entry = MAX_VALUE_LEN + key::MAX_KEY_LEN;
         assert!(c.max_payload_entries as usize * max_entry <= 17 * 1024 * 1024);
+    }
+
+    /// The offline settings are the replicas' with leader restore off, and no other change.
+    #[test]
+    fn offline_settings() {
+        let c = offline_config().validate().unwrap();
+        assert_eq!(c.enable_leader_restore, Some(false));
+        let c = Config {
+            enable_leader_restore: None,
+            ..c
+        };
+        // `Config` has no `PartialEq`; its `Debug` names every field.
+        assert_eq!(
+            format!("{c:?}"),
+            format!("{:?}", default_config().validate().unwrap())
+        );
     }
 
     /// The store's bounds and why they hold together (see their documentation): a read outlasts
