@@ -358,9 +358,10 @@ as the first time.
 
 A standby kept with `--keep-standby` normally drops its copy and joins again by itself within a few minutes, under a
 new, higher member number (`torngat member list` shows it). If it has not after about five minutes (its node logs
-`cannot act on this node's membership` and its old member row shows `failed`), stop `torngatd` and
-`torngat-controller` on it and run `torngatd member reset` (a standby is not asked to confirm), then start `torngatd`
-again: the node reports that it holds no membership, and the recovered controller makes it a member again.
+`cannot act on this node's membership` and its old member row still shows `in progress`; it turns `failed` after ten
+minutes), stop `torngatd` and `torngat-controller` on it and run `torngatd member reset` (a standby is not asked to
+confirm), then start `torngatd` again: the node reports that it holds no membership, and the recovered controller
+makes it a member again.
 
 A standby not kept loses its role, but it is not told to leave while the recovered controller runs: its removal
 shows `in progress` in `torngat member list`, then `failed` after ten minutes, and its node logs, once a minute,
