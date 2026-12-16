@@ -64,6 +64,20 @@ impl ApiError {
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         }
     }
+
+    /// Logs this error of a request whose client went away: its status, and an internal error's
+    /// detail; other messages are left out, as they may quote the request.
+    pub(crate) fn log_unanswered(&self) {
+        let detail = match self {
+            ApiError::Internal(d) => d.as_str(),
+            _ => "",
+        };
+        tracing::warn!(
+            status = self.parts().1,
+            detail,
+            "a request ended in an error after its client went away"
+        );
+    }
 }
 
 impl From<StoreError> for ApiError {
