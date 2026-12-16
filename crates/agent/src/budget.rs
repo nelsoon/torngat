@@ -11,8 +11,9 @@
 //!   [`NO_HINT`] (also when the header does not read as a number), plus up to a quarter of it at
 //!   random, so that nodes refused together do not come back together. No charged report is sent
 //!   before it is over.
-//! - A report that gives something back (an instance being deleted, a volume `deleted` or closed,
-//!   a pool `released`) is sent all the same: the controller never refuses those for the budget.
+//! - A report that gives something back (an instance reported stopped that newly confirms its
+//!   delete, a volume `deleted` or closed, a pool `released`) is sent all the same: the controller
+//!   never refuses those for the budget.
 //! - `CANCELLED` on a report (the controller cut a call at its server timeout) is taken as a
 //!   refusal with no hint, except the [`CANCELLED_IN_A_ROW`]th in a row with no report taken in
 //!   between: that one is handled as before (it ends the session), so that a controller that cuts
