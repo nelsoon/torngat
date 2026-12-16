@@ -1081,7 +1081,7 @@ pub(super) async fn make_history(shared: Arc<Shared>) {
                             "making the history fails, as a test asked".into(),
                         ));
                     }
-                    crate::sync_history::ensure_history(&shared.store).await
+                    crate::sync_history::ensure_history(&shared.seam).await
                 };
                 match tokio::time::timeout(STORE_CALL, made).await {
                     Ok(Ok(made)) => {

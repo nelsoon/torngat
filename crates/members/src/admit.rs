@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 
 use torngat_api::node::{MemberKind, Node, NodePhase, PEER_PORT, Role};
 use torngat_pki::{BootPolicy, KeyStorage, NodeIdentity, TpmPolicy};
-use torngat_store::{Key, Store};
+use torngat_store::{Key, Kv};
 
 use crate::{MemberError, Members, NewMember};
 
@@ -62,10 +62,10 @@ pub fn peer_address(node: &Node) -> Option<SocketAddr> {
 
 /// A JSON value at `key`, if it is there (an error if it does not decode).
 async fn get<T: serde::de::DeserializeOwned>(
-    store: &Store,
+    kv: &impl Kv,
     key: &Key,
 ) -> Result<Option<T>, Refusal> {
-    match store.get(key).await? {
+    match kv.get(key).await? {
         Some(v) => serde_json::from_slice(&v.value)
             .map(Some)
             .map_err(|e| Refusal::Precondition(format!("{} cannot be read: {e}", key.as_str()))),
@@ -183,7 +183,7 @@ pub fn gate(node: &Node, members: &Members) -> Result<(), Refusal> {
 /// nothing in its `boot` or `db` list. For a new member
 /// record ([`Grant::NewMember`]), also by the member gate ([`gate`]), after every other check.
 pub async fn admissible(
-    store: &Store,
+    kv: &impl Kv,
     node: &Node,
     members: &Members,
     grant: Grant,
@@ -196,7 +196,7 @@ pub async fn admissible(
         )));
     }
     let identity_key = Key::new("platform", ["nodeidentities", name.as_str()])?;
-    let Some(ident) = get::<NodeIdentity>(store, &identity_key).await? else {
+    let Some(ident) = get::<NodeIdentity>(kv, &identity_key).await? else {
         return Err(Refusal::Precondition(format!(
             "node {name} is not enrolled"
         )));
@@ -207,11 +207,11 @@ pub async fn admissible(
         )));
     };
     let (space, path) = torngat_pki::TPM_POLICY_KEY;
-    let policy = get::<TpmPolicy>(store, &Key::new(space, path)?)
+    let policy = get::<TpmPolicy>(kv, &Key::new(space, path)?)
         .await?
         .unwrap_or_default();
     if kind == MemberKind::Controller {
-        controller_checks(store, name, &ident, &policy).await?;
+        controller_checks(kv, name, &ident, &policy).await?;
     }
     if ident.key_storage == KeyStorage::File && policy.required {
         return Err(Refusal::Precondition(format!(
@@ -240,7 +240,7 @@ pub async fn admissible(
 /// the cluster's TPM setting (`tpm`), and a boot setting whose `boot` and `db` lists name
 /// certificates (a missing setting accepts nothing, as the boot proof reads it).
 async fn controller_checks(
-    store: &Store,
+    kv: &impl Kv,
     name: &torngat_api::Name,
     ident: &NodeIdentity,
     tpm: &TpmPolicy,
@@ -252,7 +252,7 @@ async fn controller_checks(
         )));
     }
     let (space, path) = torngat_pki::BOOT_POLICY_KEY;
-    let boot = match store.get(&Key::new(space, path)?).await? {
+    let boot = match kv.get(&Key::new(space, path)?).await? {
         Some(v) => BootPolicy::decode(&v.value).map_err(|e| {
             Refusal::Precondition(format!("the cluster's boot setting cannot be read: {e}"))
         })?,

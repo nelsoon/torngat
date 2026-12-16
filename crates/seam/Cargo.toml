@@ -1,0 +1,32 @@
+[package]
+name = "torngat-seam"
+description = "Torngat's seam between the controller program and the serving program: the handle the serving code reaches the store through, under its lists of key prefixes, and the controller program's named operations."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { version = "1.35", features = ["sync", "time"] }
+tracing = "0.1"
+uuid.workspace = true
+torngat-api = { path = "../../api" }
+torngat-keys = { path = "../keys" }
+torngat-members = { path = "../members" }
+torngat-pki = { path = "../pki" }
+torngat-store = { path = "../store" }
+
+[dev-dependencies]
+tempfile = "3.4"
+tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "time"] }
+torngat-store = { path = "../store", features = ["test-util"] }
+
+[lints]
+workspace = true

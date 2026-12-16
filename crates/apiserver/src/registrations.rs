@@ -65,7 +65,7 @@ pub async fn create_node_registration(
             value: serde_json::to_vec(&r)?,
         }],
     );
-    match st.store.transact(txn).await {
+    match st.seam.transact(txn).await {
         Ok(_) => {}
         Err(StoreError::ConditionFailed { failed })
             if failed
@@ -100,7 +100,7 @@ pub async fn list_node_registrations(
     };
     let prefix = Prefix::new("platform", ["noderegistrations"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let rows = st.store.list(&prefix, after.as_ref(), size).await?;
+    let rows = st.seam.list(&prefix, after.as_ref(), size).await?;
     let last = |k: &Key| k.as_str().rsplit('/').next().unwrap_or_default().to_owned();
     let next_page_token = (rows.len() == size)
         .then(|| rows.last().map(|(k, _)| last(k)))
@@ -132,11 +132,7 @@ pub async fn get_node_registration(
     Path(node): Path<String>,
 ) -> Result<Json<NodeRegistrationInfo>, ApiError> {
     let n = name("node", &node)?;
-    let v = st
-        .store
-        .get(&key(&n)?)
-        .await?
-        .ok_or_else(|| not_found(&n))?;
+    let v = st.seam.get(&key(&n)?).await?.ok_or_else(|| not_found(&n))?;
     let r = NodeRegistration::decode(&v.value).map_err(|e| {
         ApiError::Internal(format!("the registration of node {n} cannot be read: {e}"))
     })?;
@@ -150,8 +146,8 @@ pub async fn delete_node_registration(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let n = name("node", &node)?;
     let k = key(&n)?;
-    let v = st.store.get(&k).await?.ok_or_else(|| not_found(&n))?;
-    st.store
+    let v = st.seam.get(&k).await?.ok_or_else(|| not_found(&n))?;
+    st.seam
         .delete(k, Precondition::Revision(v.revision))
         .await
         .map_err(|e| match e {

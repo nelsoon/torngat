@@ -293,7 +293,7 @@ impl SyncLimit {
 #[derive(Debug, Clone)]
 pub(crate) struct SyncCtx {
     pub index: NodeIndex,
-    pub store: torngat_store::Store,
+    pub seam: torngat_seam::Seam,
     pub limit: Arc<SyncLimit>,
     /// Inventories held at once ([`MAX_INVENTORIES`]).
     pub inventories: Arc<Semaphore>,
@@ -326,7 +326,7 @@ pub(crate) struct SyncCtx {
 
 impl SyncCtx {
     /// The service's defaults, with a rate limit and bounds of their own.
-    pub fn new(index: NodeIndex, store: torngat_store::Store) -> Self {
+    pub fn new(index: NodeIndex, seam: torngat_seam::Seam) -> Self {
         Self {
             index,
             limit: Arc::default(),
@@ -341,8 +341,8 @@ impl SyncCtx {
             answer_deadline: ANSWER_DEADLINE,
             recheck: ENROLLMENT_CHECK,
             page_idle: PAGE_IDLE,
-            naming_wait: Duration::from_millis(store.raft().config().election_timeout_max),
-            store,
+            naming_wait: seam.view().election_timeout_max(),
+            seam,
             speaks: Speaks::THIS_RELEASE,
         }
     }
@@ -903,7 +903,7 @@ async fn follow(
                 // behind a read index of the leader asked for it (7d, Q147 b), whose failure is
                 // no refusal (the index's rule stops and ends the stream if it lasts).
                 let checked = if cx.index.believes_leader() {
-                    let enrolled = identity::check_enrolled(&cx.store, me, cert).await;
+                    let enrolled = identity::check_enrolled(&cx.seam, me, cert).await;
                     enrolled.and_then(|uid| me.still(uid))
                 } else {
                     cx.index.recheck(me, cert).await

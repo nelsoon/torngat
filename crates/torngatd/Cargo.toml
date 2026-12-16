@@ -40,6 +40,7 @@ torngat-local = { path = "../local" }
 torngat-members = { path = "../members" }
 torngat-peer = { path = "../peer" }
 torngat-pki = { path = "../pki" }
+torngat-seam = { path = "../seam" }
 torngat-store = { path = "../store" }
 torngat-uploads = { path = "../uploads" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
@@ -50,6 +51,8 @@ rcgen = "0.14"
 torngat-store = { path = "../store", features = ["test-util"] }
 # A software TPM keeps a killed helper's objects: `tests/tpm_helper.rs` flushes them.
 torngat-agent = { path = "../agent", features = ["tpm-test-util"] }
+# A software attestation key, for the checks of `init`'s attestation key without a TPM.
+torngat-attest = { path = "../attest", features = ["test-util"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 # A pseudo-terminal for the test of the recovery code read without echo.
 rustix = { version = "1.1", features = ["pty"] }

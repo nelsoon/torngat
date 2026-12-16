@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use torngat_api::Name;
-use torngat_store::{NodeId, Prefix, Rows, Store, Unconfirmed};
+use torngat_store::{Leadership, NodeId, Prefix, Rows, Unconfirmed};
 
 use crate::{API_PORT, CONTROL_PORT, JOIN_PORT, api_address, control_address, join_address};
 
@@ -62,7 +62,7 @@ pub type Records = Arc<dyn Fn(NodeId) -> Option<(Name, SocketAddr)> + Send + Syn
 /// Answers [`Leading`] for one replica.
 #[derive(Clone)]
 pub struct Leader {
-    store: Store,
+    view: Arc<dyn Leadership>,
     records: Records,
     control_port: u16,
     api_port: u16,
@@ -80,11 +80,11 @@ impl std::fmt::Debug for Leader {
 }
 
 impl Leader {
-    /// Who leads `store`'s group, the members named from `records`, their addresses at
+    /// Who leads the group `view` sees, the members named from `records`, their addresses at
     /// [`CONTROL_PORT`], [`API_PORT`] and [`JOIN_PORT`].
-    pub fn new(store: Store, records: Records) -> Self {
+    pub fn new(view: impl Leadership, records: Records) -> Self {
         Self {
-            store,
+            view: Arc::new(view),
             records,
             control_port: CONTROL_PORT,
             api_port: API_PORT,
@@ -94,8 +94,8 @@ impl Leader {
 
     /// A leader known by its id only: no records (a controller without its peer transport, as in
     /// tests that run one controller).
-    pub fn unnamed(store: Store) -> Self {
-        Self::new(store, Arc::new(|_| None))
+    pub fn unnamed(view: impl Leadership) -> Self {
+        Self::new(view, Arc::new(|_| None))
     }
 
     /// The same, with the controllers' control endpoints at `control` and their API at `api`
@@ -119,9 +119,9 @@ impl Leader {
 
     /// Who leads now.
     pub fn leading(&self) -> Leading {
-        match self.store.known_leader() {
+        match self.view.known_leader() {
             None => Leading::Nobody,
-            Some(id) if id == self.store.id() => Leading::Me,
+            Some(id) if id == self.view.id() => Leading::Me,
             Some(id) => {
                 let found = (self.records)(id);
                 Leading::Other(Known {
@@ -165,7 +165,7 @@ pub const CONFIRM_GRACE: Duration = Duration::from_secs(10);
 pub struct Current(Arc<CurrentState>);
 
 struct CurrentState {
-    store: Store,
+    view: Arc<dyn Leadership>,
     confirmed_for: Duration,
     grace: Duration,
     held: Mutex<Confirmation>,
@@ -291,7 +291,7 @@ pub async fn follow_leader(current: Current, every: Duration) {
     let mut was = current.follow();
     loop {
         tick.tick().await;
-        if current.0.store.believes_leader() {
+        if current.0.view.believes_leader() {
             continue;
         }
         let outcome = current
@@ -322,14 +322,14 @@ impl std::fmt::Debug for Current {
 
 impl Current {
     /// Never confirmed yet, with [`CONFIRMED_FOR`] and [`CONFIRM_GRACE`].
-    pub fn new(store: Store) -> Self {
-        Self::with_bounds(store, CONFIRMED_FOR, CONFIRM_GRACE)
+    pub fn new(view: impl Leadership) -> Self {
+        Self::with_bounds(view, CONFIRMED_FOR, CONFIRM_GRACE)
     }
 
     /// Never confirmed yet, with other bounds (tests).
-    pub fn with_bounds(store: Store, confirmed_for: Duration, grace: Duration) -> Self {
+    pub fn with_bounds(view: impl Leadership, confirmed_for: Duration, grace: Duration) -> Self {
         Self(Arc::new(CurrentState {
-            store,
+            view: Arc::new(view),
             confirmed_for,
             grace,
             held: Mutex::default(),
@@ -500,7 +500,7 @@ impl Current {
     }
 
     fn lead_of(&self, c: &Confirmation) -> Lead {
-        if c.lost || !self.0.store.believes_leader() {
+        if c.lost || !self.0.view.believes_leader() {
             return Lead::Lost;
         }
         match c.at.map(|t| t.elapsed()) {
@@ -517,6 +517,7 @@ mod tests {
 
     use super::*;
     use std::collections::BTreeMap;
+    use torngat_store::Store;
     use torngat_store::testnet::TestNet;
 
     async fn single(dir: &std::path::Path) -> Store {
