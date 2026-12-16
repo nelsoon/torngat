@@ -180,8 +180,8 @@ pub async fn create_instance(
             },
         };
         // The instance and its operation in one write (#157, owner's decision Q297 a+): on the
-        // condition that no instance has the name. The operation's id is new: only this
-        // request's own replay can have written it, with the same value.
+        // condition that no instance has the name. The operation's id is new: nothing writes
+        // it before this (a replay only reads it; a delete cancels it once the instance exists).
         use torngat_store::{Condition, Operation as Write, Transaction};
         let key = instance_key(&scope, &n)?;
         let txn = Transaction::new(
@@ -238,6 +238,10 @@ async fn put_op_if_absent(st: &AppState, op: &Operation) -> Result<(), ApiError>
 }
 
 /// Answers a create whose request_id was already claimed.
+///
+/// Its reads must stay linearizable (`Store::get`): with a stale read, the operation's second read
+/// could miss an operation written with an instance already seen, and answer a false
+/// `AlreadyExists` to the request that made it.
 async fn replay(st: &AppState, k: &Key, target: &str) -> Result<Operation, ApiError> {
     let v = st.seam.get(k).await?.ok_or(ApiError::Unavailable)?; // released concurrently: let the client retry
     let rec: RequestRecord = serde_json::from_slice(&v.value)?;
@@ -249,25 +253,20 @@ async fn replay(st: &AppState, k: &Key, target: &str) -> Result<Operation, ApiEr
     match get_op(st, rec.operation).await {
         Ok(op) => Ok(op),
         Err(ApiError::NotFound(_)) => {
-            // The first attempt claimed the id but has not (or never will) finish. If the
-            // resource exists, complete the bookkeeping; otherwise the first attempt is still in
-            // flight or failed with an unknown outcome: ask the client to retry. Since #157 the
-            // instance and its operation are written together, so a resource without its
-            // operation is one created before that (its operation written in a second write), or
-            // one this request did not create (another create of the same name).
-            let exists = target_exists(st, target).await?;
-            if !exists {
+            // The first attempt claimed the id but has not (or never will) write its operation.
+            // No resource: it is still in flight or failed with an unknown outcome, ask the
+            // client to retry. The instance and its operation are written in one transaction
+            // (#157), so an instance whose operation is still missing after it was seen is not
+            // this request's (another create of the same name, or one from before #157): its
+            // name is taken. The operation is read again: the first attempt may have written
+            // both after it was read and before the instance was.
+            if !target_exists(st, target).await? {
                 return Err(ApiError::Unavailable);
             }
-            let op = Operation {
-                id: rec.operation,
-                target: target.to_owned(),
-                done: false,
-                error: None,
-                message: None,
-            };
-            put_op_if_absent(st, &op).await?;
-            get_op(st, rec.operation).await
+            match get_op(st, rec.operation).await {
+                Err(ApiError::NotFound(_)) => Err(ApiError::AlreadyExists(target.to_owned())),
+                found => found,
+            }
         }
         Err(e) => Err(e),
     }
