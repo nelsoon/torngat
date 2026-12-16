@@ -356,11 +356,11 @@ controller's control endpoint). It deletes its copy of the store and the keys it
 Either way, give it the role `controller` again if it should be one: it becomes a new member and takes the keys again,
 as the first time.
 
-A standby kept with `--keep-standby` does not drop its copy by itself: it keeps the old cluster's copy and refuses
-what the recovered cluster tells it. On it, stop `torngatd` and `torngat-controller` and run
-`torngatd member reset` (a standby is not asked to confirm), then start `torngatd` again: the node reports that it
-holds no membership, and the recovered controller makes it a member again under a new, higher member number
-(`torngat member list` shows it).
+A standby kept with `--keep-standby` normally drops its copy and joins again by itself within a few minutes, under a
+new, higher member number (`torngat member list` shows it). If it has not after about five minutes (its node logs
+`cannot act on this node's membership` and its old member row shows `failed`), stop `torngatd` and
+`torngat-controller` on it and run `torngatd member reset` (a standby is not asked to confirm), then start `torngatd`
+again: the node reports that it holds no membership, and the recovered controller makes it a member again.
 
 A standby not kept loses its role, but it is not told to leave while the recovered controller runs: its removal
 shows `in progress` in `torngat member list`, then `failed` after ten minutes, and its node logs, once a minute,
