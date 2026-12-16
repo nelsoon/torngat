@@ -71,7 +71,8 @@ pub(crate) fn now() -> OffsetDateTime {
 
 /// Runs `work` in a task of its own and returns its result: hyper drops a request's future when
 /// its client goes away, which does not stop `work` halfway. A panic in it is an internal error
-/// (its text is logged, never sent). An error that no client waits for any more is logged.
+/// (its text is logged, never sent). An error that no client waits for any more is logged; one
+/// handed over before its client left is not (it is answered as any other).
 pub(crate) async fn in_own_task<T: Send + 'static>(
     work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -1615,6 +1616,9 @@ pub async fn list_nodes(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+    use serde_json::json;
+    use torngat_members::removal::{self, Removal};
+    use torngat_store::Precondition;
 
     /// A panic in a request's own task is an internal error, and its text does not reach the
     /// client.
@@ -1637,9 +1641,6 @@ mod tests {
         let body = String::from_utf8_lossy(&body);
         assert!(!body.contains("panic"), "{body}");
     }
-    use serde_json::json;
-    use torngat_members::removal::{self, Removal};
-    use torngat_store::Precondition;
 
     /// Node `n1` with `roles`, in a store of its own; its key, value and revision.
     async fn node(roles: serde_json::Value) -> (tempfile::TempDir, AppState, Key, Vec<u8>, u64) {

@@ -869,16 +869,12 @@ impl Store {
             value,
             precondition,
         };
-        #[cfg(not(feature = "test-util"))]
-        return self.write(put).await;
+        let written = self.write(put).await;
         #[cfg(feature = "test-util")]
-        {
-            let written = self.write(put).await;
-            if written.is_ok() {
-                Pause::hold(&self.put_pause, &held).await;
-            }
-            written
+        if written.is_ok() {
+            Pause::hold(&self.put_pause, &held).await;
         }
+        written
     }
 
     /// Deletes `key` if `precondition` holds. Deleting a missing key with
