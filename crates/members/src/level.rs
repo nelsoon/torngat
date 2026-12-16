@@ -18,7 +18,7 @@
 //!    hold was set cannot be written after it.
 
 use serde::{Deserialize, Serialize};
-use torngat_store::{Key, KeyError, Precondition, Store, StoreError};
+use torngat_store::{Key, KeyError, Kv, Precondition, Store, StoreError};
 
 use crate::ATTEMPTS;
 
@@ -127,8 +127,8 @@ pub fn decode(value: &[u8]) -> Result<Stored, FormatError> {
 }
 
 /// The level and its revision, by a linearizable read; `None` if the store has none.
-pub async fn read(store: &Store) -> Result<Option<(Stored, u64)>, LevelError> {
-    match store.get(&key()?).await? {
+pub async fn read(kv: &impl Kv) -> Result<Option<(Stored, u64)>, LevelError> {
+    match kv.get(&key()?).await? {
         Some(v) => Ok(Some((decode(&v.value)?, v.revision))),
         None => Ok(None),
     }

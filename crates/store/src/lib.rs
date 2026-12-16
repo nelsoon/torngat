@@ -96,6 +96,11 @@ pub enum StoreError {
     Raft(String),
     #[error("storage: {0}")]
     Io(#[from] std::io::Error),
+    /// Refused before anything was read or written: the caller may not touch a key it named (the
+    /// serving program's handle, `crates/seam`, checks each call against its lists of key
+    /// prefixes). Definite, nothing was done. The text names the key or prefix, never a value.
+    #[error("refused: {0}")]
+    Refused(String),
 }
 
 impl From<TransactionError> for StoreError {
@@ -1251,6 +1256,109 @@ impl Store {
             )));
         }
         stopped
+    }
+}
+
+/// Who leads, as a replica sees it now, without asking anyone: what [`Store::id`],
+/// [`Store::known_leader`] and [`Store::believes_leader`] give. Implemented by the store and by
+/// the serving program's handle (`crates/seam`), so that code shared by both
+/// (`torngat_members::leader`) takes either.
+pub trait Leadership: Send + Sync + 'static {
+    /// This replica's id.
+    fn id(&self) -> NodeId;
+    /// The leader this replica knows now ([`Store::known_leader`]).
+    fn known_leader(&self) -> Option<NodeId>;
+    /// Whether this replica takes itself for the leader now ([`Store::believes_leader`]).
+    fn believes_leader(&self) -> bool {
+        self.known_leader() == Some(self.id())
+    }
+}
+
+impl Leadership for Store {
+    fn id(&self) -> NodeId {
+        Store::id(self)
+    }
+    fn known_leader(&self) -> Option<NodeId> {
+        Store::known_leader(self)
+    }
+}
+
+/// The store's linearizable reads and conditional writes, as [`Store`] gives them: implemented by
+/// the store (the controller program's own calls) and by the serving program's handle
+/// (`crates/seam`, each call checked against its lists). Code shared by the controller program
+/// and the serving program takes `&impl Kv`, so that each side calls it with its own.
+pub trait Kv: Leadership + Clone {
+    /// [`Store::get`].
+    fn get(&self, key: &Key) -> impl Future<Output = Result<Option<Versioned>, StoreError>> + Send;
+    /// [`Store::list`].
+    fn list(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Rows, StoreError>> + Send;
+    /// [`Store::read_prefixes`].
+    fn read_prefixes(
+        &self,
+        prefixes: &[Prefix],
+    ) -> impl Future<Output = Result<(Rows, Option<u64>), StoreError>> + Send;
+    /// [`Store::put`].
+    fn put(
+        &self,
+        key: Key,
+        value: Vec<u8>,
+        precondition: Precondition,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+    /// [`Store::delete`].
+    fn delete(
+        &self,
+        key: Key,
+        precondition: Precondition,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+    /// [`Store::transact`].
+    fn transact(&self, txn: Transaction) -> impl Future<Output = Result<u64, StoreError>> + Send;
+    /// [`Store::confirm_leader`].
+    fn confirm_leader(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
+impl Kv for Store {
+    fn get(&self, key: &Key) -> impl Future<Output = Result<Option<Versioned>, StoreError>> + Send {
+        Store::get(self, key)
+    }
+    fn list(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Rows, StoreError>> + Send {
+        Store::list(self, prefix, start_after, limit)
+    }
+    fn read_prefixes(
+        &self,
+        prefixes: &[Prefix],
+    ) -> impl Future<Output = Result<(Rows, Option<u64>), StoreError>> + Send {
+        Store::read_prefixes(self, prefixes)
+    }
+    fn put(
+        &self,
+        key: Key,
+        value: Vec<u8>,
+        precondition: Precondition,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        Store::put(self, key, value, precondition)
+    }
+    fn delete(
+        &self,
+        key: Key,
+        precondition: Precondition,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        Store::delete(self, key, precondition)
+    }
+    fn transact(&self, txn: Transaction) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        Store::transact(self, txn)
+    }
+    fn confirm_leader(&self) -> impl Future<Output = Result<(), StoreError>> + Send {
+        Store::confirm_leader(self)
     }
 }
 

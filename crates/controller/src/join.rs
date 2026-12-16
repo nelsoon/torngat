@@ -1968,17 +1968,21 @@ mod tests {
     /// keys, the join, which reads and uses it up; the API's registrations, which write, list and
     /// delete it for an administrator; the type in `api/`, which names it in its documentation;
     /// the restore (`crates/torngatd/src/backup.rs`), which leaves out the registration of the
-    /// name it enrolls. Nothing a node sends (`Register`, its reports, its streams) reads or
-    /// changes it. A source check: a signal, not a proof (a key built from parts would pass it;
-    /// the backup, a prefix reader, copies every key, this one included, without naming it).
+    /// name it enrolls; the serving program's handle (`crates/seam/src/lib.rs`, #144 S2-2), whose
+    /// read and write lists name the prefix so that the API's registrations pass through it (it
+    /// reads and writes nothing of it itself). Nothing a node sends (`Register`, its reports, its
+    /// streams) reads or changes it. A source check: a signal, not a proof (a key built from parts
+    /// would pass it; the backup, a prefix reader, copies every key, this one included, without
+    /// naming it).
     #[test]
     fn a_registration_is_named_only_by_the_join_and_the_api() {
-        const ALLOWED: [&str; 5] = [
+        const ALLOWED: [&str; 6] = [
             "crates/controller/src/keys.rs",
             "crates/controller/src/join.rs",
             "crates/apiserver/src/registrations.rs",
             "api/src/registration.rs",
             "crates/torngatd/src/backup.rs",
+            "crates/seam/src/lib.rs",
         ];
         let mut found = platform_files_naming("noderegistrations");
         found.extend(platform_files_naming("keys::node_registration"));

@@ -54,6 +54,7 @@ mod member;
 mod member_key;
 mod node_key;
 mod offline;
+mod own_ak;
 mod program;
 mod promotion;
 mod recover;
@@ -990,14 +991,16 @@ fn exit_status(e: &(dyn std::error::Error + 'static)) -> u8 {
 
 /// The controller half of `init` and of a `restore` on an empty state directory: writes the CA,
 /// the controller's and the API's certificates in the controller's directory `cdata`, and signs
-/// the node's certificate for the key its node half made (`key`). The operator is the trust root,
-/// so this node is enrolled without attestation. Its identity record, and its certificate chain
+/// the node's certificate for the key its node half made (`key`). The operator is the trust root
+/// for the node key, enrolled without the join's attestation; its attestation key (a TPM key's,
+/// `ak`, checked by [`own_ak::take`]) is recorded. Its identity record, and its certificate chain
 /// for the node half to write.
 fn set_up_controller(
     cdata: &Path,
     ca: &Ca,
     (name, node_uid): (&Name, uuid::Uuid),
     key: &offline::wire::KeyMade,
+    ak: Option<&own_ak::OwnAk>,
 ) -> Res<(torngat_pki::NodeIdentity, String)> {
     let pki = cdata.join("pki");
     private_dir(&pki)?;
@@ -1009,6 +1012,7 @@ fn set_up_controller(
     // The node's unique id, which its node record gets too (#181).
     let mut identity = me.identity(key.storage, node_uid)?;
     identity.ek_sha256.clone_from(&key.ek_sha256);
+    identity.ak_sha256 = ak.map(|a| a.ak_sha256.clone());
     Ok((identity, me.chain_pem))
 }
 
@@ -2617,6 +2621,13 @@ impl Services {
     }
 }
 
+/// The serving program's handle on `wired`'s store, for the API of node `node` (#144 S2-2): the
+/// controller program makes it and hands it to the serving code, which reaches the store through it
+/// only.
+pub(crate) fn serving_seam(wired: &torngat_peer::Wired, node: &Name) -> torngat_seam::Seam {
+    torngat_seam::Seam::serving(wired.store.clone(), Some(node.clone()))
+}
+
 /// Who leads, named from the member records `wired`'s replica applied (the peer transport's): where
 /// the API sends the administrator, on a voter and on a member without the services alike.
 pub(crate) fn roster_leader(wired: &torngat_peer::Wired) -> torngat_controller::leader::Leader {
@@ -2766,11 +2777,10 @@ async fn start_services(
     }
     let state = torngat_apiserver::AppState {
         consoles: consoles(ctl.links.clone()),
-        controller_node: Some(node.clone()),
         leader: leader.clone(),
         current: ctl.current.clone(),
         uploads: Some(uploads),
-        store: store.clone(),
+        seam: torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone())),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
         ca_hash: ca.hash(),
         cluster: *uid,
@@ -3540,11 +3550,12 @@ mod tests {
         );
     }
 
-    /// The TPM tests below share one software TPM, which serves one client at a time and has few
-    /// object slots. This holds them one at a time within `cargo test`; under nextest, where each
-    /// test is a process of its own, the `swtpm` group of `.config/nextest.toml` does, by name.
+    /// The TPM tests below (and those of `own_ak`) share one software TPM, which serves one client
+    /// at a time and has few object slots. This holds them one at a time within `cargo test`;
+    /// under nextest, where each test is a process of its own, the `swtpm` group of
+    /// `.config/nextest.toml` does, by name.
     #[cfg(feature = "tpm")]
-    static TPM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static TPM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// A controller whose cluster requires TPMs, with one join token, for `torngatd join` with a
     /// software TPM (`out=$(scripts/swtpm.sh start) && eval "$out"`).
@@ -3793,6 +3804,196 @@ mod tests {
             "the earlier run's key files changed"
         );
         c.store.shutdown().await.unwrap();
+    }
+
+    /// The software TPM's vendor CA (`scripts/swtpm.sh`): it signed the TPM's endorsement
+    /// certificate.
+    #[cfg(feature = "tpm")]
+    fn ek_ca() -> PathBuf {
+        PathBuf::from(std::env::var("TORNGAT_TEST_EK_CA").expect("TORNGAT_TEST_EK_CA"))
+    }
+
+    /// The boot of the machine of the software TPM at `tcti`: its PCR 7 made a real boot's (the
+    /// fixture's, `TpmKey::test_boot_log`), whose event log is written in `dir` (`boot.log`) and
+    /// returned.
+    #[cfg(feature = "tpm")]
+    fn test_boot(dir: &Path, tcti: &str) -> Vec<u8> {
+        let (key, _) = torngat_agent::tpm::TpmKey::create(tcti).unwrap();
+        let log = key.test_boot_log().unwrap();
+        drop(key); // flushed: the TPM has few object slots
+        std::fs::write(dir.join("boot.log"), &log).unwrap();
+        log
+    }
+
+    /// The administrator key of the clusters these tests set up.
+    #[cfg(feature = "tpm")]
+    fn admin_key() -> String {
+        format!("torngatk1-sha256:{}", "ab".repeat(32))
+    }
+
+    /// `torngatd init` of controller `c1` in `data`, its controller half in this process: its key
+    /// in the software TPM at `tcti` (required), the boot proof required and its signers read
+    /// from the boot log in `dir` ([`test_boot`]), `tpm_ca` the vendor roots.
+    #[cfg(feature = "tpm")]
+    fn init_with_tpm(data: &Path, dir: &Path, tcti: &str, tpm_ca: Vec<PathBuf>) {
+        let args = offline::node_half::InitArgs {
+            name: "c1".into(),
+            admin_key: admin_key(),
+            tpm: TpmRequirement::Required,
+            boot_proof: boot::BootProof::Required,
+            tpm_device: tcti.into(),
+            tpm_ca,
+            roles: vec![NodeRole::Controller, NodeRole::Compute],
+            peer_address: "192.0.2.10:7445".parse().unwrap(),
+            boot_log: dir.join("boot.log"),
+        };
+        let launch = offline::Launch::in_process(controller_dir(data).unwrap(), false);
+        offline::node_half::init(data, &args, &launch).unwrap();
+    }
+
+    /// The store of the controller set up in `data` (stopped), opened as its one voter (the
+    /// member its `node.json` names), leading.
+    #[cfg(feature = "tpm")]
+    async fn own_store(data: &Path) -> torngat_store::Store {
+        let id = node_config(data).unwrap().member.expect("a member").id;
+        let store = torngat_store::Store::open(
+            &member::store_dir(&controller_dir(data).unwrap()),
+            id,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        leading(&store).await.unwrap();
+        store
+    }
+
+    /// #441: what step 8 of the giving of the keys a leader needs (`controller_keys::give`, when
+    /// the node `c1` set up in `data` is given the role `controller` back) asks of it, with its
+    /// TPM at `tcti` and `log` its boot's event log. Its identity must record an attestation key
+    /// (else the proof is not asked: `cannot_prove`, `no_attestation_key`); that key, loaded from
+    /// the node's files as `torngatd run` loads it, quotes the boot over a fresh nonce; and the
+    /// controller's own check of the answer passes it (`torngat_controller::boot::check_answer`,
+    /// against the boot policy the store holds). The identity.
+    #[cfg(feature = "tpm")]
+    fn proves_its_boot(data: &Path, tcti: &str, log: &[u8]) -> torngat_pki::NodeIdentity {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (ident, policy) = rt.block_on(async {
+            let store = own_store(data).await;
+            let c1 = Name::new("c1").unwrap();
+            let v = store
+                .get(&torngat_controller::keys::node_identity(&c1).unwrap())
+                .await
+                .unwrap()
+                .expect("the node's identity");
+            let ident: torngat_pki::NodeIdentity = serde_json::from_slice(&v.value).unwrap();
+            let policy = torngat_controller::boot::policy(&store).await.unwrap();
+            store.shutdown().await.unwrap();
+            (ident, policy)
+        });
+        assert!(policy.required, "the boot proof is required");
+        let ak_sha256 = ident
+            .ak_sha256
+            .clone()
+            .expect("an attestation key on record (step 8 says no_attestation_key without one)");
+        let files = data.join("identity");
+        let read = |f: &str| std::fs::read(files.join(f)).unwrap();
+        let key = torngat_agent::tpm::TpmKey::load(tcti, &read("node.tpmkey")).unwrap();
+        key.load_ak(&read(node_key::AK_FILE)).unwrap();
+        let nonce = torngat_pki::random::<32>().unwrap();
+        let q = key.quote(&nonce).unwrap();
+        drop(key); // flushed: the TPM has few object slots
+        let ev = torngat_attest::boot::Evidence {
+            quote: &q.quote,
+            signature: &q.signature,
+            pcr7: &q.pcr7,
+            pcr11: &q.pcr11,
+            log,
+        };
+        let checked =
+            torngat_controller::boot::check_answer(&ak_sha256, &q.ak_public, &nonce, &ev, &policy);
+        assert!(checked.is_ok(), "{:?}", checked.err().map(|r| r.reason));
+        ident
+    }
+
+    /// #441 (fails before the fix: `init` recorded no attestation key): the first node, set up by
+    /// `init` with its key in its TPM, holds an attestation key its identity records, with which it
+    /// proves its boot as step 8 asks when it is given the role `controller` back.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn the_node_init_sets_up_proves_its_boot_with_the_attestation_key_it_records() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_boot(dir.path(), &tcti);
+        let data = dir.path().join("torngat");
+        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]);
+        let ident = proves_its_boot(&data, &tcti, &log);
+        // The endorsement key whose TPM proved it, and the key's file kept as the node key's.
+        assert_eq!(ident.ek_sha256, Some(node_key::ek_pin(&tcti).unwrap()));
+        let ak = std::fs::metadata(data.join("identity").join(node_key::AK_FILE)).unwrap();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&ak.permissions()) & 0o777,
+            0o600
+        );
+    }
+
+    /// #441 (fails before the fix: a restore on an empty state directory recorded no attestation
+    /// key): a controller restored from a backup onto a new machine holds an attestation key its
+    /// identity records, with which it proves its boot as step 8 asks.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn a_controller_restored_onto_a_new_machine_proves_its_boot_with_the_key_it_records() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_boot(dir.path(), &tcti);
+        let old = dir.path().join("old");
+        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]);
+        // A backup of its store, sealed for a recovery code made here.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (sealed, code) = rt.block_on(async {
+            let store = own_store(&old).await;
+            let cdata = controller_dir(&old).unwrap();
+            let platform_key = load_platform_key(&store, &cdata).await.unwrap();
+            let code = backup::new_code(&store, &platform_key).await.unwrap();
+            let backups = backup::Backups {
+                store: store.clone(),
+                platform_key: Arc::new(platform_key),
+                data: cdata.clone(),
+                name: Name::new("c1").unwrap(),
+                cluster: store_uid(&cdata).unwrap(),
+            };
+            let sealed = backups.make().await.unwrap().expect("a backup");
+            store.shutdown().await.unwrap();
+            (sealed, code.encode().unwrap())
+        });
+        let file = dir.path().join("backup");
+        std::fs::write(&file, sealed).unwrap();
+        let new = dir.path().join("new");
+        let args = offline::node_half::RestoreArgs {
+            backup: file,
+            tpm_device: tcti.clone(),
+            peer_address: Some("192.0.2.11:7445".parse().unwrap()),
+            keep: Vec::new(),
+            name: None,
+            admin_key: admin_key(),
+        };
+        let mut code = Some(code);
+        let launch = offline::Launch::in_process(controller_dir(&new).unwrap(), false);
+        offline::node_half::restore(
+            &new,
+            &args,
+            &mut || Ok(zeroize::Zeroizing::new("yes".to_owned())),
+            &mut move || code.take().ok_or_else(|| "no more codes".into()),
+            &launch,
+        )
+        .unwrap();
+        proves_its_boot(&new, &tcti, &log);
     }
 
     #[test]

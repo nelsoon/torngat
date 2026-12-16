@@ -10,7 +10,7 @@
 //! replaced history, and takes the restored store's lower revisions at that comparison.
 
 use serde::{Deserialize, Serialize};
-use torngat_store::{Precondition, Store, StoreError};
+use torngat_store::{Kv, Precondition, Store, StoreError};
 
 use crate::keys;
 
@@ -68,10 +68,10 @@ pub fn decode_history(value: &[u8]) -> Option<Vec<u8>> {
 
 /// Writes a new history if the store has none (`init`, and the node index for a store that has
 /// none); `true` if it wrote one. A restore uses [`replace_history`].
-pub async fn ensure_history(store: &Store) -> Result<bool, StoreError> {
+pub async fn ensure_history(kv: &impl Kv) -> Result<bool, StoreError> {
     let value = encode_history(&new_history()).map_err(|e| StoreError::Raft(e.to_string()))?;
     let key = keys::sync_history().map_err(|e| StoreError::Raft(e.to_string()))?;
-    match store.put(key, value, Precondition::Absent).await {
+    match kv.put(key, value, Precondition::Absent).await {
         Ok(_) => Ok(true),
         Err(StoreError::PreconditionFailed { .. }) => Ok(false),
         Err(e) => Err(e),

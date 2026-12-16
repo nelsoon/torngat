@@ -1779,14 +1779,13 @@ fn api_app(three: &Three, id: NodeId) -> axum::Router {
         },
     );
     let state = torngat_apiserver::AppState {
-        store: m.store.clone(),
+        seam: m.ctl.seam.clone(),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new().unwrap(),
         ca_hash: three.ca.hash(),
         cluster: torngat_store::ClusterUid::from_bytes([7; 16]),
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: None,
         consoles,
-        controller_node: None,
         leader: Leader::new(m.store.clone(), records()).with_ports(three.port, 8443),
         current: m.ctl.current.clone(),
         runs: torngat_apiserver::Runs::Services,

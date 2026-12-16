@@ -10,6 +10,7 @@ use torngat_api::settings::{
 };
 use torngat_members::level::{self, LevelError, Stored};
 use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_KEY, TpmPolicy};
+use torngat_seam::Unbuilt;
 use torngat_store::{Key, Precondition, StoreError};
 
 use crate::handlers::body;
@@ -22,7 +23,7 @@ fn tpm_key() -> Result<Key, ApiError> {
 
 /// The cluster's node key policy; a missing record means the secure default (required).
 pub(crate) async fn tpm_policy(st: &AppState) -> Result<TpmPolicy, ApiError> {
-    Ok(match st.store.get(&tpm_key()?).await? {
+    Ok(match st.seam.get(&tpm_key()?).await? {
         Some(v) => serde_json::from_slice(&v.value)?,
         None => TpmPolicy::default(),
     })
@@ -42,7 +43,7 @@ pub async fn put_tpm(
     let policy = TpmPolicy {
         required: req.required,
     };
-    st.store
+    st.seam
         .put(tpm_key()?, serde_json::to_vec(&policy)?, Precondition::None)
         .await?;
     if req.required {
@@ -60,7 +61,7 @@ fn boot_key() -> Result<Key, ApiError> {
 /// The cluster's boot policy and the etag of its record (that of revision 0: no record yet). A
 /// missing record means as required as TPMs are, nothing accepted (`BootPolicy::missing`).
 async fn boot_policy(st: &AppState) -> Result<(BootPolicy, Etag), ApiError> {
-    match st.store.get(&boot_key()?).await? {
+    match st.seam.get(&boot_key()?).await? {
         Some(v) => Ok((
             BootPolicy::decode(&v.value).map_err(ApiError::Internal)?,
             etag(st.cluster, v.revision),
@@ -120,7 +121,7 @@ pub async fn put_boot(
         boot: req.boot.into_iter().collect(),
     };
     let rev = st
-        .store
+        .seam
         .put(boot_key()?, serde_json::to_vec(&policy)?, precondition)
         .await
         .map_err(|e| match e {
@@ -150,7 +151,7 @@ fn node_streams_key() -> Result<Key, ApiError> {
 /// The setting and the etag of its record (that of revision 0: no record yet, which reads
 /// `leader`). A stored value that does not decode is an error, never read as a value.
 async fn node_streams(st: &AppState) -> Result<NodeStreamsSettings, ApiError> {
-    let (streams, etag) = match st.store.get(&node_streams_key()?).await? {
+    let (streams, etag) = match st.seam.get(&node_streams_key()?).await? {
         Some(v) => (
             NodeStreams::decode(&v.value)
                 .map_err(|e| {
@@ -186,7 +187,7 @@ pub async fn put_node_streams(
     let req = body(b)?;
     let precondition = precondition(&st, req.etag.as_ref())?;
     let rev = st
-        .store
+        .seam
         .put(
             node_streams_key()?,
             serde_json::to_vec(&NodeStreams::new(req.streams))?,
@@ -217,7 +218,7 @@ fn new_nodes_key() -> Result<Key, ApiError> {
 /// The setting and the etag of its record (that of revision 0: no record yet, which reads no
 /// role). A stored value that does not decode is an error, never read as a value.
 pub async fn get_new_nodes(State(st): State<AppState>) -> Result<Json<NewNodesSettings>, ApiError> {
-    let (roles, etag) = match st.store.get(&new_nodes_key()?).await? {
+    let (roles, etag) = match st.seam.get(&new_nodes_key()?).await? {
         Some(v) => (
             NewNodes::decode(&v.value)
                 .map_err(|e| {
@@ -249,7 +250,7 @@ pub async fn put_new_nodes(
     let setting = NewNodes::new(req.roles).map_err(ApiError::InvalidArgument)?;
     let precondition = precondition(&st, req.etag.as_ref())?;
     let rev = st
-        .store
+        .seam
         .put(
             new_nodes_key()?,
             serde_json::to_vec(&setting)?,
@@ -275,7 +276,7 @@ fn images_key() -> Result<Key, ApiError> {
 }
 
 pub(crate) async fn image_settings(st: &AppState) -> Result<ImageSettings, ApiError> {
-    Ok(match st.store.get(&images_key()?).await? {
+    Ok(match st.seam.get(&images_key()?).await? {
         Some(v) => serde_json::from_slice(&v.value)?,
         None => ImageSettings::default(),
     })
@@ -291,7 +292,7 @@ pub async fn put_images(
 ) -> Result<Json<ImageSettings>, ApiError> {
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
-    st.store
+    st.seam
         .put(images_key()?, serde_json::to_vec(&req)?, Precondition::None)
         .await?;
     tracing::info!(
@@ -320,7 +321,7 @@ fn level_answer(s: Stored) -> Json<LevelSettings> {
 }
 
 pub async fn get_level(State(st): State<AppState>) -> Result<Json<LevelSettings>, ApiError> {
-    let (stored, _) = level::read(&st.store).await?.ok_or(LevelError::Missing)?;
+    let (stored, _) = level::read(&st.seam).await?.ok_or(LevelError::Missing)?;
     Ok(level_answer(stored))
 }
 
@@ -329,7 +330,7 @@ pub async fn put_level(
     b: Result<Json<LevelHold>, JsonRejection>,
 ) -> Result<Json<LevelSettings>, ApiError> {
     let req = body(b)?;
-    let stored = level::set_hold(&st.store, req.hold).await?;
+    let stored = level::set_hold(st.seam.unbuilt_operation(Unbuilt::LevelHold), req.hold).await?;
     tracing::info!(level = %stored.level, hold = stored.hold, "cluster level hold changed");
     Ok(level_answer(stored))
 }
