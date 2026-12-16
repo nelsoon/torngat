@@ -4,6 +4,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+use torngat_seam::OpError;
 use torngat_store::StoreError;
 
 /// What `Retry-After` says when no leader is known, in seconds: about an election's length.
@@ -78,6 +79,23 @@ impl From<StoreError> for ApiError {
                 ApiError::Aborted("the object changed; re-read it and retry".into())
             }
             other => ApiError::Internal(other.to_string()),
+        }
+    }
+}
+
+/// A named operation of the controller program (`torngat_seam::operations`) that refused or failed:
+/// its refusal is the caller's to fix (`FAILED_PRECONDITION`), a conflict is tried again
+/// (`ABORTED`), the store's errors as above.
+impl From<OpError> for ApiError {
+    fn from(e: OpError) -> Self {
+        match e {
+            e @ (OpError::Refused(_) | OpError::Holds(_)) => {
+                ApiError::FailedPrecondition(e.to_string())
+            }
+            OpError::Conflict(m) => ApiError::Aborted(m),
+            OpError::Member(e) => crate::members::member_err(e),
+            OpError::Store(e) => e.into(),
+            OpError::Internal(m) => ApiError::Internal(m),
         }
     }
 }

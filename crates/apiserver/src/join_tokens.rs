@@ -64,7 +64,7 @@ pub(crate) async fn delete_bound_to(st: &AppState, n: &Name) -> Result<usize, Ap
     let mut after = None;
     let mut deleted = 0;
     loop {
-        let rows = st.store.list(&prefix, after.as_ref(), DELETE_PAGE).await?;
+        let rows = st.seam.list(&prefix, after.as_ref(), DELETE_PAGE).await?;
         let full = rows.len() == DELETE_PAGE;
         after = rows.last().map(|(k, _)| k.clone());
         for (k, v) in rows {
@@ -78,7 +78,7 @@ pub(crate) async fn delete_bound_to(st: &AppState, n: &Name) -> Result<usize, Ap
                 continue;
             }
             match st
-                .store
+                .seam
                 .delete(k.clone(), Precondition::Revision(v.revision))
                 .await
             {
@@ -117,7 +117,7 @@ async fn create_bound(st: &AppState, n: &Name, tkey: Key, value: Vec<u8>) -> Res
         ],
         vec![Operation::Put { key: tkey, value }],
     );
-    match st.store.transact(txn).await {
+    match st.seam.transact(txn).await {
         Ok(_) => Ok(()),
         Err(StoreError::ConditionFailed { failed })
             if failed
@@ -148,7 +148,7 @@ pub async fn create_join_token(
     match &req.node {
         // Bound to no node: nothing to check.
         None => {
-            st.store.put(tkey, value, Precondition::Absent).await?;
+            st.seam.put(tkey, value, Precondition::Absent).await?;
         }
         Some(n) => create_bound(&st, n, tkey, value).await?,
     }
@@ -172,7 +172,7 @@ pub async fn list_join_tokens(
         Some(_) => return Err(ApiError::InvalidArgument("invalid page_token".into())),
         None => None,
     };
-    let rows = st.store.list(&prefix()?, after.as_ref(), size).await?;
+    let rows = st.seam.list(&prefix()?, after.as_ref(), size).await?;
     let full = rows.len() == size;
     let next_page_token = full
         .then(|| {
@@ -207,7 +207,7 @@ pub async fn get_join_token(
         return Err(not_found(&id));
     }
     let v = st
-        .store
+        .seam
         .get(&key(&id)?)
         .await?
         .ok_or_else(|| not_found(&id))?;
@@ -222,8 +222,8 @@ pub async fn delete_join_token(
         return Err(not_found(&id));
     }
     let k = key(&id)?;
-    let v = st.store.get(&k).await?.ok_or_else(|| not_found(&id))?;
-    st.store
+    let v = st.seam.get(&k).await?.ok_or_else(|| not_found(&id))?;
+    st.seam
         .delete(k, Precondition::Revision(v.revision))
         .await
         .map_err(|e| match e {

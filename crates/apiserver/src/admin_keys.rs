@@ -29,7 +29,8 @@ use tokio::time::Instant;
 use torngat_api::Name;
 use torngat_api::admin::{AdminKeyEntry, AdminKeyList, RemoveAdminKey};
 use torngat_pki::admin::AdminFingerprint;
-use torngat_store::{Cached, Key, KeyError, Precondition, Store, StoreError, Versioned};
+use torngat_seam::{Seam, Unbuilt};
+use torngat_store::{Cached, Key, KeyError, Kv, Precondition, StoreError, Versioned};
 
 use crate::auth::ClientKey;
 use crate::handlers::{body, query};
@@ -174,9 +175,9 @@ impl AdminKeys {
 
 /// The keys as the store holds them now (a linearizable read) and their revision: `500` when they
 /// are missing or unreadable, `503` when the store cannot answer.
-pub(crate) async fn read(store: &Store) -> Result<(AdminKeys, u64), ApiError> {
+pub(crate) async fn read(kv: &impl Kv) -> Result<(AdminKeys, u64), ApiError> {
     let key = admin_keys_key().map_err(|e| ApiError::Internal(e.to_string()))?;
-    let found: Option<Versioned> = store.get(&key).await?;
+    let found: Option<Versioned> = kv.get(&key).await?;
     found
         .and_then(|v| Some((AdminKeys::decode(&v.value)?, v.revision)))
         .ok_or_else(missing)
@@ -229,12 +230,12 @@ impl KeyCache {
     /// store cannot answer, `500` when the keys are missing or unreadable.
     pub(crate) async fn holds(
         &self,
-        store: &Store,
+        kv: &impl Kv,
         fingerprint: &AdminFingerprint,
     ) -> Result<bool, ApiError> {
         let cached = self
             .current
-            .get(store, |v| v.and_then(AdminKeys::decode))
+            .get(kv, |v| v.and_then(AdminKeys::decode))
             .await?;
         let Some(keys) = cached.as_ref() else {
             return Err(missing());
@@ -242,7 +243,7 @@ impl KeyCache {
         if !keys.holds(fingerprint) {
             return Ok(false);
         }
-        Ok(read(store).await?.0.holds(fingerprint))
+        Ok(read(kv).await?.0.holds(fingerprint))
     }
 
     /// Whether `fingerprint` is one of the keys as this replica has applied them, without asking
@@ -259,7 +260,7 @@ impl KeyCache {
     /// be read as keys.
     pub(crate) async fn held_here(
         &self,
-        store: &Store,
+        seam: &Seam,
         fingerprint: &AdminFingerprint,
     ) -> Result<bool, ApiError> {
         let (keys, fresh) = {
@@ -268,7 +269,7 @@ impl KeyCache {
                 Some((at, keys)) if at.elapsed() < CACHE_MAX_AGE => (keys.clone(), false),
                 _ => {
                     let at = Instant::now();
-                    let keys = local_keys(store).await?;
+                    let keys = local_keys(seam).await?;
                     *slot = Some((at, keys.clone()));
                     (keys, true)
                 }
@@ -276,7 +277,7 @@ impl KeyCache {
         };
         // A key in a copy read before this call is confirmed by a read now.
         let keys = match keys {
-            Some(k) if k.holds(fingerprint) && !fresh => local_keys(store).await?,
+            Some(k) if k.holds(fingerprint) && !fresh => local_keys(seam).await?,
             k => k,
         };
         keys.map(|k| k.holds(fingerprint))
@@ -293,10 +294,10 @@ impl KeyCache {
 /// The keys as this replica has applied them (`Store::local_get`, a blocking point read of its
 /// database, made off the async threads): `None` when it holds none yet, `500` when they cannot be
 /// read as keys.
-async fn local_keys(store: &Store) -> Result<Option<AdminKeys>, ApiError> {
+async fn local_keys(seam: &Seam) -> Result<Option<AdminKeys>, ApiError> {
     let key = admin_keys_key().map_err(|e| ApiError::Internal(e.to_string()))?;
-    let store = store.clone();
-    let read = tokio::task::spawn_blocking(move || store.local_get(&key))
+    let seam = seam.clone();
+    let read = tokio::task::spawn_blocking(move || seam.local_get(&key))
         .await
         .map_err(|e| ApiError::Internal(format!("reading the administrator keys: {e}")))??;
     read.into_stale_value()
@@ -320,8 +321,10 @@ fn list(keys: &AdminKeys) -> Json<AdminKeyList> {
 /// Writes `keys` over the value of `revision`: `409` if it changed since.
 async fn replace(st: &AppState, keys: &AdminKeys, revision: u64) -> Result<(), ApiError> {
     let key = admin_keys_key().map_err(|e| ApiError::Internal(e.to_string()))?;
+    // `AdminKeys.Replace` is not built yet (S2-3c): it still takes the store.
     let written = st
-        .store
+        .seam
+        .unbuilt_operation(Unbuilt::AdminKeys)
         .put(key, keys.encode()?, Precondition::Revision(revision))
         .await;
     // Whatever the outcome: a write whose outcome is unknown may have been made.
@@ -342,7 +345,7 @@ pub(crate) fn caller(k: &ClientKey) -> String {
 }
 
 pub async fn get_keys(State(st): State<AppState>) -> Result<Json<AdminKeyList>, ApiError> {
-    Ok(list(&read(&st.store).await?.0))
+    Ok(list(&read(&st.seam).await?.0))
 }
 
 /// Adds a key: refused for a name or a key already kept, and past [`MAX_ADMIN_KEYS`].
@@ -354,7 +357,7 @@ pub async fn add_key(
     let req = body(b)?;
     let fingerprint =
         AdminFingerprint::parse(&req.fingerprint).map_err(ApiError::InvalidArgument)?;
-    let (keys, revision) = read(&st.store).await?;
+    let (keys, revision) = read(&st.seam).await?;
     still_held(&keys, &by)?;
     if keys.keys().iter().any(|k| k.name == req.name) {
         return Err(ApiError::AlreadyExists(format!(
@@ -396,7 +399,7 @@ pub async fn remove_key(
         .fingerprint
         .map(|f| AdminFingerprint::parse(&f).map_err(ApiError::InvalidArgument))
         .transpose()?;
-    let (keys, revision) = read(&st.store).await?;
+    let (keys, revision) = read(&st.seam).await?;
     still_held(&keys, &by)?;
     let removed = keys
         .keys()
@@ -637,7 +640,7 @@ mod tests {
             let (cache, store, fp) = (cache.clone(), store.clone(), k.fingerprint);
             async move {
                 cache
-                    .held_here(&store, &fp)
+                    .held_here(&Seam::serving(store, None), &fp)
                     .await
                     .unwrap_or_else(|e| unreachable!("{e:?}"))
             }
@@ -665,7 +668,7 @@ mod tests {
         .unwrap_or_else(|e| unreachable!("{e}"));
         let r = KeyCache::new()
             .unwrap_or_else(|e| unreachable!("{e}"))
-            .held_here(&bare, &a.fingerprint)
+            .held_here(&Seam::serving(bare.clone(), None), &a.fingerprint)
             .await;
         assert!(matches!(r, Err(ApiError::NotCaughtUp)), "{r:?}");
         for s in [store, bare] {

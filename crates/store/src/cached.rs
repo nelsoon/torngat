@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::{Key, Store, StoreError};
+use crate::{Key, Kv, StoreError};
 
 /// How long a value read is served. Proposed starting value (design, not an owner decision): a
 /// change of a cached setting reaches every request within 5 s, and while reads succeed a stream
@@ -71,6 +71,7 @@ fn again(e: &StoreError) -> StoreError {
         StoreError::Unavailable => StoreError::Unavailable,
         StoreError::Raft(m) => StoreError::Raft(m.clone()),
         StoreError::Io(e) => StoreError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        StoreError::Refused(m) => StoreError::Refused(m.clone()),
     }
 }
 
@@ -105,7 +106,7 @@ impl<T> Cached<T> {
     /// that ended while this call waited failed (see the module's documentation).
     pub async fn get(
         &self,
-        store: &Store,
+        store: &impl Kv,
         decode: impl FnOnce(Option<&[u8]>) -> T,
     ) -> Result<Arc<T>, StoreError> {
         // Taken before the wait: a read that ends after it ended while this call waited.

@@ -2623,6 +2623,13 @@ impl Services {
     }
 }
 
+/// The serving program's handle on `wired`'s store, for the API of node `node` (#144 S2-2): the
+/// controller program makes it and hands it to the serving code, which reaches the store through it
+/// only.
+pub(crate) fn serving_seam(wired: &torngat_peer::Wired, node: &Name) -> torngat_seam::Seam {
+    torngat_seam::Seam::serving(wired.store.clone(), Some(node.clone()))
+}
+
 /// Who leads, named from the member records `wired`'s replica applied (the peer transport's): where
 /// the API sends the administrator, on a voter and on a member without the services alike.
 pub(crate) fn roster_leader(wired: &torngat_peer::Wired) -> torngat_controller::leader::Leader {
@@ -2772,11 +2779,10 @@ async fn start_services(
     }
     let state = torngat_apiserver::AppState {
         consoles: consoles(ctl.links.clone()),
-        controller_node: Some(node.clone()),
         leader: leader.clone(),
         current: ctl.current.clone(),
         uploads: Some(uploads),
-        store: store.clone(),
+        seam: torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone())),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
         ca_hash: ca.hash(),
         cluster: *uid,
