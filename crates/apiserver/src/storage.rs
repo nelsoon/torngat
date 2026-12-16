@@ -60,7 +60,7 @@ pub(crate) async fn require_type(st: &AppState, t: &Name) -> Result<(), ApiError
 /// Refuses a reference to something that does not exist or is being deleted.
 async fn require(st: &AppState, key: Key, what: &str, n: &Name) -> Result<(), ApiError> {
     let found: Option<Object<serde_json::Value, serde_json::Value>> =
-        match st.store.get(&key).await? {
+        match st.seam.get(&key).await? {
             Some(v) => Some(decode(st, v)?),
             None => None,
         };
@@ -302,7 +302,7 @@ async fn claim(
     rec: VolumeRequest,
 ) -> Result<(VolumeRequest, u64), ApiError> {
     match st
-        .store
+        .seam
         .put(key.clone(), serde_json::to_vec(&rec)?, Precondition::Absent)
         .await
     {
@@ -321,7 +321,7 @@ async fn claim(
 }
 
 async fn request_record(st: &AppState, key: &Key) -> Result<(VolumeRequest, u64), ApiError> {
-    let v = st.store.get(key).await?.ok_or(ApiError::Unavailable)?;
+    let v = st.seam.get(key).await?.ok_or(ApiError::Unavailable)?;
     Ok((serde_json::from_slice(&v.value)?, v.revision))
 }
 
@@ -332,7 +332,7 @@ async fn find_by_uid(
     n: &Name,
     uid: Uuid,
 ) -> Result<Option<Volume>, ApiError> {
-    let Some(v) = st.store.get(&VOLUMES.key(scope, n)?).await? else {
+    let Some(v) = st.seam.get(&VOLUMES.key(scope, n)?).await? else {
         return Ok(None);
     };
     let v: Volume = decode(st, v)?;
@@ -407,7 +407,7 @@ async fn create_requested(
         // bring it back.
         rec.created = volume.metadata.create_time;
         match st
-            .store
+            .seam
             .put(
                 key.clone(),
                 serde_json::to_vec(&rec)?,
@@ -433,7 +433,7 @@ async fn create_requested(
 /// Deletes the volume of this uid, even if it changed meanwhile (such as being placed).
 async fn undo(st: &AppState, scope: &Scope, n: &Name, uid: Uuid) -> Result<(), ApiError> {
     for _ in 0..8 {
-        let Some(cur) = st.store.get(&VOLUMES.key(scope, n)?).await? else {
+        let Some(cur) = st.seam.get(&VOLUMES.key(scope, n)?).await? else {
             return Ok(());
         };
         let rev = cur.revision;

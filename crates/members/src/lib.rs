@@ -76,7 +76,9 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::node::{MemberKind, MemberState, MemberStatus};
-use torngat_store::{Key, KeyError, NodeId, Precondition, Prefix, Store, StoreError, Versioned};
+use torngat_store::{
+    Key, KeyError, Kv, NodeId, Precondition, Prefix, Store, StoreError, Versioned,
+};
 
 /// The format version of both values.
 pub const VERSION: u32 = 1;
@@ -815,6 +817,25 @@ fn format_error(key: &str) -> impl FnOnce(FormatError) -> MemberError + '_ {
 /// The counter and every record, by a linearizable read (one view).
 pub async fn read(store: &Store) -> Result<Members, MemberError> {
     let (rows, _) = store.read_prefixes(&[raft_prefix()?]).await?;
+    Ok(Members::from_rows(rows))
+}
+
+/// The parts of `platform/raft` a view of the members needs without its pins and its recovery
+/// record: the records, the counter, the first controller, the cleared marks (#144 S2-2, owner's
+/// decision Q324 a: what the serving program reads of it).
+pub fn view_prefixes() -> Result<[Prefix; 4], KeyError> {
+    Ok([
+        records_prefix()?,
+        Prefix::from(&next_id_key()?),
+        Prefix::from(&first_key()?),
+        cleared::marks_prefix()?,
+    ])
+}
+
+/// [`read`] without the pins ([`view_prefixes`]): [`Members::pin`] and [`Members::pinned`] know
+/// none in what it gives. The serving program's view of the members (Q324 a).
+pub async fn read_view(kv: &impl Kv) -> Result<Members, MemberError> {
+    let (rows, _) = kv.read_prefixes(&view_prefixes()?).await?;
     Ok(Members::from_rows(rows))
 }
 

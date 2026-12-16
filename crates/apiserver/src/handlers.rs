@@ -13,6 +13,7 @@ use torngat_api::meta::Cell;
 use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Placement, Role};
 use torngat_api::operation::Operation;
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
+use torngat_seam::OpError;
 use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
@@ -181,7 +182,7 @@ async fn create(
             operation: op.id,
         };
         match st
-            .store
+            .seam
             .put(k.clone(), serde_json::to_vec(&rec)?, Precondition::Absent)
             .await
         {
@@ -233,7 +234,7 @@ async fn create(
                 },
             ],
         );
-        st.store.transact(txn).await.map_err(|e| match e {
+        st.seam.transact(txn).await.map_err(|e| match e {
             StoreError::ConditionFailed { .. } => ApiError::AlreadyExists(target.clone()),
             e => e.into(),
         })
@@ -243,7 +244,7 @@ async fn create(
         // Only a definite rejection releases the claim; on an unknown outcome (store error) the
         // claim stays so a retry replays instead of creating twice.
         if let (Some(k), ApiError::AlreadyExists(_) | ApiError::InvalidArgument(_)) = (&claimed, &e)
-            && let Err(release) = st.store.delete(k.clone(), Precondition::None).await
+            && let Err(release) = st.seam.delete(k.clone(), Precondition::None).await
         {
             tracing::warn!(error = %release, "could not release request_id claim");
         }
@@ -260,7 +261,7 @@ fn op_key(id: Uuid) -> Result<Key, ApiError> {
 /// Writes `op` unless it already exists.
 async fn put_op_if_absent(st: &AppState, op: &Operation) -> Result<(), ApiError> {
     match st
-        .store
+        .seam
         .put(
             op_key(op.id)?,
             serde_json::to_vec(op)?,
@@ -279,7 +280,7 @@ async fn put_op_if_absent(st: &AppState, op: &Operation) -> Result<(), ApiError>
 /// could miss an operation written with an instance already seen, and answer a false
 /// `AlreadyExists` to the request that made it.
 async fn replay(st: &AppState, k: &Key, target: &str) -> Result<Operation, ApiError> {
-    let v = st.store.get(k).await?.ok_or(ApiError::Unavailable)?; // released concurrently: let the client retry
+    let v = st.seam.get(k).await?.ok_or(ApiError::Unavailable)?; // released concurrently: let the client retry
     let rec: RequestRecord = serde_json::from_slice(&v.value)?;
     if rec.target != target {
         return Err(ApiError::InvalidArgument(
@@ -312,7 +313,7 @@ async fn target_exists(st: &AppState, target: &str) -> Result<bool, ApiError> {
     // `target` was built by `resource_path` from validated names.
     let segs: Vec<&str> = target.split('/').collect();
     let k = store_key("compute", &segs)?;
-    Ok(st.store.get(&k).await?.is_some())
+    Ok(st.seam.get(&k).await?.is_some())
 }
 
 pub async fn get_instance(
@@ -341,7 +342,7 @@ pub(crate) async fn load_instance(
     let scope = project_scope(org, project)?;
     let n = name("instance", instance)?;
     let v = st
-        .store
+        .seam
         .get(&instance_key(&scope, &n)?)
         .await?
         .ok_or_else(|| ApiError::NotFound(resource_path(&scope, "instances", &n)))?;
@@ -394,7 +395,7 @@ where
         .as_deref()
         .map(|t| name("page_token", t).and_then(|n| key(&n)))
         .transpose()?;
-    let rows = st.store.list(prefix, after.as_ref(), size).await?;
+    let rows = st.seam.list(prefix, after.as_ref(), size).await?;
     let next_page_token = (rows.len() == size)
         .then(|| {
             rows.last()
@@ -436,7 +437,7 @@ pub async fn update_instance(
     loop {
         attempts -= 1;
         let cur = st
-            .store
+            .seam
             .get(&key)
             .await?
             .ok_or_else(|| ApiError::NotFound(resource_path(&scope, "instances", &n)))?;
@@ -468,7 +469,7 @@ pub async fn update_instance(
         obj.metadata.etag = None;
         // Compare-and-swap on the revision we read: concurrent writers cannot be lost.
         let put = st
-            .store
+            .seam
             .put(
                 key.clone(),
                 serde_json::to_vec(&obj)?,
@@ -511,7 +512,7 @@ pub async fn delete_instance(
     loop {
         attempts -= 1;
         let cur = st
-            .store
+            .seam
             .get(&key)
             .await?
             .ok_or_else(|| ApiError::NotFound(target.clone()))?;
@@ -531,7 +532,7 @@ pub async fn delete_instance(
         }
         let written = match inst.status.node.clone() {
             None => {
-                st.store
+                st.seam
                     .delete(key.clone(), Precondition::Revision(rev))
                     .await
             }
@@ -542,7 +543,7 @@ pub async fn delete_instance(
                 inst.metadata.generation += 1;
                 inst.metadata.etag = None;
                 inst.status.pending_operation = Some(Uuid::now_v7());
-                st.store
+                st.seam
                     .put(
                         key.clone(),
                         serde_json::to_vec(&inst)?,
@@ -614,13 +615,13 @@ async fn cancel(st: &AppState, id: Uuid, target: &str) -> Result<(), ApiError> {
     };
     let k = op_key(id)?;
     // Never overwrite an operation that already finished.
-    let pre = match st.store.get(&k).await? {
+    let pre = match st.seam.get(&k).await? {
         Some(v) if serde_json::from_slice::<Operation>(&v.value).is_ok_and(|o| o.done) => None,
         Some(v) => Some(Precondition::Revision(v.revision)),
         None => Some(Precondition::Absent),
     };
     if let Some(pre) = pre
-        && let Err(e) = st.store.put(k, serde_json::to_vec(&op)?, pre).await
+        && let Err(e) = st.seam.put(k, serde_json::to_vec(&op)?, pre).await
     {
         tracing::warn!(error = %e, "could not cancel operation of deleted instance");
     }
@@ -632,7 +633,7 @@ async fn cancel(st: &AppState, id: Uuid, target: &str) -> Result<(), ApiError> {
 async fn get_op(st: &AppState, id: Uuid) -> Result<Operation, ApiError> {
     let k = op_key(id)?;
     let v = st
-        .store
+        .seam
         .get(&k)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("operations/{id}")))?;
@@ -797,7 +798,7 @@ pub async fn update_node(
         };
         let change = compute.lock().ok().and_then(|mut c| c.take());
         match change {
-            None => Ok(st.store.put(key, value, Precondition::Revision(rev)).await),
+            None => Ok(st.seam.put(key, value, Precondition::Revision(rev)).await),
             Some(change) => role_write(&st, key, value, rev, change).await,
         }
     };
@@ -924,7 +925,7 @@ pub(crate) async fn compute_change(
             key.as_str()
         ))
     };
-    let (last, read) = match st.store.get(&key).await? {
+    let (last, read) = match st.seam.get(&key).await? {
         Some(v) => (
             Some(removal::decode_removal(&v.value).map_err(|_| unreadable())?),
             Some(v.revision),
@@ -1034,7 +1035,7 @@ pub(crate) async fn role_write(
     change: ComputeChange,
 ) -> Result<Result<u64, StoreError>, ApiError> {
     let txn = role_transaction(key.clone(), value.clone(), rev, &change);
-    match st.store.transact(txn).await {
+    match st.seam.transact(txn).await {
         Ok(r) => {
             log_compute_change(&change);
             Ok(Ok(r))
@@ -1057,7 +1058,7 @@ pub(crate) async fn role_write(
             | StoreError::Closed
             | StoreError::Raft(_)
             | StoreError::Io(_)),
-        ) => match st.store.get(&key).await {
+        ) => match st.seam.get(&key).await {
             Ok(Some(v)) if v.value == value => {
                 log_compute_change(&change);
                 Ok(Ok(v.revision))
@@ -1086,7 +1087,7 @@ pub async fn get_node(
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
     let v = st
-        .store
+        .seam
         .get(&node_key(&n)?)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("platform/nodes/{n}")))?;
@@ -1121,7 +1122,7 @@ async fn with_server_status(
     // Each role with its placement and its health (#167 PR 6), from all of the above.
     node.status.roles = torngat_api::node::roles_view(node);
     node.status.boot = st
-        .store
+        .seam
         .get(&boot_record_key(&node.metadata.name)?)
         .await?
         .and_then(|v| torngat_pki::BootRecord::decode(&v.value).ok())
@@ -1142,7 +1143,7 @@ pub(crate) fn boot_record_key(n: &Name) -> Result<Key, ApiError> {
 /// Shows the node's certificate from its identity (the newest certificate issued to it): server
 /// state, whatever the stored status says.
 async fn with_certificate(st: &AppState, node: &mut Node) -> Result<(), ApiError> {
-    let ident = st.store.get(&identity_key(&node.metadata.name)?).await?;
+    let ident = st.seam.get(&identity_key(&node.metadata.name)?).await?;
     let held = node.status.held_certificate_expire_time;
     let now = time::OffsetDateTime::now_utc();
     node.status.certificate = ident
@@ -1151,90 +1152,21 @@ async fn with_certificate(st: &AppState, node: &mut Node) -> Result<(), ApiError
     Ok(())
 }
 
-/// What is still on node `n`, by kind: a node is removed only once it has nothing. On it by its
-/// id (#181): an object that only shares the name (on no node) does not keep the node, and its
-/// own status tells the operator to delete it. Without a record (`uid` unknown), nothing is on it.
+/// What is still on node `n`, by kind ([`torngat_seam::on_node`], the check `Node.Remove` makes
+/// again): a node is removed only once it has nothing.
 async fn on_node(st: &AppState, n: &Name) -> Result<Vec<&'static str>, ApiError> {
-    use crate::crud::any;
-    use torngat_api::image::{Image, ImagePhase};
-    use torngat_api::network::HostNetwork;
-    use torngat_api::storage::StoragePool;
-    let mut found = Vec::new();
-    let uid = node_uid(st, n).await?;
-    let on = |node: Option<&Name>, node_uid: Option<Uuid>| {
-        uid.is_some() && node_uid == uid && node == Some(n)
-    };
-    let pools = crate::storage::POOLS.prefix(&Scope::Platform)?;
-    if any(st, &pools, |p: &StoragePool| {
-        on(Some(&p.spec.node), p.status.node_uid)
-    })
-    .await?
-    {
-        found.push("storage pools");
-    }
-    let instances =
-        Prefix::new("compute", ["orgs"]).map_err(|e| ApiError::Internal(e.to_string()))?;
-    if any(st, &instances, |i: &Instance| {
-        on(i.status.node.as_ref(), i.status.node_uid)
-    })
-    .await?
-    {
-        found.push("instances");
-    }
-    let networks = crate::networks::HOST_NETWORKS.prefix(&Scope::Platform)?;
-    if any(st, &networks, |h: &HostNetwork| {
-        on(Some(&h.spec.node), h.status.node_uid)
-    })
-    .await?
-    {
-        found.push("host networks");
-    }
-    // Ready ones are in its pools; failed ones hold nothing.
-    if any(st, &crate::images::IMAGES.all()?, |i: &Image| {
-        on(i.status.node.as_ref(), i.status.node_uid)
-            && matches!(i.status.phase, ImagePhase::Pending | ImagePhase::Importing)
-    })
-    .await?
-    {
-        found.push("images being imported");
-    }
-    // A member of the store's Raft group leaves it first (its record removed, kept for good), and
-    // the removal of its role is over (its records cleared: the node reported it, role removal).
-    let members = crate::members::read(st).await?;
-    let hint = match crate::members::member_kind(&members, n)? {
-        Some(torngat_api::node::MemberKind::NonVoting) => {
-            Some("a member record of the store (take its standby-controller role away)")
-        }
-        Some(torngat_api::node::MemberKind::Controller) => Some(
-            "a member record of the store (take its controller role away; the store's last \
-             voter is not removed)",
-        ),
-        None => None,
-    };
-    found.extend(hint);
-    let waits = match members.uncleared(n) {
-        Ok(waiting) if waiting.is_empty() => None,
-        Ok(_) => Some(
-            "a removal of a member role that is not over (its node has not reported the \
-             membership cleared, see `torngat node removals`: wait for it, run `torngatd member \
-             reset` on the node, or end the wait from here with `torngat member forget`, which \
-             erases nothing on the node)",
-        ),
-        Err(_) => Some(
-            "a removal of a member role that cannot be told (a cleared mark that cannot be read)",
-        ),
-    };
-    found.extend(waits);
-    // A removal of `compute` that is not over (D5): its instances and its node's report are
-    // waited for, or its force; a record that cannot be read is not decided from.
-    found.extend(compute_removal_over(st, n).await?.err());
-    Ok(found)
+    Ok(torngat_seam::on_node(&st.seam, n).await?)
 }
 
 /// The record of an enrolled node's key (`torngat_pki::NodeIdentity`); deleting it revokes the
 /// node. Same layout as the controller's `keys::node_identity`.
 pub(crate) fn identity_key(n: &Name) -> Result<Key, ApiError> {
     store_key("platform", &["nodeidentities", n.as_str()])
+}
+
+/// Whether node `n` has an identity (it is enrolled): read only, its deletion is `Node.Remove`'s.
+async fn enrolled(st: &AppState, n: &Name) -> Result<bool, ApiError> {
+    Ok(st.seam.get(&identity_key(n)?).await?.is_some())
 }
 
 /// Puts back a node's phase and placement after a refused removal, if it is still as the removal
@@ -1245,9 +1177,9 @@ pub(crate) fn identity_key(n: &Name) -> Result<Key, ApiError> {
 /// landed while it was `decommissioned` (which `Register` keeps), the node is left `joining` though
 /// it registered, and its heartbeats are refused "register first" until its next `Register` makes
 /// it `active`.
-async fn undecommission(store: torngat_store::Store, key: Key, before: (NodePhase, Placement)) {
+async fn undecommission(seam: torngat_seam::Seam, key: Key, before: (NodePhase, Placement)) {
     for _ in 0..5 {
-        let cur = match store.get(&key).await {
+        let cur = match seam.get(&key).await {
             Ok(Some(cur)) => cur,
             // Deleted (a removal whose answer was lost, then written): nothing to put back.
             Ok(None) => return,
@@ -1269,7 +1201,7 @@ async fn undecommission(store: torngat_store::Store, key: Key, before: (NodePhas
         let Ok(v) = serde_json::to_vec(&node) else {
             break;
         };
-        match store
+        match seam
             .put(key.clone(), v, Precondition::Revision(cur.revision))
             .await
         {
@@ -1287,7 +1219,7 @@ async fn undecommission(store: torngat_store::Store, key: Key, before: (NodePhas
 /// is still at that revision (#181, Q182 a).
 pub(crate) async fn require_node(st: &AppState, n: &Name) -> Result<(Node, u64), ApiError> {
     let v = st
-        .store
+        .seam
         .get(&node_key(n)?)
         .await?
         .ok_or_else(|| ApiError::InvalidArgument(format!("there is no node {n}")))?;
@@ -1304,7 +1236,7 @@ pub(crate) async fn require_node(st: &AppState, n: &Name) -> Result<(Node, u64),
 /// The unique id of the node record of `n` (`None`: there is none, or it does not decode).
 pub(crate) async fn node_uid(st: &AppState, n: &Name) -> Result<Option<Uuid>, ApiError> {
     Ok(st
-        .store
+        .seam
         .get(&node_key(n)?)
         .await?
         .and_then(|v| serde_json::from_slice::<Node>(&v.value).ok())
@@ -1343,157 +1275,43 @@ fn still_has(n: &Name, left: &[&str]) -> ApiError {
     ))
 }
 
-/// The last step of [`delete_node`], in one write (#240 RR-6, owner's decision Q246 c): the node's
-/// identity (it is revoked), its boot record, its record and its removal record of `compute` are
-/// deleted together, on the conditions that the node record is still at `node` (the revision of
-/// the decommission write, or later while it stays decommissioned; `None`: absent), the identity
-/// as read (exists or absent) and the removal record as read (at `removal`, an ended one; `None`:
-/// absent), so that one opened since (the leader's repair) is never deleted. A delete of an absent
-/// key writes nothing. Sent again after a first that committed, its node condition fails and it
-/// writes nothing.
-fn deletion(
-    n: &Name,
-    key: Key,
-    node: Option<u64>,
-    identity: Key,
-    enrolled: bool,
-    removal: Option<u64>,
-) -> Result<torngat_store::Transaction, ApiError> {
-    use torngat_store::{Condition, Operation};
-    let record = removal_record_key(n)?;
-    let removal = match removal {
-        Some(revision) => Condition::Revision {
-            key: record.clone(),
-            revision,
-        },
-        None => Condition::Absent {
-            key: record.clone(),
-        },
-    };
-    let node = match node {
-        Some(revision) => Condition::Revision {
-            key: key.clone(),
-            revision,
-        },
-        None => Condition::Absent { key: key.clone() },
-    };
-    let ident = if enrolled {
-        Condition::Exists {
-            key: identity.clone(),
-        }
-    } else {
-        Condition::Absent {
-            key: identity.clone(),
-        }
-    };
-    Ok(torngat_store::Transaction::new(
-        vec![node, ident, removal],
-        vec![
-            Operation::Delete { key: identity },
-            Operation::Delete {
-                key: boot_record_key(n)?,
-            },
-            Operation::Delete { key },
-            Operation::Delete { key: record },
-        ],
-    ))
-}
-
 /// The key of node `n`'s removal record of `compute`.
 fn removal_record_key(n: &Name) -> Result<Key, ApiError> {
     torngat_members::removal::removal_key(n, Role::Compute).map_err(crate::members::member_err)
 }
 
-/// Node `n`'s removal record of `compute`: its revision if it ended (`None`: there is none), or
-/// what keeps the node (one not over, or one that cannot be read: not decided from).
-async fn compute_removal_over(
-    st: &AppState,
-    n: &Name,
-) -> Result<Result<Option<u64>, &'static str>, ApiError> {
-    let Some(v) = st.store.get(&removal_record_key(n)?).await? else {
-        return Ok(Ok(None));
-    };
-    Ok(match torngat_members::removal::decode_removal(&v.value) {
-        Ok(r) if r.is_over() => Ok(Some(v.revision)),
-        Ok(_) => Err(
-            "a removal of compute that is not over (see `torngat node removals`: it ends once no \
-             instance is on the node and the node reports it, or by its force)",
-        ),
-        Err(_) => Err("a removal of compute that cannot be told (its record cannot be read)"),
-    })
-}
-
-/// Sends [`deletion`], read again after a failed condition while the node stays decommissioned
-/// (its agent's status reports change its record's revision): at most 5 times.
-async fn delete_in_one_write(
-    st: &AppState,
-    n: &Name,
-    key: Key,
-    mut node: Option<u64>,
-    identity: Key,
-    mut enrolled: bool,
-) -> Result<(), ApiError> {
-    for _ in 0..5 {
-        let removal = compute_removal_over(st, n)
-            .await?
-            .map_err(|left| still_has(n, &[left]))?;
-        let txn = deletion(n, key.clone(), node, identity.clone(), enrolled, removal)?;
-        match st.store.transact(txn).await {
-            Ok(_) => return Ok(()),
-            Err(StoreError::ConditionFailed { .. }) => {}
-            Err(e) => return Err(e.into()),
-        }
-        node = match st.store.get(&key).await? {
-            Some(c)
-                if decode::<NodeSpec, NodeStatus>(st, c.clone())?.status.phase
-                    == NodePhase::Decommissioned =>
-            {
-                Some(c.revision)
-            }
-            Some(_) => {
-                return Err(ApiError::Aborted(
-                    "the node changed; re-read it and retry".into(),
-                ));
-            }
-            None => None,
-        };
-        enrolled = st.store.get(&identity).await?.is_some();
-    }
-    Err(ApiError::Aborted(
-        "the node kept changing; re-read it and retry".into(),
-    ))
-}
-
-/// The last step of a node's removal ([`delete_in_one_write`]). `decommissioned`: the revision
-/// of its decommission and the phase and placement from before it (`None`: not
-/// decommissioned here). If it fails in any way (a removal of `compute` opened since the last
-/// check, a node that kept changing, an error), the node is put back as it was. After an answer
-/// of unknown outcome the deletion may have been written: a node record that is gone is left so.
+/// The last step of a node's removal: `Node.Remove`, the controller program's operation (owner's
+/// decisions Q323 a, Q332 a), which checks again that the node is decommissioned and that nothing
+/// is on it, then deletes its identity (it is revoked), its boot record, its record and its removal
+/// record of `compute` in one write. `decommissioned`: the phase and placement from before its
+/// decommission here (`None`: not decommissioned here). If it fails in any way (a removal of
+/// `compute` opened since the last check, a node that kept changing, an error), the node is put
+/// back as it was. After an answer of unknown outcome the deletion may have been written: a node
+/// record that is gone is left so.
 async fn finish_removal(
     st: &AppState,
     n: &Name,
     key: Key,
-    decommissioned: Option<(u64, (NodePhase, Placement))>,
-    identity: Key,
-    enrolled: bool,
+    decommissioned: Option<(NodePhase, Placement)>,
 ) -> Result<(), ApiError> {
-    let revision = decommissioned.map(|(r, _)| r);
-    let r = delete_in_one_write(st, n, key.clone(), revision, identity, enrolled).await;
+    let r = st.seam.remove_node(n).await.map_err(|e| match e {
+        OpError::Holds(left) => still_has(n, &left),
+        e => e.into(),
+    });
     if r.is_err()
-        && let Some((_, before)) = decommissioned
+        && let Some(before) = decommissioned
     {
-        undecommission(st.store.clone(), key, before).await;
+        undecommission(st.seam.clone(), key, before).await;
     }
     r
 }
 
 /// The end of [`delete_node`], once nothing was found on the node: decommissioned, checked again
-/// (put back if something came), then revoked and removed in one write ([`deletion`]).
+/// (put back if something came), then revoked and removed in one write ([`finish_removal`]).
 async fn remove_node(
     st: AppState,
     n: Name,
     key: Key,
-    identity: Key,
     cur: Option<Versioned>,
     enrolled: bool,
 ) -> Result<(), ApiError> {
@@ -1505,14 +1323,14 @@ async fn remove_node(
         node.status.phase = NodePhase::Decommissioned;
         node.spec.placement = Placement::Ineligible;
         node.metadata.etag = None;
-        st.store
+        st.seam
             .put(
                 key.clone(),
                 serde_json::to_vec(&node).map_err(|e| ApiError::Internal(e.to_string()))?,
                 Precondition::Revision(c.revision),
             )
             .await
-            .map(|r| decommissioned = Some((r, was)))
+            .map(|_| decommissioned = Some(was))
             .map_err(|e| match e {
                 StoreError::PreconditionFailed { .. } => {
                     ApiError::Aborted("the node changed; re-read it and retry".into())
@@ -1523,7 +1341,7 @@ async fn remove_node(
             Ok(l) if l.is_empty() => {}
             other => {
                 // Put back as it was.
-                undecommission(st.store.clone(), key.clone(), was).await;
+                undecommission(st.seam.clone(), key.clone(), was).await;
                 return Err(match other {
                     Ok(l) => still_has(&n, &l),
                     Err(e) => e,
@@ -1538,15 +1356,15 @@ async fn remove_node(
         Ok(0) => {}
         Ok(count) => tracing::info!(node = %n, count, "join tokens bound to the node deleted"),
         Err(e) => {
-            if let Some((_, was)) = decommissioned {
-                undecommission(st.store.clone(), key, was).await;
+            if let Some(was) = decommissioned {
+                undecommission(st.seam.clone(), key, was).await;
             }
             return Err(e);
         }
     }
     // A node that joins again under this name starts without a check of its boot, and its
     // removals of `compute` from 1.
-    finish_removal(&st, &n, key, decommissioned, identity, enrolled).await?;
+    finish_removal(&st, &n, key, decommissioned).await?;
     if enrolled {
         tracing::info!(node = %n, "node identity revoked");
     }
@@ -1564,15 +1382,14 @@ pub async fn delete_node(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let n = name("node", &node)?;
     let q = query(q)?;
-    if st.controller_node.as_ref() == Some(&n) {
+    if st.seam.node() == Some(&n) {
         return Err(ApiError::FailedPrecondition(format!(
             "{n} runs the controller: it cannot be removed"
         )));
     }
     let key = node_key(&n)?;
-    let identity = identity_key(&n)?;
-    let cur = st.store.get(&key).await?;
-    let enrolled = st.store.get(&identity).await?.is_some();
+    let cur = st.seam.get(&key).await?;
+    let enrolled = enrolled(&st, &n).await?;
     let missing = || ApiError::NotFound(format!("platform/nodes/{n}"));
     if cur.is_none() && !enrolled {
         return Err(missing());
@@ -1588,7 +1405,7 @@ pub async fn delete_node(
         return Err(still_has(&n, &left));
     }
     // From here on in a task of its own: the caller going away does not leave it half done.
-    in_own_task(remove_node(st, n, key, identity, cur, enrolled)).await?;
+    in_own_task(remove_node(st, n, key, cur, enrolled)).await?;
     Ok(Json(serde_json::json!({})))
 }
 
@@ -1620,6 +1437,12 @@ mod tests {
     use torngat_members::removal::{self, Removal};
     use torngat_store::Precondition;
 
+    /// A test's store and its directory.
+    struct Held {
+        _dir: tempfile::TempDir,
+        store: torngat_store::Store,
+    }
+
     /// A panic in a request's own task is an internal error, and its text does not reach the
     /// client.
     #[tokio::test]
@@ -1643,7 +1466,7 @@ mod tests {
     }
 
     /// Node `n1` with `roles`, in a store of its own; its key, value and revision.
-    async fn node(roles: serde_json::Value) -> (tempfile::TempDir, AppState, Key, Vec<u8>, u64) {
+    async fn node(roles: serde_json::Value) -> (Held, AppState, Key, Vec<u8>, u64) {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
         let st = crate::testing::state(&store, dir.path());
@@ -1655,7 +1478,7 @@ mod tests {
             .put(key.clone(), value.clone(), Precondition::Absent)
             .await
             .unwrap();
-        (dir, st, key, value, rev)
+        (Held { _dir: dir, store }, st, key, value, rev)
     }
 
     fn n1() -> Name {
@@ -1675,9 +1498,9 @@ mod tests {
     /// Nothing is written: the node keeps its roles, the record its force.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_force_that_lands_first_refuses_the_give_back() {
-        let (_dir, st, key, value, rev) = node(json!([])).await;
+        let (held, st, key, value, rev) = node(json!([])).await;
         let now = OffsetDateTime::now_utc();
-        removal::change(&st.store, &n1(), Role::Compute, |_| {
+        removal::change(&st.seam, &n1(), Role::Compute, |_| {
             Some(Removal::open(1, now))
         })
         .await
@@ -1685,7 +1508,7 @@ mod tests {
         let change = compute_change(&st, &n1(), false).await.unwrap();
         assert!(change.value.is_some(), "it would cancel the removal");
         // The force lands first.
-        removal::change(&st.store, &n1(), Role::Compute, |l| {
+        removal::change(&st.seam, &n1(), Role::Compute, |l| {
             l?.with_force(now, None, time::Duration::hours(1))
         })
         .await
@@ -1697,12 +1520,12 @@ mod tests {
             }
             other => panic!("{:?}", other.map(|r| r.map_err(|e| e.to_string()))),
         }
-        let stored = st.store.get(&key).await.unwrap().unwrap();
+        let stored = st.seam.get(&key).await.unwrap().unwrap();
         assert_eq!((stored.revision, stored.value), (rev, value));
         let k = removal::removal_key(&n1(), Role::Compute).unwrap();
-        let r = removal::decode_removal(&st.store.get(&k).await.unwrap().unwrap().value).unwrap();
+        let r = removal::decode_removal(&st.seam.get(&k).await.unwrap().unwrap().value).unwrap();
         assert!(r.force_waits() && !r.is_over(), "{r:?}");
-        st.store.shutdown().await.unwrap();
+        held.store.shutdown().await.unwrap();
     }
 
     /// The transaction of a change of `compute`, sent again after a first that committed it (a
@@ -1710,56 +1533,30 @@ mod tests {
     /// opened, not two.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_role_transaction_sent_twice_writes_once() {
-        let (_dir, st, key, value, rev) = node(json!(["compute"])).await;
+        let (held, st, key, value, rev) = node(json!(["compute"])).await;
         let change = compute_change(&st, &n1(), true).await.unwrap();
         let taken = with_roles(&value, json!([]));
         let first = st
-            .store
+            .seam
             .transact(role_transaction(key.clone(), taken.clone(), rev, &change))
             .await
             .unwrap();
         let k = removal::removal_key(&n1(), Role::Compute).unwrap();
-        let after = st.store.get(&k).await.unwrap().unwrap();
+        let after = st.seam.get(&k).await.unwrap().unwrap();
         assert_eq!(after.revision, first);
         let again = st
-            .store
+            .seam
             .transact(role_transaction(key.clone(), taken.clone(), rev, &change))
             .await;
         assert!(
             matches!(again, Err(StoreError::ConditionFailed { ref failed }) if failed.len() == 2),
             "{again:?}"
         );
-        assert_eq!(st.store.get(&k).await.unwrap().unwrap(), after);
-        let stored = st.store.get(&key).await.unwrap().unwrap();
+        assert_eq!(st.seam.get(&k).await.unwrap().unwrap(), after);
+        let stored = st.seam.get(&key).await.unwrap().unwrap();
         assert_eq!((stored.revision, stored.value), (first, taken));
         assert_eq!(removal::decode_removal(&after.value).unwrap().number, 1);
-        st.store.shutdown().await.unwrap();
-    }
-
-    /// A removal of `compute` opened between the deletion's read and its write (the leader's
-    /// repair) fails the deletion's condition on the record: nothing is deleted, neither the node
-    /// nor the open record.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_removal_opened_since_the_read_is_never_deleted_with_its_node() {
-        let (_dir, st, key, value, rev) = node(json!([])).await;
-        let identity = identity_key(&n1()).unwrap();
-        let txn = deletion(&n1(), key.clone(), Some(rev), identity, false, None).unwrap();
-        let now = OffsetDateTime::now_utc();
-        removal::change(&st.store, &n1(), Role::Compute, |_| {
-            Some(Removal::open(1, now))
-        })
-        .await
-        .unwrap();
-        let r = st.store.transact(txn).await;
-        assert!(
-            matches!(r, Err(StoreError::ConditionFailed { ref failed }) if failed.len() == 1),
-            "{r:?}"
-        );
-        let stored = st.store.get(&key).await.unwrap().unwrap();
-        assert_eq!((stored.revision, stored.value), (rev, value));
-        let k = removal::removal_key(&n1(), Role::Compute).unwrap();
-        assert!(st.store.get(&k).await.unwrap().is_some());
-        st.store.shutdown().await.unwrap();
+        held.store.shutdown().await.unwrap();
     }
 
     /// A removal of `compute` opened after the deletion's last check of the node (between its
@@ -1767,13 +1564,12 @@ mod tests {
     /// as it was before its decommission, not left decommissioned with its removal open.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deletion_that_fails_after_the_decommission_puts_the_node_back() {
-        let (_dir, st, key, value, _) = node(json!([])).await;
+        let (held, st, key, value, _) = node(json!([])).await;
         let mut was: Node = serde_json::from_slice(&value).unwrap();
         let before = (was.status.phase, was.spec.placement);
         was.status.phase = NodePhase::Decommissioned;
         was.spec.placement = Placement::Ineligible;
-        let rev = st
-            .store
+        st.seam
             .put(
                 key.clone(),
                 serde_json::to_vec(&was).unwrap(),
@@ -1782,44 +1578,35 @@ mod tests {
             .await
             .unwrap();
         let now = OffsetDateTime::now_utc();
-        removal::change(&st.store, &n1(), Role::Compute, |_| {
+        removal::change(&st.seam, &n1(), Role::Compute, |_| {
             Some(Removal::open(1, now))
         })
         .await
         .unwrap();
-        let identity = identity_key(&n1()).unwrap();
-        let r = finish_removal(
-            &st,
-            &n1(),
-            key.clone(),
-            Some((rev, before)),
-            identity,
-            false,
-        )
-        .await;
+        let r = finish_removal(&st, &n1(), key.clone(), Some(before)).await;
         assert!(
             matches!(&r, Err(ApiError::FailedPrecondition(m)) if m.contains("compute")),
             "{r:?}"
         );
         let now: Node =
-            serde_json::from_slice(&st.store.get(&key).await.unwrap().unwrap().value).unwrap();
+            serde_json::from_slice(&st.seam.get(&key).await.unwrap().unwrap().value).unwrap();
         assert_eq!((now.status.phase, now.spec.placement), before);
         let k = removal::removal_key(&n1(), Role::Compute).unwrap();
-        assert!(st.store.get(&k).await.unwrap().is_some());
-        st.store.shutdown().await.unwrap();
+        assert!(st.seam.get(&k).await.unwrap().is_some());
+        held.store.shutdown().await.unwrap();
     }
 
     /// Removal numbers that cannot grow refuse taking `compute` away with that reason (not "cannot
     /// be read").
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exhausted_removal_numbers_refuse_taking_compute_away_and_say_why() {
-        let (_dir, st, _, _, _) = node(json!(["compute"])).await;
+        let (held, st, _, _, _) = node(json!(["compute"])).await;
         let now = OffsetDateTime::now_utc();
         let last = Removal {
             ended: Some((now, removal::End::Done)),
             ..Removal::open(u64::MAX, now)
         };
-        st.store
+        st.seam
             .put(
                 removal::removal_key(&n1(), Role::Compute).unwrap(),
                 removal::encode_removal(&last).unwrap(),
@@ -1833,7 +1620,7 @@ mod tests {
             "{:?}",
             r.err()
         );
-        st.store.shutdown().await.unwrap();
+        held.store.shutdown().await.unwrap();
     }
 
     /// A node changed out of its decommission since (another write put it back in service): the
@@ -1841,13 +1628,13 @@ mod tests {
     /// write made it (the put back finds it no longer decommissioned and changes nothing).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_node_changed_since_its_decommission_is_not_deleted_nor_put_back() {
-        let (_dir, st, key, value, _) = node(json!([])).await;
+        let (held, st, key, value, _) = node(json!([])).await;
         let mut was: Node = serde_json::from_slice(&value).unwrap();
         let before = (was.status.phase, was.spec.placement);
         was.status.phase = NodePhase::Decommissioned;
         was.spec.placement = Placement::Ineligible;
         let rev = st
-            .store
+            .seam
             .put(
                 key.clone(),
                 serde_json::to_vec(&was).unwrap(),
@@ -1858,26 +1645,17 @@ mod tests {
         let mut other = was.clone();
         other.status.phase = NodePhase::Active;
         let changed = serde_json::to_vec(&other).unwrap();
-        st.store
+        st.seam
             .put(key.clone(), changed.clone(), Precondition::Revision(rev))
             .await
             .unwrap();
-        let identity = identity_key(&n1()).unwrap();
-        let r = finish_removal(
-            &st,
-            &n1(),
-            key.clone(),
-            Some((rev, before)),
-            identity,
-            false,
-        )
-        .await;
+        let r = finish_removal(&st, &n1(), key.clone(), Some(before)).await;
         assert!(
             matches!(&r, Err(ApiError::Aborted(m)) if m.contains("the node changed")),
             "{r:?}"
         );
-        assert_eq!(st.store.get(&key).await.unwrap().unwrap().value, changed);
-        st.store.shutdown().await.unwrap();
+        assert_eq!(st.seam.get(&key).await.unwrap().unwrap().value, changed);
+        held.store.shutdown().await.unwrap();
     }
 
     /// #181 (docs/SECURITY-NOTES.md, node identity / join): a node's removal deletes the join
@@ -1893,9 +1671,9 @@ mod tests {
         for step in [
             "match on_node(&st, &n).await {",
             "match crate::join_tokens::delete_bound_to(&st, &n).await {",
-            "undecommission(st.store.clone(), key, was).await;",
+            "undecommission(st.seam.clone(), key, was).await;",
             "return Err(e);",
-            "finish_removal(&st, &n, key, decommissioned, identity, enrolled).await?;",
+            "finish_removal(&st, &n, key, decommissioned).await?;",
         ] {
             at += body[at..]
                 .find(step)

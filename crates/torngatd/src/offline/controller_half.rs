@@ -165,6 +165,21 @@ impl Talk for Half<'_> {
             _ => Err("the node half did not send the node's key".into()),
         }
     }
+
+    fn attestation_key(&mut self) -> Res<wire::AkMade> {
+        match self.inbox.next()? {
+            ToHalf::Ak(a) => Ok(*a),
+            _ => Err("the node half did not send the node's attestation key".into()),
+        }
+    }
+
+    fn challenge(&mut self, challenge: wire::AkChallenge) -> Res<wire::AkAnswer> {
+        self.send(&FromHalf::Challenge(Box::new(challenge)))?;
+        match self.inbox.next()? {
+            ToHalf::AkAnswer(a) => Ok(*a),
+            _ => Err("the node half did not answer the attestation key's challenge".into()),
+        }
+    }
 }
 
 /// The most PEM text of `--tpm-ca` the half takes: four times the most DER the store keeps
@@ -272,10 +287,12 @@ async fn init_half(data: &Path, init: &Init, half: &mut Half<'_>) -> Res<(Recove
     };
     torngat_controller::tpm_roots::encode(&roots).map_err(|e| format!("--tpm-ca: {e}"))?;
     let key = half.node_key(init.tpm_required)?;
+    let ak = crate::own_ak::take(half, &key, &roots)?;
     let ca = Ca::generate()?;
     // The node's unique id: one for its identity and its record (#181).
     let node_uid = uuid::Uuid::now_v7();
-    let (identity, chain_pem) = crate::set_up_controller(data, &ca, (&init.name, node_uid), &key)?;
+    let (identity, chain_pem) =
+        crate::set_up_controller(data, &ca, (&init.name, node_uid), &key, ak.as_ref())?;
     let store = crate::open_store(data, crate::Cluster::New, torngat_members::FIRST_ID).await?;
     let setup = async {
         // Its own peer key, written durably before its pin (#144, S1-3).
@@ -347,6 +364,7 @@ async fn init_half(data: &Path, init: &Init, half: &mut Half<'_>) -> Res<(Recove
             ca_pem: ca.cert_pem().to_owned(),
             chain_pem: Some(chain_pem),
             member,
+            ak_proof: ak.map(|a| a.proof),
         },
     ))
 }

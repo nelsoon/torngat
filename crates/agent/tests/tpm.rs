@@ -280,6 +280,68 @@ fn a_real_quote_verifies_with_the_controller_side_code() {
     assert!(again.load_ak(&bad).is_err());
 }
 
+/// #441, the path where no endorsement certificate could be read: the attestation key
+/// `TpmKey::make_ak` makes (what `torngatd init` and `restore` record on the operator's word) has
+/// the shape the join checks (`torngat_attest::check_keys`, with the node key and its CSR); its
+/// blob, saved and loaded again after the node key's as `torngatd run` loads it, quotes the boot
+/// over a fresh nonce; and the answer passes the checks `torngat_controller::boot::check_answer`
+/// makes, done here with the same calls (this crate cannot depend on the controller's): the
+/// SHA-256 of the answer's AK compared in constant time with the one recorded, the AK parsed, and
+/// `torngat_attest::boot::check` against the boot's own signers. Another nonce does not pass.
+#[cfg(feature = "tpm-test-util")]
+#[test]
+fn no_endorsement_certificate_read_make_ak_quotes_and_the_controller_s_check_passes() {
+    use torngat_attest::boot::{Evidence, ak_sha256, check, signers_of};
+    use torngat_attest::wire::EccPublic;
+    let _one = TPM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(tcti) = tcti() else { return };
+    let (key, node_blob) = TpmKey::create(&tcti).unwrap();
+    let (ak_public, ak_blob) = key.make_ak().unwrap();
+    // The shape a join checks, and the node key the CSR's.
+    let csr_spki = torngat_pki::ca::csr_spki_sha256(&key.csr().unwrap()).unwrap();
+    torngat_attest::check_keys(&ak_public, &key.public_marshalled().unwrap(), &csr_spki).unwrap();
+    let recorded = ak_sha256(&ak_public);
+    let log = key.test_boot_log().unwrap();
+    drop(key);
+    // Saved beside the node key, as `init` saves it, then loaded as `run` loads it.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ak.tpmkey"), &ak_blob).unwrap();
+    let again = TpmKey::load(&tcti, &node_blob).unwrap();
+    again
+        .load_ak(&std::fs::read(dir.path().join("ak.tpmkey")).unwrap())
+        .unwrap();
+    let nonce = torngat_pki::random::<32>().unwrap();
+    let q = again.quote(&nonce).unwrap();
+    drop(again);
+    let signers = signers_of(&log).unwrap();
+    let policy = torngat_pki::BootPolicy {
+        version: torngat_pki::BOOT_POLICY_VERSION,
+        required: true,
+        pk: signers.pk,
+        kek: signers.kek,
+        db: signers.db,
+        boot: signers.boot,
+    };
+    // `check_answer`'s steps.
+    assert!(torngat_pki::digest_eq(&ak_sha256(&q.ak_public), &recorded));
+    let ak = EccPublic::parse(&q.ak_public).unwrap();
+    let ev = Evidence {
+        quote: &q.quote,
+        signature: &q.signature,
+        pcr7: &q.pcr7,
+        pcr11: &q.pcr11,
+        log: &log,
+    };
+    let quoted = check(&ak, &nonce, &ev, &policy).unwrap();
+    assert_eq!((quoted.pcr7, quoted.pcr11), (q.pcr7, q.pcr11));
+    assert_eq!(
+        check(&ak, &[0; 32], &ev, &policy).unwrap_err().reason,
+        torngat_api::node::BootReason::Nonce
+    );
+}
+
 /// What the join's proof rests on (`docs/SECURITY-NOTES.md`, node identity / join): a credential
 /// made for an attestation key's name is given back only by a TPM that holds that key's private
 /// part. A key whose public part alone is loaded (`TPM2_LoadExternal`, as someone would load an

@@ -47,7 +47,7 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::node::{MemberState, MembershipReport, Role};
 use torngat_pki::admin::AdminFingerprint;
-use torngat_store::{Key, KeyError, NodeId, Precondition, Prefix, Store, StoreError};
+use torngat_store::{Key, KeyError, Kv, NodeId, Precondition, Prefix, StoreError};
 
 use crate::cleared::{How, Mark};
 use crate::{ATTEMPTS, FormatError, MemberError, Record, bad_form};
@@ -388,14 +388,14 @@ pub struct NotAStep {
 /// ([`MemberError::Removal`]). Only for `compute` ([`removal_key`]). Returns the record there once
 /// done.
 pub async fn change(
-    store: &Store,
+    kv: &impl Kv,
     node: &Name,
     role: Role,
     step: impl Fn(Option<&Removal>) -> Option<Removal>,
 ) -> Result<Option<Removal>, MemberError> {
     let key = removal_key(node, role)?;
     for _ in 0..ATTEMPTS {
-        let (last, precondition) = match store.get(&key).await? {
+        let (last, precondition) = match kv.get(&key).await? {
             Some(v) => (
                 Some(decode_removal(&v.value).map_err(bad_form(WHAT, key.as_str()))?),
                 Precondition::Revision(v.revision),
@@ -409,7 +409,7 @@ pub async fn change(
             return Ok(last);
         }
         let value = next_value(&key, last.as_ref(), &next)?;
-        match store.put(key.clone(), value, precondition).await {
+        match kv.put(key.clone(), value, precondition).await {
             Ok(_) => return Ok(Some(next)),
             // Another writer changed it: read again.
             Err(StoreError::PreconditionFailed { .. }) => continue,

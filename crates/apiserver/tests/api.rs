@@ -2421,7 +2421,8 @@ async fn a_node_is_removed_once_empty() {
 
     // The controller's own node: refused before anything else, even once empty.
     let mut st = testing::state(&e.store, e._dir.path());
-    st.controller_node = Some(torngat_api::Name::new("n1").unwrap());
+    st.seam =
+        torngat_seam::Seam::serving(e.store.clone(), Some(torngat_api::Name::new("n1").unwrap()));
     let ctl = router(st);
     let (s, v) = call(&ctl, "DELETE", N, None, true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
@@ -4168,7 +4169,8 @@ async fn renewal_tokens_are_made_for_enrolled_nodes_only_and_shown_once() {
 
     // The controller's own node: refused (`torngatd run` renews it), nothing replaced.
     let mut st = testing::state(&e.store, e._dir.path());
-    st.controller_node = Some(torngat_api::Name::new("n1").unwrap());
+    st.seam =
+        torngat_seam::Seam::serving(e.store.clone(), Some(torngat_api::Name::new("n1").unwrap()));
     let ctl = router(st);
     let (s, v) = call(&ctl, "POST", T, Some(json!({})), true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
