@@ -26,7 +26,9 @@ Infrastructure: Region ─ Zone ─ Cell ─ Node
 Every object has metadata (validated name, scope, uid, cell, generation, etag, timestamps), a
 `spec` (desired state) and a `status` (observed state). API conventions follow Google's API
 Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time return an
-`Operation`. Creates accept a `request_id` for idempotency; updates carry an `etag`. An etag is a
+`Operation`. Creates accept a `request_id` for idempotency; an instance create, and a volume create
+with a `request_id`, run to their end in a task of their own when the client goes away (hyper
+drops the request's future). Updates carry an `etag`. An etag is a
 revision token (`crates/apiserver/src/revision.rs`): a format version, the cluster uid and the store
 revision, base64url in quotes. It is opaque by contract, not hidden: anyone can decode it, and
 it carries no authority (the server only compares it with what it stores). No raw store

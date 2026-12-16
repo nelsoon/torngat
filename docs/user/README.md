@@ -22,6 +22,15 @@ then repeat only what is missing (a create repeated after it was made answers `4
 NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
 you sent a create or delete again may mean that the first one was done.
 
+To repeat a create without reading first, give it `request_id={uuid}` in its query, a new UUID for each create, kept
+for its retries; ids are per project. A create sent again with the same `request_id` makes nothing twice: it answers
+what the first one made (for an instance, its operation; for a volume, the volume, made now if the first one did not
+make it, or `404 NOT_FOUND` once it was deleted), or `409 ALREADY_EXISTS` if the name was taken by another create,
+not by yours: then your create made nothing. For an instance, `503 UNAVAILABLE` means the first one is not finished,
+or its outcome is not known: try again; if it still answers so and the instance does not exist, create it with a new
+`request_id`. The same `request_id` for another name (or, for a volume, another `spec` or labels) is refused with
+`400 INVALID_ARGUMENT`.
+
 Every read today is answered with the current state. Any request may carry `consistency=leader` in its query: it
 asks that the request be answered current, never from data a few seconds old, and it stays so if the platform later
 answers some reads from such data. Any other value of `consistency`, an empty one, or the parameter given twice is
