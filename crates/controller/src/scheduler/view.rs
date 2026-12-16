@@ -1,0 +1,637 @@
+//! The scheduler's view (#157 PR B1; owner's decisions Q333 d, Q334 a, Q335 b, Q337 a, Q340 a,
+//! Q341 a, Q342 a): the nodes and the instances, as the scheduler decides from them, kept in
+//! memory by a task of its own (the feed) from the store's changes.
+//!
+//! A view belongs to one lead of this controller ([`LeadToken`]) and is used only while it is
+//! **settled**: every placement the scheduler sent before it was built is either in it or can
+//! never land. It is built by three steps in this order: every placement call ended (the gate,
+//! [`super::Placing`]), a barrier answered ([`Store::barrier`]), then one linearizable read of
+//! the nodes and the instances; the lead token is compared after the read. A barrier's success
+//! does not prove the lead: the read (a read index) and the token comparison do.
+//!
+//! It stops being settled when its feed lags or ends, when a placement's answer was unknown, when
+//! a pass was dropped with writes in flight, or when it did not reach a pass's confirmation in
+//! time; and it is dropped when the lead it was built in is over. Its feed makes no store call.
+//!
+//! [`Store::barrier`]: torngat_store::Store::barrier
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use torngat_api::Name;
+use torngat_api::compute::{Instance, PowerState};
+use torngat_api::node::Node;
+use torngat_store::{Event, Key, LeadToken, Prefix, StoreError, Watch};
+use uuid::Uuid;
+
+use super::{ScheduleError, Tally, node_of, tally_slots};
+use crate::disks::World;
+use crate::{Controller, keys};
+
+/// What the scheduler reads of an instance (what [`super::tally`] reads): nothing for one that
+/// does not decode, or that is neither counted on a node nor to be placed.
+#[derive(Debug, Clone)]
+pub(super) enum Slot {
+    /// On a node, by its name and the id its status carries: counted there while the node's
+    /// record holds that id.
+    On {
+        node: Name,
+        uid: Option<Uuid>,
+        mem: u64,
+    },
+    /// To place (running, on no node, not being deleted), at its revision; kept whole, for the
+    /// placement's write.
+    Pending { revision: u64, inst: Arc<Instance> },
+}
+
+impl Slot {
+    pub(super) fn of(revision: u64, value: &[u8]) -> Option<Self> {
+        let i: Instance = serde_json::from_slice(value).ok()?;
+        // One being deleted counts on its node until it is removed, and is never placed. One on
+        // no node is neither counted nor placed again: its status says why (the disks pass).
+        match &i.status.node {
+            Some(n) => Some(Slot::On {
+                node: n.clone(),
+                uid: i.status.node_uid,
+                mem: i.spec.memory_mib,
+            }),
+            None if i.spec.power_state == PowerState::Running
+                && i.metadata.delete_time.is_none() =>
+            {
+                Some(Slot::Pending {
+                    revision,
+                    inst: Arc::new(i),
+                })
+            }
+            None => None,
+        }
+    }
+}
+
+/// Why a view was built (again): counted, and in the scheduler's log lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// No view of this lead: the first pass of a lead.
+    First,
+    /// Its feed fell behind the store's changes, or the replica installed a snapshot.
+    Lagged,
+    /// Its feed ended (its watch closed, or the task ended).
+    Ended,
+    /// A placement's answer was unknown: it may still land.
+    Unknown,
+    /// A pass was dropped with placements in flight: their answers are lost.
+    Dropped,
+    /// It did not reach a pass's confirmation (its own placements included) in time.
+    Behind,
+}
+
+impl Why {
+    const ALL: [Why; 6] = [
+        Why::First,
+        Why::Lagged,
+        Why::Ended,
+        Why::Unknown,
+        Why::Dropped,
+        Why::Behind,
+    ];
+
+    fn token(self) -> &'static str {
+        match self {
+            Why::First => "first",
+            Why::Lagged => "lagged",
+            Why::Ended => "ended",
+            Why::Unknown => "unknown_answer",
+            Why::Dropped => "dropped_pass",
+            Why::Behind => "behind",
+        }
+    }
+}
+
+/// The view itself, behind [`Shared::view`].
+struct View {
+    /// Its number: a feed changes only the view it was started for.
+    number: u64,
+    lead: LeadToken,
+    /// The last log entry applied to it (its read's, then each group's).
+    index: u64,
+    /// Set once it is no longer settled.
+    unsettled: Option<Why>,
+    /// Every node record that decodes, by key, with its revision.
+    nodes: BTreeMap<Key, (Node, u64)>,
+    instances: BTreeMap<Key, Slot>,
+    nodes_prefix: Prefix,
+    /// What a pass asks its feed to hold: every change up to this index.
+    sync: tokio::sync::watch::Sender<u64>,
+    /// Aborted when the view is dropped.
+    feed: Option<Feed>,
+}
+
+impl View {
+    /// Applies one group of changes (one log entry), unless the view has it already.
+    fn apply(&mut self, group: &[Event]) {
+        let Some(revision) = group.first().map(|e| e.revision) else {
+            return;
+        };
+        if revision <= self.index {
+            return;
+        }
+        for e in group {
+            let value = e.value.as_deref().map(Vec::as_slice);
+            if e.key.has_prefix(&self.nodes_prefix) {
+                match value.and_then(|v| node_of(&e.key, v, e.revision)) {
+                    Some(n) => self.nodes.insert(e.key.clone(), n),
+                    None => self.nodes.remove(&e.key),
+                };
+            } else {
+                match value.and_then(|v| Slot::of(e.revision, v)) {
+                    Some(s) => self.instances.insert(e.key.clone(), s),
+                    None => self.instances.remove(&e.key),
+                };
+            }
+        }
+        self.index = revision;
+    }
+}
+
+/// A view's feed task: aborted with its view.
+struct Feed(tokio::task::JoinHandle<()>);
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How many views were built, by why, and how many tries failed: a pass whose confirmation,
+/// barrier or read did not answer in time (counted together).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Settles {
+    by: [u64; 6],
+    /// Passes whose confirmation, barrier or read failed (not `NotLeader` or `Closed`).
+    pub(crate) failed: u64,
+}
+
+impl Settles {
+    /// How many views were built for `why` (tests).
+    #[cfg(test)]
+    pub(crate) fn of(&self, why: Why) -> u64 {
+        Why::ALL
+            .iter()
+            .position(|w| *w == why)
+            .map_or(0, |i| self.by[i])
+    }
+
+    pub(super) fn count(&mut self, why: Why) {
+        if let Some(i) = Why::ALL.iter().position(|w| *w == why) {
+            self.by[i] += 1;
+        }
+    }
+}
+
+impl std::fmt::Display for Settles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (why, n) in Why::ALL.iter().zip(self.by) {
+            write!(f, "{}={n} ", why.token())?;
+        }
+        write!(f, "failed={}", self.failed)
+    }
+}
+
+/// The scheduler of the confirmed leader, as it says: placing, or paused with a reason since
+/// when, and how many of its tries failed since (a confirmation, a barrier or a read not answered
+/// in time). None on a controller that does not lead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchedulerState {
+    Placing,
+    Paused {
+        /// A lowercase token: `store_unanswered` (#157 PR B1).
+        reason: &'static str,
+        since: Instant,
+        /// Passes since then whose confirmation, barrier or read failed.
+        tries: u64,
+    },
+}
+
+/// The reason of a scheduler paused because the store answers no barrier, read or confirmation
+/// in time.
+pub(crate) const STORE_UNANSWERED: &str = "store_unanswered";
+
+/// How often a paused scheduler says so in the log.
+pub(crate) const PAUSED_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// A line the scheduler logs about its state ([`Pause`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Line {
+    /// It paused.
+    Paused { tries: u64 },
+    /// Still paused, a minute (or more) after its last line.
+    Still { paused_for: Duration, tries: u64 },
+    /// It places again.
+    Resumed { paused_for: Duration, tries: u64 },
+}
+
+/// The paused state, on the leader's clock: what to say, and when.
+#[derive(Debug, Default)]
+pub(crate) struct Pause {
+    /// Since when the view is not settled (the first pass that found it so).
+    unsettled: Option<Instant>,
+    /// Passes since then whose confirmation, barrier or read failed.
+    tries: u64,
+    /// Its last line, while paused.
+    logged: Option<Instant>,
+}
+
+impl Pause {
+    /// A pass found the view not settled at `now`.
+    pub(crate) fn unsettled(&mut self, now: Instant) {
+        self.unsettled.get_or_insert(now);
+    }
+
+    /// A pass's confirmation, barrier or read failed at `now`: paused, and the line to log if one
+    /// is due.
+    pub(crate) fn failed(&mut self, now: Instant) -> (SchedulerState, Option<Line>) {
+        let since = *self.unsettled.get_or_insert(now);
+        self.tries += 1;
+        let line = match self.logged {
+            None => Some(Line::Paused { tries: self.tries }),
+            Some(at) if now.saturating_duration_since(at) >= PAUSED_LOG_EVERY => {
+                Some(Line::Still {
+                    paused_for: now.saturating_duration_since(since),
+                    tries: self.tries,
+                })
+            }
+            Some(_) => None,
+        };
+        if line.is_some() {
+            self.logged = Some(now);
+        }
+        let state = SchedulerState::Paused {
+            reason: STORE_UNANSWERED,
+            since,
+            tries: self.tries,
+        };
+        (state, line)
+    }
+
+    /// A view was settled at `now`: placing, and the line to log if it was paused.
+    pub(crate) fn settled(&mut self, now: Instant) -> Option<Line> {
+        let was = std::mem::take(self);
+        let since = was.unsettled?;
+        was.logged.map(|_| Line::Resumed {
+            paused_for: now.saturating_duration_since(since),
+            tries: was.tries,
+        })
+    }
+}
+
+/// What a pass keeps from one pass to the next, held for its whole length (one pass at a time).
+#[derive(Debug, Default)]
+pub(crate) struct Memory {
+    pub(crate) settles: Settles,
+    pub(crate) pause: Pause,
+}
+
+#[derive(Default)]
+struct Shared {
+    view: Mutex<Option<View>>,
+    /// Woken when the view's index moves or it stops being settled.
+    moved: tokio::sync::Notify,
+    pass: tokio::sync::Mutex<Memory>,
+    /// The `World` the round hands over, with the lead it was read in.
+    world: Mutex<Option<(LeadToken, World)>>,
+    state: Mutex<Option<SchedulerState>>,
+    next: AtomicU64,
+    /// A test holds every feed: it takes nothing from its watch.
+    #[cfg(test)]
+    hold_feed: std::sync::atomic::AtomicBool,
+}
+
+/// The scheduler's view and what goes with it, on a [`Controller`].
+#[derive(Clone, Default)]
+pub(crate) struct Views(Arc<Shared>);
+
+impl std::fmt::Debug for Views {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Views")
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Views {
+    /// The pass's lock and memory: a second pass waits for the first to end.
+    pub(super) async fn pass(&self) -> tokio::sync::MutexGuard<'_, Memory> {
+        self.0.pass.lock().await
+    }
+
+    /// The lead is over: the view (and its feed), the `World` and the state are dropped.
+    pub(crate) fn forget(&self) {
+        self.drop_view();
+        lock(&self.0.state).take();
+    }
+
+    /// The view and the `World` are dropped (the state is kept).
+    pub(super) fn drop_view(&self) {
+        let view = lock(&self.0.view).take();
+        drop(view);
+        lock(&self.0.world).take();
+        self.0.moved.notify_waiters();
+    }
+
+    pub(crate) fn state(&self) -> Option<SchedulerState> {
+        *lock(&self.0.state)
+    }
+
+    pub(super) fn set_state(&self, state: SchedulerState) {
+        *lock(&self.0.state) = Some(state);
+    }
+
+    /// Hands the round's `World`, read in `lead`, to the next pass; one not taken yet is
+    /// replaced.
+    pub(crate) fn hand_world(&self, lead: LeadToken, world: World) {
+        *lock(&self.0.world) = Some((lead, world));
+    }
+
+    /// The `World` handed, if it was read in `lead`; one of another lead is dropped.
+    pub(super) fn take_world(&self, lead: &LeadToken) -> Option<World> {
+        lock(&self.0.world)
+            .take()
+            .filter(|(l, _)| l == lead)
+            .map(|(_, w)| w)
+    }
+
+    /// The view `number` is no longer settled, for `why` unless it was already for another
+    /// reason; the reason it holds now (none if it is gone or replaced).
+    pub(super) fn unsettle(&self, number: u64, why: Why) -> Option<Why> {
+        let held = lock(&self.0.view)
+            .as_mut()
+            .filter(|v| v.number == number)
+            .map(|v| *v.unsettled.get_or_insert(why));
+        self.0.moved.notify_waiters();
+        held
+    }
+
+    /// The number of the view, if it is of `lead` and settled; else why it must be built.
+    pub(super) fn settled(&self, lead: &LeadToken) -> Result<u64, Why> {
+        let mut guard = lock(&self.0.view);
+        let Some(v) = guard.as_mut().filter(|v| v.lead == *lead) else {
+            return Err(Why::First);
+        };
+        if v.unsettled.is_none() && v.feed.as_ref().is_some_and(|f| f.0.is_finished()) {
+            v.unsettled = Some(Why::Ended);
+        }
+        v.unsettled.map_or(Ok(v.number), Err)
+    }
+
+    /// Whether the view `number`, still settled, holds every change up to `index`, a pass's
+    /// confirmation (the changes up to it are in its watch's queue: the store queues a change
+    /// before Raft records it applied); its feed is asked to take them all, and waited for until
+    /// `by`.
+    pub(super) async fn synced(&self, number: u64, index: u64, by: tokio::time::Instant) -> bool {
+        if let Some(v) = lock(&self.0.view).as_ref().filter(|v| v.number == number) {
+            v.sync.send_if_modified(|want| {
+                let ask = *want < index;
+                *want = (*want).max(index);
+                ask
+            });
+        }
+        self.caught_up(number, index, by).await
+    }
+
+    /// Whether the view `number`, still settled, has applied everything up to `rev`, waiting
+    /// until `by` for its feed.
+    pub(super) async fn caught_up(&self, number: u64, rev: u64, by: tokio::time::Instant) -> bool {
+        loop {
+            let moved = self.0.moved.notified();
+            tokio::pin!(moved);
+            moved.as_mut().enable();
+            match lock(&self.0.view)
+                .as_ref()
+                .filter(|v| v.number == number && v.unsettled.is_none())
+            {
+                None => return false,
+                Some(v) if v.index >= rev => return true,
+                Some(_) => {}
+            }
+            if tokio::time::timeout_at(by, moved).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// From the view `number`, if it is still settled, as one copy: the nodes (`given`, or the
+    /// view's) and the tally. The nodes are copied only if something is to be placed.
+    pub(super) fn snapshot(
+        &self,
+        number: u64,
+        given: Option<Vec<(Node, u64)>>,
+    ) -> Option<(Vec<(Node, u64)>, Tally)> {
+        let guard = lock(&self.0.view);
+        let v = guard
+            .as_ref()
+            .filter(|v| v.number == number && v.unsettled.is_none())?;
+        let uids = |nodes: &mut dyn Iterator<Item = &Node>| -> HashMap<Name, Uuid> {
+            nodes
+                .map(|n| (n.metadata.name.clone(), n.metadata.uid))
+                .collect()
+        };
+        let (uids, given) = match given {
+            Some(g) => (uids(&mut g.iter().map(|(n, _)| n)), Some(g)),
+            None => (uids(&mut v.nodes.values().map(|(n, _)| n)), None),
+        };
+        let tally = tally_slots(&uids, v.instances.iter());
+        let nodes = match given {
+            Some(g) => g,
+            None if tally.pending.is_empty() => Vec::new(),
+            None => v.nodes.values().cloned().collect(),
+        };
+        Some((nodes, tally))
+    }
+
+    /// The view's number and index, and whether it is settled (tests).
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> Option<(u64, u64, bool)> {
+        lock(&self.0.view)
+            .as_ref()
+            .map(|v| (v.number, v.index, v.unsettled.is_none()))
+    }
+
+    /// Holds (or lets go) every feed (tests): a view that reaches nothing new.
+    #[cfg(test)]
+    pub(crate) fn hold_feed(&self, hold: bool) {
+        self.0.hold_feed.store(hold, Ordering::SeqCst);
+    }
+
+    /// The nodes of the view `number` (tests).
+    #[cfg(test)]
+    pub(crate) fn nodes(&self, number: u64) -> Option<Vec<(Node, u64)>> {
+        lock(&self.0.view)
+            .as_ref()
+            .filter(|v| v.number == number)
+            .map(|v| v.nodes.values().cloned().collect())
+    }
+
+    /// Ends the feed of the view in place, as a panic of its task would (tests).
+    #[cfg(test)]
+    pub(crate) async fn abort_feed(&self) {
+        let handle = lock(&self.0.view)
+            .as_mut()
+            .and_then(|v| v.feed.as_ref())
+            .map(|f| f.0.abort_handle());
+        if let Some(h) = handle {
+            h.abort();
+            while !h.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    /// Whether the feed of the view `number` has ended (tests): true once it is dropped.
+    #[cfg(test)]
+    pub(crate) async fn feed_ended(&self, number: u64) -> bool {
+        lock(&self.0.view)
+            .as_ref()
+            .filter(|v| v.number == number)
+            .and_then(|v| v.feed.as_ref())
+            .is_none_or(|f| f.0.is_finished())
+    }
+}
+
+/// Builds a settled view of `lead` (spec 4.2): watch, barrier, linearizable read, lead compared
+/// again; then starts its feed with the watch opened before the barrier. Its number. The caller
+/// has passed the gate. A test's seam is told before the watch's subscription is used and before
+/// the barrier.
+pub(super) async fn build(ctl: &Controller, lead: &LeadToken) -> Result<u64, ScheduleError> {
+    let nodes = keys::nodes()?;
+    let instances = keys::all_instances()?;
+    let watch = ctl.store.watch_any(vec![nodes.clone(), instances.clone()]);
+    #[cfg(test)]
+    if let Some(s) = ctl.placing.seam() {
+        s.subscribed().await;
+        s.before_write().await;
+    }
+    ctl.store.barrier().await?;
+    let (rows, index) = ctl.store.read_prefixes(&[nodes.clone(), instances]).await?;
+    if ctl.store.lead_token()? != *lead {
+        return Err(StoreError::NotLeader {
+            leader: ctl.store.known_leader(),
+        }
+        .into());
+    }
+    let shared = &ctl.views.0;
+    let number = shared.next.fetch_add(1, Ordering::SeqCst);
+    let index = index.unwrap_or(0);
+    let (sync, asked) = tokio::sync::watch::channel(index);
+    let mut view = View {
+        number,
+        lead: *lead,
+        index,
+        unsettled: None,
+        nodes: BTreeMap::new(),
+        instances: BTreeMap::new(),
+        nodes_prefix: nodes,
+        sync,
+        feed: None,
+    };
+    for (k, v) in rows {
+        if k.has_prefix(&view.nodes_prefix) {
+            if let Some(n) = node_of(&k, &v.value, v.revision) {
+                view.nodes.insert(k, n);
+            }
+        } else if let Some(s) = Slot::of(v.revision, &v.value) {
+            view.instances.insert(k, s);
+        }
+    }
+    let mut slot = lock(&shared.view);
+    // Started under the lock: its first group waits until the view is in place.
+    view.feed = Some(Feed(tokio::spawn(feed(
+        Arc::downgrade(shared),
+        number,
+        watch,
+        asked,
+    ))));
+    // The view replaced, if any, aborts its own feed as it is dropped.
+    *slot = Some(view);
+    drop(slot);
+    shared.moved.notify_waiters();
+    Ok(number)
+}
+
+/// The feed of the view `number`: applies each group of changes as it comes, in order, and
+/// publishes its index; asked by a pass to hold every change up to an index, takes what its watch
+/// has queued and publishes that index. On a lag or an end of its watch, marks its view not
+/// settled and ends. It makes no store call. It ends when its view is replaced or dropped
+/// (aborted, or at its next group).
+async fn feed(
+    shared: Weak<Shared>,
+    number: u64,
+    mut watch: Watch,
+    mut asked: tokio::sync::watch::Receiver<u64>,
+) {
+    loop {
+        // Both are cancel-safe: a group not taken stays queued.
+        let (got, index) = tokio::select! {
+            got = watch.next_group() => (Some(got), None),
+            changed = asked.changed() => match changed {
+                Ok(()) => (None, Some(*asked.borrow_and_update())),
+                // Its view is gone.
+                Err(_) => return,
+            },
+        };
+        // A test's hold: what was taken waits.
+        #[cfg(test)]
+        while shared
+            .upgrade()
+            .is_some_and(|s| s.hold_feed.load(Ordering::SeqCst))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let mut guard = lock(&shared.view);
+        let Some(view) = guard.as_mut().filter(|v| v.number == number) else {
+            return;
+        };
+        let mut end = None;
+        match got {
+            Some(Ok(group)) => view.apply(&group),
+            Some(Err(e)) => end = Some(e),
+            None => {
+                // Every change up to `index` is queued: taken, it is all applied.
+                while let Some(got) = watch.try_next_group() {
+                    match got {
+                        Ok(group) => view.apply(&group),
+                        Err(e) => {
+                            end = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if end.is_none()
+                    && let Some(index) = index
+                {
+                    view.index = view.index.max(index);
+                }
+            }
+        }
+        if let Some(e) = &end {
+            view.unsettled.get_or_insert(match e {
+                StoreError::WatchLagged => Why::Lagged,
+                _ => Why::Ended,
+            });
+        }
+        drop(guard);
+        shared.moved.notify_waiters();
+        if end.is_some() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

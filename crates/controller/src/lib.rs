@@ -144,6 +144,8 @@ pub struct Controller {
     control_protocol: torngat_proto::protocol::Speaks,
     /// The scheduler's placements in flight ([`scheduler::Placing`]).
     placing: scheduler::Placing,
+    /// The scheduler's view, the `World` the round hands it, its state ([`scheduler::Views`]).
+    views: scheduler::Views,
     /// The node index of the control service serving it, once one does (tests only:
     /// [`Controller::sync_stream_of`]).
     #[cfg(any(test, feature = "test-util"))]
@@ -181,6 +183,7 @@ impl Controller {
             current: leader::Current::new(seam.clone()),
             control_protocol: torngat_proto::protocol::Speaks::THIS_RELEASE,
             placing: scheduler::Placing::default(),
+            views: scheduler::Views::default(),
             #[cfg(any(test, feature = "test-util"))]
             served_index: ServedIndex::default(),
             seam,
@@ -259,20 +262,53 @@ impl Controller {
         self
     }
 
-    /// Runs the reconcile loops (scheduling, operation completion, housekeeping) forever, a round
-    /// every `every`, each only while this controller is the confirmed leader: a round starts only
-    /// once [`Store::confirm_leader`] has confirmed it (a quorum acknowledged it after the call),
-    /// and stops before its next pass once this replica no longer takes itself for the leader.
-    /// Every pass reads linearizably (refused on a replica that does not lead) and writes with a
-    /// compare-and-swap through Raft (refused on a replica that no longer leads, and never
-    /// committed from one whose term has passed), so a pass still running when leadership is lost
-    /// writes nothing that lands.
+    /// Runs the reconcile loops forever: the leader's rounds (operation completion, deletes,
+    /// disks, storage and the other passes, housekeeping), a round every `every`, and the
+    /// scheduler's own loop ([`scheduler::run`], #157 PR B1), which places instances; each only
+    /// while this controller is the confirmed leader. A round starts only once
+    /// [`Store::confirm_leader`] has confirmed it (a quorum acknowledged it after the call), and
+    /// stops before its next pass once this replica no longer takes itself for the leader; the
+    /// scheduler confirms before each of its passes and pins every placement to the lead it
+    /// confirmed. Every pass reads linearizably (refused on a replica that does not lead) and
+    /// writes with a compare-and-swap through Raft (refused on a replica that no longer leads,
+    /// and never committed from one whose term has passed), so a pass still running when
+    /// leadership is lost writes nothing that lands.
+    ///
+    /// Both loops end when this future is dropped (its task aborted); a panic of the scheduler's
+    /// loop ends it too, as a panic of a round does.
     pub async fn run_scheduler(self, every: Duration) {
-        let mut rounds = Rounds::default();
-        loop {
-            self.scheduler_tick(&mut rounds, &Instant::now).await;
-            tokio::time::sleep(every).await;
+        /// The scheduler's loop, aborted when `run_scheduler` is dropped.
+        struct Placer(tokio::task::JoinHandle<()>);
+        impl Drop for Placer {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
         }
+        let mut placer = Placer(tokio::spawn(scheduler::run(self.clone(), every)));
+        let rounds = async {
+            let mut rounds = Rounds::default();
+            loop {
+                self.scheduler_tick(&mut rounds, &Instant::now).await;
+                tokio::time::sleep(every).await;
+            }
+        };
+        tokio::select! {
+            ended = &mut placer.0 => {
+                if let Err(e) = ended
+                    && e.is_panic()
+                {
+                    std::panic::resume_unwind(e.into_panic());
+                }
+            }
+            () = rounds => {}
+        }
+    }
+
+    /// The scheduler's state on this controller: none unless it is the confirmed leader's
+    /// (#157 PR B1; shown in `api/` by PR B2).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn scheduler_state(&self) -> Option<scheduler::SchedulerState> {
+        self.views.state()
     }
 
     /// One tick of [`Controller::run_scheduler`]: the confirmation, then a round if it succeeded.
@@ -283,6 +319,11 @@ impl Controller {
         let confirmed = self.store.confirm_leader().await;
         // The term after the confirmation: one that moved during it is a new lead.
         let term = self.store.raft().metrics().borrow_watched().current_term;
+        // The lead the round's `World` is handed with (spec #157 B, 4.6).
+        let lead = confirmed
+            .as_ref()
+            .ok()
+            .and_then(|()| self.store.lead_token().ok());
         rounds.led = led_since(rounds.led, confirmed.as_ref().map(|()| term), clock());
         match confirmed {
             Ok(()) => {
@@ -291,7 +332,7 @@ impl Controller {
                 }
                 // The lead as of this round's start (its confirmation), for the whole round.
                 let since = rounds.led.map_or_else(clock, |(_, since)| since);
-                self.round(&mut rounds.last, since, clock).await;
+                self.round(&mut rounds.last, since, lead, clock).await;
             }
             // Another controller leads, or none does yet; or this one is stopping.
             Err(StoreError::NotLeader { .. } | StoreError::Closed) => {}
@@ -304,11 +345,13 @@ impl Controller {
         }
     }
 
-    /// One round of [`Controller::run_scheduler`], started by the confirmed leader.
+    /// One round of [`Controller::run_scheduler`], started by the confirmed leader, in `lead`
+    /// (none: its token could not be taken, and no `World` is handed).
     async fn round(
         &self,
         last: &mut Housekeeping,
         led_since: Instant,
+        lead: Option<torngat_store::LeadToken>,
         clock: &(dyn Fn() -> Instant + Sync),
     ) {
         let leads = || self.store.believes_leader();
@@ -328,7 +371,8 @@ impl Controller {
         if !leads() {
             return;
         }
-        // Before the scheduler: what it takes off a node is placed in the same round.
+        // Before the disks pass: what it takes off a node is placed by the scheduler's next pass
+        // with this round's `World`.
         match removals::compute_once(&self.store, now).await {
             Ok(_) | Err(membership::ReconcileError::NotLeader) => {}
             Err(e) => tracing::warn!(error = %e, "compute removal pass failed"),
@@ -348,11 +392,10 @@ impl Controller {
                 None
             }
         };
-        if !leads() {
-            return;
-        }
-        if let Err(e) = schedule_once(self, world.as_ref()).await {
-            tracing::warn!(error = %e, "scheduling pass failed");
+        // Moved to the scheduler's loop, one decider for every instance (spec #157 B, 4.6, owner's
+        // decision Q342 a): its next pass takes it, if it is of its own lead.
+        if let (Some(lead), Some(world)) = (lead, world) {
+            self.views.hand_world(lead, world);
         }
         if !leads() {
             return;

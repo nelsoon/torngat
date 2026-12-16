@@ -169,6 +169,7 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/controller/src/reachability.rs", &[Scheduling]),
     ("crates/controller/src/removals.rs", &[Scheduling]),
     ("crates/controller/src/scheduler.rs", &[Scheduling]),
+    ("crates/controller/src/scheduler/", &[Scheduling]),
     ("crates/controller/src/service.rs", &[Serving]),
     ("crates/controller/src/storage.rs", &[Scheduling]),
     ("crates/controller/src/sync_", &[Serving]),
@@ -2253,7 +2254,9 @@ fn the_scan_sees_what_it_must() {
         .filter(|(_, m)| m.writes)
         .map(|(n, _)| n)
         .collect();
-    assert_eq!(writes.len(), 3, "the store's writes: {real:?}");
+    // The two single-key writes and the two transactions, the pinned one included (#157 PR B1);
+    // counted, not named: a file that names a transaction method is held to its callers' pin.
+    assert_eq!(writes.len(), 4, "the store's writes: {real:?}");
     assert_eq!(
         (
             real["get"],
