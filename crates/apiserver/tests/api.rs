@@ -1044,6 +1044,60 @@ async fn replay_of_a_claim_without_its_operation_answers_already_exists() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The same replay, while the first attempt writes its instance and operation after the replay
+/// read the operation and before it read the instance: the replay answers that operation, not
+/// `ALREADY_EXISTS`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_answers_an_operation_written_between_its_reads() {
+    use torngat_store::{Key, Precondition};
+    let e = env().await;
+    let rid = "6f1c2f3e-0a4b-4c5d-8e9f-0123456789ad";
+    let op_id = "0193a000-0000-7000-8000-00000000abce";
+    let target = "orgs/acme/projects/web/instances/vm-r";
+    let claim = Key::new("ops", ["requests", "orgs", "acme", "projects", "web", rid]).unwrap();
+    let rec = json!({"target": target, "operation": op_id});
+    e.store
+        .put(
+            claim,
+            serde_json::to_vec(&rec).unwrap(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    // The replay's first read of the instance waits until the first attempt has written.
+    let inst_key = Key::new("compute", target.split('/')).unwrap();
+    let (reached, release) = e.store.pause_next_get(inst_key.clone());
+    let app = e.app.clone();
+    let uri = format!("{BASE}?instance_id=vm-r&request_id={rid}");
+    let replay =
+        tokio::spawn(
+            async move { call(&app, "POST", &uri, Some(json!({"spec": spec()})), true).await },
+        );
+    reached.await.unwrap();
+    // The first attempt's write of the instance and its operation (one transaction in
+    // `create_instance`; two writes here, both done before the replay goes on, which is the same
+    // to it). The replay only checks that the instance's key exists.
+    let op = json!({"id": op_id, "target": target, "done": false});
+    for (key, value) in [
+        (Key::new("ops", ["operations", op_id]).unwrap(), op),
+        (inst_key, json!({"first": "attempt"})),
+    ] {
+        e.store
+            .put(
+                key,
+                serde_json::to_vec(&value).unwrap(),
+                Precondition::Absent,
+            )
+            .await
+            .unwrap();
+    }
+    release.send(()).unwrap();
+    let (s, v) = replay.await.unwrap();
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], op_id, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejects_invalid_input() {
     let e = env().await;

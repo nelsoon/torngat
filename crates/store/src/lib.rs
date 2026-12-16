@@ -258,6 +258,18 @@ pub struct Store {
     /// [`Store::refuse_confirmations`]: every [`Store::confirm_leader`] answers `NotLeader`.
     #[cfg(feature = "test-util")]
     refuse_confirmations: Arc<AtomicBool>,
+    /// [`Store::pause_next_get`]: the key whose next `get` waits, and its two channels.
+    #[cfg(feature = "test-util")]
+    get_pause: Arc<std::sync::Mutex<Option<GetPause>>>,
+}
+
+/// A `get` to hold ([`Store::pause_next_get`]).
+#[cfg(feature = "test-util")]
+#[derive(Debug)]
+struct GetPause {
+    key: Key,
+    reached: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// How many reads and writes a [`Store`] was asked for ([`Store::op_counts`]).
@@ -431,7 +443,48 @@ impl Store {
             ops: Arc::default(),
             #[cfg(feature = "test-util")]
             refuse_confirmations: Arc::default(),
+            #[cfg(feature = "test-util")]
+            get_pause: Arc::default(),
         })
+    }
+
+    /// Makes the next [`Store::get`] of `key` on this store or its clones wait before it reads:
+    /// the first channel answers when that `get` is reached, and it reads once the second is
+    /// sent on or dropped. Replaces a pause not reached yet. For tests of what another writer
+    /// does between two reads of one request.
+    #[cfg(feature = "test-util")]
+    pub fn pause_next_get(
+        &self,
+        key: Key,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, on_reached) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        let pause = GetPause {
+            key,
+            reached,
+            release: release_rx,
+        };
+        *self
+            .get_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
+        (on_reached, release)
+    }
+
+    /// Waits as [`Store::pause_next_get`] asked, if `key` is the one to hold.
+    #[cfg(feature = "test-util")]
+    async fn held_get(&self, key: &Key) {
+        let pause = self
+            .get_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|p| &p.key == key);
+        let Some(pause) = pause else { return };
+        let _ = pause.reached.send(());
+        let _ = pause.release.await;
     }
 
     /// Makes [`Store::confirm_leader`] answer `NotLeader` on this store and its clones (or not),
@@ -988,6 +1041,8 @@ impl Store {
 
     /// Linearizable read of one key.
     pub async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
+        #[cfg(feature = "test-util")]
+        self.held_get(key).await;
         self.linearize().await?.get(key)
     }
 

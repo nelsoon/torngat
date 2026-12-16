@@ -237,6 +237,10 @@ async fn put_op_if_absent(st: &AppState, op: &Operation) -> Result<(), ApiError>
 }
 
 /// Answers a create whose request_id was already claimed.
+///
+/// Its reads must stay linearizable (`Store::get`): with a stale read, the operation's second read
+/// could miss an operation written with an instance already seen, and answer a false
+/// `AlreadyExists` to the request that made it.
 async fn replay(st: &AppState, k: &Key, target: &str) -> Result<Operation, ApiError> {
     let v = st.store.get(k).await?.ok_or(ApiError::Unavailable)?; // released concurrently: let the client retry
     let rec: RequestRecord = serde_json::from_slice(&v.value)?;
