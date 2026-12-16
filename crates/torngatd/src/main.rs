@@ -826,29 +826,25 @@ async fn open_store(
     cluster: Cluster,
     id: torngat_store::NodeId,
 ) -> Res<torngat_store::Store> {
-    let store = open_store_unled(data, cluster, id).await?;
+    let store = open_store_unled(data, cluster, id, torngat_store::default_config()).await?;
     leading(&store).await?;
     Ok(store)
 }
 
-/// [`open_store`] without waiting for this voter to lead.
+/// [`open_store`] without waiting for this voter to lead, with the Raft settings `config`.
 async fn open_store_unled(
     data: &Path,
     cluster: Cluster,
     id: torngat_store::NodeId,
+    config: openraft::Config,
 ) -> Res<torngat_store::Store> {
     use torngat_store::ClusterUid;
     let dir = data.join("store");
     private_dir(&dir)?;
     let file = dir.join(torngat_store::cluster::FILE);
     let uid = ClusterUid::read(&dir).map_err(|e| format!("{}: {e}", file.display()))?;
-    let store = torngat_store::Store::open(
-        &dir,
-        id,
-        torngat_store::default_config(),
-        torngat_store::nonet::NoNetwork,
-    )
-    .await?;
+    let store =
+        torngat_store::Store::open(&dir, id, config, torngat_store::nonet::NoNetwork).await?;
     let initialized = store.raft().is_initialized().await?;
     let refusal = match (cluster, initialized, uid.is_some()) {
         (Cluster::Existing, false, _) => Some(format!(
@@ -1157,12 +1153,14 @@ fn read_code() -> Res<zeroize::Zeroizing<String>> {
 /// one voter; `cfg` is the node's `node.json`. Refused when a recovery was cut short, the node is
 /// not a member, its store is of another cluster, cannot be opened (the controller program holds
 /// it), or whose store's membership is not this one voter alone (an offline write on one of
-/// several voters would not be the cluster's).
+/// several voters would not be the cluster's). Opened with [`torngat_store::offline_config`]
+/// (no leader restore), so that a refusal leaves the store as it was: no vote saved (#235).
 pub(crate) async fn open_offline(cdata: &Path, cfg: &NodeConfig) -> Res<torngat_store::Store> {
     recover::refuse_if_cut(cdata)?;
     let m = member::of(cfg)?.ok_or("this node is not a member of the store")?;
     member::check_cluster(cdata, m)?;
-    let store = open_store_unled(cdata, Cluster::Existing, m.id)
+    let config = torngat_store::offline_config();
+    let store = open_store_unled(cdata, Cluster::Existing, m.id, config)
         .await
         .map_err(|e| {
             format!(
@@ -5189,6 +5187,72 @@ mod tests {
             e.starts_with("this controller is not a voter of its store"),
             "{e}"
         );
+    }
+
+    /// A refused offline command writes nothing to the store (#235, F-6): on a store with two
+    /// voters whose vote is this controller's, committed (it was their leader), `set-admin-key`
+    /// and `new-recovery-code` leave its vote and every byte of its log as they were. Opening it
+    /// with openraft's leader restore on would have saved a vote of the next term.
+    ///
+    /// The store is made as a leader leaves it: this controller, its one voter, leads (its vote
+    /// for itself is committed), then appends a membership of voters 1 and 2 that cannot commit
+    /// without member 2. (A store initialized with both voters is not one: initializing campaigns
+    /// at once, and with no network its vote stays uncommitted.)
+    #[tokio::test]
+    async fn a_refused_offline_command_writes_nothing_to_the_store() {
+        // The log's directory holds files only (its lock and its WAL segments).
+        fn log_bytes(store: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            std::fs::read_dir(store.join("log"))
+                .unwrap()
+                .map(|e| {
+                    let p = e.unwrap().path();
+                    let bytes = std::fs::read(&p).unwrap();
+                    (p, bytes)
+                })
+                .collect()
+        }
+        let data = split();
+        controller_data_split(&data, 1, &[1]).await;
+        let s = open_store(data.controller(), Cluster::Existing, 1)
+            .await
+            .unwrap();
+        // A linearizable read waits for the leader's first entry to commit.
+        s.get(&torngat_apiserver::admin_keys::admin_keys_key().unwrap())
+            .await
+            .unwrap();
+        s.raft()
+            .add_learner(2, torngat_store::Node::default(), false)
+            .await
+            .unwrap();
+        // Appended at once; its commit never comes.
+        let never = std::time::Duration::from_millis(500);
+        tokio::time::timeout(never, s.raft().change_membership([1u64, 2], false))
+            .await
+            .unwrap_err();
+        s.shutdown().await.unwrap();
+        let store = member::store_dir(data.controller());
+        let held = torngat_store::summary(&store).await.unwrap();
+        assert_eq!(held.voters(), std::collections::BTreeSet::from([1, 2]));
+        let vote = held.vote;
+        assert!(
+            vote.is_some_and(|v| v.node == 1 && v.committed),
+            "the store's vote is this controller's, committed: {vote:?}"
+        );
+        let log = log_bytes(&store);
+        assert!(!log.is_empty());
+        let e = set_admin_key_cmd(data.path().into(), FP, "admin")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("the store has 2 voters"), "{e}");
+        let e = new_recovery_code(data.path().into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("the store has 2 voters"), "{e}");
+        let after = log_bytes(&store);
+        assert_eq!(torngat_store::summary(&store).await.unwrap().vote, vote);
+        assert!(after == log, "the log is as it was");
     }
 
     /// `new-recovery-code` takes the state directory as `run` and `member reset` do: refused,
