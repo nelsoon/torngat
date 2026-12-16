@@ -497,8 +497,9 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 
 // The lists below are what the code does. The serving side's are held by the handle's lists
 // (`the_serving_side_s_keys_are_on_the_seam_s_lists`); since S2-2 it reads no `keys/` and of
-// `platform/raft` the member view's parts and the peer key pins (the node index tells a joining
-// member the leader's pin, a digest of a public key), and it writes no
+// `platform/raft` the member view's parts and the peer key pins (`Register` chooses a member's
+// removal step from its own pin; the node index tells a joining member the leader's pin, a
+// digest of a public key), and it writes no
 // identity (a renewal token and a node's deletion are `Node.RenewalToken` and `Node.Remove`).
 // The scheduling side's are what the code does today, not what the seam will allow (S2-4 moves
 // its calls): it reads `keys/volumes` (whether a volume's key was destroyed) and writes

@@ -2166,6 +2166,7 @@ mod tests {
             "create_or_get(",
             ".txn(",
             ".transaction(",
+            ".destroy_volume_key(",
         ];
         let mut found: Vec<(&str, String, bool)> = Vec::new();
         for (file, src) in files {

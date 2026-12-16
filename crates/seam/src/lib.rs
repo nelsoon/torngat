@@ -107,7 +107,8 @@ impl List {
 /// (`platform/raft/recovery`), not the TPM vendor roots (`platform/settings/tpmroots`) nor a former
 /// version's admin token (`platform/settings/admintoken`).
 ///
-/// `platform/raft/peerkeys` is read for one thing only: the node index puts the leader's pinned
+/// `platform/raft/peerkeys` is read for two things only: `Register` chooses a member's removal
+/// step from its own pin (`takes_a_removal_step`), and the node index puts the leader's pinned
 /// peer key (the SHA-256 of its public key, not a secret) in the instruction a joining member
 /// gets.
 pub const SERVING_READS: List = List {

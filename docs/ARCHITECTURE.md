@@ -1201,14 +1201,15 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `platform/bootchecks/` | not in the spec's lists | read (deleted by `Node.Remove`) | no | no |
 | `platform/raft/` members, the id counter, the first controller, cleared marks | read | read, those four prefixes only (`torngat_members::read_view`, Q324 a; written by operations) | no | no |
 | `platform/raft/recovery` (the recovery record) | read | no (the controller program reads it; Q324 a) | no | no |
-| `platform/raft/peerkeys/` | no | read, only for the node index to tell a joining member the leader's pin (a digest of its public peer key, not a secret) | no | no |
+| `platform/raft/peerkeys/` | no | read, for two things only: the node index tells a joining member the leader's pin (a digest of its public peer key, not a secret), and `Register` reads a member's own pin to choose its removal step (`takes_a_removal_step`) | no | no |
 | `keys/volumes/` | no | no (a volume's deletion ends with `Volume.DestroyKey`) | no | **read**: a volume's placement asks whether its key was destroyed |
 | `keys/` otherwise | no | no | no | no |
 
 The differences in bold are for the pull requests that move the calls to settle, by an operation
 or a change of the list. S2-2 settled the serving program's: its writes of identities, boot
 records and volume keys are now the three operations above, and of `platform/raft/` it reads
-the member view and the peer key pins, the latter only so that the node index can tell a joining
+the member view and the peer key pins, the latter only so that `Register` can choose a member's
+removal step from its pin and the node index can tell a joining
 member which key its leader holds (a public key's digest, not a secret). The scheduling
 program's are for S2-4. Two more findings of the same reading: no pass module names
 the platform key, the CA, `torngat_pki`, `torngat_attest`, `torngat_boottrust` or the links to
