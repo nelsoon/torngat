@@ -503,7 +503,7 @@ Items found in reviews that a later chunk must enforce.
   - Not covered: the steps of a removal of the compute role are charged (the exemption is for the controller role only, owner's decision Q319 a).
   - Not covered: only the step that ends the wait of a controller-role removal is exempt; its earlier steps (held, then clearing) are charged (owner's decision Q346 a).
   - Not covered: a lost compare-and-swap try of an exempt write is still a proposed exempt write, up to the 16 writing calls in flight per node for each step.
-  - Not covered: after an agent restart the agent has no last report, so a stopped report of an instance being deleted is sent as a give-back (`instance_gives_back`); the controller writes nothing if the stored state is unchanged, otherwise it charges one write per such instance per restart.
+  - Not covered: when the agent's last report in this session is not what the store holds (a new session after a restart or reconnect, or another writer such as a restore), a stopped report of an instance being deleted is sent as a give-back (`instance_gives_back`); the controller writes nothing if the stored state is unchanged, otherwise it charges at most one write per such instance per session.
   - Not covered: a `Register` whose membership part changes reads the member records (one linearizable read of the raft prefix) before the budget decision, also when the write is then refused or charged; a node that changes its membership report in a loop makes one such read per changed report.
   - Not covered: a node that opens 32 streams of waiting writes can still delay its own heartbeat at the HTTP/2 stream limit, which hurts only that node.
   - Not covered: the number of connections per node.

@@ -372,8 +372,8 @@ impl FakeNode {
 /// Reports each instance once per generation and session, as the agent does after it reconciled
 /// (running if it should run, stopped otherwise: also once it is being deleted, so that the
 /// controller can remove it). A refused report concerns that instance only; one refused for the
-/// write budget is held back as the agent holds it back (`holdback`; one of an instance being
-/// deleted never is) and counted; another error ends the session.
+/// write budget is held back as the agent holds it back (`holdback`; the report that newly confirms
+/// a delete never is) and counted; another error ends the session.
 async fn report(
     client: &ControlClient<Channel>,
     instances: &[Instance],
@@ -608,8 +608,8 @@ mod tests {
     }
 
     /// A report refused for the write budget does not end the session; it is counted, not marked
-    /// as sent, and held back with the others until the hint is over, except the report of an
-    /// instance being deleted.
+    /// as sent, and held back with the others until the hint is over, except the report that newly
+    /// confirms a delete.
     #[tokio::test(start_paused = true)]
     async fn a_refused_report_is_counted_and_held_back() {
         let instance = |deleting: bool| {

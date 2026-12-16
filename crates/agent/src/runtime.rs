@@ -78,7 +78,7 @@ pub trait Runtime: Send + Sync + 'static {
 
 /// In-memory runtime for tests: the running instances and the disks each started with, the
 /// instances whose state it keeps (every one started, until [`Runtime::forget`] drops it), and how
-/// many times each was started. Instances named `fail-*` fail to start, and those named
+/// many times each was started and a stop of it was tried (failed ones count). Instances named `fail-*` fail to start, and those named
 /// `nostop-*` fail to stop (they run on).
 #[derive(Debug, Clone, Default)]
 pub struct FakeRuntime(
