@@ -659,15 +659,17 @@ instance's link cleared (one transaction).
 - Node identity backed by the TPM, mTLS between all components.
 - Boot proof (`crates/attest/src/boot.rs`, `crates/controller/src/boot.rs`): the attestation key a
   node's join proves to live in its TPM is kept by the node (beside its node key) and recorded in
-  its identity. With it the node quotes PCR 7 and PCR 11 (SHA-256 bank) over the controller's
-  nonce and sends its boot event log; the controller checks the quote, replays the log to the
-  quoted PCR 7 (`crates/boottrust`), and judges what PCR 7's events show (Secure Boot on; PK, KEK
-  and db holding only accepted certificates; every boot component verified by a certificate
-  accepted for boot) against the cluster's setting (`platform/settings/boot`). It is done at join
-  (a cluster that requires it refuses a node that cannot prove its boot) and when the controller
-  asks (`boot::prove_boot`, over the node's `Requests` stream). The last check of each node is
-  recorded and shown in its status (`status.boot`). A proof asked for the call, never the record
-  of an earlier one, is what lets a controller member take the keys (below).
+  its identity; the first node's is made and recorded by `init` (or a restore onto a new machine),
+  proven by the join's code where an endorsement certificate can be read from its TPM
+  (`crates/torngatd/src/own_ak.rs`). With it the node quotes PCR 7 and PCR 11 (SHA-256 bank) over
+  the controller's nonce and sends its boot event log; the controller checks the quote, replays
+  the log to the quoted PCR 7 (`crates/boottrust`), and judges what PCR 7's events show (Secure
+  Boot on; PK, KEK and db holding only accepted certificates; every boot component verified by a
+  certificate accepted for boot) against the cluster's setting (`platform/settings/boot`). It is
+  done at join (a cluster that requires it refuses a node that cannot prove its boot) and when the
+  controller asks (`boot::prove_boot`, over the node's `Requests` stream). The last check of each
+  node is recorded and shown in its status (`status.boot`). A proof asked for the call, never the
+  record of an earlier one, is what lets a controller member take the keys (below).
 - Every TLS connection offers the hybrid key exchange X25519 + ML-KEM-768 first, then the
   classical ones, so that recorded traffic resists later decryption by a quantum computer;
   signatures and certificates stay classical (ECDSA P-256). A server chooses by rustls' own rank
@@ -1092,13 +1094,19 @@ Binding the keys to the controller program through the TPM is issue 223.
 
 ### The controller's three programs (step 2)
 
-**Status: planned. Nothing of it runs today.** On a controller one program, `torngatd
-controller`, still holds the store, the keys, both API listeners, the control and join
-endpoints, the node index and the leader's passes, and makes every store call. What exists of
-step 2 is this description and a test that maps today's code onto it
+**Status: being built, in one process.** On a controller one program, `torngatd controller`,
+still holds the store, the keys, both API listeners, the control and join endpoints, the node
+index and the leader's passes. Since S2-2 the serving code (the API, the control service, the
+node index and its `Sync` streams) reaches the store only through the serving program's handle,
+`torngat_seam::Seam` (`crates/seam`), which checks every call against the serving program's
+lists below, and does the three operations of S2-2 through it; the other operations still take
+the store, through the handle's one accessor for them (`Seam::unbuilt_operation`, each use listed
+with the pull request that builds its operation). The handle is called in process: no socket,
+no second program yet (S2-5, S2-6). The scheduling code still calls the store itself (S2-4).
+What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
-(the names), Q309 to Q313.
+(the names), Q309 to Q313, Q320 to Q325, Q330 to Q332.
 
 "Controller" stays the node role. The three programs are one executable:
 
@@ -1126,6 +1134,20 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   serving program, which relays it to the node. The controller program checks each one's
   evidence itself. It takes the serving program's word for the rest (Q286 a): a taken-over
   serving program can do what the administrator can.
+- **The operations of S2-2** (no key involved; owner's decisions Q320 a, Q322 a, Q323 a,
+  Q332 a; built, in `crates/seam/src/operations/`): `Volume.DestroyKey` (the last step of a
+  volume's deletion: refused unless the uid's key record, when there is one, names the volume
+  asked for, and that volume is of that uid and being deleted, or, with a key record, gone; then
+  its key record is emptied, or a tombstone written so that no key is ever made for the uid),
+  `Node.RenewalToken` (puts a renewal token's record, the hash of its secret and its times, in
+  a node's identity: refused for the controller's own node, a node with no record, one being
+  removed, one with no identity, and a record the API does not make) and `Node.Remove` (the last step of a node's removal:
+  refused for the controller's own node, a node not decommissioned and a node anything is still
+  on, checked again on its own reads; then the identity, the boot record, the record and the
+  removal record of `compute` go in one write). Limit (Q330 a): the serving program writes the
+  records these checks read (a volume's phase, a node's phase, what is on a node), so a
+  taken-over serving program can have a volume's key destroyed or a node removed by writing
+  them first; what it cannot do is write a key record or an identity itself.
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
   heard, every 500 ms, on a socket of its own (Q311 a).
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
@@ -1148,10 +1170,24 @@ the key prefixes the serving and the scheduling sides read and write today, so a
 either side fails whichever file it is in. It also fails on a store call of either side that
 touches keys and names none (a key from a parameter, a dump, a `read_prefixes` of a prefix
 given), unless the call is listed with where its keys come from (`KEYLESS`). Both are scans of
-the source, not of types; the file says what they miss. They are a review aid, not a boundary:
-they pin today's differences from the planned lists as passing, so a green run enforces nothing
-of the seam. The lists the seam will enforce are the step 2 spec's; the scan shows where today's
-code differs from them:
+the source, not of types; the file says what they miss. They are a review aid, not a boundary.
+
+Since S2-2 the serving side's boundary is the handle: `Seam` checks each call against
+`torngat_seam::SERVING_READS`, `SERVING_WRITES` and `SERVING_LOCAL_GETS` when it is made, and
+refuses one off them (`StoreError::Refused`) before the store sees it: a key or a prefix to read
+that the read list does not hold, a read of a prefix wider than a listed one (`platform/raft`,
+`platform/`), a write off the write list, and a transaction with any condition off the read list
+or any write off the write list (nothing of it written). `LocalGet` reads the administrator keys
+only. Three more scans of `store_sides.rs` hold the source to it:
+`the_serving_side_calls_no_store_but_through_the_seam` (a serving function names no `Store` and
+calls the store only through the handle, but a use of `Seam::unbuilt_operation`),
+`the_serving_side_s_keys_are_on_the_seam_s_lists` (each key a serving function reads is on the
+handle's read list, and each it writes on its write list), and
+`each_unbuilt_operation_is_listed_with_the_pr_that_builds_it` (each use of the accessor, and
+the pull request that removes it). The handle has no `raft()`: the node index and the `Sync`
+streams read Raft's view through `Seam::view` (this replica's id, the leader it knows, whether
+it votes, its group and progress, a wait for an applied index, and the changes). The lists of
+the planned seam are the step 2 spec's; the scan shows where the code differs from them:
 
 | Prefix | Serving, planned | Serving, today | Scheduling, planned | Scheduling, today |
 |---|---|---|---|---|
@@ -1164,16 +1200,21 @@ code differs from them:
 | `platform/settings/` but `adminkeys`, `level`, `tpmroots` and `admintoken` | read, write | read, write | no | no |
 | `platform/settings/tpmroots` (the TPM vendor roots a join checks EK chains against), `platform/settings/admintoken` (a former version's admin token) | no | no (the roots are read by the join operation; the token is only deleted by `set-admin-key` and left out by `restore`) | no | no |
 | `platform/settings/adminkeys`, `platform/settings/level` | read | read (written by operations) | no | no |
-| `platform/nodeidentities/` | read | **read, write**: a renewal token; a node's deletion | no | no |
-| `platform/bootchecks/` | not in the spec's lists | **read, write**: a node's deletion (the scan sees the read only) | no | no |
-| `platform/raft/` but `peerkeys/` (members, the id counter, the first controller, cleared marks, the recovery record) | read | read (written by operations) | no | no |
-| `platform/raft/peerkeys/` | no | **read**: the roster is read as the whole `platform/raft/` prefix | no | no |
-| `keys/volumes/` | no | **read, write**: a volume's deletion destroys its key | no | **read**: a volume's placement asks whether its key was destroyed |
+| `platform/nodeidentities/` | read | read (written by `Node.RenewalToken`, `Node.Remove` and the join; named in the conditions of a join token bound to a name and of a registration) | no | no |
+| `platform/bootchecks/` | not in the spec's lists | read (deleted by `Node.Remove`) | no | no |
+| `platform/raft/` members, the id counter, the first controller, cleared marks | read | read, those four prefixes only (`torngat_members::read_view`, Q324 a; written by operations) | no | no |
+| `platform/raft/recovery` (the recovery record) | read | no (the controller program reads it; Q324 a) | no | no |
+| `platform/raft/peerkeys/` | no | read, for two things only: the node index tells a joining member the leader's pin (a digest of its public peer key, not a secret), and `Register` reads a member's own pin to choose its removal step (`takes_a_removal_step`) | no | no |
+| `keys/volumes/` | no | no (a volume's deletion ends with `Volume.DestroyKey`) | no | **read**: a volume's placement asks whether its key was destroyed |
 | `keys/` otherwise | no | no | no | no |
 
-The differences in bold are for the pull requests that move the calls (S2-2 for the serving
-program, S2-4 for the scheduling program) to settle, by an operation or a change of the list.
-Each is a decision for the owner. Two more findings of the same reading: no pass module names
+The differences in bold are for the pull requests that move the calls to settle, by an operation
+or a change of the list. S2-2 settled the serving program's: its writes of identities, boot
+records and volume keys are now the three operations above, and of `platform/raft/` it reads
+the member view and the peer key pins, the latter only so that `Register` can choose a member's
+removal step from its pin and the node index can tell a joining
+member which key its leader holds (a public key's digest, not a secret). The scheduling
+program's are for S2-4. Two more findings of the same reading: no pass module names
 the platform key, the CA, `torngat_pki`, `torngat_attest`, `torngat_boottrust` or the links to
 nodes (a search of their source, not a test); and `crates/controller/src/node_refs.rs` is called
 by passes only, so it is the scheduling program's alone (the spec had it shared).

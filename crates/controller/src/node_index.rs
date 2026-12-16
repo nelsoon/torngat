@@ -74,7 +74,12 @@ use torngat_api::{Name, Object, Scope};
 // As a voting member that does not lead (7d): while its copy follows the leader (`Follow`).
 use torngat_api::settings::{NodeStreams, StreamsFrom};
 use torngat_members::leader::{Current, Follow, Lead, Wants};
-use torngat_store::{Event, Key, KeyError, Prefix, Store, StoreError, Unconfirmed, Versioned};
+use torngat_seam::Seam;
+#[cfg(test)]
+use torngat_store::Store;
+use torngat_store::{
+    Event, Key, KeyError, Leadership as _, Prefix, StoreError, Unconfirmed, Versioned,
+};
 use uuid::Uuid;
 
 use crate::sync_plan::ObjectKey;
@@ -1632,7 +1637,7 @@ struct Shared {
     /// Changed for changes that touch one node, for the nodes that have a stream.
     nodes: Mutex<HashMap<Name, watch::Sender<u64>>>,
     sync: mpsc::Sender<oneshot::Sender<()>>,
-    store: Store,
+    seam: Seam,
     /// When this replica was last confirmed as the leader, shared with the controller.
     current: Current,
     hooks: Hooks,
@@ -1688,16 +1693,16 @@ impl Shared {
     /// batch: the leader's (the store, a confirmation) or a member's that does not lead (the
     /// index, a read index of the leader).
     fn believes_leader(&self) -> bool {
-        !self.hooks.follower() && self.store.believes_leader()
+        !self.hooks.follower() && self.seam.believes_leader()
     }
 
     /// What this replica may do with nodes' streams now ([`decide`]), with the state's lock held.
     fn serves(&self, st: &State) -> Serves {
         let leading = self.leading().unwrap_or_else(|| {
             use crate::leader::{Known, Leading};
-            match self.store.known_leader() {
+            match self.seam.known_leader() {
                 None => Leading::Nobody,
-                Some(id) if id == self.store.id() => Leading::Me,
+                Some(id) if id == self.seam.id() => Leading::Me,
                 Some(id) => Leading::Other(Known {
                     id,
                     node: None,
@@ -1732,7 +1737,7 @@ impl Shared {
     /// Whether this replica is a voter of the store's effective membership (during a joint
     /// change, a voter being taken out still is one).
     fn votes(&self) -> bool {
-        !self.hooks.not_voter() && self.store.membership().voters.contains(&self.store.id())
+        !self.hooks.not_voter() && self.seam.view().votes()
     }
 
     /// Wakes every stream when what this replica may do with them ([`Shared::serves`]) has
@@ -1873,17 +1878,15 @@ impl Drop for Gone {
 /// tells every stream that waits. Woken by the Raft metrics (a leader learnt, an entry applied)
 /// and every [`NAMING_POLL`] (also for the confirmations, every [`CONFIRM_EVERY`]).
 async fn name_leader(shared: Arc<Shared>, bound: Duration, over: watch::Sender<bool>) {
-    use openraft::async_runtime::WatchReceiver as _;
     let until = tokio::time::Instant::now() + bound;
-    let mut metrics = shared.store.raft().metrics();
+    let mut metrics = shared.seam.view().changes();
     loop {
         // Raft stopped (the store closes): no leader will be learnt here.
-        let stopped = metrics.borrow_watched().running_state.is_err();
-        if stopped || !shared.unnamed(shared.leading().as_ref()) {
+        if metrics.stopped() || !shared.unnamed(shared.leading().as_ref()) {
             break;
         }
         tokio::select! {
-            changed = metrics.changed() => if changed.is_err() {
+            changed = metrics.changed() => if !changed {
                 break;
             },
             () = tokio::time::sleep(NAMING_POLL) => {}
@@ -1940,20 +1943,21 @@ impl NodeIndex {
     /// own.
     #[cfg(test)]
     pub(crate) fn start(store: Store) -> Self {
-        let current = Current::new(store.clone());
-        Self::start_with(store, current, Hooks::default(), None)
+        let seam = Seam::serving(store, None);
+        let current = Current::new(seam.clone());
+        Self::start_with(seam, current, Hooks::default(), None)
     }
 
     /// Starts the index of `store`'s state on the current runtime; its confirmations are recorded
     /// in `current`, which others read.
-    pub(crate) fn start_for(store: Store, current: Current) -> Self {
-        Self::start_with(store, current, Hooks::default(), None)
+    pub(crate) fn start_for(seam: Seam, current: Current) -> Self {
+        Self::start_with(seam, current, Hooks::default(), None)
     }
 
     /// Tells nodes of their membership of the store's Raft group, in the cluster `uid` (the
     /// store's own: this controller's Raft id is the store's).
     pub(crate) fn tell_members(&self, uid: torngat_store::ClusterUid) {
-        let id = self.shared.store.id();
+        let id = self.shared.seam.id();
         self.shared.write().sync.member = Some((uid, id));
         self.shared.wake_all();
     }
@@ -1993,7 +1997,7 @@ impl NodeIndex {
     /// `source`: where a test's `Current` takes read indexes of the leader (`None` in a release
     /// build: the controller's `Current` has its own, `torngatd`'s `follow_leader`).
     fn start_with(
-        store: Store,
+        seam: Seam,
         current: Current,
         hooks: Hooks,
         source: Option<Arc<dyn torngat_members::leader::ReadIndexed>>,
@@ -2002,7 +2006,7 @@ impl NodeIndex {
         let timing = hooks.timing().unwrap_or_default();
         // A test's timing, also for how long a confirmation holds.
         let current = match hooks.timing() {
-            Some(t) => Current::with_bounds(store.clone(), t.confirmed_for, t.grace),
+            Some(t) => Current::with_bounds(seam.clone(), t.confirmed_for, t.grace),
             None => current,
         };
         if let Some(source) = source {
@@ -2020,7 +2024,7 @@ impl NodeIndex {
             all: watch::Sender::new(0),
             nodes: Mutex::default(),
             sync,
-            store,
+            seam,
             current,
             timing,
             hooks,
@@ -2442,7 +2446,7 @@ async fn confirm(shared: &Shared) -> Result<u64, Unconfirmed> {
     shared.hooks.slow().await;
     let t = &shared.timing;
     shared
-        .store
+        .seam
         .confirm_leader_index_within(t.quorum, t.apply)
         .await
 }
@@ -2476,12 +2480,9 @@ async fn read_identities(
             return Err(None);
         }
     };
-    let wait = shared.store.raft().wait(Some(
-        deadline.saturating_duration_since(tokio::time::Instant::now()),
-    ));
-    let queued =
-        wait.applied_index_at_least(Some(upto), "the identities' read is queued for the watch");
-    if feed.during(queued).await.is_err() {
+    // The identities' read is queued for the watch once this replica applied it.
+    let view = shared.seam.view();
+    if !feed.during(view.applied_up_to(upto, deadline)).await {
         return Err(None);
     }
     match drain_upto(feed, layout, applied, shared, upto) {
@@ -2568,7 +2569,6 @@ async fn run(
     let mut failed_reads = 0u32;
     // When this task last asked the leader for a read index (7d, the floor between two).
     let mut asked: Option<tokio::time::Instant> = None;
-    use openraft::async_runtime::WatchReceiver as _;
     loop {
         // While reads keep failing it stays unavailable (streams end) between its attempts,
         // never "being built" (streams would wait).
@@ -2580,10 +2580,18 @@ async fn run(
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Opened before the read, and drained from then on: nothing written after the read is
         // missed, and the store's buffer does not run over while the index reads and builds.
-        let mut feed = Feed::new(
-            shared.store.watch_any(prefixes.clone()),
-            shared.hooks.clone(),
-        );
+        let watch = match shared.seam.watch_any(prefixes.clone()) {
+            Ok(w) => w,
+            // A prefix off the serving program's read list: a fault of this build, not of the
+            // store; nothing the index could serve. The task ends here without a panic, so
+            // `supervise` does not start it again and the index stays unavailable: `Sync` streams
+            // are refused `UNAVAILABLE` and heartbeats read the store, until the process restarts.
+            Err(e) => {
+                tracing::error!(error = %e, "the node index cannot watch its keys");
+                return;
+            }
+        };
+        let mut feed = Feed::new(watch, shared.hooks.clone());
         feed.during(shared.hooks.at(Point::Subscribed)).await;
         // The leader reads linearizably; a member that does not lead reads behind a read index
         // of the leader asked now (7d, Q123 a), never from its copy as it is, and at least the
@@ -2594,7 +2602,7 @@ async fn run(
         }
         let read_at = Instant::now();
         let read = if as_leader {
-            feed.during(shared.store.read_prefixes(&prefixes))
+            feed.during(shared.seam.read_prefixes(&prefixes))
                 .await
                 .map_err(|e| match e {
                     StoreError::Closed => None,
@@ -2614,15 +2622,7 @@ async fn run(
             }
             Err(None) => return,
             // Raft stopped: the store closes, nothing will be read again.
-            Err(_)
-                if shared
-                    .store
-                    .raft()
-                    .metrics()
-                    .borrow_watched()
-                    .running_state
-                    .is_err() =>
-            {
+            Err(_) if shared.seam.view().changes().stopped() => {
                 return;
             }
             Err(Some(e)) => {
@@ -2765,7 +2765,7 @@ async fn run(
                     let outcome = feed.during(confirm(&shared)).await;
                     // Measurements (`docs/TESTING.md`, load tool): the store's progress once a second.
                     tracing::debug!(took = ?at.elapsed(), ok = outcome.is_ok(), queued = feed.queue.len(),
-                        store = ?shared.store.progress(), "leadership confirmed on tick");
+                        progress = ?shared.seam.view().progress(), "leadership confirmed on tick");
                     shared.confirmed(at, outcome.clone().map(drop));
                     if let Ok(index) = outcome {
                         match drain(&mut feed, &layout, applied, &shared) {
@@ -3066,8 +3066,9 @@ impl Hooks {
 #[cfg(test)]
 impl NodeIndex {
     pub(crate) fn start_faulty(store: Store, faults: Arc<Faults>) -> Self {
-        let current = Current::new(store.clone());
-        Self::start_with(store, current, Hooks(Some(faults)), None)
+        let seam = Seam::serving(store, None);
+        let current = Current::new(seam.clone());
+        Self::start_with(seam, current, Hooks(Some(faults)), None)
     }
 
     /// [`NodeIndex::start_faulty`], its `Current` taking read indexes of the leader from `source`.
@@ -3076,8 +3077,9 @@ impl NodeIndex {
         faults: Arc<Faults>,
         source: Arc<dyn torngat_members::leader::ReadIndexed>,
     ) -> Self {
-        let current = Current::new(store.clone());
-        Self::start_with(store, current, Hooks(Some(faults)), Some(source))
+        let seam = Seam::serving(store, None);
+        let current = Current::new(seam.clone());
+        Self::start_with(seam, current, Hooks(Some(faults)), Some(source))
     }
 }
 

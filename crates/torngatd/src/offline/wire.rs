@@ -22,6 +22,10 @@
 //!   half bounds.
 //! - The join token `init` makes never crosses: the node half makes it, keeps it and sends its
 //!   record only (a hash of its secret).
+//! - The node's attestation key crosses as its public part only ([`AkMade`]), never its blob;
+//!   the answer to its challenge ([`AkAnswer`]) holds the activated credential, a random value
+//!   the controller half made for that one check and drops after it, as the join's
+//!   `TpmJoinAnswer` does; [`AkAnswer`] has no `Debug`.
 //! - Nothing here logs a body, and a refusal names what was wrong, never what was sent.
 
 use std::io::{Read, Write};
@@ -130,6 +134,64 @@ pub(crate) struct KeyMade {
     pub ek_sha256: Option<String>,
 }
 
+/// A TPM node key's attestation key, made by the node half in the node key's TPM after it, as a
+/// join makes it, and saved beside it (`identity/ak.tpmkey`): the public parts the controller half
+/// checks, as the join's controller does, and records (#441). Never a key's private part nor its
+/// blob.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AkMade {
+    /// The attestation key's marshalled `TPMT_PUBLIC`.
+    pub ak_public: Vec<u8>,
+    /// The node key's marshalled `TPMT_PUBLIC`.
+    pub node_key_public: Vec<u8>,
+    /// The TPM's endorsement key certificate (DER), if it has one: then the controller half sends
+    /// the join's challenge ([`FromHalf::Challenge`]) and the node half answers it
+    /// ([`ToHalf::AkAnswer`]).
+    #[serde(default)]
+    pub ek_cert: Option<Vec<u8>>,
+}
+
+/// The join's challenge for the attestation key ([`torngat_attest::Challenge`]): a credential
+/// only the TPM of the checked endorsement key, holding that attestation key, can activate, and
+/// the nonce over which the attestation key certifies the node key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AkChallenge {
+    pub id_object: Vec<u8>,
+    pub encrypted_secret: Vec<u8>,
+    pub nonce: Vec<u8>,
+}
+
+/// The node half's answer to [`AkChallenge`], as a join's (`TpmJoinAnswer`): the activated
+/// credential (the random value the controller half made for this one check, worth nothing once
+/// checked, never shown: no `Debug`), and the attestation key's certification of the node key.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AkAnswer {
+    pub activated_secret: Vec<u8>,
+    /// Marshalled `TPMS_ATTEST` and `TPMT_SIGNATURE`.
+    pub certify_attest: Vec<u8>,
+    pub certify_signature: Vec<u8>,
+}
+
+/// What the attestation key that `init` or `restore` records was taken on (#441), for the node
+/// half to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AkProof {
+    /// The join's proof: the TPM's endorsement certificate chains to a vendor root of the
+    /// cluster, and the TPM activated the challenge for the attestation key.
+    Vendor,
+    /// The join's proof, the endorsement certificate taken on the operator's word (no vendor root
+    /// of the cluster signs it, or it is not valid now): the attestation key lives in the TPM of
+    /// that endorsement key.
+    ThisTpm,
+    /// No endorsement certificate could be read from the TPM: the attestation key is taken on the
+    /// operator's word, as the node key is.
+    OperatorWord,
+}
+
 /// The first message, from the node half.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,6 +242,10 @@ pub(crate) enum ToHalf {
     },
     /// The node's key, made when the controller half asked ([`FromHalf::MakeKey`]).
     Key(Box<KeyMade>),
+    /// After a TPM key ([`ToHalf::Key`]): its attestation key.
+    Ak(Box<AkMade>),
+    /// The answer to [`FromHalf::Challenge`].
+    AkAnswer(Box<AkAnswer>),
 }
 
 /// What the controller half found before it changes anything (`member reset`, its
@@ -238,6 +304,10 @@ pub(crate) enum FromHalf {
     MakeKey {
         tpm_required: bool,
     },
+    /// `init` and `restore` on an empty state directory, for a TPM key with an endorsement
+    /// certificate ([`AkMade::ek_cert`]): the challenge the node half answers
+    /// ([`ToHalf::AkAnswer`]).
+    Challenge(Box<AkChallenge>),
     /// `restore` on an empty state directory, before the confirmation: the node half checks that
     /// it can make the key [`FromHalf::MakeKey`] will ask for (a TPM the backup's cluster
     /// requires), and ends the command if not. No answer.
@@ -273,6 +343,10 @@ pub(crate) struct SetUp {
     pub chain_pem: Option<String>,
     /// `node.json`'s member section: the controller voter the store was set up with.
     pub member: MemberConfig,
+    /// What the attestation key the node's identity records was taken on: a TPM key made here
+    /// (none for a file key, nor in place).
+    #[serde(default)]
+    pub ak_proof: Option<AkProof>,
 }
 
 /// A recovery code that crossed in its own frame. No `Debug`, no `Display`.
@@ -421,6 +495,7 @@ mod tests {
         const { assert!(!DebugOf::<Incoming<ToHalf>>::IS && !DisplayOf::<Incoming<ToHalf>>::IS) };
         const { assert!(!DebugOf::<Incoming<FromHalf>>::IS && !DisplayOf::<Incoming<FromHalf>>::IS) };
         const { assert!(!DebugOf::<FromHalf>::IS && !DebugOf::<ToHalf>::IS) };
+        const { assert!(!DebugOf::<AkAnswer>::IS && !DisplayOf::<AkAnswer>::IS) };
     }
 
     fn code() -> RecoveryCode {

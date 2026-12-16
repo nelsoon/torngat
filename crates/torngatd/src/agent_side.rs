@@ -39,6 +39,32 @@ const RETRY: Duration = Duration::from_secs(60);
 /// The wait before a leave the controller program's guard held back is asked again: its report
 /// comes about once a second.
 const HELD_RETRY: Duration = Duration::from_secs(1);
+/// How often the same refusal to act on the membership is logged while it persists (it is tried
+/// again every [`HELD_RETRY`] when held, and the first one is logged at once).
+const ACT_ERROR_EVERY: Duration = Duration::from_secs(60);
+
+/// What [`note_act_result`] remembers of the refusals to act on the membership: when the last was
+/// logged, and its text.
+#[derive(Default)]
+struct ActLogged(Option<(std::time::Instant, String)>);
+
+/// Whether the result of an attempt to act on the membership (`error`: the refusal's text, `None`
+/// for a success) is logged now: a refusal is, at once when it is the first since a success or its
+/// text changed, and otherwise at most once per [`ACT_ERROR_EVERY`]. A success resets it.
+fn note_act_result(last: &mut ActLogged, error: Option<&str>, now: std::time::Instant) -> bool {
+    let Some(text) = error else {
+        last.0 = None;
+        return false;
+    };
+    if let Some((at, said)) = &last.0
+        && said == text
+        && now.saturating_duration_since(*at) < ACT_ERROR_EVERY
+    {
+        return false;
+    }
+    last.0 = Some((now, text.to_owned()));
+    true
+}
 
 /// The uid and gid of `user` in `/etc/passwd` (the controller user, made by `sysusers.d`).
 pub(crate) fn user_ids(passwd: &str, user: &str) -> Option<(u32, u32)> {
@@ -957,6 +983,7 @@ pub(crate) async fn membership(
         (false, false) => None,
     };
     let mut act_at: Option<tokio::time::Instant> = None;
+    let mut act_logged = ActLogged::default();
     let mut listening = true;
     loop {
         if let Some(wipe) = at_start {
@@ -1006,9 +1033,19 @@ pub(crate) async fn membership(
         };
         let acted = member::act(&ctx, &json);
         let outcome = match acted {
-            Ok(o) => o,
+            Ok(o) => {
+                note_act_result(&mut act_logged, None, std::time::Instant::now());
+                o
+            }
             Err(e) => {
-                tracing::error!(error = %e, "cannot act on this node's membership: tried again");
+                if note_act_result(
+                    &mut act_logged,
+                    Some(&e.to_string()),
+                    std::time::Instant::now(),
+                ) {
+                    tracing::error!(error = %e,
+                        "cannot act on this node's membership: tried again");
+                }
                 act_at = Some(tokio::time::Instant::now() + ctx.guard.retry_after(&*e, RETRY));
                 continue;
             }
@@ -1071,6 +1108,39 @@ mod tests {
     use crate::member::MemberConfig;
     use torngat_api::Name;
     use torngat_api::node::{MemberAction, MemberInstruction, MemberKind, MemberLeader};
+
+    /// A refusal to act on the membership is logged at once, then at most once a minute while its
+    /// text stays the same; a changed text is logged at once; a success resets it.
+    #[test]
+    fn a_refusal_to_act_is_logged_at_once_then_once_a_minute() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut last = ActLogged::default();
+        assert!(
+            note_act_result(&mut last, Some("held"), at(0)),
+            "the first at once"
+        );
+        assert!(!note_act_result(&mut last, Some("held"), at(1)));
+        assert!(!note_act_result(&mut last, Some("held"), at(59)));
+        assert!(
+            note_act_result(&mut last, Some("held"), at(60)),
+            "a minute on"
+        );
+        assert!(!note_act_result(&mut last, Some("held"), at(61)));
+        assert!(
+            note_act_result(&mut last, Some("other"), at(62)),
+            "a changed text at once"
+        );
+        assert!(!note_act_result(&mut last, Some("other"), at(63)));
+        assert!(
+            !note_act_result(&mut last, None, at(64)),
+            "a success is not logged"
+        );
+        assert!(
+            note_act_result(&mut last, Some("other"), at(65)),
+            "the first after a success at once"
+        );
+    }
 
     /// Fix round 1 (S1-7b, spec section 7): once reported, the refusal stays until a fresh report
     /// of the program or until `node.json` has no member section; a status that tells no refusal

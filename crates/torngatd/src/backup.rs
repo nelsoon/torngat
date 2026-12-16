@@ -650,7 +650,7 @@ pub(crate) async fn restore_half(
     // The restored node keeps the unique id of the backup's record of its name, whatever its key
     // (#181, owner's decision Q244 a); a new one when the backup has none ([`check`]).
     let node_uid = checked.node_uid;
-    let (identity, set_aside, chain_pem) = match &in_place {
+    let (identity, set_aside, chain_pem, ak_proof) = match &in_place {
         Some(p) => {
             let set_aside = crate::replaced::set_aside(data, &p.cfg, OffsetDateTime::now_utc())?;
             keys_in_place(data, &ca, &platform_key)?;
@@ -658,17 +658,24 @@ pub(crate) async fn restore_half(
                 node_uid: Some(node_uid),
                 ..p.identity.clone()
             };
-            (identity, set_aside, None)
+            (identity, set_aside, None, None)
         }
         None => {
-            // Made by the node half, in the TPM the backup's cluster requires.
+            // Made by the node half, in the TPM the backup's cluster requires, with its
+            // attestation key, checked against the backup's vendor roots (checked above).
             let key = talk.node_key(policy.required)?;
+            let roots = find(torngat_controller::tpm_roots::key()?)
+                .map(|r| torngat_controller::tpm_roots::decode(r))
+                .transpose()?
+                .unwrap_or_default();
+            let ak = crate::own_ak::take(talk, &key, &roots)?;
             private_dir(&data.join("keys"))?;
             let path = platform_key_path(data);
             platform_key.save(&path)?;
             PlatformKey::sync(&path)?;
-            let (identity, chain) = set_up_controller(data, &ca, (&name, node_uid), &key)?;
-            (identity, None, Some(chain))
+            let (identity, chain) =
+                set_up_controller(data, &ca, (&name, node_uid), &key, ak.as_ref())?;
+            (identity, None, Some(chain), ak.map(|a| a.proof))
         }
     };
 
@@ -760,6 +767,7 @@ pub(crate) async fn restore_half(
         ca_pem: ca.cert_pem().to_owned(),
         chain_pem,
         member,
+        ak_proof,
     })
 }
 /// What became of the backup's controller members (ended, or being removed: none kept) and of the

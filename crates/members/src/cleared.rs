@@ -37,7 +37,7 @@ use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::node::{MemberKind, MemberState};
 use torngat_pki::admin::AdminFingerprint;
-use torngat_store::{Key, KeyError, NodeId, Precondition, Store, StoreError};
+use torngat_store::{Key, KeyError, NodeId, Precondition, Prefix, Store, StoreError};
 
 use crate::{ATTEMPTS, FormatError, MemberError, bad_form, decode, format_error, record_key};
 
@@ -50,6 +50,11 @@ pub(crate) const WHAT: &str = "cleared mark";
 /// The mark of member `id`: `platform/raft/cleared/<id>`.
 pub fn mark_key(id: NodeId) -> Result<Key, KeyError> {
     Key::new("platform", ["raft", "cleared", &id.to_string()])
+}
+
+/// Every mark: `platform/raft/cleared`.
+pub fn marks_prefix() -> Result<Prefix, KeyError> {
+    Prefix::new("platform", ["raft", "cleared"])
 }
 
 /// The Raft id in a mark's key, if `key` is one.

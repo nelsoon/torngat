@@ -142,16 +142,28 @@ async fn a_report_that_changes_nothing_costs_nothing() {
         capacity_bytes: 99 << 30,
         ..pool_state(uid, false)
     };
-    report_pool(&store, &me, &name, first, spend(&b, &me))
-        .await
-        .unwrap();
+    report_pool(
+        &torngat_seam::Seam::serving(store.clone(), None),
+        &me,
+        &name,
+        first,
+        spend(&b, &me),
+    )
+    .await
+    .unwrap();
     let again = PoolState {
         capacity_bytes: 99 << 30,
         ..pool_state(uid, false)
     };
-    report_pool(&store, &me, &name, again, spend(&b, &me))
-        .await
-        .unwrap();
+    report_pool(
+        &torngat_seam::Seam::serving(store.clone(), None),
+        &me,
+        &name,
+        again,
+        spend(&b, &me),
+    )
+    .await
+    .unwrap();
     let s = taken(&b);
     assert_eq!((s.charged, s.exempt, s.over), (1, 0, 0));
 }
@@ -193,9 +205,15 @@ async fn a_pool_released_is_never_refused_with_an_empty_bucket() {
         let (me, b) = (caller("n1"), budget(mode));
         let uid = pool(&store, true).await;
         drain(&b, &me);
-        report_pool(&store, &me, &n("p1"), pool_state(uid, true), spend(&b, &me))
-            .await
-            .unwrap();
+        report_pool(
+            &torngat_seam::Seam::serving(store.clone(), None),
+            &me,
+            &n("p1"),
+            pool_state(uid, true),
+            spend(&b, &me),
+        )
+        .await
+        .unwrap();
         let s = taken(&b);
         assert_eq!((s.charged, s.exempt, s.over), (0, 1, 0), "{mode:?}");
     }
@@ -209,7 +227,7 @@ async fn a_volume_deleted_is_never_refused_with_an_empty_bucket() {
     let uid = volume(&store, pool, true).await;
     drain(&b, &me);
     report_volume(
-        &store,
+        &torngat_seam::Seam::serving(store.clone(), None),
         &me,
         &project(),
         &n("v1"),
@@ -231,7 +249,7 @@ async fn closing_a_volume_is_exempt_and_cannot_be_repeated_for_free() {
     let uid = volume(&store, pool, false).await;
     let report = async |open: bool| {
         report_volume(
-            &store,
+            &torngat_seam::Seam::serving(store.clone(), None),
             &me,
             &project(),
             &n("v1"),
@@ -287,9 +305,15 @@ async fn a_refused_pool_report_writes_nothing_and_an_exempt_one_goes_through() {
         capacity_bytes: 99 << 30,
         ..pool_state(uid, false)
     };
-    let e = report_pool(&store, &me, &n("p1"), changed, spend(&b, &me))
-        .await
-        .unwrap_err();
+    let e = report_pool(
+        &torngat_seam::Seam::serving(store.clone(), None),
+        &me,
+        &n("p1"),
+        changed,
+        spend(&b, &me),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(e.code(), tonic::Code::ResourceExhausted);
     let stored = store
         .get(&keys::storage_pool(&n("p1")).unwrap())
@@ -309,7 +333,7 @@ async fn count_only_serves_a_node_with_an_empty_bucket_and_counts_it() {
     // 6 writes that open and close the volume, against a bucket of 2.
     for i in 0..6 {
         report_volume(
-            &store,
+            &torngat_seam::Seam::serving(store.clone(), None),
             &me,
             &project(),
             &n("v1"),
