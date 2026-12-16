@@ -265,16 +265,57 @@ pub struct Store {
     refuse_confirmations: Arc<AtomicBool>,
     /// [`Store::pause_next_get`]: the key whose next `get` waits, and its two channels.
     #[cfg(feature = "test-util")]
-    get_pause: Arc<std::sync::Mutex<Option<GetPause>>>,
+    get_pause: PauseSlot,
+    /// [`Store::pause_after_next_put`]: the key whose next `put` waits once written.
+    #[cfg(feature = "test-util")]
+    put_pause: PauseSlot,
 }
 
-/// A `get` to hold ([`Store::pause_next_get`]).
+/// A call to hold ([`Store::pause_next_get`], [`Store::pause_after_next_put`]).
 #[cfg(feature = "test-util")]
 #[derive(Debug)]
-struct GetPause {
+struct Pause {
     key: Key,
     reached: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "test-util")]
+type PauseSlot = Arc<std::sync::Mutex<Option<Pause>>>;
+
+#[cfg(feature = "test-util")]
+impl Pause {
+    /// Puts a pause of `key` in `slot`; returns its two channels.
+    fn arm(
+        slot: &PauseSlot,
+        key: Key,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, on_reached) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        let pause = Pause {
+            key,
+            reached,
+            release: release_rx,
+        };
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
+        (on_reached, release)
+    }
+
+    /// Waits as the pause in `slot` asks, if `key` is the one to hold.
+    async fn hold(slot: &PauseSlot, key: &Key) {
+        let pause = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|p| &p.key == key);
+        let Some(pause) = pause else { return };
+        let _ = pause.reached.send(());
+        let _ = pause.release.await;
+    }
 }
 
 /// How many reads and writes a [`Store`] was asked for ([`Store::op_counts`]).
@@ -450,6 +491,8 @@ impl Store {
             refuse_confirmations: Arc::default(),
             #[cfg(feature = "test-util")]
             get_pause: Arc::default(),
+            #[cfg(feature = "test-util")]
+            put_pause: Arc::default(),
         })
     }
 
@@ -465,31 +508,22 @@ impl Store {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let (reached, on_reached) = tokio::sync::oneshot::channel();
-        let (release, release_rx) = tokio::sync::oneshot::channel();
-        let pause = GetPause {
-            key,
-            reached,
-            release: release_rx,
-        };
-        *self
-            .get_pause
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
-        (on_reached, release)
+        Pause::arm(&self.get_pause, key)
     }
 
-    /// Waits as [`Store::pause_next_get`] asked, if `key` is the one to hold.
+    /// Makes the next [`Store::put`] of `key` on this store or its clones wait once it has
+    /// written, before it answers: the channels are those of [`Store::pause_next_get`]. Dropping
+    /// the put's future meanwhile leaves the write made and its answer lost: for tests of a
+    /// caller that goes away while its write waits for its answer.
     #[cfg(feature = "test-util")]
-    async fn held_get(&self, key: &Key) {
-        let pause = self
-            .get_pause
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take_if(|p| &p.key == key);
-        let Some(pause) = pause else { return };
-        let _ = pause.reached.send(());
-        let _ = pause.release.await;
+    pub fn pause_after_next_put(
+        &self,
+        key: Key,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Pause::arm(&self.put_pause, key)
     }
 
     /// Makes [`Store::confirm_leader`] answer `NotLeader` on this store and its clones (or not),
@@ -833,12 +867,19 @@ impl Store {
         if value.len() > MAX_VALUE_LEN {
             return Err(StoreError::ValueTooLarge);
         }
-        self.write(Command::Put {
+        #[cfg(feature = "test-util")]
+        let held = key.clone();
+        let put = Command::Put {
             key,
             value,
             precondition,
-        })
-        .await
+        };
+        let written = self.write(put).await;
+        #[cfg(feature = "test-util")]
+        if written.is_ok() {
+            Pause::hold(&self.put_pause, &held).await;
+        }
+        written
     }
 
     /// Deletes `key` if `precondition` holds. Deleting a missing key with
@@ -1047,7 +1088,7 @@ impl Store {
     /// Linearizable read of one key.
     pub async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
         #[cfg(feature = "test-util")]
-        self.held_get(key).await;
+        Pause::hold(&self.get_pause, key).await;
         self.linearize().await?.get(key)
     }
 

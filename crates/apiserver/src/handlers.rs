@@ -70,6 +70,29 @@ pub(crate) fn now() -> OffsetDateTime {
     OffsetDateTime::now_utc()
 }
 
+/// Runs `work` in a task of its own and returns its result: hyper drops a request's future when
+/// its client goes away, which does not stop `work` halfway. A panic in it is an internal error
+/// (its text is logged, never sent). An error that no client waits for any more is logged; one
+/// handed over before its client left is not (it is answered as any other).
+pub(crate) async fn in_own_task<T: Send + 'static>(
+    work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let done = tokio::spawn(work)
+            .await
+            .unwrap_or_else(|e| Err(ApiError::Internal(e.to_string())));
+        if let Err(Err(e)) = answer.send(done) {
+            e.log_unanswered();
+        }
+    });
+    answered.await.unwrap_or_else(|_| {
+        Err(ApiError::Internal(
+            "a request's task ended without its result".into(),
+        ))
+    })
+}
+
 // ---------- instances ----------
 
 /// Client-writable part of an instance: everything else is server-set and ignored if sent.
@@ -118,6 +141,22 @@ pub async fn create_instance(
     if let Some(b) = &input.spec.boot_disk {
         crate::storage::require_type(&st, &b.volume_type).await?;
     }
+    // From the claim on in a task of its own (#157, owner's decision Q352 a): a client that goes
+    // away must not stop a create between the claim of its request id and the write of its
+    // instance and operation (a retry could only be told `503` then).
+    in_own_task(create(st, scope, n, input, q.request_id))
+        .await
+        .map(Json)
+}
+
+/// The rest of [`create_instance`], once its request is checked.
+async fn create(
+    st: AppState,
+    scope: Scope,
+    n: Name,
+    input: InstanceInput,
+    request_id: Option<Uuid>,
+) -> Result<Operation, ApiError> {
     let target = resource_path(&scope, "instances", &n);
 
     let op = Operation {
@@ -131,7 +170,7 @@ pub async fn create_instance(
     // Idempotency (AIP-155): claim the request_id *before* creating anything, so concurrent or
     // crashed-and-retried duplicates always converge on the same operation.
     let mut claimed: Option<Key> = None;
-    if let Some(rid) = q.request_id {
+    if let Some(rid) = request_id {
         // Namespaced by scope, so tenants cannot observe each other's request ids.
         let rid = rid.hyphenated().to_string();
         let mut segs = vec!["requests"];
@@ -148,9 +187,7 @@ pub async fn create_instance(
             .await
         {
             Ok(_) => claimed = Some(k),
-            Err(StoreError::PreconditionFailed { .. }) => {
-                return replay(&st, &k, &target).await.map(Json);
-            }
+            Err(StoreError::PreconditionFailed { .. }) => return replay(&st, &k, &target).await,
             Err(e) => return Err(e.into()),
         }
     }
@@ -213,7 +250,7 @@ pub async fn create_instance(
         }
         return Err(e);
     }
-    Ok(Json(op))
+    Ok(op)
 }
 
 /// The key of operation `id`.
@@ -1368,9 +1405,7 @@ pub async fn delete_node(
         return Err(still_has(&n, &left));
     }
     // From here on in a task of its own: the caller going away does not leave it half done.
-    tokio::spawn(remove_node(st, n, key, cur, enrolled))
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))??;
+    in_own_task(remove_node(st, n, key, cur, enrolled)).await?;
     Ok(Json(serde_json::json!({})))
 }
 
@@ -1406,6 +1441,28 @@ mod tests {
     struct Held {
         _dir: tempfile::TempDir,
         store: torngat_store::Store,
+    }
+
+    /// A panic in a request's own task is an internal error, and its text does not reach the
+    /// client.
+    #[tokio::test]
+    async fn a_panic_in_a_requests_task_is_an_internal_error_and_its_text_stays_here() {
+        let fail = std::hint::black_box(true);
+        let work = async move {
+            if fail {
+                panic!("the panic's own text");
+            }
+            Ok(())
+        };
+        let e = in_own_task(work).await.unwrap_err();
+        assert!(matches!(e, ApiError::Internal(_)), "{e:?}");
+        let resp = axum::response::IntoResponse::into_response(e);
+        assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(!body.contains("panic"), "{body}");
     }
 
     /// Node `n1` with `roles`, in a store of its own; its key, value and revision.
