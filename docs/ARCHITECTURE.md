@@ -462,8 +462,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   does not end the agent's session (`crates/agent/src/budget.rs`). The report is not marked as
   sent (an image's result stays pending), and no report that costs a write is sent before the
   hint is over (at most 60 s, at least 1 s, plus up to a quarter at random); then a pass sends the
-  latest state. Reports that give back (an instance reported stopped that newly confirms its delete, a volume deleted or closed, a
-  pool released) are sent all the same, and no start or stop waits for a report. `CANCELLED` on
+  latest state. Reports that give back (an instance reported stopped that newly confirms its
+  delete, a volume deleted or closed, a pool released) are sent all the same, and no start or stop waits for a report. `CANCELLED` on
   a report (the server's timeout) counts as a refusal with no hint, up to the fifth in a row with
   no report taken in between, which ends the session as any other error does.
   `RESOURCE_EXHAUSTED` without the header is not the budget's (tonic gives that code itself, for a

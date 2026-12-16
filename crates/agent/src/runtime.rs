@@ -86,12 +86,23 @@ pub struct FakeRuntime(
     Arc<Mutex<std::collections::BTreeSet<Uuid>>>,
     Arc<Mutex<BTreeMap<Uuid, u32>>>,
     Arc<Mutex<std::collections::BTreeSet<Uuid>>>,
+    Arc<Mutex<BTreeMap<Uuid, u32>>>,
 );
 
 impl FakeRuntime {
     /// How many times the instance was started (a stop and a start again counts two).
     pub fn starts(&self, uid: Uuid) -> u32 {
         self.2
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&uid)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// How many times a stop of the instance was tried (failed ones count).
+    pub fn stops(&self, uid: Uuid) -> u32 {
+        self.4
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&uid)
@@ -175,6 +186,12 @@ impl Runtime for FakeRuntime {
     }
 
     async fn stop(&self, uid: Uuid) -> Result<(), String> {
+        *self
+            .4
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(uid)
+            .or_default() += 1;
         if self
             .3
             .lock()

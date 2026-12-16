@@ -2931,6 +2931,10 @@ pub async fn reconcile<R: Runtime>(
 /// already reported so (`last`: the phase and generation last sent). Any other report of a deleting
 /// instance (a stop that failed) costs a write the controller charges, and waits for the hint like
 /// the rest. Public for the load tool's fake nodes, which hold back as the agent does.
+///
+/// Residual: after an agent restart there is no last report (`None`), so a stopped report of a
+/// deleting instance is sent as a give-back. The controller writes nothing if the stored state is
+/// unchanged; otherwise it charges one write per such instance per restart.
 pub fn instance_gives_back(inst: &Instance, phase: &str, last: Option<(&str, u64)>) -> bool {
     inst.metadata.delete_time.is_some()
         && phase == "stopped"
@@ -3105,7 +3109,8 @@ mod tests {
             .unwrap()
         };
         let deleting = inst(true);
-        // Stopped at the delete's generation, not reported so before: gives back.
+        // Stopped at the delete's generation, not reported so before (`None`: also after an agent
+        // restart, the residual): gives back.
         assert!(instance_gives_back(&deleting, "stopped", None));
         assert!(instance_gives_back(
             &deleting,
@@ -3122,6 +3127,12 @@ mod tests {
             &deleting,
             "stopped",
             Some(("stopped", 2))
+        ));
+        // A failed stop at the same generation, then stopped: gives back.
+        assert!(instance_gives_back(
+            &deleting,
+            "stopped",
+            Some(("failed", 2))
         ));
         // Deleting, but not stopped (a stop that failed, or still going): charged.
         for phase in ["failed", "running", "starting"] {

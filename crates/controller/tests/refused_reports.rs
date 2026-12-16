@@ -322,14 +322,20 @@ async fn a_report_of_a_deleting_instance_that_does_not_confirm_is_held_back() {
     let (fake, cfg) = refusing(&e).await;
     fake.refuse(1, exhausted(60_000));
     let runtime = FakeRuntime::default();
-    let (key, _) = placed(&e, "nostop-1").await;
+    let (key, uid) = placed(&e, "nostop-1").await;
     let s = session(cfg, &runtime);
     until("a report refused", Duration::from_secs(20), || async {
         !fake.reports().is_empty()
     })
     .await;
+    assert_eq!(runtime.stops(uid), 0);
     mark_deleting(&e.store, &key).await;
-    // The stop fails: the pass reports `failed` at the delete's generation.
+    // A pass tried the stop, which fails: it has a `failed` report at the delete's generation to
+    // send, and holds it back.
+    until("the stop tried", Duration::from_secs(10), || async {
+        runtime.stops(uid) >= 1
+    })
+    .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(fake.reports().len(), 1, "nothing sent before the hint");
     assert_eq!(status(&e, &key).await.0, "scheduled");
