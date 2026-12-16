@@ -108,9 +108,8 @@ impl List {
 /// version's admin token (`platform/settings/admintoken`).
 ///
 /// `platform/raft/peerkeys` is read for one thing only: the node index puts the leader's pinned
-/// peer key (the SHA-256 of its public key) in the instruction a joining member gets. **An open
-/// question for the owner** (Q324 a meant no pin read by the serving program; this need was not
-/// in the scan of S2-1): docs/ARCHITECTURE.md, "The controller's three programs".
+/// peer key (the SHA-256 of its public key, not a secret) in the instruction a joining member
+/// gets.
 pub const SERVING_READS: List = List {
     allowed: &[
         "compute",

@@ -833,7 +833,7 @@ pub fn view_prefixes() -> Result<[Prefix; 4], KeyError> {
 }
 
 /// [`read`] without the pins ([`view_prefixes`]): [`Members::pin`] and [`Members::pinned`] know
-/// none in what it gives. For the serving program, which reads no pin (Q324 a).
+/// none in what it gives. The serving program's view of the members (Q324 a).
 pub async fn read_view(kv: &impl Kv) -> Result<Members, MemberError> {
     let (rows, _) = kv.read_prefixes(&view_prefixes()?).await?;
     Ok(Members::from_rows(rows))
