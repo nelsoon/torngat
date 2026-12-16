@@ -43,6 +43,7 @@ torngat-members = { path = "../members" }
 torngat-peer = { path = "../peer" }
 torngat-pki = { path = "../pki" }
 torngat-proto = { path = "../proto" }
+torngat-seam = { path = "../seam" }
 torngat-store = { path = "../store" }
 torngat-uploads = { path = "../uploads" }
 

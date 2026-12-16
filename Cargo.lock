@@ -3373,6 +3373,7 @@ dependencies = [
  "torngat-hostupdate",
  "torngat-members",
  "torngat-pki",
+ "torngat-seam",
  "torngat-store",
  "torngat-uploads",
  "tower",
@@ -3475,6 +3476,7 @@ dependencies = [
  "torngat-peer",
  "torngat-pki",
  "torngat-proto",
+ "torngat-seam",
  "torngat-store",
  "torngat-uploads",
  "tower",
@@ -3642,6 +3644,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "torngat-seam"
+version = "2026.1.0"
+dependencies = [
+ "openraft",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "torngat-api",
+ "torngat-keys",
+ "torngat-members",
+ "torngat-pki",
+ "torngat-store",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "torngat-store"
 version = "2026.1.0"
 dependencies = [
@@ -3697,6 +3719,7 @@ dependencies = [
  "torngat-members",
  "torngat-peer",
  "torngat-pki",
+ "torngat-seam",
  "torngat-store",
  "torngat-uploads",
  "tracing",

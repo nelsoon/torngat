@@ -139,7 +139,7 @@ impl Kind {
         scope: &Scope,
         n: &Name,
     ) -> Result<Versioned, ApiError> {
-        st.store
+        st.seam
             .get(&self.key(scope, n)?)
             .await?
             .ok_or_else(|| ApiError::NotFound(self.full_name(scope, n)))
@@ -187,7 +187,7 @@ impl Kind {
         let full_name = self.full_name(&scope, &n);
         let mut obj = new_object((scope, n, uid), input, So::default())?;
         let rev = st
-            .store
+            .seam
             .put(key, serde_json::to_vec(&obj)?, Precondition::Absent)
             .await
             .map_err(|e| match e {
@@ -268,7 +268,7 @@ impl Kind {
                     value: serde_json::to_vec(&obj)?,
                 }],
             );
-            match st.store.transact(txn).await {
+            match st.seam.transact(txn).await {
                 Ok(rev) => {
                     obj.metadata.etag = Some(etag(st.cluster, rev));
                     return Ok(Json(obj));
@@ -304,7 +304,7 @@ impl Kind {
         F: Future<Output = Result<(), ApiError>>,
     {
         let put = async |key: Key, value: Vec<u8>, rev: u64| {
-            Ok(st.store.put(key, value, Precondition::Revision(rev)).await)
+            Ok(st.seam.put(key, value, Precondition::Revision(rev)).await)
         };
         self.update_writing(st, scope, n, upd, check, put).await
     }
@@ -404,7 +404,7 @@ impl Kind {
         if obj.metadata.delete_time.is_none() {
             obj.metadata.delete_time = Some(now());
             obj.metadata.etag = None;
-            st.store
+            st.seam
                 .put(
                     self.key(scope, n)?,
                     serde_json::to_vec(&obj)?,
@@ -423,7 +423,7 @@ impl Kind {
         n: &Name,
         revision: u64,
     ) -> Result<Json<serde_json::Value>, ApiError> {
-        st.store
+        st.seam
             .delete(self.key(scope, n)?, Precondition::Revision(revision))
             .await
             .map_err(|e| match e {
@@ -487,7 +487,7 @@ where
 {
     let mut after = None;
     loop {
-        let rows = st.store.list(prefix, after.as_ref(), SCAN_PAGE).await?;
+        let rows = st.seam.list(prefix, after.as_ref(), SCAN_PAGE).await?;
         let full = rows.len() == SCAN_PAGE;
         after = rows.last().map(|(k, _)| k.clone());
         for (k, v) in rows {
@@ -558,7 +558,7 @@ mod tests {
         for (round, change) in changes.into_iter().enumerate() {
             for pool in [true, false] {
                 let what = format!("{change:?} {}", if pool { "pool" } else { "host network" });
-                st.store
+                st.seam
                     .put(nkey.clone(), record(uid, "active"), Precondition::None)
                     .await
                     .unwrap();
@@ -570,7 +570,7 @@ mod tests {
                             _ => "decommissioned",
                         };
                         let rev = read.1;
-                        st.store
+                        st.seam
                             .put(
                                 nkey.clone(),
                                 record(uid, phase),
@@ -580,13 +580,13 @@ mod tests {
                             .unwrap();
                     }
                     Meanwhile::Remove | Meanwhile::Replace => {
-                        st.store
+                        st.seam
                             .delete(nkey.clone(), Precondition::None)
                             .await
                             .unwrap();
                         if matches!(change, Meanwhile::Replace) {
                             let other = record(Uuid::now_v7(), "active");
-                            st.store
+                            st.seam
                                 .put(nkey.clone(), other, Precondition::Absent)
                                 .await
                                 .unwrap();
@@ -631,7 +631,7 @@ mod tests {
                         .map(|o| o.0.status.node_uid);
                     (made, HOST_NETWORKS.key(&Scope::Platform, &id).unwrap())
                 };
-                let stored = st.store.get(&key).await.unwrap();
+                let stored = st.seam.get(&key).await.unwrap();
                 match (change, made) {
                     (Meanwhile::Report, Ok(on)) => {
                         assert_eq!(on, Some(uid), "{what}");

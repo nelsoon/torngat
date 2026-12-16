@@ -116,7 +116,9 @@ finishes. The node's copy of the old store is in the first of those directories;
 want the old store again. A copy may then be split across two directories (`store/` in one, `member/` in the other),
 or have no `section.json`.
 
-On a new machine the controller gets a new identity; in place it keeps its identity. Either way the administrator's
+On a new machine the controller gets a new identity; in place it keeps its identity. A new identity with its key in
+the TPM comes with a new attestation key, checked and recorded as `init` does it (its `Attestation key:` line, see
+[install](install.md)), so the restored controller can prove its boot. Either way the administrator's
 key given with `--admin-key` is the only one the restored cluster takes. The admin token of a backup made by an
 earlier version is not restored either: that version's `torngatd` refuses to start on the restored store. An
 `admin-token` file left by an earlier version is neither read nor removed (`torngatd member reset` removes it). In

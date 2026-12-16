@@ -137,7 +137,7 @@ pub fn cluster() -> torngat_store::ClusterUid {
 /// `dir/uploads` and consoles that are unreachable.
 pub fn state(store: &Store, dir: &Path) -> AppState {
     AppState {
-        store: store.clone(),
+        seam: torngat_seam::Seam::serving(store.clone(), None),
         admin_keys: crate::admin_keys::KeyCache::new().unwrap(),
         ca_hash: torngat_pki::CaHash([7; 32]),
         cluster: cluster(),
@@ -147,7 +147,6 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
             |_, _, _| async { Err(ConsoleError::Unreachable) },
             |_, _, _| async { Err(ConsoleError::Unreachable) },
         ),
-        controller_node: None,
         leader: torngat_members::leader::Leader::unnamed(store.clone()),
         current: torngat_members::leader::Current::new(store.clone()),
         runs: crate::Runs::Services,

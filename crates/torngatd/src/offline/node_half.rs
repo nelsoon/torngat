@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
-use super::wire::{Code, Command, Done, Found, FromHalf, Incoming, KeyMade, SetUp, Start, ToHalf};
+use super::wire::{
+    AkChallenge, AkProof, Code, Command, Done, Found, FromHalf, Incoming, KeyMade, SetUp, Start,
+    ToHalf,
+};
 use super::{Launch, Running, clean};
 use crate::node_key::{self, KeyConfig};
 use crate::reset::Reset;
@@ -40,6 +43,10 @@ enum Heard {
     /// `restore`: a line to show once `node.json` is written.
     Later(String),
     SetUp(Box<SetUp>),
+    /// `init`, and `restore` on an empty state directory: the challenge for the node's
+    /// attestation key.
+    #[cfg_attr(not(feature = "tpm"), allow(dead_code))]
+    Challenge(Box<AkChallenge>),
 }
 
 /// Whether `command` takes `frame` from its controller half: each command its own list.
@@ -53,7 +60,7 @@ fn takes(command: &Command, frame: &Incoming<FromHalf>) -> bool {
         Incoming::Message(FromHalf::Out { .. } | FromHalf::Say { .. } | FromHalf::Ask { .. }) => {
             restore || matches!(command, Command::RecoverStore { .. })
         }
-        Incoming::Message(FromHalf::MakeKey { .. }) => set_up,
+        Incoming::Message(FromHalf::MakeKey { .. } | FromHalf::Challenge(_)) => set_up,
         Incoming::Message(
             FromHalf::AskBackup | FromHalf::CheckKey { .. } | FromHalf::Later { .. },
         ) => restore,
@@ -100,6 +107,7 @@ fn hear(half: &mut Running, command: &Command, answer: Answer<'_>) -> Res<Heard>
             Incoming::Message(FromHalf::CheckKey { tpm_required }) => {
                 return Ok(Heard::CheckKey(tpm_required));
             }
+            Incoming::Message(FromHalf::Challenge(c)) => return Ok(Heard::Challenge(c)),
             Incoming::Message(FromHalf::Later { line }) => return Ok(Heard::Later(line)),
             Incoming::Message(FromHalf::SetUp(s)) => return Ok(Heard::SetUp(s)),
             Incoming::Code(c) => return Ok(Heard::Code(c)),
@@ -476,6 +484,84 @@ fn make_key(ident: &Path, cfg: &KeyConfig) -> Res<(KeyMade, String)> {
     Ok((KeyMade { ek_sha256, ..made }, spki))
 }
 
+/// After [`make_key`], for a TPM key (#441): its attestation key, made in its TPM as a join makes
+/// it and saved beside it, sent to the controller half ([`ToHalf::Ak`]), which checks and records
+/// it; with the TPM's endorsement certificate, the half's challenge answered as a join answers it.
+/// The TPM is closed before this returns, and nothing is started meanwhile. Nothing for a file
+/// key. What it did, for [`check_ak_proof`].
+fn make_ak(half: &mut Running, command: &Command, ident: &Path, cfg: &KeyConfig) -> Res<AkDone> {
+    #[cfg(feature = "tpm")]
+    if let KeyConfig::Tpm { tcti } = cfg {
+        let (ak, made) = node_key::NewAk::make(ident, tcti)?;
+        let challenged = made.ek_cert.is_some();
+        half.send(&ToHalf::Ak(Box::new(made)))?;
+        if !challenged {
+            return Ok(AkDone::NoCertificate);
+        }
+        let Heard::Challenge(c) = hear(half, command, &mut unasked)? else {
+            return Err(
+                "the controller half sent no challenge for the attestation key: refused".into(),
+            );
+        };
+        half.send(&ToHalf::AkAnswer(Box::new(ak.answer(&c)?)))?;
+        return Ok(AkDone::Challenged);
+    }
+    // Without TPM support, `make_key` refuses a TPM key.
+    #[cfg(not(feature = "tpm"))]
+    let _ = (half, command, ident, cfg);
+    Ok(AkDone::NoKey)
+}
+
+/// What [`make_ak`] did with the node's attestation key. Without TPM support only `NoKey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "tpm"), allow(dead_code))]
+enum AkDone {
+    /// None made: a file key, or a restore in place.
+    NoKey,
+    /// Sent without an endorsement certificate.
+    NoCertificate,
+    /// Sent with an endorsement certificate, and the half's challenge answered.
+    Challenged,
+}
+
+/// Checks the set-up's `ak_proof` against what this half did, like the other checks of what the
+/// controller half hands back: taken on the operator's word only if no endorsement certificate
+/// was sent, proven only if a challenge was answered, none only if no attestation key was made.
+/// A mismatch refuses, before anything is written.
+fn check_ak_proof(done: AkDone, proof: Option<AkProof>) -> Res<()> {
+    let fits = matches!(
+        (done, proof),
+        (AkDone::NoKey, None)
+            | (AkDone::NoCertificate, Some(AkProof::OperatorWord))
+            | (AkDone::Challenged, Some(AkProof::Vendor | AkProof::ThisTpm))
+    );
+    if fits {
+        return Ok(());
+    }
+    Err(
+        "the controller half's account of the attestation key is not what this node did: \
+         refused, nothing written"
+            .into(),
+    )
+}
+
+/// What `init` and `restore` show of the attestation key they recorded.
+fn ak_line(proof: Option<AkProof>) -> Option<&'static str> {
+    Some(match proof? {
+        AkProof::Vendor => {
+            "proven in this TPM, whose endorsement certificate a vendor root of the cluster signs"
+        }
+        AkProof::ThisTpm => {
+            "proven in the TPM of this machine's endorsement key, taken on your word (no vendor \
+             root of the cluster signs its certificate, or it is not valid now)"
+        }
+        AkProof::OperatorWord => {
+            "taken on your word (no endorsement certificate could be read from this TPM to prove \
+             it with)"
+        }
+    })
+}
+
 /// `torngatd init`'s arguments.
 pub(crate) struct InitArgs {
     pub name: String,
@@ -543,6 +629,7 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
     };
     let (key, spki) = make_key(&ident, &key_cfg)?;
     half.send(&ToHalf::Key(Box::new(key)))?;
+    let ak_done = make_ak(&mut half, &command, &ident, &key_cfg)?;
     let Heard::Code(code) = hear(&mut half, &command, &mut unasked)? else {
         return Err("the controller half made no recovery code: refused".into());
     };
@@ -551,6 +638,7 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
     };
     half.finish();
     let checked = super::check_set_up(&set_up, &name, Some(&spki), None)?;
+    check_ak_proof(ak_done, set_up.ak_proof)?;
     write_new_node(data, &checked, &set_up, name.clone(), key_cfg.clone())?;
     // Its roles, as its agent keeps them when told: it starts with them at once.
     torngat_agent::roles::write(data, &torngat_api::node::NodeRoles::new(roles))?;
@@ -562,6 +650,9 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
     println!("Cluster created; this node is {name}.");
     println!("  CA:          {ca}");
     println!("  Node key:    {key_cfg}");
+    if let Some(line) = ak_line(set_up.ak_proof) {
+        println!("  Attestation key: {line}");
+    }
     println!("  Peer address: {} (member 1 of the store)", a.peer_address);
     println!(
         "  Roles:       {}",
@@ -695,7 +786,8 @@ pub(crate) fn restore(
                 )?);
                 let (key, spki) = make_key(&ident, &cfg)?;
                 half.send(&ToHalf::Key(Box::new(key)))?;
-                made = Some((cfg, spki));
+                let ak_done = make_ak(&mut half, &command, &ident, &cfg)?;
+                made = Some((cfg, spki, ak_done));
             }
             Heard::SetUp(s) => break s,
             _ => {
@@ -712,6 +804,7 @@ pub(crate) fn restore(
     match (start_node, made) {
         (Some(node), None) => {
             super::check_set_up(&set_up, &node.name, None, own_ca.as_deref())?;
+            check_ak_proof(AkDone::NoKey, set_up.ak_proof)?;
             // Its agent dials its own control endpoint: no controller address.
             let cfg = NodeConfig {
                 role: Role::Controller,
@@ -722,10 +815,14 @@ pub(crate) fn restore(
             };
             crate::replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
         }
-        (None, Some((key_cfg, spki))) => {
+        (None, Some((key_cfg, spki, ak_done))) => {
             let name = name.unwrap_or_else(|| set_up.name.clone());
             let checked = super::check_set_up(&set_up, &name, Some(&spki), None)?;
+            check_ak_proof(ak_done, set_up.ak_proof)?;
             write_new_node(data, &checked, &set_up, name, key_cfg)?;
+            if let Some(line) = ak_line(set_up.ak_proof) {
+                println!("Attestation key: {line}");
+            }
         }
         _ => return Err("the controller half set up no node key: refused, nothing written".into()),
     }

@@ -106,6 +106,11 @@ pub(crate) trait Talk {
     fn backup(&mut self) -> Res<(torngat_keys::RecoveryCode, Vec<u8>)>;
     /// The node's key, made by the node half (`init`, a `restore` on an empty state directory).
     fn node_key(&mut self, tpm_required: bool) -> Res<wire::KeyMade>;
+    /// After a TPM key from [`Talk::node_key`]: its attestation key, which the node half sends
+    /// unasked.
+    fn attestation_key(&mut self) -> Res<wire::AkMade>;
+    /// Sends the challenge for that attestation key; the node half's answer.
+    fn challenge(&mut self, challenge: wire::AkChallenge) -> Res<wire::AkAnswer>;
     /// Has the node half check, before the confirmation, that it can make the key
     /// [`Talk::node_key`] will ask for (a `restore` on an empty state directory).
     fn check_key(&mut self, tpm_required: bool) -> Res<()>;
