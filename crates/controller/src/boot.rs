@@ -250,21 +250,7 @@ async fn check_now(ctl: &Controller, node: &Name) -> Result<(BootCheck, Option<u
             return Ok((not_passed(result, reason, now()), None));
         }
     };
-    if q.ak_public.len() > MAX_AK_PUBLIC_BYTES
-        || !torngat_pki::digest_eq(&torngat_attest::boot::ak_sha256(&q.ak_public), &ak_sha256)
-    {
-        return Ok((
-            not_passed(BootResult::Failed, BootReason::AttestationKey, now()),
-            Some(stream),
-        ));
-    }
-    let Ok(ak) = torngat_attest::wire::EccPublic::parse(&q.ak_public) else {
-        return Ok((
-            not_passed(BootResult::Failed, BootReason::AttestationKey, now()),
-            Some(stream),
-        ));
-    };
-    let checked = torngat_attest::boot::check(&ak, &nonce, &evidence(&q), &policy);
+    let checked = check_answer(&ak_sha256, &q.ak_public, &nonce, &evidence(&q), &policy);
     // A nonce taken late (or twice) is not fresh: the answer is not a proof of now.
     let checked = match checked {
         Ok(_) if !fresh => Err(Refusal {
@@ -274,6 +260,31 @@ async fn check_now(ctl: &Controller, node: &Name) -> Result<(BootCheck, Option<u
         c => c,
     };
     Ok((check_of(checked, now()), Some(stream)))
+}
+
+/// The checks of a node's answer to a request to prove its boot over `nonce` (those of
+/// [`prove_boot`], but for the nonce's freshness, which is the caller's): the answer must come
+/// with the attestation key (`ak_public`) whose SHA-256 the node's identity records
+/// (`ak_sha256`, compared in constant time, then parsed: `attestation_key` otherwise), and its
+/// quote and log (`ev`) must pass [`torngat_attest::boot::check`] against `policy`.
+pub fn check_answer(
+    ak_sha256: &str,
+    ak_public: &[u8],
+    nonce: &[u8],
+    ev: &Evidence<'_>,
+    policy: &BootPolicy,
+) -> Result<Quoted, Refusal> {
+    let attestation_key = || Refusal {
+        reason: BootReason::AttestationKey,
+        quoted: None,
+    };
+    if ak_public.len() > MAX_AK_PUBLIC_BYTES
+        || !torngat_pki::digest_eq(&torngat_attest::boot::ak_sha256(ak_public), ak_sha256)
+    {
+        return Err(attestation_key());
+    }
+    let ak = torngat_attest::wire::EccPublic::parse(ak_public).map_err(|_| attestation_key())?;
+    torngat_attest::boot::check(&ak, nonce, ev, policy)
 }
 
 #[cfg(test)]

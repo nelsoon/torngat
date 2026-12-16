@@ -42,7 +42,10 @@ impl Fx {
     async fn on((dir, store): (TempDir, Store), faults: Arc<Faults>) -> Self {
         let index = NodeIndex::start_faulty(store.clone(), faults);
         assert!(index.sync().await);
-        let cx = SyncCtx::new(index.clone(), store.clone());
+        let cx = SyncCtx::new(
+            index.clone(),
+            torngat_seam::Seam::serving(store.clone(), None),
+        );
         Self {
             _dir: dir,
             store,

@@ -32,6 +32,7 @@ torngat-api = { path = "../../api" }
 torngat-hostupdate = { path = "../hostupdate" }
 torngat-members = { path = "../members" }
 torngat-pki = { path = "../pki" }
+torngat-seam = { path = "../seam" }
 torngat-store = { path = "../store" }
 torngat-uploads = { path = "../uploads" }
 

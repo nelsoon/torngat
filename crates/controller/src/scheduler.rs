@@ -52,7 +52,7 @@ pub enum ScheduleError {
 
 /// Reads every object under a prefix, page by page.
 pub(crate) async fn list_all(
-    store: &torngat_store::Store,
+    store: &impl torngat_store::Kv,
     prefix: &torngat_store::Prefix,
 ) -> Result<Vec<(torngat_store::Key, torngat_store::Versioned)>, StoreError> {
     let mut out = Vec::new();
