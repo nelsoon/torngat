@@ -46,7 +46,11 @@
    clients check the cluster against it (`torngat trust`, see [Connect](cli.md#connect)). `--peer-address` is where other controllers
    will reach this one: one of this machine's own addresses, which the other controllers can reach. It is required
    and cannot be changed later (see [Nodes](nodes.md)). The `Boot proof:` line says whether nodes must prove what they booted when they join, and which
-   Secure Boot certificates of this machine's boot it accepts (see [Boot proof](nodes.md#boot-proof)).
+   Secure Boot certificates of this machine's boot it accepts (see [Boot proof](nodes.md#boot-proof)). With its key in
+   the TPM, this node also gets the attestation key it proves its own boot with, as a joining node does; the
+   `Attestation key:` line says how it was checked: proven in this TPM when an endorsement certificate can be read
+   from it (by a `--tpm-ca` vendor root, or taken on your word when no vendor root signs it or it is not valid now),
+   or taken on your word when no endorsement certificate could be read from this TPM.
 
    On the others, see [nodes](nodes.md). `torngatd` starts by itself at every boot from then on.
 

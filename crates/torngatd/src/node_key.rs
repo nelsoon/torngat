@@ -203,6 +203,70 @@ pub fn load(ident: &Path, cfg: &KeyConfig) -> Res<NodeKey> {
     }
 }
 
+/// The attestation key that `init` and `restore` make for the TPM node key saved in `ident`
+/// (#441), as a join makes one: in the same TPM, under the same storage root key, saved beside the
+/// node key (`identity/ak.tpmkey`, mode 0600, replaced whole) before anything of it is sent. The
+/// TPM stays open while this lives, closed when it is dropped.
+#[cfg(feature = "tpm")]
+pub struct NewAk {
+    /// With an endorsement certificate: the join's attestation, its endorsement key loaded
+    /// (flushed when it is dropped, before the key).
+    attestation: Option<torngat_agent::tpm::Attestation>,
+    /// The node key, holding the attestation key in its TPM context.
+    _key: torngat_agent::tpm::TpmKey,
+}
+
+#[cfg(feature = "tpm")]
+impl NewAk {
+    /// Makes and saves the attestation key; with it what the controller half checks.
+    pub fn make(ident: &Path, tcti: &str) -> Res<(Self, crate::offline::wire::AkMade)> {
+        // Read first, in its own TPM session: some TPM transports take one client at a time.
+        let has_cert = torngat_agent::tpm::ek_certificate(tcti).is_ok();
+        let path = ident.join("node.tpmkey");
+        let blob = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let key = torngat_agent::tpm::TpmKey::load(tcti, &blob)?;
+        let node_key_public = key.public_marshalled()?;
+        let (attestation, ak_public, ak_blob, ek_cert) = if has_cert {
+            let a = key.attest()?;
+            let (public, blob, cert) = (a.ak_public.clone(), a.ak_blob.clone(), a.ek_cert.clone());
+            (Some(a), public, blob, Some(cert))
+        } else {
+            let (public, blob) = key.make_ak()?;
+            (None, public, blob, None)
+        };
+        replace_private(&ident.join(AK_FILE), &ak_blob)?;
+        let made = crate::offline::wire::AkMade {
+            ak_public,
+            node_key_public,
+            ek_cert,
+        };
+        Ok((
+            Self {
+                attestation,
+                _key: key,
+            },
+            made,
+        ))
+    }
+
+    /// Answers the join's challenge: activates the credential and certifies the node key.
+    pub fn answer(
+        &self,
+        c: &crate::offline::wire::AkChallenge,
+    ) -> Res<crate::offline::wire::AkAnswer> {
+        let a = self
+            .attestation
+            .as_ref()
+            .ok_or("a challenge for an attestation key made without an endorsement certificate")?;
+        let ans = a.answer(&c.id_object, &c.encrypted_secret, &c.nonce)?;
+        Ok(crate::offline::wire::AkAnswer {
+            activated_secret: ans.activated_secret,
+            certify_attest: ans.certify_attest,
+            certify_signature: ans.certify_signature,
+        })
+    }
+}
+
 /// SHA-256 of the TPM's endorsement key, to pin on a join token.
 pub fn ek_pin(tcti: &str) -> Res<String> {
     #[cfg(feature = "tpm")]
