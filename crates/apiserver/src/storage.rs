@@ -386,19 +386,18 @@ async fn create_requested(
         created: None,
     };
     let (mut rec, rev) = claim(&st, &key, rec).await?;
-    let (volume, mine) = match find_by_uid(&st, &scope, &n, rec.uid).await? {
-        Some(v) => (v, false),
+    let volume = match find_by_uid(&st, &scope, &n, rec.uid).await? {
+        Some(v) => v,
         None if rec.created.is_some() => return Err(ApiError::NotFound(target)),
         None => match VOLUMES
             .create(&st, scope.clone(), n.clone(), rec.uid, input)
             .await
         {
-            Ok(Json(v)) => (v, true),
+            Ok(Json(v)) => v,
             // Perhaps by another attempt.
-            Err(ApiError::AlreadyExists(e)) => match find_by_uid(&st, &scope, &n, rec.uid).await? {
-                Some(v) => (v, false),
-                None => return Err(ApiError::AlreadyExists(e)),
-            },
+            Err(ApiError::AlreadyExists(e)) => find_by_uid(&st, &scope, &n, rec.uid)
+                .await?
+                .ok_or(ApiError::AlreadyExists(e))?,
             Err(e) => return Err(e),
         },
     };
@@ -423,23 +422,35 @@ async fn create_requested(
     if rec.created == volume.metadata.create_time {
         return Ok(volume);
     }
-    // Another attempt's volume was deleted while this one was about to create it: undo.
-    if mine {
-        undo(&st, &scope, &n, rec.uid).await?;
-    }
-    Err(ApiError::NotFound(target))
+    // The recorded volume was deleted and an attempt brought its uid back: undo. Any attempt does,
+    // not only the one that brought it back, so a retry removes what a failed undo left (#157,
+    // owner's decision Q355 b).
+    undo(&st, &scope, &n, rec.uid, rec.created)
+        .await?
+        .ok_or(ApiError::NotFound(target))
 }
 
-/// Deletes the volume of this uid, even if it changed meanwhile (such as being placed).
-async fn undo(st: &AppState, scope: &Scope, n: &Name, uid: Uuid) -> Result<(), ApiError> {
+/// Deletes the volume of this uid, even if it changed meanwhile (such as being placed), unless
+/// it is the one created at `created`: that one, the request's own, it returns. The recorded
+/// time is written once, and no other volume of the uid has it.
+async fn undo(
+    st: &AppState,
+    scope: &Scope,
+    n: &Name,
+    uid: Uuid,
+    created: Option<OffsetDateTime>,
+) -> Result<Option<Volume>, ApiError> {
     for _ in 0..8 {
         let Some(cur) = st.seam.get(&VOLUMES.key(scope, n)?).await? else {
-            return Ok(());
+            return Ok(None);
         };
         let rev = cur.revision;
         let mut v: Volume = decode(st, cur)?;
         if v.metadata.uid != uid {
-            return Ok(());
+            return Ok(None);
+        }
+        if v.metadata.create_time == created {
+            return Ok(Some(v));
         }
         let done = if v.status.pool.is_some() {
             v.status.phase = VolumePhase::Deleting;
@@ -448,7 +459,7 @@ async fn undo(st: &AppState, scope: &Scope, n: &Name, uid: Uuid) -> Result<(), A
             VOLUMES.delete(st, scope, n, rev).await
         };
         match done {
-            Ok(_) | Err(ApiError::NotFound(_)) => return Ok(()),
+            Ok(_) | Err(ApiError::NotFound(_)) => return Ok(None),
             Err(ApiError::Aborted(_)) => continue,
             Err(e) => return Err(e),
         }

@@ -3187,6 +3187,111 @@ async fn a_volume_create_undoes_itself_when_its_client_goes_away() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A volume that an attempt brought back and whose undo failed is removed by the next retry of
+/// its request id, though that retry did not create it (#157, owner's decision Q355 b).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_removes_a_volume_whose_undo_failed() {
+    let e = storage_env().await;
+    let rid = "0193a000-0000-7000-8000-000000000005";
+    let segs = ["orgs", "acme", "projects", "web", "volumes", "v1"];
+    let key = torngat_store::Key::new("storage", segs).unwrap();
+    let uri = format!("{VOLUMES}?volume_id=v1&request_id={rid}");
+    let b = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+    // The attempt waits once it has created its volume, before it records that it did.
+    let (reached, release) = e.store.pause_after_next_put(key.clone());
+    let attempt = tokio::spawn({
+        let (app, uri, b) = (e.app.clone(), uri.clone(), b.clone());
+        async move { call(&app, "POST", &uri, Some(b), true).await }
+    });
+    reached.await.unwrap();
+    // Meanwhile another attempt created the volume, the client deleted it, and that one recorded it.
+    let rec = ["volumerequests", "orgs", "acme", "projects", "web", rid];
+    edit(&e.store, &rec, "ops", |v| {
+        v["created"] = json!("2026-01-01T00:00:00Z");
+    })
+    .await;
+    // The attempt's undo fails: the volume does not decode when it reads it.
+    let (undo_reached, undo_release) = e.store.pause_next_get(key.clone());
+    release.send(()).unwrap();
+    undo_reached.await.unwrap();
+    let cur = e.store.get(&key).await.unwrap().unwrap();
+    let rev = e
+        .store
+        .put(
+            key.clone(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Revision(cur.revision),
+        )
+        .await
+        .unwrap();
+    undo_release.send(()).unwrap();
+    let (s, v) = attempt.await.unwrap();
+    assert!(s.is_server_error(), "{s} {v}");
+    e.store
+        .put(
+            key.clone(),
+            cur.value,
+            torngat_store::Precondition::Revision(rev),
+        )
+        .await
+        .unwrap();
+    let one = format!("{VOLUMES}/v1");
+    assert_eq!(
+        call(&e.app, "GET", &one, None, true).await.0,
+        StatusCode::OK
+    );
+
+    // A retry answers as before, and the volume is gone.
+    let (s, v) = call(&e.app, "POST", &uri, Some(b), true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (s, v) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// An attempt that finds the volume its request recorded when it comes to undo the one it saw
+/// keeps it and answers it: the client deleted the volume this attempt created, a retry created
+/// the request's volume again and recorded it, and only then this attempt went on (#157).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_keeps_the_volume_its_request_recorded() {
+    let e = storage_env().await;
+    let rid = "0193a000-0000-7000-8000-000000000006";
+    let segs = ["orgs", "acme", "projects", "web", "volumes", "v1"];
+    let key = torngat_store::Key::new("storage", segs).unwrap();
+    let uri = format!("{VOLUMES}?volume_id=v1&request_id={rid}");
+    let b = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+    // The attempt waits once it has created its volume, before it records that it did.
+    let (reached, release) = e.store.pause_after_next_put(key.clone());
+    let attempt = tokio::spawn({
+        let (app, uri, b) = (e.app.clone(), uri.clone(), b.clone());
+        async move { call(&app, "POST", &uri, Some(b), true).await }
+    });
+    reached.await.unwrap();
+    // The client sees the volume, deletes it, and a retry creates and records the request's volume.
+    let one = format!("{VOLUMES}/v1");
+    assert_eq!(
+        call(&e.app, "DELETE", &one, None, true).await.0,
+        StatusCode::OK
+    );
+    let (s, kept) = call(&e.app, "POST", &uri, Some(b), true).await;
+    assert_eq!(s, StatusCode::OK, "{kept}");
+    release.send(()).unwrap();
+
+    let (s, v) = attempt.await.unwrap();
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["metadata"]["create_time"],
+        kept["metadata"]["create_time"]
+    );
+    let (s, v) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["metadata"]["create_time"],
+        kept["metadata"]["create_time"]
+    );
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn updates_survive_status_changes() {
     let e = storage_env().await;
