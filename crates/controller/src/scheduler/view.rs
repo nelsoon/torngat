@@ -249,7 +249,8 @@ impl Pause {
         self.unsettled.get_or_insert(now);
     }
 
-    /// A pass's confirmation, barrier or read failed at `now`: paused, and the line to log if one is due.
+    /// A pass's confirmation, barrier or read failed at `now`: paused, and the line to log if one
+    /// is due.
     pub(crate) fn failed(&mut self, now: Instant) -> (SchedulerState, Option<Line>) {
         let since = *self.unsettled.get_or_insert(now);
         self.tries += 1;

@@ -337,7 +337,9 @@ async fn pass(
     // holds every placement that landed.
     ctl.placing.answered().await;
     // Nothing before it: no watch, no barrier, no read. On a controller that does not lead it
-    // answers at once, from memory.
+    // answers at once, from memory; a leader just deposed with placements in flight first waits
+    // at the gate for them to end (at most the store's write timeout plus its read timeout), with
+    // no store call of its own.
     let (lead, index) = match confirm(ctl).await {
         Ok(confirmed) => confirmed,
         Err(e @ (StoreError::NotLeader { .. } | StoreError::Closed)) => {
@@ -463,7 +465,8 @@ fn lost(ctl: &Controller, memory: &mut Memory) {
 }
 
 /// The pass's own confirmation of the lead: the lead it confirmed, and the confirmation's read
-/// index (every write answered before it, the pass's own placements included, is at or below it).
+/// index (every write answered before it, the earlier passes' placements included, is at or
+/// below it).
 async fn confirm(ctl: &Controller) -> Result<(LeadToken, u64), StoreError> {
     let index = ctl.store.confirm_leader_index().await?;
     Ok((ctl.store.lead_token()?, index))

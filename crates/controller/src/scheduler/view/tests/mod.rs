@@ -1274,6 +1274,42 @@ async fn a_pause_of_a_lost_lead_is_not_carried_into_the_next() {
     ctl.store.shutdown().await.unwrap();
 }
 
+/// Instance `name` of `mib` MiB, on `node` or pending.
+fn sized(name: &str, node: Option<&str>, mib: u64) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(&instance(name, node, &[])).unwrap();
+    v["spec"]["memory_mib"] = json!(mib);
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// #157 PR B1 (review): a pass waits at the gate before it confirms, so its read index covers a
+/// placement that landed while it waited. A placement call is held in flight (its permit taken);
+/// a pass starts and waits at the gate; meanwhile the feed is held and an instance that fills n1
+/// lands; the call ends. The pass's confirmation covers that write, so it waits for the feed and
+/// places nothing on the full node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_confirms_only_after_the_placements_before_it_ended() {
+    let (_dir, ctl) = controller().await;
+    put_node(&ctl, "n1", 1024, false).await;
+    put_instance(&ctl, "b", sized("b", None, 1024)).await;
+    assert_eq!(schedule_once(&ctl, None).await.unwrap(), 0, "n1 not heard");
+    ctl.live.touch(&caller("n1"));
+    let permit = ctl.placing.permit().await.unwrap();
+    let pass = tokio::spawn({
+        let ctl = ctl.clone();
+        async move { schedule_once(&ctl, None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!pass.is_finished(), "waits at the gate");
+    ctl.views.hold_feed(true);
+    put_instance(&ctl, "a", sized("a", Some("n1"), 1024)).await;
+    drop(permit);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    ctl.views.hold_feed(false);
+    assert_eq!(pass.await.unwrap().unwrap(), 0, "n1 is full");
+    assert_eq!(on(&ctl, "b").await, None);
+    ctl.store.shutdown().await.unwrap();
+}
+
 /// #157 PR B1 (spec 4.7): a controller that does not lead has no scheduler state, also one that
 /// led and lost its lead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
