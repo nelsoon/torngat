@@ -335,7 +335,9 @@ is called within that time and stands down by itself:
 - if its own copy has no working leader, or it leads and began to lead less than a minute before the recovery or
   after it, it answers that it left: it keeps that answer as the proof that its membership ended, writes itself away
   as a plain node and deletes its copy of the store and the keys it holds at its next start. One that has had no
-  working leader for less than a minute (an election) is asked again;
+  working leader for less than a minute (an election) is asked again. A former voter that starts alone, after
+  the recovery, answers that it waits for about a minute, then that it left, and has deleted its copy within about
+  two minutes of its power-on;
 - if it follows a working leader, it keeps going: the answer of that leader decides. The recovered controller calls
   that leader too, also one it does not know (made a controller on that side after the split), where the former
   controller's records place it (never a controller of its own cluster, and a former one only under the name and key
@@ -354,9 +356,17 @@ controller's control endpoint). It deletes its copy of the store and the keys it
 Either way, give it the role `controller` again if it should be one: it becomes a new member and takes the keys again,
 as the first time.
 
-Standby controllers need nothing: the cluster is the same, so a kept standby, once it reaches the recovered
-controller, drops its copy and joins again under a new member number by itself (`torngat member list` shows it); one
-not kept is told to leave, and drops its copy at its next start.
+A standby kept with `--keep-standby` does not drop its copy by itself: it keeps the old cluster's copy and refuses
+what the recovered cluster tells it. On it, stop `torngatd` and `torngat-controller` and run
+`torngatd member reset` (a standby is not asked to confirm), then start `torngatd` again: the node reports that it
+holds no membership, and the recovered controller makes it a member again under a new, higher member number
+(`torngat member list` shows it).
+
+A standby not kept loses its role, but it is not told to leave while the recovered controller runs: its removal
+shows `in progress` in `torngat member list`, then `failed` after ten minutes, and its node logs, once a minute,
+`cannot act on this node's membership` (the end of its membership is not allowed yet). It drops its copy of the
+store only after the recovered controller is restarted. To free the node sooner, run `torngatd member reset` on it
+in the same way (both units stopped, no confirmation asked); it is then a plain node.
 
 A former controller whose list of controllers names no other controller does not leave (it answers that it waits,
 and is asked again): reset it by hand. A former controller the recovered controller cannot reach (another network, a
