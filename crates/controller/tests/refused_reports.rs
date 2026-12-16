@@ -313,6 +313,37 @@ async fn a_report_that_gives_back_is_sent_while_held_back() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Reports held back for a minute: the report of an instance being deleted that did not stop is
+/// not the one that confirms the delete, which the controller charges (`confirms_delete`): it
+/// waits for the hint with the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_of_a_deleting_instance_that_does_not_confirm_is_held_back() {
+    let e = env_with(Vec::new(), false, false).await;
+    let (fake, cfg) = refusing(&e).await;
+    fake.refuse(1, exhausted(60_000));
+    let runtime = FakeRuntime::default();
+    let (key, uid) = placed(&e, "nostop-1").await;
+    let s = session(cfg, &runtime);
+    until("a report refused", Duration::from_secs(20), || async {
+        !fake.reports().is_empty()
+    })
+    .await;
+    assert_eq!(runtime.stops(uid), 0);
+    mark_deleting(&e.store, &key).await;
+    // A pass tried the stop, which fails: it has a `failed` report at the delete's generation to
+    // send, and holds it back.
+    until("the stop tried", Duration::from_secs(10), || async {
+        runtime.stops(uid) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(fake.reports().len(), 1, "nothing sent before the hint");
+    assert_eq!(status(&e, &key).await.0, "scheduled");
+    assert!(!s.is_finished());
+    s.abort();
+    e.store.shutdown().await.unwrap();
+}
+
 /// Reports held back for a minute: an instance placed meanwhile is started at once, its report
 /// held back with the others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
