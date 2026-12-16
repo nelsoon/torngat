@@ -1098,6 +1098,49 @@ async fn replay_answers_an_operation_written_between_its_reads() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A create whose client goes away once its request id is claimed (its request future dropped, as
+/// hyper does when the connection closes) still writes its instance and operation: a retry with
+/// the same request id gets that operation, not `503` for ever (#157, owner's decision Q352 a).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_finishes_when_its_client_goes_away_after_the_claim() {
+    use torngat_store::Key;
+    let e = env().await;
+    let rid = "6f1c2f3e-0a4b-4c5d-8e9f-0123456789ae";
+    let claim = Key::new("ops", ["requests", "orgs", "acme", "projects", "web", rid]).unwrap();
+    let (reached, release) = e.store.pause_after_next_put(claim.clone());
+    let app = e.app.clone();
+    let uri = format!("{BASE}?instance_id=vm-gone&request_id={rid}");
+    let first = {
+        let uri = uri.clone();
+        tokio::spawn(
+            async move { call(&app, "POST", &uri, Some(json!({"spec": spec()})), true).await },
+        )
+    };
+    reached.await.unwrap();
+    // The client goes away: its request's future is dropped while the claim waits for its answer.
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap_or(());
+    let rec: Value =
+        serde_json::from_slice(&e.store.get(&claim).await.unwrap().unwrap().value).unwrap();
+
+    // The create goes on without its client; until it is done, a retry may answer `503`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (s, v) = loop {
+        let (s, v) = call(&e.app, "POST", &uri, Some(json!({"spec": spec()})), true).await;
+        if s != StatusCode::SERVICE_UNAVAILABLE || tokio::time::Instant::now() > deadline {
+            break (s, v);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], rec["operation"], "{v}");
+    let (s, inst) = call(&e.app, "GET", &format!("{BASE}/vm-gone"), None, true).await;
+    assert_eq!(s, StatusCode::OK, "{inst}");
+    assert_eq!(inst["status"]["pending_operation"], rec["operation"]);
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejects_invalid_input() {
     let e = env().await;
@@ -3100,6 +3143,46 @@ async fn request_id_waits_for_a_name_in_use() {
         StatusCode::OK
     );
     assert_eq!(post(&with_id).await.0, StatusCode::NOT_FOUND);
+    e.store.shutdown().await.unwrap();
+}
+
+/// An attempt that creates its volume after another attempt of its request id created it and the
+/// client deleted it undoes its create, also when its client goes away meanwhile (its request
+/// future dropped, as hyper does when the connection closes): the deleted volume does not come
+/// back (#157, owner's decision Q352 a).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_create_undoes_itself_when_its_client_goes_away() {
+    let e = storage_env().await;
+    let rid = "0193a000-0000-7000-8000-000000000004";
+    let segs = ["orgs", "acme", "projects", "web", "volumes", "v1"];
+    let key = torngat_store::Key::new("storage", segs).unwrap();
+    // The attempt waits once it has created its volume, before it records that it did.
+    let (reached, release) = e.store.pause_after_next_put(key.clone());
+    let (app, uri) = (
+        e.app.clone(),
+        format!("{VOLUMES}?volume_id=v1&request_id={rid}"),
+    );
+    let b = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+    let attempt = tokio::spawn(async move { call(&app, "POST", &uri, Some(b), true).await });
+    reached.await.unwrap();
+    // Meanwhile another attempt created the volume, the client deleted it, and that one recorded it.
+    let rec = ["volumerequests", "orgs", "acme", "projects", "web", rid];
+    edit(&e.store, &rec, "ops", |v| {
+        v["created"] = json!("2026-01-01T00:00:00Z");
+    })
+    .await;
+    // The client goes away.
+    attempt.abort();
+    assert!(attempt.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap_or(());
+
+    // The attempt goes on without its client and deletes the volume it made.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while e.store.get(&key).await.unwrap().is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (s, v) = call(&e.app, "GET", &format!("{VOLUMES}/v1"), None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
     e.store.shutdown().await.unwrap();
 }
 
