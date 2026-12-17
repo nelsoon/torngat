@@ -15,9 +15,11 @@
 //! `Volume.DestroyKey`, `Node.RenewalToken`, `Node.Remove` (owner's decisions Q320 a, Q322 a,
 //! Q323 a, Q331 a, Q332 a on #144); and, through the implementation a handle is given
 //! ([`Operations`], [`Seam::with_operations`]), the two that sign, `Node.RenewCertificate` and
-//! `Member.FirstCertificates` (S2-3a-1, owner's decisions Q363 a, Q365 c, Q366 a). `Members.*`,
+//! `Member.FirstCertificates` (S2-3a-1, owner's decisions Q363 a, Q365 c, Q366 a), and the
+//! join's five, `Join.FileKey`, `Join.Begin`, `Join.Finish`, `Join.Resume` and
+//! `Join.RenewWithToken` (S2-3a-2, owner's decisions Q371 a, Q372 a). `Members.*`,
 //! `AdminKeys.Replace` and `Level.Hold` (S2-3c) still take the store itself, through
-//! [`Seam::unbuilt_operation`] alone; the join (S2-3a-2) and `Volume.Key` (S2-3b) take no handle.
+//! [`Seam::unbuilt_operation`] alone; `Volume.Key` (S2-3b) takes no handle.
 //!
 //! In one process until S2-5 puts the seam on a Unix socket: the checks here are the ones the
 //! controller program's server will run for each call that comes in.
@@ -40,7 +42,8 @@ use uuid::Uuid;
 
 pub use on_node::{compute_removal, on_node};
 pub use operations::{
-    Certificate, FirstCertificates, OpError, OpFuture, Operations, VolumeKeyRecord,
+    BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, OpFuture,
+    Operations, Secret, TpmAnswer, TpmJoin, VolumeKeyRecord,
 };
 
 /// Who calls the controller program through a seam.
@@ -182,9 +185,8 @@ pub const SERVING_LOCAL_GETS: &[&str] = &["platform/settings/adminkeys"];
 
 /// A named operation of the controller program not built yet: the serving code still hands the
 /// store to it, through [`Seam::unbuilt_operation`] only, until the pull request that builds it
-/// (`crates/torngatd/tests/store_sides.rs` lists each use with that pull request). The join
-/// (S2-3a-2) is the controller program's side and takes no handle; `Volume.Key` (S2-3b) is reached
-/// through the `Controller` until S2-6: neither is here.
+/// (`crates/torngatd/tests/store_sides.rs` lists each use with that pull request). `Volume.Key`
+/// (S2-3b) is reached through the `Controller` until S2-6: it is not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unbuilt {
     /// `Members.*` (S2-3c).
@@ -231,8 +233,8 @@ pub struct Seam {
     /// The node of the controller this handle serves, which [`Seam::remove_node`] and
     /// [`Seam::renewal_token`] refuse; the one source of it for the API ([`Seam::node`]).
     node: Option<Name>,
-    /// The controller program's operations that sign ([`Operations`]), on a controller that
-    /// holds the CA.
+    /// The controller program's operations that sign, the join's among them ([`Operations`]),
+    /// on a controller that holds the CA.
     operations: Option<Arc<dyn Operations>>,
 }
 
@@ -257,7 +259,7 @@ impl Seam {
     }
 
     /// This handle, with the controller program's operations that sign (`torngat_controller`'s,
-    /// on a controller that holds the CA). Without them, both are refused
+    /// on a controller that holds the CA). Without them, each is refused
     /// ([`OpError::Unimplemented`]).
     pub fn with_operations(mut self, operations: Arc<dyn Operations>) -> Self {
         self.operations = Some(operations);
@@ -470,6 +472,49 @@ impl Seam {
     ) -> Result<FirstCertificates, OpError> {
         self.signing(operations::NO_MEMBER_CERTIFICATES)?
             .first_certificates(node, cert_der, peer_csr_der, controller_csr_der)
+            .await
+    }
+
+    /// `Join.FileKey` ([`Operations::join_file_key`]).
+    pub async fn join_file_key(&self, join: FileKeyJoin) -> Result<Certificate, OpError> {
+        self.signing(operations::NO_JOIN)?
+            .join_file_key(join)
+            .await
+    }
+
+    /// `Join.Begin` ([`Operations::join_begin`]).
+    pub async fn join_begin(&self, join: TpmJoin) -> Result<Challenge, OpError> {
+        self.signing(operations::NO_JOIN)?.join_begin(join).await
+    }
+
+    /// `Join.Finish` ([`Operations::join_finish`]).
+    pub async fn join_finish(&self, answer: TpmAnswer) -> Result<Certificate, OpError> {
+        self.signing(operations::NO_JOIN)?
+            .join_finish(answer)
+            .await
+    }
+
+    /// `Join.Resume` ([`Operations::join_resume`]).
+    pub async fn join_resume(
+        &self,
+        node: Name,
+        csr_der: Vec<u8>,
+        peer: Option<std::net::SocketAddr>,
+    ) -> Result<Certificate, OpError> {
+        self.signing(operations::NO_JOIN)?
+            .join_resume(node, csr_der, peer)
+            .await
+    }
+
+    /// `Join.RenewWithToken` ([`Operations::join_renew_with_token`]).
+    pub async fn join_renew_with_token(
+        &self,
+        token: Secret,
+        csr_der: Vec<u8>,
+        peer: Option<std::net::SocketAddr>,
+    ) -> Result<Certificate, OpError> {
+        self.signing(operations::NO_JOIN)?
+            .join_renew_with_token(token, csr_der, peer)
             .await
     }
 }

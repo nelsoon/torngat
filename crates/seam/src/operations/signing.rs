@@ -1,16 +1,19 @@
 //! The controller program's operations that use the cluster CA (#144 S2-3a-1, owner's decisions
-//! Q363 a, Q365 c, Q366 a): `Node.RenewCertificate` and `Member.FirstCertificates`. The seam
-//! defines them; `torngat_controller` implements them with the store and the CA, and a [`Seam`]
-//! given that implementation ([`Seam::with_operations`]) calls it. S2-5's socket client is a
-//! second implementation of the same trait.
+//! Q363 a, Q365 c, Q366 a): `Node.RenewCertificate` and `Member.FirstCertificates`; and the
+//! join's five (S2-3a-2, owner's decisions Q371 a, Q372 a), `Join.FileKey`, `Join.Begin`,
+//! `Join.Finish`, `Join.Resume` and `Join.RenewWithToken`. The seam defines them;
+//! `torngat_controller` implements them with the store and the CA, and a [`Seam`] given that
+//! implementation ([`Seam::with_operations`]) calls it. S2-5's socket client is a second
+//! implementation of the same trait.
 //!
-//! An answer is a certificate chain and its expiry, never a private key: the operations sign from
-//! a CSR, and no type here can hold a key.
+//! An answer is a certificate chain and its expiry, or a TPM join's challenge, never a private
+//! key: the operations sign from a CSR, and no type here can hold a key.
 //!
 //! [`Seam`]: crate::Seam
 //! [`Seam::with_operations`]: crate::Seam::with_operations
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 
 use time::OffsetDateTime;
@@ -19,6 +22,7 @@ use torngat_store::NodeId;
 use uuid::Uuid;
 
 use super::OpError;
+use super::join::{Challenge, FileKeyJoin, Secret, TpmAnswer, TpmJoin};
 
 /// What an operation of [`Operations`] answers, later.
 pub type OpFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, OpError>> + Send + 'a>>;
@@ -61,6 +65,39 @@ pub trait Operations: Send + Sync {
         peer_csr_der: Vec<u8>,
         controller_csr_der: Vec<u8>,
     ) -> OpFuture<'_, FirstCertificates>;
+
+    /// `Join.FileKey` (`Join`): enrolls `join.node` with a key in a file, spending its join
+    /// token: the token, the name, the CSR and both policies checked, then one write.
+    fn join_file_key(&self, join: FileKeyJoin) -> OpFuture<'_, Certificate>;
+
+    /// `Join.Begin` (`BeginTpmJoin`): checks the token, the root disk's value and the TPM's
+    /// endorsement, and opens a challenge, kept on the controller program's side for
+    /// `Join.Finish`.
+    fn join_begin(&self, join: TpmJoin) -> OpFuture<'_, Challenge>;
+
+    /// `Join.Finish` (`FinishTpmJoin`): the TPM's answer to an open challenge (taken out whatever
+    /// the outcome) and its boot proof, then the enrollment as `Join.FileKey`'s.
+    fn join_finish(&self, answer: TpmAnswer) -> OpFuture<'_, Certificate>;
+
+    /// `Join.Resume` (`ResumeJoin`): a certificate again for node `node`'s enrolled key, from
+    /// `csr_der`, within an hour of its enrollment (an answer that was lost). `peer`: the caller's
+    /// address as the serving program says it, for the log only.
+    fn join_resume(
+        &self,
+        node: Name,
+        csr_der: Vec<u8>,
+        peer: Option<SocketAddr>,
+    ) -> OpFuture<'_, Certificate>;
+
+    /// `Join.RenewWithToken` (`RenewWithToken`): a certificate for the enrolled key of the node
+    /// a renewal token names, `token` its text as the node sent it, spent once. `peer`: as
+    /// `join_resume`'s.
+    fn join_renew_with_token(
+        &self,
+        token: Secret,
+        csr_der: Vec<u8>,
+        peer: Option<SocketAddr>,
+    ) -> OpFuture<'_, Certificate>;
 }
 
 /// Without the operations: `RenewCertificate`'s refusal.

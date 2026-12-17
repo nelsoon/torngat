@@ -2823,9 +2823,11 @@ async fn start_services(
     };
     let control_l =
         torngat_controller::tls::listen(at.control, torngat_controller::CONTROL_BACKLOG)?;
-    let join_l = torngat_controller::tls::listen(at.join, torngat_controller::join::JOIN_BACKLOG)?;
-    // What can still fail, before anything is spawned: a start that fails leaves nothing behind.
-    let joins = torngat_controller::JoinService::new(store.clone(), ca.clone())?;
+    let join_l =
+        torngat_controller::tls::listen(at.join, torngat_controller::join_service::JOIN_BACKLOG)?;
+    // The join endpoint asks the join's operations on the controller's handle, which `with_ca`
+    // gave them: one table of open TPM challenges for this controller.
+    let joins = torngat_controller::JoinService::new(ctl.seam.clone());
     let (stop_servers, stop) = torngat_controller::Stop::new();
     let controller = tokio::spawn(torngat_controller::serve(
         ctl.clone(),
@@ -3631,7 +3633,11 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let join_port = listener.local_addr().unwrap().port();
             tokio::spawn(torngat_controller::serve_join(
-                JoinService::new(store.clone(), ca.clone()).unwrap(),
+                JoinService::new(
+                    torngat_seam::Seam::serving(store.clone(), None).with_operations(Arc::new(
+                        torngat_controller::signing::Signing::new(store.clone(), ca.clone()),
+                    )),
+                ),
                 listener,
                 cert,
                 None,

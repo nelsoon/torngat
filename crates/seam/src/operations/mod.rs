@@ -8,8 +8,10 @@
 //!   `compute`, in one write.
 //!
 //!
-//! The operations that sign (S2-3a-1, [`Operations`]) are implemented in `torngat_controller`,
-//! which holds the CA: `Node.RenewCertificate` and `Member.FirstCertificates`.
+//! The operations that sign ([`Operations`]) are implemented in `torngat_controller`, which holds
+//! the CA: `Node.RenewCertificate` and `Member.FirstCertificates` (S2-3a-1), and the join's five,
+//! `Join.FileKey`, `Join.Begin`, `Join.Finish`, `Join.Resume` and `Join.RenewWithToken` (S2-3a-2,
+//! their arguments in [`join`]).
 //!
 //! Not covered (S2-N7, owner's decision Q330 a): the checks read records the serving program can
 //! write itself. A taken-over serving program can mark a volume as being deleted and then have
@@ -17,6 +19,7 @@
 //! removed; S2-4 narrows it. Pinned by `a_serving_program_that_marks_a_volume_deleting_has_its_key_destroyed`
 //! and `a_serving_program_that_empties_a_node_has_it_removed`.
 
+mod join;
 mod remove;
 mod renewal;
 mod signing;
@@ -24,6 +27,8 @@ mod volume;
 
 use torngat_store::StoreError;
 
+pub(crate) use join::NO_JOIN;
+pub use join::{BootQuote, Challenge, FileKeyJoin, Secret, TpmAnswer, TpmJoin};
 #[cfg(test)]
 pub(crate) use remove::remove_between;
 pub use remove::remove_node;
@@ -63,6 +68,18 @@ pub enum OpError {
     /// This controller program does not have the operation (no CA).
     #[error("{0}")]
     Unimplemented(String),
+    /// What it would make exists already (a join's node name, enrolled or being enrolled):
+    /// definite, nothing was written.
+    #[error("{0}")]
+    Exists(String),
+    /// What it was asked about is not there (a recent enrollment of the key a join resumes
+    /// with): definite, nothing was written.
+    #[error("{0}")]
+    NotFound(String),
+    /// Too many of its kind are in progress (a TPM join's open challenges): nothing was done;
+    /// ask again later.
+    #[error("{0}")]
+    Exhausted(String),
     /// A member record or mark that cannot be read ([`crate::on_node`]).
     #[error(transparent)]
     Member(#[from] torngat_members::MemberError),

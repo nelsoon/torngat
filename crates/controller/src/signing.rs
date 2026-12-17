@@ -1,14 +1,18 @@
 //! The controller program's operations that use the cluster CA (#144 S2-3a-1, owner's decisions
-//! Q363 a, Q365 c, Q366 a): `Node.RenewCertificate` and `Member.FirstCertificates`, the
-//! implementation of `torngat_seam::Operations` that [`crate::Controller::with_ca`] gives its
-//! handle. The control service asks them on that handle and never names the CA. Each checks its
-//! evidence on its own reads, with its own clock, and answers a chain and an expiry, never a key.
+//! Q363 a, Q365 c, Q366 a): `Node.RenewCertificate` and `Member.FirstCertificates`, and the
+//! join's five (S2-3a-2, owner's decisions Q371 a, Q372 a: [`crate::join`]), the implementation
+//! of `torngat_seam::Operations` that [`crate::Controller::with_ca`] gives its handle. The
+//! control service and the join endpoint ask them on that handle and never name the CA. Each
+//! checks its evidence on its own reads, with its own clock, and answers a chain and an expiry
+//! (or a TPM join's challenge), never a key.
 //!
 //! What the serving program gives and the controller program cannot check (it does not see the
 //! TLS session): the caller's name, the id of the enrollment that authenticated it and, for the
-//! first certificates, the certificate it authenticated with. A taken-over serving program can
-//! have a certificate signed for a node's recorded key from a CSR it has seen (useless without
-//! that key), and its own peer key pinned for a member not pinned yet (S2-N7).
+//! first certificates, the certificate it authenticated with; for a join, the caller's address
+//! (for the log only). A taken-over serving program can have a certificate signed for a node's
+//! recorded key from a CSR it has seen (useless without that key), its own peer key pinned for a
+//! member not pinned yet, and a join token or a renewal token it sees used for a key of its own
+//! (S2-N7).
 
 use std::sync::Arc;
 
@@ -16,16 +20,22 @@ use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::node::{Node, NodePhase};
 use torngat_pki::{Ca, Issued, PkiError};
-use torngat_seam::{Certificate, FirstCertificates, OpError, OpFuture, Operations};
+use torngat_seam::{
+    Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, OpFuture, Operations, Secret,
+    TpmAnswer, TpmJoin,
+};
 use torngat_store::Store;
 use uuid::Uuid;
 
 use crate::identity::{self, ResignError};
+use crate::join::Joins;
 
-/// The operations that sign, with the store and the CA.
+/// The operations that sign, with the store and the CA; the join's with their table of open TPM
+/// challenges.
 pub struct Signing {
     store: Store,
     ca: Arc<Ca>,
+    joins: Joins,
 }
 
 impl std::fmt::Debug for Signing {
@@ -36,7 +46,8 @@ impl std::fmt::Debug for Signing {
 
 impl Signing {
     pub fn new(store: Store, ca: Arc<Ca>) -> Self {
-        Self { store, ca }
+        let joins = Joins::new(store.clone(), ca.clone());
+        Self { store, ca, joins }
     }
 }
 
@@ -78,6 +89,56 @@ impl Operations for Signing {
                 peer: certificate(issued.peer),
                 controller: issued.controller.map(certificate),
             })
+        })
+    }
+
+    fn join_file_key(&self, join: FileKeyJoin) -> OpFuture<'_, Certificate> {
+        Box::pin(async move {
+            let issued = self.joins.file_key(join).await.map_err(refusal)?;
+            Ok(certificate(issued))
+        })
+    }
+
+    fn join_begin(&self, join: TpmJoin) -> OpFuture<'_, Challenge> {
+        Box::pin(async move { self.joins.begin(join).await.map_err(refusal) })
+    }
+
+    fn join_finish(&self, answer: TpmAnswer) -> OpFuture<'_, Certificate> {
+        Box::pin(async move {
+            let issued = self.joins.finish(answer).await.map_err(refusal)?;
+            Ok(certificate(issued))
+        })
+    }
+
+    fn join_resume(
+        &self,
+        node: Name,
+        csr_der: Vec<u8>,
+        peer: Option<std::net::SocketAddr>,
+    ) -> OpFuture<'_, Certificate> {
+        Box::pin(async move {
+            let issued = self
+                .joins
+                .resume(&node, &csr_der, peer)
+                .await
+                .map_err(refusal)?;
+            Ok(certificate(issued))
+        })
+    }
+
+    fn join_renew_with_token(
+        &self,
+        token: Secret,
+        csr_der: Vec<u8>,
+        peer: Option<std::net::SocketAddr>,
+    ) -> OpFuture<'_, Certificate> {
+        Box::pin(async move {
+            let issued = self
+                .joins
+                .renew_with_token(&token, &csr_der, peer)
+                .await
+                .map_err(refusal)?;
+            Ok(certificate(issued))
         })
     }
 }
@@ -146,19 +207,26 @@ fn resign_err(e: ResignError) -> OpError {
     }
 }
 
-/// `member_certs::issue`'s refusal, by its code and with its message: the control service's answer
-/// from it is the one it gave before. An internal error was logged with its detail where it
-/// happened; its message is `internal error`. No other code comes
-/// (`tests::issue_answers_only_the_codes_refusal_maps` pins the four from `issue`'s source); one
+/// The refusal of `member_certs::issue` or of a join's operation ([`crate::join`]), by its code
+/// and with its message: the answer the serving program makes of it ([`crate::service::op_status`])
+/// is the one the control service and the join endpoint gave before. An internal error was logged
+/// with its detail where it happened; its message is `internal error`. No other code comes
+/// (`tests::issue_answers_only_the_codes_refusal_maps` and
+/// `tests::the_join_answers_only_the_codes_its_refusal_maps` pin them from the sources); one
 /// would be answered as internal.
 fn refusal(s: tonic::Status) -> OpError {
     let m = s.message().to_owned();
     match s.code() {
+        tonic::Code::FailedPrecondition => OpError::Refused(m),
         tonic::Code::PermissionDenied => OpError::Denied(m),
         tonic::Code::InvalidArgument => OpError::Invalid(m),
+        tonic::Code::Aborted => OpError::Conflict(m),
         tonic::Code::Unavailable => OpError::Unavailable(m),
+        tonic::Code::AlreadyExists => OpError::Exists(m),
+        tonic::Code::NotFound => OpError::NotFound(m),
+        tonic::Code::ResourceExhausted => OpError::Exhausted(m),
         tonic::Code::Internal => OpError::Internal(m),
-        code => OpError::Internal(format!("member certificates: unexpected {code:?}: {m}")),
+        code => OpError::Internal(format!("unexpected {code:?}: {m}")),
     }
 }
 

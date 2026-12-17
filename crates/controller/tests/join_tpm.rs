@@ -869,12 +869,16 @@ async fn a_challenge_outlives_the_join_service_that_began_it() {
         ));
     }
     let ca = e.ca.cert_pem().to_owned();
-    let client =
-        |addr: &str| common::join_client(addr, ca.as_bytes(), std::net::Ipv4Addr::LOCALHOST);
+    async fn client(
+        addr: &str,
+        ca: &str,
+    ) -> torngat_proto::v1::join_client::JoinClient<tonic::transport::Channel> {
+        common::join_client(addr, ca.as_bytes(), std::net::Ipv4Addr::LOCALHOST).await
+    }
     let text = e.token(None, HOUR, None).await;
     let (token, _) = torngat_pki::JoinToken::parse(&text).unwrap();
     let att = tpm_key.attest().unwrap();
-    let challenge = client(&addrs[0])
+    let challenge = client(&addrs[0], &ca)
         .await
         .begin_tpm_join(TpmJoinRequest {
             api_version: torngat_proto::API_VERSION.into(),
@@ -905,7 +909,7 @@ async fn a_challenge_outlives_the_join_service_that_began_it() {
         certify_signature: ans.certify_signature.clone(),
         boot: None,
     };
-    let mut second = client(&addrs[1]).await;
+    let mut second = client(&addrs[1], &ca).await;
     // A challenge neither gave.
     let err = second.finish_tpm_join(answer("unknown")).await.unwrap_err();
     assert_eq!(
@@ -924,7 +928,7 @@ async fn a_challenge_outlives_the_join_service_that_began_it() {
     assert_eq!(e.identity("n1").await.key_storage, KeyStorage::Tpm);
     // Answered once: the challenge is gone, through either service.
     for addr in &addrs {
-        let err = client(addr)
+        let err = client(addr, &ca)
             .await
             .finish_tpm_join(answer(&challenge.challenge_id))
             .await

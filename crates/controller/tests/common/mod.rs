@@ -122,7 +122,11 @@ async fn env_full(
         torngat_controller::Stop::never(),
     ));
     tokio::spawn(torngat_controller::serve_join(
-        JoinService::new(store.clone(), ca.clone()).unwrap(),
+        JoinService::new(
+            torngat_seam::Seam::serving(store.clone(), None).with_operations(Arc::new(
+                torngat_controller::signing::Signing::new(store.clone(), ca.clone()),
+            )),
+        ),
         jl,
         tls.cert,
         None,

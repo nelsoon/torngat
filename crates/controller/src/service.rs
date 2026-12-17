@@ -445,7 +445,8 @@ pub(crate) fn store_err(e: StoreError) -> Status {
 /// The answer to a node for a named operation of the controller program that refused or failed
 /// (`torngat_seam::OpError`): its refusal as `FAILED_PRECONDITION`, a conflict as `ABORTED` (try
 /// again), the store's errors as [`store_err`]; the refusals of the operations that sign with the
-/// codes and messages the control service gave before them (#144 S2-3a-1).
+/// codes and messages the control service (#144 S2-3a-1) and the join endpoint (S2-3a-2) gave
+/// before them.
 pub(crate) fn op_status(e: OpError) -> Status {
     match e {
         e @ (OpError::Refused(_) | OpError::Holds(_)) => Status::failed_precondition(e.to_string()),
@@ -454,12 +455,15 @@ pub(crate) fn op_status(e: OpError) -> Status {
         OpError::Invalid(m) => Status::invalid_argument(m),
         OpError::Unavailable(m) => Status::unavailable(m),
         OpError::Unimplemented(m) => Status::unimplemented(m),
+        OpError::Exists(m) => Status::already_exists(m),
+        OpError::NotFound(m) => Status::not_found(m),
+        OpError::Exhausted(m) => Status::resource_exhausted(m),
         OpError::Store(e) => store_err(e),
         e @ (OpError::Member(_) | OpError::Internal(_)) => internal(e),
     }
 }
 
-fn check_version(v: &str) -> Result<(), Status> {
+pub(crate) fn check_version(v: &str) -> Result<(), Status> {
     if v == API_VERSION {
         Ok(())
     } else {
