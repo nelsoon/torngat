@@ -2752,7 +2752,8 @@ async fn start_services(
         .with_uploads(uploads.clone())
         .with_ca(ca.clone())
         .with_cluster(*uid)
-        .with_leader(leader.clone());
+        .with_leader(leader.clone())
+        .with_placement_hold(torngat_controller::PLACEMENT_HOLD);
     let backups = Arc::new(backup::Backups {
         store: store.clone(),
         platform_key,
@@ -2779,6 +2780,7 @@ async fn start_services(
         consoles: consoles(ctl.links.clone()),
         leader: leader.clone(),
         current: ctl.current.clone(),
+        scheduler: ctl.scheduler_status(),
         uploads: Some(uploads),
         seam: torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone())),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
@@ -4842,6 +4844,28 @@ mod tests {
             (3, 1),
             "defined, called twice"
         );
+    }
+
+    /// #157 PR B2 (owner's decision Q359 a): the hold after a new lead is off in
+    /// `Controller::new` and set here, on the controller whose services run, and that
+    /// controller's scheduler state is the one its API shows (`status.scheduler`). A scan of the
+    /// source, so a signal: the hold itself is tested in the controller.
+    #[test]
+    fn start_services_sets_the_hold_and_hands_the_scheduler_state_to_the_api() {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let code = code_of(&text);
+        let services = item(code, "\nasync fn start_services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let made = at("let ctl = torngat_controller::Controller::new(");
+        let hold = at(".with_placement_hold(torngat_controller::PLACEMENT_HOLD);");
+        let handed = at("scheduler: ctl.scheduler_status(),");
+        let runs = at("ctl.clone().run_scheduler(");
+        assert!(made < hold && hold < handed && hold < runs);
+        // Once: one controller, one hold.
+        assert_eq!(code.matches("with_placement_hold(").count(), 1);
+        assert_eq!(code.matches("scheduler: ctl.scheduler_status()").count(), 1);
     }
 
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk its

@@ -57,7 +57,6 @@ pub use deletes::finish_deletes_once;
 pub use disks::disks_once;
 pub use images::images_once;
 pub use join::{JoinService, expire_join_tokens_once, serve_join};
-pub use ops::complete_operations_once;
 pub use scheduler::{ScheduleError, schedule_once};
 pub use service::{ControlService, create_first_node};
 pub use tls::CertSlot;
@@ -75,6 +74,14 @@ pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
 /// more (`Policy::AGENT.refused`), outside that bound: nodes refused for a protocol mismatch show
 /// offline, which they are.
 pub const REACHABILITY_OFFLINE_AFTER: Duration = Duration::from_secs(60);
+
+/// How long, at most, the scheduler of a new lead waits for the nodes that take instances to be
+/// heard in that lead before it places (#157 PR B2, owner's decision Q299 b): the agent's longest
+/// backoff between ordinary connection attempts (`Policy::AGENT.max`), after which every node
+/// that is up has come back to the new leader. Its liveness table starts empty: placing at once
+/// would put everything on the first nodes back. `torngatd` sets it
+/// ([`Controller::with_placement_hold`]); a controller made with [`Controller::new`] has none.
+pub const PLACEMENT_HOLD: Duration = Duration::from_secs(20);
 
 /// In-memory liveness table, by node id (#181): a node removed and joined again under its name is
 /// a new node, heard only once it sends its own heartbeat. Rebuilt from heartbeats after a
@@ -149,6 +156,8 @@ pub struct Controller {
     placing: scheduler::Placing,
     /// The scheduler's view, the `World` the round hands it, its state ([`scheduler::Views`]).
     views: scheduler::Views,
+    /// The hold after a new lead ([`PLACEMENT_HOLD`]); none: the scheduler places at once.
+    placement_hold: Option<Duration>,
     /// The node index of the control service serving it, once one does (tests only:
     /// [`Controller::sync_stream_of`]).
     #[cfg(any(test, feature = "test-util"))]
@@ -187,6 +196,7 @@ impl Controller {
             control_protocol: torngat_proto::protocol::Speaks::THIS_RELEASE,
             placing: scheduler::Placing::default(),
             views: scheduler::Views::default(),
+            placement_hold: None,
             #[cfg(any(test, feature = "test-util"))]
             served_index: ServedIndex::default(),
             seam,
@@ -262,15 +272,30 @@ impl Controller {
         self
     }
 
+    /// After each new lead, places nothing until every `active` node that takes instances was
+    /// heard in that lead, or for `hold` at most ([`PLACEMENT_HOLD`]; #157 PR B2, owner's
+    /// decisions Q299 b, Q359 a). Off unless set: `torngatd` sets it.
+    pub fn with_placement_hold(mut self, hold: Duration) -> Self {
+        self.placement_hold = Some(hold);
+        self
+    }
+
+    /// The scheduler's state as the API shows it on this controller's node (`status.scheduler`,
+    /// #157 PR B2): told by the scheduler while this controller leads, empty otherwise.
+    pub fn scheduler_status(&self) -> torngat_seam::SchedulerStatusHandle {
+        self.views.shown()
+    }
+
     /// Keeps image uploads in `uploads`.
     pub fn with_uploads(mut self, uploads: torngat_uploads::Uploads) -> Self {
         self.uploads = Some(uploads);
         self
     }
 
-    /// Runs the reconcile loops forever: the leader's rounds (operation completion, deletes,
-    /// disks, storage and the other passes, housekeeping), a round every `every`, and the
-    /// scheduler's own loop ([`scheduler::run`], #157 PR B1), which places instances; each only
+    /// Runs the reconcile loops forever: the leader's rounds (deletes, disks, storage and the other
+    /// passes, housekeeping), a round every `every`, and the scheduler's own loop
+    /// ([`scheduler::run`], #157 PR B1), which places instances and completes their operations
+    /// (#157 PR B2); each only
     /// while this controller is the confirmed leader. A round starts only once
     /// [`Store::confirm_leader`] has confirmed it (a quorum acknowledged it after the call), and
     /// stops before its next pass once this replica no longer takes itself for the leader; the
@@ -421,12 +446,7 @@ impl Controller {
         if let Err(e) = images::images_once(self).await {
             tracing::warn!(error = %e, "image pass failed");
         }
-        if !leads() {
-            return;
-        }
-        if let Err(e) = complete_operations_once(self).await {
-            tracing::warn!(error = %e, "operation pass failed");
-        }
+        // Operations are completed by the scheduler's loop, from its view (#157 PR B2).
         if !leads() {
             return;
         }

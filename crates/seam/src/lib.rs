@@ -195,6 +195,34 @@ pub enum Unbuilt {
     LevelHold,
 }
 
+/// The scheduler's state as the leader's scheduling side last told it, read by the serving side
+/// for `status.scheduler` on its own node (#157 PR B2, owner's decision Q361 a). Memory only:
+/// never stored, no store call. In one process until the programs are split, when the seam must
+/// carry it from the scheduling program to the serving program (docs/ARCHITECTURE.md, "The
+/// controller's three programs"). Empty on a controller whose scheduler does not lead.
+#[derive(Debug, Clone, Default)]
+pub struct SchedulerStatusHandle(
+    std::sync::Arc<std::sync::Mutex<Option<torngat_api::node::SchedulerStatus>>>,
+);
+
+impl SchedulerStatusHandle {
+    /// Tells the state now (`None`: this controller's scheduler does not lead).
+    pub fn set(&self, status: Option<torngat_api::node::SchedulerStatus>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+    }
+
+    /// The state last told.
+    pub fn get(&self) -> Option<torngat_api::node::SchedulerStatus> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// The serving program's handle on the store: every call checked against its lists first.
 #[derive(Clone)]
 pub struct Seam {

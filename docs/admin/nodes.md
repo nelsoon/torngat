@@ -373,7 +373,7 @@ of `node`, `role` or `health` closed it; with `health`, a `reason`) and a `healt
 |---|---|---|
 | `starting` | the role is given and the node does not run it yet | `not_reported` (the node has said nothing of it: just given, a report that was refused, or after a restore), `not_started` (the node has not taken the role yet) |
 | `ready` | the node runs it; `instances` is how many the node keeps | |
-| `error` | the node says it cannot do the role's work | `no_acceleration` ([below](#a-node-without-hardware-acceleration)); a word a later release adds is shown as it comes; `member_error` for a member role whose membership cannot be told; `cannot_catch_up` for a member role whose copy of the store cannot catch up by itself ([A controller that was away too long](#a-controller-that-was-away-too-long)) |
+| `error` | the node says it cannot do the role's work | `no_acceleration` ([below](#a-node-without-hardware-acceleration)); a word a later release adds is shown as it comes; `member_error` for a member role whose membership cannot be told; `cannot_catch_up` for a member role whose copy of the store cannot catch up by itself ([A controller that was away too long](#a-controller-that-was-away-too-long)); `store_unanswered` for the `controller` role of the node of the controller that leads, while its scheduler places nothing because its store does not answer it in time ([A paused scheduler](#a-paused-scheduler)) |
 | `removing` | the role is being taken away; `removal` and `holders` say where its removal is | `waiting`, `force_waits`, `forced`; `node_still_holds` (the role is gone and the node still keeps its compute side) |
 | `unknown` | it cannot be told | `node_offline` (the node is offline, [below](#a-node-that-is-offline)), `later_state` (the node reports a state of a later release), `removal_unreadable` (the record of its removal cannot be read) |
 
@@ -427,8 +427,37 @@ In this order:
      removal cannot be read (see the controller's log).
 3. The node is not `active` (it joined and has not connected yet), or the controller has not heard from it for 10
    seconds (after a minute it shows `offline`).
+4. The scheduler places nothing at all for now ([A paused scheduler](#a-paused-scheduler)).
 
 Nothing of this is written: the role becomes `eligible` by itself once it is `ready`.
+
+### A paused scheduler
+
+The controller that leads places the new instances. `torngat node get <node>` on the node of that controller
+(`torngat member list` shows which one leads) shows what its scheduler says of itself in `status.scheduler`:
+
+- `{"state": "placing"}`: it places.
+- `{"state": "paused", "reason": "waiting_for_nodes", "since": ...}`: it has just started to lead (after a restart or
+  a change of leader) and waits, before it places anything, until it has heard every `active` node that takes
+  instances, for 20 seconds at most. A controller that has just taken over has heard no node yet: placing at once would
+  put every new instance on the first nodes that come back. It ends by itself, within 20 seconds; the `controller`
+  role stays as it was. A node that is down while its record still says `active` and its `compute` `ready` makes every
+  new lead wait the whole 20 seconds.
+- `{"state": "paused", "reason": "store_unanswered", "since": ...}`: its store answers it nothing in time (its disk is
+  stalled or very slow, or the other controllers are slow to answer), so it cannot tell what is already placed, and
+  places nothing until the store answers. The `controller` role of that node shows `error` with the same reason. The
+  controller's log says so when it starts, then each minute, and when it places again. Check the disks and the
+  network of the controllers, as for an API that answers `503`
+  ([Troubleshooting](troubleshooting.md)).
+
+The field is the leading controller's word about itself, kept in its memory: it is only on that controller's own node,
+only in the answers of that controller (another controller's answer, or a standby's, never has it), and it is never
+stored. When the store cannot be read at all, the API answers `503` and the field cannot be read: the `503` is the
+signal then. When the store has just stopped answering, the field can still say `placing` for up to about 20 seconds
+(the scheduler's pass under way ends after the time it gives a write and a read, and the next one finds the store
+silent after the time it gives a read). Operations of instances that reached their state (an instance that
+runs, or stopped) are completed by the same scheduler: while it is paused for its store, they wait too; while it waits
+for its nodes, they do not.
 
 ### A node without hardware acceleration
 

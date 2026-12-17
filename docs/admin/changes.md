@@ -26,6 +26,19 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The leading controller's scheduler shows whether it places
+
+- `torngat node get` on the node of the controller that leads shows `status.scheduler`: `placing`, or `paused` with a
+  `reason` and `since` ([A paused scheduler](nodes.md#a-paused-scheduler)). It is not stored, and only that
+  controller's answer has it. A client of the previous version ignores it.
+- `paused` with `store_unanswered` (the store answers the scheduler nothing in time) also shows the `controller` role
+  of that node in `error`, with that reason.
+- After a restart or a change of leader, the new leader waits until it has heard its nodes, 20 seconds at most, before
+  it places new instances (`paused`, `waiting_for_nodes`), so that they are spread over the nodes and not all put on
+  the first ones back. The `controller` role is not shown in `error` for it.
+- Operations of instances that reached their state are completed by the scheduler at once, no longer at the end of the
+  controller's other periodic work.
+
 ## A controller that cannot catch up shows it in its role's health
 
 - A controller or a standby whose copy of the store cannot catch up by itself

@@ -224,6 +224,8 @@ impl Report {
             roles: Vec::new(),
             // Server-set (#167 PR 7): `register` writes it `online`, or carries the stored one.
             reachability: None,
+            // Server-set (#157 PR B2): the API fills it from the leader's memory, never stored.
+            scheduler: None,
             // decides-nothing: begin
             host: None,
         };
