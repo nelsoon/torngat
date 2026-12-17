@@ -1116,10 +1116,18 @@ async fn a_request_wrong_in_two_ways_gets_the_first_refusal_of_today() {
     assert_eq!(code, tonic::Code::FailedPrecondition, "{m}");
     assert!(m.starts_with("unsupported api_version"), "{m}");
     let (code, m) = refused(
-        c.join(join(API_VERSION, "Not A Name", b"junk".to_vec(), good.clone()))
-            .await,
+        c.join(join(
+            API_VERSION,
+            "Not A Name",
+            b"junk".to_vec(),
+            good.clone(),
+        ))
+        .await,
     );
-    assert_eq!((code, m.as_str()), (tonic::Code::InvalidArgument, "invalid node name"));
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, "invalid node name")
+    );
     let (code, csr_refusal) = refused(
         c.join(join(API_VERSION, "n2", b"junk".to_vec(), b"wrong".to_vec()))
             .await,
@@ -1132,7 +1140,10 @@ async fn a_request_wrong_in_two_ways_gets_the_first_refusal_of_today() {
         c.join(join(API_VERSION, "n2", b"junk".to_vec(), b"wrong".to_vec()))
             .await,
     );
-    assert_eq!((code, m.as_str()), (tonic::Code::InvalidArgument, csr_refusal.as_str()));
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, csr_refusal.as_str())
+    );
     let (code, m) = refused(
         c.join(join(API_VERSION, "n2", good_csr.clone(), b"wrong".to_vec()))
             .await,
@@ -1150,7 +1161,10 @@ async fn a_request_wrong_in_two_ways_gets_the_first_refusal_of_today() {
         c.join(join(API_VERSION, "n2", good_csr.clone(), b"wrong".to_vec()))
             .await,
     );
-    assert_eq!((code, m.as_str()), (tonic::Code::PermissionDenied, "invalid join token"));
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::PermissionDenied, "invalid join token")
+    );
 
     // ResumeJoin: the version, the name, the CSR, then the enrollment.
     let resume = |version: &str, node: &str, csr: Vec<u8>| ResumeJoinRequest {
@@ -1158,15 +1172,27 @@ async fn a_request_wrong_in_two_ways_gets_the_first_refusal_of_today() {
         node_name: node.into(),
         csr_der: csr,
     };
-    let (code, _) = refused(c.resume_join(resume("v0", "Not A Name", b"junk".to_vec())).await);
+    let (code, _) = refused(
+        c.resume_join(resume("v0", "Not A Name", b"junk".to_vec()))
+            .await,
+    );
     assert_eq!(code, tonic::Code::FailedPrecondition);
     let (code, m) = refused(
         c.resume_join(resume(API_VERSION, "Not A Name", b"junk".to_vec()))
             .await,
     );
-    assert_eq!((code, m.as_str()), (tonic::Code::InvalidArgument, "invalid node name"));
-    let (code, m) = refused(c.resume_join(resume(API_VERSION, "n9", b"junk".to_vec())).await);
-    assert_eq!((code, m.as_str()), (tonic::Code::InvalidArgument, csr_refusal.as_str()));
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, "invalid node name")
+    );
+    let (code, m) = refused(
+        c.resume_join(resume(API_VERSION, "n9", b"junk".to_vec()))
+            .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, csr_refusal.as_str())
+    );
     let (code, m) = refused(
         c.resume_join(resume(API_VERSION, "n9", good_csr.clone()))
             .await,
@@ -1194,20 +1220,44 @@ async fn a_request_wrong_in_two_ways_gets_the_first_refusal_of_today() {
     );
     assert_eq!(code, tonic::Code::FailedPrecondition);
     let (code, m) = refused(
-        c.begin_tpm_join(begin(API_VERSION, "Not A Name", b"junk".to_vec(), good.clone()))
-            .await,
+        c.begin_tpm_join(begin(
+            API_VERSION,
+            "Not A Name",
+            b"junk".to_vec(),
+            good.clone(),
+        ))
+        .await,
     );
-    assert_eq!((code, m.as_str()), (tonic::Code::InvalidArgument, "invalid node name"));
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, "invalid node name")
+    );
     let (code, m) = refused(
-        c.begin_tpm_join(begin(API_VERSION, "n2", b"junk".to_vec(), b"wrong".to_vec()))
-            .await,
+        c.begin_tpm_join(begin(
+            API_VERSION,
+            "n2",
+            b"junk".to_vec(),
+            b"wrong".to_vec(),
+        ))
+        .await,
     );
-    assert_eq!((code, m.as_str()), (tonic::Code::InvalidArgument, csr_refusal.as_str()));
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, csr_refusal.as_str())
+    );
     let (code, m) = refused(
-        c.begin_tpm_join(begin(API_VERSION, "n2", good_csr.clone(), b"wrong".to_vec()))
-            .await,
+        c.begin_tpm_join(begin(
+            API_VERSION,
+            "n2",
+            good_csr.clone(),
+            b"wrong".to_vec(),
+        ))
+        .await,
     );
-    assert_eq!((code, m.as_str()), (tonic::Code::PermissionDenied, "invalid join token"));
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::PermissionDenied, "invalid join token")
+    );
     let (code, m) = refused(
         c.begin_tpm_join(begin(API_VERSION, "n2", good_csr.clone(), good.clone()))
             .await,
@@ -1231,7 +1281,10 @@ async fn a_request_wrong_in_two_ways_gets_the_first_refusal_of_today() {
     );
     assert_eq!(
         (code, m.as_str()),
-        (tonic::Code::PermissionDenied, "unknown or expired challenge")
+        (
+            tonic::Code::PermissionDenied,
+            "unknown or expired challenge"
+        )
     );
 
     // RenewWithToken: the version before the attempt limit (a refused version spends no
@@ -1257,13 +1310,19 @@ async fn a_request_wrong_in_two_ways_gets_the_first_refusal_of_today() {
         r21.renew_with_token(renew(API_VERSION, "junk", b"junk".to_vec()))
             .await,
     );
-    assert_eq!((code, m.as_str()), (tonic::Code::PermissionDenied, "invalid renewal token"));
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::PermissionDenied, "invalid renewal token")
+    );
     let mut r22 = client(22).await;
     let (code, m) = refused(
         r22.renew_with_token(renew(API_VERSION, &wellformed, b"junk".to_vec()))
             .await,
     );
-    assert_eq!((code, m.as_str()), (tonic::Code::InvalidArgument, csr_refusal.as_str()));
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, csr_refusal.as_str())
+    );
     let (code, m) = refused(
         r22.renew_with_token(renew(API_VERSION, &wellformed, good_csr.clone()))
             .await,
@@ -1290,6 +1349,9 @@ async fn a_request_wrong_in_two_ways_gets_the_first_refusal_of_today() {
         r23.renew_with_token(renew(API_VERSION, &wellformed, good_csr))
             .await,
     );
-    assert_eq!((code, m.as_str()), (tonic::Code::PermissionDenied, "invalid renewal token"));
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::PermissionDenied, "invalid renewal token")
+    );
     e.store.shutdown().await.unwrap();
 }

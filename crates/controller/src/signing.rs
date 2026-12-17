@@ -357,7 +357,10 @@ mod tests {
         }
         let mapped: BTreeSet<String> = JOIN_CODES.iter().map(|c| format!("{c:?}")).collect();
         assert_eq!(codes, mapped);
-        assert!(made("NodeStatus::default(); tonic::Status::not_found(m)") == ["NotFound".into()].into());
+        assert_eq!(
+            made("NodeStatus::default(); tonic::Status::not_found(m)"),
+            BTreeSet::from(["NotFound".to_owned()])
+        );
         for code in JOIN_CODES {
             let back = crate::service::op_status(refusal(tonic::Status::new(code, "m")));
             assert_eq!(back.code(), code);

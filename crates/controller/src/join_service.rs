@@ -76,13 +76,13 @@ impl JoinService {
 /// Where a request comes from, for [`SourceLimit`]: an IPv4 address, or an IPv6 /64 (what one
 /// host usually has to itself).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Source {
+enum Source {
     V4(Ipv4Addr),
     V6([u8; 8]),
 }
 
 impl Source {
-    pub(crate) fn of(ip: IpAddr) -> Self {
+    fn of(ip: IpAddr) -> Self {
         match ip {
             IpAddr::V4(a) => Self::V4(a),
             IpAddr::V6(a) => match a.to_ipv4_mapped() {
@@ -106,7 +106,7 @@ pub const MAX_RENEWAL_SOURCES: usize = 4096;
 /// in the order they came, so that expired ones are dropped from the front without a scan. The
 /// serving program's memory (spec 5.1): the operation has no limit of its own (S2-N7).
 #[derive(Debug)]
-pub(crate) struct SourceLimit {
+struct SourceLimit {
     max: usize,
     seen: Mutex<Seen>,
 }
@@ -125,7 +125,7 @@ impl Default for SourceLimit {
 }
 
 impl SourceLimit {
-    pub(crate) fn with_max(max: usize) -> Self {
+    fn with_max(max: usize) -> Self {
         Self {
             max: max.max(1),
             seen: Mutex::default(),
@@ -137,7 +137,7 @@ impl SourceLimit {
     /// newcomer refused: refusing would let whoever has that many addresses keep every node from
     /// renewing, while forgetting only lets such a caller try somewhat more often, which the
     /// endpoint's concurrency limit still bounds.
-    pub(crate) fn allow(&self, source: Source, now: Instant) -> bool {
+    fn allow(&self, source: Source, now: Instant) -> bool {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         let Seen { last, order } = &mut *seen;
         // Expired ones, from the front; then, only to make room for a newcomer, the oldest.

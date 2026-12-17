@@ -477,9 +477,7 @@ impl Seam {
 
     /// `Join.FileKey` ([`Operations::join_file_key`]).
     pub async fn join_file_key(&self, join: FileKeyJoin) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_JOIN)?
-            .join_file_key(join)
-            .await
+        self.signing(operations::NO_JOIN)?.join_file_key(join).await
     }
 
     /// `Join.Begin` ([`Operations::join_begin`]).
@@ -489,9 +487,7 @@ impl Seam {
 
     /// `Join.Finish` ([`Operations::join_finish`]).
     pub async fn join_finish(&self, answer: TpmAnswer) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_JOIN)?
-            .join_finish(answer)
-            .await
+        self.signing(operations::NO_JOIN)?.join_finish(answer).await
     }
 
     /// `Join.Resume` ([`Operations::join_resume`]).
