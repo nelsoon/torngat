@@ -18,7 +18,7 @@ use torngat_proto::API_VERSION;
 use torngat_proto::protocol::{NOT_OF_FORM, Speaks};
 use torngat_proto::v1::control_server::Control;
 use torngat_proto::v1::*;
-use torngat_seam::{OpError, Seam, Unbuilt};
+use torngat_seam::{OpError, Seam};
 use torngat_store::{Kv, Precondition, StoreError};
 use uuid::Uuid;
 
@@ -416,23 +416,6 @@ impl ControlService {
     }
 }
 
-fn resign_status(e: identity::ResignError) -> Status {
-    use identity::ResignError as E;
-    match e {
-        E::NotEnrolled => Status::permission_denied("node is not enrolled with this key"),
-        E::AnotherEnrollment => another_enrollment(),
-        E::OtherKey => {
-            Status::permission_denied("the CSR is not for the key this node is enrolled with")
-        }
-        E::Changed => Status::aborted("the node's identity changed, retry"),
-        E::Pki(e @ (torngat_pki::PkiError::BadCsr | torngat_pki::PkiError::UnsupportedKey)) => {
-            Status::invalid_argument(e.to_string())
-        }
-        E::Store(e) => store_err(e),
-        e => internal(e),
-    }
-}
-
 pub(crate) fn internal(e: impl std::fmt::Display) -> Status {
     tracing::error!(error = %e, "control service internal error");
     Status::internal("internal error")
@@ -459,11 +442,16 @@ pub(crate) fn store_err(e: StoreError) -> Status {
 
 /// The answer to a node for a named operation of the controller program that refused or failed
 /// (`torngat_seam::OpError`): its refusal as `FAILED_PRECONDITION`, a conflict as `ABORTED` (try
-/// again), the store's errors as [`store_err`].
+/// again), the store's errors as [`store_err`]; the refusals of the operations that sign with the
+/// codes and messages the control service gave before them (#144 S2-3a-1).
 pub(crate) fn op_status(e: OpError) -> Status {
     match e {
         e @ (OpError::Refused(_) | OpError::Holds(_)) => Status::failed_precondition(e.to_string()),
         OpError::Conflict(m) => Status::aborted(m),
+        OpError::Denied(m) => Status::permission_denied(m),
+        OpError::Invalid(m) => Status::invalid_argument(m),
+        OpError::Unavailable(m) => Status::unavailable(m),
+        OpError::Unimplemented(m) => Status::unimplemented(m),
         OpError::Store(e) => store_err(e),
         e @ (OpError::Member(_) | OpError::Internal(_)) => internal(e),
     }
@@ -1274,33 +1262,20 @@ impl Control for ControlService {
         let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let r = req.into_inner();
         check_version(&r.api_version)?;
-        let ca =
-            self.ctl.ca.as_ref().ok_or_else(|| {
-                Status::unimplemented("this controller does not renew certificates")
-            })?;
+        self.ctl.seam.renews_certificates().map_err(op_status)?;
         if !self.renewals.allow(&me.uid, Instant::now()) {
             return Err(Status::resource_exhausted(
                 "a certificate was asked for less than a minute ago",
             ));
         }
-        // Not while it is being removed (decommissioned first, then its identity goes).
-        let key = keys::node(&me).map_err(internal)?;
-        if let Some(v) = self.ctl.seam.get(&key).await.map_err(store_err)? {
-            let node: Node = serde_json::from_slice(&v.value).map_err(internal)?;
-            if node.status.phase == NodePhase::Decommissioned {
-                return Err(Status::permission_denied("node is decommissioned"));
-            }
-        }
-        // The caller's enrollment only (#181), as `Register`.
-        let current = identity::caller_identity(&self.ctl.seam, &me)
+        // `Node.RenewCertificate` (#144 S2-3a-1): not while the node is being removed, for the
+        // caller's enrollment only (#181) and its recorded key, on the controller program's reads.
+        let issued = self
+            .ctl
+            .seam
+            .renew_certificate(me.name.clone(), me.uid, r.csr_der)
             .await
-            .map_err(resign_status)?;
-        let now = OffsetDateTime::now_utc();
-        // `Node.RenewCertificate` is not built yet (S2-3a): it still takes the store.
-        let renewing = self.ctl.seam.unbuilt_operation(Unbuilt::RenewCertificate);
-        let issued = identity::reissue(renewing, ca, &me, &r.csr_der, current, now)
-            .await
-            .map_err(resign_status)?;
+            .map_err(op_status)?;
         tracing::info!(node = %me, not_after = %issued.not_after, "node certificate renewed");
         Ok(Response::new(JoinResponse {
             cert_chain_pem: issued.chain_pem,
@@ -1322,9 +1297,10 @@ impl Control for ControlService {
                 "member certificates are issued to the caller's own node only",
             ));
         }
-        let ca = self.ctl.ca.as_ref().ok_or_else(|| {
-            Status::unimplemented("this controller does not issue member certificates")
-        })?;
+        self.ctl
+            .seam
+            .issues_member_certificates()
+            .map_err(op_status)?;
         // Taken before the records are read, so that calls at once cannot pass it together.
         let taken = Instant::now();
         if !self.member_certs.allow(&me.uid, taken) {
@@ -1332,18 +1308,18 @@ impl Control for ControlService {
                 "member certificates were asked for less than a minute ago",
             ));
         }
-        let now = OffsetDateTime::now_utc();
-        // `Member.FirstCertificates` is not built yet (S2-3a): it still takes the store.
-        let issued = crate::member_certs::issue(
-            self.ctl.seam.unbuilt_operation(Unbuilt::MemberCertificates),
-            ca,
-            &me,
-            &der,
-            &r.peer_csr_der,
-            &r.controller_csr_der,
-            now,
-        )
-        .await;
+        // `Member.FirstCertificates` (#144 S2-3a-1), on the controller program's reads.
+        let issued = self
+            .ctl
+            .seam
+            .first_certificates(
+                me.name.clone(),
+                der,
+                r.peer_csr_der,
+                r.controller_csr_der,
+            )
+            .await
+            .map_err(op_status);
         if let Err(e) = &issued {
             // No answer from the store is neither a certificate nor a refusal.
             if e.code() == tonic::Code::Unavailable {
@@ -1352,11 +1328,11 @@ impl Control for ControlService {
             tracing::warn!(node = %me, error = %e.message(), "member certificates refused");
         }
         let issued = issued?;
-        tracing::info!(node = %me, member = issued.id, not_after = %issued.peer.not_after,
+        tracing::info!(node = %me, member = issued.member, not_after = %issued.peer.not_after,
             controller = issued.controller.is_some(), "member certificates issued");
         Ok(Response::new(MemberCertificates {
             peer_chain_pem: issued.peer.chain_pem,
-            member_id: issued.id,
+            member_id: issued.member,
             controller_chain_pem: issued.controller.map(|c| c.chain_pem).unwrap_or_default(),
         }))
     }

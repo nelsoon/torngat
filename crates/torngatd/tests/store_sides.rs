@@ -73,7 +73,8 @@
 //! key, such as one that hands the store to another crate) is checked only where a site does it:
 //! the known case is the standby's `ask_leader` (`crates/torngatd/src/standby_api.rs`), which
 //! hands `wired.store` to the peer transport's leader call to ask for its API certificate
-//! (`Server.Certificate`, S2-3a); that file decides no site, so it has no side here.
+//! (`Server.Certificate`, a pull request of its own, Q364 c); that file decides no site, so it
+//! has no side here.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -207,6 +208,8 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "scheduler_tick",
         &[Controller, Scheduling],
     ),
+    // The controller's start: it gives its handle the operations that sign (#144 S2-3a-1).
+    ("crates/controller/src/lib.rs", "with_ca", &[Controller]),
     // Node identities: read by every control call, written by the join, the renewal and the
     // controller's housekeeping.
     (
@@ -225,10 +228,12 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "expire_renewal_tokens_once",
         &[Controller],
     ),
+    // Read by `Register` (the serving side), the join, the renewal's operation (through
+    // `caller_identity`, #144 S2-3a-1) and the controller's renewal of its own node (`resign_due`).
     (
         "crates/controller/src/identity.rs",
         "identity_record",
-        &[Serving, Op("Join.*")],
+        &[Serving, Controller, Op("Join.*"), Op("Node.RenewCertificate")],
     ),
     (
         "crates/controller/src/identity.rs",
@@ -262,6 +267,13 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         &[Serving],
     ),
     ("crates/controller/src/images.rs", "settings", &[Serving]),
+    // The operations that sign (#144 S2-3a-1): the renewal reads the node record itself; the
+    // first certificates are `member_certs::issue`'s.
+    (
+        "crates/controller/src/signing.rs",
+        "renew_certificate",
+        &[Op("Node.RenewCertificate")],
+    ),
     // Member certificates: the first ones and the server certificates are operations; a peer's
     // renewal comes in on the peer port.
     (

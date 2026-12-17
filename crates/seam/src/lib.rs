@@ -13,8 +13,11 @@
 //! The writes the lists leave out are the controller program's named operations
 //! ([`operations`]), which check their evidence themselves on the controller program's side:
 //! `Volume.DestroyKey`, `Node.RenewalToken`, `Node.Remove` (owner's decisions Q320 a, Q322 a,
-//! Q323 a, Q331 a, Q332 a on #144). The operations not built yet (S2-3a, S2-3b, S2-3c) still take
-//! the store itself, through [`Seam::unbuilt_operation`] alone.
+//! Q323 a, Q331 a, Q332 a on #144); and, through the implementation a handle is given
+//! ([`Operations`], [`Seam::with_operations`]), the two that sign, `Node.RenewCertificate` and
+//! `Member.FirstCertificates` (S2-3a-1, owner's decisions Q363 a, Q365 c, Q366 a). `Members.*`,
+//! `AdminKeys.Replace` and `Level.Hold` (S2-3c) still take the store itself, through
+//! [`Seam::unbuilt_operation`] alone; the join (S2-3a-2) and `Volume.Key` (S2-3b) take no handle.
 //!
 //! In one process until S2-5 puts the seam on a Unix socket: the checks here are the ones the
 //! controller program's server will run for each call that comes in.
@@ -24,6 +27,7 @@
 mod on_node;
 pub mod operations;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver as _;
@@ -35,7 +39,9 @@ use torngat_store::{
 use uuid::Uuid;
 
 pub use on_node::{compute_removal, on_node};
-pub use operations::{OpError, VolumeKeyRecord};
+pub use operations::{
+    Certificate, FirstCertificates, OpError, OpFuture, Operations, VolumeKeyRecord,
+};
 
 /// Who calls the controller program through a seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,14 +183,10 @@ pub const SERVING_LOCAL_GETS: &[&str] = &["platform/settings/adminkeys"];
 /// A named operation of the controller program not built yet: the serving code still hands the
 /// store to it, through [`Seam::unbuilt_operation`] only, until the pull request that builds it
 /// (`crates/torngatd/tests/store_sides.rs` lists each use with that pull request). The join
-/// (S2-3a) is the controller program's side and takes no handle; `Volume.Key` (S2-3b) is reached
+/// (S2-3a-2) is the controller program's side and takes no handle; `Volume.Key` (S2-3b) is reached
 /// through the `Controller` until S2-6: neither is here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unbuilt {
-    /// `Node.RenewCertificate` (S2-3a).
-    RenewCertificate,
-    /// `Member.FirstCertificates` (S2-3a).
-    MemberCertificates,
     /// `Members.*` (S2-3c).
     Members,
     /// `AdminKeys.Replace` (S2-3c).
@@ -201,6 +203,9 @@ pub struct Seam {
     /// The node of the controller this handle serves, which [`Seam::remove_node`] and
     /// [`Seam::renewal_token`] refuse; the one source of it for the API ([`Seam::node`]).
     node: Option<Name>,
+    /// The controller program's operations that sign ([`Operations`]), on a controller that
+    /// holds the CA.
+    operations: Option<Arc<dyn Operations>>,
 }
 
 impl std::fmt::Debug for Seam {
@@ -219,7 +224,34 @@ impl Seam {
             store,
             caller: Caller::Serving,
             node,
+            operations: None,
         }
+    }
+
+    /// This handle, with the controller program's operations that sign (`torngat_controller`'s,
+    /// on a controller that holds the CA). Without them, both are refused
+    /// ([`OpError::Unimplemented`]).
+    pub fn with_operations(mut self, operations: Arc<dyn Operations>) -> Self {
+        self.operations = Some(operations);
+        self
+    }
+
+    /// The operations that sign, or the refusal `missing`.
+    fn signing(&self, missing: &str) -> Result<&dyn Operations, OpError> {
+        self.operations
+            .as_deref()
+            .ok_or_else(|| OpError::Unimplemented(missing.into()))
+    }
+
+    /// Whether this handle has `Node.RenewCertificate`: `Ok`, or its refusal. For a caller that
+    /// refuses before it counts an attempt.
+    pub fn renews_certificates(&self) -> Result<(), OpError> {
+        self.signing(operations::NO_RENEWAL).map(drop)
+    }
+
+    /// Whether this handle has `Member.FirstCertificates`: `Ok`, or its refusal.
+    pub fn issues_member_certificates(&self) -> Result<(), OpError> {
+        self.signing(operations::NO_MEMBER_CERTIFICATES).map(drop)
     }
 
     /// The node of the controller this handle serves: the API refuses to remove it or to make a
@@ -386,6 +418,31 @@ impl Seam {
     /// `Node.Remove` ([`operations::remove_node`]).
     pub async fn remove_node(&self, node: &Name) -> Result<(), OpError> {
         operations::remove_node(&self.store, self.node.as_ref(), node).await
+    }
+
+    /// `Node.RenewCertificate` ([`Operations::renew_certificate`]).
+    pub async fn renew_certificate(
+        &self,
+        node: Name,
+        caller: Uuid,
+        csr_der: Vec<u8>,
+    ) -> Result<Certificate, OpError> {
+        self.signing(operations::NO_RENEWAL)?
+            .renew_certificate(node, caller, csr_der)
+            .await
+    }
+
+    /// `Member.FirstCertificates` ([`Operations::first_certificates`]).
+    pub async fn first_certificates(
+        &self,
+        node: Name,
+        cert_der: Vec<u8>,
+        peer_csr_der: Vec<u8>,
+        controller_csr_der: Vec<u8>,
+    ) -> Result<FirstCertificates, OpError> {
+        self.signing(operations::NO_MEMBER_CERTIFICATES)?
+            .first_certificates(node, cert_der, peer_csr_der, controller_csr_der)
+            .await
     }
 }
 
