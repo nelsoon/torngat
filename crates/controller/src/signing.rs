@@ -187,9 +187,16 @@ mod tests {
         &b[..b.find("\n}\n").expect("its end")]
     }
 
-    /// The codes of the `Status::<code>(..)` a source makes, as `tonic::Code`s.
+    /// The codes of the `Status::<code>(..)` a source makes, as `tonic::Code`s (`Status` as a
+    /// word: not `NodeStatus::default()`).
     fn made(src: &str) -> BTreeSet<String> {
         src.match_indices("Status::")
+            .filter(|(i, _)| {
+                !src[..*i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
             .filter_map(|(i, _)| {
                 let rest = &src[i + "Status::".len()..];
                 let name = &rest[..rest.find('(')?];
@@ -242,5 +249,56 @@ mod tests {
             made("Status::permission_denied(x); Status::internal(\"y\"); -> Status { }"),
             BTreeSet::from(["PermissionDenied".to_owned(), "Internal".to_owned()])
         );
+    }
+
+    /// The codes the join's operations answer with, each of which [`refusal`] maps.
+    const JOIN_CODES: [tonic::Code; 9] = [
+        tonic::Code::FailedPrecondition,
+        tonic::Code::PermissionDenied,
+        tonic::Code::InvalidArgument,
+        tonic::Code::Aborted,
+        tonic::Code::Unavailable,
+        tonic::Code::Internal,
+        tonic::Code::AlreadyExists,
+        tonic::Code::NotFound,
+        tonic::Code::ResourceExhausted,
+    ];
+
+    /// #144 S2-3a-2: every code the join's operations can answer is one [`refusal`] maps,
+    /// and each comes back to the node through the serving program's `op_status` with its code
+    /// and its message (`INTERNAL` with its code and `internal error`): a node that joins gets
+    /// the answers it got before the split, and a code added to the join fails here, not
+    /// silently as internal. A source check of the non-test code of `join.rs`, of what the join
+    /// calls in `boot.rs` (`at_join`, and `policy`'s refusal through `PolicyError`'s conversion)
+    /// and of the control service's `internal` and `store_err`. A `Status` made in another
+    /// helper would pass it.
+    #[test]
+    fn the_join_answers_only_the_codes_its_refusal_maps() {
+        let join = include_str!("join.rs");
+        let join = &join[..join.find("#[cfg(test)]\nmod tests").expect("its tests")];
+        let boot = include_str!("boot.rs");
+        let service = include_str!("service.rs");
+        let mut codes = made(join);
+        codes.extend(made(body(boot, "at_join")));
+        let conversion = &boot[boot.find("impl From<PolicyError> for Status").expect("it")..];
+        let conversion = &conversion[..conversion.find("\n}\n").expect("its end")];
+        assert!(conversion.contains("store_err") && conversion.contains("internal"));
+        codes.extend(made(conversion));
+        for f in ["internal", "store_err"] {
+            codes.extend(made(body(service, f)));
+        }
+        let mapped: BTreeSet<String> = JOIN_CODES.iter().map(|c| format!("{c:?}")).collect();
+        assert_eq!(codes, mapped);
+        assert!(made("NodeStatus::default(); tonic::Status::not_found(m)") == ["NotFound".into()].into());
+        for code in JOIN_CODES {
+            let back = crate::service::op_status(refusal(tonic::Status::new(code, "m")));
+            assert_eq!(back.code(), code);
+            let message = if code == tonic::Code::Internal {
+                "internal error"
+            } else {
+                "m"
+            };
+            assert_eq!(back.message(), message, "{code:?}");
+        }
     }
 }

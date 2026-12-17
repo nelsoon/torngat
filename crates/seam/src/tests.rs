@@ -959,3 +959,135 @@ async fn a_handle_without_operations_refuses_them() {
     assert_eq!(format!("{seam:?}"), "Seam { caller: Serving, .. }");
     store.shutdown().await.unwrap();
 }
+
+/// #144 S2-3a-2: a handle given no operations (a controller without the cluster CA, a test's
+/// handle) refuses the join's five, `Join.FileKey`, `Join.Begin`, `Join.Finish`, `Join.Resume`
+/// and `Join.RenewWithToken`, with one refusal (`UNIMPLEMENTED` to the node), and reads
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handle_without_operations_refuses_the_join() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None);
+    let unimplemented = |r: Result<(), OpError>| match r {
+        Err(OpError::Unimplemented(m)) => assert_eq!(m, "this controller does not enroll nodes"),
+        r => panic!("{r:?}"),
+    };
+    let file_key = FileKeyJoin {
+        node: n("n1"),
+        token_id: "0123456789abcdef".into(),
+        token_secret: Secret::new(b"secret".to_vec()),
+        csr_der: b"csr".to_vec(),
+        peer: None,
+    };
+    unimplemented(seam.join_file_key(file_key).await.map(drop));
+    let begin = TpmJoin {
+        node: n("n1"),
+        token_id: "0123456789abcdef".into(),
+        token_secret: Secret::new(b"secret".to_vec()),
+        csr_der: b"csr".to_vec(),
+        ek_cert_der: b"ek".to_vec(),
+        ak_public: b"ak".to_vec(),
+        node_key_public: b"key".to_vec(),
+        root_disk: 0,
+    };
+    unimplemented(seam.join_begin(begin).await.map(drop));
+    let finish = TpmAnswer {
+        challenge_id: "c1".into(),
+        activated_secret: Secret::new(b"activated".to_vec()),
+        certify_attest: b"attest".to_vec(),
+        certify_signature: b"signature".to_vec(),
+        boot: None,
+        peer: None,
+    };
+    unimplemented(seam.join_finish(finish).await.map(drop));
+    unimplemented(
+        seam.join_resume(n("n1"), b"csr".to_vec(), None)
+            .await
+            .map(drop),
+    );
+    let token = Secret::from("torngatr1.n1.secret".to_owned());
+    unimplemented(
+        seam.join_renew_with_token(token, b"csr".to_vec(), None)
+            .await
+            .map(drop),
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// #144 S2-3a-2: the join's arguments and its challenge hide their secrets. The `Debug` of a
+/// join token's secret, a renewal token's text and a TPM's activated secret shows none of their
+/// bytes, alone or in the request that carries them; nor does the challenge's credential (its
+/// two parts), as `TpmChallenge`'s does not. The request's other fields are named, its CSR and
+/// the TPM's blobs by their length.
+#[test]
+fn the_join_s_arguments_hide_their_secrets() {
+    let secret = "s3cr3t-j01n-t0k3n";
+    let text = "torngatr1.n1.r3n3w4l-s3cr3t";
+    let activated = "4ct1v4t3d-s3cr3t";
+    let shown = [
+        format!("{:?}", Secret::new(secret.as_bytes().to_vec())),
+        format!("{:?}", Secret::from(text.to_owned())),
+        format!(
+            "{:?}",
+            FileKeyJoin {
+                node: n("n1"),
+                token_id: "0123456789abcdef".into(),
+                token_secret: Secret::new(secret.as_bytes().to_vec()),
+                csr_der: secret.as_bytes().to_vec(),
+                peer: Some("192.0.2.1:4000".parse().unwrap()),
+            }
+        ),
+        format!(
+            "{:?}",
+            TpmJoin {
+                node: n("n1"),
+                token_id: "0123456789abcdef".into(),
+                token_secret: Secret::new(secret.as_bytes().to_vec()),
+                csr_der: secret.as_bytes().to_vec(),
+                ek_cert_der: secret.as_bytes().to_vec(),
+                ak_public: secret.as_bytes().to_vec(),
+                node_key_public: secret.as_bytes().to_vec(),
+                root_disk: 2,
+            }
+        ),
+        format!(
+            "{:?}",
+            TpmAnswer {
+                challenge_id: "c1".into(),
+                activated_secret: Secret::new(activated.as_bytes().to_vec()),
+                certify_attest: activated.as_bytes().to_vec(),
+                certify_signature: activated.as_bytes().to_vec(),
+                boot: Some(BootQuote {
+                    quote: activated.as_bytes().to_vec(),
+                    signature: activated.as_bytes().to_vec(),
+                    pcr7: activated.as_bytes().to_vec(),
+                    pcr11: activated.as_bytes().to_vec(),
+                    event_log: activated.as_bytes().to_vec(),
+                }),
+                peer: None,
+            }
+        ),
+        format!(
+            "{:?}",
+            Challenge {
+                challenge_id: "c1".into(),
+                id_object: activated.as_bytes().to_vec(),
+                encrypted_secret: activated.as_bytes().to_vec(),
+                nonce: vec![7; 4],
+            }
+        ),
+    ];
+    for s in &shown {
+        for (what, bytes) in [("secret", secret), ("text", text), ("activated", activated)] {
+            assert!(!s.contains(bytes), "{what} shown: {s}");
+            // Nor as the numbers a `Vec<u8>`'s `Debug` would show.
+            let numbers = format!("{:?}", &bytes.as_bytes()[..4]);
+            let numbers = &numbers[1..numbers.len() - 1];
+            assert!(!s.contains(numbers), "{what} shown as numbers: {s}");
+        }
+    }
+    assert!(shown[2].contains("n1") && shown[2].contains("0123456789abcdef"));
+    assert!(shown[2].contains("192.0.2.1:4000"), "{}", shown[2]);
+    assert!(shown[5].contains("c1"), "{}", shown[5]);
+}

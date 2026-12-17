@@ -161,6 +161,9 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/controller/src/images.rs", &[Scheduling]),
     ("crates/controller/src/interfaces.rs", &[Scheduling]),
     ("crates/controller/src/join.rs", &[Op("Join.*")]),
+    // The join endpoint's serving half (#144 S2-3a-2): it asks the join's operations on its
+    // handle.
+    ("crates/controller/src/join_service.rs", &[Serving]),
     ("crates/controller/src/level.rs", &[Controller]),
     ("crates/controller/src/member_certs.rs", &[Controller]),
     ("crates/controller/src/membership.rs", &[Controller]),

@@ -839,3 +839,103 @@ async fn a_registered_name_joins_with_a_bound_token_and_its_tpm_only() {
     assert_eq!(node.spec.roles, [Role::Compute].into());
     e.store.shutdown().await.unwrap();
 }
+
+/// #144 S2-3a-2: the table of open TPM challenges is the join's operations' (the controller
+/// program's memory), not the join endpoint's: a challenge begun through one `JoinService` is
+/// answered through a second one made on the same handle, and enrolls the node; an unknown
+/// challenge is refused; a challenge is answered once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_challenge_outlives_the_join_service_that_began_it() {
+    use torngat_controller::{JoinService, Stop};
+    use torngat_proto::v1::{RootDisk, TpmJoinAnswer, TpmJoinRequest};
+    let _one = TPM.lock().await;
+    let Some(tcti) = tpm_env::tcti_or_skip() else {
+        return;
+    };
+    let (tpm_key, _blob) = TpmKey::create(&tcti).unwrap();
+    let e = env(anchors(), true).await;
+    set_boot_policy(&e.store, &not_required()).await;
+    // Two join endpoints, each with a `JoinService` of its own, on the controller's handle.
+    let mut addrs = Vec::new();
+    for _ in 0..2 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addrs.push(l.local_addr().unwrap().to_string());
+        tokio::spawn(torngat_controller::serve_join(
+            JoinService::new(e.ctl.seam.clone()),
+            l,
+            e.cert.clone(),
+            None,
+            Stop::never(),
+        ));
+    }
+    let ca = e.ca.cert_pem().to_owned();
+    let client =
+        |addr: &str| common::join_client(addr, ca.as_bytes(), std::net::Ipv4Addr::LOCALHOST);
+    let text = e.token(None, HOUR, None).await;
+    let (token, _) = torngat_pki::JoinToken::parse(&text).unwrap();
+    let att = tpm_key.attest().unwrap();
+    let challenge = client(&addrs[0])
+        .await
+        .begin_tpm_join(TpmJoinRequest {
+            api_version: torngat_proto::API_VERSION.into(),
+            token_id: token.id().into(),
+            token_secret: token.secret().to_vec(),
+            node_name: "n1".into(),
+            csr_der: tpm_key.csr().unwrap(),
+            ek_cert_der: att.ek_cert.clone(),
+            ak_public: att.ak_public.clone(),
+            node_key_public: tpm_key.public_marshalled().unwrap(),
+            root_disk: RootDisk::NoMarker as i32,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let ans = att
+        .answer(
+            &challenge.id_object,
+            &challenge.encrypted_secret,
+            &challenge.nonce,
+        )
+        .unwrap();
+    drop(att);
+    let answer = |challenge_id: &str| TpmJoinAnswer {
+        challenge_id: challenge_id.into(),
+        activated_secret: ans.activated_secret.clone(),
+        certify_attest: ans.certify_attest.clone(),
+        certify_signature: ans.certify_signature.clone(),
+        boot: None,
+    };
+    let mut second = client(&addrs[1]).await;
+    // A challenge neither gave.
+    let err = second.finish_tpm_join(answer("unknown")).await.unwrap_err();
+    assert_eq!(
+        (err.code(), err.message()),
+        (
+            tonic::Code::PermissionDenied,
+            "unknown or expired challenge"
+        )
+    );
+    // Through the other service: enrolled with the TPM's key.
+    second
+        .finish_tpm_join(answer(&challenge.challenge_id))
+        .await
+        .unwrap();
+    assert!(!e.token_exists(&text).await);
+    assert_eq!(e.identity("n1").await.key_storage, KeyStorage::Tpm);
+    // Answered once: the challenge is gone, through either service.
+    for addr in &addrs {
+        let err = client(addr)
+            .await
+            .finish_tpm_join(answer(&challenge.challenge_id))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                tonic::Code::PermissionDenied,
+                "unknown or expired challenge"
+            )
+        );
+    }
+    e.store.shutdown().await.unwrap();
+}
