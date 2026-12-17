@@ -137,10 +137,12 @@ pub(crate) async fn complete_operations_once(ctl: &Controller) -> Result<usize, 
 pub(crate) struct Completions(JoinSet<Result<bool, ScheduleError>>);
 
 impl Completions {
-    /// Starts the completion of each of `due` (instances as read, at their revision). The first
-    /// error (a store error or an unknown answer) closes the window: those not started yet are
-    /// not (#157 PR B2, round 1), so a store that answers nothing ends the pass within about one
-    /// wave, one timeout, and not one per wave. They are due again at the next pass.
+    /// Starts the completion of each of `due` (instances as read, at their revision). Only a
+    /// store error (an unknown answer comes as one too) closes the window: those not started yet
+    /// are not (#157 PR B2, round 1), so a store that answers nothing ends the pass within about
+    /// one wave, one timeout, and not one per wave; they are due again at the next pass. An error
+    /// of one completion's own (a record that does not parse, a bad key) fails only that one and
+    /// closes nothing (round 2), as it would fail the same way at every pass.
     pub(crate) fn start(ctl: &Controller, due: Vec<(Key, u64, Arc<Instance>)>) -> Self {
         let window = Arc::new(Semaphore::new(COMPLETE_WINDOW));
         let mut set = JoinSet::new();
@@ -152,7 +154,8 @@ impl Completions {
                     return Ok(false);
                 };
                 let done = complete_due(&ctl, (key, rev), &inst).await;
-                if done.is_err() {
+                // A store error: an unknown answer arrives as one too (`store_outcome`).
+                if let Err(ScheduleError::Store(_)) = done {
                     window.close();
                 }
                 done

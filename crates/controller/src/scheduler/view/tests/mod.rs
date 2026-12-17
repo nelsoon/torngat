@@ -292,6 +292,11 @@ async fn a_placement_is_decided_only_by_the_confirmed_leader() {
         assert!(tokio::time::Instant::now() < by, "placed once confirmed");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // #157 PR B2, round 2: and the operation completed once confirmed.
+    while !completed(&ctl, "done", op).await {
+        assert!(tokio::time::Instant::now() < by, "completed once confirmed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     task.abort();
     let _ = task.await;
     ctl.store.shutdown().await.unwrap();
@@ -1776,6 +1781,54 @@ async fn a_pass_starts_no_completion_after_the_store_failed_one() {
         }
     }
     assert_eq!(left, 0, "not completed once the store applies again");
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// #157 PR B2, round 2 (F1): a completion that fails on its own record (an operation record that
+/// does not parse fails the same way at every pass) does not stop the others: with it first in
+/// key order among more than a window of due operations, every other one is completed in that
+/// pass, and the corrupt record is left as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_corrupt_operation_record_does_not_stop_the_other_completions() {
+    use crate::ops::COMPLETE_WINDOW;
+    let (_dir, ctl) = controller().await;
+    let ops: Vec<(String, Uuid)> = (0..COMPLETE_WINDOW + 36)
+        .map(|i| (format!("d{i:03}"), Uuid::now_v7()))
+        .collect();
+    for (name, op) in &ops {
+        put_instance(&ctl, name, due(name, *op)).await;
+    }
+    let corrupt = keys::operation(ops[0].1).unwrap();
+    ctl.store
+        .put(corrupt.clone(), b"{\"id\": 7".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let passed = super::super::pass_counted(
+        &ctl,
+        None,
+        Lane::Handed,
+        MAX_INSTANCES_PER_NODE,
+        &Instant::now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        passed.completed,
+        ops.len() - 1,
+        "every other one, in that pass"
+    );
+    for (name, op) in &ops[1..] {
+        assert!(completed(&ctl, name, *op).await, "{name}");
+    }
+    let kept = ctl.store.get(&corrupt).await.unwrap().unwrap();
+    assert_eq!(kept.value, b"{\"id\": 7".to_vec(), "left as it was");
+    assert!(
+        get(&ctl, &ops[0].0)
+            .await
+            .status
+            .pending_operation
+            .is_some()
+    );
     ctl.store.shutdown().await.unwrap();
 }
 
