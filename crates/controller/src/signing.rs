@@ -94,18 +94,18 @@ impl Operations for Signing {
 
     fn join_file_key(&self, join: FileKeyJoin) -> OpFuture<'_, Certificate> {
         Box::pin(async move {
-            let issued = self.joins.file_key(join).await.map_err(refusal)?;
+            let issued = self.joins.file_key(join).await.map_err(join_refusal)?;
             Ok(certificate(issued))
         })
     }
 
     fn join_begin(&self, join: TpmJoin) -> OpFuture<'_, Challenge> {
-        Box::pin(async move { self.joins.begin(join).await.map_err(refusal) })
+        Box::pin(async move { self.joins.begin(join).await.map_err(join_refusal) })
     }
 
     fn join_finish(&self, answer: TpmAnswer) -> OpFuture<'_, Certificate> {
         Box::pin(async move {
-            let issued = self.joins.finish(answer).await.map_err(refusal)?;
+            let issued = self.joins.finish(answer).await.map_err(join_refusal)?;
             Ok(certificate(issued))
         })
     }
@@ -121,7 +121,7 @@ impl Operations for Signing {
                 .joins
                 .resume(&node, &csr_der, peer)
                 .await
-                .map_err(refusal)?;
+                .map_err(join_refusal)?;
             Ok(certificate(issued))
         })
     }
@@ -137,7 +137,7 @@ impl Operations for Signing {
                 .joins
                 .renew_with_token(&token, &csr_der, peer)
                 .await
-                .map_err(refusal)?;
+                .map_err(join_refusal)?;
             Ok(certificate(issued))
         })
     }
@@ -207,14 +207,24 @@ fn resign_err(e: ResignError) -> OpError {
     }
 }
 
-/// The refusal of `member_certs::issue` or of a join's operation ([`crate::join`]), by its code
-/// and with its message: the answer the serving program makes of it ([`crate::service::op_status`])
-/// is the one the control service and the join endpoint gave before. An internal error was logged
-/// with its detail where it happened; its message is `internal error`. No other code comes
+/// `member_certs::issue`'s refusal ([`refusal_of`]).
+fn refusal(s: tonic::Status) -> OpError {
+    refusal_of("member certificates", s)
+}
+
+/// A join's operation's refusal ([`crate::join`], [`refusal_of`]).
+fn join_refusal(s: tonic::Status) -> OpError {
+    refusal_of("join", s)
+}
+
+/// The refusal of `op` (`member_certs::issue`, or a join's operation), by its code and with its
+/// message: the answer the serving program makes of it ([`crate::service::op_status`]) is the one
+/// the control service and the join endpoint gave before. An internal error was logged with its
+/// detail where it happened; its message is `internal error`. No other code comes
 /// (`tests::issue_answers_only_the_codes_refusal_maps` and
 /// `tests::the_join_answers_only_the_codes_its_refusal_maps` pin them from the sources); one
-/// would be answered as internal.
-fn refusal(s: tonic::Status) -> OpError {
+/// would be answered as internal, its text naming `op`.
+fn refusal_of(op: &str, s: tonic::Status) -> OpError {
     let m = s.message().to_owned();
     match s.code() {
         tonic::Code::FailedPrecondition => OpError::Refused(m),
@@ -226,7 +236,7 @@ fn refusal(s: tonic::Status) -> OpError {
         tonic::Code::NotFound => OpError::NotFound(m),
         tonic::Code::ResourceExhausted => OpError::Exhausted(m),
         tonic::Code::Internal => OpError::Internal(m),
-        code => OpError::Internal(format!("unexpected {code:?}: {m}")),
+        code => OpError::Internal(format!("{op}: unexpected {code:?}: {m}")),
     }
 }
 
@@ -319,7 +329,7 @@ mod tests {
         );
     }
 
-    /// The codes the join's operations answer with, each of which [`refusal`] maps.
+    /// The codes the join's operations answer with, each of which [`join_refusal`] maps.
     const JOIN_CODES: [tonic::Code; 9] = [
         tonic::Code::FailedPrecondition,
         tonic::Code::PermissionDenied,
@@ -332,7 +342,7 @@ mod tests {
         tonic::Code::ResourceExhausted,
     ];
 
-    /// #144 S2-3a-2: every code the join's operations can answer is one [`refusal`] maps,
+    /// #144 S2-3a-2: every code the join's operations can answer is one [`join_refusal`] maps,
     /// and each comes back to the node through the serving program's `op_status` with its code
     /// and its message (`INTERNAL` with its code and `internal error`): a node that joins gets
     /// the answers it got before the split, and a code added to the join fails here, not
@@ -362,7 +372,7 @@ mod tests {
             BTreeSet::from(["NotFound".to_owned()])
         );
         for code in JOIN_CODES {
-            let back = crate::service::op_status(refusal(tonic::Status::new(code, "m")));
+            let back = crate::service::op_status(join_refusal(tonic::Status::new(code, "m")));
             assert_eq!(back.code(), code);
             let message = if code == tonic::Code::Internal {
                 "internal error"

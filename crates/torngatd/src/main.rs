@@ -4874,6 +4874,29 @@ mod tests {
         assert_eq!(code.matches("scheduler: ctl.scheduler_status()").count(), 1);
     }
 
+    /// #144 S2-3a-2: the join endpoint asks the join's operations on the controller's own handle
+    /// (`ctl.seam`, which `with_ca` gave them), so that one table of open TPM challenges serves the
+    /// controller, and `start_services` makes no `Signing` of its own. A scan of the source, so a
+    /// signal (the table itself: `a_challenge_outlives_the_join_service_that_began_it`).
+    #[test]
+    fn start_services_builds_the_join_service_on_the_controller_s_handle() {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let code = code_of(&text);
+        let services = item(code, "\nasync fn start_services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let ca = at(".with_ca(ca.clone())");
+        let joins = at("let joins = torngat_controller::JoinService::new(ctl.seam.clone());");
+        let served = at("torngat_controller::serve_join(\n        joins,");
+        assert!(ca < joins && joins < served);
+        assert_eq!(services.matches("JoinService::new(").count(), 1);
+        assert!(
+            !services.contains("Signing"),
+            "start_services makes a Signing"
+        );
+    }
+
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk its
     /// services open while they run (`Services::keys`), and no other listener or desk does: a scan
     /// of the source, not a proof (the giving itself: `controller_keys`' tests).
