@@ -321,3 +321,83 @@ fn code(text: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+/// #157 PR B2: what a node reports never sets `status.scheduler`: a registration that carries it
+/// stores none (it is the leader's word, shown by the API only).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_cannot_set_the_scheduler_status() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let claimed = json!({"state": "paused", "reason": "store_unanswered",
+        "since": "2000-01-01T00:00:00Z"});
+    register(
+        &cfg,
+        json!({"agent_version": "2026.1.0", "scheduler": claimed}),
+    )
+    .await;
+    let (_, node) = stored(&e, "n1").await;
+    assert_eq!(node.status.agent_version.as_deref(), Some("2026.1.0"));
+    assert_eq!(node.status.scheduler, None);
+    e.store.shutdown().await.unwrap();
+}
+
+/// #157 PR B2: `status.scheduler` is never stored. While the leader's scheduler is paused
+/// (waiting for a node it has not heard), a registration and a reachability write each write a
+/// node record, and neither record holds it. (The API's update: `crates/apiserver/tests/
+/// scheduler_status.rs`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_scheduler_status_is_never_stored() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    // A node that takes instances, never heard: the hold waits for it for a minute.
+    let w1 = json!({
+        "metadata": {"name": "w1", "scope": {"kind": "platform"}, "uid": uuid::Uuid::now_v7(), "generation": 1},
+        "spec": {"roles": ["compute"]},
+        "status": {"phase": "active", "compute": {"state": "active"}},
+    });
+    e.store
+        .put(
+            torngat_controller::keys::node(&n("w1")).unwrap(),
+            serde_json::to_vec(&w1).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let ctl = e.ctl.clone().with_placement_hold(S(60));
+    let scheduler = tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(50)));
+    let by = tokio::time::Instant::now() + S(10);
+    while ctl
+        .scheduler_status()
+        .get()
+        .and_then(|s| s.reason)
+        .as_deref()
+        != Some("waiting_for_nodes")
+    {
+        assert!(tokio::time::Instant::now() < by, "paused");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let cfg = node_cfg(&e, "n1", "active").await;
+    register(&cfg, json!({"agent_version": "2026.1.0"})).await;
+    let led = Instant::now();
+    assert_eq!(
+        pass_of(&ctl, led, led + S(600), OffsetDateTime::now_utc()).await,
+        2
+    );
+    for node in ["n1", "w1"] {
+        let v = e
+            .store
+            .get(&torngat_controller::keys::node(&n(node)).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let raw: Value = serde_json::from_slice(&v.value).unwrap();
+        assert!(raw["status"].get("scheduler").is_none(), "{node}: {raw}");
+        assert!(
+            raw["status"].get("reachability").is_some(),
+            "{node}: written"
+        );
+    }
+    assert!(ctl.scheduler_status().get().is_some(), "still paused");
+    scheduler.abort();
+    let _ = scheduler.await;
+    e.store.shutdown().await.unwrap();
+}

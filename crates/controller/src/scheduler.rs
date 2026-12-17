@@ -6,7 +6,10 @@
 //! The scheduler is a loop of its own on every controller ([`run`], #157 PR B1, owner's decision
 //! Q335 b), started and ended with [`Controller::run_scheduler`]. Each pass confirms the lead
 //! first, then decides only from a settled view of the nodes and the instances ([`view`]), and
-//! pins every placement to the lead that view was built in.
+//! pins every placement to the lead that view was built in. The same pass completes the
+//! operations its view holds as due, beside its placements (#157 PR B2, Q357 b); and after a new
+//! lead it places nothing until the nodes that take instances were heard in it, or for at most
+//! the controller's hold ([`crate::PLACEMENT_HOLD`], Q299 b).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -25,11 +28,12 @@ use crate::disks::{self, World};
 #[cfg(test)]
 use crate::keys;
 use crate::node_refs::{self, Placed};
+use crate::ops::{COMPLETE_CAP, Completions};
 
 mod decide;
 mod view;
 use decide::Candidates;
-use view::{Memory, Slot, Why};
+use view::{HoldLine, Memory, Slot, Why};
 pub(crate) use view::{SchedulerState, Views};
 
 #[derive(Debug, thiserror::Error)]
@@ -284,8 +288,8 @@ enum Lane<'a> {
     Handed,
 }
 
-/// The scheduler's loop (spec #157 B, 4.3): a pass, then at once another if it placed something,
-/// else one after `every`. It runs on every controller; a pass on one that does not lead ends at
+/// The scheduler's loop (spec #157 B, 4.3): a pass, then at once another if it placed or
+/// completed something, else one after `every`. It runs on every controller; a pass on one that does not lead ends at
 /// its confirmation. When it ends (dropped with [`Controller::run_scheduler`]), the view and its
 /// feed are dropped.
 pub(crate) async fn run(ctl: Controller, every: Duration) {
@@ -297,7 +301,7 @@ pub(crate) async fn run(ctl: Controller, every: Duration) {
     }
     let _forget = Forget(ctl.views.clone());
     loop {
-        let placed = pass(
+        let passed = pass_counted(
             &ctl,
             None,
             Lane::Handed,
@@ -305,8 +309,8 @@ pub(crate) async fn run(ctl: Controller, every: Duration) {
             &Instant::now,
         )
         .await;
-        match placed {
-            Ok(n) if n > 0 => {
+        match passed {
+            Ok(p) if p.placed + p.completed > 0 => {
                 tokio::task::yield_now().await;
                 continue;
             }
@@ -321,11 +325,14 @@ pub(crate) async fn run(ctl: Controller, every: Duration) {
     }
 }
 
-/// One pass (spec #157 B, 4.3), one at a time on a controller: the gate, its own confirmation of
-/// the lead, a settled view of its lead (built, or caught up with the confirmation), then the
-/// decisions from one copy of it, each placement pinned to the lead. `nodes`, if given, are used
-/// instead of the view's (a test gives an older reading); `clock` is the leader's clock, for the
-/// paused state.
+/// What a pass did: instances placed, operations completed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Passed {
+    pub(crate) placed: usize,
+    pub(crate) completed: usize,
+}
+
+/// [`pass_counted`]: the number of instances placed.
 async fn pass(
     ctl: &Controller,
     nodes: Option<Vec<(Node, u64)>>,
@@ -333,6 +340,24 @@ async fn pass(
     max_per_node: usize,
     clock: &(dyn Fn() -> Instant + Sync),
 ) -> Result<usize, ScheduleError> {
+    pass_counted(ctl, nodes, lane, max_per_node, clock)
+        .await
+        .map(|p| p.placed)
+}
+
+/// One pass (spec #157 B, 4.3), one at a time on a controller: the gate, its own confirmation of
+/// the lead, a settled view of its lead (built, or caught up with the confirmation); then the
+/// completion of the operations the view holds as due, at most [`COMPLETE_CAP`], in their own
+/// window, while it decides from one copy of the view, each placement pinned to the lead, unless
+/// the hold after a new lead holds it. `nodes`, if given, are used instead of the view's (a test
+/// gives an older reading); `clock` is the leader's clock, for the paused state and the hold.
+async fn pass_counted(
+    ctl: &Controller,
+    nodes: Option<Vec<(Node, u64)>>,
+    lane: Lane<'_>,
+    max_per_node: usize,
+    clock: &(dyn Fn() -> Instant + Sync),
+) -> Result<Passed, ScheduleError> {
     let mut memory = ctl.views.pass().await;
     // The gate first (it makes no store call): the confirmation's read index is then taken after
     // every placement call of this controller ended, so a view that holds every change up to it
@@ -354,7 +379,88 @@ async fn pass(
             return Err(paused(ctl, &mut memory, clock(), e));
         }
     };
+    memory.confirmed(&lead, clock());
     let number = settled_view(ctl, &lead, index, &mut memory, clock).await?;
+    // Not held: a completion places nothing. Taken first, so that they run while it places.
+    let due = ctl
+        .views
+        .due(number, &lead, COMPLETE_CAP)
+        .unwrap_or_default();
+    let completing = Completions::start(ctl, due);
+    let placed = match held(ctl, &mut memory, number, clock) {
+        Some(since) => {
+            let waiting = SchedulerState::Paused {
+                reason: view::WAITING_FOR_NODES,
+                since,
+                tries: 0,
+            };
+            ctl.views.set_state(waiting, clock());
+            Ok(0)
+        }
+        None => {
+            ctl.views.set_state(SchedulerState::Placing, clock());
+            place(ctl, lead, number, nodes, lane, max_per_node).await
+        }
+    };
+    let (completed, failed) = completing.end().await;
+    if let Some(e) = failed {
+        tracing::warn!(error = %e, "an operation's completion failed: tried again at the next pass");
+    }
+    Ok(Passed {
+        placed: placed?,
+        completed,
+    })
+}
+
+/// Whether the hold after a new lead (#157 PR B2, owner's decisions Q299 b, Q362 b) holds this
+/// pass: the controller has a hold, it is not over for the lead, and some `active` node of the
+/// view `number` that takes instances was not heard since the lead began, which was less than
+/// the hold ago. Since when it holds, if it does. It delays placements, never widens them.
+fn held(
+    ctl: &Controller,
+    memory: &mut Memory,
+    number: u64,
+    clock: &(dyn Fn() -> Instant + Sync),
+) -> Option<Instant> {
+    let (Some(limit), Some(hold)) = (
+        ctl.placement_hold,
+        memory.lead.as_mut().map(|l| &mut l.hold),
+    ) else {
+        return None;
+    };
+    if hold.is_over() {
+        return None;
+    }
+    // The view gone since (replaced by its feed's end): its nodes cannot be counted, so the hold
+    // is decided by its time alone, and not ended (the next pass, from a new view, ends it).
+    // Either way nothing is placed from a gone view.
+    let Some(takers) = ctl.views.takers(number) else {
+        return (clock().saturating_duration_since(hold.since) < limit).then_some(hold.since);
+    };
+    let unheard = takers
+        .iter()
+        .filter(|u| {
+            ctl.live
+                .last_heard(**u)
+                .is_none_or(|heard| heard < hold.since)
+        })
+        .count();
+    let (holds, line) = hold.holds(clock(), unheard, limit);
+    if let Some(line) = line {
+        log_hold(line, limit);
+    }
+    holds.then_some(hold.since)
+}
+
+/// The placements of a pass (spec #157 B, 4.3 from step 4), from the view `number` of `lead`.
+async fn place(
+    ctl: &Controller,
+    lead: LeadToken,
+    number: u64,
+    nodes: Option<Vec<(Node, u64)>>,
+    lane: Lane<'_>,
+    max_per_node: usize,
+) -> Result<usize, ScheduleError> {
     let handed;
     let world = match lane {
         Lane::Given(w) => w,
@@ -460,10 +566,11 @@ async fn pass(
 }
 
 /// The lead is over: the view, its feed, the `World` and the state are dropped, and the paused
-/// state starts again (a pause of the next lead is its own).
+/// state and the hold start again (a pause or a hold of the next lead is its own).
 fn lost(ctl: &Controller, memory: &mut Memory) {
     ctl.views.forget();
     memory.pause = view::Pause::default();
+    memory.lead = None;
 }
 
 /// The pass's own confirmation of the lead: the lead it confirmed, and the confirmation's read
@@ -488,7 +595,6 @@ async fn settled_view(
         Ok(number) => {
             let by = tokio::time::Instant::now() + torngat_store::READ_TIMEOUT;
             if ctl.views.synced(number, index, by).await {
-                ctl.views.set_state(SchedulerState::Placing);
                 return Ok(number);
             }
             // Its feed may have unsettled it meanwhile (a lag, an end): that reason holds.
@@ -504,9 +610,8 @@ async fn settled_view(
             memory.settles.count(why);
             tracing::info!(why = ?why, settles = %memory.settles, "the scheduler's view was built");
             if let Some(line) = memory.pause.settled(clock()) {
-                log(line, &memory.settles);
+                log(line, view::STORE_UNANSWERED, &memory.settles);
             }
-            ctl.views.set_state(SchedulerState::Placing);
             Ok(number)
         }
         Err(ScheduleError::Store(e @ (StoreError::NotLeader { .. } | StoreError::Closed))) => {
@@ -523,17 +628,16 @@ async fn settled_view(
 fn paused(ctl: &Controller, memory: &mut Memory, now: Instant, e: StoreError) -> ScheduleError {
     memory.settles.failed += 1;
     let (state, line) = memory.pause.failed(now);
-    ctl.views.set_state(state);
+    ctl.views.set_state(state, now);
     if let Some(line) = line {
-        log(line, &memory.settles);
+        log(line, view::STORE_UNANSWERED, &memory.settles);
         tracing::warn!(error = %e, "the scheduler's view could not be built");
     }
     ScheduleError::NotSettled(e)
 }
 
-/// Logs `line`, with the builds of the view so far.
-fn log(line: view::Line, settles: &view::Settles) {
-    let reason = view::STORE_UNANSWERED;
+/// Logs `line` of a pause for `reason`, with the builds of the view so far.
+fn log(line: view::Line, reason: &str, settles: &view::Settles) {
     match line {
         view::Line::Paused { tries } => tracing::warn!(
             reason,
@@ -549,10 +653,36 @@ fn log(line: view::Line, settles: &view::Settles) {
             "the scheduler is still paused: nothing is placed"
         ),
         view::Line::Resumed { paused_for, tries } => tracing::info!(
+            reason,
             paused_for_s = paused_for.as_secs(),
             tries,
             %settles,
             "the scheduler places again"
+        ),
+    }
+}
+
+/// Logs `line` of the hold after a new lead, of at most `limit`. Counts only, never a node.
+fn log_hold(line: HoldLine, limit: Duration) {
+    let reason = view::WAITING_FOR_NODES;
+    match line {
+        HoldLine::Waits { nodes } => tracing::info!(
+            reason,
+            nodes,
+            hold_s = limit.as_secs(),
+            "a new lead: the scheduler waits for the nodes that take instances to be heard before \
+             it places"
+        ),
+        HoldLine::Over { unheard: 0, waited } => tracing::info!(
+            reason,
+            waited_ms = waited.as_millis(),
+            "the scheduler places: every node that takes instances was heard in this lead"
+        ),
+        HoldLine::Over { unheard, waited } => tracing::info!(
+            reason,
+            unheard,
+            waited_ms = waited.as_millis(),
+            "the scheduler places: its hold after a new lead ran out with nodes not heard"
         ),
     }
 }

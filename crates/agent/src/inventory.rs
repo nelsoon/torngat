@@ -324,6 +324,8 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         role_removals: Vec::new(),
         roles: Vec::new(),
         reachability: None,
+        // Server-set: the leader's scheduler, shown by the API on its own node only.
+        scheduler: None,
     }
 }
 

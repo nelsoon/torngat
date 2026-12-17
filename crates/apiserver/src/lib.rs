@@ -103,6 +103,10 @@ pub struct AppState {
     pub leader: torngat_members::leader::Leader,
     /// Whether this controller is current as the leader (not used by a route yet).
     pub current: torngat_members::leader::Current,
+    /// What this controller's scheduler says of itself while it leads (#157 PR B2): shown as
+    /// `status.scheduler` on this controller's own node ([`torngat_seam::Seam::node`]) only.
+    /// Empty where no scheduler runs (a standby, a test's state).
+    pub scheduler: torngat_seam::SchedulerStatusHandle,
     /// What kind of member serves it ([`Runs`]).
     pub runs: Runs,
 }

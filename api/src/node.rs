@@ -1241,7 +1241,63 @@ pub struct NodeStatus {
     /// registered since this release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reachability: Option<Reachability>,
+    /// The scheduler of the controller that leads, as it says of itself (#157 PR B2): only on
+    /// that controller's own node, and only in that controller's answer. Server-set: filled by
+    /// the API at each read from the leader's memory, never stored, never taken from the agent
+    /// nor from a client. Display only: no decision reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler: Option<SchedulerStatus>,
 }
+
+/// `status.scheduler` (#157 PR B2): the leader's scheduler, placing or paused with a reason.
+/// Fields this release does not know are skipped (a later release's).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulerStatus {
+    pub state: SchedulerRunState,
+    /// With `paused`: why ([`SCHEDULER_STORE_UNANSWERED`], [`SCHEDULER_WAITING_FOR_NODES`]). A
+    /// lowercase token, so that one a later release adds reads here too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// With `paused`: since when, on the clock of the controller that leads.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub since: Option<time::OffsetDateTime>,
+}
+
+/// `status.scheduler.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchedulerRunState {
+    /// It places instances.
+    Placing,
+    /// It places nothing, for its `reason`.
+    Paused,
+    /// A state of a later release: a node that carries one still reads.
+    #[serde(other)]
+    Unknown,
+}
+
+impl SchedulerRunState {
+    /// Its name, as it is sent and shown.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Placing => "placing",
+            Self::Paused => "paused",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// `status.scheduler.reason`: the store answers the leader's scheduler no barrier, read or
+/// confirmation in time, so it cannot know what is placed, and places nothing.
+pub const SCHEDULER_STORE_UNANSWERED: &str = "store_unanswered";
+
+/// `status.scheduler.reason`: a new lead waits, at most 20 s, for the nodes that take instances
+/// to be heard before it places, so that it does not place everything on the first nodes back.
+pub const SCHEDULER_WAITING_FOR_NODES: &str = "waiting_for_nodes";
 
 /// `status.reachability` (#167 PR 7): whether the leader hears the node, as it last changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3470,6 +3526,150 @@ mod tests {
         }
         let old: Previous = serde_json::from_str(text)?;
         assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
+        Ok(())
+    }
+
+    /// #157 PR B2: the leader's scheduler as it says of itself: absent by default and then not
+    /// written; `placing` alone, `paused` with its reason and time; known answers, only ever added
+    /// to; a later state reads as `unknown`, a later reason as it comes, a later field inside is
+    /// skipped; and a status with it read by a controller or a CLI of the previous release, which
+    /// skips the field (`NodeStatus` does not deny unknown fields).
+    #[test]
+    fn the_scheduler_status_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let without: NodeStatus = serde_json::from_str(r#"{"agent_version":"2026.1.0"}"#)?;
+        assert_eq!(without.scheduler, None);
+        assert!(!serde_json::to_string(&without)?.contains("scheduler"));
+        let placing = r#"{"state":"placing"}"#;
+        let p: SchedulerStatus = serde_json::from_str(placing)?;
+        assert_eq!(
+            p,
+            SchedulerStatus {
+                state: SchedulerRunState::Placing,
+                reason: None,
+                since: None
+            }
+        );
+        assert_eq!(serde_json::to_string(&p)?, placing);
+        let since = time::OffsetDateTime::from_unix_timestamp(1_797_242_400)?;
+        for reason in [SCHEDULER_STORE_UNANSWERED, SCHEDULER_WAITING_FOR_NODES] {
+            let text = format!(
+                r#"{{"state":"paused","reason":"{reason}","since":"2026-12-14T10:00:00Z"}}"#
+            );
+            let paused: SchedulerStatus = serde_json::from_str(&text)?;
+            assert_eq!(
+                paused,
+                SchedulerStatus {
+                    state: SchedulerRunState::Paused,
+                    reason: Some(reason.into()),
+                    since: Some(since)
+                }
+            );
+            assert_eq!(serde_json::to_string(&paused)?, text);
+        }
+        assert_eq!(
+            (SCHEDULER_STORE_UNANSWERED, SCHEDULER_WAITING_FOR_NODES),
+            ("store_unanswered", "waiting_for_nodes")
+        );
+        let later: SchedulerStatus = serde_json::from_str(
+            r#"{"state":"resting","reason":"a_later_reason","more":{"x":1}}"#,
+        )?;
+        assert_eq!(later.state, SchedulerRunState::Unknown);
+        assert_eq!(later.reason.as_deref(), Some("a_later_reason"));
+        assert_eq!(
+            [
+                SchedulerRunState::Placing,
+                SchedulerRunState::Paused,
+                SchedulerRunState::Unknown
+            ]
+            .map(SchedulerRunState::name),
+            ["placing", "paused", "unknown"]
+        );
+        let text = r#"{"agent_version":"2026.1.0","scheduler":{"state":"placing"}}"#;
+        let with: NodeStatus = serde_json::from_str(text)?;
+        assert_eq!(with.scheduler, Some(p));
+        assert!(serde_json::to_string(&with)?.contains(r#""scheduler":{"state":"placing"}"#));
+        /// The status as the previous release reads it (unknown fields skipped).
+        #[derive(Deserialize)]
+        struct Previous {
+            #[serde(default)]
+            agent_version: Option<String>,
+        }
+        let old: Previous = serde_json::from_str(text)?;
+        assert_eq!(old.agent_version.as_deref(), Some("2026.1.0"));
+        Ok(())
+    }
+
+    /// #157 PR B2: nothing decides from `status.scheduler`. Outside tests, only the code that
+    /// defines it (`api/`), shows it in the `controller` role's health, carries it from the
+    /// scheduler to the API (the handle in `crates/seam`, the scheduler's view, the controller,
+    /// `torngatd`'s wiring), fills it in the API's answer and leaves it out of a node's report
+    /// (the agent's, and the controller's reading of one) names it. `torngatd/src/main.rs` also
+    /// holds a task of its own named `scheduler`. A source check over `api/src` and `crates/` (a signal, not a proof: a name built
+    /// from parts would pass it); a new use fails here and needs a change to the
+    /// **`status.scheduler`** entry of `docs/SECURITY-NOTES.md`.
+    #[test]
+    fn nothing_decides_from_the_scheduler_status() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut todo = vec![root.join("api/src"), root.join("crates")];
+        let mut seen = 0;
+        let mut naming = std::collections::BTreeSet::new();
+        // The type, the handle's type, and the field read or set (`.scheduler` as a whole word,
+        // or as a field of a struct literal).
+        let names = |code: &str| {
+            code.contains("SchedulerStatus")
+                || code.contains("scheduler: None")
+                || code.match_indices(".scheduler").any(|(i, m)| {
+                    !code[i + m.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                })
+        };
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d)? {
+                let p = e?.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                if p.is_dir() {
+                    if !["tests", "target"].contains(&name) {
+                        todo.push(p);
+                    }
+                    continue;
+                }
+                if p.extension().is_none_or(|x| x != "rs") || name == "tests.rs" {
+                    continue;
+                }
+                seen += 1;
+                let text = std::fs::read_to_string(&p)?;
+                // The code, not its test module.
+                let code = text
+                    .split("#[cfg(test)]\nmod tests")
+                    .next()
+                    .unwrap_or_default();
+                if names(code) {
+                    let rel = p.strip_prefix(&root)?;
+                    naming.insert(rel.to_string_lossy().into_owned());
+                }
+            }
+        }
+        assert!(seen > 100, "{seen}");
+        let allowed = [
+            "api/src/node.rs",
+            "api/src/node/health.rs",
+            "crates/agent/src/inventory.rs",
+            "crates/apiserver/src/handlers.rs",
+            "crates/apiserver/src/lib.rs",
+            "crates/apiserver/src/testing.rs",
+            "crates/controller/src/lib.rs",
+            "crates/controller/src/scheduler/view.rs",
+            "crates/controller/src/service.rs",
+            "crates/seam/src/lib.rs",
+            "crates/torngatd/src/main.rs",
+            "crates/torngatd/src/standby_api.rs",
+        ];
+        assert_eq!(
+            naming.iter().map(String::as_str).collect::<Vec<_>>(),
+            allowed
+        );
         Ok(())
     }
 

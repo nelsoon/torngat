@@ -150,6 +150,7 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
         leader: torngat_members::leader::Leader::unnamed(store.clone()),
         current: torngat_members::leader::Current::new(store.clone()),
         runs: crate::Runs::Services,
+        scheduler: torngat_seam::SchedulerStatusHandle::default(),
     }
 }
 

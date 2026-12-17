@@ -80,10 +80,14 @@ pub const HEALTH_REMOVAL_UNREADABLE: &str = "removal_unreadable";
 /// `health.reason`: the node's copy of the store cannot catch up by itself
 /// (`status.member_fault`, [`super::MEMBER_FAULT_CANNOT_CATCH_UP`]; #141).
 pub const HEALTH_CANNOT_CATCH_UP: &str = super::MEMBER_FAULT_CANNOT_CATCH_UP;
+/// `health.reason`: the scheduler of the controller that leads places nothing, since the store
+/// answers it no barrier, read or confirmation in time (`status.scheduler`,
+/// [`super::SCHEDULER_STORE_UNANSWERED`]; #157 PR B2). On that controller's own node only.
+pub const HEALTH_STORE_UNANSWERED: &str = super::SCHEDULER_STORE_UNANSWERED;
 
 /// Every health reason this release sets, the node's tokens apart (one a later release adds to
 /// its compute `error` or its `member_fault` is shown as it comes). Only ever added to.
-pub const HEALTH_REASONS: [&str; 12] = [
+pub const HEALTH_REASONS: [&str; 13] = [
     HEALTH_WAITING,
     HEALTH_FORCE_WAITS,
     HEALTH_FORCED,
@@ -96,6 +100,7 @@ pub const HEALTH_REASONS: [&str; 12] = [
     HEALTH_MEMBER_ERROR,
     HEALTH_REMOVAL_UNREADABLE,
     HEALTH_CANNOT_CATCH_UP,
+    HEALTH_STORE_UNANSWERED,
 ];
 
 /// `placement.reason`, reserved (owner's decision Q264): a role that needs configuration before it
@@ -357,7 +362,8 @@ impl Node {
     }
 
     /// A member role (`controller`, `standby-controller`), from fields the API already shows, the
-    /// node's `member_fault` among them: display only, no decision reads it.
+    /// node's `member_fault` and, for `controller`, the leader's `status.scheduler` among them:
+    /// display only, no decision reads it.
     fn member_health(&self, role: Role, removal: Option<&RoleRemoval>) -> Option<RoleHealth> {
         use HealthState as H;
         if let Some(r) = removal {
@@ -392,6 +398,23 @@ impl Node {
             return Some(
                 RoleHealth::new(H::Error, Some(f), message).since(self.status.member_fault_since),
             );
+        }
+        // The leader's word about its own scheduler (#157 PR B2): shown, nothing decides from it.
+        // The hold after a new lead is normal and short: it leaves the role as it is (Q358 b).
+        if let Some(s) = self.status.scheduler.as_ref().filter(|s| {
+            role == Role::Controller
+                && s.state == super::SchedulerRunState::Paused
+                && s.reason.as_deref() != Some(super::SCHEDULER_WAITING_FOR_NODES)
+        }) {
+            let reason = s.reason.as_deref().unwrap_or(HEALTH_STORE_UNANSWERED);
+            let message = if reason == HEALTH_STORE_UNANSWERED {
+                "error: the scheduler places nothing: the store answers it nothing in time; see \
+                 the admin guide, 'A paused scheduler'"
+                    .into()
+            } else {
+                format!("error: the scheduler is paused: {reason}")
+            };
+            return Some(RoleHealth::new(H::Error, Some(reason), message).since(s.since));
         }
         let member = self
             .status
