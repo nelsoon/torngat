@@ -1968,7 +1968,8 @@ fn the_key_prefixes_of_each_side_are_pinned() {
 }
 
 /// The uses of `Seam::unbuilt_operation` (#144 S2-2, owner's decision Q331 a: the three
-/// operations of S2-2 are built, the others still take the store): (file, function, the
+/// operations of S2-2 are built, and the two of S2-3a-1, `Node.RenewCertificate` and
+/// `Member.FirstCertificates`; the others still take the store): (file, function, the
 /// operation it hands the store to, the pull request of step 2 that builds it and removes the
 /// use).
 const UNBUILT: &[(&str, &str, &str, &str)] = &[
@@ -2002,18 +2003,6 @@ const UNBUILT: &[(&str, &str, &str, &str)] = &[
         "LevelHold",
         "S2-3c",
     ),
-    (
-        "crates/controller/src/service.rs",
-        "issue_member_certificates",
-        "MemberCertificates",
-        "S2-3a",
-    ),
-    (
-        "crates/controller/src/service.rs",
-        "renew_certificate",
-        "RenewCertificate",
-        "S2-3a",
-    ),
 ];
 
 /// Keys a serving function that writes names only in a condition of its transaction, never in
@@ -2039,9 +2028,7 @@ const CONDITION_ONLY: &[(&str, &str, &str)] = &[
 const BUILT_BY: &[(&str, &str)] = &[
     ("AdminKeys", "S2-3c"),
     ("LevelHold", "S2-3c"),
-    ("MemberCertificates", "S2-3a"),
     ("Members", "S2-3c"),
-    ("RenewCertificate", "S2-3a"),
 ];
 
 /// S2-2 (spec-144-step2 5.3, test 2's ground): no function of the serving side calls a method of

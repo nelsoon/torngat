@@ -2224,6 +2224,64 @@ mod tests {
         assert!(writes.iter().any(|w| "store.put(k, v)".contains(w)));
     }
 
+    /// Whether `code` names the cluster CA: the type (`torngat_pki::Ca`), a field or binding
+    /// reached as `.ca`, or a call of one of its signing methods (`sign_..`), each as a whole word.
+    fn names_the_ca(code: &str) -> Vec<&'static str> {
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        let found = |what: &str, after_ok: bool| {
+            code.match_indices(what).any(|(i, _)| {
+                let before = code[..i].chars().next_back();
+                let after = code[i + what.len()..].chars().next();
+                !before.is_some_and(|c| ident(c) && !what.starts_with('.'))
+                    && (after_ok || !after.is_some_and(ident))
+            })
+        };
+        let mut named = Vec::new();
+        if found("torngat_pki::Ca", false) {
+            named.push("torngat_pki::Ca");
+        }
+        if found(".ca", false) {
+            named.push(".ca");
+        }
+        if found("sign_", true) {
+            named.push("sign_");
+        }
+        named
+    }
+
+    /// #144 S2-3a-1: the serving side's control code (the control service, its `Sync` streams and
+    /// the node index) names no CA. It reaches the certificates through the controller program's
+    /// operations (`Node.RenewCertificate`, `Member.FirstCertificates`) on its handle, which signs
+    /// on the other side. A source check, on the code without its comments and tests: a CA
+    /// reached under another name would pass it.
+    #[test]
+    fn the_serving_control_code_names_no_ca() {
+        let files = [
+            ("service.rs", include_str!("service.rs")),
+            ("sync_service.rs", include_str!("sync_service.rs")),
+            ("node_index.rs", include_str!("node_index.rs")),
+            ("node_index/sync.rs", include_str!("node_index/sync.rs")),
+        ];
+        let named: Vec<(&str, Vec<&str>)> = files
+            .iter()
+            .map(|(f, src)| (*f, names_the_ca(&without_comments(before_test_module(src)))))
+            .filter(|(_, n)| !n.is_empty())
+            .collect();
+        assert!(
+            named.is_empty(),
+            "serving control code names the CA: {named:?}"
+        );
+        // The matcher itself: each form is seen, as a whole word only.
+        assert_eq!(
+            names_the_ca("let ca: &torngat_pki::Ca = self.ctl.ca.as_ref(); ca.sign_peer(k)"),
+            ["torngat_pki::Ca", ".ca", "sign_"]
+        );
+        assert!(
+            names_the_ca("self.cancelled; resign_status(e); torngat_pki::CaError; x.cab")
+                .is_empty()
+        );
+    }
+
     /// Every control RPC authenticates its caller first, with
     /// `identity::authenticate(&self.ctl.seam, &req).await?`, but `Heartbeat`, the one named
     /// exception, which makes the same checks through `heartbeat_check(..).await?` (the node
@@ -2439,8 +2497,18 @@ mod tests {
         let crates = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
         let mut found = std::collections::BTreeMap::new();
         let mut scanned = 0;
-        // `local`: the agent's socket (#144 step 1, S1-6), which carries no key either.
-        for krate in ["controller", "torngatd", "peer", "agent", "local"] {
+        // `local`: the agent's socket (#144 step 1, S1-6), which carries no key either. `seam`
+        // and `apiserver`: the serving program's handle and the API (#144 S2-3a-1), which reach
+        // the controller program's operations and never read a key.
+        for krate in [
+            "controller",
+            "torngatd",
+            "peer",
+            "agent",
+            "local",
+            "seam",
+            "apiserver",
+        ] {
             let mut dirs = vec![crates.join(krate).join("src")];
             while let Some(dir) = dirs.pop() {
                 for e in std::fs::read_dir(&dir).unwrap() {

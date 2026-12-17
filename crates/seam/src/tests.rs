@@ -924,3 +924,38 @@ async fn a_project_s_volume_key_is_found_by_the_seam_s_paths() {
     assert!(rec.wrapped.is_none() && rec.scope == scope);
     store.shutdown().await.unwrap();
 }
+
+/// #144 S2-3a-1: a handle given no operations that sign (a controller without the cluster CA, a
+/// test's handle) refuses both, with the refusal the control service gave before
+/// (`UNIMPLEMENTED`), and reads nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handle_without_operations_refuses_them() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None);
+    let unimplemented = |r: Result<(), OpError>, message: &str| match r {
+        Err(OpError::Unimplemented(m)) => assert_eq!(m, message),
+        r => panic!("{r:?}"),
+    };
+    unimplemented(
+        seam.renews_certificates(),
+        "this controller does not renew certificates",
+    );
+    unimplemented(
+        seam.issues_member_certificates(),
+        "this controller does not issue member certificates",
+    );
+    let r = seam
+        .renew_certificate(n("n1"), Uuid::now_v7(), b"csr".to_vec())
+        .await
+        .map(drop);
+    unimplemented(r, "this controller does not renew certificates");
+    let r = seam
+        .first_certificates(n("n1"), b"cert".to_vec(), b"csr".to_vec(), Vec::new())
+        .await
+        .map(drop);
+    unimplemented(r, "this controller does not issue member certificates");
+    // Its `Debug` names its caller only, as before.
+    assert_eq!(format!("{seam:?}"), "Seam { caller: Serving, .. }");
+    store.shutdown().await.unwrap();
+}
