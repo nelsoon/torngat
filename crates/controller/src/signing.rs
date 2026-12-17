@@ -146,19 +146,11 @@ fn resign_err(e: ResignError) -> OpError {
     }
 }
 
-/// The codes `member_certs::issue` answers with ([`refusal`] maps each;
-/// `tests::issue_answers_only_the_codes_refusal_maps` pins the list against its source).
-const ISSUE_CODES: [tonic::Code; 4] = [
-    tonic::Code::PermissionDenied,
-    tonic::Code::InvalidArgument,
-    tonic::Code::Unavailable,
-    tonic::Code::Internal,
-];
-
 /// `member_certs::issue`'s refusal, by its code and with its message: the control service's answer
 /// from it is the one it gave before. An internal error was logged with its detail where it
-/// happened; its message is `internal error`. A code outside [`ISSUE_CODES`] cannot come (a test
-/// pins them): it would be answered as internal.
+/// happened; its message is `internal error`. No other code comes
+/// (`tests::issue_answers_only_the_codes_refusal_maps` pins the four from `issue`'s source); one
+/// would be answered as internal.
 fn refusal(s: tonic::Status) -> OpError {
     let m = s.message().to_owned();
     match s.code() {
@@ -177,6 +169,14 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    /// The codes `member_certs::issue` answers with, each of which [`refusal`] maps.
+    const ISSUE_CODES: [tonic::Code; 4] = [
+        tonic::Code::PermissionDenied,
+        tonic::Code::InvalidArgument,
+        tonic::Code::Unavailable,
+        tonic::Code::Internal,
+    ];
 
     /// The body of `fn <name>(` in `src`, to the end of the item (`\n}\n`).
     fn body<'a>(src: &'a str, name: &str) -> &'a str {
