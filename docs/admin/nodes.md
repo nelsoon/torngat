@@ -453,8 +453,9 @@ The controller that leads places the new instances. `torngat node get <node>` on
 The field is the leading controller's word about itself, kept in its memory: it is only on that controller's own node,
 only in the answers of that controller (another controller's answer, or a standby's, never has it), and it is never
 stored. When the store cannot be read at all, the API answers `503` and the field cannot be read: the `503` is the
-signal then. When the store has just stopped answering, the field can still say `placing` for about 15 seconds (the
-time the scheduler gives a write and a read). Operations of instances that reached their state (an instance that
+signal then. When the store has just stopped answering, the field can still say `placing` for up to about 20 seconds
+(the scheduler's pass under way ends after the time it gives a write and a read, and the next one finds the store
+silent after the time it gives a read). Operations of instances that reached their state (an instance that
 runs, or stopped) are completed by the same scheduler: while it is paused for its store, they wait too; while it waits
 for its nodes, they do not.
 

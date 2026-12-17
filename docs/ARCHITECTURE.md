@@ -658,8 +658,9 @@ the lead, or for 20 s, the agent's longest wait between connection attempts (`PL
 `waiting_for_nodes`; the hold is over for the rest of the lead once it ends. The same pass
 completes the operations of instances that reached their state, from its view (which keeps them
 as due), up to 256 a pass, 64 in flight in a window of their own beside the placements' (whose
-gate must keep meaning "every placement call ended"); the hold does not hold them, and an
-unknown answer to one leaves the view settled. The round no longer completes operations. The
+gate must keep meaning "every placement call ended"); the hold does not hold them, an
+unknown answer to one leaves the view settled, and after the first store error or unknown answer
+the pass starts no other, so a silent store costs it one wave, not one per wave. The round no longer completes operations. The
 scheduler's state is shown by the API on the leader's own node as `status.scheduler` (`placing`,
 or `paused` with its reason and since when), from memory and never stored, through a handle the
 scheduler writes and the API reads (`torngat_seam::SchedulerStatusHandle`); `paused` for
