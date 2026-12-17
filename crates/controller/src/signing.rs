@@ -23,7 +23,6 @@ use uuid::Uuid;
 use crate::identity::{self, ResignError};
 
 /// The operations that sign, with the store and the CA.
-#[derive(Clone)]
 pub struct Signing {
     store: Store,
     ca: Arc<Ca>,
@@ -90,7 +89,7 @@ impl Operations for Signing {
 /// read, so an identity changed meanwhile gives no certificate. It reads the identity and then
 /// the node record, and refuses in the order the control service did before (decommissioned
 /// first), so that a node gets the answers it got.
-pub async fn renew_certificate(
+async fn renew_certificate(
     store: &Store,
     ca: &Ca,
     node: &Name,

@@ -1312,12 +1312,7 @@ impl Control for ControlService {
         let issued = self
             .ctl
             .seam
-            .first_certificates(
-                me.name.clone(),
-                der,
-                r.peer_csr_der,
-                r.controller_csr_der,
-            )
+            .first_certificates(me.name.clone(), der, r.peer_csr_der, r.controller_csr_der)
             .await
             .map_err(op_status);
         if let Err(e) = &issued {

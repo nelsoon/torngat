@@ -24,7 +24,7 @@ use super::OpError;
 pub type OpFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, OpError>> + Send + 'a>>;
 
 /// A certificate an operation signed: its chain (PEM) and its expiry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Certificate {
     pub chain_pem: String,
     pub not_after: OffsetDateTime,
@@ -32,7 +32,7 @@ pub struct Certificate {
 
 /// What `Member.FirstCertificates` gives: the member's Raft id, its peer certificate and, when
 /// asked, its controller certificate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct FirstCertificates {
     pub member: NodeId,
     pub peer: Certificate,

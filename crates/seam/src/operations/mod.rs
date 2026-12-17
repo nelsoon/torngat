@@ -28,8 +28,8 @@ use torngat_store::StoreError;
 pub(crate) use remove::remove_between;
 pub use remove::remove_node;
 pub use renewal::set_renewal_token;
-pub(crate) use signing::{NO_MEMBER_CERTIFICATES, NO_RENEWAL};
 pub use signing::{Certificate, FirstCertificates, OpFuture, Operations};
+pub(crate) use signing::{NO_MEMBER_CERTIFICATES, NO_RENEWAL};
 #[cfg(test)]
 pub(crate) use volume::destroy_between;
 pub use volume::{VolumeKeyRecord, destroy_volume_key};

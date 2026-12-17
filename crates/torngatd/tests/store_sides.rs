@@ -233,7 +233,12 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     (
         "crates/controller/src/identity.rs",
         "identity_record",
-        &[Serving, Controller, Op("Join.*"), Op("Node.RenewCertificate")],
+        &[
+            Serving,
+            Controller,
+            Op("Join.*"),
+            Op("Node.RenewCertificate"),
+        ],
     ),
     (
         "crates/controller/src/identity.rs",
