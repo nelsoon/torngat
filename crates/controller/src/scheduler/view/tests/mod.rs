@@ -271,6 +271,9 @@ async fn a_placement_is_decided_only_by_the_confirmed_leader() {
     let (_dir, ctl) = controller().await;
     put_node(&ctl, "n1", 1024, true).await;
     put_instance(&ctl, "a", instance("a", None, &[])).await;
+    // #157 PR B2: and an operation due, which the same loop completes.
+    let op = Uuid::now_v7();
+    put_instance(&ctl, "done", due("done", op)).await;
     ctl.store.refuse_confirmations(true);
     let before = ctl.store.op_counts();
     let task = tokio::spawn(super::super::run(ctl.clone(), Duration::from_millis(20)));
@@ -280,6 +283,7 @@ async fn a_placement_is_decided_only_by_the_confirmed_leader() {
         before,
         "no barrier, no read, no placement"
     );
+    assert!(!completed(&ctl, "done", op).await, "no completion");
     assert!(ctl.views.current().is_none(), "no view");
     assert_eq!(ctl.scheduler_state(), None);
     ctl.store.refuse_confirmations(false);
@@ -452,6 +456,8 @@ fn any_instance(r: &mut torngat_store::testnet::SplitMix64, name: &str, m: &Mode
         return b"{\"metadata\": 7".to_vec();
     }
     let mut v: Value = serde_json::from_slice(&instance(name, None, &[])).unwrap();
+    // #157 PR B2: an operation pending on each (due once it is finished), drawing nothing.
+    v["status"]["pending_operation"] = json!(Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()));
     v["spec"]["memory_mib"] = json!([64, 128, 512][r.below(3) as usize]);
     match r.below(5) {
         0 | 1 => {}
@@ -580,6 +586,7 @@ async fn the_view_equals_a_full_read() {
         .and_then(|s| s.parse::<u64>().ok())
         .map_or(8, |n| n.max(8));
     let mut compared = 0;
+    let mut due_compared = 0;
     for seed in 0..seeds {
         let mut r = torngat_store::testnet::SplitMix64::new(seed);
         let (_dir, ctl) = controller().await;
@@ -608,6 +615,15 @@ async fn the_view_equals_a_full_read() {
             let rows = list_all(&ctl.store, &keys::all_instances().unwrap())
                 .await
                 .unwrap();
+            // #157 PR B2: the operations due, as the view holds them and as a scan finds them.
+            let due_keys = |d: Vec<(torngat_store::Key, u64, Arc<Instance>)>| -> Vec<(String, u64)> {
+                d.iter().map(|(k, r, _)| (k.as_str().to_owned(), *r)).collect()
+            };
+            let scanned = due_keys(crate::ops::scan_due(rows.clone()));
+            let lead = ctl.store.lead_token().unwrap();
+            let held = due_keys(ctl.views.due(number, &lead, usize::MAX).unwrap());
+            assert_eq!(held, scanned, "seed {seed} step {step}: due");
+            due_compared += usize::from(!scanned.is_empty());
             let full = tally(&full_nodes, rows);
             let view_nodes = ctl.views.nodes(number).unwrap();
             assert_eq!(
@@ -634,6 +650,7 @@ async fn the_view_equals_a_full_read() {
         compared >= 40,
         "{compared} steps with instances counted and pending"
     );
+    assert!(due_compared >= 40, "{due_compared} steps with operations due");
 }
 
 /// Writes more changes than a watch holds, so that one not drained lags.
@@ -1328,4 +1345,460 @@ async fn a_controller_that_does_not_lead_has_no_scheduler_state() {
     assert_eq!(ctl.scheduler_state(), None);
     assert!(ctl.views.current().is_none());
     ctl.store.shutdown().await.unwrap();
+}
+
+/// The hold of the tests that turn it on: the product's.
+const HOLD: Duration = crate::PLACEMENT_HOLD;
+
+/// `ctl`'s scheduler waiting for its nodes since `since`.
+fn waiting(since: Instant) -> Option<SchedulerState> {
+    Some(SchedulerState::Paused {
+        reason: WAITING_FOR_NODES,
+        since,
+        tries: 0,
+    })
+}
+
+/// What the API shows of `ctl`'s scheduler: its state and reason.
+fn shown(ctl: &Controller) -> Option<(torngat_api::node::SchedulerRunState, Option<String>)> {
+    ctl.scheduler_status().get().map(|s| (s.state, s.reason))
+}
+
+/// #157 PR B2 (owner's decisions Q299 b, Q359 a; spec 4.7): with the hold on, a new lead places
+/// nothing until every node that takes instances was heard in it, or for the hold at most. Case 1:
+/// two such nodes, one heard: nothing placed, the state `paused` / `waiting_for_nodes` since the
+/// lead began, also as the API shows it, no write and the `World` not taken; the second heard:
+/// placed. Case 2: the second never heard: placed once the hold ran out (on the first). Case 3: no
+/// such node: the hold is over at once. Case 4: a heartbeat older than the lead's start does not
+/// count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_lead_places_nothing_until_its_nodes_are_heard() {
+    use torngat_api::node::SchedulerRunState::{Paused, Placing};
+    let s = |n| Duration::from_secs(n);
+    // Cases 1 and 2.
+    for heard in [true, false] {
+        let (_dir, st) = store().await;
+        let ctl = controller_of(st).with_placement_hold(HOLD);
+        put_node(&ctl, "n1", 1024, false).await;
+        put_node(&ctl, "n2", 1024, false).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        let t0 = Instant::now();
+        ctl.live.touch_at(node_uid("n1"), t0);
+        let lead = ctl.store.lead_token().unwrap();
+        let world = crate::disks::World::read(&ctl.store)
+            .await
+            .unwrap()
+            .unwrap();
+        ctl.views.hand_world(lead, world);
+        assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 0);
+        assert_eq!(ctl.scheduler_state(), waiting(t0));
+        assert_eq!(shown(&ctl), Some((Paused, Some(WAITING_FOR_NODES.into()))));
+        let writes = ctl.store.op_counts().1;
+        assert_eq!(loop_pass(&ctl, t0 + s(19)).await.unwrap(), 0);
+        assert_eq!(ctl.store.op_counts().1, writes, "nothing written");
+        assert_eq!(on(&ctl, "a").await, None);
+        assert_eq!(ctl.scheduler_state(), waiting(t0), "since the lead began");
+        let at = if heard {
+            ctl.live.touch_at(node_uid("n2"), t0 + s(1));
+            t0 + s(2)
+        } else {
+            t0 + HOLD
+        };
+        // Its `World` was not used: still there for the pass that places.
+        assert!(ctl.views.take_world(&lead).is_some(), "the World not taken");
+        assert_eq!(loop_pass(&ctl, at).await.unwrap(), 1, "heard: {heard}");
+        assert_eq!(ctl.scheduler_state(), Some(SchedulerState::Placing));
+        assert_eq!(shown(&ctl), Some((Placing, None)));
+        ctl.store.shutdown().await.unwrap();
+    }
+    // Case 3: no node that takes instances.
+    let (_dir, st) = store().await;
+    let ctl = controller_of(st).with_placement_hold(HOLD);
+    let t0 = Instant::now();
+    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 0);
+    assert_eq!(ctl.scheduler_state(), Some(SchedulerState::Placing));
+    ctl.store.shutdown().await.unwrap();
+    // Case 4: both nodes heard before the lead began, then again in it.
+    let (_dir, st) = store().await;
+    let ctl = controller_of(st).with_placement_hold(HOLD);
+    put_node(&ctl, "n1", 1024, false).await;
+    put_node(&ctl, "n2", 1024, false).await;
+    put_instance(&ctl, "a", instance("a", None, &[])).await;
+    let t0 = Instant::now();
+    for n in ["n1", "n2"] {
+        ctl.live.touch_at(node_uid(n), t0 - s(1));
+    }
+    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 0, "heard before the lead");
+    assert_eq!(ctl.scheduler_state(), waiting(t0));
+    for n in ["n1", "n2"] {
+        ctl.live.touch_at(node_uid(n), t0 + s(1));
+    }
+    assert_eq!(loop_pass(&ctl, t0 + s(1)).await.unwrap(), 1);
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// #157 PR B2: once the hold of a lead is over it stays over: a node that takes instances and is
+/// not heard (added after the hold ended) holds nothing in the same lead, and neither does a pass
+/// whose confirmation failed between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hold_is_not_started_again_in_the_same_lead() {
+    let (_dir, s) = store().await;
+    let ctl = controller_of(s.with_timeouts(Duration::from_secs(60), Duration::from_millis(300)))
+        .with_placement_hold(HOLD);
+    put_node(&ctl, "n1", 1024, false).await;
+    put_instance(&ctl, "a", instance("a", None, &[])).await;
+    let t0 = Instant::now();
+    ctl.live.touch_at(node_uid("n1"), t0);
+    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 1, "every node heard");
+    put_node(&ctl, "n2", 1024, false).await;
+    put_instance(&ctl, "b", instance("b", None, &[])).await;
+    assert_eq!(loop_pass(&ctl, t0 + Duration::from_secs(1)).await.unwrap(), 1);
+    assert_eq!(on(&ctl, "b").await, Some(n("n1")));
+    // A pass that fails at its view (the store stalled), then one that builds it again.
+    ctl.store
+        .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    ctl.views.unsettle(ctl.views.current().unwrap().0, Why::Unknown);
+    put_instance(&ctl, "c", instance("c", None, &[])).await;
+    let r = loop_pass(&ctl, t0 + Duration::from_secs(2)).await;
+    assert!(matches!(r, Err(ScheduleError::NotSettled(_))), "{r:?}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let by = tokio::time::Instant::now() + Duration::from_secs(10);
+    while on(&ctl, "c").await.is_none() {
+        assert!(tokio::time::Instant::now() < by, "placed without a new hold");
+        let _ = loop_pass(&ctl, t0 + Duration::from_secs(3)).await;
+    }
+    assert_eq!(ctl.scheduler_state(), Some(SchedulerState::Placing));
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// #157 PR B2: a new lead of the same controller holds again: the lead handed away and back, a
+/// node heard only in the first lead holds the next one's placements until it is heard again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_lead_holds_again() {
+    let (_dirs, stores) = three().await;
+    let first = ready(&stores).await;
+    let ctl = controller_of(first.clone()).with_placement_hold(HOLD);
+    put_node(&ctl, "n1", 1024, true).await;
+    put_instance(&ctl, "a", instance("a", None, &[])).await;
+    assert_eq!(schedule_once(&ctl, None).await.unwrap(), 1);
+    let other = stores.iter().find(|s| s.id() != first.id()).unwrap();
+    hand(&stores, &first, other.id()).await;
+    hand(&stores, other, first.id()).await;
+    put_instance(&ctl, "b", instance("b", None, &[])).await;
+    let t1 = Instant::now();
+    assert_eq!(loop_pass(&ctl, t1).await.unwrap(), 0, "a new lead holds");
+    assert_eq!(ctl.scheduler_state(), waiting(t1));
+    ctl.live.touch_at(node_uid("n1"), t1);
+    assert_eq!(loop_pass(&ctl, t1).await.unwrap(), 1);
+    assert_eq!(on(&ctl, "b").await, Some(n("n1")));
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+}
+
+/// Puts node `name`, never heard, with `spec`, `phase` and the compute report `compute`.
+async fn put_node_as(ctl: &Controller, name: &str, spec: Value, phase: &str, compute: Value) {
+    let node = json!({
+        "metadata": {"name": name, "scope": torngat_api::Scope::Platform, "uid": node_uid(name), "generation": 1},
+        "spec": spec,
+        "status": {"phase": phase, "compute": compute, "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 30}]}},
+    });
+    ctl.store
+        .put(
+            keys::node(&n(name)).unwrap(),
+            serde_json::to_vec(&node).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+}
+
+/// #157 PR B2 (owner's decision Q362 b): the hold waits only for the `active` nodes that take
+/// instances by their record: not for one closed by an administrator, one whose compute side is
+/// not ready, one without `compute`, nor one that is not `active`. A node that takes instances
+/// and is not heard holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hold_waits_only_for_nodes_that_take_instances() {
+    let (_dir, st) = store().await;
+    let ctl = controller_of(st).with_placement_hold(HOLD);
+    put_node(&ctl, "n1", 1024, false).await;
+    let active = json!({"state": "active"});
+    let compute = json!({"roles": ["compute"]});
+    put_node_as(
+        &ctl,
+        "closed",
+        json!({"roles": ["compute"], "placement": "ineligible"}),
+        "active",
+        active.clone(),
+    )
+    .await;
+    put_node_as(&ctl, "held", compute.clone(), "active", json!({"state": "held"})).await;
+    put_node_as(&ctl, "storage", json!({"roles": ["storage"]}), "active", Value::Null).await;
+    put_node_as(&ctl, "joining", compute.clone(), "joining", active.clone()).await;
+    put_instance(&ctl, "a", instance("a", None, &[])).await;
+    let t0 = Instant::now();
+    ctl.live.touch_at(node_uid("n1"), t0);
+    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 1, "none of them waited for");
+    // A second controller of the same store, a node that takes instances not heard: it holds.
+    put_node_as(&ctl, "n2", compute, "active", active).await;
+    let other = controller_of(ctl.store.clone()).with_placement_hold(HOLD);
+    other.live.touch_at(node_uid("n1"), t0);
+    put_instance(&ctl, "b", instance("b", None, &[])).await;
+    assert_eq!(loop_pass(&other, t0).await.unwrap(), 0);
+    assert_eq!(other.scheduler_state(), waiting(t0));
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// #157 PR B2 (Q299 b): the hold is 20 s, the agent's longest backoff between ordinary
+/// connection attempts, after which every node that is up has come back to a new leader.
+#[test]
+fn the_hold_is_twenty_seconds_the_agents_longest_wait() {
+    assert_eq!(crate::PLACEMENT_HOLD, Duration::from_secs(20));
+    assert_eq!(
+        crate::PLACEMENT_HOLD,
+        torngat_agent::backoff::Policy::AGENT.max
+    );
+}
+
+/// Instance `name` running on a node the view does not have (so counted on none), its create's
+/// operation `op` pending: due.
+fn due(name: &str, op: Uuid) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(&instance(name, Some("elsewhere"), &[])).unwrap();
+    v["status"]["pending_operation"] = json!(op);
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// Whether instance `name`'s operation `op` is done and its link cleared.
+async fn completed(ctl: &Controller, name: &str, op: Uuid) -> bool {
+    let link = get(ctl, name).await.status.pending_operation;
+    let record = ctl.store.get(&keys::operation(op).unwrap()).await.unwrap();
+    let done = record.is_some_and(|v| {
+        serde_json::from_slice::<torngat_api::operation::Operation>(&v.value)
+            .unwrap()
+            .done
+    });
+    link.is_none() && done
+}
+
+/// #157 PR B2 (Q357 b): the pass completes the due operations in flight, through a window of
+/// their own: with the store's apply held, more than one completion is written before the first
+/// is answered; once it applies, every one is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operations_are_completed_in_flight() {
+    let (_dir, s) = store().await;
+    let long = Duration::from_secs(60);
+    let ctl = controller_of(s.with_timeouts(long, long));
+    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0, "the view");
+    let ops: Vec<(String, Uuid)> = (0..16).map(|i| (format!("d{i}"), Uuid::now_v7())).collect();
+    for (name, op) in &ops {
+        put_instance(&ctl, name, due(name, *op)).await;
+    }
+    let writes = ctl.store.op_counts().1;
+    let until_ = tokio::time::Instant::now() + Duration::from_secs(3);
+    ctl.store.stall_apply_until(until_).unwrap();
+    let pass = tokio::spawn({
+        let ctl = ctl.clone();
+        async move { loop_pass(&ctl, Instant::now()).await }
+    });
+    let st = ctl.store.clone();
+    assert!(
+        until(Duration::from_secs(2), || st.op_counts().1 >= writes + 2).await,
+        "{} written while none is answered",
+        st.op_counts().1 - writes
+    );
+    assert!(tokio::time::Instant::now() < until_, "still held");
+    assert!(!pass.is_finished());
+    assert_eq!(pass.await.unwrap().unwrap(), 0);
+    for (name, op) in &ops {
+        assert!(completed(&ctl, name, *op).await, "{name}");
+    }
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// #157 PR B2 (Q357 b): a backlog of due operations larger than a pass takes never holds a
+/// placement: the first pass places the pending instance and completes as many as its cap, the
+/// next the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completion_does_not_starve_placement() {
+    use crate::ops::COMPLETE_CAP;
+    let (_dir, ctl) = controller().await;
+    put_node(&ctl, "n1", 1024, true).await;
+    let backlog = COMPLETE_CAP + 10;
+    for i in 0..backlog {
+        let name = format!("d{i:03}");
+        put_instance(&ctl, &name, due(&name, Uuid::now_v7())).await;
+    }
+    put_instance(&ctl, "p", instance("p", None, &[])).await;
+    let pass = |ctl: Controller| async move {
+        super::super::pass_counted(
+            &ctl,
+            None,
+            Lane::Handed,
+            MAX_INSTANCES_PER_NODE,
+            &Instant::now,
+        )
+        .await
+        .unwrap()
+    };
+    let first = pass(ctl.clone()).await;
+    assert_eq!((first.placed, first.completed), (1, COMPLETE_CAP));
+    assert_eq!(on(&ctl, "p").await, Some(n("n1")));
+    let second = pass(ctl.clone()).await;
+    assert_eq!((second.placed, second.completed), (0, 10));
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// #157 PR B2: a pass with nothing due reads no instance and no operation (no scan): it completes
+/// from its view; with one due, it reads that operation and writes one transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_with_nothing_due_reads_no_instance_and_no_operation() {
+    let (_dir, ctl) = controller().await;
+    put_node(&ctl, "n1", 1024, true).await;
+    put_instance(&ctl, "a", instance("a", Some("n1"), &[])).await;
+    // Its operation pending and not finished: placed, not running yet.
+    let mut v: Value = serde_json::from_slice(&instance("b", Some("n1"), &[])).unwrap();
+    v["status"]["phase"] = json!("scheduled");
+    v["status"]["pending_operation"] = json!(Uuid::now_v7());
+    put_instance(&ctl, "b", serde_json::to_vec(&v).unwrap()).await;
+    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0, "the view");
+    let before = ctl.store.op_counts();
+    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
+    assert_eq!(ctl.store.op_counts(), before, "no read, no write");
+    let op = Uuid::now_v7();
+    put_instance(&ctl, "c", due("c", op)).await;
+    let (reads, writes) = ctl.store.op_counts();
+    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
+    let (r2, w2) = ctl.store.op_counts();
+    assert_eq!((r2 - reads, w2 - writes), (1, 1), "its operation read, one write");
+    assert!(completed(&ctl, "c", op).await);
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// #157 PR B2 (spec section 10): the due list comes only from a view that is settled and of the
+/// caller's lead; none from one of another lead or one no longer settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_completed_from_a_view_that_is_not_settled_or_of_another_lead() {
+    let (_dir, ctl) = controller().await;
+    let op = Uuid::now_v7();
+    put_instance(&ctl, "c", due("c", op)).await;
+    ctl.store.confirm_leader().await.unwrap();
+    let lead = ctl.store.lead_token().unwrap();
+    let number = build(&ctl, &lead).await.unwrap();
+    let keys = |d: Option<Vec<(torngat_store::Key, u64, Arc<Instance>)>>| {
+        d.map(|d| d.into_iter().map(|(k, ..)| k).collect::<Vec<_>>())
+    };
+    assert_eq!(keys(ctl.views.due(number, &lead, 8)), Some(vec![ikey("c")]));
+    assert_eq!(keys(ctl.views.due(number, &lead, 0)), Some(vec![]), "its cap");
+    let (_odir, other, theirs) = other_lead().await;
+    assert_eq!(keys(ctl.views.due(number, &theirs, 8)), None, "another lead");
+    ctl.views.unsettle(number, Why::Unknown);
+    assert_eq!(keys(ctl.views.due(number, &lead, 8)), None, "not settled");
+    assert!(!completed(&ctl, "c", op).await);
+    other.shutdown().await.unwrap();
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// #157 PR B2: a completion whose write answers `Unavailable` (the apply held beyond the write's
+/// timeout) leaves the view settled: it takes no room, and its conditions make a second try
+/// harmless. It lands once the store applies, and the next pass builds no view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_answer_to_a_completion_does_not_unsettle_the_view() {
+    let (_dir, s) = store().await;
+    let ctl = controller_of(s.with_timeouts(Duration::from_secs(60), Duration::from_millis(300)));
+    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0, "the view");
+    let op = Uuid::now_v7();
+    put_instance(&ctl, "c", due("c", op)).await;
+    let writes = ctl.store.op_counts().1;
+    let held = tokio::time::Instant::now() + Duration::from_secs(2);
+    ctl.store.stall_apply_until(held).unwrap();
+    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
+    assert_eq!(ctl.store.op_counts().1 - writes, 1, "its write was sent");
+    assert!(ctl.views.current().unwrap().2, "still settled");
+    tokio::time::sleep_until(held).await;
+    let by = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !completed(&ctl, "c", op).await {
+        assert!(tokio::time::Instant::now() < by, "the late write landed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
+    assert_eq!(settles(&ctl, Why::First).await, 1, "no view built again");
+    assert_eq!(settles(&ctl, Why::Unknown).await, 0);
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// Captures what `f` logs at info and above, as text.
+fn logged(f: impl FnOnce()) -> String {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+}
+
+/// #157 PR B2 (spec 4.7): the paused reason is in the state and in the log lines, for both
+/// reasons: `store_unanswered` (a build that failed) and `waiting_for_nodes` (the hold after a
+/// new lead), whose lines give counts only.
+#[test]
+fn the_paused_reason_is_in_the_state_and_the_log_line() {
+    let t0 = Instant::now();
+    let mut p = Pause::default();
+    let (state, line) = p.failed(t0);
+    assert!(matches!(state, SchedulerState::Paused { reason, .. } if reason == "store_unanswered"));
+    let text = logged(|| super::super::log(line.unwrap(), STORE_UNANSWERED, &Settles::default()));
+    assert!(text.contains(r#"reason="store_unanswered""#), "{text}");
+    let text = logged(|| {
+        super::super::log(
+            Line::Resumed {
+                paused_for: Duration::from_secs(3),
+                tries: 2,
+            },
+            STORE_UNANSWERED,
+            &Settles::default(),
+        )
+    });
+    assert!(text.contains(r#"reason="store_unanswered""#), "{text}");
+    assert_eq!(WAITING_FOR_NODES, "waiting_for_nodes");
+    for line in [
+        HoldLine::Waits { nodes: 3 },
+        HoldLine::Over {
+            unheard: 0,
+            waited: Duration::from_secs(4),
+        },
+        HoldLine::Over {
+            unheard: 2,
+            waited: HOLD,
+        },
+    ] {
+        let text = logged(|| super::super::log_hold(line, HOLD));
+        assert!(text.contains(r#"reason="waiting_for_nodes""#), "{text}");
+    }
+    // The hold's own lines: once when it starts, once when it ends.
+    let lead = || Hold::new(t0);
+    let mut l = lead();
+    assert_eq!(l.holds(t0, 2, HOLD), (true, Some(HoldLine::Waits { nodes: 2 })));
+    assert_eq!(l.holds(t0 + Duration::from_secs(1), 1, HOLD), (true, None));
+    let ended = HoldLine::Over {
+        unheard: 1,
+        waited: HOLD,
+    };
+    assert_eq!(l.holds(t0 + HOLD, 1, HOLD), (false, Some(ended)));
+    assert_eq!(l.holds(t0 + HOLD, 1, HOLD), (false, None), "over");
+    // Over at its first look: nothing to say.
+    assert_eq!(lead().holds(t0, 0, HOLD), (false, None));
 }

@@ -13,6 +13,11 @@
 //! a pass was dropped with writes in flight, or when it did not reach a pass's confirmation in
 //! time; and it is dropped when the lead it was built in is over. Its feed makes no store call.
 //!
+//! It also keeps the instances whose pending operation is finished (#157 PR B2, owner's decision
+//! Q357 b): the scheduler's pass completes them from it, beside its placements. And what the
+//! scheduler says of itself is told to the API through [`torngat_seam::SchedulerStatusHandle`]
+//! (`status.scheduler`).
+//!
 //! [`Store::barrier`]: torngat_store::Store::barrier
 
 use std::collections::{BTreeMap, HashMap};
@@ -22,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use torngat_api::Name;
 use torngat_api::compute::{Instance, PowerState};
-use torngat_api::node::Node;
+use torngat_api::node::{Node, NodePhase, SchedulerRunState, SchedulerStatus};
 use torngat_store::{Event, Key, LeadToken, Prefix, StoreError, Watch};
 use uuid::Uuid;
 
@@ -47,27 +52,40 @@ pub(super) enum Slot {
 }
 
 impl Slot {
+    #[cfg(test)]
     pub(super) fn of(revision: u64, value: &[u8]) -> Option<Self> {
-        let i: Instance = serde_json::from_slice(value).ok()?;
+        read_instance(revision, value).0
+    }
+
+    fn of_instance(revision: u64, i: Arc<Instance>) -> Option<Self> {
         // One being deleted counts on its node until it is removed, and is never placed. One on
         // no node is neither counted nor placed again: its status says why (the disks pass).
-        match &i.status.node {
-            Some(n) => Some(Slot::On {
+        if let Some(n) = &i.status.node {
+            return Some(Slot::On {
                 node: n.clone(),
                 uid: i.status.node_uid,
                 mem: i.spec.memory_mib,
-            }),
-            None if i.spec.power_state == PowerState::Running
-                && i.metadata.delete_time.is_none() =>
-            {
-                Some(Slot::Pending {
-                    revision,
-                    inst: Arc::new(i),
-                })
-            }
-            None => None,
+            });
         }
+        (i.spec.power_state == PowerState::Running && i.metadata.delete_time.is_none())
+            .then_some(Slot::Pending { revision, inst: i })
     }
+}
+
+/// An instance whose pending operation is finished ([`crate::ops::is_due`]), at its revision,
+/// kept whole for its completion's write.
+pub(crate) type Due = (u64, Arc<Instance>);
+
+/// What the view keeps of the instance record `value`, written at `revision`, from one decode:
+/// what the scheduler counts or places, and whether its operation is due. An instance can be
+/// both. Nothing for a record that does not decode.
+fn read_instance(revision: u64, value: &[u8]) -> (Option<Slot>, Option<Due>) {
+    let Ok(i) = serde_json::from_slice::<Instance>(value) else {
+        return (None, None);
+    };
+    let i = Arc::new(i);
+    let due = crate::ops::is_due(&i).then(|| (revision, i.clone()));
+    (Slot::of_instance(revision, i), due)
 }
 
 /// Why a view was built (again): counted, and in the scheduler's log lines.
@@ -121,6 +139,8 @@ struct View {
     /// Every node record that decodes, by key, with its revision.
     nodes: BTreeMap<Key, (Node, u64)>,
     instances: BTreeMap<Key, Slot>,
+    /// The instances whose operation is due, each gone at its completion's change.
+    due: BTreeMap<Key, Due>,
     nodes_prefix: Prefix,
     /// What a pass asks its feed to hold: every change up to this index.
     sync: tokio::sync::watch::Sender<u64>,
@@ -145,13 +165,23 @@ impl View {
                     None => self.nodes.remove(&e.key),
                 };
             } else {
-                match value.and_then(|v| Slot::of(e.revision, v)) {
-                    Some(s) => self.instances.insert(e.key.clone(), s),
-                    None => self.instances.remove(&e.key),
-                };
+                self.put_instance(&e.key, e.revision, value);
             }
         }
         self.index = revision;
+    }
+
+    /// The instance record `value` (none: deleted) under `key`, written at `revision`.
+    fn put_instance(&mut self, key: &Key, revision: u64, value: Option<&[u8]>) {
+        let (slot, due) = value.map_or((None, None), |v| read_instance(revision, v));
+        match slot {
+            Some(s) => self.instances.insert(key.clone(), s),
+            None => self.instances.remove(key),
+        };
+        match due {
+            Some(d) => self.due.insert(key.clone(), d),
+            None => self.due.remove(key),
+        };
     }
 }
 
@@ -216,7 +246,39 @@ pub(crate) enum SchedulerState {
 
 /// The reason of a scheduler paused because the store answers no barrier, read or confirmation
 /// in time.
-pub(crate) const STORE_UNANSWERED: &str = "store_unanswered";
+pub(crate) const STORE_UNANSWERED: &str = torngat_api::node::SCHEDULER_STORE_UNANSWERED;
+
+/// The reason of a scheduler that waits, after a new lead, for its nodes to be heard (#157 PR B2,
+/// owner's decision Q299 b).
+pub(crate) const WAITING_FOR_NODES: &str = torngat_api::node::SCHEDULER_WAITING_FOR_NODES;
+
+impl SchedulerState {
+    /// As `status.scheduler` shows it, at `now` on the leader's clock: `since` on the wall clock.
+    fn shown(self, now: Instant) -> SchedulerStatus {
+        match self {
+            SchedulerState::Placing => SchedulerStatus {
+                state: SchedulerRunState::Placing,
+                reason: None,
+                since: None,
+            },
+            SchedulerState::Paused { reason, since, .. } => SchedulerStatus {
+                state: SchedulerRunState::Paused,
+                reason: Some(reason.to_owned()),
+                since: Some(
+                    time::OffsetDateTime::now_utc() - now.saturating_duration_since(since),
+                ),
+            },
+        }
+    }
+
+    /// What it says to people: placing, or paused for a reason since when (its tries apart).
+    fn said(self) -> Option<(&'static str, Instant)> {
+        match self {
+            SchedulerState::Placing => None,
+            SchedulerState::Paused { reason, since, .. } => Some((reason, since)),
+        }
+    }
+}
 
 /// How often a paused scheduler says so in the log.
 pub(crate) const PAUSED_LOG_EVERY: Duration = Duration::from_secs(60);
@@ -286,11 +348,85 @@ impl Pause {
     }
 }
 
+/// A line the scheduler logs about the hold after a new lead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldLine {
+    /// It holds: so many nodes that take instances are not heard in this lead yet.
+    Waits { nodes: usize },
+    /// It is over: every node was heard (`unheard` 0), or its time ran out after `waited`.
+    Over { unheard: usize, waited: Duration },
+}
+
+/// The lead the scheduler last confirmed (#157 PR B2), and the hold after it.
+#[derive(Debug)]
+pub(crate) struct Lead {
+    token: LeadToken,
+    pub(crate) hold: Hold,
+}
+
+/// The hold after a new lead: since when the lead is, on the leader's clock (its first
+/// confirmation of it), and whether the hold is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Hold {
+    pub(crate) since: Instant,
+    over: bool,
+    /// Whether it said it holds.
+    told: bool,
+}
+
+impl Hold {
+    pub(crate) fn new(since: Instant) -> Self {
+        Self {
+            since,
+            over: false,
+            told: false,
+        }
+    }
+
+    /// Whether the hold still holds at `now`, with `unheard` of the nodes that take instances
+    /// not heard since the lead began, for at most `limit`; and the line to log. Once over, it
+    /// stays over for the lead.
+    pub(crate) fn holds(
+        &mut self,
+        now: Instant,
+        unheard: usize,
+        limit: Duration,
+    ) -> (bool, Option<HoldLine>) {
+        if self.over {
+            return (false, None);
+        }
+        let waited = now.saturating_duration_since(self.since);
+        if unheard == 0 || waited >= limit {
+            self.over = true;
+            let line = self.told.then_some(HoldLine::Over { unheard, waited });
+            return (false, line);
+        }
+        let line = (!std::mem::replace(&mut self.told, true))
+            .then_some(HoldLine::Waits { nodes: unheard });
+        (true, line)
+    }
+}
+
 /// What a pass keeps from one pass to the next, held for its whole length (one pass at a time).
 #[derive(Debug, Default)]
 pub(crate) struct Memory {
     pub(crate) settles: Settles,
     pub(crate) pause: Pause,
+    /// The lead last confirmed: none before the first confirmation and once a lead is lost.
+    pub(crate) lead: Option<Lead>,
+}
+
+impl Memory {
+    /// The pass confirmed `token` at `now`: a lead other than the one kept starts now, its hold
+    /// not over. The same lead keeps its start (also after a failed confirmation between).
+    pub(crate) fn confirmed(&mut self, token: &LeadToken, now: Instant) {
+        if self.lead.as_ref().is_none_or(|l| l.token != *token) {
+            self.lead = Some(Lead {
+                token: *token,
+                hold: Hold::new(now),
+            });
+        }
+    }
 }
 
 #[derive(Default)]
@@ -302,6 +438,8 @@ struct Shared {
     /// The `World` the round hands over, with the lead it was read in.
     world: Mutex<Option<(LeadToken, World)>>,
     state: Mutex<Option<SchedulerState>>,
+    /// The state as the API shows it (`status.scheduler`).
+    shown: torngat_seam::SchedulerStatusHandle,
     next: AtomicU64,
     /// A test holds every feed: it takes nothing from its watch.
     #[cfg(test)]
@@ -332,6 +470,12 @@ impl Views {
     pub(crate) fn forget(&self) {
         self.drop_view();
         lock(&self.0.state).take();
+        self.0.shown.set(None);
+    }
+
+    /// The handle the API reads the state from (`status.scheduler`).
+    pub(crate) fn shown(&self) -> torngat_seam::SchedulerStatusHandle {
+        self.0.shown.clone()
     }
 
     /// The view and the `World` are dropped (the state is kept).
@@ -346,8 +490,15 @@ impl Views {
         *lock(&self.0.state)
     }
 
-    pub(super) fn set_state(&self, state: SchedulerState) {
-        *lock(&self.0.state) = Some(state);
+    /// Sets the state at `now` on the leader's clock, and tells the API when what it says changed
+    /// (a pause's tries apart, so that its wall-clock `since` stays as first told).
+    pub(super) fn set_state(&self, state: SchedulerState, now: Instant) {
+        let mut held = lock(&self.0.state);
+        let same = held.is_some_and(|h| h.said() == state.said());
+        *held = Some(state);
+        if !same {
+            self.0.shown.set(Some(state.shown(now)));
+        }
     }
 
     /// Hands the round's `World`, read in `lead`, to the next pass; one not taken yet is
@@ -452,6 +603,42 @@ impl Views {
         Some((nodes, tally))
     }
 
+    /// The instances whose operation is due, at most `cap`, in key order, as one copy from the
+    /// view `number` if it is of `lead` and settled; none otherwise (spec #157 B, section 10).
+    pub(super) fn due(
+        &self,
+        number: u64,
+        lead: &LeadToken,
+        cap: usize,
+    ) -> Option<Vec<(Key, u64, Arc<Instance>)>> {
+        let guard = lock(&self.0.view);
+        let v = guard
+            .as_ref()
+            .filter(|v| v.number == number && v.lead == *lead && v.unsettled.is_none())?;
+        Some(
+            v.due
+                .iter()
+                .take(cap)
+                .map(|(k, (rev, inst))| (k.clone(), *rev, inst.clone()))
+                .collect(),
+        )
+    }
+
+    /// The ids of the view `number`'s nodes that are in service and take instances, by their
+    /// record alone ([`Node::takes_instances`]; owner's decision Q362 b): the nodes the hold
+    /// after a new lead waits for. None if the view is gone.
+    pub(super) fn takers(&self, number: u64) -> Option<Vec<Uuid>> {
+        let guard = lock(&self.0.view);
+        let v = guard.as_ref().filter(|v| v.number == number)?;
+        Some(
+            v.nodes
+                .values()
+                .filter(|(n, _)| n.status.phase == NodePhase::Active && n.takes_instances())
+                .map(|(n, _)| n.metadata.uid)
+                .collect(),
+        )
+    }
+
     /// The view's number and index, and whether it is settled (tests).
     #[cfg(test)]
     pub(crate) fn current(&self) -> Option<(u64, u64, bool)> {
@@ -533,6 +720,7 @@ pub(super) async fn build(ctl: &Controller, lead: &LeadToken) -> Result<u64, Sch
         unsettled: None,
         nodes: BTreeMap::new(),
         instances: BTreeMap::new(),
+        due: BTreeMap::new(),
         nodes_prefix: nodes,
         sync,
         feed: None,
@@ -542,8 +730,8 @@ pub(super) async fn build(ctl: &Controller, lead: &LeadToken) -> Result<u64, Sch
             if let Some(n) = node_of(&k, &v.value, v.revision) {
                 view.nodes.insert(k, n);
             }
-        } else if let Some(s) = Slot::of(v.revision, &v.value) {
-            view.instances.insert(k, s);
+        } else {
+            view.put_instance(&k, v.revision, Some(&v.value));
         }
     }
     let mut slot = lock(&shared.view);

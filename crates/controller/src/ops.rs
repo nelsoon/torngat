@@ -1,18 +1,35 @@
 //! Completes long-running operations from observed state.
 //!
 //! An instance carries `status.pending_operation` until it first reaches its desired power state
-//! (or fails). Each pass completes the operation record (creating it if the API server has not
+//! (or fails). Its completion writes the operation record (creating it if the API server has not
 //! written it yet) and clears the link in one write (#157, owner's decision Q297 a+), so a crash
 //! or store error at any point leaves both or neither, and the next pass does what is left. An
 //! instance being deleted carries its delete's operation there instead, which [`crate::deletes`]
 //! finishes.
+//!
+//! The scheduler's pass completes the operations its view holds as due, several in flight through
+//! a window of their own beside its placements (#157 PR B2, owner's decision Q357 b): they place
+//! nothing, so the hold after a new lead does not hold them, and an unknown answer leaves the view
+//! settled (each is conditioned on its instance as read, and done again at most once more).
 
+use std::sync::Arc;
+
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::operation::{Operation, OperationError};
 use torngat_store::{Condition, Key, Operation as Write, Precondition, StoreError, Transaction};
 
 use crate::scheduler::{ScheduleError, list_all};
 use crate::{Controller, keys};
+
+/// Most completions in flight on a pass (#157 PR B2): a window of their own, never the
+/// placements' (whose gate means "every placement call ended"). The lab run of #157 picks it.
+pub(crate) const COMPLETE_WINDOW: usize = 64;
+
+/// Most completions a pass starts, so that a backlog never holds its placements: the next pass,
+/// at once, takes the rest.
+pub(crate) const COMPLETE_CAP: usize = 4 * COMPLETE_WINDOW;
 
 /// What the pending operation's outcome is, if it is finished.
 fn outcome(i: &Instance) -> Option<Option<OperationError>> {
@@ -30,6 +47,12 @@ fn outcome(i: &Instance) -> Option<Option<OperationError>> {
         | (PowerState::Stopped, _, None) => Some(None),
         _ => None,
     }
+}
+
+/// Whether `i`'s pending operation is due: it has one, it is not being deleted (its operation is
+/// the delete's, finished by [`crate::deletes`]), and it is finished.
+pub(crate) fn is_due(i: &Instance) -> bool {
+    i.metadata.delete_time.is_none() && i.status.pending_operation.is_some() && outcome(i).is_some()
 }
 
 /// The resource path that an instance's operations name.
@@ -82,37 +105,88 @@ pub(crate) async fn is_done(ctl: &Controller, id: uuid::Uuid) -> Result<bool, Sc
     })
 }
 
-/// One pass. Returns the number of operations completed.
+/// The instances among `rows` (as read) whose operation is due, at their revision.
+pub(crate) fn scan_due(
+    rows: Vec<(Key, torngat_store::Versioned)>,
+) -> Vec<(Key, u64, Arc<Instance>)> {
+    rows.into_iter()
+        .filter_map(|(key, v)| {
+            let inst = serde_json::from_slice::<Instance>(&v.value).ok()?;
+            is_due(&inst).then(|| (key, v.revision, Arc::new(inst)))
+        })
+        .collect()
+}
+
+/// One pass from a full read of the instances, outside the scheduler's loop (which completes
+/// from its view): every due operation, through the same window. Returns the number completed,
+/// or the first error once every completion ended.
 pub async fn complete_operations_once(ctl: &Controller) -> Result<usize, ScheduleError> {
-    let mut n = 0;
-    for (key, v) in list_all(&ctl.store, &keys::all_instances()?).await? {
-        let Ok(mut inst) = serde_json::from_slice::<Instance>(&v.value) else {
-            continue;
-        };
-        // Its operation is the delete's, finished by `crate::deletes`.
-        if inst.metadata.delete_time.is_some() {
-            continue;
-        }
-        let Some(op_id) = inst.status.pending_operation else {
-            continue;
-        };
-        let Some(error) = outcome(&inst) else {
-            continue;
-        };
-        let op = Operation {
-            id: op_id,
-            target: target(&inst),
-            done: true,
-            error,
-            message: None,
-        };
-        inst.status.pending_operation = None;
-        inst.metadata.etag = None;
-        if complete(ctl, (key, v.revision), &inst, &op).await? {
-            n += 1;
-        }
+    let rows = list_all(&ctl.store, &keys::all_instances()?).await?;
+    match Completions::start(ctl, scan_due(rows)).end().await {
+        (_, Some(e)) => Err(e),
+        (n, None) => Ok(n),
     }
-    Ok(n)
+}
+
+/// Completions in flight, at most [`COMPLETE_WINDOW`] at once; aborted if dropped (each is one
+/// conditioned transaction: whole or none).
+pub(crate) struct Completions(JoinSet<Result<bool, ScheduleError>>);
+
+impl Completions {
+    /// Starts the completion of each of `due` (instances as read, at their revision).
+    pub(crate) fn start(ctl: &Controller, due: Vec<(Key, u64, Arc<Instance>)>) -> Self {
+        let window = Arc::new(Semaphore::new(COMPLETE_WINDOW));
+        let mut set = JoinSet::new();
+        for (key, rev, inst) in due {
+            let (ctl, window) = (ctl.clone(), window.clone());
+            set.spawn(async move {
+                // Never closed.
+                let _permit = window.acquire_owned().await;
+                complete_due(&ctl, (key, rev), &inst).await
+            });
+        }
+        Self(set)
+    }
+
+    /// Once every completion ended: how many were written, and the first error.
+    pub(crate) async fn end(mut self) -> (usize, Option<ScheduleError>) {
+        let (mut done, mut failed) = (0, None);
+        while let Some(joined) = self.0.join_next().await {
+            match joined {
+                Ok(Ok(written)) => done += usize::from(written),
+                Ok(Err(e)) => {
+                    failed.get_or_insert(e);
+                }
+                Err(e) => {
+                    failed.get_or_insert(e.into());
+                }
+            }
+        }
+        (done, failed)
+    }
+}
+
+/// Completes the due operation of `inst`, read at `rev` under `key` ([`complete`]). Whether it
+/// was written.
+async fn complete_due(
+    ctl: &Controller,
+    at: (Key, u64),
+    inst: &Instance,
+) -> Result<bool, ScheduleError> {
+    let (Some(id), Some(error)) = (inst.status.pending_operation, outcome(inst)) else {
+        return Ok(false);
+    };
+    let op = Operation {
+        id,
+        target: target(inst),
+        done: true,
+        error,
+        message: None,
+    };
+    let mut inst = inst.clone();
+    inst.status.pending_operation = None;
+    inst.metadata.etag = None;
+    complete(ctl, at, &inst, &op).await
 }
 
 /// Writes `op` done (creating it if the API server has not written it yet) and `inst`, its link
