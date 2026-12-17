@@ -74,7 +74,7 @@ impl Slot {
 
 /// An instance whose pending operation is finished ([`crate::ops::is_due`]), at its revision,
 /// kept whole for its completion's write.
-pub(crate) type Due = (u64, Arc<Instance>);
+type Due = (u64, Arc<Instance>);
 
 /// What the view keeps of the instance record `value`, written at `revision`, from one decode:
 /// what the scheduler counts or places, and whether its operation is due. An instance can be
@@ -264,9 +264,7 @@ impl SchedulerState {
             SchedulerState::Paused { reason, since, .. } => SchedulerStatus {
                 state: SchedulerRunState::Paused,
                 reason: Some(reason.to_owned()),
-                since: Some(
-                    time::OffsetDateTime::now_utc() - now.saturating_duration_since(since),
-                ),
+                since: Some(time::OffsetDateTime::now_utc() - now.saturating_duration_since(since)),
             },
         }
     }
@@ -381,6 +379,11 @@ impl Hold {
             over: false,
             told: false,
         }
+    }
+
+    /// Whether it is over for its lead (it stays so).
+    pub(crate) fn is_over(&self) -> bool {
+        self.over
     }
 
     /// Whether the hold still holds at `now`, with `unheard` of the nodes that take instances

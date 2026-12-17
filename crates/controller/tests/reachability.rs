@@ -330,7 +330,11 @@ async fn a_report_cannot_set_the_scheduler_status() {
     let cfg = node_cfg(&e, "n1", "active").await;
     let claimed = json!({"state": "paused", "reason": "store_unanswered",
         "since": "2000-01-01T00:00:00Z"});
-    register(&cfg, json!({"agent_version": "2026.1.0", "scheduler": claimed})).await;
+    register(
+        &cfg,
+        json!({"agent_version": "2026.1.0", "scheduler": claimed}),
+    )
+    .await;
     let (_, node) = stored(&e, "n1").await;
     assert_eq!(node.status.agent_version.as_deref(), Some("2026.1.0"));
     assert_eq!(node.status.scheduler, None);
@@ -361,7 +365,11 @@ async fn the_scheduler_status_is_never_stored() {
     let ctl = e.ctl.clone().with_placement_hold(S(60));
     let scheduler = tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(50)));
     let by = tokio::time::Instant::now() + S(10);
-    while ctl.scheduler_status().get().and_then(|s| s.reason).as_deref()
+    while ctl
+        .scheduler_status()
+        .get()
+        .and_then(|s| s.reason)
+        .as_deref()
         != Some("waiting_for_nodes")
     {
         assert!(tokio::time::Instant::now() < by, "paused");
@@ -370,7 +378,10 @@ async fn the_scheduler_status_is_never_stored() {
     let cfg = node_cfg(&e, "n1", "active").await;
     register(&cfg, json!({"agent_version": "2026.1.0"})).await;
     let led = Instant::now();
-    assert_eq!(pass_of(&ctl, led, led + S(600), OffsetDateTime::now_utc()).await, 2);
+    assert_eq!(
+        pass_of(&ctl, led, led + S(600), OffsetDateTime::now_utc()).await,
+        2
+    );
     for node in ["n1", "w1"] {
         let v = e
             .store
@@ -380,7 +391,10 @@ async fn the_scheduler_status_is_never_stored() {
             .unwrap();
         let raw: Value = serde_json::from_slice(&v.value).unwrap();
         assert!(raw["status"].get("scheduler").is_none(), "{node}: {raw}");
-        assert!(raw["status"].get("reachability").is_some(), "{node}: written");
+        assert!(
+            raw["status"].get("reachability").is_some(),
+            "{node}: written"
+        );
     }
     assert!(ctl.scheduler_status().get().is_some(), "still paused");
     scheduler.abort();

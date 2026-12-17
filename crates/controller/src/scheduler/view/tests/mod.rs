@@ -616,9 +616,12 @@ async fn the_view_equals_a_full_read() {
                 .await
                 .unwrap();
             // #157 PR B2: the operations due, as the view holds them and as a scan finds them.
-            let due_keys = |d: Vec<(torngat_store::Key, u64, Arc<Instance>)>| -> Vec<(String, u64)> {
-                d.iter().map(|(k, r, _)| (k.as_str().to_owned(), *r)).collect()
-            };
+            let due_keys =
+                |d: Vec<(torngat_store::Key, u64, Arc<Instance>)>| -> Vec<(String, u64)> {
+                    d.iter()
+                        .map(|(k, r, _)| (k.as_str().to_owned(), *r))
+                        .collect()
+                };
             let scanned = due_keys(crate::ops::scan_due(rows.clone()));
             let lead = ctl.store.lead_token().unwrap();
             let held = due_keys(ctl.views.due(number, &lead, usize::MAX).unwrap());
@@ -650,7 +653,10 @@ async fn the_view_equals_a_full_read() {
         compared >= 40,
         "{compared} steps with instances counted and pending"
     );
-    assert!(due_compared >= 40, "{due_compared} steps with operations due");
+    assert!(
+        due_compared >= 40,
+        "{due_compared} steps with operations due"
+    );
 }
 
 /// Writes more changes than a watch holds, so that one not drained lags.
@@ -1428,7 +1434,11 @@ async fn a_new_lead_places_nothing_until_its_nodes_are_heard() {
     for n in ["n1", "n2"] {
         ctl.live.touch_at(node_uid(n), t0 - s(1));
     }
-    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 0, "heard before the lead");
+    assert_eq!(
+        loop_pass(&ctl, t0).await.unwrap(),
+        0,
+        "heard before the lead"
+    );
     assert_eq!(ctl.scheduler_state(), waiting(t0));
     for n in ["n1", "n2"] {
         ctl.live.touch_at(node_uid(n), t0 + s(1));
@@ -1452,20 +1462,27 @@ async fn the_hold_is_not_started_again_in_the_same_lead() {
     assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 1, "every node heard");
     put_node(&ctl, "n2", 1024, false).await;
     put_instance(&ctl, "b", instance("b", None, &[])).await;
-    assert_eq!(loop_pass(&ctl, t0 + Duration::from_secs(1)).await.unwrap(), 1);
+    assert_eq!(
+        loop_pass(&ctl, t0 + Duration::from_secs(1)).await.unwrap(),
+        1
+    );
     assert_eq!(on(&ctl, "b").await, Some(n("n1")));
     // A pass that fails at its view (the store stalled), then one that builds it again.
     put_instance(&ctl, "c", instance("c", None, &[])).await;
     ctl.store
         .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(2))
         .unwrap();
-    ctl.views.unsettle(ctl.views.current().unwrap().0, Why::Unknown);
+    ctl.views
+        .unsettle(ctl.views.current().unwrap().0, Why::Unknown);
     let r = loop_pass(&ctl, t0 + Duration::from_secs(2)).await;
     assert!(matches!(r, Err(ScheduleError::NotSettled(_))), "{r:?}");
     tokio::time::sleep(Duration::from_secs(2)).await;
     let by = tokio::time::Instant::now() + Duration::from_secs(10);
     while on(&ctl, "c").await.is_none() {
-        assert!(tokio::time::Instant::now() < by, "placed without a new hold");
+        assert!(
+            tokio::time::Instant::now() < by,
+            "placed without a new hold"
+        );
         let _ = loop_pass(&ctl, t0 + Duration::from_secs(3)).await;
     }
     assert_eq!(ctl.scheduler_state(), Some(SchedulerState::Placing));
@@ -1483,7 +1500,11 @@ async fn a_new_lead_holds_again() {
     put_instance(&ctl, "a", instance("a", None, &[])).await;
     let t0 = Instant::now();
     ctl.live.touch_at(node_uid("n1"), t0);
-    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 1, "heard in the first lead");
+    assert_eq!(
+        loop_pass(&ctl, t0).await.unwrap(),
+        1,
+        "heard in the first lead"
+    );
     let other = stores.iter().find(|s| s.id() != first.id()).unwrap();
     hand(&stores, &first, other.id()).await;
     hand(&stores, other, first.id()).await;
@@ -1535,13 +1556,31 @@ async fn the_hold_waits_only_for_nodes_that_take_instances() {
         active.clone(),
     )
     .await;
-    put_node_as(&ctl, "held", compute.clone(), "active", json!({"state": "held"})).await;
-    put_node_as(&ctl, "storage", json!({"roles": ["storage"]}), "active", Value::Null).await;
+    put_node_as(
+        &ctl,
+        "held",
+        compute.clone(),
+        "active",
+        json!({"state": "held"}),
+    )
+    .await;
+    put_node_as(
+        &ctl,
+        "storage",
+        json!({"roles": ["storage"]}),
+        "active",
+        Value::Null,
+    )
+    .await;
     put_node_as(&ctl, "joining", compute.clone(), "joining", active.clone()).await;
     put_instance(&ctl, "a", instance("a", None, &[])).await;
     let t0 = Instant::now();
     ctl.live.touch_at(node_uid("n1"), t0);
-    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 1, "none of them waited for");
+    assert_eq!(
+        loop_pass(&ctl, t0).await.unwrap(),
+        1,
+        "none of them waited for"
+    );
     // A second controller of the same store, a node that takes instances not heard: it holds.
     put_node_as(&ctl, "n2", compute, "active", active).await;
     let other = controller_of(ctl.store.clone()).with_placement_hold(HOLD);
@@ -1591,7 +1630,11 @@ async fn operations_are_completed_in_flight() {
     let (_dir, s) = store().await;
     let long = Duration::from_secs(60);
     let ctl = controller_of(s.with_timeouts(long, long));
-    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0, "the view");
+    assert_eq!(
+        loop_pass(&ctl, Instant::now()).await.unwrap(),
+        0,
+        "the view"
+    );
     let ops: Vec<(String, Uuid)> = (0..16).map(|i| (format!("d{i}"), Uuid::now_v7())).collect();
     for (name, op) in &ops {
         put_instance(&ctl, name, due(name, *op)).await;
@@ -1663,7 +1706,11 @@ async fn a_pass_with_nothing_due_reads_no_instance_and_no_operation() {
     v["status"]["phase"] = json!("scheduled");
     v["status"]["pending_operation"] = json!(Uuid::now_v7());
     put_instance(&ctl, "b", serde_json::to_vec(&v).unwrap()).await;
-    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0, "the view");
+    assert_eq!(
+        loop_pass(&ctl, Instant::now()).await.unwrap(),
+        0,
+        "the view"
+    );
     let before = ctl.store.op_counts();
     assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
     assert_eq!(ctl.store.op_counts(), before, "no read, no write");
@@ -1672,7 +1719,11 @@ async fn a_pass_with_nothing_due_reads_no_instance_and_no_operation() {
     let (reads, writes) = ctl.store.op_counts();
     assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
     let (r2, w2) = ctl.store.op_counts();
-    assert_eq!((r2 - reads, w2 - writes), (1, 1), "its operation read, one write");
+    assert_eq!(
+        (r2 - reads, w2 - writes),
+        (1, 1),
+        "its operation read, one write"
+    );
     assert!(completed(&ctl, "c", op).await);
     ctl.store.shutdown().await.unwrap();
 }
@@ -1691,9 +1742,17 @@ async fn nothing_is_completed_from_a_view_that_is_not_settled_or_of_another_lead
         d.map(|d| d.into_iter().map(|(k, ..)| k).collect::<Vec<_>>())
     };
     assert_eq!(keys(ctl.views.due(number, &lead, 8)), Some(vec![ikey("c")]));
-    assert_eq!(keys(ctl.views.due(number, &lead, 0)), Some(vec![]), "its cap");
+    assert_eq!(
+        keys(ctl.views.due(number, &lead, 0)),
+        Some(vec![]),
+        "its cap"
+    );
     let (_odir, other, theirs) = other_lead().await;
-    assert_eq!(keys(ctl.views.due(number, &theirs, 8)), None, "another lead");
+    assert_eq!(
+        keys(ctl.views.due(number, &theirs, 8)),
+        None,
+        "another lead"
+    );
     ctl.views.unsettle(number, Why::Unknown);
     assert_eq!(keys(ctl.views.due(number, &lead, 8)), None, "not settled");
     assert!(!completed(&ctl, "c", op).await);
@@ -1708,7 +1767,11 @@ async fn nothing_is_completed_from_a_view_that_is_not_settled_or_of_another_lead
 async fn an_unknown_answer_to_a_completion_does_not_unsettle_the_view() {
     let (_dir, s) = store().await;
     let ctl = controller_of(s.with_timeouts(Duration::from_secs(60), Duration::from_millis(300)));
-    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0, "the view");
+    assert_eq!(
+        loop_pass(&ctl, Instant::now()).await.unwrap(),
+        0,
+        "the view"
+    );
     let op = Uuid::now_v7();
     put_instance(&ctl, "c", due("c", op)).await;
     let writes = ctl.store.op_counts().1;
@@ -1793,7 +1856,10 @@ fn the_paused_reason_is_in_the_state_and_the_log_line() {
     // The hold's own lines: once when it starts, once when it ends.
     let lead = || Hold::new(t0);
     let mut l = lead();
-    assert_eq!(l.holds(t0, 2, HOLD), (true, Some(HoldLine::Waits { nodes: 2 })));
+    assert_eq!(
+        l.holds(t0, 2, HOLD),
+        (true, Some(HoldLine::Waits { nodes: 2 }))
+    );
     assert_eq!(l.holds(t0 + Duration::from_secs(1), 1, HOLD), (true, None));
     let ended = HoldLine::Over {
         unheard: 1,

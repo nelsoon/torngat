@@ -326,7 +326,7 @@ pub(crate) async fn run(ctl: Controller, every: Duration) {
 }
 
 /// What a pass did: instances placed, operations completed.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Passed {
     pub(crate) placed: usize,
     pub(crate) completed: usize,
@@ -382,7 +382,10 @@ async fn pass_counted(
     memory.confirmed(&lead, clock());
     let number = settled_view(ctl, &lead, index, &mut memory, clock).await?;
     // Not held: a completion places nothing. Taken first, so that they run while it places.
-    let due = ctl.views.due(number, &lead, COMPLETE_CAP).unwrap_or_default();
+    let due = ctl
+        .views
+        .due(number, &lead, COMPLETE_CAP)
+        .unwrap_or_default();
     let completing = Completions::start(ctl, due);
     let placed = match held(ctl, &mut memory, number, clock) {
         Some(since) => {
@@ -419,10 +422,15 @@ fn held(
     number: u64,
     clock: &(dyn Fn() -> Instant + Sync),
 ) -> Option<Instant> {
-    let (Some(limit), Some(hold)) = (ctl.placement_hold, memory.lead.as_mut().map(|l| &mut l.hold))
-    else {
+    let (Some(limit), Some(hold)) = (
+        ctl.placement_hold,
+        memory.lead.as_mut().map(|l| &mut l.hold),
+    ) else {
         return None;
     };
+    if hold.is_over() {
+        return None;
+    }
     // The view gone since (replaced by its feed's end): nothing is decided from it this pass.
     let Some(takers) = ctl.views.takers(number) else {
         return Some(hold.since);

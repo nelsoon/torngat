@@ -232,7 +232,10 @@ async fn a_node_without_the_controller_role_still_shows_the_field() {
     let body = json!({"etag": v["metadata"]["etag"], "spec": v["spec"]});
     let (s, up) = call(&e.app, "PATCH", "/v1/platform/nodes/m1", Some(body)).await;
     assert_eq!(s, StatusCode::OK, "{up}");
-    assert_eq!(up["status"]["scheduler"]["reason"], "store_unanswered", "{up}");
+    assert_eq!(
+        up["status"]["scheduler"]["reason"], "store_unanswered",
+        "{up}"
+    );
     e.store.shutdown().await.unwrap();
 }
 
