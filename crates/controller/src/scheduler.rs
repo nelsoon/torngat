@@ -431,9 +431,11 @@ fn held(
     if hold.is_over() {
         return None;
     }
-    // The view gone since (replaced by its feed's end): nothing is decided from it this pass.
+    // The view gone since (replaced by its feed's end): its nodes cannot be counted, so the hold
+    // is decided by its time alone, and not ended (the next pass, from a new view, ends it).
+    // Either way nothing is placed from a gone view.
     let Some(takers) = ctl.views.takers(number) else {
-        return Some(hold.since);
+        return (clock().saturating_duration_since(hold.since) < limit).then_some(hold.since);
     };
     let unheard = takers
         .iter()

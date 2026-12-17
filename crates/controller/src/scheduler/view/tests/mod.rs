@@ -456,8 +456,14 @@ fn any_instance(r: &mut torngat_store::testnet::SplitMix64, name: &str, m: &Mode
         return b"{\"metadata\": 7".to_vec();
     }
     let mut v: Value = serde_json::from_slice(&instance(name, None, &[])).unwrap();
-    // #157 PR B2: an operation pending on each (due once it is finished), drawing nothing.
-    v["status"]["pending_operation"] = json!(Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()));
+    // #157 PR B2: an operation pending on about half of them (due once it is finished), and
+    // about half of those on a node running, chosen from the name's hash: the generator draws
+    // nothing more, so the history is the one it was.
+    let op = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes());
+    let hash = op.as_bytes()[0];
+    if hash & 1 == 0 {
+        v["status"]["pending_operation"] = json!(op);
+    }
     v["spec"]["memory_mib"] = json!([64, 128, 512][r.below(3) as usize]);
     match r.below(5) {
         0 | 1 => {}
@@ -466,6 +472,9 @@ fn any_instance(r: &mut torngat_store::testnet::SplitMix64, name: &str, m: &Mode
             let uid = m.nodes.get(&node).copied().flatten();
             v["status"]["node"] = json!(node);
             v["status"]["node_uid"] = json!(uid.unwrap_or_else(|| Uuid::from_u128(0xdead)));
+            if hash & 2 == 0 {
+                v["status"]["phase"] = json!("running");
+            }
         }
         3 => v["spec"]["power_state"] = json!("stopped"),
         _ => v["metadata"]["delete_time"] = json!("2026-12-04T00:00:00Z"),
@@ -1365,6 +1374,33 @@ fn waiting(since: Instant) -> Option<SchedulerState> {
     })
 }
 
+/// #157 PR B2, round 1 (L1): when the view a pass decides from is gone (replaced since by its
+/// feed's end), the hold is decided by its time alone: it holds within the hold's limit and not
+/// after it (the pass then places nothing from the gone view, and the next one, from a new view,
+/// ends the hold), and nothing is said or marked from nodes it cannot count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gone_view_holds_only_within_the_hold() {
+    let (_dir, st) = store().await;
+    let ctl = controller_of(st).with_placement_hold(HOLD);
+    put_node(&ctl, "n1", 1024, false).await;
+    let t0 = Instant::now();
+    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 0);
+    assert_eq!(ctl.scheduler_state(), waiting(t0), "n1 not heard");
+    let gone = u64::MAX;
+    let mut memory = ctl.views.pass().await;
+    let at = |t: Instant| move || t;
+    let within = super::super::held(&ctl, &mut memory, gone, &at(t0 + Duration::from_secs(1)));
+    assert_eq!(within, Some(t0), "within the hold");
+    let after = super::super::held(&ctl, &mut memory, gone, &at(t0 + HOLD));
+    assert_eq!(after, None, "the hold ran out");
+    assert!(
+        !memory.lead.as_ref().unwrap().hold.is_over(),
+        "not ended from a gone view"
+    );
+    drop(memory);
+    ctl.store.shutdown().await.unwrap();
+}
+
 /// What the API shows of `ctl`'s scheduler: its state and reason.
 fn shown(ctl: &Controller) -> Option<(torngat_api::node::SchedulerRunState, Option<String>)> {
     ctl.scheduler_status().get().map(|s| (s.state, s.reason))
@@ -1691,6 +1727,55 @@ async fn completion_does_not_starve_placement() {
     assert_eq!(on(&ctl, "p").await, Some(n("n1")));
     let second = pass(ctl.clone()).await;
     assert_eq!((second.placed, second.completed), (0, 10));
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// #157 PR B2, round 1 (M1): once a completion of a pass gets a store error or an unknown
+/// answer, the pass starts no other: with the store's apply held and a pass's whole cap due, the
+/// pass ends within about one wave of the window (one timeout), not one timeout per wave; once
+/// the store applies again, every operation is completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_starts_no_completion_after_the_store_failed_one() {
+    use crate::ops::COMPLETE_CAP;
+    let (_dir, s) = store().await;
+    let timeout = Duration::from_secs(1);
+    let ctl = controller_of(s.with_timeouts(timeout, timeout));
+    assert_eq!(
+        loop_pass(&ctl, Instant::now()).await.unwrap(),
+        0,
+        "the view"
+    );
+    let ops: Vec<(String, Uuid)> = (0..COMPLETE_CAP)
+        .map(|i| (format!("d{i:03}"), Uuid::now_v7()))
+        .collect();
+    for (name, op) in &ops {
+        put_instance(&ctl, name, due(name, *op)).await;
+    }
+    let stalled = tokio::time::Instant::now() + Duration::from_secs(10);
+    ctl.store.stall_apply_until(stalled).unwrap();
+    let start = tokio::time::Instant::now();
+    let pass = loop_pass(&ctl, Instant::now()).await;
+    let took = start.elapsed();
+    assert!(tokio::time::Instant::now() < stalled, "still held");
+    assert!(
+        took < timeout * 5 / 2,
+        "the pass took {took:?} (with {} waves of a window, at least one timeout each)",
+        COMPLETE_CAP / crate::ops::COMPLETE_WINDOW
+    );
+    assert_eq!(pass.unwrap(), 0);
+    tokio::time::sleep_until(stalled).await;
+    let mut left = ops.len();
+    for _ in 0..10 {
+        let _ = loop_pass(&ctl, Instant::now()).await;
+        left = 0;
+        for (name, op) in &ops {
+            left += usize::from(!completed(&ctl, name, *op).await);
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    assert_eq!(left, 0, "not completed once the store applies again");
     ctl.store.shutdown().await.unwrap();
 }
 

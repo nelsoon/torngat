@@ -56,7 +56,6 @@ pub use deletes::finish_deletes_once;
 pub use disks::disks_once;
 pub use images::images_once;
 pub use join::{JoinService, expire_join_tokens_once, serve_join};
-pub use ops::complete_operations_once;
 pub use scheduler::{ScheduleError, schedule_once};
 pub use service::{ControlService, create_first_node};
 pub use tls::CertSlot;

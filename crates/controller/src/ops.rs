@@ -20,7 +20,7 @@ use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::operation::{Operation, OperationError};
 use torngat_store::{Condition, Key, Operation as Write, Precondition, StoreError, Transaction};
 
-use crate::scheduler::{ScheduleError, list_all};
+use crate::scheduler::ScheduleError;
 use crate::{Controller, keys};
 
 /// Most completions in flight on a pass (#157 PR B2): a window of their own, never the
@@ -105,7 +105,9 @@ pub(crate) async fn is_done(ctl: &Controller, id: uuid::Uuid) -> Result<bool, Sc
     })
 }
 
-/// The instances among `rows` (as read) whose operation is due, at their revision.
+/// The instances among `rows` (as read) whose operation is due, at their revision. Tests only:
+/// what the scheduler's view must hold as due.
+#[cfg(test)]
 pub(crate) fn scan_due(
     rows: Vec<(Key, torngat_store::Versioned)>,
 ) -> Vec<(Key, u64, Arc<Instance>)> {
@@ -117,11 +119,13 @@ pub(crate) fn scan_due(
         .collect()
 }
 
-/// One pass from a full read of the instances, outside the scheduler's loop (which completes
-/// from its view): every due operation, through the same window. Returns the number completed,
-/// or the first error once every completion ended.
-pub async fn complete_operations_once(ctl: &Controller) -> Result<usize, ScheduleError> {
-    let rows = list_all(&ctl.store, &keys::all_instances()?).await?;
+/// One pass from a full read of the instances, outside the scheduler's loop: every due
+/// operation, through the same window. Returns the number completed, or the first error once
+/// every completion ended. Tests only: since #157 PR B2 the scheduler's loop completes them from
+/// its view, and nothing else does.
+#[cfg(test)]
+pub(crate) async fn complete_operations_once(ctl: &Controller) -> Result<usize, ScheduleError> {
+    let rows = crate::scheduler::list_all(&ctl.store, &keys::all_instances()?).await?;
     match Completions::start(ctl, scan_due(rows)).end().await {
         (_, Some(e)) => Err(e),
         (n, None) => Ok(n),
@@ -133,16 +137,25 @@ pub async fn complete_operations_once(ctl: &Controller) -> Result<usize, Schedul
 pub(crate) struct Completions(JoinSet<Result<bool, ScheduleError>>);
 
 impl Completions {
-    /// Starts the completion of each of `due` (instances as read, at their revision).
+    /// Starts the completion of each of `due` (instances as read, at their revision). The first
+    /// error (a store error or an unknown answer) closes the window: those not started yet are
+    /// not (#157 PR B2, round 1), so a store that answers nothing ends the pass within about one
+    /// wave, one timeout, and not one per wave. They are due again at the next pass.
     pub(crate) fn start(ctl: &Controller, due: Vec<(Key, u64, Arc<Instance>)>) -> Self {
         let window = Arc::new(Semaphore::new(COMPLETE_WINDOW));
         let mut set = JoinSet::new();
         for (key, rev, inst) in due {
             let (ctl, window) = (ctl.clone(), window.clone());
             set.spawn(async move {
-                // Never closed.
-                let _permit = window.acquire_owned().await;
-                complete_due(&ctl, (key, rev), &inst).await
+                // Closed: an earlier one failed.
+                let Ok(_permit) = window.clone().acquire_owned().await else {
+                    return Ok(false);
+                };
+                let done = complete_due(&ctl, (key, rev), &inst).await;
+                if done.is_err() {
+                    window.close();
+                }
+                done
             });
         }
         Self(set)
