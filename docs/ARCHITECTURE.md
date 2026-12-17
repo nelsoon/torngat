@@ -484,7 +484,11 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   stops before its next pass once the replica no longer takes itself for the leader. The
   scheduler's placement loop (`scheduler::run`) confirms before each of its passes, builds and
   uses its view only inside the lead it confirmed, and pins each placement to that lead
-  (`Store::transact_in`): a placement lands in the lead it was decided in or never. What was
+  (`Store::transact_in`): a placement lands in the lead it was decided in or never. The same
+  pass completes the operations its view holds as due (one conditioned transaction each, not
+  pinned: done twice, the second finds the instance changed). After its first confirmation of a
+  lead it places nothing until every `active` node that takes instances was heard in that lead,
+  or for 20 s (`PLACEMENT_HOLD`, set by `torngatd`): a delay, never more than a leader may do. What was
   past its confirmation when leadership was lost writes nothing that lands: its reads are
   linearizable and its writes compare-and-swap through Raft, which refuses them on a replica
   that no longer leads. Every controller renews its own certificates. The store can change its
@@ -645,6 +649,21 @@ scheduler is paused (`store_unanswered`), and says so in the log once, then each
 when it places again. Instances with disks are placed by the same loop, from the `World` the
 round reads and hands it (used by one pass, dropped if read in another lead); one that the
 `World` does not list yet waits. They still go one at a time, their volumes attached first.
+
+After a new lead (a restart, a change of leader) its liveness table is empty: placing at once
+would put everything on the first nodes back. So the loop places nothing until every `active`
+node that takes instances (`Node::takes_instances`) was heard since its first confirmation of
+the lead, or for 20 s, the agent's longest wait between connection attempts (`PLACEMENT_HOLD`,
+#157 PR B2; off in `Controller::new`, set by `torngatd`). Meanwhile it is paused with the reason
+`waiting_for_nodes`; the hold is over for the rest of the lead once it ends. The same pass
+completes the operations of instances that reached their state, from its view (which keeps them
+as due), up to 256 a pass, 64 in flight in a window of their own beside the placements' (whose
+gate must keep meaning "every placement call ended"); the hold does not hold them, and an
+unknown answer to one leaves the view settled. The round no longer completes operations. The
+scheduler's state is shown by the API on the leader's own node as `status.scheduler` (`placing`,
+or `paused` with its reason and since when), from memory and never stored, through a handle the
+scheduler writes and the API reads (`torngat_seam::SchedulerStatusHandle`); `paused` for
+`store_unanswered` shows the `controller` role in `error`.
 
 A new instance without disks costs four store writes: the API's create (the instance and its
 operation in one transaction), its placement, its node's report, and the operation done with the
@@ -1142,7 +1161,10 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   prefixes, and, to the serving program only, named operations. The scheduling program has no
   operation. Its scheduler needs two calls of the store beyond reads, watches and conditional
   writes (#157 PR B1): a barrier (`Store::barrier`) and a write pinned to the lead it confirmed
-  (`Store::lead_token`, `Store::transact_in`); the seam must carry both.
+  (`Store::lead_token`, `Store::transact_in`); the seam must carry both. It must also carry the
+  scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program
+  for `status.scheduler`: in one process today it is a shared handle in memory
+  (`torngat_seam::SchedulerStatusHandle`).
 - **Named operations** (the only way to the keys): `Join.*` (begin, finish, resume, renew with a
   token), `Node.RenewCertificate`, `Member.FirstCertificates`, `Volume.Key`, `Server.Certificate`,
   `Backup.Make`, `Members.*` (grant, remove, renew, set an address), `AdminKeys.Replace`,

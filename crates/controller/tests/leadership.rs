@@ -495,3 +495,200 @@ async fn a_member_that_does_not_lead_writes_no_reachability() {
     assert_eq!(reachability_once(&ctl, led, at).await.unwrap(), 1);
     three.stop().await;
 }
+
+/// The hold of the test below: shorter than the time between moves.
+const HOLD: Duration = Duration::from_millis(300);
+
+/// #157 PR B2 (owner's decision Q359 a): the test above with the hold after a new lead on
+/// (shortened to 300 ms, under the 400 ms between moves): leadership handed from voter to voter
+/// while instances are created, with each controller's scheduler running. Controller `k` sees only node `n<k>` live (liveness is each controller's
+/// own memory), so the node an instance is placed on names the controller that placed it.
+/// Every instance ends placed; it is placed once and its node never changes (two placements by
+/// two controllers would give it two nodes); and each placement is a log entry of a term that
+/// its controller led, so no placement landed from a controller that had lost its leadership.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leadership_moves_with_the_hold_on_and_each_instance_is_placed_once() {
+    const INSTANCES: usize = 30;
+    let mut three = Three::form().await;
+    // What every replica applies, from the first instance on: replica 1's watch.
+    let mut watch = three.store(1).watch(keys::all_instances().unwrap());
+    let platform_key = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
+    let mut tasks = Vec::new();
+    // What each controller's scheduler says, sampled: a new lead waits for its nodes.
+    let mut told = Vec::new();
+    for id in 1..=3u64 {
+        let node = format!("n{id}");
+        let uid = uuid::Uuid::now_v7();
+        let n = json!({
+            "metadata": {"name": node, "scope": Scope::Platform, "uid": uid, "generation": 1},
+            "spec": {"roles": ["compute"]},
+            "status": {"phase": "active", "compute": {"state": "active"}, "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
+        });
+        create(
+            &three,
+            keys::node(&name(&node)).unwrap(),
+            serde_json::to_vec(&n).unwrap(),
+        )
+        .await;
+        let ctl = Controller::new(three.store(id).clone(), platform_key.clone())
+            .with_placement_hold(HOLD);
+        told.push(ctl.scheduler_status());
+        let live = ctl.live.clone();
+        tasks.extend([
+            tokio::spawn(ctl.run_scheduler(Duration::from_millis(50))),
+            tokio::spawn(async move {
+                loop {
+                    live.touch_at(uid, std::time::Instant::now());
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }),
+        ]);
+    }
+
+    let waited = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+    let sampler = {
+        let (told, waited) = (told.clone(), waited.clone());
+        tokio::spawn(async move {
+            loop {
+                for (k, t) in told.iter().enumerate() {
+                    if t.get().and_then(|s| s.reason).as_deref() == Some("waiting_for_nodes") {
+                        waited.lock().unwrap().insert(k);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+
+    // Leadership handed on every 400 ms, to each voter in turn, while the instances are made;
+    // then until every instance is placed.
+    let made = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mover = {
+        let stores: Vec<Store> = (1..=3).map(|id| three.store(id).clone()).collect();
+        let made = made.clone();
+        tokio::spawn(async move {
+            let mut moves = 0;
+            let mut target = 1;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+            while (!made.load(std::sync::atomic::Ordering::SeqCst) || moves < 6)
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let Some(leader) = stores.iter().find(|s| s.believes_leader()) else {
+                    continue;
+                };
+                target = target % 3 + 1;
+                if target == leader.id() {
+                    target = target % 3 + 1;
+                }
+                if leader
+                    .transfer_leader(target, Duration::from_secs(10))
+                    .await
+                    .is_ok()
+                {
+                    moves += 1;
+                }
+            }
+            moves
+        })
+    };
+    for i in 0..INSTANCES {
+        let v = json!({
+            "metadata": {"name": format!("i{i}"), "scope": scope(), "uid": uuid::Uuid::now_v7(), "generation": 1},
+            "spec": {"vcpus": 1, "memory_mib": 64},
+            "status": {},
+        });
+        create(&three, instance_key(i), serde_json::to_vec(&v).unwrap()).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    made.store(true, std::sync::atomic::Ordering::SeqCst);
+    let moves = mover.await.unwrap();
+    assert!(moves >= 6, "leadership moved {moves} times");
+
+    // Every instance placed, as the leader reads it now.
+    let placed = || async {
+        let leader = three.leader().await;
+        let mut all = BTreeMap::new();
+        for i in 0..INSTANCES {
+            let Ok(Some(v)) = leader.get(&instance_key(i)).await else {
+                return None;
+            };
+            let inst: Instance = serde_json::from_slice(&v.value).unwrap();
+            all.insert(i, (inst.status.node?, v.revision));
+        }
+        Some(all)
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let last = loop {
+        if let Some(all) = placed().await {
+            break all.values().map(|(_, r)| *r).max().unwrap();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not every instance was placed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    for t in &tasks {
+        t.abort();
+    }
+    sampler.abort();
+    let waited = waited.lock().unwrap().len();
+    assert!(waited >= 2, "{waited} controllers held after a new lead");
+
+    // Each instance's history as replica 1 applied it.
+    let mut history: BTreeMap<Key, Vec<(u64, Option<Name>)>> = BTreeMap::new();
+    loop {
+        let e = tokio::time::timeout(Duration::from_secs(30), watch.next())
+            .await
+            .expect("replica 1 applies every change")
+            .unwrap();
+        let v = e.value.as_ref().expect("no instance is deleted");
+        let inst: Instance = serde_json::from_slice(v).unwrap();
+        history
+            .entry(e.key.clone())
+            .or_default()
+            .extend([(e.revision, inst.status.node)]);
+        if e.revision >= last
+            && history.len() == INSTANCES
+            && history.values().all(|h| h.iter().any(|(_, n)| n.is_some()))
+        {
+            break;
+        }
+    }
+    let s1 = three.store(1).clone();
+    for (k, h) in &history {
+        assert_eq!(h[0].1, None, "{} made unplaced", k.as_str());
+        let placements: Vec<&(u64, Option<Name>)> = h
+            .windows(2)
+            .filter(|w| w[0].1.is_none() && w[1].1.is_some())
+            .map(|w| &w[1])
+            .collect();
+        assert_eq!(placements.len(), 1, "{} placed once: {h:?}", k.as_str());
+        let (revision, node) = placements[0];
+        let node = node.clone().unwrap();
+        assert!(
+            h.iter()
+                .skip_while(|(_, n)| n.is_none())
+                .all(|(_, n)| n.as_ref() == Some(&node)),
+            "{} kept its node: {h:?}",
+            k.as_str()
+        );
+        // The controller that placed it (the only one that sees that node live) led the term of
+        // the placement's log entry.
+        let controller: NodeId = node.as_str()[1..].parse().unwrap();
+        assert_eq!(
+            proposer(&s1, *revision).await,
+            Some(controller),
+            "{} placed on {node} at {revision}",
+            k.as_str()
+        );
+    }
+    // Leadership did move between the placements: more than one controller placed.
+    let placers: BTreeSet<Name> = history
+        .values()
+        .filter_map(|h| h.iter().find_map(|(_, n)| n.clone()))
+        .collect();
+    assert!(placers.len() >= 2, "placed by {placers:?} only");
+    three.stop().await;
+}

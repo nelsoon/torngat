@@ -1119,6 +1119,12 @@ async fn with_server_status(
     let now = time::OffsetDateTime::now_utc();
     let compute = crate::removals::compute_entry(st, node, now, holders).await?;
     node.status.role_removals.extend(compute);
+    // What this controller's scheduler says of itself while it leads (#157 PR B2): on its own
+    // node only, from memory, never stored; before the roles, whose health shows a pause.
+    node.status.scheduler = st
+        .scheduler
+        .get()
+        .filter(|_| st.seam.node() == Some(&node.metadata.name));
     // Each role with its placement and its health (#167 PR 6), from all of the above.
     node.status.roles = torngat_api::node::roles_view(node);
     node.status.boot = st

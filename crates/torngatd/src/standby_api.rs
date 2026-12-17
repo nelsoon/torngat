@@ -399,6 +399,8 @@ impl StandbyApi {
             leader: crate::roster_leader(&wired),
             current: torngat_members::leader::Current::new(seam.clone()),
             runs: torngat_apiserver::Runs::NoServices,
+            // No scheduler runs on a standby: `status.scheduler` is never shown here.
+            scheduler: torngat_seam::SchedulerStatusHandle::default(),
         };
         // A read index of the leader each second, for the follower half of `Current` (#144 8d,
         // Q91 a): stopped with the API.

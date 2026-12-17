@@ -1455,11 +1455,11 @@ async fn the_hold_is_not_started_again_in_the_same_lead() {
     assert_eq!(loop_pass(&ctl, t0 + Duration::from_secs(1)).await.unwrap(), 1);
     assert_eq!(on(&ctl, "b").await, Some(n("n1")));
     // A pass that fails at its view (the store stalled), then one that builds it again.
+    put_instance(&ctl, "c", instance("c", None, &[])).await;
     ctl.store
         .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(2))
         .unwrap();
     ctl.views.unsettle(ctl.views.current().unwrap().0, Why::Unknown);
-    put_instance(&ctl, "c", instance("c", None, &[])).await;
     let r = loop_pass(&ctl, t0 + Duration::from_secs(2)).await;
     assert!(matches!(r, Err(ScheduleError::NotSettled(_))), "{r:?}");
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1479,9 +1479,11 @@ async fn a_new_lead_holds_again() {
     let (_dirs, stores) = three().await;
     let first = ready(&stores).await;
     let ctl = controller_of(first.clone()).with_placement_hold(HOLD);
-    put_node(&ctl, "n1", 1024, true).await;
+    put_node(&ctl, "n1", 1024, false).await;
     put_instance(&ctl, "a", instance("a", None, &[])).await;
-    assert_eq!(schedule_once(&ctl, None).await.unwrap(), 1);
+    let t0 = Instant::now();
+    ctl.live.touch_at(node_uid("n1"), t0);
+    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 1, "heard in the first lead");
     let other = stores.iter().find(|s| s.id() != first.id()).unwrap();
     hand(&stores, &first, other.id()).await;
     hand(&stores, other, first.id()).await;
