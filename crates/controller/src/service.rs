@@ -2195,29 +2195,35 @@ mod tests {
         assert!(writes.iter().any(|w| "store.put(k, v)".contains(w)));
     }
 
-    /// Whether `code` names the cluster CA: the type (`torngat_pki::Ca`), a field or binding
-    /// reached as `.ca`, or a call of one of its signing methods (`sign_..`), each as a whole word.
+    /// Whether `code` names the cluster CA, and how: the type (`torngat_pki::Ca`, or `Ca` as a
+    /// whole word, as a brace import names it), a field or binding reached as `.ca` or taken in a
+    /// struct pattern (`ca,`, `ca }`), the module that hands the CA's key on
+    /// (`controller_keys::`), or a call of one of the CA's signing methods (`sign_..`). Each
+    /// starts a word; `Ca` and `.ca` also end one.
     fn names_the_ca(code: &str) -> Vec<&'static str> {
         let ident = |c: char| c.is_alphanumeric() || c == '_';
-        let found = |what: &str, after_ok: bool| {
+        let found = |what: &str, starts_word: bool, ends_word: bool| {
             code.match_indices(what).any(|(i, _)| {
                 let before = code[..i].chars().next_back();
                 let after = code[i + what.len()..].chars().next();
-                !before.is_some_and(|c| ident(c) && !what.starts_with('.'))
-                    && (after_ok || !after.is_some_and(ident))
+                !(starts_word && before.is_some_and(ident))
+                    && !(ends_word && after.is_some_and(ident))
             })
         };
-        let mut named = Vec::new();
-        if found("torngat_pki::Ca", false) {
-            named.push("torngat_pki::Ca");
-        }
-        if found(".ca", false) {
-            named.push(".ca");
-        }
-        if found("sign_", true) {
-            named.push("sign_");
-        }
-        named
+        let forms: [(&'static str, bool, bool); 7] = [
+            ("torngat_pki::Ca", true, true),
+            ("Ca", true, true),
+            (".ca", false, true),
+            ("controller_keys::", true, false),
+            ("ca,", true, false),
+            ("ca }", true, false),
+            ("sign_", true, false),
+        ];
+        forms
+            .into_iter()
+            .filter(|(what, s, e)| found(what, *s, *e))
+            .map(|(what, _, _)| what)
+            .collect()
     }
 
     /// #144 S2-3a-1: the serving side's control code (the control service, its `Sync` streams and
@@ -2242,14 +2248,29 @@ mod tests {
             named.is_empty(),
             "serving control code names the CA: {named:?}"
         );
-        // The matcher itself: each form is seen, as a whole word only.
+        // The matcher itself: each form is seen, and only where it starts (or is) a word.
         assert_eq!(
-            names_the_ca("let ca: &torngat_pki::Ca = self.ctl.ca.as_ref(); ca.sign_peer(k)"),
-            ["torngat_pki::Ca", ".ca", "sign_"]
+            names_the_ca(
+                "let a: &torngat_pki::Ca = x; let C { ca, s } = c; let D { s, ca } = c; \
+                 crate::controller_keys::send(); self.ctl.ca.as_ref(); k.sign_peer(p)"
+            ),
+            [
+                "torngat_pki::Ca",
+                "Ca",
+                ".ca",
+                "controller_keys::",
+                "ca,",
+                "ca }",
+                "sign_"
+            ]
         );
+        assert_eq!(names_the_ca("use torngat_pki::{Ca, Issued};"), ["Ca"]);
         assert!(
-            names_the_ca("self.cancelled; resign_status(e); torngat_pki::CaError; x.cab")
-                .is_empty()
+            names_the_ca(
+                "self.cancelled; resign_status(e); torngat_pki::CaError; x.cab; Cargo; \
+                 my_controller_keys::x; orca, data } ecca }"
+            )
+            .is_empty()
         );
     }
 

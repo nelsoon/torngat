@@ -131,8 +131,9 @@ fn certificate(issued: Issued) -> Certificate {
 fn resign_err(e: ResignError) -> OpError {
     match e {
         ResignError::NotEnrolled => OpError::Denied("node is not enrolled with this key".into()),
-        // As `service::another_enrollment`.
-        ResignError::AnotherEnrollment => OpError::Denied("node is not enrolled".into()),
+        ResignError::AnotherEnrollment => {
+            OpError::Denied(crate::service::another_enrollment().message().to_owned())
+        }
         ResignError::OtherKey => {
             OpError::Denied("the CSR is not for the key this node is enrolled with".into())
         }
@@ -145,15 +146,101 @@ fn resign_err(e: ResignError) -> OpError {
     }
 }
 
+/// The codes `member_certs::issue` answers with ([`refusal`] maps each;
+/// `tests::issue_answers_only_the_codes_refusal_maps` pins the list against its source).
+const ISSUE_CODES: [tonic::Code; 4] = [
+    tonic::Code::PermissionDenied,
+    tonic::Code::InvalidArgument,
+    tonic::Code::Unavailable,
+    tonic::Code::Internal,
+];
+
 /// `member_certs::issue`'s refusal, by its code and with its message: the control service's answer
 /// from it is the one it gave before. An internal error was logged with its detail where it
-/// happened; its message is `internal error`.
+/// happened; its message is `internal error`. A code outside [`ISSUE_CODES`] cannot come (a test
+/// pins them): it would be answered as internal.
 fn refusal(s: tonic::Status) -> OpError {
     let m = s.message().to_owned();
     match s.code() {
         tonic::Code::PermissionDenied => OpError::Denied(m),
         tonic::Code::InvalidArgument => OpError::Invalid(m),
         tonic::Code::Unavailable => OpError::Unavailable(m),
-        _ => OpError::Internal(m),
+        tonic::Code::Internal => OpError::Internal(m),
+        code => OpError::Internal(format!("member certificates: unexpected {code:?}: {m}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// The body of `fn <name>(` in `src`, to the end of the item (`\n}\n`).
+    fn body<'a>(src: &'a str, name: &str) -> &'a str {
+        let at = src
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("fn {name}"));
+        let b = &src[at..];
+        &b[..b.find("\n}\n").expect("its end")]
+    }
+
+    /// The codes of the `Status::<code>(..)` a source makes, as `tonic::Code`s.
+    fn made(src: &str) -> BTreeSet<String> {
+        src.match_indices("Status::")
+            .filter_map(|(i, _)| {
+                let rest = &src[i + "Status::".len()..];
+                let name = &rest[..rest.find('(')?];
+                name.chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_')
+                    .then(|| name.split('_').map(capitalized).collect::<String>())
+            })
+            .collect()
+    }
+
+    fn capitalized(w: &str) -> String {
+        let mut c = w.chars();
+        c.next()
+            .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+            .unwrap_or_default()
+    }
+
+    /// #144 S2-3a-1: every code `member_certs::issue` can answer is one [`refusal`] maps with its
+    /// message (a new one fails here, not silently as internal). A source check of `issue` and of
+    /// what makes its `Status`: its own helpers (`renews`, `peer_key`, `csr_key`, `member_err`) and
+    /// the control service's `internal` and `store_err`. A `Status` made in another helper would
+    /// pass it.
+    #[test]
+    fn issue_answers_only_the_codes_refusal_maps() {
+        let certs = include_str!("member_certs.rs");
+        let service = include_str!("service.rs");
+        let issue = body(certs, "issue");
+        for helper in ["renews", "peer_key", "member_err", "internal", "store_err"] {
+            assert!(issue.contains(helper), "issue no longer calls {helper}");
+        }
+        let mut codes = BTreeSet::new();
+        for f in ["issue", "renews", "peer_key", "csr_key", "member_err"] {
+            codes.extend(made(body(certs, f)));
+        }
+        for f in ["internal", "store_err"] {
+            codes.extend(made(body(service, f)));
+        }
+        let mapped: BTreeSet<String> = ISSUE_CODES.iter().map(|c| format!("{c:?}")).collect();
+        assert_eq!(codes, mapped);
+        // Each mapped with its code and message, none as an unexpected one.
+        for code in ISSUE_CODES {
+            let back = crate::service::op_status(refusal(tonic::Status::new(code, "m")));
+            assert_eq!(back.code(), code);
+            if code != tonic::Code::Internal {
+                assert_eq!(back.message(), "m");
+            }
+        }
+        // The scan itself.
+        assert_eq!(
+            made("Status::permission_denied(x); Status::internal(\"y\"); -> Status {"),
+            BTreeSet::from(["PermissionDenied".to_owned(), "Internal".to_owned()])
+        );
     }
 }
