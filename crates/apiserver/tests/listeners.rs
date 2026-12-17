@@ -257,19 +257,28 @@ async fn refused_requests_are_limited_per_address() {
     s.store.shutdown().await.unwrap();
 }
 
-/// While the store cannot answer, a key cannot be checked (`503`), and such a request still
-/// counts against its address as a refusal: an outage gives no free tries, and past the limit the
-/// address gets `429` without the store being asked.
+/// #442 (Q370 a): while the store cannot answer, a key cannot be checked (`503`), and such a
+/// request is not a failed authentication: it does not count against its address, so the
+/// administrator retrying is never held back by it (before, the eleventh request was `429`). A
+/// real refusal still counts as before, in the same outage: a caller without a certificate is
+/// refused `401` [`MAX_REFUSALS`] times, then the address gets `429`, the administrator included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unchecked_keys_count_against_the_address_while_the_store_cannot_answer() {
+async fn unchecked_keys_do_not_count_against_the_address_while_the_store_cannot_answer() {
     let s = server(Listener::Network).await;
     s.store.shutdown().await.unwrap();
-    for i in 0..MAX_REFUSALS {
+    for i in 0..3 * MAX_REFUSALS {
         let key = if i % 2 == 0 { other() } else { admin() };
         assert_eq!(
             s.send(key, GET).await.unwrap(),
             "HTTP/1.1 503 Service Unavailable",
             "request {i}"
+        );
+    }
+    for i in 0..MAX_REFUSALS {
+        assert_eq!(
+            s.send(None, GET).await.unwrap(),
+            "HTTP/1.1 401 Unauthorized",
+            "refusal {i}"
         );
     }
     assert_eq!(
