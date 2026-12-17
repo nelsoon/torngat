@@ -3603,7 +3603,8 @@ mod tests {
     /// defines it (`api/`), shows it in the `controller` role's health, carries it from the
     /// scheduler to the API (the handle in `crates/seam`, the scheduler's view, the controller,
     /// `torngatd`'s wiring), fills it in the API's answer and leaves it out of a node's report
-    /// names it. A source check over `api/src` and `crates/` (a signal, not a proof: a name built
+    /// (the agent's, and the controller's reading of one) names it. `torngatd/src/main.rs` also
+    /// holds a task of its own named `scheduler`. A source check over `api/src` and `crates/` (a signal, not a proof: a name built
     /// from parts would pass it); a new use fails here and needs a change to the
     /// **`status.scheduler`** entry of `docs/SECURITY-NOTES.md`.
     #[test]
@@ -3654,6 +3655,7 @@ mod tests {
         let allowed = [
             "api/src/node.rs",
             "api/src/node/health.rs",
+            "crates/agent/src/inventory.rs",
             "crates/apiserver/src/handlers.rs",
             "crates/apiserver/src/lib.rs",
             "crates/apiserver/src/testing.rs",
