@@ -239,7 +239,7 @@ mod tests {
         }
         // The scan itself.
         assert_eq!(
-            made("Status::permission_denied(x); Status::internal(\"y\"); -> Status {"),
+            made("Status::permission_denied(x); Status::internal(\"y\"); -> Status { }"),
             BTreeSet::from(["PermissionDenied".to_owned(), "Internal".to_owned()])
         );
     }

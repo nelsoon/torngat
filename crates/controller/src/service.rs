@@ -2195,6 +2195,10 @@ mod tests {
         assert!(writes.iter().any(|w| "store.put(k, v)".contains(w)));
     }
 
+    /// `ca }`, written with an escape: a brace alone in a string would unbalance the naive brace
+    /// count of other source scans (`tests/controller_key_report.rs`).
+    const CA_CLOSE: &str = "ca \u{7d}";
+
     /// Whether `code` names the cluster CA, and how: the type (`torngat_pki::Ca`, or `Ca` as a
     /// whole word, as a brace import names it), a field or binding reached as `.ca` or taken in a
     /// struct pattern (`ca,`, `ca }`), the module that hands the CA's key on
@@ -2216,7 +2220,7 @@ mod tests {
             (".ca", false, true),
             ("controller_keys::", true, false),
             ("ca,", true, false),
-            ("ca }", true, false),
+            (CA_CLOSE, true, false),
             ("sign_", true, false),
         ];
         forms
@@ -2260,7 +2264,7 @@ mod tests {
                 ".ca",
                 "controller_keys::",
                 "ca,",
-                "ca }",
+                CA_CLOSE,
                 "sign_"
             ]
         );
@@ -2268,7 +2272,7 @@ mod tests {
         assert!(
             names_the_ca(
                 "self.cancelled; resign_status(e); torngat_pki::CaError; x.cab; Cargo; \
-                 my_controller_keys::x; orca, data } ecca }"
+                 my_controller_keys::x; { orca, data } { ecca }"
             )
             .is_empty()
         );
