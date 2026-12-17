@@ -362,6 +362,7 @@ fn the_reason_codes_are_these() {
             "member_error",
             "removal_unreadable",
             "cannot_catch_up",
+            "store_unanswered",
         ]
     );
     assert_eq!(
@@ -699,6 +700,138 @@ fn an_offline_node_s_controller_role_shows_unknown_with_its_fault_last() {
             (Error, Some(HEALTH_CANNOT_CATCH_UP))
         );
     }
+}
+
+/// `status.scheduler` paused for `reason`, since 400.
+fn paused(reason: &str) -> Option<crate::node::SchedulerStatus> {
+    Some(crate::node::SchedulerStatus {
+        state: crate::node::SchedulerRunState::Paused,
+        reason: Some(reason.into()),
+        since: Some(at(400)),
+    })
+}
+
+/// #157 PR B2 (owner's decisions Q343 b, Q358 b): the leader's scheduler paused because the
+/// store answers nothing in time shows the `controller` role `error`, reason `store_unanswered`,
+/// since the pause began, with a message for people; `standby-controller` never. A removal, a
+/// membership that cannot be told and the node's own fault come first; the scheduler's pause
+/// comes before the member record's state. A reason of a later release is shown as it comes.
+/// Display only: no placement.
+#[test]
+fn a_paused_scheduler_shows_error_on_the_controller_role() {
+    use HealthState::*;
+    let mut n = node(&["controller"], Value::Null);
+    for state in [MemberState::Voter, MemberState::Learner, MemberState::Ready] {
+        n.status.member = Some(member(state));
+        n.status.scheduler = paused(crate::node::SCHEDULER_STORE_UNANSWERED);
+        let h = n.health_of(Role::Controller).unwrap();
+        assert_eq!(
+            (h.state, h.reason.as_deref(), h.since),
+            (Error, Some(HEALTH_STORE_UNANSWERED), Some(at(400))),
+            "{state:?}"
+        );
+        assert!(
+            h.message
+                .contains("the scheduler places nothing: the store answers it nothing in time"),
+            "{}",
+            h.message
+        );
+        let view = roles_view(&n);
+        assert_eq!(view.len(), 1);
+        assert_eq!(view[0].placement, None);
+        assert_eq!(view[0].health.as_ref(), Some(&h));
+        // Placing: the member record's state again.
+        n.status.scheduler = Some(crate::node::SchedulerStatus {
+            state: crate::node::SchedulerRunState::Placing,
+            reason: None,
+            since: None,
+        });
+        assert_ne!(n.health_of(Role::Controller).unwrap().state, Error);
+    }
+    // A reason of a later release: shown as it comes.
+    n.status.scheduler = paused("a_later_reason");
+    let h = n.health_of(Role::Controller).unwrap();
+    assert_eq!(
+        (h.state, h.reason.as_deref()),
+        (Error, Some("a_later_reason"))
+    );
+    assert_eq!(h.message, "error: the scheduler is paused: a_later_reason");
+    n.status.scheduler = paused(crate::node::SCHEDULER_STORE_UNANSWERED);
+    // The node's fault comes first.
+    n.status.member_fault = Some(HEALTH_CANNOT_CATCH_UP.into());
+    let h = n.health_of(Role::Controller).unwrap();
+    assert_eq!(h.reason.as_deref(), Some(HEALTH_CANNOT_CATCH_UP));
+    n.status.member_fault = None;
+    // A membership that cannot be told comes first.
+    n.status.member_error = Some("a member record cannot be read".into());
+    let h = n.health_of(Role::Controller).unwrap();
+    assert_eq!(h.reason.as_deref(), Some(HEALTH_MEMBER_ERROR));
+    n.status.member_error = None;
+    // A removal comes first.
+    n.status.role_removals = vec![RoleRemoval {
+        role: Role::Controller,
+        compute: None,
+        member: Some(1),
+        ..removal(None)
+    }];
+    let h = n.health_of(Role::Controller).unwrap();
+    assert_eq!((h.state, h.reason.as_deref()), (Removing, None));
+    n.status.role_removals.clear();
+    // The node recorded offline: `node_offline` first, the pause under `last`.
+    let off = offline(n.clone(), Some(150));
+    let h = shown(&off, Role::Controller).unwrap().health.unwrap();
+    assert_eq!(
+        (h.state, h.reason.as_deref()),
+        (Unknown, Some(HEALTH_NODE_OFFLINE))
+    );
+    assert_eq!(
+        h.last.map(|l| (l.state, l.reason)),
+        Some((Error, Some(HEALTH_STORE_UNANSWERED.into())))
+    );
+    // `standby-controller` holds no scheduler: its health is its member record's.
+    let mut s = node(&["standby-controller"], Value::Null);
+    s.status.member = Some(MemberStatus {
+        kind: MemberKind::NonVoting,
+        ..member(MemberState::Ready)
+    });
+    s.status.scheduler = paused(crate::node::SCHEDULER_STORE_UNANSWERED);
+    assert_eq!(s.health_of(Role::StandbyController).unwrap().state, Ready);
+    // A role the node does not hold: no entry, whatever the field says.
+    n.spec.roles.clear();
+    assert_eq!(n.health_of(Role::Controller), None);
+    assert!(roles_view(&n).is_empty());
+}
+
+/// #157 PR B2 (owner's decision Q358 b): the hold after a new lead (`waiting_for_nodes`, at most
+/// 20 s at each change of leader) leaves the `controller` role's health as it is; so does a state
+/// of a later release, and `placing`.
+#[test]
+fn waiting_for_nodes_leaves_the_role_s_health() {
+    let mut n = node(&["controller"], Value::Null);
+    n.status.member = Some(member(MemberState::Voter));
+    let ready = n.health_of(Role::Controller);
+    assert_eq!(ready.as_ref().map(|h| h.state), Some(HealthState::Ready));
+    n.status.scheduler = paused(crate::node::SCHEDULER_WAITING_FOR_NODES);
+    assert_eq!(n.health_of(Role::Controller), ready);
+    n.status.scheduler = Some(crate::node::SchedulerStatus {
+        state: crate::node::SchedulerRunState::Unknown,
+        reason: Some(crate::node::SCHEDULER_STORE_UNANSWERED.into()),
+        since: Some(at(400)),
+    });
+    assert_eq!(n.health_of(Role::Controller), ready);
+}
+
+/// #157 PR B2: the `controller` role's health with the scheduler paused for the store: a known
+/// answer, only ever added to.
+#[test]
+fn the_store_unanswered_known_answer() {
+    let mut n = node(&["controller"], Value::Null);
+    n.status.member = Some(member(MemberState::Voter));
+    n.status.scheduler = paused("store_unanswered");
+    let text = r#"[{"role":"controller","health":{"state":"error","reason":"store_unanswered","since":"1970-01-01T00:06:40Z","message":"error: the scheduler places nothing: the store answers it nothing in time; see the admin guide, 'A paused scheduler'"}}]"#;
+    assert_eq!(serde_json::to_string(&roles_view(&n)).unwrap(), text);
+    let back: Vec<RoleStatus> = serde_json::from_str(text).unwrap();
+    assert_eq!(back, roles_view(&n));
 }
 
 /// #141 PR 2: the member role's health with the fault on the wire: a known answer, only ever
