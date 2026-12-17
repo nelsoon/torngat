@@ -315,9 +315,9 @@ pub async fn require_admin(
     };
     match checked {
         Ok(true) => drop(place_held),
-        Err(ApiError::KeyUnchecked) => {
+        Err(e @ ApiError::KeyUnchecked) => {
             drop(place_held);
-            return Err(ApiError::KeyUnchecked);
+            return Err(e);
         }
         Ok(false) => {
             place_held.count();
@@ -843,67 +843,61 @@ mod tests {
                 Box::pin(async { Ok(1) })
             }
         }
-        {
-            let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
-            let store = crate::testing::open_store(dir.path()).await;
-            crate::testing::write_admin_key(&store).await;
-            let mut state = crate::testing::state(&store, dir.path());
-            state.runs = runs;
-            assert!(state.current.read_from(Arc::new(Answers)));
-            let app = crate::router(state);
-            let limit = RefusalLimit::default();
-            let source = ip("192.0.2.1");
-            let request = |key: ClientKey| {
-                let mut r = Request::builder()
-                    .uri("/v1/version")
-                    .body(axum::body::Body::empty())
-                    .unwrap_or_else(|_| unreachable!());
-                r.extensions_mut().insert(key);
-                r.extensions_mut().insert(Limited {
-                    limit: limit.clone(),
-                    source,
-                });
-                r
-            };
-            let status = |key| {
-                let app = app.clone();
-                let r = request(key);
-                async move {
-                    app.oneshot(r)
-                        .await
-                        .unwrap_or_else(|_| unreachable!())
-                        .status()
-                }
-            };
-            store.shutdown().await.unwrap_or_else(|_| unreachable!());
-            let stranger = ClientKey(Some(AdminFingerprint([9; 32])));
-            for i in 0..3 * MAX_REFUSALS {
-                let key = if i % 2 == 0 {
-                    crate::testing::admin()
-                } else {
-                    stranger
-                };
-                assert_eq!(
-                    status(key).await,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "{runs:?} request {i}"
-                );
+        let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_admin_key(&store).await;
+        let mut state = crate::testing::state(&store, dir.path());
+        state.runs = runs;
+        assert!(state.current.read_from(Arc::new(Answers)));
+        let app = crate::router(state);
+        let limit = RefusalLimit::default();
+        let source = ip("192.0.2.1");
+        let status = |key: ClientKey| {
+            let mut r = Request::builder()
+                .uri("/v1/version")
+                .body(axum::body::Body::empty())
+                .unwrap_or_else(|_| unreachable!());
+            r.extensions_mut().insert(key);
+            r.extensions_mut().insert(Limited {
+                limit: limit.clone(),
+                source,
+            });
+            let app = app.clone();
+            async move {
+                app.oneshot(r)
+                    .await
+                    .unwrap_or_else(|_| unreachable!())
+                    .status()
             }
-            assert!(!limit.full(source, Instant::now()), "{runs:?}");
-            assert_eq!(len(&limit), 0, "{runs:?}: nothing counted");
-            for i in 0..MAX_REFUSALS {
-                assert_eq!(
-                    status(ClientKey(None)).await,
-                    StatusCode::UNAUTHORIZED,
-                    "{runs:?} refusal {i}"
-                );
-            }
+        };
+        store.shutdown().await.unwrap_or_else(|_| unreachable!());
+        let stranger = ClientKey(Some(AdminFingerprint([9; 32])));
+        for i in 0..3 * MAX_REFUSALS {
+            let key = if i % 2 == 0 {
+                crate::testing::admin()
+            } else {
+                stranger
+            };
             assert_eq!(
-                status(crate::testing::admin()).await,
-                StatusCode::TOO_MANY_REQUESTS,
-                "{runs:?}"
+                status(key).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{runs:?} request {i}"
             );
         }
+        assert!(!limit.full(source, Instant::now()), "{runs:?}");
+        assert_eq!(len(&limit), 0, "{runs:?}: nothing counted");
+        for i in 0..MAX_REFUSALS {
+            assert_eq!(
+                status(ClientKey(None)).await,
+                StatusCode::UNAUTHORIZED,
+                "{runs:?} refusal {i}"
+            );
+        }
+        assert_eq!(
+            status(crate::testing::admin()).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{runs:?}"
+        );
     }
 
     /// [`a_key_that_cannot_be_checked_now_counts_no_refusal`], checked against the store now.
