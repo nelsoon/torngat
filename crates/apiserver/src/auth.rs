@@ -126,7 +126,8 @@ impl Window {
 
 /// A request's place in its source's count, taken before its credentials are looked at: one
 /// check-and-count under the lock, so that parallel requests cannot pass the limit together.
-/// Given back if the request is authenticated ([`RefusalLimit::release`]); kept if it is refused.
+/// Given back if the request is authenticated, or its key cannot be checked now
+/// ([`RefusalLimit::release`]); kept if it is refused.
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Reservation {
@@ -301,8 +302,9 @@ pub async fn require_admin(
     let place_held = Held { limited, reserved };
     // A key not in the list read at most a second ago is refused from it; one in it is confirmed
     // by a read now (of the store, or of this replica's copy). A key that cannot be checked now
-    // (the store does not answer) keeps its place in the caller's count, as a refusal does: a
-    // store outage gives no free tries.
+    // (the store, or the copy, does not answer) is no failed authentication (#442, Q370 a): its
+    // place is given back, so an administrator retrying against a controller that cannot read is
+    // not held back. Any other failure keeps its place, as a refusal does.
     let checked = match presented {
         None => Ok(false),
         Some(fp) => match check {
@@ -313,6 +315,10 @@ pub async fn require_admin(
     };
     match checked {
         Ok(true) => drop(place_held),
+        Err(ApiError::KeyUnchecked) => {
+            drop(place_held);
+            return Err(ApiError::KeyUnchecked);
+        }
         Ok(false) => {
             place_held.count();
             return Err(ApiError::Unauthenticated);
@@ -341,9 +347,9 @@ pub async fn require_admin(
 }
 
 /// A caller's place in its refusal count, taken before its key is looked at (after its copy
-/// caught up): given back when dropped (its key matched, or the request was cancelled while its
-/// key was checked: it had no answer, so learned nothing), unless the refusal is counted
-/// ([`Held::count`]).
+/// caught up): given back when dropped (its key matched; its key could not be checked now, #442;
+/// or the request was cancelled while its key was checked: it had no answer, so learned nothing),
+/// unless the refusal is counted ([`Held::count`]).
 struct Held<'a> {
     limited: Option<&'a Limited>,
     reserved: Option<Reservation>,
