@@ -3249,6 +3249,76 @@ async fn a_retry_removes_a_volume_whose_undo_failed() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A retry does not undo a brought-back volume that a client DELETE would refuse (protected, or
+/// used by an instance): it answers NOT_FOUND as for any leftover, and the volume stays where its
+/// author finds it (GET by name, the project's list) and deletes it like any other once it may
+/// (#157, owner's decision Q369 b).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_keeps_a_brought_back_volume_that_a_delete_would_refuse() {
+    let e = storage_env().await;
+    let rid = "0193a000-0000-7000-8000-000000000007";
+    let uri = format!("{VOLUMES}?volume_id=v1&request_id={rid}");
+    let b = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+    let one = format!("{VOLUMES}/v1");
+    assert_eq!(
+        call(&e.app, "POST", &uri, Some(b.clone()), true).await.0,
+        StatusCode::OK
+    );
+    // As if the recorded volume had been deleted and this one brought back.
+    let rec = ["volumerequests", "orgs", "acme", "projects", "web", rid];
+    edit(&e.store, &rec, "ops", |v| {
+        v["created"] = json!("2026-01-01T00:00:00Z");
+    })
+    .await;
+    let found = async || {
+        let (s, v) = call(&e.app, "GET", &one, None, true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        // Not marked for deletion either (a placed volume's undo would).
+        assert!(v["metadata"]["delete_time"].is_null(), "{v}");
+        let (s, list) = call(&e.app, "GET", VOLUMES, None, true).await;
+        assert_eq!(s, StatusCode::OK, "{list}");
+        assert_eq!(list["items"][0]["metadata"]["uid"], v["metadata"]["uid"]);
+    };
+    let retry = async || {
+        let (s, v) = call(&e.app, "POST", &uri, Some(b.clone()), true).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    };
+
+    // Protected.
+    let patch = async |spec: Value| {
+        let (s, v) = call(&e.app, "PATCH", &one, Some(json!({ "spec": spec })), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    };
+    patch(json!({"volume_type": "fast", "size_gib": 1, "delete_protection": true})).await;
+    retry().await;
+    found().await;
+    patch(json!({"volume_type": "fast", "size_gib": 1})).await;
+
+    // Placed and used by an instance.
+    let segs = ["orgs", "acme", "projects", "web", "volumes", "v1"];
+    edit(&e.store, &segs, "storage", |v| {
+        v["status"] = json!({"phase": "ready", "granted_bytes": 1u64 << 30, "attached_to": UID,
+            "pool": {"name": "n1-data", "uid": UID}});
+    })
+    .await;
+    retry().await;
+    found().await;
+
+    // Released, it is deleted like any volume.
+    edit(&e.store, &segs, "storage", |v| {
+        v["status"]["attached_to"] = Value::Null;
+    })
+    .await;
+    assert_eq!(
+        call(&e.app, "DELETE", &one, None, true).await.0,
+        StatusCode::OK
+    );
+    let (s, v) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"]["phase"], "deleting");
+    e.store.shutdown().await.unwrap();
+}
+
 /// An attempt that finds the volume its request recorded when it comes to undo the one it saw
 /// keeps it and answers it: the client deleted the volume this attempt created, a retry created
 /// the request's volume again and recorded it, and only then this attempt went on (#157).

@@ -29,7 +29,9 @@ make it, or `404 NOT_FOUND` once it was deleted), or `409 ALREADY_EXISTS` if the
 not by yours: then your create made nothing. For an instance, `503 UNAVAILABLE` means the first one is not finished,
 or its outcome is not known: try again; if it still answers so and the instance does not exist, create it with a new
 `request_id`. The same `request_id` for another name (or, for a volume, another `spec` or labels) is refused with
-`400 INVALID_ARGUMENT`.
+`400 INVALID_ARGUMENT`. A volume of that name that came back after you deleted the one your create made (a slow
+attempt of the same create; it has another `create_time`) is deleted by your next retry, which answers `404 NOT_FOUND`,
+unless it is attached to an instance or has `delete_protection`: then it stays, and you delete it like any volume.
 
 Every read today is answered with the current state. Any request may carry `consistency=leader` in its query: it
 asks that the request be answered current, never from data a few seconds old, and it stays so if the platform later
