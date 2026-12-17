@@ -1113,9 +1113,10 @@ still holds the store, the keys, both API listeners, the control and join endpoi
 index and the leader's passes. Since S2-2 the serving code (the API, the control service, the
 node index and its `Sync` streams) reaches the store only through the serving program's handle,
 `torngat_seam::Seam` (`crates/seam`), which checks every call against the serving program's
-lists below, and does the three operations of S2-2 through it; the other operations still take
-the store, through the handle's one accessor for them (`Seam::unbuilt_operation`, each use listed
-with the pull request that builds its operation). The handle is called in process: no socket,
+lists below, and does the three operations of S2-2 and the two of S2-3a-1 through it; `Members.*`,
+`AdminKeys.Replace` and `Level.Hold` still take the store, through the handle's one accessor for
+them (`Seam::unbuilt_operation`, each use listed with the pull request that builds its
+operation). The handle is called in process: no socket,
 no second program yet (S2-5, S2-6). The scheduling code still calls the store itself (S2-4).
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
@@ -1164,6 +1165,25 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   records these checks read (a volume's phase, a node's phase, what is on a node), so a
   taken-over serving program can have a volume's key destroyed or a node removed by writing
   them first; what it cannot do is write a key record or an identity itself.
+- **The operations that sign** (S2-3a-1, owner's decisions Q363 a, Q365 c, Q366 a; built, in
+  one process): `Node.RenewCertificate` and `Member.FirstCertificates`. `crates/seam` defines
+  them (`torngat_seam::Operations`); `torngat_controller::signing::Signing` implements them with
+  the store and the CA, and `Controller::with_ca` gives that implementation to the controller's
+  handle. The control service asks them on the handle and names no CA
+  (`the_serving_control_code_names_no_ca`); a handle without them refuses both as a controller
+  without the CA did (`UNIMPLEMENTED`). The control service still authenticates the caller,
+  checks the version and counts the attempt (one a minute per node); the operation does the
+  rest on its own reads. `Node.RenewCertificate` takes the node's name, the id of the caller's
+  enrollment and the CSR: it reads the identity and the node record itself, refuses a node
+  being removed, an identity of another enrollment and a CSR of another key, and writes the
+  new expiry on the condition of the identity it read. `Member.FirstCertificates` takes the
+  node's name, the certificate it authenticated with and its CSRs, and is
+  `member_certs::issue` (the pin first, then the signature). An answer is a chain and its
+  expiry, never a private key. Every code and message a node gets is the one it got before.
+  Limit (S2-N7): the controller program does not see the TLS session, so it takes the serving
+  program's word for the caller's name, enrollment id and certificate: a taken-over serving
+  program can have a certificate signed for a node's recorded key from a CSR it has seen
+  (useless without that key), and its own peer key pinned for a member not pinned yet.
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
   heard, every 500 ms, on a socket of its own (Q311 a).
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
