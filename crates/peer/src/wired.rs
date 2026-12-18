@@ -188,7 +188,7 @@ impl Wired {
                 NameTaken::Nothing("the named leader named itself as one it follows")
             }
             Said::Follows(n) => {
-                // A window (#404 round 1, senior 2): a voter learned between the check above and
+                // A window (#404): a voter learned between the check above and
                 // this hold leaves one introduction by name. It lasts at most its 60 s, is judged
                 // on #141's terms meanwhile (the records end it once they take or end its leader),
                 // and the latch ends it once this replica's own addition is applied. It is not
