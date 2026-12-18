@@ -280,7 +280,7 @@ fn a_real_quote_verifies_with_the_controller_side_code() {
     assert!(again.load_ak(&bad).is_err());
 }
 
-/// #441, the path where no endorsement certificate could be read: the attestation key
+/// #441, the path of a TPM that has no endorsement certificate: the attestation key
 /// `TpmKey::make_ak` makes (what `torngatd init` and `restore` record on the operator's word) has
 /// the shape the join checks (`torngat_attest::check_keys`, with the node key and its CSR); its
 /// blob, saved and loaded again after the node key's as `torngatd run` loads it, quotes the boot
@@ -645,4 +645,96 @@ fn a_key_whose_private_part_is_not_in_this_tpm_cannot_activate_a_credential() {
     }
     ctx.flush_context(srk.into()).unwrap();
     ctx.flush_context(ekh.into()).unwrap();
+}
+
+/// Q348 b, Q354 a: an endorsement certificate the TPM has is read; one it has not (its NV index
+/// not defined) is `None`; an index the TPM defines but that cannot be read is an error, never
+/// `None`. Against the software TPM: its endorsement certificate, and owner indexes this test
+/// defines (one never written, which the TPM refuses to read) and removes.
+#[cfg(feature = "tpm-test-util")]
+#[test]
+fn a_defined_index_that_cannot_be_read_is_an_error_not_an_absence() {
+    use std::str::FromStr;
+    use torngat_agent::tpm::{ek_certificate, ek_certificate_if_any, test_util::nv_if_defined};
+    use tss_esapi::Context;
+    use tss_esapi::attributes::NvIndexAttributesBuilder;
+    use tss_esapi::handles::{NvIndexHandle, NvIndexTpmHandle, TpmHandle};
+    use tss_esapi::interface_types::algorithm::HashingAlgorithm;
+    use tss_esapi::interface_types::resource_handles::{NvAuth, Provision};
+    use tss_esapi::structures::{MaxNvBuffer, NvPublicBuilder};
+
+    let _one = TPM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(tcti) = tcti() else { return };
+    assert_eq!(
+        ek_certificate_if_any(&tcti).unwrap(),
+        Some(ek_certificate(&tcti).unwrap())
+    );
+    // Owner indexes (TCG: 0x01000000-0x013FFFFF) of this test only.
+    let (unwritten, written, absent) = (0x0100_7e51, 0x0100_7e52, 0x0100_7e53);
+    let open =
+        || Context::new(tss_esapi::tcti_ldr::TctiNameConf::from_str(&tcti).unwrap()).unwrap();
+    let handle = |ctx: &mut Context, index: u32| {
+        let tpm = TpmHandle::NvIndex(NvIndexTpmHandle::new(index).unwrap());
+        ctx.execute_without_session(|c| c.tr_from_tpm_public(tpm))
+            .map(NvIndexHandle::from)
+    };
+    let undefine = |ctx: &mut Context, index: u32| {
+        if let Ok(h) = handle(ctx, index) {
+            ctx.execute_with_nullauth_session(|c| c.nv_undefine_space(Provision::Owner, h))
+                .unwrap();
+        }
+    };
+    {
+        let mut ctx = open();
+        // Left by an earlier run cut short: removed first.
+        for index in [unwritten, written, absent] {
+            undefine(&mut ctx, index);
+        }
+        for index in [unwritten, written] {
+            let public = NvPublicBuilder::new()
+                .with_nv_index(NvIndexTpmHandle::new(index).unwrap())
+                .with_index_name_algorithm(HashingAlgorithm::Sha256)
+                .with_index_attributes(
+                    NvIndexAttributesBuilder::new()
+                        .with_owner_read(true)
+                        .with_owner_write(true)
+                        .with_auth_read(true)
+                        .with_auth_write(true)
+                        .with_no_da(true)
+                        .build()
+                        .unwrap(),
+                )
+                .with_data_area_size(4)
+                .build()
+                .unwrap();
+            ctx.execute_with_nullauth_session(|c| {
+                c.nv_define_space(Provision::Owner, None, public)
+            })
+            .unwrap();
+        }
+        let h = handle(&mut ctx, written).unwrap();
+        ctx.execute_with_nullauth_session(|c| {
+            c.nv_write(
+                NvAuth::Owner,
+                h,
+                MaxNvBuffer::try_from(vec![1, 2, 3, 4]).unwrap(),
+                0,
+            )
+        })
+        .unwrap();
+    }
+    let read = nv_if_defined(&tcti, unwritten);
+    let read_written = nv_if_defined(&tcti, written);
+    let read_absent = nv_if_defined(&tcti, absent);
+    {
+        let mut ctx = open();
+        for index in [unwritten, written] {
+            undefine(&mut ctx, index);
+        }
+    }
+    assert!(read.is_err(), "{read:?}");
+    assert_eq!(read_written.unwrap(), Some(vec![1, 2, 3, 4]));
+    assert_eq!(read_absent.unwrap(), None);
 }

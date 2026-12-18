@@ -3691,6 +3691,7 @@ dependencies = [
  "tokio",
  "torngat-api",
  "torngat-pki",
+ "tracing",
  "uuid",
 ]
 

@@ -2592,6 +2592,9 @@ struct Services {
     renewer: Task<()>,
     scheduler: Task<()>,
     members: Task<()>,
+    /// The clean-up of this controller's uploads: [`Services::stop`] does not end it (as the
+    /// scheduler); it stops with the process.
+    uploads: Task<()>,
     /// Stops the control and join endpoints.
     stop_servers: tokio::sync::watch::Sender<bool>,
     /// The peer listener gives the keys a leader needs with this controller while it is held.
@@ -2612,6 +2615,7 @@ impl Services {
             r = &mut self.renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
             r = &mut self.members =>
                 Err(format!("membership reconciler stopped: {r:?}").into()),
+            r = &mut self.uploads => Err(format!("upload clean-up stopped: {r:?}").into()),
             s = ending.any() => return s,
         };
         Stop::new(result, ending.stops)
@@ -2733,6 +2737,19 @@ async fn start_services(
     let uploads_dir = data.join("uploads");
     private_dir(&uploads_dir)?;
     let uploads = torngat_uploads::Uploads::new(uploads_dir);
+    // The temporary files a request left when this program ended in the middle of it (#443, Q378
+    // a): no request is under way before the API's listeners below serve.
+    match uploads.remove_temporary().await {
+        Ok(swept) => {
+            if swept.removed > 0 {
+                tracing::info!(count = swept.removed, "temporary upload files removed");
+            }
+            for (image, e) in &swept.failed {
+                tracing::warn!(%image, error = %e, "cannot remove a temporary upload file");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "cannot remove temporary upload files"),
+    }
     // Who leads, named from the member records this replica applied (the peer transport's).
     let roster = wired.roster.clone();
     // The other controllers send the administrator to this one's record's address, port 8443.
@@ -2797,7 +2814,7 @@ async fn start_services(
         leader: leader.clone(),
         current: ctl.current.clone(),
         scheduler: ctl.scheduler_status(),
-        uploads: Some(uploads),
+        uploads: Some(uploads.clone()),
         seam: torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone())),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
         ca_hash: ca.hash(),
@@ -2881,6 +2898,13 @@ async fn start_services(
         Duration::from_secs(1),
     ));
     let scheduler = tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(500)));
+    // Its own uploads cleaned up, whether it leads or not (#443): its `Current` reads behind the
+    // leader from the source `follow_leader` gave it above.
+    let uploads = tokio::spawn(torngat_controller::uploads::run(
+        ctl.clone(),
+        uploads,
+        torngat_controller::uploads::UPLOADS_EVERY,
+    ));
     let (api, api_tls) = (at.api, at.api_tls);
     let api_task = tokio::spawn(async move {
         tokio::select! {
@@ -2903,6 +2927,7 @@ async fn start_services(
         renewer,
         scheduler,
         members,
+        uploads,
         stop_servers,
         keys,
     })
@@ -3862,7 +3887,7 @@ mod tests {
     /// in the software TPM at `tcti` (required), the boot proof required and its signers read
     /// from the boot log in `dir` ([`test_boot`]), `tpm_ca` the vendor roots.
     #[cfg(feature = "tpm")]
-    fn init_with_tpm(data: &Path, dir: &Path, tcti: &str, tpm_ca: Vec<PathBuf>) {
+    fn init_with_tpm(data: &Path, dir: &Path, tcti: &str, tpm_ca: Vec<PathBuf>) -> Res<()> {
         let args = offline::node_half::InitArgs {
             name: "c1".into(),
             admin_key: admin_key(),
@@ -3875,7 +3900,7 @@ mod tests {
             boot_log: dir.join("boot.log"),
         };
         let launch = offline::Launch::in_process(controller_dir(data).unwrap(), false);
-        offline::node_half::init(data, &args, &launch).unwrap();
+        offline::node_half::init(data, &args, &launch)
     }
 
     /// The store of the controller set up in `data` (stopped), opened as its one voter (the
@@ -3956,7 +3981,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = test_boot(dir.path(), &tcti);
         let data = dir.path().join("torngat");
-        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]);
+        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]).unwrap();
         let ident = proves_its_boot(&data, &tcti, &log);
         // The endorsement key whose TPM proved it, and the key's file kept as the node key's.
         assert_eq!(ident.ek_sha256, Some(node_key::ek_pin(&tcti).unwrap()));
@@ -3980,12 +4005,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = test_boot(dir.path(), &tcti);
         let old = dir.path().join("old");
-        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]);
-        // A backup of its store, sealed for a recovery code made here.
+        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+        let (file, code) = backup_of(&old, dir.path());
+        let new = dir.path().join("new");
+        restore_with_tpm(&new, file, code, &tcti).unwrap();
+        proves_its_boot(&new, &tcti, &log);
+    }
+
+    /// A backup of the store of the controller set up in `data` (stopped), sealed for a recovery
+    /// code made here: its file (in `dir`) and the code.
+    #[cfg(feature = "tpm")]
+    fn backup_of(data: &Path, dir: &Path) -> (PathBuf, zeroize::Zeroizing<String>) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (sealed, code) = rt.block_on(async {
-            let store = own_store(&old).await;
-            let cdata = controller_dir(&old).unwrap();
+            let store = own_store(data).await;
+            let cdata = controller_dir(data).unwrap();
             let platform_key = load_platform_key(&store, &cdata).await.unwrap();
             let code = backup::new_code(&store, &platform_key).await.unwrap();
             let backups = backup::Backups {
@@ -3999,28 +4033,126 @@ mod tests {
             store.shutdown().await.unwrap();
             (sealed, code.encode().unwrap())
         });
-        let file = dir.path().join("backup");
+        let file = dir.join("backup");
         std::fs::write(&file, sealed).unwrap();
-        let new = dir.path().join("new");
+        (file, code)
+    }
+
+    /// `torngatd restore` of the backup `file` (sealed for `code`) onto the empty state directory
+    /// `data`, its controller half in this process, its key in the software TPM at `tcti`.
+    #[cfg(feature = "tpm")]
+    fn restore_with_tpm(
+        data: &Path,
+        file: PathBuf,
+        code: zeroize::Zeroizing<String>,
+        tcti: &str,
+    ) -> Res<()> {
         let args = offline::node_half::RestoreArgs {
             backup: file,
-            tpm_device: tcti.clone(),
+            tpm_device: tcti.into(),
             peer_address: Some("192.0.2.11:7445".parse().unwrap()),
             keep: Vec::new(),
             name: None,
             admin_key: admin_key(),
         };
         let mut code = Some(code);
-        let launch = offline::Launch::in_process(controller_dir(&new).unwrap(), false);
+        let launch = offline::Launch::in_process(controller_dir(data).unwrap(), false);
         offline::node_half::restore(
-            &new,
+            data,
             &args,
             &mut || Ok(zeroize::Zeroizing::new("yes".to_owned())),
             &mut move || code.take().ok_or_else(|| "no more codes".into()),
             &launch,
         )
-        .unwrap();
-        proves_its_boot(&new, &tcti, &log);
+    }
+
+    /// Q348 b, Q354 a (fails before the fix: `init` took the node's attestation key on the
+    /// operator's word): `init` refuses when the TPM's endorsement certificate cannot be read,
+    /// and writes no node; run again, it sets the node up.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn init_refuses_when_the_endorsement_certificate_cannot_be_read() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        test_boot(dir.path(), &tcti);
+        let data = dir.path().join("torngat");
+        let e = {
+            let _read = node_key::EkReadAs::failed();
+            init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()])
+                .expect_err("a failed read refuses")
+                .to_string()
+        };
+        assert!(e.contains("endorsement certificate"), "{e}");
+        assert!(!data.join("node.json").exists(), "a node written");
+        assert!(!data.join("join-token").exists(), "a join token written");
+        // The read comes before the key: run again, with nothing to remove, it sets the node up.
+        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+    }
+
+    /// Q348 b, Q354 a (fails before the fix: the restore took the node's attestation key on the
+    /// operator's word): a restore onto an empty state directory refuses when the TPM's
+    /// endorsement certificate cannot be read, and writes no node; run again, it restores.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn a_restore_onto_a_new_machine_refuses_when_the_endorsement_certificate_cannot_be_read() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        test_boot(dir.path(), &tcti);
+        let old = dir.path().join("old");
+        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+        let (file, code) = backup_of(&old, dir.path());
+        let new = dir.path().join("new");
+        let e = {
+            let _read = node_key::EkReadAs::failed();
+            restore_with_tpm(&new, file.clone(), code.clone(), &tcti)
+                .expect_err("a failed read refuses")
+                .to_string()
+        };
+        assert!(e.contains("endorsement certificate"), "{e}");
+        assert!(!new.join("node.json").exists(), "a node written");
+        // The read comes before the key: run again, with nothing to remove, it restores.
+        restore_with_tpm(&new, file, code, &tcti).unwrap();
+    }
+
+    /// `tpm-pin` (its `node_key::ek_pin`) refuses a failed read of the endorsement certificate,
+    /// with none of `init`'s and `restore`'s advice to remove directories: it runs on a node that
+    /// may be set up and working.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn tpm_pin_refuses_a_failed_read_without_advice_to_remove_anything() {
+        let _read = node_key::EkReadAs::failed();
+        let e = node_key::ek_pin("swtpm:host=127.0.0.1,port=1")
+            .expect_err("a failed read refuses")
+            .to_string();
+        assert!(e.contains("cannot read the endorsement certificate"), "{e}");
+        assert!(!e.contains("remove") && !e.contains("director"), "{e}");
+    }
+
+    /// Q348 b, Q354 a: a TPM that has no endorsement certificate is not refused. `init` sets the
+    /// node up as before: its attestation key taken on the operator's word, its identity with no
+    /// endorsement key, and the key proves its boot.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn init_on_a_tpm_without_an_endorsement_certificate_takes_the_key_on_the_operator_s_word() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_boot(dir.path(), &tcti);
+        let data = dir.path().join("torngat");
+        {
+            let _read = node_key::EkReadAs::absent();
+            init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+        }
+        let ident = proves_its_boot(&data, &tcti, &log);
+        assert_eq!(ident.ek_sha256, None);
     }
 
     #[test]
@@ -4963,6 +5095,34 @@ mod tests {
         assert_eq!(run.matches("server_certificate(").count(), 1);
         assert!(!run.contains("ServerRole::Api"), "run_void serves no API");
         assert!(!run.contains("on_handle("), "run_void has no handle");
+    }
+
+    /// #443 (S1, owner's decisions Q375 a, Q378 a): `start_services` removes the uploads'
+    /// temporary files before the API's listeners are made, and runs the clean-up of its uploads
+    /// once `follow_leader` gave its `Current` a source, at the period stated to operators, as a
+    /// service whose end ends the services. A scan of the source, so a signal: the clean-up itself
+    /// is tested in the controller.
+    #[test]
+    fn start_services_cleans_up_the_uploads() {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let code = code_of(&text);
+        let services = item(code, "\nasync fn start_services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let made = at("let uploads = torngat_uploads::Uploads::new(uploads_dir);");
+        let temporary = at("uploads.remove_temporary().await");
+        let listeners = at("api_listener(");
+        let follows = at("tokio::spawn(follow_leader(wired, ctl.current.clone()));");
+        let runs = at("tokio::spawn(torngat_controller::uploads::run(");
+        assert!(made < temporary && temporary < listeners && follows < runs);
+        assert!(services.contains("torngat_controller::uploads::UPLOADS_EVERY,"));
+        let serve = item(
+            code,
+            "\n    async fn serve(&mut self, ending: &mut Ending<'_>)",
+        );
+        assert!(serve.contains("r = &mut self.uploads =>"));
+        assert_eq!(code.matches("torngat_controller::uploads::run(").count(), 1);
     }
 
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk its
