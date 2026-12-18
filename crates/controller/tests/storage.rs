@@ -1301,7 +1301,12 @@ impl Agent {
         crypt: &torngat_agent::storage::FakeCrypt,
     ) -> Self {
         let files = torngat_agent::storage::FileDriver::new(root, 8 * GIB, false);
-        Self::with(cfg, root, crypt, torngat_agent::storage::Builtin::new(Some(files)))
+        Self::with(
+            cfg,
+            root,
+            crypt,
+            torngat_agent::storage::Builtin::new(Some(files)),
+        )
     }
 
     fn with(

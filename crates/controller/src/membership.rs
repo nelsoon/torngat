@@ -394,22 +394,12 @@ fn hand_over_to(members: &Members, raft: &RaftView, leader: NodeId) -> Option<No
         .filter(|(_, r)| r.state == MemberState::Removing)
         .map(|(id, _)| id)
         .collect();
+    // In reach implies heard from: false sorts first.
     raft.voters
         .iter()
         .copied()
-        .filter(|v| *v != leader)
-        .filter_map(|v| {
-            let reach = if raft.in_reach(v) {
-                0
-            } else if raft.heard(v) {
-                2
-            } else {
-                return None;
-            };
-            Some((reach + u8::from(removing.contains(&v)), v))
-        })
-        .min()
-        .map(|(_, v)| v)
+        .filter(|v| *v != leader && raft.heard(*v))
+        .min_by_key(|v| (!raft.in_reach(*v), removing.contains(v), *v))
 }
 
 #[derive(Debug, thiserror::Error)]
