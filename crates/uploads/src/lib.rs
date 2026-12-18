@@ -374,8 +374,8 @@ mod tests {
         let other = Uuid::now_v7();
         u.put_part(other, 1, &b"a"[..]).await.unwrap();
         let hour = Duration::from_secs(3600);
-        // Not at once: its image may be new.
-        assert_eq!(u.sweep(|i| i == img, hour).await.unwrap(), 0);
+        // At once: no grace (#443, owner's decision Q374 a).
+        assert_eq!(u.sweep(|i| i == img, hour).await.unwrap(), 1);
         age(&dir.path().join(other.to_string()));
         assert_eq!(u.sweep(|i| i == img, hour).await.unwrap(), 1);
         assert!(u.open(img, 0).await.is_ok());

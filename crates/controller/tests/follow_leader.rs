@@ -750,27 +750,28 @@ async fn streams_from_voters(three: &Three) -> Vec<AbortOnDrop> {
 /// its follower half recorded each second, while the handles are held ([`streams_from_voters`]
 /// without the setting).
 fn recorders(three: &Three) -> Vec<AbortOnDrop> {
+    three
+        .members
+        .keys()
+        .map(|id| recorder(three, *id))
+        .collect()
+}
+
+/// [`recorders`] for member `id` alone (its controller, as of now: again after a restart).
+fn recorder(three: &Three, id: NodeId) -> AbortOnDrop {
     let all: BTreeMap<NodeId, Store> = three
         .members
         .iter()
         .map(|(id, m)| (*id, m.store.clone()))
         .collect();
-    let mut recorders = Vec::new();
-    for m in three.members.values() {
-        let source = torngat_apiserver::testing::reads_in_process(
-            three.net.clone(),
-            m.store.clone(),
-            all.clone(),
-        );
-        assert!(m.ctl.current.read_from(source));
-        recorders.push(AbortOnDrop(tokio::spawn(
-            torngat_members::leader::follow_leader(
-                m.ctl.current.clone(),
-                torngat_members::leader::FOLLOW_EVERY,
-            ),
-        )));
-    }
-    recorders
+    let m = three.member(id);
+    let source =
+        torngat_apiserver::testing::reads_in_process(three.net.clone(), m.store.clone(), all);
+    assert!(m.ctl.current.read_from(source));
+    AbortOnDrop(tokio::spawn(torngat_members::leader::follow_leader(
+        m.ctl.current.clone(),
+        torngat_members::leader::FOLLOW_EVERY,
+    )))
 }
 
 /// A task aborted when dropped.
@@ -2336,6 +2337,9 @@ async fn a_report_lost_in_a_leader_change_is_made_again() {
 
 const GIB: u64 = 1 << 30;
 
+/// How often each member's controller cleans up its uploads in these tests.
+const UPLOADS_EVERY: Duration = Duration::from_millis(200);
+
 /// Node `n1`'s agent, first dialing member 1, keeping its list in `dir`, with file storage under
 /// `root` and `tool` for its imports; once its pool `data` is ready, in the volume type `fast`.
 async fn storage_node<T: torngat_agent::import::ImageTool>(
@@ -2620,6 +2624,243 @@ async fn an_upload_left_on_another_controller_fails_with_a_plain_message() {
         failed.status.message.as_deref(),
         Some("the upload could not be read")
     );
+}
+
+// ---------- #443: every controller removes the upload data it holds ----------
+
+/// Member `id`'s image uploads (its own disk).
+fn uploads_of(three: &Three, id: NodeId) -> torngat_uploads::Uploads {
+    three.member(id).ctl.uploads.clone().unwrap()
+}
+
+/// Whether member `id` holds anything of the upload of image `uid`: a part or the finished file.
+async fn holds(three: &Three, id: NodeId, uid: Uuid) -> bool {
+    let uploads = uploads_of(three, id);
+    !uploads.parts(uid).await.unwrap().is_empty() || uploads.open(uid, 0).await.is_ok()
+}
+
+/// Deletes image `name` at the leader, again while leadership moves (an image with no node is
+/// deleted from the store at once, as the API does).
+async fn delete_image(three: &Three, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while let Err(e) = three
+        .leader()
+        .await
+        .delete(image_key(name), Precondition::None)
+        .await
+    {
+        assert!(Instant::now() < deadline, "{e}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// An uploaded image `name` of `disk`, pending, written at the leader, and part 1 of it (the first
+/// half) received by the leader's API (kept on its disk): the leader's id and the image.
+async fn parts_on_the_leader(
+    three: &Three,
+    name: &str,
+    disk: &[u8],
+) -> (NodeId, torngat_api::image::Image) {
+    let up = image_of(name, None, disk);
+    three
+        .write(&image_key(name), serde_json::to_vec(&up).unwrap())
+        .await;
+    let a = three.leader_id_but(&[]).await;
+    uploads_of(three, a)
+        .put_part(up.metadata.uid, 1, &disk[..disk.len() / 2])
+        .await
+        .unwrap();
+    (a, up)
+}
+
+/// #443 (T1), the issue's third leftover: parts received by a controller that then no longer
+/// leads go from its disk once the image is deleted under the next leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parts_on_a_former_leader_go_when_the_image_is_deleted() {
+    let three = Three::form().await;
+    let _recorders = recorders(&three);
+    let (a, up) = parts_on_the_leader(&three, "up", b"some parts").await;
+    let b = (1..=3).find(|id| *id != a).unwrap();
+    hand_to(&three, b).await;
+    delete_image(&three, "up").await;
+    until(
+        "the former leader's parts removed",
+        Duration::from_secs(20),
+        || async { !holds(&three, a, up.metadata.uid).await },
+    )
+    .await;
+}
+
+/// #443 (T2), the issue's second leftover (case 11 above, to its end): the upload a former leader
+/// finished goes from its disk once the import under the next leader failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_on_a_former_leader_goes_when_the_import_fails() {
+    use torngat_api::image::ImagePhase;
+    let three = Three::form().await;
+    let _recorders = recorders(&three);
+    let (dir, root) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let _a = storage_node(
+        &three,
+        dir.path(),
+        root.path(),
+        torngat_agent::import::FakeImageTool::default(),
+    )
+    .await;
+    let old = three
+        .served_by_leader("n1", &[], Duration::from_secs(20))
+        .await;
+    // Its passes stopped: it does not begin the import before leadership moves.
+    three.member(old).tasks[0].abort();
+    let disk: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+    let mut up = image_of("up", None, &disk);
+    three
+        .write(&image_key("up"), serde_json::to_vec(&up).unwrap())
+        .await;
+    let uploads = uploads_of(&three, old);
+    uploads
+        .put_part(up.metadata.uid, 1, &disk[..])
+        .await
+        .unwrap();
+    let len = uploads
+        .finish(up.metadata.uid, &up.spec.source.checksum, GIB)
+        .await
+        .unwrap();
+    up.status.uploaded = true;
+    up.status.download_bytes = Some(len);
+    three
+        .write(&image_key("up"), serde_json::to_vec(&up).unwrap())
+        .await;
+    let new = (1..=3).find(|id| *id != old).unwrap();
+    hand_to(&three, new).await;
+    until("the import failed", Duration::from_secs(30), || async {
+        image_now(&three, "up")
+            .await
+            .is_some_and(|(i, _)| i.status.phase == ImagePhase::Failed)
+    })
+    .await;
+    until(
+        "the former leader's upload removed",
+        Duration::from_secs(20),
+        || async { !holds(&three, old, up.metadata.uid).await },
+    )
+    .await;
+}
+
+/// #443 (T3), the safety rule (owner's decision Q373 a): the parts of a pending image stay on the
+/// controller that took them while another leads, through several clean-ups on every member; when
+/// the lead comes back, the rest is sent there, the upload is finished and the image imported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_upload_survives_a_change_of_leader_both_ways() {
+    use torngat_api::image::ImagePhase;
+    let three = Three::form().await;
+    let _recorders = recorders(&three);
+    let (dir, root) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let _n = storage_node(
+        &three,
+        dir.path(),
+        root.path(),
+        torngat_agent::import::FakeImageTool::default(),
+    )
+    .await;
+    let disk: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+    let (a, mut up) = parts_on_the_leader(&three, "up", &disk).await;
+    let uid = up.metadata.uid;
+    let b = (1..=3).find(|id| *id != a).unwrap();
+    hand_to(&three, b).await;
+    // Several clean-ups on every member (each every `UPLOADS_EVERY`), all of them reading.
+    tokio::time::sleep(UPLOADS_EVERY * 10).await;
+    assert_eq!(
+        uploads_of(&three, a).parts(uid).await.unwrap().len(),
+        1,
+        "the part left on the former leader"
+    );
+    hand_to(&three, a).await;
+    tokio::time::sleep(UPLOADS_EVERY * 5).await;
+    // The rest of the upload, sent to the leader again, and finished there.
+    let uploads = uploads_of(&three, a);
+    uploads
+        .put_part(uid, 2, &disk[disk.len() / 2..])
+        .await
+        .unwrap();
+    let len = uploads
+        .finish(uid, &up.spec.source.checksum, GIB)
+        .await
+        .unwrap();
+    assert_eq!(len, disk.len() as u64);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (now, revision) = image_now(&three, "up").await.unwrap();
+        up = now;
+        up.status.uploaded = true;
+        up.status.download_bytes = Some(len);
+        if write_image_at(&three, &up, revision).await {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the upload not recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    until("imported", Duration::from_secs(30), || async {
+        image_now(&three, "up")
+            .await
+            .is_some_and(|(i, _)| i.status.phase == ImagePhase::Ready)
+    })
+    .await;
+    until(
+        "its upload removed once imported",
+        Duration::from_secs(20),
+        || async { !holds(&three, a, uid).await },
+    )
+    .await;
+}
+
+/// #443 (T4): a controller cut off from the leader removes nothing (it cannot read behind the
+/// leader), and removes what is no longer wanted once it can again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_controller_removes_nothing_then_cleans_up() {
+    let three = Three::form().await;
+    let _recorders = recorders(&three);
+    let (a, up) = parts_on_the_leader(&three, "up", b"some parts").await;
+    let b = (1..=3).find(|id| *id != a).unwrap();
+    hand_to(&three, b).await;
+    three.net.isolate(a);
+    delete_image(&three, "up").await;
+    tokio::time::sleep(UPLOADS_EVERY * 10).await;
+    assert!(
+        holds(&three, a, up.metadata.uid).await,
+        "a cut-off controller removed an upload"
+    );
+    three.net.heal();
+    until(
+        "its parts removed once it reads again",
+        Duration::from_secs(30),
+        || async { !holds(&three, a, up.metadata.uid).await },
+    )
+    .await;
+}
+
+/// #443 (T5): a controller that was down while the image of the parts it holds was deleted
+/// removes them once it runs again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_that_was_down_cleans_up_at_its_start() {
+    let mut three = Three::form().await;
+    let (a, up) = parts_on_the_leader(&three, "up", b"some parts").await;
+    // Its controller stopped (its store's replica goes on).
+    for t in &three.member(a).tasks {
+        t.abort();
+    }
+    let b = (1..=3).find(|id| *id != a).unwrap();
+    hand_to(&three, b).await;
+    delete_image(&three, "up").await;
+    tokio::time::sleep(UPLOADS_EVERY * 5).await;
+    assert!(holds(&three, a, up.metadata.uid).await);
+    three.restart(a).await;
+    let _recorder = recorder(&three, a);
+    until(
+        "its parts removed once it runs again",
+        Duration::from_secs(20),
+        || async { !holds(&three, a, up.metadata.uid).await },
+    )
+    .await;
 }
 
 // ---------- #144 7d-2: the node takes its stream from a voter ----------

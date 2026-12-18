@@ -775,3 +775,61 @@ async fn the_agent_imports_images() {
     .await;
     assert!(volume_now(&e, &project, "other-boot").await.is_none());
 }
+
+/// An uploaded platform image `name`, pending: as the API makes it, before any part is sent.
+async fn upload_image(e: &Env, name: &str) -> Image {
+    let o = object(
+        name,
+        &Scope::Platform,
+        json!({"source": {"checksum": {"sha256": "0".repeat(64)}}, "volume_type": "fast"}),
+        json!({}),
+    );
+    put(&e.store, keys::image(&Scope::Platform, &n(name)).unwrap(), &o).await;
+    serde_json::from_value(o).unwrap()
+}
+
+/// #443 (I1): the parts of a pending image that is deleted (gone from the store at once: it has
+/// no node) go at the next clean-up, not an hour later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_pending_image_s_parts_go_without_the_hour() {
+    let e = env(Vec::new(), false).await;
+    let up = upload_image(&e, "up").await;
+    let uid = up.metadata.uid;
+    e.uploads.put_part(uid, 1, &b"one"[..]).await.unwrap();
+    e.uploads.put_part(uid, 2, &b"two"[..]).await.unwrap();
+    // Kept while the image takes the upload.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(e.uploads.parts(uid).await.unwrap().len(), 2);
+    e.store
+        .delete(
+            keys::image(&Scope::Platform, &n("up")).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    until("its parts removed", || async {
+        e.uploads.parts(uid).await.unwrap().is_empty()
+    })
+    .await;
+}
+
+/// #443 (I3), edge case 3: a part that lands after its image was deleted (a request in flight)
+/// makes the image's directory again; it goes at the next clean-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_that_lands_after_the_delete_leaves_nothing() {
+    let e = env(Vec::new(), false).await;
+    let up = upload_image(&e, "up").await;
+    let uid = up.metadata.uid;
+    e.store
+        .delete(
+            keys::image(&Scope::Platform, &n("up")).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    e.uploads.put_part(uid, 1, &b"late"[..]).await.unwrap();
+    until("the late part removed", || async {
+        e.uploads.parts(uid).await.unwrap().is_empty()
+    })
+    .await;
+}
