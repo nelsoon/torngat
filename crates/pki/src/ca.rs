@@ -322,8 +322,10 @@ impl Ca {
         self.sign(&p, &key, Some(key.serialize_pem()), na)
     }
 
-    /// Issues a server certificate for `role` again for its existing key (PEM, P-256): the
-    /// renewal of the controller's own certificates. The key is not returned.
+    /// Issues a server certificate for `role` again for its existing key (PEM, P-256). The key is
+    /// not returned. No production caller since #144 Q364 c (the controller's own certificates
+    /// are signed from a CSR, [`Ca::sign_server_csr`]): kept as the reference the CSR path is
+    /// compared with, byte for byte (`a_server_certificate_from_a_csr_is_the_one_from_the_key`).
     pub fn reissue_server(
         &self,
         role: ServerRole,
@@ -334,6 +336,23 @@ impl Ca {
         let mut p = leaf_params(role.dns_name(), &[ExtendedKeyUsagePurpose::ServerAuth])?;
         let na = validity(&mut p, v);
         self.sign(&p, &key, None, na)
+    }
+
+    /// Signs a server certificate for `role`, valid for `v`, from a CSR (DER) of its key: the
+    /// certificate [`Ca::reissue_server`] signs for that key. Only the CSR's public key is used
+    /// (its names, subject and extensions are ignored); its signature (proof of key possession)
+    /// is checked. The key is not returned: the CA never had it (`Server.Certificate`, #144
+    /// Q364 c).
+    pub fn sign_server_csr(
+        &self,
+        role: ServerRole,
+        csr_der: &[u8],
+        v: Validity,
+    ) -> Result<Issued, PkiError> {
+        let csr = parse_csr(csr_der)?;
+        let mut p = leaf_params(role.dns_name(), &[ExtendedKeyUsagePurpose::ServerAuth])?;
+        let na = validity(&mut p, v);
+        self.sign(&p, &csr.public_key, None, na)
     }
 
     /// Issues a node client certificate with a new key (for the node running `init`).
@@ -816,7 +835,7 @@ mod tests {
 
     /// #144 Q364 c: the profile of the two server certificates is written down, and each path
     /// that makes one meets it: the CA making the key (`init`, a restore), a renewal for a key
-    /// given as PEM.
+    /// given as PEM (the old path), and a CSR of the key (`Server.Certificate`).
     #[test]
     fn the_server_certificate_profile_known_answer() {
         let ca = Ca::generate().unwrap();
@@ -828,7 +847,13 @@ mod tests {
             let made = ca.issue_server(role).unwrap();
             let key_pem = made.key_pem.clone().unwrap();
             let again = ca.reissue_server(role, &key_pem, v).unwrap();
-            for (what, issued) in [("issue_server", &made), ("reissue_server", &again)] {
+            let csr = node_csr(&parse_node_key(&key_pem).unwrap()).unwrap();
+            let from_csr = ca.sign_server_csr(role, &csr, v).unwrap();
+            for (what, issued) in [
+                ("issue_server", &made),
+                ("reissue_server", &again),
+                ("sign_server_csr", &from_csr),
+            ] {
                 assert_eq!(profile(&issued.cert_der, &ca), expected, "{role:?} {what}");
             }
         }
