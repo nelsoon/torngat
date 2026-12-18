@@ -129,8 +129,12 @@ impl Api {
         {
             return None;
         }
-        let host = uri.host()?.trim_start_matches('[').trim_end_matches(']');
-        let ip: std::net::IpAddr = host.parse().ok()?;
+        // IPv6 in brackets, IPv4 without (RFC 3986 section 3.2.2).
+        let host = uri.host()?;
+        let ip: std::net::IpAddr = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            Some(v6) => v6.parse::<std::net::Ipv6Addr>().ok()?.into(),
+            None => host.parse::<std::net::Ipv4Addr>().ok()?.into(),
+        };
         Some(Self::new(ip.to_string(), uri.port_u16().unwrap_or(443)))
     }
 }
@@ -881,6 +885,10 @@ mod tests {
             "https://10.0.0.2.nip.io:8443/v1/platform/nodes",
             "https://10.2:8443/v1/platform/nodes",
             "https://0x0a000002:8443/v1/platform/nodes",
+            "https://[fe80::1%25eth0]:8443/v1/platform/nodes",
+            "https://[10.0.0.2]:8443/v1/platform/nodes",
+            "https://ctl-1.example.net.:8443/v1/platform/nodes",
+            "https://010.0.0.2:8443/v1/platform/nodes",
         ] {
             assert_eq!(at(named), None, "{named}");
         }
