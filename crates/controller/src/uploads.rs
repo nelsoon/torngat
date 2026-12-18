@@ -167,7 +167,7 @@ async fn read_images(ctl: &Controller) -> Result<Rows, String> {
 }
 
 /// Cleans up `uploads`, those of `ctl`'s controller, every `every`, the first time at once
-/// ([`sweep_once`]), until dropped. A pass that cannot read is logged each time; the first that
+/// ([`sweep_once`]), never ending by itself: in `torngatd` its task stops with the process. A pass that cannot read is logged each time; the first that
 /// reads again after one is logged once.
 pub async fn run(ctl: Controller, uploads: Uploads, every: Duration) {
     let mut tick = tokio::time::interval(every);

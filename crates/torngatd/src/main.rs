@@ -2578,7 +2578,8 @@ struct Services {
     renewer: Task<()>,
     scheduler: Task<()>,
     members: Task<()>,
-    /// The clean-up of this controller's uploads.
+    /// The clean-up of this controller's uploads: [`Services::stop`] does not end it (as the
+    /// scheduler); it stops with the process.
     uploads: Task<()>,
     /// Stops the control and join endpoints.
     stop_servers: tokio::sync::watch::Sender<bool>,
@@ -2725,8 +2726,14 @@ async fn start_services(
     // The temporary files a request left when this program ended in the middle of it (#443, Q378
     // a): no request is under way before the API's listeners below serve.
     match uploads.remove_temporary().await {
-        Ok(0) => {}
-        Ok(count) => tracing::info!(count, "temporary upload files removed"),
+        Ok(swept) => {
+            if swept.removed > 0 {
+                tracing::info!(count = swept.removed, "temporary upload files removed");
+            }
+            for (image, e) in &swept.failed {
+                tracing::warn!(%image, error = %e, "cannot remove a temporary upload file");
+            }
+        }
         Err(e) => tracing::warn!(error = %e, "cannot remove temporary upload files"),
     }
     // Who leads, named from the member records this replica applied (the peer transport's).

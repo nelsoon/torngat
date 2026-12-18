@@ -86,16 +86,25 @@ pub enum Verdict {
     Unknown,
 }
 
-/// What [`Uploads::sweep`] did.
+/// What [`Uploads::sweep`] or [`Uploads::remove_temporary`] did.
 #[derive(Debug, Default)]
 pub struct Swept {
     pub removed: usize,
-    /// The uploads that could not be looked at or removed (tried again at the next sweep).
+    /// What could not be looked at or removed, by the upload's image (tried again at the next
+    /// pass).
     pub failed: Vec<(Uuid, UploadError)>,
 }
 
 fn part_name(n: u32) -> String {
     format!("part-{n:05}")
+}
+
+/// The image of an upload's directory named `name`: only a uid in the form [`Uploads`] names
+/// them (lowercase, hyphenated), so that one directory is never taken for another's.
+fn upload_uid(name: &str) -> Option<Uuid> {
+    Uuid::parse_str(name)
+        .ok()
+        .filter(|uid| uid.hyphenated().to_string() == name)
 }
 
 fn part_number(name: &str) -> Option<u32> {
@@ -272,8 +281,9 @@ impl Uploads {
         }
     }
 
-    /// The images whose uploads are here: the uid-named directories under the root. Anything else
-    /// is not an upload and is never touched.
+    /// The images whose uploads are here: the directories under the root named by a uid as uploads
+    /// are named. Anything else is not an upload and is never touched; one entry that cannot be
+    /// looked at is skipped (logged), not the whole listing.
     pub async fn listing(&self) -> Result<Vec<Uuid>, UploadError> {
         let mut rd = match tokio::fs::read_dir(&self.root).await {
             Ok(rd) => rd,
@@ -282,10 +292,16 @@ impl Uploads {
         };
         let mut out = Vec::new();
         while let Some(e) = rd.next_entry().await? {
-            if let Some(uid) = e.file_name().to_str().and_then(|n| Uuid::parse_str(n).ok())
-                && e.file_type().await?.is_dir()
-            {
-                out.push(uid);
+            let Some(uid) = e.file_name().to_str().and_then(upload_uid) else {
+                continue;
+            };
+            match e.file_type().await {
+                Ok(t) if t.is_dir() => out.push(uid),
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(image = %uid, error = %err,
+                        "an upload's entry cannot be looked at: skipped");
+                }
             }
         }
         Ok(out)
@@ -330,19 +346,29 @@ impl Uploads {
 
     /// Removes the temporary files of every upload (`*.tmp`, which a request writes until it
     /// renames them): those left by a program that ended in the middle of a request. Only while no
-    /// request is under way (at the start, before any is taken). Returns how many it removed.
-    pub async fn remove_temporary(&self) -> Result<usize, UploadError> {
-        let mut removed = 0;
+    /// request is under way (at the start, before any is taken). One that cannot be removed does
+    /// not hold back the others; only a root that cannot be listed fails the whole.
+    pub async fn remove_temporary(&self) -> Result<Swept, UploadError> {
+        let mut swept = Swept::default();
         for uid in self.listing().await? {
-            let mut rd = tokio::fs::read_dir(self.dir(uid)).await?;
-            while let Some(e) = rd.next_entry().await? {
-                if e.file_name().to_str().is_some_and(|n| n.ends_with(".tmp")) {
-                    tokio::fs::remove_file(e.path()).await?;
-                    removed += 1;
+            let read = async {
+                let mut rd = tokio::fs::read_dir(self.dir(uid)).await?;
+                while let Some(e) = rd.next_entry().await? {
+                    if e.file_name().to_str().is_some_and(|n| n.ends_with(".tmp")) {
+                        match tokio::fs::remove_file(e.path()).await {
+                            Ok(()) => swept.removed += 1,
+                            Err(err) => swept.failed.push((uid, err.into())),
+                        }
+                    }
                 }
+                Ok::<_, UploadError>(())
+            }
+            .await;
+            if let Err(e) = read {
+                swept.failed.push((uid, e));
             }
         }
-        Ok(removed)
+        Ok(swept)
     }
 }
 
@@ -446,6 +472,57 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
+    /// #443 (L1): only a directory named by a uid in the form uploads are made with (lowercase,
+    /// hyphenated) is an upload; the other forms a uid can be written in are not, and are never
+    /// touched.
+    #[tokio::test]
+    async fn only_a_uid_in_its_own_form_is_an_upload() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let u = Uploads::new(dir.path());
+        let ours = Uuid::now_v7();
+        u.put_part(ours, 1, &b"a"[..]).await.unwrap();
+        let other = Uuid::now_v7();
+        for name in [
+            format!("{{{other}}}"),
+            format!("urn:uuid:{other}"),
+            other.hyphenated().to_string().to_uppercase(),
+            other.simple().to_string(),
+        ] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        assert_eq!(u.listing().await.unwrap(), vec![ours]);
+    }
+
+    /// #443 (L2): a temporary file that cannot be removed does not hold back the others.
+    #[tokio::test]
+    async fn temporary_files_go_past_one_that_cannot_be_removed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let u = Uploads::new(dir.path());
+        let (good, bad) = (Uuid::now_v7(), Uuid::now_v7());
+        for uid in [good, bad] {
+            u.put_part(uid, 1, &b"a"[..]).await.unwrap();
+        }
+        let tmp = dir
+            .path()
+            .join(good.to_string())
+            .join(format!("file.{}.tmp", Uuid::now_v7()));
+        std::fs::write(&tmp, b"cut").unwrap();
+        // A directory where a temporary file is expected: removing it as a file fails.
+        let odd = dir
+            .path()
+            .join(bad.to_string())
+            .join(format!("part-00002.{}.tmp", Uuid::now_v7()));
+        std::fs::create_dir(&odd).unwrap();
+        let r = u.remove_temporary().await;
+        assert!(r.is_ok(), "{r:?}");
+        let swept = r.unwrap();
+        assert_eq!(swept.removed, 1);
+        assert_eq!(swept.failed.len(), 1);
+        assert_eq!(swept.failed[0].0, bad);
+        assert!(!tmp.exists());
+        assert!(odd.exists());
+    }
+
     /// #443 (U4, owner's decision Q378 a): the temporary files of every upload go at the start;
     /// parts, finished files and what is not an upload stay.
     #[tokio::test]
@@ -466,7 +543,7 @@ mod tests {
         std::fs::write(tmp(finished, FILE), b"cut").unwrap();
         std::fs::create_dir(dir.path().join("other")).unwrap();
         std::fs::write(dir.path().join("other").join("x.tmp"), b"not ours").unwrap();
-        assert_eq!(u.remove_temporary().await.unwrap(), 2);
+        assert_eq!(u.remove_temporary().await.unwrap().removed, 2);
         assert_eq!(u.parts(parts).await.unwrap(), vec![(1, 1)]);
         assert!(u.open(finished, 0).await.is_ok());
         assert_eq!(
@@ -476,7 +553,7 @@ mod tests {
             1
         );
         assert!(dir.path().join("other").join("x.tmp").exists());
-        assert_eq!(u.remove_temporary().await.unwrap(), 0);
+        assert_eq!(u.remove_temporary().await.unwrap().removed, 0);
     }
 
     #[tokio::test]

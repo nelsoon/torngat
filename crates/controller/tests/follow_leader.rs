@@ -2753,9 +2753,31 @@ async fn a_file_on_a_former_leader_goes_when_the_import_fails() {
     .await;
 }
 
+/// A control for member `id`'s clean-up: a part of image `name` on its disk, the image deleted,
+/// then waits until `id` removed the part (its clean-up ran and read past the delete).
+async fn a_control_goes(three: &Three, id: NodeId, name: &str) {
+    let control = image_of(name, None, b"control");
+    three
+        .write(&image_key(name), serde_json::to_vec(&control).unwrap())
+        .await;
+    uploads_of(three, id)
+        .put_part(control.metadata.uid, 1, &b"control"[..])
+        .await
+        .unwrap();
+    delete_image(three, name).await;
+    until(
+        &format!("m{id} removed the control {name}"),
+        Duration::from_secs(20),
+        || async { !holds(three, id, control.metadata.uid).await },
+    )
+    .await;
+}
+
 /// #443 (T3), the safety rule (owner's decision Q373 a): the parts of a pending image stay on the
 /// controller that took them while another leads, through several clean-ups on every member; when
-/// the lead comes back, the rest is sent there, the upload is finished and the image imported.
+/// the lead comes back, the rest is sent there, the upload is finished and the image imported. In
+/// each direction a control upload on the same member, of an image deleted meanwhile, is removed
+/// first: its clean-up ran (and read) while the pending one stayed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pending_upload_survives_a_change_of_leader_both_ways() {
     use torngat_api::image::ImagePhase;
@@ -2776,6 +2798,7 @@ async fn a_pending_upload_survives_a_change_of_leader_both_ways() {
     hand_to(&three, b).await;
     // Several clean-ups on every member (each every `UPLOADS_EVERY`), all of them reading.
     tokio::time::sleep(UPLOADS_EVERY * 10).await;
+    a_control_goes(&three, a, "control-1").await;
     assert_eq!(
         uploads_of(&three, a).parts(uid).await.unwrap().len(),
         1,
@@ -2783,6 +2806,12 @@ async fn a_pending_upload_survives_a_change_of_leader_both_ways() {
     );
     hand_to(&three, a).await;
     tokio::time::sleep(UPLOADS_EVERY * 5).await;
+    a_control_goes(&three, a, "control-2").await;
+    assert_eq!(
+        uploads_of(&three, a).parts(uid).await.unwrap().len(),
+        1,
+        "the part kept once it leads again"
+    );
     // The rest of the upload, sent to the leader again, and finished there.
     let uploads = uploads_of(&three, a);
     uploads
