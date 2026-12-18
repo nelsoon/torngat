@@ -1766,7 +1766,7 @@ async fn a_detach_waits_for_a_running_format() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A growth of a volume waits for a running format of it (#235, Q387 a): its device is not grown
+/// A growth of a volume waits for a running format of it (#235): its device is not grown
 /// under the format. Meanwhile the node reports the size the controller has, not less, and says
 /// why; once the format ends, the volume is grown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

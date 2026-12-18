@@ -2065,10 +2065,9 @@ mod tests {
 
     /// Every store write that a control handler can reach passes the node's write budget (#158):
     /// each function of the files a handler runs in that makes one (`put`, `delete`, `modify`,
-    /// `create_or_get`, a transaction of any of the store's forms) is either on `SPENDING`
-    /// and names `spend` in its body, or on
-    /// `OTHER` with its reason. A write in a function on neither list fails this test until it is
-    /// classified. `sync_service`, `links` and `member_certs` (the `Sync`, `Requests`, `Console`
+    /// `create_or_get`, a transaction of any of the store's forms) is either on `SPENDING` and
+    /// names `spend` in its body, or on `OTHER` with its reason. A write in a function on neither
+    /// list fails this test until it is classified. `sync_service`, `links` and `member_certs` (the `Sync`, `Requests`, `Console`
     /// tasks and the member certificates) make none: the scan finds none there, and a new one
     /// fails it too.
     ///
