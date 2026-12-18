@@ -31,16 +31,20 @@ test_names() { # REF FILE...: one name per line
   for f in "$@"; do
     git cat-file -e "$ref:$f" 2>/dev/null || continue
     git show "$ref:$f" | awk '
-      function nesting(s) { gsub(/\\./, "", s); gsub(/"[^"]*"/, "", s); return gsub(/[[(]/, "", s) - gsub(/[])]/, "", s) }
+      function nesting(s) {
+        gsub(/\\./, "", s); gsub(/"[^"]*"/, "", s)
+        return gsub(/[[(]/, "", s) - gsub(/[])]/, "", s)
+      }
+      BEGIN { fnre = "(^|[^A-Za-z0-9_])fn [A-Za-z0-9_]+" }
       { sub(/^[[:space:]]+/, "") }
       depth > 0 { depth += nesting($0); next }
       /^\/\// || $0 == "" { next }
       /^#\[/ {
         if ($0 ~ /^#\[([A-Za-z_]+::)*test([](]|$)/) pending = 1
         depth = nesting($0)
-        if (depth > 0 || $0 !~ /(^|[^A-Za-z0-9_])fn [A-Za-z0-9_]+/) next
+        if (depth > 0 || $0 !~ fnre) next
       }
-      pending && match($0, /(^|[^A-Za-z0-9_])fn [A-Za-z0-9_]+/) {
+      pending && match($0, fnre) {
         n = substr($0, RSTART, RLENGTH); sub(/.*fn /, "", n); print n
       }
       { pending = 0 }'
