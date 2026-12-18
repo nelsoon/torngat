@@ -1749,8 +1749,11 @@ async fn replace_admin_key(cli: &Cli, new_key_file: &FileArg, name: &Name) -> Re
     Ok(())
 }
 
-/// `torngat api`'s body, from the file given to `--data` or from standard input (`-`): held in
-/// memory erased when dropped, since it is refused when it holds a private key.
+/// `torngat api`'s body, from the file given to `--data` or from standard input (`-`), since it is
+/// refused when it holds a private key. Only the final buffer is erased when dropped: the copies a
+/// reallocation leaves behind, and standard input's own buffer, are not (a file's buffer is sized
+/// from its length first, so that it is not reallocated). A body that passes is sent from a plain
+/// buffer.
 fn api_body(data: Option<&std::path::Path>) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
     let Some(f) = data else {
         return Ok(None);
@@ -1762,7 +1765,12 @@ fn api_body(data: Option<&std::path::Path>) -> Result<Option<zeroize::Zeroizing<
             .map_err(|e| format!("cannot read standard input: {e}"))?;
     } else {
         std::fs::File::open(f)
-            .and_then(|mut file| file.read_to_end(&mut b))
+            .and_then(|mut file| {
+                // A size that cannot be reserved is read as it comes.
+                let len = file.metadata()?.len();
+                let _ = b.try_reserve_exact(usize::try_from(len).unwrap_or(0));
+                file.read_to_end(&mut b)
+            })
             .map_err(|e| format!("cannot read the file given to --data: {e}"))?;
     }
     Ok(Some(b))
