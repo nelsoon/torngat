@@ -357,21 +357,25 @@ fn a_reset_of_the_replaced_copies_refuses_a_symlink() {
     standby_state(d, &cfg);
     std::fs::create_dir(other.path().join("a-1")).unwrap();
     std::os::unix::fs::symlink(other.path(), d.join("replaced")).unwrap();
-    let e = reset_replaced(d, || Ok(zeroize::Zeroizing::new("yes".into())))
-        .unwrap_err()
-        .to_string();
+    let r = reset_replaced(d, || Ok(zeroize::Zeroizing::new("yes".into())));
+    assert!(other.path().join("a-1").exists(), "nothing deleted: {r:?}");
+    let e = r.unwrap_err().to_string();
     assert!(e.contains("is a symlink"), "{e}");
-    assert!(other.path().join("a-1").exists(), "nothing deleted");
 }
 
-/// The first controller's reset prompt says that every node dials it; another controller's does
-/// not.
+/// The first controller's reset prompt (no controller address in its `node.json`) says that every
+/// node dials it; another controller's does not.
 #[test]
 fn the_reset_prompt_of_the_first_controller_says_that_every_node_dials_it() {
     use crate::offline::node_half::reset_prompt;
-    let first = reset_prompt("member 1", "192.0.2.1:7443", true);
+    let other = node(Some(section(2, MemberKind::Controller)), Role::Controller);
+    let first = NodeConfig {
+        controller: None,
+        ..other.clone()
+    };
+    let first = reset_prompt("member 1", "192.0.2.1:7443", &first);
     assert!(first.contains("every node dials"), "{first}");
-    let other = reset_prompt("member 2", "192.0.2.1:7443", false);
+    let other = reset_prompt("member 2", "192.0.2.1:7443", &other);
     assert!(!other.contains("every node dials"), "{other}");
 }
 

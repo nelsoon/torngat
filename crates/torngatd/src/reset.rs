@@ -122,7 +122,8 @@ pub(crate) fn controller_half(cdata: &Path, found: impl FnOnce(Found) -> Res<()>
 
 /// The controller half of `member reset --replaced`, on `cdata` (held by the caller): it lists the
 /// copies a restore set aside (`found`, which returns once the operator confirmed), then deletes
-/// them, and nothing else. Refused while a recovery is cut short, when `replaced` is a symlink, and when there is none.
+/// them, and nothing else. Refused while a recovery is cut short, when `replaced` is a symlink,
+/// and when there is none.
 pub(crate) fn replaced_half(cdata: &Path, found: impl FnOnce(Found) -> Res<()>) -> Res<Done> {
     crate::recover::refuse_if_cut(cdata)?;
     crate::replaced::refuse_symlink(cdata)?;

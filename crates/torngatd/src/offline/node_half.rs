@@ -270,11 +270,11 @@ pub(crate) fn controller_address(s: &str) -> Res<String> {
     Ok(s.to_owned())
 }
 
-/// The confirmation `member reset` asks of a controller: `what` it clears, `dials` the address
-/// the plain node dials afterwards; `first` for the cluster's first controller (no controller
-/// address of its own), which every node dials in this version.
-pub(crate) fn reset_prompt(what: &str, dials: &str, first: bool) -> String {
-    let every = if first {
+/// The confirmation `member reset` asks of the controller whose `node.json` is `cfg`: `what` it
+/// clears, `dials` the address the plain node dials afterwards. The cluster's first controller
+/// (no controller address in `cfg`) is told that every node dials it in this version.
+pub(crate) fn reset_prompt(what: &str, dials: &str, cfg: &NodeConfig) -> String {
+    let every = if cfg.controller.is_none() {
         " It is the first controller, which every node dials in this version: every node loses \
          its controller."
     } else {
@@ -359,7 +359,7 @@ pub(crate) fn reset(
             Some((id, cluster, _)) => format!("member {id} of the store of cluster {cluster}"),
             None => "a controller without a member section".to_owned(),
         };
-        eprint!("{}", reset_prompt(&what, dials, cfg.controller.is_none()));
+        eprint!("{}", reset_prompt(&what, dials, &cfg));
         if answer()?.trim() != "yes" {
             return Err("this node is a controller, and was not reset (not confirmed)".into());
         }
