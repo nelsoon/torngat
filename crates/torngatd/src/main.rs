@@ -3843,7 +3843,7 @@ mod tests {
     /// in the software TPM at `tcti` (required), the boot proof required and its signers read
     /// from the boot log in `dir` ([`test_boot`]), `tpm_ca` the vendor roots.
     #[cfg(feature = "tpm")]
-    fn init_with_tpm(data: &Path, dir: &Path, tcti: &str, tpm_ca: Vec<PathBuf>) {
+    fn init_with_tpm(data: &Path, dir: &Path, tcti: &str, tpm_ca: Vec<PathBuf>) -> Res<()> {
         let args = offline::node_half::InitArgs {
             name: "c1".into(),
             admin_key: admin_key(),
@@ -3856,7 +3856,7 @@ mod tests {
             boot_log: dir.join("boot.log"),
         };
         let launch = offline::Launch::in_process(controller_dir(data).unwrap(), false);
-        offline::node_half::init(data, &args, &launch).unwrap();
+        offline::node_half::init(data, &args, &launch)
     }
 
     /// The store of the controller set up in `data` (stopped), opened as its one voter (the
@@ -3937,7 +3937,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = test_boot(dir.path(), &tcti);
         let data = dir.path().join("torngat");
-        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]);
+        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]).unwrap();
         let ident = proves_its_boot(&data, &tcti, &log);
         // The endorsement key whose TPM proved it, and the key's file kept as the node key's.
         assert_eq!(ident.ek_sha256, Some(node_key::ek_pin(&tcti).unwrap()));
@@ -3961,12 +3961,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = test_boot(dir.path(), &tcti);
         let old = dir.path().join("old");
-        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]);
-        // A backup of its store, sealed for a recovery code made here.
+        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+        let (file, code) = backup_of(&old, dir.path());
+        let new = dir.path().join("new");
+        restore_with_tpm(&new, file, code, &tcti).unwrap();
+        proves_its_boot(&new, &tcti, &log);
+    }
+
+    /// A backup of the store of the controller set up in `data` (stopped), sealed for a recovery
+    /// code made here: its file (in `dir`) and the code.
+    #[cfg(feature = "tpm")]
+    fn backup_of(data: &Path, dir: &Path) -> (PathBuf, zeroize::Zeroizing<String>) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (sealed, code) = rt.block_on(async {
-            let store = own_store(&old).await;
-            let cdata = controller_dir(&old).unwrap();
+            let store = own_store(data).await;
+            let cdata = controller_dir(data).unwrap();
             let platform_key = load_platform_key(&store, &cdata).await.unwrap();
             let code = backup::new_code(&store, &platform_key).await.unwrap();
             let backups = backup::Backups {
@@ -3980,28 +3989,104 @@ mod tests {
             store.shutdown().await.unwrap();
             (sealed, code.encode().unwrap())
         });
-        let file = dir.path().join("backup");
+        let file = dir.join("backup");
         std::fs::write(&file, sealed).unwrap();
-        let new = dir.path().join("new");
+        (file, code)
+    }
+
+    /// `torngatd restore` of the backup `file` (sealed for `code`) onto the empty state directory
+    /// `data`, its controller half in this process, its key in the software TPM at `tcti`.
+    #[cfg(feature = "tpm")]
+    fn restore_with_tpm(
+        data: &Path,
+        file: PathBuf,
+        code: zeroize::Zeroizing<String>,
+        tcti: &str,
+    ) -> Res<()> {
         let args = offline::node_half::RestoreArgs {
             backup: file,
-            tpm_device: tcti.clone(),
+            tpm_device: tcti.into(),
             peer_address: Some("192.0.2.11:7445".parse().unwrap()),
             keep: Vec::new(),
             name: None,
             admin_key: admin_key(),
         };
         let mut code = Some(code);
-        let launch = offline::Launch::in_process(controller_dir(&new).unwrap(), false);
+        let launch = offline::Launch::in_process(controller_dir(data).unwrap(), false);
         offline::node_half::restore(
-            &new,
+            data,
             &args,
             &mut || Ok(zeroize::Zeroizing::new("yes".to_owned())),
             &mut move || code.take().ok_or_else(|| "no more codes".into()),
             &launch,
         )
-        .unwrap();
-        proves_its_boot(&new, &tcti, &log);
+    }
+
+    /// Q348 b, Q354 a (fails before the fix: `init` took the node's attestation key on the
+    /// operator's word): `init` refuses when the TPM's endorsement certificate cannot be read,
+    /// and writes no node.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn init_refuses_when_the_endorsement_certificate_cannot_be_read() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        test_boot(dir.path(), &tcti);
+        let data = dir.path().join("torngat");
+        let _read = node_key::EkReadAs::failed();
+        let e = init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()])
+            .expect_err("a failed read refuses")
+            .to_string();
+        assert!(e.contains("endorsement certificate"), "{e}");
+        assert!(!data.join("node.json").exists(), "a node written");
+        assert!(!data.join("join-token").exists(), "a join token written");
+    }
+
+    /// Q348 b, Q354 a (fails before the fix: the restore took the node's attestation key on the
+    /// operator's word): a restore onto an empty state directory refuses when the TPM's
+    /// endorsement certificate cannot be read, and writes no node.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn a_restore_onto_a_new_machine_refuses_when_the_endorsement_certificate_cannot_be_read() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        test_boot(dir.path(), &tcti);
+        let old = dir.path().join("old");
+        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+        let (file, code) = backup_of(&old, dir.path());
+        let new = dir.path().join("new");
+        let _read = node_key::EkReadAs::failed();
+        let e = restore_with_tpm(&new, file, code, &tcti)
+            .expect_err("a failed read refuses")
+            .to_string();
+        assert!(e.contains("endorsement certificate"), "{e}");
+        assert!(!new.join("node.json").exists(), "a node written");
+    }
+
+    /// Q348 b, Q354 a: a TPM that has no endorsement certificate is not refused. `init` sets the
+    /// node up as before: its attestation key taken on the operator's word, its identity with no
+    /// endorsement key, and the key proves its boot.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn init_on_a_tpm_without_an_endorsement_certificate_takes_the_key_on_the_operator_s_word() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_boot(dir.path(), &tcti);
+        let data = dir.path().join("torngat");
+        {
+            let _read = node_key::EkReadAs::absent();
+            init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+        }
+        let ident = proves_its_boot(&data, &tcti, &log);
+        assert_eq!(ident.ek_sha256, None);
     }
 
     #[test]

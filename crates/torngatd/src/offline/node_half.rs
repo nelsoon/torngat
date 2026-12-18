@@ -478,7 +478,10 @@ fn make_key(ident: &Path, cfg: &KeyConfig) -> Res<(KeyMade, String)> {
     // Closed first: some TPM transports take one client at a time.
     drop(key);
     let ek_sha256 = match cfg {
-        KeyConfig::Tpm { tcti } => node_key::ek_pin(tcti).ok(),
+        KeyConfig::Tpm { tcti } => node_key::ek_certificate(tcti)?
+            .map(|c| torngat_attest::ek_pin(&c))
+            .transpose()
+            .map_err(|e| format!("the attestation key of this node's TPM: {e}"))?,
         KeyConfig::File => None,
     };
     Ok((KeyMade { ek_sha256, ..made }, spki))
@@ -518,7 +521,7 @@ fn make_ak(half: &mut Running, command: &Command, ident: &Path, cfg: &KeyConfig)
 enum AkDone {
     /// None made: a file key, or a restore in place.
     NoKey,
-    /// Sent without an endorsement certificate.
+    /// Sent without an endorsement certificate: the TPM has none (a failed read refuses).
     NoCertificate,
     /// Sent with an endorsement certificate, and the half's challenge answered.
     Challenged,
@@ -556,8 +559,7 @@ fn ak_line(proof: Option<AkProof>) -> Option<&'static str> {
              root of the cluster signs its certificate, or it is not valid now)"
         }
         AkProof::OperatorWord => {
-            "taken on your word (no endorsement certificate could be read from this TPM to prove \
-             it with)"
+            "taken on your word (this TPM has no endorsement certificate to prove it with)"
         }
     })
 }

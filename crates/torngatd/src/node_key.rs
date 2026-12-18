@@ -221,7 +221,7 @@ impl NewAk {
     /// Makes and saves the attestation key; with it what the controller half checks.
     pub fn make(ident: &Path, tcti: &str) -> Res<(Self, crate::offline::wire::AkMade)> {
         // Read first, in its own TPM session: some TPM transports take one client at a time.
-        let has_cert = torngat_agent::tpm::ek_certificate(tcti).is_ok();
+        let has_cert = ek_certificate(tcti)?.is_some();
         let path = ident.join("node.tpmkey");
         let blob = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let key = torngat_agent::tpm::TpmKey::load(tcti, &blob)?;
@@ -267,15 +267,75 @@ impl NewAk {
     }
 }
 
+/// How [`ek_certificate`] reads the TPM's endorsement certificate.
+#[cfg(feature = "tpm")]
+type EkRead = fn(&str) -> Result<Option<Vec<u8>>, torngat_agent::tpm::TpmError>;
+
+#[cfg(all(test, feature = "tpm"))]
+thread_local! {
+    /// Tests: the read [`ek_certificate`] makes on this thread in place of the TPM's.
+    static EK_READ: std::cell::Cell<Option<EkRead>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: while it lives, [`ek_certificate`] on this thread reads with its function, not the TPM.
+#[cfg(all(test, feature = "tpm"))]
+pub(crate) struct EkReadAs(Option<EkRead>);
+
+#[cfg(all(test, feature = "tpm"))]
+impl EkReadAs {
+    /// A read that fails.
+    pub(crate) fn failed() -> Self {
+        Self::new(|_| {
+            Err(torngat_agent::tpm::TpmError::Other(
+                "the read failed (test)".into(),
+            ))
+        })
+    }
+
+    /// A TPM that has no endorsement certificate.
+    pub(crate) fn absent() -> Self {
+        Self::new(|_| Ok(None))
+    }
+
+    fn new(read: EkRead) -> Self {
+        Self(EK_READ.replace(Some(read)))
+    }
+}
+
+#[cfg(all(test, feature = "tpm"))]
+impl Drop for EkReadAs {
+    fn drop(&mut self) {
+        EK_READ.set(self.0);
+    }
+}
+
+/// The TPM's RSA 2048 endorsement certificate (DER), `None` only if the TPM has none. A failed
+/// read refuses: it is never taken as no certificate, whose attestation key `init` and `restore`
+/// take on the operator's word (owner's decisions Q348 b and Q354 a).
+#[cfg(feature = "tpm")]
+pub fn ek_certificate(tcti: &str) -> Res<Option<Vec<u8>>> {
+    let read: EkRead = torngat_agent::tpm::ek_certificate_if_any;
+    #[cfg(test)]
+    let read = EK_READ.get().unwrap_or(read);
+    read(tcti).map_err(|e| {
+        format!(
+            "cannot read the endorsement certificate of the TPM at {tcti} ({e}): refused, not \
+             taken as no certificate; remove the two directories the next run names and run it \
+             again, and if it persists check the TPM"
+        )
+        .into()
+    })
+}
+
+/// Without TPM support there is no TPM to read.
+#[cfg(not(feature = "tpm"))]
+pub fn ek_certificate(tcti: &str) -> Res<Option<Vec<u8>>> {
+    let _ = tcti;
+    Err("this torngatd was built without TPM support".into())
+}
+
 /// SHA-256 of the TPM's endorsement key, to pin on a join token.
 pub fn ek_pin(tcti: &str) -> Res<String> {
-    #[cfg(feature = "tpm")]
-    return Ok(torngat_attest::ek_pin(
-        &torngat_agent::tpm::ek_certificate(tcti)?,
-    )?);
-    #[cfg(not(feature = "tpm"))]
-    {
-        let _ = tcti;
-        Err("this torngatd was built without TPM support".into())
-    }
+    let cert = ek_certificate(tcti)?.ok_or("this TPM has no endorsement certificate")?;
+    Ok(torngat_attest::ek_pin(&cert)?)
 }

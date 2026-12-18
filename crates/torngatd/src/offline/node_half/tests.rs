@@ -1053,3 +1053,67 @@ fn an_identity_without_a_node_is_busy_while_held_and_a_partial_setup_once_let_go
         );
     }
 }
+
+/// Q348 b, Q354 a (fails before the fix: a failed read gave `ek_sha256: None`, as a TPM without
+/// a certificate does): `make_key`, for `init` and a `restore` on an empty state directory,
+/// refuses when the TPM's endorsement certificate cannot be read, and says so; a TPM that has none
+/// still gives a key without an endorsement key, and one that has one its pin.
+#[cfg(feature = "tpm")]
+#[test]
+fn make_key_refuses_when_the_endorsement_certificate_cannot_be_read() {
+    let _tpm = crate::tests::TPM.blocking_lock();
+    let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+        return;
+    };
+    let cfg = KeyConfig::Tpm { tcti: tcti.clone() };
+    let dir = tempfile::tempdir().unwrap();
+    let ident = dir.path().join("identity");
+    let failed = {
+        let _read = node_key::EkReadAs::failed();
+        make_key(&ident, &cfg)
+    };
+    let e = failed.expect_err("a failed read refuses").to_string();
+    assert!(e.contains("endorsement certificate"), "{e}");
+    assert!(e.contains("the read failed (test)"), "{e}");
+    let (made, _) = {
+        let _read = node_key::EkReadAs::absent();
+        make_key(&ident, &cfg).unwrap()
+    };
+    assert_eq!(made.ek_sha256, None);
+    let (made, _) = make_key(&ident, &cfg).unwrap();
+    assert_eq!(made.ek_sha256, Some(node_key::ek_pin(&tcti).unwrap()));
+}
+
+/// Q348 b, Q354 a (fails before the fix: a failed read made an attestation key without an
+/// endorsement certificate, which the controller half takes on the operator's word): the
+/// attestation key of `init` and of a `restore` on an empty state directory is refused, and none
+/// saved, when the TPM's endorsement certificate cannot be read; a TPM that has none still gets
+/// one without a certificate.
+#[cfg(feature = "tpm")]
+#[test]
+fn the_attestation_key_is_refused_when_the_endorsement_certificate_cannot_be_read() {
+    let _tpm = crate::tests::TPM.blocking_lock();
+    let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+        return;
+    };
+    let cfg = KeyConfig::Tpm { tcti: tcti.clone() };
+    let dir = tempfile::tempdir().unwrap();
+    let ident = dir.path().join("identity");
+    make_key(&ident, &cfg).unwrap();
+    let ak_file = ident.join(node_key::AK_FILE);
+    let failed = {
+        let _read = node_key::EkReadAs::failed();
+        node_key::NewAk::make(&ident, &tcti).map(|(_, made)| made.ek_cert.is_some())
+    };
+    let e = failed.expect_err("a failed read refuses").to_string();
+    assert!(e.contains("endorsement certificate"), "{e}");
+    assert!(!ak_file.exists(), "an attestation key saved");
+    let made = {
+        let _read = node_key::EkReadAs::absent();
+        let (ak, made) = node_key::NewAk::make(&ident, &tcti).unwrap();
+        drop(ak); // the TPM closed
+        made
+    };
+    assert_eq!(made.ek_cert, None);
+    assert!(ak_file.exists());
+}

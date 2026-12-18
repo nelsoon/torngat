@@ -80,3 +80,10 @@ pub fn flush_transient_objects(tcti: &str) -> Result<usize, TpmError> {
     }
     Ok(handles.len())
 }
+
+/// The data of the NV index `index` of the TPM at `tcti`, read as
+/// [`super::ek_certificate_if_any`] reads the endorsement certificate's: `None` if the TPM does
+/// not define it, an error if it defines it and it cannot be read.
+pub fn nv_if_defined(tcti: &str, index: u32) -> Result<Option<Vec<u8>>, TpmError> {
+    super::nv_if_defined(&mut super::open(tcti)?, index)
+}
