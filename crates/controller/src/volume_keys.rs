@@ -1,19 +1,21 @@
-//! Volume keys: made at first use, given to the node that has the volume, destroyed with it.
+//! Volume keys: made at first use, given to the node that has the volume (`Volume.Key`,
+//! [`VolumeKeys`]), destroyed with it.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tonic::Status;
 use torngat_api::node::Node;
 use torngat_api::storage::{StoragePool, Volume, VolumePhase};
 use torngat_api::{Name, Scope};
 use torngat_keys::{PlatformKey, Purpose, Secret, Wrapped};
+use torngat_seam::{KeyFuture, OpError, PlatformKeyOperations, VolumeKeyAnswer};
 use torngat_store::{Key, Precondition, Store, StoreError, Versioned};
 use uuid::Uuid;
 
+use crate::identity::Caller;
+use crate::keys;
 use crate::scheduler::{ScheduleError, list_all};
-use crate::service::{internal, store_err};
-use crate::{Controller, keys};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,15 +95,15 @@ pub async fn load_platform_key(
     Ok(key)
 }
 
-fn decode<T: serde::de::DeserializeOwned>(v: &Versioned) -> Result<T, Status> {
-    serde_json::from_slice(&v.value).map_err(internal)
+fn decode<T: serde::de::DeserializeOwned>(v: &Versioned) -> Result<T, OpError> {
+    Ok(serde_json::from_slice(&v.value)?)
 }
 
 async fn get<T: serde::de::DeserializeOwned>(
     store: &Store,
     key: &Key,
-) -> Result<Option<T>, Status> {
-    let v = store.get(key).await.map_err(store_err)?;
+) -> Result<Option<T>, OpError> {
+    let v = store.get(key).await?;
     v.as_ref().map(decode).transpose()
 }
 
@@ -110,57 +112,117 @@ async fn create_or_get<T: Serialize + serde::de::DeserializeOwned>(
     store: &Store,
     key: Key,
     rec: T,
-) -> Result<T, Status> {
-    let value = serde_json::to_vec(&rec).map_err(internal)?;
+) -> Result<T, OpError> {
+    let value = serde_json::to_vec(&rec)?;
     match store.put(key.clone(), value, Precondition::Absent).await {
         Ok(_) => Ok(rec),
         Err(StoreError::PreconditionFailed { .. }) => get(store, &key)
             .await?
-            .ok_or_else(|| Status::aborted("concurrent change, retry")),
-        Err(e) => Err(store_err(e)),
+            .ok_or_else(|| OpError::Conflict("concurrent change, retry".into())),
+        Err(e) => Err(e.into()),
     }
 }
 
-/// The volume's key, if `node` may have it now.
-pub(crate) async fn volume_key(
-    ctl: &Controller,
-    node: &crate::identity::Caller,
+fn internal(e: impl std::fmt::Display) -> OpError {
+    OpError::Internal(e.to_string())
+}
+
+/// `Volume.Key` (#144 S2-3b, owner's decisions Q363 a, Q365 c, Q367 a): the implementation of
+/// `torngat_seam::PlatformKeyOperations` that [`crate::Controller::new`] gives its handle, with
+/// the store and the platform key. The control service asks it on that handle and never names
+/// the platform key or this module.
+///
+/// What the serving program gives and the controller program cannot check (it does not see the
+/// TLS session): the caller's name and the id of the enrollment that authenticated it. A
+/// taken-over serving program can obtain the key of any volume in use, one call at a time, each
+/// logged here, by naming its node and writing the attachment and the pool's `node_uid` first;
+/// and have a key made for a volume whose key record is missing by clearing `formatted` in the
+/// volume's record. It cannot write, change or remove a key record or a tombstone (S2-N7).
+pub struct VolumeKeys {
+    store: Store,
+    platform_key: Arc<PlatformKey>,
+}
+
+impl std::fmt::Debug for VolumeKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VolumeKeys").finish_non_exhaustive()
+    }
+}
+
+impl VolumeKeys {
+    pub fn new(store: Store, platform_key: Arc<PlatformKey>) -> Self {
+        Self {
+            store,
+            platform_key,
+        }
+    }
+}
+
+impl PlatformKeyOperations for VolumeKeys {
+    fn volume_key(
+        &self,
+        node: Name,
+        caller: Uuid,
+        scope: Scope,
+        name: Name,
+        uid: Uuid,
+    ) -> KeyFuture<'_> {
+        Box::pin(async move {
+            let node = Caller {
+                name: node,
+                uid: caller,
+            };
+            volume_key(&self.store, &self.platform_key, &node, &scope, &name, uid).await
+        })
+    }
+}
+
+/// The volume's key, if `node` may have it now, and the store writes proposed for it.
+async fn volume_key(
+    store: &Store,
+    platform: &PlatformKey,
+    node: &Caller,
     scope: &Scope,
     name: &Name,
     uid: Uuid,
-    spend: crate::write_budget::Spend<'_>,
-) -> Result<Secret, Status> {
-    let res = check_and_get(ctl, node, scope, name, uid, spend).await;
-    match &res {
+) -> VolumeKeyAnswer {
+    let mut writes = 0;
+    let key = check_and_get(store, platform, node, scope, name, uid, &mut writes).await;
+    match &key {
         Ok(_) => tracing::info!(node = %node, volume = %uid, "volume key given"),
         Err(e) => {
-            tracing::warn!(node = %node, volume = %uid, reason = e.message(), "volume key refused");
+            // The detail of an internal error is logged where the node's answer is made.
+            let reason = match e {
+                OpError::Internal(_) => "internal error".to_owned(),
+                e => e.to_string(),
+            };
+            tracing::warn!(node = %node, volume = %uid, reason, "volume key refused");
         }
     }
-    res
+    VolumeKeyAnswer { writes, key }
 }
 
 /// The same refusal whether the volume is missing or another node's. Another node is decided by
 /// the node's id (#181): the volume's pool must hold the caller's in `status.node_uid`, and the
-/// node record of its name be of the caller's enrollment.
+/// node record of its name be of the caller's enrollment. Each write proposed is counted in
+/// `writes` before it is proposed, so that one that fails or loses its race is counted.
 async fn check_and_get(
-    ctl: &Controller,
-    node: &crate::identity::Caller,
+    store: &Store,
+    platform: &PlatformKey,
+    node: &Caller,
     scope: &Scope,
     name: &Name,
     uid: Uuid,
-    spend: crate::write_budget::Spend<'_>,
-) -> Result<Secret, Status> {
-    let denied = || Status::permission_denied("volume is not on this node");
-    let store = &ctl.store;
-    let Some(volume) = get::<Volume>(store, &keys::volume(scope, name).map_err(internal)?).await?
-    else {
+    writes: &mut u8,
+) -> Result<Secret, OpError> {
+    let denied = || OpError::Denied("volume is not on this node".into());
+    let Some(volume) = get::<Volume>(store, &keys::volume(scope, name)?).await? else {
         return Err(denied());
     };
     let Some(pool_ref) = &volume.status.pool else {
         return Err(denied());
     };
-    let pool_key = keys::storage_pool(&pool_ref.name).map_err(internal)?;
+    let pool_key = keys::storage_pool(&pool_ref.name)?;
     let pool: Option<StoragePool> = get(store, &pool_key).await?;
     let on_node = pool.is_some_and(|p| {
         p.metadata.uid == pool_ref.uid && node.holds(Some(&p.spec.node), p.status.node_uid)
@@ -168,11 +230,11 @@ async fn check_and_get(
     if volume.metadata.uid != uid || !on_node {
         return Err(denied());
     }
-    let usable = get::<Node>(store, &keys::node(node).map_err(internal)?)
+    let usable = get::<Node>(store, &keys::node(node)?)
         .await?
         .is_some_and(|n| n.metadata.uid == node.uid && crate::identity::in_service(n.status.phase));
     if !usable {
-        return Err(Status::failed_precondition("node is not active"));
+        return Err(OpError::Refused("node is not active".into()));
     }
     if volume.metadata.delete_time.is_some()
         || !matches!(
@@ -180,7 +242,7 @@ async fn check_and_get(
             VolumePhase::Placed | VolumePhase::Ready
         )
     {
-        return Err(Status::failed_precondition("volume is not in use"));
+        return Err(OpError::Refused("volume is not in use".into()));
     }
     // Only while an instance uses it (also to format it), or while the node imports its image.
     if volume.status.attached_to.is_none()
@@ -191,26 +253,26 @@ async fn check_and_get(
             .await
             .map_err(internal)?
     {
-        return Err(Status::failed_precondition("no instance uses the volume"));
+        return Err(OpError::Refused("no instance uses the volume".into()));
     }
 
-    let at = keys::volume_key(uid).map_err(internal)?;
+    let at = keys::volume_key(uid)?;
     let old: Option<VolumeKeyRecord> = get(store, &at).await?;
     // Formatted, or its first format began (the node gets the key before it records that): a key
     // was made, and is gone. Never made again: a new key could not open what the old one made, and
     // would lead the node to format the volume again.
     if old.is_none() && (volume.status.formatted || volume.status.format_started) {
         tracing::error!(volume = %uid, "the volume's key is gone: it is not made again");
-        return Err(Status::internal(
-            "the volume's key is gone: it is not made again",
+        return Err(OpError::Lost(
+            "the volume's key is gone: it is not made again".into(),
         ));
     }
-    let destroyed = || Status::failed_precondition("the volume's key is destroyed");
+    let destroyed = || OpError::Refused("the volume's key is destroyed".into());
     if old.as_ref().is_some_and(|r| r.wrapped.is_none()) {
         return Err(destroyed());
     }
     let purpose = Purpose::Volume { volume: uid };
-    let (id, project_key) = project_key(ctl, scope, old.is_none(), spend).await?;
+    let (id, project_key) = project_key(store, platform, scope, old.is_none(), writes).await?;
     let rec = match old {
         Some(r) => r,
         None => {
@@ -221,7 +283,7 @@ async fn check_and_get(
                 project_key: id,
                 wrapped: Some(project_key.wrap(&key, purpose).map_err(internal)?),
             };
-            spend.charged()?;
+            *writes += 1;
             create_or_get(store, at, rec).await?
         }
     };
@@ -236,27 +298,29 @@ async fn check_and_get(
         )));
     }
     // Given only by the confirmed leader (leader-only work), whatever the reads above saw.
-    store.confirm_leader().await.map_err(store_err)?;
+    store.confirm_leader().await?;
     // The record stays: from then on a missing key is never made again.
     let key = project_key.unwrap(wrapped, purpose).map_err(internal)?;
     Ok(key)
 }
 
-/// The project's key and its id.
+/// The project's key and its id. A write proposed is counted in `writes`, as in
+/// [`check_and_get`].
 async fn project_key(
-    ctl: &Controller,
+    store: &Store,
+    platform_key: &PlatformKey,
     scope: &Scope,
     create: bool,
-    spend: crate::write_budget::Spend<'_>,
-) -> Result<(Uuid, Secret), Status> {
-    let at = keys::project_key(scope).map_err(internal)?;
+    writes: &mut u8,
+) -> Result<(Uuid, Secret), OpError> {
+    let at = keys::project_key(scope)?;
     let project = scope.segments().join("/");
     let purpose = |id| Purpose::Project {
         id,
         project: &project,
     };
-    let platform = ctl.platform_key.key();
-    let rec = match get::<ProjectKeyRecord>(&ctl.store, &at).await? {
+    let platform = platform_key.key();
+    let rec = match get::<ProjectKeyRecord>(store, &at).await? {
         Some(r) => r,
         None if !create => return Err(internal(format!("the key of {project} is gone"))),
         None => {
@@ -264,14 +328,14 @@ async fn project_key(
             let key = Secret::generate().map_err(internal)?;
             let rec = ProjectKeyRecord {
                 id,
-                platform_key: ctl.platform_key.id().to_owned(),
+                platform_key: platform_key.id().to_owned(),
                 wrapped: platform.wrap(&key, purpose(id)).map_err(internal)?,
             };
-            spend.charged()?;
-            create_or_get(&ctl.store, at, rec).await?
+            *writes += 1;
+            create_or_get(store, at, rec).await?
         }
     };
-    if rec.platform_key != ctl.platform_key.id() {
+    if rec.platform_key != platform_key.id() {
         return Err(internal(format!("{project} needs another platform key")));
     }
     let key = platform

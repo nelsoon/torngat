@@ -275,7 +275,10 @@ impl Seam {
     /// This handle, with the controller program's operation that uses the platform key
     /// (`torngat_controller`'s, given by `Controller::new`). Without it, `Volume.Key` is refused
     /// ([`OpError::Unimplemented`]).
-    pub fn with_platform_key_operations(mut self, platform: Arc<dyn PlatformKeyOperations>) -> Self {
+    pub fn with_platform_key_operations(
+        mut self,
+        platform: Arc<dyn PlatformKeyOperations>,
+    ) -> Self {
         self.platform = Some(platform);
         self
     }

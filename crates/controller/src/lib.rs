@@ -134,6 +134,10 @@ pub struct Controller {
     pub live: Liveness,
     /// Requests to the nodes connected to this controller.
     pub links: links::Links,
+    /// The platform key: for the keys it gives a controller member (`controller_keys`). The
+    /// control service reaches volume keys only through the operation that uses it, on
+    /// [`Controller::seam`] (`Volume.Key`: [`volume_keys::VolumeKeys`], given by
+    /// [`Controller::new`]).
     platform_key: Arc<PlatformKey>,
     /// Image uploads, if this controller keeps them.
     pub uploads: Option<torngat_uploads::Uploads>,
@@ -183,8 +187,11 @@ impl std::fmt::Debug for ServedIndex {
 impl Controller {
     pub fn new(store: Store, platform_key: Arc<PlatformKey>) -> Self {
         // The controller's own handle serves no node of its own: the API's is made with its node
-        // (`torngatd`'s `serving_seam` and the controller's `AppState`).
-        let seam = torngat_seam::Seam::serving(store.clone(), None);
+        // (`torngatd`'s `serving_seam` and the controller's `AppState`). It has `Volume.Key`,
+        // the operation that uses the platform key (#144 S2-3b), on every controller.
+        let release = volume_keys::VolumeKeys::new(store.clone(), platform_key.clone());
+        let seam = torngat_seam::Seam::serving(store.clone(), None)
+            .with_platform_key_operations(Arc::new(release));
         Self {
             live: Liveness::default(),
             links: links::Links::default(),

@@ -25,7 +25,7 @@ use uuid::Uuid;
 use torngat_api::storage::StorageCapabilities;
 
 use crate::node_index::{As, NodeIndex};
-use crate::{Controller, identity, images, keys, storage, volume_keys};
+use crate::{Controller, identity, images, keys, storage};
 
 /// Retries for compare-and-swap loops.
 const CAS_RETRIES: usize = 8;
@@ -1349,8 +1349,15 @@ impl Control for ControlService {
         let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
-        let key =
-            volume_keys::volume_key(&self.ctl, &me, &scope, &name, uid, self.spend(&me)).await?;
+        // `Volume.Key`, the controller program's operation (#144 S2-3b). Its writes are made:
+        // charged after the call, whatever its answer, and never refused (Q367 a).
+        let answer = self
+            .ctl
+            .seam
+            .volume_key(me.name.clone(), me.uid, scope, name, uid)
+            .await;
+        self.spend(&me).made(answer.writes);
+        let key = answer.key.map_err(op_status)?;
         Ok(Response::new(VolumeKeyResponse {
             key: key.expose().to_vec(),
         }))
