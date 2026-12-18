@@ -221,8 +221,10 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
   option, never what was typed. An unknown option that is a short lowercase word, such as `--nope`, is still shown, to
   say what was wrong. A SHA-256 that may be a key in hex (`boot add-signer|remove-signer --sha256`, `trust
   --ca-fingerprint`) is not repeated when it is refused. Free text such as `--description` is otherwise not checked for
-  key text: a single line of a key there is sent to the cluster, and so is the content of the file given to
-  `torngat api --data`. A value the cluster takes and keeps (a boot signer's `--sha256`, an image's
+  key text: a single line of a key there is sent to the cluster. `torngat api --data` refuses a body, from a file or
+  from standard input, that holds a private key (its `-----BEGIN ... PRIVATE KEY-----` line, also inside JSON),
+  with a message that shows none of it, and sends nothing (exit code 2); a certificate is sent as usual. A single
+  line of a key in the body, without that line, is sent. A value the cluster takes and keeps (a boot signer's `--sha256`, an image's
   checksum, URL or description, a pool's source) is shown in its answer, like any value it stores.
 - A lost key while another is kept: add a new key with the other one, and remove the lost one. Every key lost: on a
   controller that is the only voter, stop `torngatd` and set one ([Set the administrator's key on the
