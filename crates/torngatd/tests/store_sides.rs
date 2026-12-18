@@ -174,6 +174,9 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/controller/src/storage.rs", &[Scheduling]),
     ("crates/controller/src/sync_", &[Serving]),
     ("crates/controller/src/tpm_roots.rs", &[Controller]),
+    // The clean-up of each controller's own uploads (#443): with the uploads, the serving
+    // program's (docs/ARCHITECTURE.md, step 2); it reads the images and writes no key.
+    ("crates/controller/src/uploads.rs", &[Serving]),
     ("crates/controller/src/volume_keys.rs", &[Op("Volume.Key")]),
 ];
 

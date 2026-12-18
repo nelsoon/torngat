@@ -170,7 +170,7 @@ struct Member {
     store: Store,
     ctl: Controller,
     gate: Gate,
-    /// Its control service and scheduler.
+    /// Its scheduler, its control service and the clean-up of its uploads, in that order.
     tasks: Vec<tokio::task::JoinHandle<()>>,
     _dir: TempDir,
 }
@@ -323,7 +323,7 @@ impl Three {
         let uploads = torngat_uploads::Uploads::new(self.uploads.path().join(format!("m{id}")));
         let ctl = Controller::new(store.clone(), self.platform.clone())
             .with_leader(leader)
-            .with_uploads(uploads)
+            .with_uploads(uploads.clone())
             .with_control_protocol(speaks)
             // Nodes are told of their membership, as in `torngatd`.
             .with_cluster(torngat_store::ClusterUid::from_bytes([7; 16]));
@@ -337,7 +337,14 @@ impl Three {
         let serve = tokio::spawn(async move {
             let _ = torngat_controller::serve(c, l, tls, Stop::never()).await;
         });
-        (ctl, back, vec![scheduler, serve])
+        // Each member cleans up its own uploads, leader or not (#443); one that does not lead reads
+        // the images only once a test gives its `Current` a source ([`recorders`]).
+        let cleanup = tokio::spawn(torngat_controller::uploads::run(
+            ctl.clone(),
+            uploads,
+            UPLOADS_EVERY,
+        ));
+        (ctl, back, vec![scheduler, serve, cleanup])
     }
 
     /// Stops every member's scheduler (its passes write, which a quiet cluster does not).

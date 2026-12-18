@@ -41,6 +41,7 @@ pub mod sync_plan;
 mod sync_service;
 pub mod tls;
 pub mod tpm_roots;
+pub mod uploads;
 pub mod volume_keys;
 mod write_budget;
 

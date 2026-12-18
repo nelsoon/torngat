@@ -72,8 +72,27 @@ impl Drop for Tmp {
     }
 }
 
-/// An image's upload that its controller did not record yet is not removed for this long.
-const GRACE: Duration = Duration::from_secs(3600);
+/// What the store says of the image of an upload, read after the uploads were listed
+/// ([`Uploads::listing`], [`Uploads::sweep`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The image takes no upload ever again: it is gone, being deleted, ready, failed, or
+    /// downloaded from its URL. Its upload goes.
+    Done,
+    /// The image takes the upload or imports it: its upload stays, unless it was never finished
+    /// and nothing in it changed for the stale bound.
+    InProgress,
+    /// The image's record cannot be read: its upload stays.
+    Unknown,
+}
+
+/// What [`Uploads::sweep`] did.
+#[derive(Debug, Default)]
+pub struct Swept {
+    pub removed: usize,
+    /// The uploads that could not be looked at or removed (tried again at the next sweep).
+    pub failed: Vec<(Uuid, UploadError)>,
+}
 
 fn part_name(n: u32) -> String {
     format!("part-{n:05}")
@@ -253,40 +272,74 @@ impl Uploads {
         }
     }
 
-    /// Removes the uploads of images that `keep` does not want, and unfinished ones untouched for
-    /// `stale`. Returns how many it removed.
-    pub async fn sweep(
-        &self,
-        keep: impl Fn(Uuid) -> bool,
-        stale: Duration,
-    ) -> Result<usize, UploadError> {
+    /// The images whose uploads are here: the uid-named directories under the root. Anything else
+    /// is not an upload and is never touched.
+    pub async fn listing(&self) -> Result<Vec<Uuid>, UploadError> {
         let mut rd = match tokio::fs::read_dir(&self.root).await {
             Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
-        let mut removed = 0;
+        let mut out = Vec::new();
         while let Some(e) = rd.next_entry().await? {
-            let Some(uid) = e.file_name().to_str().and_then(|n| Uuid::parse_str(n).ok()) else {
-                continue;
-            };
-            // One that cannot be looked at does not hold back the others.
+            if let Some(uid) = e.file_name().to_str().and_then(|n| Uuid::parse_str(n).ok())
+                && e.file_type().await?.is_dir()
+            {
+                out.push(uid);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Removes, of the uploads `listed`, those whose image's `verdict` is [`Verdict::Done`], and
+    /// those [`Verdict::InProgress`] never finished and untouched for `stale`. Only those listed:
+    /// an upload made since the listing (one the caller's read may not know of) is not looked at.
+    /// One that cannot be looked at or removed does not hold back the others.
+    pub async fn sweep(
+        &self,
+        listed: &[Uuid],
+        verdict: impl Fn(Uuid) -> Verdict,
+        stale: Duration,
+    ) -> Swept {
+        let mut swept = Swept::default();
+        for &uid in listed {
             let gone = async {
-                let finished = tokio::fs::try_exists(e.path().join(FILE)).await?;
-                let idle = untouched_for(&e.path()).await?;
-                // An image made since its caller read the images may not be in `keep` yet.
-                let unwanted = !keep(uid) && idle > GRACE;
-                if unwanted || (!finished && idle > stale) {
+                let goes = match verdict(uid) {
+                    Verdict::Done => true,
+                    Verdict::Unknown => false,
+                    Verdict::InProgress => {
+                        let dir = self.dir(uid);
+                        !tokio::fs::try_exists(dir.join(FILE)).await?
+                            && untouched_for(&dir).await? > stale
+                    }
+                };
+                if goes {
                     self.remove(uid).await?;
-                    return Ok::<_, UploadError>(true);
                 }
-                Ok(false)
+                Ok::<_, UploadError>(goes)
             }
             .await;
             match gone {
-                Ok(true) => removed += 1,
+                Ok(true) => swept.removed += 1,
                 Ok(false) => {}
-                Err(_) => {}
+                Err(e) => swept.failed.push((uid, e)),
+            }
+        }
+        swept
+    }
+
+    /// Removes the temporary files of every upload (`*.tmp`, which a request writes until it
+    /// renames them): those left by a program that ended in the middle of a request. Only while no
+    /// request is under way (at the start, before any is taken). Returns how many it removed.
+    pub async fn remove_temporary(&self) -> Result<usize, UploadError> {
+        let mut removed = 0;
+        for uid in self.listing().await? {
+            let mut rd = tokio::fs::read_dir(self.dir(uid)).await?;
+            while let Some(e) = rd.next_entry().await? {
+                if e.file_name().to_str().is_some_and(|n| n.ends_with(".tmp")) {
+                    tokio::fs::remove_file(e.path()).await?;
+                    removed += 1;
+                }
             }
         }
         Ok(removed)
@@ -321,6 +374,109 @@ mod tests {
             f.set_modified(old).unwrap();
         }
         std::fs::File::open(dir).unwrap().set_modified(old).unwrap();
+    }
+
+    /// Lists, then sweeps: the images `keep` wants are in progress, the others done.
+    async fn sweep(u: &Uploads, keep: impl Fn(Uuid) -> bool, stale: Duration) -> usize {
+        let listed = u.listing().await.unwrap();
+        let verdict = |i| {
+            if keep(i) {
+                Verdict::InProgress
+            } else {
+                Verdict::Done
+            }
+        };
+        let swept = u.sweep(&listed, verdict, stale).await;
+        assert!(swept.failed.is_empty(), "{:?}", swept.failed);
+        swept.removed
+    }
+
+    /// #443 (U1, the uploads' half of the table): an upload goes when its image is done, and when
+    /// its image is in progress only if it was never finished and is untouched for the stale
+    /// bound; one whose image's record cannot be read stays, however old.
+    #[tokio::test]
+    async fn what_a_sweep_removes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let u = Uploads::new(dir.path());
+        let [done, old, finished, unknown, fresh] = [(); 5].map(|()| Uuid::now_v7());
+        for uid in [done, old, finished, unknown, fresh] {
+            u.put_part(uid, 1, &b"a"[..]).await.unwrap();
+        }
+        let sha = Checksum::Sha256(torngat_pki::hex_sha256(b"a"));
+        u.finish(finished, &sha, 1 << 30).await.unwrap();
+        for uid in [done, old, finished, unknown] {
+            age(&dir.path().join(uid.to_string()));
+        }
+        let verdict = |uid| match uid {
+            uid if uid == done => Verdict::Done,
+            uid if uid == unknown => Verdict::Unknown,
+            _ => Verdict::InProgress,
+        };
+        let listed = u.listing().await.unwrap();
+        let hour = Duration::from_secs(3600);
+        let swept = u.sweep(&listed, verdict, hour).await;
+        assert!(swept.failed.is_empty(), "{:?}", swept.failed);
+        assert_eq!(swept.removed, 2);
+        let mut left = u.listing().await.unwrap();
+        left.sort_unstable();
+        let mut kept = vec![finished, unknown, fresh];
+        kept.sort_unstable();
+        assert_eq!(left, kept);
+        assert!(u.open(finished, 0).await.is_ok());
+    }
+
+    /// #443 (U2): a sweep decides only the uploads it is given, listed before its caller read the
+    /// images: one made since stays, whatever the verdict says of it. Entries that are not an
+    /// upload's directory are not listed.
+    #[tokio::test]
+    async fn an_upload_made_after_the_listing_is_not_looked_at() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let u = Uploads::new(dir.path());
+        let (listed_one, later) = (Uuid::now_v7(), Uuid::now_v7());
+        u.put_part(listed_one, 1, &b"a"[..]).await.unwrap();
+        std::fs::write(dir.path().join("notes"), b"an operator's").unwrap();
+        std::fs::write(dir.path().join(Uuid::now_v7().to_string()), b"a file").unwrap();
+        let listed = u.listing().await.unwrap();
+        assert_eq!(listed, vec![listed_one]);
+        u.put_part(later, 1, &b"b"[..]).await.unwrap();
+        let swept = u.sweep(&listed, |_| Verdict::Done, Duration::ZERO).await;
+        assert_eq!((swept.removed, swept.failed.len()), (1, 0));
+        assert!(u.parts(listed_one).await.unwrap().is_empty());
+        assert_eq!(u.parts(later).await.unwrap(), vec![(1, 1)]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    /// #443 (U4, owner's decision Q378 a): the temporary files of every upload go at the start;
+    /// parts, finished files and what is not an upload stay.
+    #[tokio::test]
+    async fn temporary_files_go_at_the_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let u = Uploads::new(dir.path());
+        let (parts, finished) = (Uuid::now_v7(), Uuid::now_v7());
+        u.put_part(parts, 1, &b"a"[..]).await.unwrap();
+        u.put_part(finished, 1, &b"a"[..]).await.unwrap();
+        let sha = Checksum::Sha256(torngat_pki::hex_sha256(b"a"));
+        u.finish(finished, &sha, 1 << 30).await.unwrap();
+        let tmp = |uid: Uuid, name: &str| {
+            dir.path()
+                .join(uid.to_string())
+                .join(format!("{name}.{}.tmp", Uuid::now_v7()))
+        };
+        std::fs::write(tmp(parts, &part_name(2)), b"cut").unwrap();
+        std::fs::write(tmp(finished, FILE), b"cut").unwrap();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        std::fs::write(dir.path().join("other").join("x.tmp"), b"not ours").unwrap();
+        assert_eq!(u.remove_temporary().await.unwrap(), 2);
+        assert_eq!(u.parts(parts).await.unwrap(), vec![(1, 1)]);
+        assert!(u.open(finished, 0).await.is_ok());
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(finished.to_string()))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(dir.path().join("other").join("x.tmp").exists());
+        assert_eq!(u.remove_temporary().await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -375,13 +531,11 @@ mod tests {
         u.put_part(other, 1, &b"a"[..]).await.unwrap();
         let hour = Duration::from_secs(3600);
         // At once: no grace (#443, owner's decision Q374 a).
-        assert_eq!(u.sweep(|i| i == img, hour).await.unwrap(), 1);
-        age(&dir.path().join(other.to_string()));
-        assert_eq!(u.sweep(|i| i == img, hour).await.unwrap(), 1);
+        assert_eq!(sweep(&u, |i| i == img, hour).await, 1);
         assert!(u.open(img, 0).await.is_ok());
         // An unfinished one left alone too long.
         u.put_part(other, 1, &b"a"[..]).await.unwrap();
-        assert_eq!(u.sweep(|_| true, Duration::ZERO).await.unwrap(), 1);
+        assert_eq!(sweep(&u, |_| true, Duration::ZERO).await, 1);
         assert!(u.parts(other).await.unwrap().is_empty());
         u.remove(img).await.unwrap();
         assert!(matches!(
