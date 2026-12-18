@@ -26,6 +26,12 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A volume being formatted is grown only once its format ended
+
+- A volume whose first format still runs (left running by a pass of the node that was cut) is grown on its node only
+  once the format ended, as a deletion or a detach already waited. Meanwhile its `message` says it waits for the
+  format to end, and its size stays as it was.
+
 ## A leader being removed hands leadership to a controller that stays
 
 - A controller being removed while it leads hands leadership to a voter that is not being removed too, when one is

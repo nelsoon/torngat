@@ -7,7 +7,7 @@
 //!   never over anything else. A volume with the record is opened first: only one that does not
 //!   open and whose header has no key slot ([`luks2`]: a format that was cut) is wiped and
 //!   formatted again. A format runs to its end, also when its pass is dropped or the daemon stops
-//!   ([`formats`]), and a deletion or a detach waits for it.
+//!   ([`formats`]), and a deletion, a detach, a creation or a growth of that volume waits for it.
 //! - Nothing writes to a volume (an instance's disk, a fill) before the controller has `formatted`:
 //!   one that may hold data is never formatted again.
 //! - Its decrypted mapping is open only while an instance on this node uses it. Keys are asked for
@@ -698,6 +698,16 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         report: &mut VolumeReport,
     ) -> Result<(), String> {
         let (pool, uid) = (Some(pool.clone()), v.metadata.uid);
+        // Neither created nor grown while a format of it runs (left by a pass that was dropped):
+        // its device is not changed under the format (#235, Q387 a). Until it ends, the report
+        // says so and keeps what the controller has: the device exists (a format runs on it),
+        // and its size is not shown smaller than it is.
+        if let Err(why) = no_format_running(uid) {
+            report.created = true;
+            report.size_bytes = v.status.size_bytes;
+            report.formatted = v.status.formatted;
+            return Err(why);
+        }
         let want = v.status.granted_bytes.saturating_add(LUKS_HEADER_BYTES);
         let mut size = self
             .drivers
@@ -912,8 +922,8 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
     }
 }
 
-/// A format left running by a pass that was dropped ends before its device is detached: it is not
-/// taken away from under it.
+/// A format left running by a pass that was dropped ends before its device is detached, deleted or
+/// grown: it is not taken away or changed under it.
 fn no_format_running(uid: Uuid) -> Result<(), String> {
     if Formats::process().running(uid) {
         return Err("waits for the format of the volume to end".into());
