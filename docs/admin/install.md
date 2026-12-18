@@ -150,9 +150,12 @@ keep) within a minute from one address (an
 IPv6 address counts with its whole /64), that address gets `429 RESOURCE_EXHAUSTED` ("too many failed
 authentications from this address") until the minute has passed, even with the administrator's key. Other machines behind
 the same NAT or in the same /64 share that count, so a stray or hostile one there can keep you out of the network
-listener a minute at a time. While the cluster's store cannot answer (the API answers `503`), requests whose key
-cannot be checked count too, yours included; the count clears a minute after its first request, and the loopback
-listener on the controller is not limited. The way in is then the controller that leads (`torngat member list` shows which): its loopback listener (`torngat` on
+listener a minute at a time. A request whose key cannot be checked now (the controller cannot read the cluster's
+store, for example when it is cut off from the others: the API answers `503 UNAVAILABLE`, "the caller's key cannot
+be checked now: retry"; or it has not caught up with the cluster yet: "this controller has not caught up with the
+cluster yet: retry") is not a refused request and does not count: retry it, here or at another controller. The
+count clears a minute after its first refused request, and the loopback listener on the controller is not limited.
+When you are held back (`429`), the way in is the controller that leads (`torngat member list` shows which): its loopback listener (`torngat` on
 that controller, or an SSH tunnel to `127.0.0.1:8080`) has no such limit. Only programs on the controller and SSH users
 who can open a tunnel to it reach that listener, and they still need an administrator's key.
 
