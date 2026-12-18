@@ -833,8 +833,18 @@ async fn a_part_that_lands_after_the_delete_leaves_nothing() {
         .await
         .unwrap();
     e.uploads.put_part(uid, 1, &b"late"[..]).await.unwrap();
+    // The clean-up removes the upload's directory while `parts` may be listing it: a part listed
+    // then gone before it is looked at is `NotFound`, and is removed as well.
     until("the late part removed", || async {
-        e.uploads.parts(uid).await.unwrap().is_empty()
+        match e.uploads.parts(uid).await {
+            Ok(parts) => parts.is_empty(),
+            Err(torngat_uploads::UploadError::Io(err))
+                if err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                true
+            }
+            Err(err) => panic!("the parts cannot be listed: {err}"),
+        }
     })
     .await;
 }
