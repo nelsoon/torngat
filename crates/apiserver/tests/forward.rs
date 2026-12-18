@@ -1727,6 +1727,53 @@ async fn a_body_that_keeps_coming_is_dropped_after_the_byte_bound() {
     three.shutdown().await;
 }
 
+/// #256: a body that keeps coming slowly (never idle for `DRAIN_IDLE`, far below `DRAIN_MAX`) is
+/// read for `DRAIN_TIME` and no longer: the connection ends then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_that_trickles_is_dropped_after_the_time_bound() {
+    use torngat_apiserver::auth::{DRAIN_IDLE, DRAIN_TIME};
+    let three = Three::form(Listener::Network).await;
+    let leader = three.leader_id().await;
+    let follower = three.others(leader)[0];
+    three.current(follower).catch_up().await.unwrap();
+
+    let c = three.connect(three.api(follower), admin()).await;
+    let (mut rd, mut wr) = tokio::io::split(c);
+    wr.write_all(big_head().as_bytes()).await.unwrap();
+    wr.write_all(&[7u8; 1024]).await.unwrap();
+    let head = read_head(&mut rd).await;
+    assert!(head.starts_with("HTTP/1.1 307"), "{head}");
+    let answered = Instant::now();
+    // 1 KiB every quarter of `DRAIN_IDLE`: never idle, about 60 KiB in all.
+    let trickle = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(DRAIN_IDLE / 4).await;
+            if wr.write_all(&[7u8; 1024]).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut b = [0u8; 64];
+    let end = tokio::time::timeout(DRAIN_TIME + Duration::from_secs(15), async {
+        loop {
+            match rd.read(&mut b).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    trickle.abort();
+    assert!(end.is_ok(), "the connection stays open past DRAIN_TIME");
+    let waited = answered.elapsed();
+    assert!(
+        waited >= DRAIN_TIME - Duration::from_secs(1)
+            && waited < DRAIN_TIME + Duration::from_secs(10),
+        "{waited:?}"
+    );
+    three.shutdown().await;
+}
+
 /// The unique id of test node `node`: its record holds it, and what is placed on it copies it
 /// (#181).
 fn uid_of(node: &str) -> uuid::Uuid {
