@@ -68,10 +68,11 @@ no option to skip the check.
   one of these ways and one said `Retry-After`, the client waits that long (at most 2 seconds) and tries the list once
   more. Any other answer is the answer, a `503` to a change included: that change may have been made (see below).
   Any controller sends the request on to the one that leads; the client follows at most 3 such redirects, only to
-  `https://` addresses where the API's certificate checks as above, proves your key there again, and sends the
-  request there (its body too). Your machine must reach port 8443 of every controller: if the one that leads cannot
-  be reached, the error names its address. After 3 redirects the error says that the cluster has no leader: try
-  again a moment later. `torngat trust` uses the first address that presents the CA.
+  `https://` at an IP address (never to a name) where the API's certificate checks as above, proves your key there
+  again, and sends the request there (its body too). Your machine must reach port 8443 of every controller: if the
+  one that leads cannot be reached, the error names its address. After 3 redirects nothing was done, so the client
+  tries the next address; when no address is left, the error says that the cluster has no leader: try again a
+  moment later. `torngat trust` uses the first address that presents the CA.
 - `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate. Default: `~/.config/torngat/ca.pem` if that
   file exists (`torngat trust` writes it there), else `/var/lib/torngat/identity/ca.pem` (on a node of the cluster,
   readable by root only). If it cannot be read, or the server cannot be verified against it,
@@ -210,16 +211,19 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
   `--key-file`", and so on. A default path, such as `~/.config/torngat/admin.pem`, is shown. An API address is shown
   when its host is an IP address or a DNS name in lowercase; any other is called "an address given to --api".
 - If a key file, or a line of one, is pasted by mistake into an option, no error or other message of `torngat` repeats
-  any part of it. Where a
+  any part of it. PEM armour (`-----`, the dashes around `BEGIN PRIVATE KEY`) in any argument, or in
+  `TORNGAT_API`, `TORNGAT_PROJECT`, `TORNGAT_KEY_FILE` or `TORNGAT_CA_FILE`, is refused before anything else, with
+  a message that shows none of it, and nothing is sent (exit code 2). Where a
   path or `--label` goes, text that is clearly a key is refused with `this looks like key text, not a file path`: a
-  line break or other control character, `-----`, a space at either end, or more than 1024 bytes. A single line of a
+  line break or other control character, a space at either end, or more than 1024 bytes. A single line of a
   key without these is taken as a file name: reading it fails, but an option that writes (`--out`, `--new-key-file`,
   `admin-key new --key-file`) makes a file named after that line in the current folder, readable only by you. Delete
   it. Where a fingerprint, a name, roles, an address or a network goes, the value is refused and the error names the
   option, never what was typed. An unknown option that is a short lowercase word, such as `--nope`, is still shown, to
   say what was wrong. A SHA-256 that may be a key in hex (`boot add-signer|remove-signer --sha256`, `trust
-  --ca-fingerprint`) is not repeated when it is refused. Free text such as `--description` is not checked for key
-  text: it is sent to the cluster. A value the cluster takes and keeps (a boot signer's `--sha256`, an image's
+  --ca-fingerprint`) is not repeated when it is refused. Free text such as `--description` is otherwise not checked for
+  key text: a single line of a key there is sent to the cluster, and so is the content of the file given to
+  `torngat api --data`. A value the cluster takes and keeps (a boot signer's `--sha256`, an image's
   checksum, URL or description, a pool's source) is shown in its answer, like any value it stores.
 - A lost key while another is kept: add a new key with the other one, and remove the lost one. Every key lost: on a
   controller that is the only voter, stop `torngatd` and set one ([Set the administrator's key on the
