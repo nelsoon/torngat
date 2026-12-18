@@ -55,6 +55,7 @@ mod member_key;
 mod node_key;
 mod offline;
 mod own_ak;
+mod own_certs;
 mod program;
 mod promotion;
 mod recover;
@@ -1006,7 +1007,7 @@ fn set_up_controller(
     private_dir(&pki)?;
     ca.save(&pki)?;
     for role in [ServerRole::Controller, ServerRole::Api] {
-        certs::issue(&pki, ca, role)?;
+        own_certs::issue(&pki, ca, role)?;
     }
     let me = ca.sign_node_csr(&key.csr, name)?;
     // The node's unique id, which its node record gets too (#181).
@@ -2298,9 +2299,22 @@ async fn run_void(
          Reset it (`torngatd member reset`) and give it the role again on that cluster");
     let endpoint = async {
         let pki = data.join("pki");
-        let ca = Ca::load(&pki)?;
+        let ca = Arc::new(Ca::load(&pki)?);
         let now = time::OffsetDateTime::now_utc();
-        let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &ca, now)?;
+        // No store, so no handle: the operation's function, with the CA it loaded.
+        let asker = {
+            let ca = ca.clone();
+            certs::Asker::new(
+                ca.cert_der().to_vec(),
+                Arc::new(move |role, csr| {
+                    let at = time::OffsetDateTime::now_utc();
+                    let r = torngat_controller::signing::server_certificate(&ca, role, &csr, at);
+                    Box::pin(async move { r })
+                }),
+            )
+        };
+        let cert =
+            certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?;
         let tls = torngat_controller::TlsConfig {
             cert: cert.slot()?,
             client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
@@ -2761,13 +2775,15 @@ async fn start_services(
         name: node.clone(),
         cluster: *uid,
     });
-    // Renewed first if due (or expired): the CA is here. A missing pair is made with the CA (a
-    // voter's first start, or a pair an operator removed); half a pair or a bad file stops the
-    // start: the API has no plain HTTP to fall back to.
+    // Renewed first if due (or expired), through `Server.Certificate` on the controller's handle:
+    // the serving half makes and keeps the keys and asks with a CSR. A missing pair is made that
+    // way too (a voter's first start, or a pair an operator removed); half a pair or a bad file
+    // stops the start: the API has no plain HTTP to fall back to.
     let now = time::OffsetDateTime::now_utc();
-    let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, ca, now)?;
+    let asker = certs::Asker::on_handle(ctl.seam.clone(), ca.cert_der().to_vec());
+    let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?;
     let slot = cert.slot()?;
-    let api_cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, ca, now)?;
+    let api_cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &asker, now).await?;
     let api_slot = api_cert.slot()?;
     // It signs its own certificates now: the controller certificate a leader issued it while it
     // did not vote goes (only once its own pair is in place; again at each start until it is gone).
@@ -2806,10 +2822,13 @@ async fn start_services(
         slot: slot.clone(),
         api: (api_cert, api_slot),
         pki: pki.clone(),
-        ca: ca.clone(),
-        store: store.clone(),
-        node: node.clone(),
-        node_certs: certs::NodeCerts::Agent(agent.clone()),
+        asker,
+        own: own_certs::OwnNode {
+            ca: ca.clone(),
+            store: store.clone(),
+            node: node.clone(),
+            node_certs: own_certs::NodeCerts::Agent(agent.clone()),
+        },
     };
     // The API and the other nodes need not wait for this one: tried again at the next check. A
     // renewed `node.pem` is taken by the agent under its own rule, and read before it connects

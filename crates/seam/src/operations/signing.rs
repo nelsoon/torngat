@@ -109,8 +109,7 @@ pub trait Operations: Send + Sync {
     /// work**): every voter serves both roles and only one leads, a controller promoted makes its
     /// first pair while still a learner, and a leader just deposed must still renew its own.
     /// Nothing is checked but the CSR: no record of the keys signed for, no bound (S2-N7).
-    fn server_certificate(&self, role: ServerRole, csr_der: Vec<u8>)
-    -> OpFuture<'_, Certificate>;
+    fn server_certificate(&self, role: ServerRole, csr_der: Vec<u8>) -> OpFuture<'_, Certificate>;
 }
 
 /// Without the operations: `RenewCertificate`'s refusal.

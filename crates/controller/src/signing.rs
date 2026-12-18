@@ -146,9 +146,9 @@ impl Operations for Signing {
     }
 
     fn server_certificate(&self, role: ServerRole, csr_der: Vec<u8>) -> OpFuture<'_, Certificate> {
-        Box::pin(async move {
-            server_certificate(&self.ca, role, &csr_der, OffsetDateTime::now_utc())
-        })
+        Box::pin(
+            async move { server_certificate(&self.ca, role, &csr_der, OffsetDateTime::now_utc()) },
+        )
     }
 }
 
@@ -173,8 +173,8 @@ pub fn server_certificate(
             PkiError::BadCsr | PkiError::UnsupportedKey => OpError::Invalid(e.to_string()),
             e => OpError::Internal(e.to_string()),
         })?;
-    let key = torngat_pki::spki_sha256(&issued.cert_der)
-        .map_err(|e| OpError::Internal(e.to_string()))?;
+    let key =
+        torngat_pki::spki_sha256(&issued.cert_der).map_err(|e| OpError::Internal(e.to_string()))?;
     tracing::info!(name = role.dns_name(), key_sha256 = %key, not_after = %issued.not_after,
         "server certificate signed");
     Ok(certificate(issued))

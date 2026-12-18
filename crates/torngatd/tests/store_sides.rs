@@ -72,9 +72,10 @@
 //! by a function that is not a site (it calls no method of the store or the handle and names no
 //! key, such as one that hands the store to another crate) is checked only where a site does it:
 //! the known case is the standby's `ask_leader` (`crates/torngatd/src/standby_api.rs`), which
-//! hands `wired.store` to the peer transport's leader call to ask for its API certificate
-//! (`Server.Certificate`, a pull request of its own, Q364 c); that file decides no site, so it
-//! has no side here.
+//! hands `wired.store` to the peer transport's leader call to ask for its API certificate (the
+//! member's form of `Server.Certificate`, still not an operation of the handle: S2-6; a voter's
+//! form is one since Q364 c, asked by `crates/torngatd/src/certs.rs`); that file decides no site,
+//! so it has no side here.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -143,6 +144,9 @@ const SIDES: &[(&str, &[Side])] = &[
     // half, recovery, the backup), so that a new file there, `serve` and `schedule` (S2-6, S2-8)
     // among them, fails until it is given a side.
     ("crates/torngatd/src/backup.rs", &[Controller]),
+    // The server certificates' serving half (#144 Q364 c): it asks `Server.Certificate` on the
+    // controller's handle.
+    ("crates/torngatd/src/certs.rs", &[Serving]),
     ("crates/torngatd/src/main.rs", &[Controller]),
     ("crates/torngatd/src/meeting.rs", &[Controller]),
     ("crates/torngatd/src/member.rs", &[Controller]),

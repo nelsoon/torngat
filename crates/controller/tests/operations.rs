@@ -399,7 +399,12 @@ async fn a_server_certificate_is_signed_for_the_csr_s_key_under_the_role_s_name(
     for role in ROLES {
         let key = torngat_pki::ca::node_key().unwrap();
         let csr = torngat_pki::ca::node_csr(&key).unwrap();
-        let got = e.ctl.seam.server_certificate(role, csr.clone()).await.unwrap();
+        let got = e
+            .ctl
+            .seam
+            .server_certificate(role, csr.clone())
+            .await
+            .unwrap();
         let certs = torngat_pki::pem_certs(got.chain_pem.as_bytes()).unwrap();
         assert_eq!(certs.len(), 2, "the leaf and the CA");
         assert_eq!(certs[1], e.ca.cert_der());
@@ -423,14 +428,16 @@ async fn a_server_certificate_is_signed_for_the_csr_s_key_under_the_role_s_name(
         // The function, at a fixed time: today's certificate.
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap()
             + time::Duration::milliseconds(250);
-        let (signed, log) = logged(|| {
-            torngat_controller::signing::server_certificate(&e.ca, role, &csr, now)
-        });
+        let (signed, log) =
+            logged(|| torngat_controller::signing::server_certificate(&e.ca, role, &csr, now));
         let signed = signed.unwrap();
         let v = torngat_pki::Validity::starting(now, torngat_pki::LEAF_LIFETIME);
         let before = e.ca.reissue_server(role, &key.serialize_pem(), v).unwrap();
         let leaf = leaf_of(&signed.chain_pem);
-        assert_eq!(tbs_without_serial(&leaf), tbs_without_serial(&before.cert_der));
+        assert_eq!(
+            tbs_without_serial(&leaf),
+            tbs_without_serial(&before.cert_der)
+        );
         assert_eq!(signed.not_after, v.not_after);
         assert!(log.contains("server certificate signed"), "{log}");
         assert!(log.contains(role.dns_name()), "{log}");
@@ -472,7 +479,12 @@ async fn a_voter_that_does_not_lead_gets_its_server_certificates() {
         "{r:?}"
     );
     for role in ROLES {
-        let got = e.ctl.seam.server_certificate(role, fresh_csr()).await.unwrap();
+        let got = e
+            .ctl
+            .seam
+            .server_certificate(role, fresh_csr())
+            .await
+            .unwrap();
         assert!(torngat_pki::issued_by(
             &leaf_of(&got.chain_pem),
             e.ca.cert_der()
