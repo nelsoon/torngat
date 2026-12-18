@@ -93,7 +93,7 @@ pub fn ek_certificate(tcti: &str) -> Result<Vec<u8>, TpmError> {
 /// [`ek_certificate`] in the TPM context `ctx`.
 fn read_ek_certificate(ctx: &mut Context) -> Result<Vec<u8>, TpmError> {
     #[cfg(feature = "tpm-test-util")]
-    if test_util::ek_read_fails() {
+    if test_util::EK_READ_FAILS.get() {
         return Err(other("the read failed (test)"));
     }
     Ok(ek::retrieve_ek_pubcert(
