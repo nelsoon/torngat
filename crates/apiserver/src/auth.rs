@@ -820,11 +820,15 @@ mod tests {
     /// (`KeyUnchecked`) any number of times, the administrator's key or another, it takes nothing
     /// from the caller's count, on a member that `runs`: with the services and leading, the gate
     /// checks the key against the store now; without them, against this replica's copy (fresh
-    /// here). A real refusal still counts as before, in the same outage: a caller
-    /// without a certificate is refused `401` [`MAX_REFUSALS`] times, then the source gets `429`,
-    /// the administrator included.
+    /// here). With `no_keys_yet` (Q380 b), the store answers but this replica's copy holds no keys
+    /// yet (`NotCaughtUp`, `503`): the same. A real refusal still counts as before, meanwhile: a
+    /// caller without a certificate is refused `401` [`MAX_REFUSALS`] times, then the source gets
+    /// `429`, the administrator included.
     #[cfg(feature = "test-util")]
-    async fn a_key_that_cannot_be_checked_now_counts_no_refusal(runs: crate::Runs) {
+    async fn a_key_that_cannot_be_checked_now_counts_no_refusal(
+        runs: crate::Runs,
+        no_keys_yet: bool,
+    ) {
         use tower::ServiceExt as _;
         /// A leader that answers every read index at once.
         struct Answers;
@@ -870,7 +874,15 @@ mod tests {
                     .status()
             }
         };
-        store.shutdown().await.unwrap_or_else(|_| unreachable!());
+        if no_keys_yet {
+            let key = crate::admin_keys::admin_keys_key().unwrap_or_else(|_| unreachable!());
+            store
+                .delete(key, torngat_store::Precondition::None)
+                .await
+                .unwrap_or_else(|_| unreachable!());
+        } else {
+            store.shutdown().await.unwrap_or_else(|_| unreachable!());
+        }
         let stranger = ClientKey(Some(AdminFingerprint([9; 32])));
         for i in 0..3 * MAX_REFUSALS {
             let key = if i % 2 == 0 {
@@ -898,13 +910,16 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             "{runs:?}"
         );
+        if no_keys_yet {
+            store.shutdown().await.unwrap_or_else(|_| unreachable!());
+        }
     }
 
     /// [`a_key_that_cannot_be_checked_now_counts_no_refusal`], checked against the store now.
     #[cfg(feature = "test-util")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_key_the_store_cannot_check_now_counts_no_refusal() {
-        a_key_that_cannot_be_checked_now_counts_no_refusal(crate::Runs::Services).await;
+        a_key_that_cannot_be_checked_now_counts_no_refusal(crate::Runs::Services, false).await;
     }
 
     /// [`a_key_that_cannot_be_checked_now_counts_no_refusal`], checked against this replica's
@@ -912,7 +927,15 @@ mod tests {
     #[cfg(feature = "test-util")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_key_this_copy_cannot_check_now_counts_no_refusal() {
-        a_key_that_cannot_be_checked_now_counts_no_refusal(crate::Runs::NoServices).await;
+        a_key_that_cannot_be_checked_now_counts_no_refusal(crate::Runs::NoServices, false).await;
+    }
+
+    /// Q380 b: [`a_key_that_cannot_be_checked_now_counts_no_refusal`] on a copy that holds no
+    /// keys yet (`NotCaughtUp`).
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_without_keys_yet_counts_no_refusal() {
+        a_key_that_cannot_be_checked_now_counts_no_refusal(crate::Runs::NoServices, true).await;
     }
 
     /// `full` takes no place: asked any number of times, the count is as it was; it says full
