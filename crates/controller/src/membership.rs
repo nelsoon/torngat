@@ -376,7 +376,7 @@ pub fn demotion(
         }
         // With no voter to hand leadership to (not expected: the rule needs other voters heard
         // from), the next voter being removed may still go.
-        if let Some(to) = hand_over_to(raft, id) {
+        if let Some(to) = hand_over_to(members, raft, id) {
             return Some(Ok(Step::HandOver(to)));
         }
     }
@@ -385,13 +385,31 @@ pub fn demotion(
 
 /// Who the leader `leader`, being removed, hands leadership to: the voter of the lowest id that can
 /// lead at once, in reach ([`RaftView::in_reach`]: caught up, and heard from). When none is caught
-/// up, the voter of the lowest id heard from. The first controller counts as any other voter.
-fn hand_over_to(raft: &RaftView, leader: NodeId) -> Option<NodeId> {
-    let mut others = raft.voters.iter().copied().filter(|v| *v != leader);
-    others
-        .clone()
-        .find(|v| raft.in_reach(*v))
-        .or_else(|| others.find(|v| raft.heard(*v)))
+/// up, the voter of the lowest id heard from. In each case a voter whose record in `members` is
+/// not `removing` comes before one that is, which would hand leadership over again (#235); one
+/// being removed is taken only when no other is. The first controller counts as any other voter.
+fn hand_over_to(members: &Members, raft: &RaftView, leader: NodeId) -> Option<NodeId> {
+    let removing: BTreeSet<NodeId> = members
+        .records()
+        .filter(|(_, r)| r.state == MemberState::Removing)
+        .map(|(id, _)| id)
+        .collect();
+    raft.voters
+        .iter()
+        .copied()
+        .filter(|v| *v != leader)
+        .filter_map(|v| {
+            let reach = if raft.in_reach(v) {
+                0
+            } else if raft.heard(v) {
+                2
+            } else {
+                return None;
+            };
+            Some((reach + u8::from(removing.contains(&v)), v))
+        })
+        .min()
+        .map(|(_, v)| v)
 }
 
 #[derive(Debug, thiserror::Error)]

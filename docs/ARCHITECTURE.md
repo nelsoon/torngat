@@ -912,7 +912,7 @@ instance's link cleared (one transaction).
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a
   majority heard from within 5 s. The leader being removed hands leadership over first (to the voter of the
-  lowest id in reach and caught up, as for a promotion, bounded by 10 s); of several voters
+  lowest id in reach and caught up, as for a promotion, one not itself `removing` first, bounded by 10 s); of several voters
   `removing`, the first in id order that passes is taken out; one refused stays `removing` with no time limit; then the voter is taken out of the voters, kept a
   learner, in one entry; then it is removed as any learner and its record marked `removed`; its node then gets the
   leave of its membership. Each step starts from what the store and Raft say, so a crash between two is resumed

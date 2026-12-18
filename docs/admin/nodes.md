@@ -1215,7 +1215,8 @@ is taken out of the store's group, its membership becomes `removed`, and the nod
 member certificates and the two keys, then restarts `torngatd` as a plain node.
 
 Taking the role away from a controller that votes (`voter`) ends its membership the same way, in more steps: if it
-leads the store, it first hands leadership to the voter of the lowest number that is caught up and answers;
+leads the store, it first hands leadership to the voter of the lowest number that is caught up and answers (one
+that is not being removed too, when there is one);
 it then stops voting, is taken
 out of the store's group, and its membership becomes `removed`; the node then writes its role back to a plain
 node's in `/var/lib/torngat/node.json` and restarts `torngatd`, which deletes its copy and the keys. It keeps its

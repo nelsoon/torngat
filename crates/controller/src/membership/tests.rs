@@ -598,6 +598,46 @@ fn leadership_is_handed_to_a_voter_that_caught_up() {
     assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(1))));
 }
 
+/// The leader being removed hands leadership to a voter that is not itself `removing` before one
+/// that is, among those in reach and among those only heard from (#235): one being removed would
+/// hand leadership over again. Only when every voter the rule would take is being removed does one
+/// of them get it (one more hand-over at worst).
+#[test]
+fn the_hand_over_prefers_a_voter_that_is_not_being_removed() {
+    use MemberState::*;
+    let m = |states: [MemberState; 4]| {
+        Members::from_rows((1..=4).zip(states).map(|(id, s)| {
+            (
+                torngat_members::record_key(id).unwrap(),
+                Versioned {
+                    revision: id + 1,
+                    value: torngat_members::encode(&controller("c", s)).unwrap(),
+                },
+            )
+        }))
+    };
+    let r = voters(&[1, 2, 3, 4], &[]);
+    // Member 1 leads and is removed; member 2, the lowest id in reach, is being removed too.
+    let two_removing = m([Removing, Removing, Voter, Voter]);
+    assert_eq!(demotion(&two_removing, &r, 1), Some(Ok(Step::HandOver(3))));
+    // None caught up: of those heard from, the lowest id not being removed.
+    let mut behind = r.clone();
+    for v in [2, 3, 4] {
+        behind.matched.insert(v, 0);
+    }
+    assert_eq!(
+        demotion(&two_removing, &behind, 1),
+        Some(Ok(Step::HandOver(3)))
+    );
+    // Every other voter is being removed: the lowest id in reach, as before.
+    let all_removing = m([Removing; 4]);
+    assert_eq!(demotion(&all_removing, &r, 1), Some(Ok(Step::HandOver(2))));
+    assert_eq!(
+        demotion(&all_removing, &behind, 1),
+        Some(Ok(Step::HandOver(2)))
+    );
+}
+
 /// A leader being removed that passes the rule always has a voter to hand leadership to (the rule
 /// needs a majority of the other voters heard from, and a heard voter is a target), so its removal
 /// never ends the pass without a step while another voter being removed could go: checked over

@@ -26,6 +26,12 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A leader being removed hands leadership to a controller that stays
+
+- A controller being removed while it leads hands leadership to a voter that is not being removed too, when one is
+  caught up or answers; before, it could pick another controller being removed, which then handed leadership over
+  once more.
+
 ## The leading controller's scheduler shows whether it places
 
 - `torngat node get` on the node of the controller that leads shows `status.scheduler`: `placing`, or `paused` with a
