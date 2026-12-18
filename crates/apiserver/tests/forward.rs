@@ -726,6 +726,67 @@ async fn a_key_removed_is_not_passed_by_a_member_cut_off_from_the_leader() {
     three.shutdown().await;
 }
 
+/// A controller taken out of the membership that is still running keeps its API listener but
+/// serves nothing: once its copy is not fresh (the leader no longer answers it: here it is cut
+/// off, as the peer transport's gate cuts off a removed member) it answers every request `503`
+/// with `Retry-After`, the version and a caller without a certificate included, with no address
+/// and no refusal counted; it never serves a handler, as it does not lead. The two controllers
+/// left serve as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_taken_out_of_the_membership_serves_nothing() {
+    let three = Three::form(Listener::Network).await;
+    let leader = three.leader_id().await;
+    let removed = three.others(leader)[0];
+    let kept = three.others(leader).into_iter().find(|id| *id != removed);
+    let store = three.store(leader);
+    store
+        .change_voters_if(
+            [leader].into_iter().chain(kept).collect(),
+            store.membership().id,
+        )
+        .await
+        .unwrap();
+    three.net.isolate(removed);
+    // Its copy is fresh for a while after its last read index of the leader, then it answers 503.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let a = three
+            .call(three.api(removed), admin(), "GET", TOKENS, None)
+            .await;
+        if a.status == 503 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still {}: {}",
+            a.status,
+            a.text()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for (key, method, path) in [
+        (admin(), "GET", TOKENS),
+        (admin(), "POST", TOKENS),
+        (admin(), "GET", "/v1/version"),
+        (other(), "GET", TOKENS),
+        (None, "GET", "/v1/version"),
+    ] {
+        let body = (method == "POST").then(token_request);
+        let a = three
+            .call(three.api(removed), key, method, path, body.as_ref())
+            .await;
+        assert_eq!(a.status, 503, "{method} {path}: {}", a.text());
+        assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
+        assert!(a.header("location").is_none(), "{}", a.text());
+    }
+    assert_eq!(three.tokens().await, 0, "nothing was done there");
+    let a = three
+        .call(three.api(leader), admin(), "GET", TOKENS, None)
+        .await;
+    assert_eq!(a.status, 200, "{}", a.text());
+    three.shutdown().await;
+}
+
 /// Case 9: a large body sent to a controller that does not lead (an upload's part) is answered
 /// `307` before it is read: the head alone gets the answer, and nothing was asked of the store
 /// there. The client sends the body again, to the leader only (case 1 for a request with a body).

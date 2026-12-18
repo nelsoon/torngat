@@ -871,9 +871,10 @@ instance's link cleared (one transaction).
   (`crates/torngatd/src/main.rs`, `run_controller`) starts its agent, then its store and peer listener, kept up for
   the whole run, then its services once a leader is known (tried again every 30 s, the store voting meanwhile; each
   start reads its own record behind the leader's read index, and only definitive evidence that its membership
-  is over stops the attempts; a controller already serving when it is removed serves until told to leave or
-  restarted), reads its settings and the platform key's record behind
-  the leader's read index, signs its own certificates with the CA it holds (removing the controller certificate a leader issued it), and
+  is over stops the attempts; a controller already serving when it is removed keeps its listeners until told to
+  leave or restarted, but its copy cannot catch up with the leader, which refuses it as removed, so within 3 s its API
+  answers every request `503` with `Retry-After`, as a member cut off from the leader does, and it never leads), reads its settings and the
+  platform key's record behind the leader's read index, signs its own certificates with the CA it holds (removing the controller certificate a leader issued it), and
   reports `status.runs_controller`.
   The leader's reconciler (`membership::promotion`) then makes it a voter, one voter per change, once its node
   passes the add's checks and the level gate, reports that it runs the services, is caught up (it matched an

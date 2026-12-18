@@ -1254,7 +1254,10 @@ keys themselves is not possible in this version. A controller removed that never
 controller](#end-a-removals-wait-from-the-controller)): it does not revoke the keys that machine holds.
 
 A controller checks that its membership is current each time it starts its services. One that is already running
-when it is removed keeps serving until it is told to leave or restarts.
+when it is removed keeps its API listeners open until it is told to leave or restarts, but it serves nothing: the
+leader no longer answers it, so within a few seconds (3 at most) it answers every request `503` with `Retry-After`,
+`torngat version` and a request without a key included, and the client tries its next address. It never leads, so it
+makes no change to the cluster; the other controllers serve as before.
 
 `torngat member renew` is refused for a controller. Inside a running cluster, take the role away instead of
 clearing the node by hand. `torngatd member reset` (run on the node, with `torngatd` stopped) clears a controller

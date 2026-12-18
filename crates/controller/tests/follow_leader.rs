@@ -1052,6 +1052,54 @@ async fn a_one_off_call_follows_the_hint_to_the_leader() {
     assert!(err.is_err());
 }
 
+/// A call that reaches the leader and is answered `UNAVAILABLE` by it (its store does not answer)
+/// is returned as it is: no other controller is tried, which would only send the call back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_that_is_unavailable_is_not_left_for_the_others() {
+    use torngat_api::node::{ListedController, ListedKind};
+    let three = Three::form().await;
+    let dir = TempDir::new().unwrap();
+    let leader = three.leader_id_but(&[]).await;
+    let cfg = three.node("n1", leader, dir.path()).await;
+    // The list, with the leader where the node's round starts.
+    let start = torngat_agent::controllers::start_of("n1", 3);
+    let mut ids: Vec<NodeId> = (1..=3).collect();
+    ids.rotate_left(1);
+    ids.retain(|id| *id != leader);
+    ids.insert((3 - start) % 3, leader);
+    let list = ControllerList {
+        version: ControllerList::VERSION,
+        controllers: ids
+            .iter()
+            .map(|id| ListedController {
+                node: n(&format!("m{id}")),
+                id: *id,
+                kind: ListedKind::Controller,
+                address: three.front(*id),
+                streams: false,
+            })
+            .collect(),
+    };
+    torngat_agent::controllers::write_list(dir.path(), &serde_json::to_vec(&list).unwrap())
+        .unwrap();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let answered = torngat_agent::to_leader(&cfg, |mut client| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            torngat_agent::host::target(&mut client).await?;
+            Err::<(), _>(torngat_agent::AgentError::Rpc(tonic::Status::unavailable(
+                "store unavailable, retry",
+            )))
+        }
+    })
+    .await;
+    let Err(torngat_agent::AgentError::Rpc(s)) = answered else {
+        panic!("{answered:?}");
+    };
+    assert_eq!(s.message(), "store unavailable, retry");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// Case 3: the leader stops (its endpoint gone, cut from the others): the node is served by the
 /// next leader, its instance runs on and is not started again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

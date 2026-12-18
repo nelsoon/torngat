@@ -488,8 +488,10 @@ fn round(
 /// function for every call made once (member certificates, the controller keys, the host
 /// target). It tries the candidates of a round in order ([`controllers::Round`], with the list
 /// kept on disk) and follows a hint of a controller that does not lead; it moves on after a
-/// connection that fails or an `UNAVAILABLE` (an earlier release's controller that does not
-/// lead), and returns any other answer as it is. The last error once every candidate was tried.
+/// connection that fails, a call cut on the way, or the refusal of a controller that does not
+/// lead, and returns any other answer as it is, an `UNAVAILABLE` of the controller itself (the
+/// leader's store does not answer) included: another controller would only send the call back.
+/// The last error once every candidate was tried.
 pub async fn to_leader<T, F, Fut>(cfg: &AgentConfig, mut call: F) -> Result<T, AgentError>
 where
     F: FnMut(ControlClient<Channel>) -> Fut,
@@ -512,10 +514,14 @@ where
         match tried {
             Ok(v) => return Ok(v),
             Err(AgentError::Rpc(s)) => {
-                if let Some(a) = controllers::refusal(&s, loopback).and_then(|r| r.address) {
-                    round.follow(a);
-                } else if s.code() != tonic::Code::Unavailable {
-                    return Err(AgentError::Rpc(s));
+                match controllers::refusal(&s, loopback) {
+                    Some(r) => {
+                        if let Some(a) = r.address {
+                            round.follow(a);
+                        }
+                    }
+                    None if cut_on_the_way(&s) => {}
+                    None => return Err(AgentError::Rpc(s)),
                 }
                 last = Some(AgentError::Rpc(s));
             }
@@ -523,6 +529,12 @@ where
         }
     }
     Err(last.unwrap_or_else(|| AgentError::Tls("no controller address to dial".into())))
+}
+
+/// Whether `status` is an `UNAVAILABLE` made here, from a transport error (a connection cut
+/// during the call), not one a controller sent.
+fn cut_on_the_way(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Unavailable && std::error::Error::source(status).is_some()
 }
 
 /// This node's member certificates (`IssueMemberCertificates`): its peer certificate chain (PEM,
