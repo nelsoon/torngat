@@ -2823,9 +2823,11 @@ async fn start_services(
     };
     let control_l =
         torngat_controller::tls::listen(at.control, torngat_controller::CONTROL_BACKLOG)?;
-    let join_l = torngat_controller::tls::listen(at.join, torngat_controller::join::JOIN_BACKLOG)?;
-    // What can still fail, before anything is spawned: a start that fails leaves nothing behind.
-    let joins = torngat_controller::JoinService::new(store.clone(), ca.clone())?;
+    let join_l =
+        torngat_controller::tls::listen(at.join, torngat_controller::join_service::JOIN_BACKLOG)?;
+    // The join endpoint asks the join's operations on the controller's handle, which `with_ca`
+    // gave them: one table of open TPM challenges for this controller.
+    let joins = torngat_controller::JoinService::new(ctl.seam.clone());
     let (stop_servers, stop) = torngat_controller::Stop::new();
     let controller = tokio::spawn(torngat_controller::serve(
         ctl.clone(),
@@ -3631,7 +3633,11 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let join_port = listener.local_addr().unwrap().port();
             tokio::spawn(torngat_controller::serve_join(
-                JoinService::new(store.clone(), ca.clone()).unwrap(),
+                JoinService::new(
+                    torngat_seam::Seam::serving(store.clone(), None).with_operations(Arc::new(
+                        torngat_controller::signing::Signing::new(store.clone(), ca.clone()),
+                    )),
+                ),
                 listener,
                 cert,
                 None,
@@ -4866,6 +4872,29 @@ mod tests {
         // Once: one controller, one hold.
         assert_eq!(code.matches("with_placement_hold(").count(), 1);
         assert_eq!(code.matches("scheduler: ctl.scheduler_status()").count(), 1);
+    }
+
+    /// #144 S2-3a-2: the join endpoint asks the join's operations on the controller's own handle
+    /// (`ctl.seam`, which `with_ca` gave them), so that one table of open TPM challenges serves the
+    /// controller, and `start_services` makes no `Signing` of its own. A scan of the source, so a
+    /// signal (the table itself: `a_challenge_outlives_the_join_service_that_began_it`).
+    #[test]
+    fn start_services_builds_the_join_service_on_the_controller_s_handle() {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let code = code_of(&text);
+        let services = item(code, "\nasync fn start_services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let ca = at(".with_ca(ca.clone())");
+        let joins = at("let joins = torngat_controller::JoinService::new(ctl.seam.clone());");
+        let served = at("torngat_controller::serve_join(\n        joins,");
+        assert!(ca < joins && joins < served);
+        assert_eq!(services.matches("JoinService::new(").count(), 1);
+        assert!(
+            !services.contains("Signing"),
+            "start_services makes a Signing"
+        );
     }
 
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk its

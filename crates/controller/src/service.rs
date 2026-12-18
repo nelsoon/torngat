@@ -445,7 +445,8 @@ pub(crate) fn store_err(e: StoreError) -> Status {
 /// The answer to a node for a named operation of the controller program that refused or failed
 /// (`torngat_seam::OpError`): its refusal as `FAILED_PRECONDITION`, a conflict as `ABORTED` (try
 /// again), the store's errors as [`store_err`]; the refusals of the operations that sign with the
-/// codes and messages the control service gave before them (#144 S2-3a-1).
+/// codes and messages the control service (#144 S2-3a-1) and the join endpoint (S2-3a-2) gave
+/// before them.
 pub(crate) fn op_status(e: OpError) -> Status {
     match e {
         e @ (OpError::Refused(_) | OpError::Holds(_)) => Status::failed_precondition(e.to_string()),
@@ -454,12 +455,15 @@ pub(crate) fn op_status(e: OpError) -> Status {
         OpError::Invalid(m) => Status::invalid_argument(m),
         OpError::Unavailable(m) => Status::unavailable(m),
         OpError::Unimplemented(m) => Status::unimplemented(m),
+        OpError::Exists(m) => Status::already_exists(m),
+        OpError::NotFound(m) => Status::not_found(m),
+        OpError::Exhausted(m) => Status::resource_exhausted(m),
         OpError::Store(e) => store_err(e),
         e @ (OpError::Member(_) | OpError::Internal(_)) => internal(e),
     }
 }
 
-fn check_version(v: &str) -> Result<(), Status> {
+pub(crate) fn check_version(v: &str) -> Result<(), Status> {
     if v == API_VERSION {
         Ok(())
     } else {
@@ -2244,6 +2248,10 @@ mod tests {
             ("sync_service.rs", include_str!("sync_service.rs")),
             ("node_index.rs", include_str!("node_index.rs")),
             ("node_index/sync.rs", include_str!("node_index/sync.rs")),
+            // #144 S2-3a-2: the join endpoint's serving half, and the pass of a join's
+            // connection to the leader, which it uses.
+            ("join_service.rs", include_str!("join_service.rs")),
+            ("join_pass.rs", include_str!("join_pass.rs")),
         ];
         let named: Vec<(&str, Vec<&str>)> = files
             .iter()
@@ -2278,6 +2286,61 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// #144 S2-3a-2: the join endpoint's serving half (`join_service.rs`) holds nothing the join's
+    /// operations check with: no TPM vendor root, no join token's record, no identity, no
+    /// enrollment, and of the attestation only the size of a boot log (which bounds its
+    /// messages). It moves the request to the operation on its handle and the answer back. A
+    /// source check, on the code without its comments and tests.
+    #[test]
+    fn the_join_service_holds_nothing_the_join_checks_with() {
+        let code = without_comments(before_test_module(include_str!("join_service.rs")));
+        for word in [
+            "tpm_roots",
+            "JoinTokenRecord",
+            "NodeIdentity",
+            "identity::",
+            "enroll_",
+            "Store",
+            "boot::at_join",
+            "boot::policy",
+        ] {
+            assert!(!code.contains(word), "the join service names {word}");
+        }
+        let attest: Vec<&str> = code
+            .match_indices("torngat_attest::")
+            .map(|(i, w)| {
+                let rest = &code[i + w.len()..];
+                &rest[..rest
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                    .unwrap_or(rest.len())]
+            })
+            .collect();
+        assert!(
+            attest.iter().all(|a| *a == "boot::MAX_LOG_BYTES"),
+            "the join service names the attestation: {attest:?}"
+        );
+    }
+
+    /// #144 S2-3a-2: the join's operations (`join.rs`, the controller program's side) hold no
+    /// transport: no request of the endpoint, no peer address read from a connection, no server,
+    /// no limit of the endpoint, no version check. The serving half makes those before it asks.
+    /// A source check, on the code without its comments and tests.
+    #[test]
+    fn the_join_s_operations_hold_no_transport() {
+        let code = without_comments(before_test_module(include_str!("join.rs")));
+        for word in [
+            "tonic::Request",
+            "Request<",
+            "remote_addr",
+            "join_server",
+            "SourceLimit",
+            "api_version",
+            "serve_join",
+        ] {
+            assert!(!code.contains(word), "the join's operations name {word}");
+        }
     }
 
     /// Every control RPC authenticates its caller first, with

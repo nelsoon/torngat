@@ -1,14 +1,18 @@
 //! The controller program's operations that use the cluster CA (#144 S2-3a-1, owner's decisions
-//! Q363 a, Q365 c, Q366 a): `Node.RenewCertificate` and `Member.FirstCertificates`, the
-//! implementation of `torngat_seam::Operations` that [`crate::Controller::with_ca`] gives its
-//! handle. The control service asks them on that handle and never names the CA. Each checks its
-//! evidence on its own reads, with its own clock, and answers a chain and an expiry, never a key.
+//! Q363 a, Q365 c, Q366 a): `Node.RenewCertificate` and `Member.FirstCertificates`, and the
+//! join's five (S2-3a-2, owner's decisions Q371 a, Q372 a: [`crate::join`]), the implementation
+//! of `torngat_seam::Operations` that [`crate::Controller::with_ca`] gives its handle. The
+//! control service and the join endpoint ask them on that handle and never name the CA. Each
+//! checks its evidence on its own reads, with its own clock, and answers a chain and an expiry
+//! (or a TPM join's challenge), never a key.
 //!
 //! What the serving program gives and the controller program cannot check (it does not see the
 //! TLS session): the caller's name, the id of the enrollment that authenticated it and, for the
-//! first certificates, the certificate it authenticated with. A taken-over serving program can
-//! have a certificate signed for a node's recorded key from a CSR it has seen (useless without
-//! that key), and its own peer key pinned for a member not pinned yet (S2-N7).
+//! first certificates, the certificate it authenticated with; for a join, the caller's address
+//! (for the log only). A taken-over serving program can have a certificate signed for a node's
+//! recorded key from a CSR it has seen (useless without that key), its own peer key pinned for a
+//! member not pinned yet, and a join token or a renewal token it sees used for a key of its own
+//! (S2-N7).
 
 use std::sync::Arc;
 
@@ -16,16 +20,22 @@ use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::node::{Node, NodePhase};
 use torngat_pki::{Ca, Issued, PkiError};
-use torngat_seam::{Certificate, FirstCertificates, OpError, OpFuture, Operations};
+use torngat_seam::{
+    Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, OpFuture, Operations, Secret,
+    TpmAnswer, TpmJoin,
+};
 use torngat_store::Store;
 use uuid::Uuid;
 
 use crate::identity::{self, ResignError};
+use crate::join::Joins;
 
-/// The operations that sign, with the store and the CA.
+/// The operations that sign, with the store and the CA; the join's with their table of open TPM
+/// challenges.
 pub struct Signing {
     store: Store,
     ca: Arc<Ca>,
+    joins: Joins,
 }
 
 impl std::fmt::Debug for Signing {
@@ -36,7 +46,8 @@ impl std::fmt::Debug for Signing {
 
 impl Signing {
     pub fn new(store: Store, ca: Arc<Ca>) -> Self {
-        Self { store, ca }
+        let joins = Joins::new(store.clone(), ca.clone());
+        Self { store, ca, joins }
     }
 }
 
@@ -78,6 +89,56 @@ impl Operations for Signing {
                 peer: certificate(issued.peer),
                 controller: issued.controller.map(certificate),
             })
+        })
+    }
+
+    fn join_file_key(&self, join: FileKeyJoin) -> OpFuture<'_, Certificate> {
+        Box::pin(async move {
+            let issued = self.joins.file_key(join).await.map_err(join_refusal)?;
+            Ok(certificate(issued))
+        })
+    }
+
+    fn join_begin(&self, join: TpmJoin) -> OpFuture<'_, Challenge> {
+        Box::pin(async move { self.joins.begin(join).await.map_err(join_refusal) })
+    }
+
+    fn join_finish(&self, answer: TpmAnswer) -> OpFuture<'_, Certificate> {
+        Box::pin(async move {
+            let issued = self.joins.finish(answer).await.map_err(join_refusal)?;
+            Ok(certificate(issued))
+        })
+    }
+
+    fn join_resume(
+        &self,
+        node: Name,
+        csr_der: Vec<u8>,
+        peer: Option<std::net::SocketAddr>,
+    ) -> OpFuture<'_, Certificate> {
+        Box::pin(async move {
+            let issued = self
+                .joins
+                .resume(&node, &csr_der, peer)
+                .await
+                .map_err(join_refusal)?;
+            Ok(certificate(issued))
+        })
+    }
+
+    fn join_renew_with_token(
+        &self,
+        token: Secret,
+        csr_der: Vec<u8>,
+        peer: Option<std::net::SocketAddr>,
+    ) -> OpFuture<'_, Certificate> {
+        Box::pin(async move {
+            let issued = self
+                .joins
+                .renew_with_token(&token, &csr_der, peer)
+                .await
+                .map_err(join_refusal)?;
+            Ok(certificate(issued))
         })
     }
 }
@@ -146,19 +207,36 @@ fn resign_err(e: ResignError) -> OpError {
     }
 }
 
-/// `member_certs::issue`'s refusal, by its code and with its message: the control service's answer
-/// from it is the one it gave before. An internal error was logged with its detail where it
-/// happened; its message is `internal error`. No other code comes
-/// (`tests::issue_answers_only_the_codes_refusal_maps` pins the four from `issue`'s source); one
-/// would be answered as internal.
+/// `member_certs::issue`'s refusal ([`refusal_of`]).
 fn refusal(s: tonic::Status) -> OpError {
+    refusal_of("member certificates", s)
+}
+
+/// A join's operation's refusal ([`crate::join`], [`refusal_of`]).
+fn join_refusal(s: tonic::Status) -> OpError {
+    refusal_of("join", s)
+}
+
+/// The refusal of `op` (`member_certs::issue`, or a join's operation), by its code and with its
+/// message: the answer the serving program makes of it ([`crate::service::op_status`]) is the one
+/// the control service and the join endpoint gave before. An internal error was logged with its
+/// detail where it happened; its message is `internal error`. No other code comes
+/// (`tests::issue_answers_only_the_codes_refusal_maps` and
+/// `tests::the_join_answers_only_the_codes_its_refusal_maps` pin them from the sources); one
+/// would be answered as internal, its text naming `op`.
+fn refusal_of(op: &str, s: tonic::Status) -> OpError {
     let m = s.message().to_owned();
     match s.code() {
+        tonic::Code::FailedPrecondition => OpError::Refused(m),
         tonic::Code::PermissionDenied => OpError::Denied(m),
         tonic::Code::InvalidArgument => OpError::Invalid(m),
+        tonic::Code::Aborted => OpError::Conflict(m),
         tonic::Code::Unavailable => OpError::Unavailable(m),
+        tonic::Code::AlreadyExists => OpError::Exists(m),
+        tonic::Code::NotFound => OpError::NotFound(m),
+        tonic::Code::ResourceExhausted => OpError::Exhausted(m),
         tonic::Code::Internal => OpError::Internal(m),
-        code => OpError::Internal(format!("member certificates: unexpected {code:?}: {m}")),
+        code => OpError::Internal(format!("{op}: unexpected {code:?}: {m}")),
     }
 }
 
@@ -187,9 +265,16 @@ mod tests {
         &b[..b.find("\n}\n").expect("its end")]
     }
 
-    /// The codes of the `Status::<code>(..)` a source makes, as `tonic::Code`s.
+    /// The codes of the `Status::<code>(..)` a source makes, as `tonic::Code`s (`Status` as a
+    /// word: not `NodeStatus::default()`).
     fn made(src: &str) -> BTreeSet<String> {
         src.match_indices("Status::")
+            .filter(|(i, _)| {
+                !src[..*i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
             .filter_map(|(i, _)| {
                 let rest = &src[i + "Status::".len()..];
                 let name = &rest[..rest.find('(')?];
@@ -242,5 +327,59 @@ mod tests {
             made("Status::permission_denied(x); Status::internal(\"y\"); -> Status { }"),
             BTreeSet::from(["PermissionDenied".to_owned(), "Internal".to_owned()])
         );
+    }
+
+    /// The codes the join's operations answer with, each of which [`join_refusal`] maps.
+    const JOIN_CODES: [tonic::Code; 9] = [
+        tonic::Code::FailedPrecondition,
+        tonic::Code::PermissionDenied,
+        tonic::Code::InvalidArgument,
+        tonic::Code::Aborted,
+        tonic::Code::Unavailable,
+        tonic::Code::Internal,
+        tonic::Code::AlreadyExists,
+        tonic::Code::NotFound,
+        tonic::Code::ResourceExhausted,
+    ];
+
+    /// #144 S2-3a-2: every code the join's operations can answer is one [`join_refusal`] maps,
+    /// and each comes back to the node through the serving program's `op_status` with its code
+    /// and its message (`INTERNAL` with its code and `internal error`): a node that joins gets
+    /// the answers it got before the split, and a code added to the join fails here, not
+    /// silently as internal. A source check of the non-test code of `join.rs`, of what the join
+    /// calls in `boot.rs` (`at_join`, and `policy`'s refusal through `PolicyError`'s conversion)
+    /// and of the control service's `internal` and `store_err`. A `Status` made in another
+    /// helper would pass it.
+    #[test]
+    fn the_join_answers_only_the_codes_its_refusal_maps() {
+        let join = include_str!("join.rs");
+        let join = &join[..join.find("#[cfg(test)]\nmod tests").expect("its tests")];
+        let boot = include_str!("boot.rs");
+        let service = include_str!("service.rs");
+        let mut codes = made(join);
+        codes.extend(made(body(boot, "at_join")));
+        let conversion = &boot[boot.find("impl From<PolicyError> for Status").expect("it")..];
+        let conversion = &conversion[..conversion.find("\n}\n").expect("its end")];
+        assert!(conversion.contains("store_err") && conversion.contains("internal"));
+        codes.extend(made(conversion));
+        for f in ["internal", "store_err"] {
+            codes.extend(made(body(service, f)));
+        }
+        let mapped: BTreeSet<String> = JOIN_CODES.iter().map(|c| format!("{c:?}")).collect();
+        assert_eq!(codes, mapped);
+        assert_eq!(
+            made("NodeStatus::default(); tonic::Status::not_found(m)"),
+            BTreeSet::from(["NotFound".to_owned()])
+        );
+        for code in JOIN_CODES {
+            let back = crate::service::op_status(join_refusal(tonic::Status::new(code, "m")));
+            assert_eq!(back.code(), code);
+            let message = if code == tonic::Code::Internal {
+                "internal error"
+            } else {
+                "m"
+            };
+            assert_eq!(back.message(), message, "{code:?}");
+        }
     }
 }

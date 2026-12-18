@@ -1071,3 +1071,287 @@ async fn a_node_enrolled_before_this_release_without_a_record_is_refused_and_can
     assert!(e.store.get(&identity).await.unwrap().is_none());
     e.store.shutdown().await.unwrap();
 }
+
+/// #144 S2-3a-2: the join endpoint answers a request that is wrong in two ways with the refusal
+/// it gave before the join's split into a serving half and the controller program's operations:
+/// the order of its checks, over the endpoint, as a node sees it. Version before name, name
+/// before CSR, CSR before the TPM requirement, the TPM requirement before the token; for
+/// `BeginTpmJoin` the token before the root disk's value; for `RenewWithToken` the version
+/// before the attempt limit, the limit before the token, the token's parse before the CSR, the
+/// CSR before the token's record; `FinishTpmJoin` checks no version. Passed on the base before
+/// the split (it pins, it does not drive).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_wrong_in_two_ways_gets_the_first_refusal_of_today() {
+    use torngat_proto::v1::{RenewWithTokenRequest, ResumeJoinRequest, TpmJoinAnswer};
+    let e = env(Vec::new(), false).await;
+    let text = e.token(None, DAY, None).await;
+    let (t, _) = JoinToken::parse(&text).unwrap();
+    let good_csr = NodeKey::File(fresh_key().into_bytes()).csr().unwrap();
+    let client = |source: u8| {
+        common::join_client(
+            &e.join,
+            e.ca.cert_pem().as_bytes(),
+            std::net::Ipv4Addr::new(127, 0, 0, source),
+        )
+    };
+    fn refused<T>(r: Result<tonic::Response<T>, tonic::Status>) -> (tonic::Code, String) {
+        let s = r.map(drop).unwrap_err();
+        (s.code(), s.message().to_owned())
+    }
+    let join = |version: &str, node: &str, csr: Vec<u8>, secret: Vec<u8>| JoinRequest {
+        api_version: version.into(),
+        token_id: t.id().into(),
+        token_secret: secret,
+        node_name: node.into(),
+        csr_der: csr,
+    };
+    let mut c = client(1).await;
+    let good = t.secret().to_vec();
+
+    // Join: the version first, then the name, then the CSR.
+    let (code, m) = refused(
+        c.join(join("v0", "Not A Name", b"junk".to_vec(), good.clone()))
+            .await,
+    );
+    assert_eq!(code, tonic::Code::FailedPrecondition, "{m}");
+    assert!(m.starts_with("unsupported api_version"), "{m}");
+    let (code, m) = refused(
+        c.join(join(
+            API_VERSION,
+            "Not A Name",
+            b"junk".to_vec(),
+            good.clone(),
+        ))
+        .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, "invalid node name")
+    );
+    let (code, csr_refusal) = refused(
+        c.join(join(API_VERSION, "n2", b"junk".to_vec(), b"wrong".to_vec()))
+            .await,
+    );
+    assert_eq!(code, tonic::Code::InvalidArgument, "{csr_refusal}");
+    assert_ne!(csr_refusal, "invalid node name");
+    // The CSR before the TPM requirement, the TPM requirement before the token.
+    set_policy(&e.store, true).await;
+    let (code, m) = refused(
+        c.join(join(API_VERSION, "n2", b"junk".to_vec(), b"wrong".to_vec()))
+            .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, csr_refusal.as_str())
+    );
+    let (code, m) = refused(
+        c.join(join(API_VERSION, "n2", good_csr.clone(), b"wrong".to_vec()))
+            .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (
+            tonic::Code::FailedPrecondition,
+            "this cluster requires TPM-held node keys"
+        )
+    );
+    set_policy(&e.store, false).await;
+    // With the TPM requirement gone, the token: wrong, it is the one answer of every token.
+    let (code, m) = refused(
+        c.join(join(API_VERSION, "n2", good_csr.clone(), b"wrong".to_vec()))
+            .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::PermissionDenied, "invalid join token")
+    );
+
+    // ResumeJoin: the version, the name, the CSR, then the enrollment.
+    let resume = |version: &str, node: &str, csr: Vec<u8>| ResumeJoinRequest {
+        api_version: version.into(),
+        node_name: node.into(),
+        csr_der: csr,
+    };
+    let (code, _) = refused(
+        c.resume_join(resume("v0", "Not A Name", b"junk".to_vec()))
+            .await,
+    );
+    assert_eq!(code, tonic::Code::FailedPrecondition);
+    let (code, m) = refused(
+        c.resume_join(resume(API_VERSION, "Not A Name", b"junk".to_vec()))
+            .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, "invalid node name")
+    );
+    let (code, m) = refused(
+        c.resume_join(resume(API_VERSION, "n9", b"junk".to_vec()))
+            .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, csr_refusal.as_str())
+    );
+    let (code, m) = refused(
+        c.resume_join(resume(API_VERSION, "n9", good_csr.clone()))
+            .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::NotFound, "no recent enrollment for this key")
+    );
+
+    // BeginTpmJoin: the version, the name, the CSR, the token, then the root disk's value.
+    let begin = |version: &str, node: &str, csr: Vec<u8>, secret: Vec<u8>| TpmJoinRequest {
+        api_version: version.into(),
+        token_id: t.id().into(),
+        token_secret: secret,
+        node_name: node.into(),
+        csr_der: csr,
+        ek_cert_der: b"not a certificate".to_vec(),
+        ak_public: vec![],
+        node_key_public: vec![],
+        root_disk: 99,
+    };
+    let (code, _) = refused(
+        c.begin_tpm_join(begin("v0", "Not A Name", b"junk".to_vec(), good.clone()))
+            .await,
+    );
+    assert_eq!(code, tonic::Code::FailedPrecondition);
+    let (code, m) = refused(
+        c.begin_tpm_join(begin(
+            API_VERSION,
+            "Not A Name",
+            b"junk".to_vec(),
+            good.clone(),
+        ))
+        .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, "invalid node name")
+    );
+    let (code, m) = refused(
+        c.begin_tpm_join(begin(
+            API_VERSION,
+            "n2",
+            b"junk".to_vec(),
+            b"wrong".to_vec(),
+        ))
+        .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, csr_refusal.as_str())
+    );
+    let (code, m) = refused(
+        c.begin_tpm_join(begin(
+            API_VERSION,
+            "n2",
+            good_csr.clone(),
+            b"wrong".to_vec(),
+        ))
+        .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::PermissionDenied, "invalid join token")
+    );
+    let (code, m) = refused(
+        c.begin_tpm_join(begin(API_VERSION, "n2", good_csr.clone(), good.clone()))
+            .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, "unknown root_disk value")
+    );
+    assert!(e.token_exists(&text).await, "no refusal spent the token");
+
+    // FinishTpmJoin: no version to check; a challenge this controller did not give.
+    let (code, m) = refused(
+        c.finish_tpm_join(TpmJoinAnswer {
+            challenge_id: "none".into(),
+            activated_secret: b"secret".to_vec(),
+            certify_attest: vec![],
+            certify_signature: vec![],
+            boot: None,
+        })
+        .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (
+            tonic::Code::PermissionDenied,
+            "unknown or expired challenge"
+        )
+    );
+
+    // RenewWithToken: the version before the attempt limit (a refused version spends no
+    // attempt); then a token that does not parse is refused before its CSR, a well-formed one
+    // is not; then a second attempt from the same address within the minute is refused,
+    // whatever it carries.
+    let renew = |version: &str, token: &str, csr: Vec<u8>| RenewWithTokenRequest {
+        api_version: version.into(),
+        token: token.into(),
+        csr_der: csr,
+    };
+    let wellformed = torngat_pki::RenewalToken::generate(n("n9"))
+        .unwrap()
+        .encode()
+        .to_string();
+    let mut r21 = client(21).await;
+    let (code, _) = refused(
+        r21.renew_with_token(renew("v0", "junk", b"junk".to_vec()))
+            .await,
+    );
+    assert_eq!(code, tonic::Code::FailedPrecondition);
+    let (code, m) = refused(
+        r21.renew_with_token(renew(API_VERSION, "junk", b"junk".to_vec()))
+            .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::PermissionDenied, "invalid renewal token")
+    );
+    let mut r22 = client(22).await;
+    let (code, m) = refused(
+        r22.renew_with_token(renew(API_VERSION, &wellformed, b"junk".to_vec()))
+            .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::InvalidArgument, csr_refusal.as_str())
+    );
+    let (code, m) = refused(
+        r22.renew_with_token(renew(API_VERSION, &wellformed, good_csr.clone()))
+            .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (
+            tonic::Code::ResourceExhausted,
+            "too many renewal attempts from this address, retry in a minute"
+        )
+    );
+    let (code, _) = refused(
+        r21.renew_with_token(renew(API_VERSION, "junk", b"junk".to_vec()))
+            .await,
+    );
+    assert_eq!(code, tonic::Code::ResourceExhausted);
+    let (code, _) = refused(
+        r21.renew_with_token(renew("v0", "junk", b"junk".to_vec()))
+            .await,
+    );
+    assert_eq!(code, tonic::Code::FailedPrecondition, "the version first");
+    let mut r23 = client(23).await;
+    let (code, m) = refused(
+        r23.renew_with_token(renew(API_VERSION, &wellformed, good_csr))
+            .await,
+    );
+    assert_eq!(
+        (code, m.as_str()),
+        (tonic::Code::PermissionDenied, "invalid renewal token")
+    );
+    e.store.shutdown().await.unwrap();
+}

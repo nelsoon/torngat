@@ -100,13 +100,18 @@ impl From<StoreError> for ApiError {
 /// A named operation of the controller program (`torngat_seam::operations`) that refused or failed:
 /// its refusal is the caller's to fix (`FAILED_PRECONDITION`), a conflict is tried again
 /// (`ABORTED`), the store's errors as above. The API calls none of the operations that sign
-/// (#144 S2-3a-1), whose refusals the other variants are: mapped all the same, by their kind.
+/// (#144 S2-3a-1) or join (S2-3a-2), whose refusals the other variants are: mapped all the same,
+/// by their kind (a name taken and a thing not found as the caller's to fix, keeping their text,
+/// which `ALREADY_EXISTS` and `NOT_FOUND` would extend; too many in progress as "retry").
 impl From<OpError> for ApiError {
     fn from(e: OpError) -> Self {
         match e {
-            e @ (OpError::Refused(_) | OpError::Holds(_) | OpError::Denied(_)) => {
-                ApiError::FailedPrecondition(e.to_string())
-            }
+            e @ (OpError::Refused(_)
+            | OpError::Holds(_)
+            | OpError::Denied(_)
+            | OpError::Exists(_)
+            | OpError::NotFound(_)) => ApiError::FailedPrecondition(e.to_string()),
+            OpError::Exhausted(_) => ApiError::Unavailable,
             OpError::Conflict(m) => ApiError::Aborted(m),
             OpError::Invalid(m) => ApiError::InvalidArgument(m),
             OpError::Unavailable(_) => ApiError::Unavailable,
