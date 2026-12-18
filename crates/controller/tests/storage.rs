@@ -238,6 +238,94 @@ async fn a_volume_key_is_given_only_by_the_confirmed_leader() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A key request's refusal as the node gets it: its code and its message.
+async fn refusal(c: &mut Client, v: &Volume) -> (Code, String) {
+    let s = c
+        .get_volume_key(VolumeKeyRequest {
+            org: "acme".into(),
+            project: "web".into(),
+            name: v.metadata.name.to_string(),
+            uid: v.metadata.uid.to_string(),
+        })
+        .await
+        .expect_err("refused");
+    (s.code(), s.message().to_owned())
+}
+
+/// #144 S2-3b: each refusal of a key request keeps its code and its message, in the order the
+/// control service checked them before the release became `Volume.Key` (rows 5 to 10 and 14 of
+/// the re-check's table): another node's volume, a node not in service, a volume not in use, a
+/// volume no instance uses, a key gone for a formatted volume, a destroyed key, a leader just
+/// deposed. Passed before the operation too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_key_refusal_keeps_its_code_and_its_message() {
+    let e = env_with(Vec::new(), false, false).await;
+    let mut n1 = node(&e, "n1", "active").await;
+    let mut n2 = node(&e, "n2", "active").await;
+    let p = pool(&e, "n1-data", "n1").await;
+    let mut v = volume(&e, &scope(), "a", &p).await;
+    let user = v.status.attached_to;
+    let not_ok = |c: Code, m: &str| (c, m.to_owned());
+
+    // Row 5: another node's volume.
+    assert_eq!(
+        refusal(&mut n2, &v).await,
+        not_ok(Code::PermissionDenied, "volume is not on this node")
+    );
+    // Row 6: a node not in service.
+    set_phase(&e, "n1", "decommissioned").await;
+    assert_eq!(
+        refusal(&mut n1, &v).await,
+        not_ok(Code::FailedPrecondition, "node is not active")
+    );
+    set_phase(&e, "n1", "active").await;
+    // Row 7: a volume not in use.
+    v.status.phase = VolumePhase::Pending;
+    save(&e, &scope(), &v).await;
+    assert_eq!(
+        refusal(&mut n1, &v).await,
+        not_ok(Code::FailedPrecondition, "volume is not in use")
+    );
+    v.status.phase = VolumePhase::Placed;
+    // Row 8: no instance uses it.
+    v.status.attached_to = None;
+    save(&e, &scope(), &v).await;
+    assert_eq!(
+        refusal(&mut n1, &v).await,
+        not_ok(Code::FailedPrecondition, "no instance uses the volume")
+    );
+    v.status.attached_to = user;
+    // Row 9: formatted, without a key record.
+    v.status.formatted = true;
+    save(&e, &scope(), &v).await;
+    assert_eq!(
+        refusal(&mut n1, &v).await,
+        not_ok(
+            Code::Internal,
+            "the volume's key is gone: it is not made again"
+        )
+    );
+    v.status.formatted = false;
+    save(&e, &scope(), &v).await;
+    // Row 14: a leader just deposed (its key made, then refused).
+    key(&mut n1, &v).await.unwrap();
+    e.store.refuse_confirmations(true);
+    assert_eq!(
+        refusal(&mut n1, &v).await,
+        not_ok(Code::Unavailable, "retry")
+    );
+    e.store.refuse_confirmations(false);
+    // Row 10: a destroyed key (a tombstone of its uid).
+    let mut tomb = record(&e, &v).await;
+    tomb.wrapped = None;
+    put(&e.store, keys::volume_key(v.metadata.uid).unwrap(), &tomb).await;
+    assert_eq!(
+        refusal(&mut n1, &v).await,
+        not_ok(Code::FailedPrecondition, "the volume's key is destroyed")
+    );
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn states() {
     // States are set by hand: no background passes.
