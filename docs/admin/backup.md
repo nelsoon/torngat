@@ -42,7 +42,7 @@ address, `--cacert` checks it against the cluster's CA, and `--cert` proves your
 With several controllers, send the request to the controller that leads. A controller that does not lead answers with
 a redirect to the leader's IP address, and the API's certificate names only `api.torngat`, so a client such as `curl`
 that follows the redirect refuses the connection with a TLS name error. `torngat member list` shows which controller
-leads (`leader` in the `RAFT` column); give that controller's address to `--resolve`, and ask again after a change of
+leads (`leader` in the `RAFT` column); give that controller's IP address (not its peer port) to `--resolve`, and ask again after a change of
 leader. The `torngat` command line does not have this limit: it checks the name itself, so any controller works.
 
 A backup opens only whole and unchanged. Test restoring from time to time, on a machine with no network.
