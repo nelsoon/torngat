@@ -682,6 +682,12 @@ instance's link cleared (one transaction).
 - Ceph (block, object, file) for clusters of three or more nodes.
 - ZFS and an S3-compatible object store for single nodes and edge sites.
 - Local NVMe volumes for fast, non-replicated disks.
+- Image uploads (`crates/uploads`) are kept on the disk of the controller that led when each part came, until
+  shared storage (R4). Each controller that runs the controller's services removes its own, leader or not, every
+  minute and at its start (`crates/controller/src/uploads.rs`, #443): it lists its uploads, then reads every image
+  linearizably (on the leader through the store, elsewhere behind a read index of the leader), and removes the listed
+  uploads of images gone, being deleted, ready, failed or from a URL; a failed read removes nothing. The scheduler's
+  image pass touches no upload.
 
 ## Identity and security
 
@@ -1153,7 +1159,7 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
 | User | `torngat-controller` (unchanged) | `torngat-serving` | `torngat-scheduling` |
 | State directory | `/var/lib/torngat-controller` (unchanged): the store, the CA key, the platform key, the member key, the recovery state | `/var/lib/torngat-controller-serve`: its two server keys, uploads | none |
 | Network | the peer port only | the API's two listeners, the control endpoint, the join endpoint | none |
-| Holds | Raft, the state machine, both keys, the member roster | the node index, the links to nodes, the administrator-key cache, the per-address limits | the leader's passes (scheduler, deletes, disks, storage, interfaces, images, operations, the removal of compute, reachability) and the liveness table |
+| Holds | Raft, the state machine, both keys, the member roster | the node index, the links to nodes, the administrator-key cache, the per-address limits, the clean-up of its uploads | the leader's passes (scheduler, deletes, disks, storage, interfaces, images, operations, the removal of compute, reachability) and the liveness table |
 | Never | a listener a client or a node can reach | a store file, a Raft vote, the CA key, the platform key | any key, any store file, any listener, any network socket |
 | Started by | the agent | the controller program's unit | the controller program's unit |
 

@@ -36,9 +36,6 @@ use crate::{Controller, keys};
 /// An import that does not move on for this long fails: its node is gone, or it has no room.
 pub const PROGRESS_DEADLINE: Duration = Duration::from_secs(15 * 60);
 
-/// An upload that is not finished in this time is removed.
-pub const UPLOAD_STALE: Duration = Duration::from_secs(24 * 3600);
-
 /// Whether `node` may read `image`'s upload now: it imports it (by the node's id, #181).
 pub(crate) fn may_read_upload(image: &Image, node: &crate::identity::Caller, uid: Uuid) -> bool {
     image.metadata.uid == uid
@@ -151,32 +148,6 @@ pub async fn images_once(ctl: &Controller) -> Result<usize, ScheduleError> {
             Err(e) => {
                 tracing::warn!(image = %image.metadata.name, error = %e, "image pass failed");
             }
-        }
-    }
-
-    // Uploads that are no longer needed: the image is imported, failed or gone; or never finished.
-    if let Some(u) = &ctl.uploads {
-        let wanted: BTreeSet<Uuid> = images
-            .iter()
-            .filter(|(i, _)| {
-                i.metadata.delete_time.is_none()
-                    && matches!(i.status.phase, ImagePhase::Pending | ImagePhase::Importing)
-            })
-            .map(|(i, _)| i.metadata.uid)
-            .collect();
-        // Those whose image is done or being deleted at once; others (an image gone) after a while.
-        for (i, _) in &images {
-            if i.spec.source.url.is_none()
-                && !wanted.contains(&i.metadata.uid)
-                && let Err(e) = u.remove(i.metadata.uid).await
-            {
-                tracing::warn!(image = %i.metadata.uid, error = %e, "cannot remove an upload");
-            }
-        }
-        match u.sweep(|uid| wanted.contains(&uid), UPLOAD_STALE).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!(count = n, "uploads removed"),
-            Err(e) => tracing::warn!(error = %e, "cannot sweep uploads"),
         }
     }
 

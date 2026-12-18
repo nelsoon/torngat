@@ -2578,6 +2578,9 @@ struct Services {
     renewer: Task<()>,
     scheduler: Task<()>,
     members: Task<()>,
+    /// The clean-up of this controller's uploads: [`Services::stop`] does not end it (as the
+    /// scheduler); it stops with the process.
+    uploads: Task<()>,
     /// Stops the control and join endpoints.
     stop_servers: tokio::sync::watch::Sender<bool>,
     /// The peer listener gives the keys a leader needs with this controller while it is held.
@@ -2598,6 +2601,7 @@ impl Services {
             r = &mut self.renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
             r = &mut self.members =>
                 Err(format!("membership reconciler stopped: {r:?}").into()),
+            r = &mut self.uploads => Err(format!("upload clean-up stopped: {r:?}").into()),
             s = ending.any() => return s,
         };
         Stop::new(result, ending.stops)
@@ -2719,6 +2723,19 @@ async fn start_services(
     let uploads_dir = data.join("uploads");
     private_dir(&uploads_dir)?;
     let uploads = torngat_uploads::Uploads::new(uploads_dir);
+    // The temporary files a request left when this program ended in the middle of it (#443, Q378
+    // a): no request is under way before the API's listeners below serve.
+    match uploads.remove_temporary().await {
+        Ok(swept) => {
+            if swept.removed > 0 {
+                tracing::info!(count = swept.removed, "temporary upload files removed");
+            }
+            for (image, e) in &swept.failed {
+                tracing::warn!(%image, error = %e, "cannot remove a temporary upload file");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "cannot remove temporary upload files"),
+    }
     // Who leads, named from the member records this replica applied (the peer transport's).
     let roster = wired.roster.clone();
     // The other controllers send the administrator to this one's record's address, port 8443.
@@ -2781,7 +2798,7 @@ async fn start_services(
         leader: leader.clone(),
         current: ctl.current.clone(),
         scheduler: ctl.scheduler_status(),
-        uploads: Some(uploads),
+        uploads: Some(uploads.clone()),
         seam: torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone())),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
         ca_hash: ca.hash(),
@@ -2862,6 +2879,13 @@ async fn start_services(
         Duration::from_secs(1),
     ));
     let scheduler = tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(500)));
+    // Its own uploads cleaned up, whether it leads or not (#443): its `Current` reads behind the
+    // leader from the source `follow_leader` gave it above.
+    let uploads = tokio::spawn(torngat_controller::uploads::run(
+        ctl.clone(),
+        uploads,
+        torngat_controller::uploads::UPLOADS_EVERY,
+    ));
     let (api, api_tls) = (at.api, at.api_tls);
     let api_task = tokio::spawn(async move {
         tokio::select! {
@@ -2884,6 +2908,7 @@ async fn start_services(
         renewer,
         scheduler,
         members,
+        uploads,
         stop_servers,
         keys,
     })
@@ -5002,6 +5027,34 @@ mod tests {
             !services.contains("Signing"),
             "start_services makes a Signing"
         );
+    }
+
+    /// #443 (S1, owner's decisions Q375 a, Q378 a): `start_services` removes the uploads'
+    /// temporary files before the API's listeners are made, and runs the clean-up of its uploads
+    /// once `follow_leader` gave its `Current` a source, at the period stated to operators, as a
+    /// service whose end ends the services. A scan of the source, so a signal: the clean-up itself
+    /// is tested in the controller.
+    #[test]
+    fn start_services_cleans_up_the_uploads() {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let code = code_of(&text);
+        let services = item(code, "\nasync fn start_services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let made = at("let uploads = torngat_uploads::Uploads::new(uploads_dir);");
+        let temporary = at("uploads.remove_temporary().await");
+        let listeners = at("api_listener(");
+        let follows = at("tokio::spawn(follow_leader(wired, ctl.current.clone()));");
+        let runs = at("tokio::spawn(torngat_controller::uploads::run(");
+        assert!(made < temporary && temporary < listeners && follows < runs);
+        assert!(services.contains("torngat_controller::uploads::UPLOADS_EVERY,"));
+        let serve = item(
+            code,
+            "\n    async fn serve(&mut self, ending: &mut Ending<'_>)",
+        );
+        assert!(serve.contains("r = &mut self.uploads =>"));
+        assert_eq!(code.matches("torngat_controller::uploads::run(").count(), 1);
     }
 
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk its

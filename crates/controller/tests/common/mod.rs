@@ -139,6 +139,12 @@ async fn env_full(
     ));
     if passes {
         tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(100)));
+        // The clean-up of its uploads, as `torngatd` runs it beside the services (#443).
+        tokio::spawn(torngat_controller::uploads::run(
+            ctl.clone(),
+            uploads.clone(),
+            Duration::from_millis(100),
+        ));
     }
     Env {
         store,
