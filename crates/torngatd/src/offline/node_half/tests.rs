@@ -675,9 +675,31 @@ fn the_tpm_is_closed_before_the_half_starts() {
     // The endorsement key's pin is taken from the certificate's read before the key is made
     // (#235), so no other TPM client is open while the key is; the key is dropped before it
     // returns.
+    // #367: one TPM client at a time. The certificate is read once, through the call that opens
+    // the TPM for it, before the key's own client is opened; never through `node_key::ek_pin`,
+    // which opens the TPM again.
+    assert_eq!(
+        make.matches("ek_certificate(").count(),
+        1,
+        "make_key reads the endorsement certificate once (#367: one TPM client at a time)"
+    );
+    assert!(
+        at(make, "ek_certificate(") < at(make, "create_or_resume("),
+        "the certificate's TPM session comes before the key's (#367: one TPM client at a time)"
+    );
+    assert!(
+        !make.contains("node_key::ek_pin("),
+        "node_key::ek_pin opens the TPM again (#367: one TPM client at a time)"
+    );
     let dropped = at(make, "drop(key);");
-    assert!(at(make, "ek_pin(") < at(make, "create_or_resume("));
-    assert!(at(make, "create_or_resume(") < dropped && dropped < at(make, "Ok("));
+    assert!(
+        at(make, "ek_pin(") < at(make, "create_or_resume("),
+        "the pin taken before the key is made (#235), no TPM client open for it after"
+    );
+    assert!(
+        at(make, "create_or_resume(") < dropped && dropped < at(make, "Ok("),
+        "the key closed before make_key returns (#367: the half never holds the TPM)"
+    );
     assert_eq!(
         make.matches("key.").count(),
         3,
@@ -1134,6 +1156,8 @@ fn the_attestation_key_is_refused_with_advice_when_its_own_read_of_the_certifica
     make_key(&ident, &KeyConfig::Tpm { tcti: tcti.clone() }).unwrap();
     let failed = {
         let _read = torngat_agent::tpm::test_util::EkReadFails::new();
+        // The second read still works: the refusal comes from `attest`'s own.
+        assert!(node_key::ek_certificate(&tcti).unwrap().is_some());
         node_key::NewAk::make(&ident, &tcti).map(|_| ())
     };
     let e = failed.expect_err("a failed read refuses").to_string();
