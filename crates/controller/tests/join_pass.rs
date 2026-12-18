@@ -646,9 +646,9 @@ async fn a_renewal_through_a_follower_shares_its_minute() {
     j.shutdown().await;
 }
 
-/// Case 16: the join endpoint of a controller of the version before passes nothing on: off the
-/// leader it answers `UNAVAILABLE`, "no controller leads now, or this one cannot reach it", and spends nothing; the node joins at
-/// another controller.
+/// Case 16: an endpoint that passes nothing on answers itself off the leader: `UNAVAILABLE`,
+/// today's no-leader answer (a real controller of the version before says "retry"), and spends
+/// nothing; the node joins at another controller.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_endpoint_that_does_not_pass_on_refuses_as_before() {
     let j = Joins::form_with(Options {

@@ -73,7 +73,7 @@ use crate::service::{internal, new_node};
 
 /// What a join is told when a store answer is `NotLeader` (#262, spec 4.11): the caller is not
 /// authenticated, so no controller is named, by name or by address.
-pub(crate) const NO_LEADER: &str =
+const NO_LEADER: &str =
     "no controller leads now, or this one cannot reach it: run the command again";
 
 /// [`crate::service::store_err`] for the join endpoint: `NotLeader` is [`NO_LEADER`], any other
@@ -796,7 +796,8 @@ fn only_readings_failed(e: &StoreError) -> bool {
 /// - `Closed`, `Raft`, `Io`, `Unavailable`: the stop, the failure or the store's deadline can
 ///   come after the entry was appended or committed, or the answer be lost: [`not_confirmed`].
 /// - Anything else as any store error ([`store_err`]): `NotLeader` is answered before anything
-///   is proposed ("retry"); an invalid or oversized write is a fault of this code (internal).
+///   is proposed (`UNAVAILABLE`, [`NO_LEADER`]); an invalid or oversized write is a fault of this
+///   code (internal).
 fn write_failed(token_id: &str, node: &Name, e: StoreError) -> Status {
     if only_readings_failed(&e) {
         return Status::aborted(
@@ -1022,8 +1023,8 @@ mod tests {
 
     /// The answer to each failed condition of the join's write, by position: the token's (0),
     /// alone or with the name's, is "invalid join token"; only the name's (1: identity, 2: node
-    /// record) is "node name is already in use". `NotLeader` is "retry" (nothing was proposed);
-    /// an invalid or oversized write is internal.
+    /// record) is "node name is already in use". `NotLeader` is `UNAVAILABLE`, [`NO_LEADER`]
+    /// (nothing was proposed); an invalid or oversized write is internal.
     #[test]
     fn a_failed_join_write_is_answered_by_its_failed_conditions_or_its_unknown_outcome() {
         let node = Name::new("n1").unwrap();

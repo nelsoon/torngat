@@ -128,8 +128,8 @@ async fn the_join_checks_its_token_itself() {
 /// The leadership guard through the join's operations, as `the_operations_sign_only_for_the_
 /// confirmed_leader` pins it for the others: while the leadership is not confirmed (a leader just
 /// deposed), neither `Join.FileKey` nor `Join.Resume` signs; the token is kept, nothing is
-/// written, and the refusal is the store's (`UNAVAILABLE`, "no controller leads now", to the node). Confirmed again,
-/// both sign.
+/// written, and the refusal is the store's (`UNAVAILABLE`, "no controller leads now", to the
+/// node). Confirmed again, both sign.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_join_signs_only_for_the_confirmed_leader_through_the_operation() {
     let e = env_with(Vec::new(), false, false).await;

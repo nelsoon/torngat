@@ -413,8 +413,8 @@ async fn a_tpm_join_fails_closed_when_the_roots_cannot_be_read() {
 }
 
 /// A just-deposed leader (its store still reads and writes, but refuses the leadership
-/// confirmation) signs no node certificate: a join is refused ("no controller leads now") and its token kept, a
-/// resumed join too; once confirmed again both work.
+/// confirmation) signs no node certificate: a join is refused ("no controller leads now") and its
+/// token kept, a resumed join too; once confirmed again both work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn joins_are_signed_only_by_the_confirmed_leader() {
     let e = env(Vec::new(), false).await;
