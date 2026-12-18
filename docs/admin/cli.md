@@ -64,15 +64,14 @@ no option to skip the check.
   with `Retry-After` (no controller leads at that moment, it cannot check your key at that moment, or it cannot
   reach the leader), `429` (your
   address is held back after too many refused
-  requests: try another controller), or `503` to a read. When every address failed in
+  requests: try another controller), `503` to a read, or 3 redirects in a row (below). When every address failed in
   one of these ways and one said `Retry-After`, the client waits that long (at most 2 seconds) and tries the list once
   more. Any other answer is the answer, a `503` to a change included: that change may have been made (see below).
   Any controller sends the request on to the one that leads; the client follows at most 3 such redirects, only to
   `https://` at an IP address (never to a name) where the API's certificate checks as above, proves your key there
   again, and sends the request there (its body too). Your machine must reach port 8443 of every controller: if the
-  one that leads cannot be reached, the error names its address. After 3 redirects nothing was done, so the client
-  tries the next address; when no address is left, the error says that the cluster has no leader: try again a
-  moment later. `torngat trust` uses the first address that presents the CA.
+  one that leads cannot be reached, the error names its address. After 3 redirects, when no address is left, the
+  error says that the cluster has no leader: try again a moment later. `torngat trust` uses the first address that presents the CA.
 - `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate. Default: `~/.config/torngat/ca.pem` if that
   file exists (`torngat trust` writes it there), else `/var/lib/torngat/identity/ca.pem` (on a node of the cluster,
   readable by root only). If it cannot be read, or the server cannot be verified against it,

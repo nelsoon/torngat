@@ -537,9 +537,10 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   drops the body within bounds, so that a client still sending it gets the answer. The client
   proves its key to the leader again; no controller acts or writes for another. The CLI takes
   several API addresses and goes on to the next one only when nothing was done at one (nothing
-  sent, a `503` with `Retry-After`, a `429`, a `503` to a read), with one more round after `Retry-After`
-  (at most 2 s) when no address had a leader; it follows at most 3 redirects (then, nothing done,
-  the next address), each to `https://` at an IP address (never a name), the same path and query,
+  sent, a `503` with `Retry-After`, a `429`, a `503` to a read, 3 redirects, each a `307` before
+  any handler), with one more round after `Retry-After` (at most 2 s) when no address had a
+  leader; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
+  same path and query,
   and a server verified as `api.torngat` by the cluster CA. `torngatd
   run` warns when `--api-tls` does not take the peer address at port 8443. Reads served by a
   controller from its own copy come later, group by group, from the same table. A console session
