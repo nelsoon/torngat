@@ -320,7 +320,9 @@ fn old_controllers_note(found: Res<Vec<String>>) -> Option<String> {
     match found {
         Ok(found) if found.is_empty() => None,
         Ok(found) => Some(format!(
-            "The old store names other controllers: {}. On each, {RESET}.",
+            "The old store names other controllers: {}. On each, {RESET}. A controller the old \
+             store records as removed is not named: if it was away when it was removed, it may \
+             still hold the keys, so treat it the same.",
             found.join(", ")
         )),
         Err(e) => Some(format!(
@@ -375,16 +377,17 @@ fn check_in_place(
         .into());
     }
     let pki = data.join("pki");
-    if (pki.join("ca.key").exists() || pki.join("ca.pem").exists())
-        && ca_held(&pki, ca)
-            .map_err(|e| format!("{}: {e}", pki.display()))?
-            .hash()
-            != ca.hash()
+    // A CA file that cannot be read, or that is not a pair with the other (or the backup's), is
+    // another CA than the backup's all the same: refused.
+    if ca_held(&pki, ca)
+        .map_err(|e| format!("{}: {e}", pki.display()))?
+        .is_none_or(|held| held.hash() != ca.hash())
     {
         return Err(format!("{} holds another CA than the backup's", pki.display()).into());
     }
+    // Read-only: a refusal leaves `keys/` as it was, a leftover temp file included.
     let path = platform_key_path(data);
-    if PlatformKey::load(&path)?.is_some_and(|k| k.id() != platform_key.id()) {
+    if PlatformKey::load_read_only(&path)?.is_some_and(|k| k.id() != platform_key.id()) {
         return Err(format!("{} is not the backup's platform key", path.display()).into());
     }
     let identity = identity_in_place(node_pem, &cfg)?;
@@ -431,12 +434,13 @@ fn record_of_key(
 }
 
 /// The CA that `pki` holds, where a restore in place cut between its two files may have left one
-/// only: a file missing is taken as the backup's `ca`, so that the one there is checked against it
-/// (a key that is not the certificate's is refused by [`Ca::from_pem`]).
-fn ca_held(pki: &Path, ca: &Ca) -> Res<Ca> {
+/// only: a file missing is taken as the backup's `ca`, so that the one there is checked against it.
+/// `None` when the files are not a pair (a key that is not the certificate's, as a lone file of
+/// another CA is). An error when a file cannot be read or its existence cannot be told.
+fn ca_held(pki: &Path, ca: &Ca) -> Res<Option<Ca>> {
     let read = |f: &str, backup: &str| -> Res<zeroize::Zeroizing<String>> {
         let path = pki.join(f);
-        Ok(zeroize::Zeroizing::new(if path.exists() {
+        Ok(zeroize::Zeroizing::new(if path.try_exists()? {
             std::fs::read_to_string(&path)?
         } else {
             backup.to_owned()
@@ -444,7 +448,7 @@ fn ca_held(pki: &Path, ca: &Ca) -> Res<Ca> {
     };
     let cert = read("ca.pem", ca.cert_pem())?;
     let key = read("ca.key", &ca.key_pem())?;
-    Ok(Ca::from_pem(&cert, &key)?)
+    Ok(Ca::from_pem(&cert, &key).ok())
 }
 
 /// Writes the cluster CA and the platform key on the node restored in place where they are not,

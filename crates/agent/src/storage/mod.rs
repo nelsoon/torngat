@@ -496,10 +496,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             }
             // Still open: the controller does not give it to another instance yet.
             r.open |= busy.contains(&name);
-            // Sent again until stored: a format waits for its record.
-            if r.format_started && !v.status.format_started {
-                self.volumes_reported.remove(&v.metadata.uid);
-            }
+            forget_unstored_format(&mut self.volumes_reported, v, &r);
             let gives_back = volume_gives_back(v, &r);
             report(
                 &mut self.volumes_reported,
@@ -975,6 +972,15 @@ fn volume_gives_back(v: &Volume, r: &VolumeReport) -> bool {
     r.deleted || (v.status.open && !r.open)
 }
 
+/// Takes back the mark that `r` was sent, while it says that a format started and the controller
+/// does not hold that of `v` yet: a format waits for its record, so the report is sent again until
+/// it is stored.
+fn forget_unstored_format(sent: &mut HashMap<Uuid, VolumeReport>, v: &Volume, r: &VolumeReport) {
+    if r.format_started && !v.status.format_started {
+        sent.remove(&v.metadata.uid);
+    }
+}
+
 /// Sends `r` unless it was the last one sent for `uid`, or `holdback` holds it back (it does not
 /// hold back one that `gives_back`). A report that the controller refused concerns that object
 /// only: the others go on. One refused for the write budget is not marked as sent.
@@ -1260,6 +1266,43 @@ mod tests {
         s.metadata_mut()
             .insert(torngat_proto::leader::RETRY_AFTER, v);
         s
+    }
+
+    /// A report that a format started is sent again at each pass until the controller has stored
+    /// it, also when the report is the same as the last one sent (a controller that dropped the
+    /// first one); once stored, it is not sent again.
+    #[tokio::test]
+    async fn format_started_is_sent_again_until_it_is_stored() {
+        let mut v: Volume = object(
+            "v1",
+            serde_json::json!({"volume_type": "fast", "size_gib": 1}),
+            serde_json::json!({"phase": "ready"}),
+        );
+        let r = VolumeReport {
+            format_started: true,
+            ..Default::default()
+        };
+        let mut sent = HashMap::new();
+        let mut holdback = HeldBack::default();
+        let uid = v.metadata.uid;
+        // One pass: whether `send` was called.
+        let mut pass = async |v: &Volume| {
+            forget_unstored_format(&mut sent, v, &r);
+            let called = std::cell::Cell::new(false);
+            report(&mut sent, uid, r.clone(), false, &mut holdback, |_| {
+                called.set(true);
+                std::future::ready(Ok(tonic::Response::new(ReportResponse {})))
+            })
+            .await
+            .unwrap();
+            called.get()
+        };
+        assert!(pass(&v).await, "the first report");
+        // The controller dropped it: its volume still has no record.
+        assert!(pass(&v).await, "sent again");
+        assert!(pass(&v).await, "and again, until stored");
+        v.status.format_started = true;
+        assert!(!pass(&v).await, "stored: not sent again");
     }
 
     /// A pool or volume report refused for the write budget (or cut by the controller's timeout)

@@ -1215,7 +1215,39 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
     let other_platform = from_other("keys/platform.key");
     // The backup, the files the change touches (put back after), the change, the refusal.
     type Case<'a> = (&'a str, &'a [&'a str], &'a dyn Fn(&Path), &'a str);
-    let cases: [Case; 5] = [
+    // A lone CA file that is not the backup's (a cut restore leaves one only), and a leftover
+    // temp file of the platform key.
+    let lone_other_key = |a: &Path| {
+        std::fs::remove_file(common::ctl(a).join("pki/ca.pem")).unwrap();
+        from_other("pki/ca.key")(a);
+    };
+    let lone_other_cert = |a: &Path| {
+        std::fs::remove_file(common::ctl(a).join("pki/ca.key")).unwrap();
+        from_other("pki/ca.pem")(a);
+    };
+    let other_platform_and_tmp = |a: &Path| {
+        other_platform(a);
+        write_private(&common::ctl(a).join("keys/platform.tmp"), b"half");
+    };
+    let cases: [Case; 8] = [
+        (
+            "backup",
+            &["pki/ca.pem", "pki/ca.key"],
+            &lone_other_key,
+            "pki holds another CA than the backup's",
+        ),
+        (
+            "backup",
+            &["pki/ca.pem", "pki/ca.key"],
+            &lone_other_cert,
+            "pki holds another CA than the backup's",
+        ),
+        (
+            "backup",
+            &["keys/platform.key", "keys/platform.tmp"],
+            &other_platform_and_tmp,
+            "keys/platform.key is not the backup's platform key",
+        ),
         (
             "backup",
             &["pki/ca.pem", "pki/ca.key"],

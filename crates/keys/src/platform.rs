@@ -43,8 +43,19 @@ impl PlatformKey {
         &self.key
     }
 
-    /// Loads the key, or `None` if there is no file. A damaged file is an error.
+    /// Loads the key, or `None` if there is no file. A damaged file is an error. A second copy
+    /// that a crash while saving left is removed ([`PlatformKey::load_read_only`] leaves it).
     pub fn load(path: &Path) -> Result<Option<Self>, KeyError> {
+        Self::read(path, true)
+    }
+
+    /// [`PlatformKey::load`] that deletes nothing: for a check that must leave the directory as it
+    /// is.
+    pub fn load_read_only(path: &Path) -> Result<Option<Self>, KeyError> {
+        Self::read(path, false)
+    }
+
+    fn read(path: &Path, remove_copy: bool) -> Result<Option<Self>, KeyError> {
         let mut f = match File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -58,7 +69,9 @@ impl PlatformKey {
             .into());
         }
         // A crash while saving can leave a second copy.
-        remove_tmp(path)?;
+        if remove_copy {
+            remove_tmp(path)?;
+        }
         // One byte more than a whole file, to notice a longer one.
         let mut text = Zeroizing::new([0; KEY_LEN * 2 + 2]);
         let mut n = 0;

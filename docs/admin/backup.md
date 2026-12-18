@@ -100,12 +100,14 @@ A restore in place checks everything it reads on the node before it asks you to 
 moved or written, when the node's cluster CA (`identity/ca.pem`) is not the backup's (a node of another cluster), when
 the node's key is in a file while the backup's cluster requires TPMs, when the node holds a cluster CA (`pki/`) or a
 platform key (`keys/platform.key`) that is not the backup's, when its node certificate (`identity/node.pem`) is missing
-or cannot be read.
+or cannot be read. A lone `pki/ca.pem` or `pki/ca.key` (a restore cut between the two files) that matches the backup
+is accepted and the missing file is written; one that does not is refused as another CA than the backup's.
 Once you have typed `yes`, it names the other controllers that the node's copy of the store holds (`The old store names
 other controllers: ...`): each still holds the old cluster's keys, and a restore does not reach it. Stop each for good,
 or clear it with `torngatd member reset` before it starts again (on the old first controller, add `--controller
 <host>:7443`, the restored controller's control endpoint; see "Controllers of then" in the list of what a restore
-keeps, below). If that copy cannot be
+keeps, below). A controller that the old copy records as removed is not named: if it was away when it was removed, it
+may still hold the keys, so treat it the same. If that copy cannot be
 read, it says so and gives the same advice for every old controller; the restore goes on either way. It moves the
 node's copy of the store, if it has one, to `/var/lib/torngat-controller/replaced/<old cluster uid>-<UTC time>/` (`-2`, `-3`, ... added when run again within the same second) with its old
 membership (`section.json`), and never deletes it: that copy holds the old cluster's keys, wrapped. Each restore in

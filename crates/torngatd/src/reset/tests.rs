@@ -347,6 +347,34 @@ fn a_reset_of_the_replaced_copies_deletes_them_only() {
     assert!(e.contains("nothing to delete"), "{e}");
 }
 
+/// A `replaced` that is a symlink is refused, and what it points at is left alone.
+#[test]
+fn a_reset_of_the_replaced_copies_refuses_a_symlink() {
+    let data = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let d = data.path();
+    let cfg = node(Some(section(2, MemberKind::NonVoting)), Role::Agent);
+    standby_state(d, &cfg);
+    std::fs::create_dir(other.path().join("a-1")).unwrap();
+    std::os::unix::fs::symlink(other.path(), d.join("replaced")).unwrap();
+    let e = reset_replaced(d, || Ok(zeroize::Zeroizing::new("yes".into())))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("is a symlink"), "{e}");
+    assert!(other.path().join("a-1").exists(), "nothing deleted");
+}
+
+/// The first controller's reset prompt says that every node dials it; another controller's does
+/// not.
+#[test]
+fn the_reset_prompt_of_the_first_controller_says_that_every_node_dials_it() {
+    use crate::offline::node_half::reset_prompt;
+    let first = reset_prompt("member 1", "192.0.2.1:7443", true);
+    assert!(first.contains("every node dials"), "{first}");
+    let other = reset_prompt("member 2", "192.0.2.1:7443", false);
+    assert!(!other.contains("every node dials"), "{other}");
+}
+
 /// A controller member that does not vote (a node that is not the first controller, its section
 /// a controller's) is reset as a standby is, and the keys it was given go with its copy: the
 /// member section, the store, the member directory, `pki/` and `keys/platform.key`; its identity

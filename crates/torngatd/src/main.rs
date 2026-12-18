@@ -4766,15 +4766,38 @@ mod tests {
             "\nasync fn ",
             "\nfn ",
             "\npub(crate) fn ",
+            "\npub fn ",
+            "\npub async fn ",
+            "\npub(crate) async fn ",
             "\nstruct ",
             "\nenum ",
             "\nimpl ",
+            "\nconst ",
+            "\nstatic ",
+            "\ntype ",
+            "\nmod ",
         ]
         .iter()
         .filter_map(|n| rest.find(n))
         .min()
         .unwrap_or(rest.len());
         &rest[..end]
+    }
+
+    #[test]
+    fn an_item_ends_at_the_next_top_level_item_of_any_kind() {
+        for next in [
+            "pub fn",
+            "pub async fn",
+            "const",
+            "static",
+            "type",
+            "mod",
+            "pub(crate) async fn",
+        ] {
+            let code = format!("\nfn one() {{ a }}\n{next} two {{ b }}");
+            assert_eq!(item(&code, "\nfn one("), ") { a }", "{next}");
+        }
     }
 
     /// The order a controller member goes through before it may vote: its role is written as the
@@ -5929,7 +5952,7 @@ mod tests {
     /// run's usual stop.
     #[tokio::test]
     async fn a_run_whose_store_cannot_open_waits_for_running_formats() {
-        use torngat_agent::storage::{Formats, formats::NotStarted};
+        use torngat_agent::storage::formats::NotStarted;
         let volume = |n: u8| {
             serde_json::from_str(&format!("\"0190a0b0-c0d0-7e00-8f00-0000000000{n:02x}\"")).unwrap()
         };
