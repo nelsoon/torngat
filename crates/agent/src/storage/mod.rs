@@ -496,16 +496,9 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             }
             // Still open: the controller does not give it to another instance yet.
             r.open |= busy.contains(&name);
-            forget_unstored_format(&mut self.volumes_reported, v, &r);
-            let gives_back = volume_gives_back(v, &r);
-            report(
-                &mut self.volumes_reported,
-                v.metadata.uid,
-                r,
-                gives_back,
-                holdback,
-                |r| client.report_volume(r),
-            )
+            report_volume(&mut self.volumes_reported, v, r, holdback, |r| {
+                client.report_volume(r)
+            })
             .await?;
         }
         let changed = self.open != in_use;
@@ -979,13 +972,25 @@ fn volume_gives_back(v: &Volume, r: &VolumeReport) -> bool {
     r.deleted || (v.status.open && !r.open)
 }
 
-/// Takes back the mark that `r` was sent, while it says that a format started and the controller
-/// does not hold that of `v` yet: a format waits for its record, so the report is sent again until
-/// it is stored.
-fn forget_unstored_format(sent: &mut HashMap<Uuid, VolumeReport>, v: &Volume, r: &VolumeReport) {
+/// Sends the report `r` of volume `v` ([`report`]). While it says that a format started and the
+/// controller does not hold that of `v` yet, it is sent even when it is the last one sent (a
+/// controller that dropped it): a format waits for its record, so the report goes again at each
+/// pass until it is stored.
+async fn report_volume<F>(
+    sent: &mut HashMap<Uuid, VolumeReport>,
+    v: &Volume,
+    r: VolumeReport,
+    holdback: &mut HeldBack,
+    send: impl FnOnce(VolumeReport) -> F,
+) -> Result<(), AgentError>
+where
+    F: std::future::Future<Output = Result<tonic::Response<ReportResponse>, tonic::Status>>,
+{
     if r.format_started && !v.status.format_started {
         sent.remove(&v.metadata.uid);
     }
+    let gives_back = volume_gives_back(v, &r);
+    report(sent, v.metadata.uid, r, gives_back, holdback, send).await
 }
 
 /// Sends `r` unless it was the last one sent for `uid`, or `holdback` holds it back (it does not
@@ -1291,12 +1296,10 @@ mod tests {
         };
         let mut sent = HashMap::new();
         let mut holdback = HeldBack::default();
-        let uid = v.metadata.uid;
-        // One pass: whether `send` was called.
+        // One pass, as `reconcile` sends a volume's report: whether `send` was called.
         let mut pass = async |v: &Volume| {
-            forget_unstored_format(&mut sent, v, &r);
             let called = std::cell::Cell::new(false);
-            report(&mut sent, uid, r.clone(), false, &mut holdback, |_| {
+            report_volume(&mut sent, v, r.clone(), &mut holdback, |_| {
                 called.set(true);
                 std::future::ready(Ok(tonic::Response::new(ReportResponse {})))
             })
