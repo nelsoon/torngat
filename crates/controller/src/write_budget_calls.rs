@@ -391,3 +391,96 @@ fn a_new_node_of_an_old_name_has_its_own_bucket() {
     };
     assert!(b.charge(&new).is_ok());
 }
+
+/// A controller (its handle has `Volume.Key`), node `n1` active, its pool `p1`, and the attached
+/// volumes `names` of the project: their uids.
+async fn keyed(store: &Store, names: &[&str]) -> (crate::Controller, Vec<Uuid>) {
+    let ctl = crate::Controller::new(
+        store.clone(),
+        std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+    );
+    put(
+        store,
+        keys::node(&n("n1")).unwrap(),
+        json!({
+            "metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": node_uid("n1"),
+                         "generation": 1},
+            "spec": {"roles": ["compute"]}, "status": {"phase": "active"},
+        }),
+    )
+    .await;
+    let pool = pool(store, false).await;
+    let mut uids = Vec::new();
+    for name in names {
+        let uid = Uuid::now_v7();
+        put(
+            store,
+            keys::volume(&project(), &n(name)).unwrap(),
+            json!({
+                "metadata": {"name": name, "scope": project(), "uid": uid, "generation": 1},
+                "spec": {"volume_type": "t", "size_gib": 1},
+                "status": {"phase": "ready", "pool": {"name": "p1", "uid": pool},
+                           "attached_to": Uuid::now_v7()},
+            }),
+        )
+        .await;
+        uids.push(uid);
+    }
+    (ctl, uids)
+}
+
+/// `Volume.Key` for volume `name` of uid `uid`, asked for `me`, its writes charged after the call
+/// as `get_volume_key` charges them: whether a key was given.
+async fn key_charged(
+    ctl: &crate::Controller,
+    b: &WriteBudget,
+    me: &Caller,
+    name: &str,
+    uid: Uuid,
+) -> bool {
+    let answer = ctl
+        .seam
+        .volume_key(me.name.clone(), me.uid, project(), n(name), uid)
+        .await;
+    spend(b, me).made(answer.writes);
+    answer.key.is_ok()
+}
+
+/// #144 S2-3b (owner's decision Q367 a): a key request's writes are charged after the call, as
+/// many as `Volume.Key` proposed: 2 for its project's first key, 1 for another volume of it, none
+/// once made, none for a refusal that wrote nothing. On `Spend` and the operation together; the
+/// handler's own charge is pinned by `every_store_write_of_a_control_call_passes_the_budget`
+/// (it names `spend`) and over the endpoint by
+/// `an_enforcing_budget_gives_a_key_over_an_empty_bucket` (`tests/write_budget.rs`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_request_is_charged_after_for_the_writes_it_proposed() {
+    let (_dir, store) = store().await;
+    let (me, b) = (caller("n1"), budget(Mode::CountOnly));
+    let (ctl, uids) = keyed(&store, &["v1", "v2"]).await;
+    assert!(key_charged(&ctl, &b, &me, "v1", uids[0]).await);
+    assert_eq!(taken(&b).charged, 2);
+    assert!(key_charged(&ctl, &b, &me, "v2", uids[1]).await);
+    assert_eq!(taken(&b).charged, 1);
+    assert!(key_charged(&ctl, &b, &me, "v1", uids[0]).await);
+    assert!(b.take_summary().is_none(), "nothing charged");
+    // Refused before any write: another uid.
+    assert!(!key_charged(&ctl, &b, &me, "v1", Uuid::now_v7()).await);
+    assert!(b.take_summary().is_none(), "nothing charged");
+    store.shutdown().await.unwrap();
+}
+
+/// #144 S2-3b, the limit of Q367 a: a charge made after the write cannot refuse it. Under an
+/// enforcing budget with the node's bucket empty, the key is given; its two writes are counted as
+/// over and not as charged, and the node's next charged write is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enforcing_budget_never_refuses_a_key_request_and_counts_it_over() {
+    let (_dir, store) = store().await;
+    let (me, b) = (caller("n1"), budget(Mode::Enforce));
+    let (ctl, uids) = keyed(&store, &["v1"]).await;
+    drain(&b, &me);
+    assert!(key_charged(&ctl, &b, &me, "v1", uids[0]).await, "given");
+    let s = taken(&b);
+    assert_eq!((s.charged, s.exempt, s.over), (0, 0, 2));
+    assert!(spend(&b, &me).charged().is_err(), "still refused");
+    store.shutdown().await.unwrap();
+}

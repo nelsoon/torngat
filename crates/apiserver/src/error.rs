@@ -100,9 +100,10 @@ impl From<StoreError> for ApiError {
 /// A named operation of the controller program (`torngat_seam::operations`) that refused or failed:
 /// its refusal is the caller's to fix (`FAILED_PRECONDITION`), a conflict is tried again
 /// (`ABORTED`), the store's errors as above. The API calls none of the operations that sign
-/// (#144 S2-3a-1) or join (S2-3a-2), whose refusals the other variants are: mapped all the same,
-/// by their kind (a name taken and a thing not found as the caller's to fix, keeping their text,
-/// which `ALREADY_EXISTS` and `NOT_FOUND` would extend; too many in progress as "retry").
+/// (#144 S2-3a-1) or join (S2-3a-2), nor `Volume.Key` (S2-3b), whose refusals the other variants
+/// are: mapped all the same, by their kind (a name taken and a thing not found as the caller's to
+/// fix, keeping their text, which `ALREADY_EXISTS` and `NOT_FOUND` would extend; too many in
+/// progress as "retry"; a key lost for good as internal).
 impl From<OpError> for ApiError {
     fn from(e: OpError) -> Self {
         match e {
@@ -117,7 +118,9 @@ impl From<OpError> for ApiError {
             OpError::Unavailable(_) => ApiError::Unavailable,
             OpError::Member(e) => crate::members::member_err(e),
             OpError::Store(e) => e.into(),
-            OpError::Internal(m) | OpError::Unimplemented(m) => ApiError::Internal(m),
+            OpError::Internal(m) | OpError::Unimplemented(m) | OpError::Lost(m) => {
+                ApiError::Internal(m)
+            }
         }
     }
 }

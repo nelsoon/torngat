@@ -405,6 +405,17 @@ impl Spend<'_> {
         })
     }
 
+    /// `writes` charged writes already proposed (`Volume.Key`'s, which the control service charges
+    /// after the call: #144 S2-3b, owner's decision Q367 a): a token for each, as
+    /// [`Spend::charged`] takes it, never refused. One that finds the bucket empty is counted as
+    /// over (and, under [`Mode::Enforce`], not as charged): the write was made all the same.
+    pub fn made(&self, writes: u8) {
+        for _ in 0..writes {
+            // Already made: a refusal would refuse nothing.
+            let _over = self.budget.charge(self.node);
+        }
+    }
+
     /// A write that gives back is about to be proposed: never refused.
     pub fn exempt(&self) {
         self.budget.exempt(self.node);

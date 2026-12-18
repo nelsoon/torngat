@@ -143,6 +143,66 @@ async fn another_nodes_reports_all_pass_meanwhile() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #144 S2-3b (owner's decision Q367 a): a key request's writes are charged after the call, so a
+/// node over its budget still gets a volume's key (its two writes made by `Volume.Key`, then
+/// counted), and its next charged report is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enforcing_budget_gives_a_key_over_an_empty_bucket() {
+    let e = enforcing().await;
+    let mut c = client(&e, "n1").await;
+    let uid = instance(&e, "vm-1", "n1").await;
+    let (_, refused) = alternate(&mut c, "vm-1", uid, 50).await;
+    assert!(refused > 0, "n1 is over its budget");
+    let put = |key, v: serde_json::Value| {
+        let store = e.store.clone();
+        async move {
+            store
+                .put(key, serde_json::to_vec(&v).unwrap(), Precondition::None)
+                .await
+                .unwrap();
+        }
+    };
+    let (pool, volume) = (Uuid::now_v7(), Uuid::now_v7());
+    put(
+        keys::storage_pool(&n("p1")).unwrap(),
+        json!({
+            "metadata": {"name": "p1", "scope": {"kind": "platform"}, "uid": pool,
+                         "generation": 1},
+            "spec": {"node": "n1", "driver": "lvm", "source": "vg"},
+            "status": {"node_uid": common::node_uid("n1")},
+        }),
+    )
+    .await;
+    put(
+        keys::volume(&scope(), &n("v1")).unwrap(),
+        json!({
+            "metadata": {"name": "v1", "scope": scope(), "uid": volume, "generation": 1},
+            "spec": {"volume_type": "t", "size_gib": 1},
+            "status": {"phase": "ready", "pool": {"name": "p1", "uid": pool},
+                       "attached_to": uid},
+        }),
+    )
+    .await;
+    let key = c
+        .get_volume_key(torngat_proto::v1::VolumeKeyRequest {
+            org: "acme".into(),
+            project: "web".into(),
+            name: "v1".into(),
+            uid: volume.to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .key;
+    assert_eq!(key.len(), 32);
+    let err = c
+        .report_instance(report("vm-1", uid, "c"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    e.store.shutdown().await.unwrap();
+}
+
 /// A node whose bucket is empty still makes its first registration: it is what makes it `active`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_first_registration_is_never_refused() {

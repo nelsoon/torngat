@@ -13,6 +13,10 @@
 //! `Join.FileKey`, `Join.Begin`, `Join.Finish`, `Join.Resume` and `Join.RenewWithToken` (S2-3a-2,
 //! their arguments in [`join`]).
 //!
+//! The operation that uses the platform key ([`PlatformKeyOperations`]), `Volume.Key` (S2-3b,
+//! owner's decisions Q363 a, Q365 c, Q367 a), is implemented in `torngat_controller` too, which
+//! holds the platform key, and given to every controller's handle.
+//!
 //! Not covered (S2-N7, owner's decision Q330 a): the checks read records the serving program can
 //! write itself. A taken-over serving program can mark a volume as being deleted and then have
 //! its key destroyed, or make a node look empty (decommissioned, nothing on it) and then have it
@@ -20,6 +24,7 @@
 //! and `a_serving_program_that_empties_a_node_has_it_removed`.
 
 mod join;
+mod platform;
 mod remove;
 mod renewal;
 mod signing;
@@ -29,6 +34,8 @@ use torngat_store::StoreError;
 
 pub(crate) use join::NO_JOIN;
 pub use join::{BootQuote, Challenge, FileKeyJoin, Secret, TpmAnswer, TpmJoin};
+pub(crate) use platform::NO_VOLUME_KEYS;
+pub use platform::{KeyFuture, PlatformKeyOperations, VolumeKeyAnswer};
 #[cfg(test)]
 pub(crate) use remove::remove_between;
 pub use remove::remove_node;
@@ -88,6 +95,10 @@ pub enum OpError {
     /// A record that does not decode, a key that cannot be made.
     #[error("{0}")]
     Internal(String),
+    /// What was asked for is lost for good and is never made again (a formatted volume's key
+    /// whose record is gone): definite, nothing was written. Its text is the caller's to show.
+    #[error("{0}")]
+    Lost(String),
 }
 
 impl From<serde_json::Error> for OpError {

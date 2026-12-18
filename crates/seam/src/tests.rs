@@ -1015,6 +1015,72 @@ async fn a_handle_without_operations_refuses_the_join() {
     store.shutdown().await.unwrap();
 }
 
+/// #144 S2-3b: a handle not given the operation that uses the platform key (the API's, a test's)
+/// refuses `Volume.Key` (`UNIMPLEMENTED` to a node), counts no write and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handle_without_the_platform_key_s_operation_refuses_a_volume_key() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let before = store.local_dump().unwrap();
+    let seam = Seam::serving(store.clone(), None);
+    let scope = torngat_api::Scope::Project {
+        org: n("acme"),
+        project: n("web"),
+    };
+    let answer = seam
+        .volume_key(n("n1"), Uuid::now_v7(), scope, n("v1"), Uuid::now_v7())
+        .await;
+    assert_eq!(answer.writes, 0);
+    match answer.key {
+        Err(OpError::Unimplemented(m)) => {
+            assert_eq!(m, "this controller does not give volume keys")
+        }
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(store.local_dump().unwrap(), before, "nothing written");
+    store.shutdown().await.unwrap();
+}
+
+/// #144 S2-3b: `Volume.Key`'s answer shows its count and nothing of its key, neither as hex nor
+/// as the numbers a byte array's `Debug` would show; the handle's `Debug` is as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_volume_key_s_answer_shows_no_key() {
+    let key = torngat_keys::Secret::generate().unwrap();
+    let bytes = *key.expose();
+    let answer = VolumeKeyAnswer {
+        writes: 2,
+        key: Ok(key),
+    };
+    let shown = format!("{answer:?}");
+    assert_eq!(
+        shown,
+        "VolumeKeyAnswer { writes: 2, key: Ok(Secret(<redacted>)) }"
+    );
+    assert!(!shown.contains(&torngat_pki::hex(&bytes)));
+    let numbers = format!("{:?}", &bytes[..4]);
+    assert!(!shown.contains(&numbers[1..numbers.len() - 1]));
+    // The handle's `Debug` names its caller only, with the operation as without it.
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    struct Never;
+    impl PlatformKeyOperations for Never {
+        fn volume_key(
+            &self,
+            _: Name,
+            _: Uuid,
+            _: torngat_api::Scope,
+            _: Name,
+            _: Uuid,
+        ) -> KeyFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+    }
+    let seam =
+        Seam::serving(store.clone(), None).with_platform_key_operations(std::sync::Arc::new(Never));
+    assert_eq!(format!("{seam:?}"), "Seam { caller: Serving, .. }");
+    store.shutdown().await.unwrap();
+}
+
 /// #144 S2-3a-2: the join's arguments and its challenge hide their secrets. The `Debug` of a
 /// join token's secret, a renewal token's text and a TPM's activated secret shows none of their
 /// bytes, alone or in the request that carries them; nor does the challenge's credential (its
