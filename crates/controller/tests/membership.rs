@@ -106,6 +106,8 @@ struct Running {
     stats: Arc<Stats>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// A joining member's asks of the leader it was named (#404, [`Cluster::start_joining`]).
+    asks: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Running {
@@ -113,8 +115,12 @@ impl Running {
         &self.wired.store
     }
 
-    /// Stops its listener, then its store.
+    /// Stops its asks, its listener, then its store.
     async fn stop(&mut self) {
+        if let Some(a) = self.asks.take() {
+            a.abort();
+            let _ = a.await;
+        }
         if let Some(s) = self.stop.take() {
             let _ = s.send(());
         }
@@ -131,9 +137,10 @@ impl Running {
     }
 }
 
-/// A cluster: one CA, one uid; member 1 (`m1`, a controller), a standby (`m2`) and a third node
-/// (`m3`, made a controller only by the tests that need three voters), each with its directory and
-/// its listening address.
+/// A cluster: one CA, one uid; member 1 (`m1`, a controller), a standby (`m2`), a third node
+/// (`m3`, made a controller only by the tests that need three voters) and a fourth (`m4`, for the
+/// tests that need a joining member beside three voters), each with its directory and its
+/// listening address.
 struct Cluster {
     ca: Ca,
     uid: ClusterUid,
@@ -154,7 +161,7 @@ impl Cluster {
             addresses: BTreeMap::new(),
             ca,
         };
-        for id in 1..=3 {
+        for id in 1..=4 {
             c.creds.insert(id, Cred::new(&c.ca, &format!("m{id}")));
             let dir = TempDir::new().unwrap();
             c.uid.create(dir.path()).unwrap();
@@ -205,7 +212,9 @@ impl Cluster {
                 Err(e) => panic!("{e}"),
             }
         };
-        let mut listener = wired.listener(bootstrap);
+        let mut listener = wired
+            .listener(bootstrap)
+            .with_leader(self.naming(wired.store.clone()));
         if let Some(k) = keys {
             listener = listener.with_keys(k);
         }
@@ -224,7 +233,56 @@ impl Cluster {
             stats,
             stop: Some(stop),
             task: Some(task),
+            asks: None,
         }
+    }
+
+    /// [`Cluster::start`] of a member that joins named to `bootstrap`'s leader, with the asks of
+    /// that leader `torngatd` makes for a member with no data (#404), made soon.
+    async fn start_joining(&self, id: NodeId, bootstrap: Bootstrap) -> Running {
+        let mut r = self.start(id, Some(bootstrap.clone())).await;
+        r.asks = Some(tokio::spawn(torngat_peer::leader::follow_named(
+            r.wired.clone(),
+            bootstrap.leader,
+            ip(id as u8),
+            ASK_SOON,
+        )));
+        r
+    }
+
+    /// What a voter's listener answers to `Cluster.Leader`, as the controller's run makes it (#141):
+    /// that it leads, or the leader it follows at its node, address and key here (the harness
+    /// gives each member its own); else none. From its metrics, not behind a read index: the
+    /// tests do not need the confirmation.
+    fn naming(&self, store: Store) -> torngat_peer::leader::Naming {
+        use torngat_peer::leader::{Named, Said};
+        let at: BTreeMap<NodeId, torngat_peer::recovered::Recorded> = self
+            .creds
+            .iter()
+            .map(|(id, cred)| {
+                (
+                    *id,
+                    torngat_peer::recovered::Recorded {
+                        node: cred.node.clone(),
+                        address: self.addresses[id],
+                        spki_sha256: cred.spki.clone(),
+                    },
+                )
+            })
+            .collect();
+        Arc::new(move || -> futures::future::BoxFuture<'static, Said> {
+            let said = match store.known_leader() {
+                Some(l) if l == store.id() => Said::Leads,
+                Some(l) => at.get(&l).map_or(Said::None, |r| {
+                    Said::Follows(Named {
+                        id: l,
+                        at: r.clone(),
+                    })
+                }),
+                None => Said::None,
+            };
+            Box::pin(async move { said })
+        })
     }
 
     /// Member 1 as `torngatd init` makes it: the only voter, leading, with its record (a
@@ -348,6 +406,14 @@ impl Cluster {
         }
     }
 }
+
+/// The asks of a member with no data (#404), made soon: the tests do not wait 10 s.
+const ASK_SOON: torngat_peer::leader::AskTiming = torngat_peer::leader::AskTiming {
+    first: Duration::from_millis(300),
+    every: Duration::from_millis(300),
+    wait: Duration::from_secs(2),
+    quiet: Duration::from_secs(60),
+};
 
 /// Waits (up to 20 s) until `store` leads and has committed an entry of its own term.
 async fn leading(store: &Store) {
@@ -706,7 +772,7 @@ async fn a_controller_named_to_a_leader_that_lost_the_lead_takes_the_log_from_th
 
     // `m3`'s record and instruction while member 1 leads; then the lead moves, before the add.
     c.member_record_of(&s1, 3, MemberKind::Controller).await;
-    let mut joining = c.start(3, Some(c.bootstrap())).await;
+    let mut joining = c.start_joining(3, c.bootstrap()).await;
     s1.transfer_leader(2, Duration::from_secs(20))
         .await
         .unwrap();
@@ -744,6 +810,57 @@ async fn a_controller_named_to_a_leader_that_lost_the_lead_takes_the_log_from_th
     let r = put(&s1, "back").await;
     applied(joining.store(), r).await;
     joining.stop().await;
+    second.stop().await;
+    first.stop().await;
+}
+
+/// #404, edge 1: the lead moves twice before a joining controller has data. `m4` is given its
+/// record and its instruction while member 1 leads (the instruction names member 1); the lead
+/// moves to member 2, then to member 3, whose reconciler adds `m4` as a learner. `m4` asks member 1,
+/// which names member 3: `m4` takes its log from member 3, a blocking `add_learner` completes,
+/// and its gate refuses no call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_controller_follows_a_lead_that_moves_twice() {
+    let c = Cluster::new().await;
+    let mut first = c.first().await;
+    let s1 = first.store().clone();
+    let mut second = second_voter(&c, &s1).await;
+    let mut third = voter_of(&c, &s1, 3).await;
+
+    c.member_record_of(&s1, 4, MemberKind::Controller).await;
+    let mut joining = c.start_joining(4, c.bootstrap()).await;
+    s1.transfer_leader(2, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let s2 = second.store().clone();
+    leading(&s2).await;
+    s2.transfer_leader(3, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let s3 = third.store().clone();
+    leading(&s3).await;
+    reconcile_until(&s3, 4, MemberState::Learner).await;
+    let r = put(&s3, "after").await;
+    let took = joining
+        .store()
+        .raft()
+        .wait(Some(Duration::from_secs(30)))
+        .applied_index_at_least(Some(r), "applied")
+        .await;
+    let blocking = tokio::time::timeout(
+        Duration::from_secs(30),
+        s3.raft().add_learner(4, Node::default(), true),
+    )
+    .await;
+    assert!(took.is_ok(), "m4 never took member 3's write {r}");
+    assert!(
+        matches!(blocking, Ok(Ok(_))),
+        "a blocking add_learner did not complete: {blocking:?}"
+    );
+    assert!(torngat_peer::knows_voters(joining.store()).await.unwrap());
+    assert_eq!(joining.refused(), 0);
+    joining.stop().await;
+    third.stop().await;
     second.stop().await;
     first.stop().await;
 }

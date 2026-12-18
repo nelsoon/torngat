@@ -7,8 +7,11 @@
 //! removed record, while its roster allows it: [`crate::Wired::controller_listener`]), and only
 //! while fewer than [`Limits::handshakes`] handshakes are in progress (more connections are closed
 //! at once), each within [`Limits::handshake_timeout`]; former addresses share those places. The
-//! address of a leader introduced to this replica (#141, [`crate::leader`]) also reaches the
-//! handshake while it is held, sharing those places.
+//! address of a leader introduced to this replica (#141, [`crate::leader`]; or, on a joining
+//! replica with no data, by the leader it was named, #404) also reaches the handshake while it is
+//! held, sharing those places. A connection closed for its address is logged at debug, but at warn
+//! (once a minute for the listener) while the listener still takes a named leader: a joining member
+//! that refuses its leader is otherwise silent.
 //! Connections done and not yet taken by the server count as in progress. After TLS, a connection
 //! is kept only while its member (by its certificate's name) has fewer than [`Limits::connections_per_member`] connections and the listener fewer than
 //! [`Limits::connections`]; its places go when it closes.
@@ -40,9 +43,9 @@ use crate::auth::{Authority, Gate};
 use crate::conn::{Connections, Counted};
 use crate::service::{Answers, ClusterService, PeerService};
 use crate::{
-    KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, Limits, MAX_CLUSTER_MESSAGE_BYTES,
+    KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, Limits, LogLimit, MAX_CLUSTER_MESSAGE_BYTES,
     MAX_ELECTION_MESSAGE_BYTES, MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS,
-    MAX_PENDING_ACCEPT_RESETS, MAX_REPLY_BYTES, SNAPSHOT_HEAD_ROOM,
+    MAX_PENDING_ACCEPT_RESETS, MAX_REPLY_BYTES, SNAPSHOT_HEAD_ROOM, Who,
 };
 
 /// Resumable sessions the listener keeps: a few per member.
@@ -268,6 +271,7 @@ fn incoming(
         limits.connections_per_member,
         limits.connections,
     ));
+    let log = LogLimit::default();
     tokio::spawn(async move {
         loop {
             let accepted = tokio::select! {
@@ -287,7 +291,18 @@ fn incoming(
             // Before anything is read or signed.
             if !authority.admits_source(peer.ip()) {
                 Stats::count(&stats.refused_source);
-                tracing::debug!(%peer, "peer connection from no member's address: closed");
+                match source_line(authority.joining(), &log) {
+                    SourceLine::Warn(held) => tracing::warn!(
+                        %peer,
+                        held,
+                        "peer connection from no member's address closed while this member \
+                         joins: if this member stays without data, its named leader may have lost \
+                         the lead"
+                    ),
+                    SourceLine::Debug => {
+                        tracing::debug!(%peer, "peer connection from no member's address: closed");
+                    }
+                }
                 continue;
             }
             let Ok(permit) = permits.clone().try_acquire_owned() else {
@@ -340,6 +355,29 @@ fn incoming(
         drop(permit);
         Ok(s)
     })
+}
+
+/// How a connection closed for its source address is logged ([`source_line`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceLine {
+    /// At warn, with how many such lines were held back since the last one.
+    Warn(u64),
+    /// At debug.
+    Debug,
+}
+
+/// How a connection closed for its source address is logged (#404): on a joining listener (it
+/// still takes a named leader), at warn at most once a minute for the listener as a whole (one key,
+/// not one per address: the address is the caller's choice), with the count held back since; the
+/// others, and every other listener's, at debug.
+pub(crate) fn source_line(joining: bool, log: &LogLimit) -> SourceLine {
+    match joining
+        .then(|| log.due("refused source", Who::Unknown))
+        .flatten()
+    {
+        Some(held) => SourceLine::Warn(held),
+        None => SourceLine::Debug,
+    }
 }
 
 /// A place among the established connections for the member `s` authenticated as (the TLS

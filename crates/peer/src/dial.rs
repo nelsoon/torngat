@@ -224,6 +224,18 @@ impl Dialer {
         self.connect(member, source)
     }
 
+    /// A new connection to `member` as the caller names it, from `source` as the caller gives
+    /// it: a joining replica's ask of its named leader (#404, [`crate::leader::ask_named`]),
+    /// which holds no record of itself yet to take its address from. Verified for `member`'s name
+    /// and key; not kept.
+    pub(crate) fn channel_from(
+        &self,
+        member: &Member,
+        source: Option<IpAddr>,
+    ) -> Result<Channel, CallError> {
+        self.connect(member, source)
+    }
+
     /// Logs at error, once a minute per cause and member, a failure Raft sees only as
     /// "unreachable" but that no retry repairs: a snapshot over the bound, this member refused
     /// as removed, or a protocol number the other member does not support.

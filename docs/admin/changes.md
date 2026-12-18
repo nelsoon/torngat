@@ -26,6 +26,17 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A new member follows a lead that moved before its first data
+
+- A controller or standby being added takes its first copy of the store only from the controller that led when it
+  was added. If the lead moved to another controller before that copy arrived, the new member stayed empty, a
+  `learner` in `torngat member list`, until `torngat member renew`. Now, while it has no data, it asks that controller
+  every 10 seconds which controller leads, and takes its copy from the one named. Nothing changes once it has data.
+- While a new member has no data, its log says at warn, once a minute, why the controller it was named named no
+  leader, and that it closed connections from an address that is not a member's. See
+  [Troubleshooting](troubleshooting.md#controller-members).
+- The controllers already answer this question; no step is needed when updating.
+
 ## The leading controller's scheduler shows whether it places
 
 - `torngat node get` on the node of the controller that leads shows `status.scheduler`: `placing`, or `paused` with a

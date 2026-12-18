@@ -9,12 +9,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use openraft::async_runtime::WatchReceiver;
 use torngat_pki::PeerCert;
 use torngat_store::{ClusterUid, NodeId, Store, StoreError};
 
 use crate::auth::{Authority, Bootstrap};
 use crate::dial::Dialer;
-use crate::leader::{Judged, Named, Taken};
+use crate::leader::{Judged, NameTaken, Named, Said, Taken};
 use crate::listen::PeerListener;
 use crate::members::{Member, Roster};
 use crate::network::PeerNetwork;
@@ -120,6 +121,87 @@ impl Wired {
     /// removal included, cannot reopen it).
     pub fn end_bootstrap(&self) {
         self.latch.end();
+        self.introductions.end_named();
+    }
+
+    /// Whether the bootstrap rule is still open on this replica, its own addition not applied
+    /// (read from Raft's metrics now); once it is not, an introduction a named leader made ends
+    /// (#404: the named leader's word counts no longer than its own rule).
+    fn latch_open(&self) -> bool {
+        let added = applied_own_addition(&self.store.raft().metrics().borrow_watched());
+        if self.latch.ends(added) {
+            self.introductions.end_named();
+            return false;
+        }
+        true
+    }
+
+    /// This replica's `platform/raft` rows (its records, their pins and the id counter) as it
+    /// applied them.
+    fn raft_rows(&self) -> Result<torngat_store::Rows, crate::leader::Dropped> {
+        let prefix = torngat_members::raft_prefix().map_err(|_| "the records' prefix")?;
+        self.store
+            .local_view(&[prefix])
+            .map(|v| v.into_stale_rows())
+            .map_err(|_| "the records cannot be read now")
+    }
+
+    /// Whether this replica, if a leader was named to it, may take a leader on that leader's word
+    /// (#404, Q381 a, Q389 b): `Ok` while its bootstrap rule has not ended, its store knows no
+    /// voter (read from the state Raft loaded, never from its metrics) and it holds no
+    /// `platform/raft` row (whose a row is cannot be told without a voter); else why not. A store
+    /// whose membership or rows cannot be read takes nothing.
+    pub async fn joins_without_data(&self) -> Result<(), crate::leader::Dropped> {
+        if !self.latch_open() {
+            return Err("this replica has applied its own addition");
+        }
+        match knows_voters(&self.store).await {
+            Ok(false) => {}
+            Ok(true) => return Err("this replica knows a voter"),
+            Err(_) => return Err("this replica's membership cannot be read now"),
+        }
+        if !self.raft_rows()?.is_empty() {
+            return Err("this replica holds member records");
+        }
+        Ok(())
+    }
+
+    /// What becomes of `said`, the answer of `named` (the leader this replica's section names) to
+    /// `Cluster.Leader` (#404, Q381 a, Q389 b), checked by the caller as `named`'s own answer
+    /// ([`crate::leader::ask_named`]). Nothing unless the replica joins without data
+    /// ([`Wired::joins_without_data`], checked again here). `FOLLOWS` holds the leader it names
+    /// as the replica's introduction (renewed when it is the one held), unless that leader is
+    /// this replica (its id) or `named` itself (its id, its node or its key); `LEADS` ends an
+    /// introduction `named` made (the bootstrap rule takes `named`); `NONE` takes nothing and
+    /// leaves the one held to its life.
+    pub async fn take_named(&self, named: &Member, said: Said) -> NameTaken {
+        if let Err(why) = self.joins_without_data().await {
+            return NameTaken::Nothing(why);
+        }
+        match said {
+            Said::None => NameTaken::Nothing("the named leader names no leader"),
+            Said::Leads => {
+                self.introductions.end_named();
+                NameTaken::Ended
+            }
+            Said::Follows(n) if n.id == self.store.id() => {
+                NameTaken::Nothing("the named leader named this member")
+            }
+            Said::Follows(n)
+                if n.id == named.id
+                    || n.at.node == named.node
+                    || torngat_pki::digest_eq(&n.at.spki_sha256, &named.spki_sha256) =>
+            {
+                NameTaken::Nothing("the named leader named itself as one it follows")
+            }
+            Said::Follows(n) => {
+                let leader = n.member();
+                let new = self
+                    .introductions
+                    .hold_named(leader.clone(), std::time::Instant::now());
+                NameTaken::Introduced { leader, new }
+            }
+        }
     }
 
     /// Whether the bootstrap rule has ended for good on this replica's listeners (read only: it
@@ -147,14 +229,7 @@ impl Wired {
     /// introduction (renewed when it is the one held) while they do not and it may be; else
     /// dropped. Known or dropped, an introduction held ends (a round agreed on another leader).
     pub fn take_agreed(&self, leader: &Named) -> Taken {
-        let rows = torngat_members::raft_prefix()
-            .map_err(|_| "the records' prefix")
-            .and_then(|p| {
-                self.store
-                    .local_view(&[p])
-                    .map_err(|_| "the records cannot be read now")
-            })
-            .map(|v| v.into_stale_rows());
+        let rows = self.raft_rows();
         let votes = crate::leader::votes_here(&self.store, leader.id);
         let taken = match rows.and_then(|rows| crate::leader::judge(leader, rows, votes)) {
             Ok(Judged::Known) => Taken::Known,
@@ -177,8 +252,10 @@ impl Wired {
     }
 
     /// The leader introduced to this replica now ([`crate::leader::Introductions::current`]; an
-    /// introduction found ended is cleared). `None` too when the records cannot be read.
+    /// introduction found ended is cleared, and one a named leader made once the bootstrap rule
+    /// has ended). `None` too when the records cannot be read.
     pub fn introduced(&self) -> Option<Member> {
+        self.latch_open();
         let (records, left_out) = self.roster.members_with_left_out()?;
         self.introductions.current(
             &records,

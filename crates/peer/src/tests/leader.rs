@@ -1119,3 +1119,515 @@ fn an_introduction_lasts_over_a_pinned_voting_standby_record() {
     );
     assert_eq!(slot.held(), None);
 }
+
+// ---------- a joining replica with no data (#404) ----------
+
+/// A joining replica of member 2, with no record of anyone, its store initialized with `voters`
+/// (none: no data); the leader its section names (`l`, id 1 at `127.0.0.1`); and the credentials
+/// of `l` and of another controller `c3`.
+struct Joining {
+    wired: Arc<Wired>,
+    named: Member,
+    l: Cred,
+    c3: Cred,
+    _dir: TempDir,
+}
+
+async fn joining(c: &Cluster, voters: &[NodeId]) -> Joining {
+    let now = OffsetDateTime::now_utc();
+    let (l, n2, c3) = (
+        Cred::new(&c.ca, "l1", now),
+        Cred::new(&c.ca, "n2", now),
+        Cred::new(&c.ca, "c3", now),
+    );
+    let dir = TempDir::new().unwrap();
+    let wired = Wired::open(
+        dir.path(),
+        2,
+        c.uid,
+        c.ca.cert_der(),
+        n2.cert(&c.ca),
+        torngat_store::default_config(),
+    )
+    .await
+    .unwrap();
+    if !voters.is_empty() {
+        init_voters(&wired.store, voters).await;
+    }
+    // The stored roster answers once it has read the store (none before: every call refused).
+    until("the roster reads the store", || {
+        wired.roster.members().is_some()
+    })
+    .await;
+    Joining {
+        wired: Arc::new(wired),
+        named: named_by(1, &l, 1).member(),
+        l,
+        c3,
+        _dir: dir,
+    }
+}
+
+impl Joining {
+    fn bootstrap(&self) -> Bootstrap {
+        Bootstrap {
+            leader: self.named.clone(),
+        }
+    }
+
+    /// The named leader's `FOLLOWS` of member `id`, of `cred`'s node and key, at `127.0.0.<k>`.
+    fn follows(&self, id: NodeId, cred: &Cred, k: u8) -> Said {
+        Said::Follows(named_by(id, cred, k))
+    }
+
+    async fn take(&self, said: Said) -> crate::leader::NameTaken {
+        self.wired.take_named(&self.named, said).await
+    }
+}
+
+fn nothing(t: &crate::leader::NameTaken) -> bool {
+    matches!(t, crate::leader::NameTaken::Nothing(_))
+}
+
+/// #404 U1 (Q389 b). A replica that knows a voter takes no leader on its named leader's word, nor
+/// one whose bootstrap rule has ended; and the loop asks no one then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_leader_is_taken_by_name_once_voters_are_known() {
+    let c = Cluster::new();
+    let j = joining(&c, &[1, 2]).await;
+    let t = j.take(j.follows(3, &j.c3, 3)).await;
+    assert!(nothing(&t), "{t:?}");
+    assert_eq!(j.wired.introductions().held(), None);
+    // The loop: no call, and it ends.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let timing = crate::leader::AskTiming {
+        first: Duration::ZERO,
+        every: Duration::from_millis(10),
+        wait: Duration::from_secs(1),
+        quiet: Duration::from_secs(60),
+    };
+    let counted = calls.clone();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::leader::run_named(&j.wired, &j.named, timing, move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { Ok(Said::None) }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    j.wired.store.shutdown().await.unwrap();
+
+    // No voter, the bootstrap rule ended.
+    let j = joining(&c, &[]).await;
+    j.wired.end_bootstrap();
+    let t = j.take(j.follows(3, &j.c3, 3)).await;
+    assert!(nothing(&t), "{t:?}");
+    assert_eq!(j.wired.introductions().held(), None);
+    j.wired.store.shutdown().await.unwrap();
+}
+
+/// #404 U2. Only the named leader's own answer introduces: one of another sender, request or
+/// cluster is not taken as its answer, and a malformed one is not read; `NONE` holds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_named_leader_s_own_answer_introduces() {
+    let c = Cluster::new();
+    let j = joining(&c, &[]).await;
+    let nonce = [5u8; 16];
+    let good = LeaderReply {
+        envelope: Some(envelope(&c.uid, 1, 2)),
+        nonce: nonce.to_vec(),
+        ..crate::leader::to_wire(j.follows(3, &j.c3, 3))
+    };
+    let d = &j.wired.dialer;
+    let sent = d.envelope(1).protocol;
+    assert_eq!(
+        d.accept_leader(1, sent, &nonce, &good),
+        Ok(j.follows(3, &j.c3, 3))
+    );
+    for change in [
+        (|r: &mut LeaderReply| r.envelope.as_mut().unwrap().from_id = 3) as fn(&mut LeaderReply),
+        |r| r.nonce = vec![6; 16],
+        |r| r.envelope.as_mut().unwrap().cluster_uid = vec![0; 16],
+        |r| r.leader_spki_sha256 = "zz".repeat(32),
+        |r| r.leader_node = String::new(),
+        |r| r.leader_id = 0,
+    ] {
+        let mut r = good.clone();
+        change(&mut r);
+        assert!(d.accept_leader(1, sent, &nonce, &r).is_err(), "{r:?}");
+    }
+    let t = j.take(Said::None).await;
+    assert!(nothing(&t), "{t:?}");
+    assert_eq!(j.wired.introductions().held(), None);
+    j.wired.store.shutdown().await.unwrap();
+}
+
+/// #404 U3. The named leader never introduces the asker, nor itself: its id, its node under
+/// another id, or its key under another id and node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_named_leader_never_names_itself_the_asker_or_its_own_key() {
+    let c = Cluster::new();
+    let j = joining(&c, &[]).await;
+    let n2 = Cred::new(&c.ca, "n2", OffsetDateTime::now_utc());
+    let own_node = Named {
+        id: 9,
+        at: Recorded {
+            node: j.l.node.clone(),
+            ..named_by(9, &j.c3, 9).at
+        },
+    };
+    let own_key = Named {
+        id: 9,
+        at: Recorded {
+            spki_sha256: j.l.spki(),
+            ..named_by(9, &j.c3, 9).at
+        },
+    };
+    for said in [
+        j.follows(2, &n2, 2),
+        j.follows(1, &j.c3, 3),
+        Said::Follows(own_node),
+        Said::Follows(own_key),
+    ] {
+        let t = j.take(said.clone()).await;
+        assert!(nothing(&t), "{said:?}: {t:?}");
+        assert_eq!(j.wired.introductions().held(), None, "{said:?}");
+    }
+    j.wired.store.shutdown().await.unwrap();
+}
+
+/// #404 U4. A leader taken by name makes an append or a snapshot under its id, and no other call;
+/// its node with another key is refused; another caller is judged as before; the named leader is
+/// still taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_taken_by_name_makes_an_append_or_a_snapshot_and_nothing_else() {
+    let c = Cluster::new();
+    let j = joining(&c, &[]).await;
+    let now = OffsetDateTime::now_utc();
+    let certs = |cred: &Cred| chain(&c.ca, &cred.issued);
+    let gate = j.wired.authority(Some(j.bootstrap()));
+    let stranger = Cred::new(&c.ca, "m7", now);
+    let all = [
+        Call::Append,
+        Call::Vote,
+        Call::PreVote,
+        Call::TransferLeader,
+        Call::Snapshot,
+        Call::ReadIndex,
+        Call::Recovered,
+        Call::RenewPeer,
+        Call::ControllerKeys,
+        Call::ApiCertificate,
+        Call::Leader,
+    ];
+    let judged = |gate: &Authority| -> Vec<Result<Caller, Refusal>> {
+        [&j.l, &stranger]
+            .iter()
+            .flat_map(|cred| all.iter().map(|call| gate.admit(Some(&certs(cred)), *call)))
+            .collect()
+    };
+    let before = judged(&gate);
+    let t = j.take(j.follows(3, &j.c3, 3)).await;
+    assert!(
+        matches!(t, crate::leader::NameTaken::Introduced { new: true, .. }),
+        "{t:?}"
+    );
+    assert_eq!(j.wired.introductions().held_by_name(), Some(true));
+    for call in all {
+        let got = gate.admit(Some(&certs(&j.c3)), call);
+        if matches!(call, Call::Append | Call::Snapshot) {
+            assert_eq!(got.map(|c| c.id), Ok(3), "{call:?}");
+        } else {
+            assert_eq!(got, Err(Refusal::NotAllowed), "{call:?}");
+        }
+    }
+    let other_key = Cred::new(&c.ca, "c3", now);
+    assert_eq!(
+        gate.admit(Some(&certs(&other_key)), Call::Append),
+        Err(Refusal::NotMember)
+    );
+    assert_eq!(judged(&gate), before, "another caller judged otherwise");
+    assert_eq!(
+        gate.admit(Some(&certs(&j.l)), Call::Append).map(|c| c.id),
+        Ok(1)
+    );
+    j.wired.store.shutdown().await.unwrap();
+}
+
+/// #404 U5. A by-name introduction follows what the named leader says: the same leader again
+/// renews it, another replaces it, `LEADS` ends it at once; `NONE` leaves it held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_by_name_introduction_follows_what_the_named_leader_says() {
+    let c = Cluster::new();
+    let j = joining(&c, &[]).await;
+    let c4 = Cred::new(&c.ca, "c4", OffsetDateTime::now_utc());
+    let held = || j.wired.introduced().map(|m| m.id);
+    let new = |t: &crate::leader::NameTaken| match t {
+        crate::leader::NameTaken::Introduced { new, .. } => Some(*new),
+        _ => None,
+    };
+    assert_eq!(new(&j.take(j.follows(3, &j.c3, 3)).await), Some(true));
+    assert_eq!(held(), Some(3));
+    assert_eq!(new(&j.take(j.follows(3, &j.c3, 3)).await), Some(false));
+    assert_eq!(new(&j.take(j.follows(4, &c4, 4)).await), Some(true));
+    assert_eq!(held(), Some(4));
+    assert!(nothing(&j.take(Said::None).await));
+    assert_eq!(held(), Some(4));
+    assert_eq!(j.take(Said::Leads).await, crate::leader::NameTaken::Ended);
+    assert_eq!(held(), None);
+    j.wired.store.shutdown().await.unwrap();
+}
+
+/// #404 U6. A by-name introduction ends with its life; with a voter known, it lasts while the
+/// records do not take it, as a round's does; it ends at once when the bootstrap rule ends, while
+/// a round's introduction does not; it is never written: a replica opened again holds none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_by_name_introduction_ends_with_its_life_its_records_and_the_addition() {
+    let slot = Introductions::with_life(Duration::from_secs(60));
+    let t0 = Instant::now();
+    let none = LeftOut::default();
+    let e = record(10, Kind::Controller);
+    assert!(slot.hold_named(e.clone(), t0));
+    assert_eq!(
+        slot.current(&[], &none, |_| false, t0 + Duration::from_secs(59)),
+        Some(e.clone())
+    );
+    assert_eq!(
+        slot.current(&[], &none, |_| false, t0 + Duration::from_secs(61)),
+        None
+    );
+    // Its record, pinned with its key: lasts while it does not vote here, ends once it does.
+    assert!(slot.hold_named(e.clone(), t0));
+    let held = vec![e.clone()];
+    assert_eq!(slot.current(&held, &none, |_| false, t0), Some(e.clone()));
+    assert_eq!(slot.current(&held, &none, |_| true, t0), None);
+    // The bootstrap rule ends: a by-name one ends, a round's is kept.
+    assert!(slot.hold_named(e.clone(), t0));
+    slot.end_named();
+    assert_eq!(slot.held(), None);
+    assert!(slot.hold(e.clone(), t0));
+    slot.end_named();
+    assert_eq!(slot.held(), Some(e.clone()));
+
+    // On a joining replica: the latch ends it for the gate and the source filter.
+    let c = Cluster::new();
+    let j = joining(&c, &[]).await;
+    let gate = j.wired.authority(Some(j.bootstrap()));
+    j.take(j.follows(3, &j.c3, 3)).await;
+    assert!(gate.admits_source(ip(3)));
+    j.wired.end_bootstrap();
+    assert!(!gate.admits_source(ip(3)));
+    assert_eq!(
+        gate.admit(Some(&chain(&c.ca, &j.c3.issued)), Call::Append),
+        Err(Refusal::NotMember)
+    );
+    assert_eq!(j.wired.introductions().held(), None);
+    j.wired.store.shutdown().await.unwrap();
+    // Closed by a listener's own reading (its replica's addition applied), the same.
+    let j = joining(&c, &[]).await;
+    let gate = j.wired.authority(Some(j.bootstrap()));
+    j.take(j.follows(3, &j.c3, 3)).await;
+    assert!(j.wired.latch().ends(true));
+    assert!(!gate.admits_source(ip(3)));
+    assert_eq!(j.wired.introductions().held(), None);
+    j.wired.store.shutdown().await.unwrap();
+    // Never written: a replica that held one, opened again, holds none.
+    let j = joining(&c, &[]).await;
+    j.take(j.follows(3, &j.c3, 3)).await;
+    assert_eq!(j.wired.introductions().held().map(|m| m.id), Some(3));
+    let path = j._dir.path().to_path_buf();
+    j.wired.store.shutdown().await.unwrap();
+    let again = Wired::open(
+        &path,
+        2,
+        c.uid,
+        c.ca.cert_der(),
+        Cred::new(&c.ca, "n2", OffsetDateTime::now_utc()).cert(&c.ca),
+        torngat_store::default_config(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.introductions().held(), None);
+    again.store.shutdown().await.unwrap();
+}
+
+/// #404 U7. A round replaces or ends a by-name introduction: one the records take, or one dropped,
+/// ends it; another introduced replaces it, as a round's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_replaces_or_ends_a_by_name_introduction() {
+    let c = Cluster::new();
+    let r = replica(&c).await;
+    let now = OffsetDateTime::now_utc();
+    let d = Cred::new(&c.ca, "m9", now);
+    let e = Cred::new(&c.ca, "m10", now);
+    let slot = r.wired.introductions();
+    slot.hold_named(named_by(9, &d, 9).member(), Instant::now());
+    assert_eq!(
+        r.wired.take_agreed(&named_by(1, &r.creds[&1], 1)),
+        Taken::Known
+    );
+    assert_eq!(slot.held(), None);
+    slot.hold_named(named_by(9, &d, 9).member(), Instant::now());
+    assert!(matches!(
+        r.wired.take_agreed(&named_by(9, &r.creds[&3], 9)),
+        Taken::Dropped(_)
+    ));
+    assert_eq!(slot.held(), None);
+    slot.hold_named(named_by(9, &d, 9).member(), Instant::now());
+    assert_eq!(
+        r.wired.take_agreed(&named_by(10, &e, 10)),
+        Taken::Introduced(true)
+    );
+    assert_eq!(slot.held().map(|m| m.id), Some(10));
+    assert_eq!(slot.held_by_name(), Some(false));
+    r.wired.store.shutdown().await.unwrap();
+}
+
+/// #404 U8. Before TLS: a leader taken by name reaches the handshake from its address, no other
+/// address does, and it is closed once its introduction ends (`LEADS`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_source_filter_takes_a_leader_taken_by_name_and_closes_with_it() {
+    let c = Cluster::new();
+    let j = joining(&c, &[]).await;
+    let gate = j.wired.authority(Some(j.bootstrap()));
+    assert!(gate.admits_source(ip(1)));
+    assert!(!gate.admits_source(ip(3)));
+    j.take(j.follows(3, &j.c3, 3)).await;
+    assert!(gate.admits_source(ip(3)));
+    assert!(!gate.admits_source(ip(4)));
+    assert!(j.wired.authority(None).admits_source(ip(3)), "shared");
+    j.take(Said::Leads).await;
+    assert!(!gate.admits_source(ip(3)));
+    assert!(gate.admits_source(ip(1)));
+    j.wired.store.shutdown().await.unwrap();
+}
+
+/// `d`'s member asks `to` which leader it follows, as a joining member asks the leader it was
+/// named: from `127.0.0.<from>`, within 5 s.
+async fn ask_from(d: &Dialer, to: &Member, from: u8) -> Result<Said, crate::dial::CallError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    crate::leader::ask_named(d, to, ip(from), &[4; 16], deadline).await
+}
+
+/// #404 U9. On sockets: a joining member asks its named leader from its own address and gets its
+/// answer (the leader's listener closes no source, admits the call); one not in the named leader's
+/// membership is refused; a named leader without a naming refuses the call as unknown; one that
+/// does not vote answers `NONE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_member_asks_its_named_leader_from_its_own_address() {
+    let mut c = Cluster::new();
+    for id in 1..=5 {
+        c.add(id, Kind::Controller).await;
+    }
+    c.leader = Some(Arc::new(|| Box::pin(async { follows(9) })));
+    c.start(1, None).await;
+    lead_alone(c.store(1)).await;
+    // Member 3: a naming, but a learner of member 1 (it does not vote).
+    c.start(
+        3,
+        Some(Bootstrap {
+            leader: c.record(1),
+        }),
+    )
+    .await;
+    c.store(1)
+        .raft()
+        .add_learner(3, Node::default(), true)
+        .await
+        .unwrap();
+    // Member 4: no naming.
+    c.leader = None;
+    c.start(
+        4,
+        Some(Bootstrap {
+            leader: c.record(1),
+        }),
+    )
+    .await;
+    c.store(1)
+        .raft()
+        .add_learner(4, Node::default(), true)
+        .await
+        .unwrap();
+    // Member 2, the asker: a learner of member 1. Member 5 is in no membership.
+    c.store(1)
+        .raft()
+        .add_learner(2, Node::default(), false)
+        .await
+        .unwrap();
+    let (asker, stranger) = (c.dialer(2), c.dialer(5));
+    let admitted = get(&c.stats(1).admitted_calls);
+    assert_eq!(ask_from(&asker, &c.record(1), 2).await.unwrap(), follows(9));
+    assert_eq!(get(&c.stats(1).refused_source), 0);
+    assert!(get(&c.stats(1).admitted_calls) > admitted);
+    let e = ask_from(&stranger, &c.record(1), 5).await.unwrap_err();
+    assert!(
+        matches!(&e, crate::dial::CallError::Status { code, .. } if *code == Code::PermissionDenied),
+        "{e:?}"
+    );
+    let e = ask_from(&asker, &c.record(4), 2).await.unwrap_err();
+    assert!(
+        matches!(&e, crate::dial::CallError::Status { code, .. } if *code == Code::Unimplemented),
+        "{e:?}"
+    );
+    assert_eq!(ask_from(&asker, &c.record(3), 2).await.unwrap(), Said::None);
+    c.stop_all().await;
+}
+
+/// #404 U10. A join that gets its first data before the first ask asks no one; once the replica
+/// knows a voter, the loop ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_that_gets_its_data_in_time_asks_no_one() {
+    let c = Cluster::new();
+    for first in [Duration::from_millis(500), Duration::ZERO] {
+        let j = joining(&c, &[]).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let timing = crate::leader::AskTiming {
+            first,
+            every: Duration::from_millis(20),
+            wait: Duration::from_secs(1),
+            quiet: Duration::from_secs(60),
+        };
+        let (w, named, counted) = (j.wired.clone(), j.named.clone(), calls.clone());
+        let task = tokio::spawn(async move {
+            crate::leader::run_named(&w, &named, timing, move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async { Ok(Said::None) }
+            })
+            .await;
+        });
+        if first.is_zero() {
+            until("an ask", || calls.load(Ordering::SeqCst) >= 2).await;
+        }
+        // Its first data: Raft's first membership names a voter.
+        init_voters(&j.wired.store, &[2]).await;
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the loop did not end once a voter was known")
+            .unwrap();
+        if !first.is_zero() {
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "asked before its first period"
+            );
+        }
+        j.wired.store.shutdown().await.unwrap();
+    }
+}
+
+/// #404 U11. A connection closed for its source address: on a joining listener, at warn once, then
+/// held back within the minute; on any other listener, at debug.
+#[test]
+fn a_joining_listener_warns_of_a_refused_source_once_a_minute() {
+    use crate::listen::{SourceLine, source_line};
+    let log = crate::LogLimit::default();
+    assert_eq!(source_line(true, &log), SourceLine::Warn(0));
+    assert_eq!(source_line(true, &log), SourceLine::Debug);
+    assert_eq!(source_line(true, &log), SourceLine::Debug);
+    let other = crate::LogLimit::default();
+    assert_eq!(source_line(false, &other), SourceLine::Debug);
+    assert_eq!(other.keys(), 0, "a listener not joining keeps no count");
+}

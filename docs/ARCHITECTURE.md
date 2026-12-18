@@ -908,6 +908,18 @@ instance's link cleared (one transaction).
   which relays it from a fresh report only in `status.member_fault`; `Register` stamps `status.member_fault_since`
   when it changes, and the member role's health shows `error`, `cannot_catch_up` (#141 PR 2, Q261). The node's word:
   shown, acted on by nothing.
+- A joining member with no data (#404, Q381 a, Q389 b; `torngat_peer::leader::follow_named`, spawned by
+  `Standby::start`): it holds no record and knows no voter, so it cannot make a round, and its listener takes only
+  the leader its instruction named. If the lead has moved before its first data, it asks that leader alone
+  (`Cluster.Leader`, 10 s after its start and every 10 s, each within 8 s, over a new connection from its own peer
+  address) which leader it follows, while its store knows no voter, holds no `platform/raft` row and has not
+  applied its own addition. The leader it names (never the asker, never the named leader itself) is held in the
+  same slot as a round's introduction, on the same terms (an append or a snapshot under its id, its address taken
+  before TLS, 60 s from the last answer that names it); `LEADS` ends it, and so does the member's own addition
+  applied, where the named leader's rule ends. Once the member knows a voter, nothing more is taken by name and
+  nothing renewed: the one held runs on under #141's terms. A named leader that is down, removed or no longer votes
+  names no one; the member then logs at warn, once a minute after 60 s without data, and its listener logs the
+  connections it closes for their address at warn too (once a minute) while it joins.
 - Removal of a voter: one rule (`torngat_members::voter_removal`), checked by the API when the role is taken
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a
@@ -944,7 +956,7 @@ instance's link cleared (one transaction).
   that does not vote on its peer connection to the leader (`Cluster.RenewPeer`).
   `node.json` holds a member section (version, Raft id, cluster uid, kind, a non-voting member's
   address and, until its store has applied its own addition to the membership, the leader named
-  in its instruction); `run` refuses a
+  in its instruction, which a member with no data also asks which leader it follows, #404); `run` refuses a
   store whose cluster uid is not the section's, and a non-voting member whose store knows no voter
   and whose section names no leader (it lost its store: it is renewed, `torngat member renew`, or made a member again through the role).
   A member whose store cannot start runs on as a plain node, still acting on what it is told, and
