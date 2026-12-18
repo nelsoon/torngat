@@ -689,6 +689,68 @@ async fn a_standby_named_to_a_standby_made_a_controller_takes_the_log_by_appends
     assert_eq!(refused, (0, 0, 0));
 }
 
+/// #404, today's behaviour (to confirm, not a fix: the owner decides). The controller `m3` is
+/// given its record and its instruction while member 1 leads (the instruction names member 1),
+/// then the lead moves to member 2, whose reconciler adds `m3` as a learner. `m3` knows no voter,
+/// so its listener takes only member 1, which no longer sends: member 2's connections are closed
+/// before TLS (`refused_source`, counted with a debug log line only), `m3` takes no data, a
+/// blocking `add_learner` from member 2 does not complete, and its record stays `learner`. Once
+/// the lead is back on member 1, `m3` catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_named_to_a_leader_that_lost_the_lead_takes_nothing_from_the_new_one() {
+    let c = Cluster::new().await;
+    let mut first = c.first().await;
+    let s1 = first.store().clone();
+    let mut second = second_voter(&c, &s1).await;
+
+    // `m3`'s record and instruction while member 1 leads; then the lead moves, before the add.
+    c.member_record_of(&s1, 3, MemberKind::Controller).await;
+    let mut joining = c.start(3, Some(c.bootstrap())).await;
+    s1.transfer_leader(2, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let s2 = second.store().clone();
+    leading(&s2).await;
+    reconcile_until(&s2, 3, MemberState::Learner).await;
+    let r = put(&s2, "after").await;
+    let took = joining
+        .store()
+        .raft()
+        .wait(Some(Duration::from_secs(10)))
+        .applied_index_at_least(Some(r), "applied")
+        .await;
+    let blocking = tokio::time::timeout(
+        Duration::from_secs(5),
+        s2.raft().add_learner(3, Node::default(), true),
+    )
+    .await;
+    let m = torngat_members::read(&s2).await.unwrap();
+    let (log, _, _) = joining.store().progress();
+    let source = joining.stats.refused_source.load(Ordering::Relaxed);
+    assert!(took.is_err(), "m3 took member 2's write {r}");
+    assert!(blocking.is_err(), "a blocking add_learner completed");
+    assert_eq!(state(&m, 3), Some(MemberState::Learner));
+    assert_eq!(log, 0, "m3 holds no log");
+    assert!(!torngat_peer::knows_voters(joining.store()).await.unwrap());
+    // Refused before TLS, never by the gate.
+    assert!(
+        source > 0,
+        "member 2's connections were not refused by address"
+    );
+    assert_eq!(joining.refused(), 0);
+
+    // The lead back on member 1: `m3` takes the log.
+    s2.transfer_leader(1, Duration::from_secs(20))
+        .await
+        .unwrap();
+    leading(&s1).await;
+    let r = put(&s1, "back").await;
+    applied(joining.store(), r).await;
+    joining.stop().await;
+    second.stop().await;
+    first.stop().await;
+}
+
 /// Q126 a. A standby added to a leader whose log is far shorter than `READY_LAG`, whose copy
 /// never answers (its store and listener not started), is a learner in Raft and stays `learner`:
 /// the leader's own metrics show it matched nothing, so it received no data and is not `ready`.

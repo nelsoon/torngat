@@ -881,6 +881,68 @@ async fn named_leader_replica(
     (wired, Bootstrap { leader })
 }
 
+/// #404, today's behaviour (to confirm, not a fix: the owner decides). Member 2 joins as a
+/// learner, named to leader c1; the lead has moved to another controller voter, c3, which adds it
+/// and sends its first data. While the replica knows no voter, c3 is refused before TLS (no
+/// member's address) and by the gate as no member (the replica's records are empty); given a
+/// record of c3 there (the reading in the issue), as not allowed. Once the replica knows voters
+/// that do not include c3 (an earlier membership than the one c3 leads), c3 is refused as no
+/// member, or with its record as not in the membership. The named leader alone is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_replica_refuses_a_leader_other_than_the_one_named() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n2, c3) = (
+        Cred::new(&c.ca, "c1", now),
+        Cred::new(&c.ca, "n2", now),
+        Cred::new(&c.ca, "c3", now),
+    );
+    let new_leader = Member {
+        id: 3,
+        node: c3.node.clone(),
+        address: address(3),
+        spki_sha256: c3.spki(),
+        kind: Kind::Controller,
+        removed: false,
+        learns: false,
+        removing: false,
+    };
+    for voters in [&[][..], &[1, 2][..]] {
+        let dir = TempDir::new().unwrap();
+        let (wired, b) = named_leader_replica(&c, &dir, &n2, &c1, voters, false).await;
+        let knows = !voters.is_empty();
+        assert_eq!(crate::knows_voters(&wired.store).await.unwrap(), knows);
+        let gate = wired.authority(Some(b.clone()));
+        assert!(gate.admits_source(ip(1)));
+        assert!(!gate.admits_source(ip(3)), "knows voters: {knows}");
+        let recorded = Authority::new(
+            wired.store.clone(),
+            c.uid,
+            StaticRoster::new(vec![new_leader.clone()]),
+        )
+        .with_bootstrap(b);
+        let with_record = if knows {
+            Refusal::NotInMembership
+        } else {
+            Refusal::NotAllowed
+        };
+        for call in [Call::Append, Call::Snapshot] {
+            assert_eq!(gate.admit(Some(&certs(&c, &c1)), call).unwrap().id, 1);
+            assert_eq!(
+                gate.admit(Some(&certs(&c, &c3)), call),
+                Err(Refusal::NotMember),
+                "knows voters: {knows}, {call:?}"
+            );
+            assert_eq!(
+                recorded.admit(Some(&certs(&c, &c3)), call),
+                Err(with_record.clone()),
+                "knows voters: {knows}, {call:?}"
+            );
+        }
+        wired.store.shutdown().await.unwrap();
+    }
+}
+
 /// Q125 a. A replica that knows a voter but has not applied its own addition (its first data
 /// stopped before the leader's record: here a membership of two voters that it alone cannot
 /// commit) still takes the leader it was named, by its pinned key, for an append or a snapshot,
