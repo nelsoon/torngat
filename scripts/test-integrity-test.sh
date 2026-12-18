@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Test for the by-name check of scripts/test-integrity.sh: a scratch repository whose branches
 # remove, rename, add and move tests (also to a new file, and with the file renamed), with the
-# attribute on several lines or on the fn's own line, and in a file with a non-ASCII name.
-# Usage: scripts/test-integrity-test.sh [SCRIPT] (SCRIPT defaults to scripts/test-integrity.sh; pass the previous copy to see the cases it misses.)
+# attribute on several lines, on the fn's own line, after another or before a comment, and in a
+# file with a non-ASCII name.
+# Usage: scripts/test-integrity-test.sh [SCRIPT] (SCRIPT defaults to scripts/test-integrity.sh;
+# pass the previous copy to see the cases it misses.)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 script=$(realpath "${1:-scripts/test-integrity.sh}")
@@ -39,6 +41,14 @@ mod tests {
 
     #[test]
     fn after_string() {}
+
+    #[test] // see (note
+    fn commented() {}
+
+    #[test]
+    fn after_comment() {}
+
+    #[cfg(test)] #[test] fn two_attrs() {}
 }
 RS
 echo 'fn other() {}' >crates/x/src/other.rs
@@ -83,10 +93,14 @@ sub 's/fn keeps_one_line/fn renamed_one_line/'
 check 1 "a renamed test whose attribute is on the fn's line" 'removes or renames tests: keeps_one_line'
 sub 's/fn after_string/fn renamed_after_string/'
 check 1 "a renamed test after a string line that looks like an attribute" 'removes or renames tests: after_string'
+sub 's/fn after_comment/fn renamed_after_comment/'
+check 1 "a renamed test after an attribute with an open bracket in a comment" 'removes or renames tests: after_comment'
+sub 's/fn two_attrs/fn renamed_two_attrs/'
+check 1 "a renamed test whose attribute follows another on its line" 'removes or renames tests: two_attrs'
 sed -i 's/fn keeps_utf8/fn renamed_utf8/' crates/x/src/ünï.rs
 check 1 "a renamed test in a file with a non-ASCII name" 'removes or renames tests: keeps_utf8'
 rm crates/x/src/lib.rs
-check 1 "a file with tests deleted" 'removes or renames tests: after_string keeps_multi_line keeps_one keeps_one_line keeps_two string_holder'
+check 1 "a file with tests deleted" 'removes or renames tests: after_comment after_string commented keeps_multi_line keeps_one keeps_one_line keeps_two string_holder two_attrs'
 echo '// a comment' >>crates/x/src/other.rs
 check 0 "a change with no test touched" 'test-integrity: ok'
 
