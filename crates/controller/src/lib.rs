@@ -21,6 +21,7 @@ mod images;
 mod interfaces;
 pub mod join;
 pub mod join_pass;
+pub mod join_service;
 pub mod key_files;
 pub mod keys;
 pub mod leader;
@@ -35,6 +36,7 @@ pub mod reachability;
 pub mod removals;
 mod scheduler;
 mod service;
+pub mod signing;
 pub mod storage;
 pub mod sync_history;
 pub mod sync_plan;
@@ -55,7 +57,8 @@ use uuid::Uuid;
 pub use deletes::finish_deletes_once;
 pub use disks::disks_once;
 pub use images::images_once;
-pub use join::{JoinService, expire_join_tokens_once, serve_join};
+pub use join::expire_join_tokens_once;
+pub use join_service::{JoinService, serve_join};
 pub use scheduler::{ScheduleError, schedule_once};
 pub use service::{ControlService, create_first_node};
 pub use tls::CertSlot;
@@ -134,7 +137,9 @@ pub struct Controller {
     platform_key: Arc<PlatformKey>,
     /// Image uploads, if this controller keeps them.
     pub uploads: Option<torngat_uploads::Uploads>,
-    /// The cluster CA, if this controller renews node certificates.
+    /// The cluster CA, if this controller holds it: for the keys it gives a controller member
+    /// (`controller_keys`). The control service reaches it only through the operations that sign,
+    /// on [`Controller::seam`] ([`Controller::with_ca`]).
     ca: Option<Arc<torngat_pki::Ca>>,
     /// The store's cluster uid: with it, nodes are told of their membership of the store's Raft
     /// group in their `Sync` stream.
@@ -260,8 +265,13 @@ impl Controller {
         self
     }
 
-    /// Renews node certificates with `ca` (`RenewCertificate`).
+    /// Holds `ca`: its handle gets the controller program's operations that sign with it
+    /// (`Node.RenewCertificate`, `Member.FirstCertificates`: [`signing::Signing`], #144 S2-3a-1;
+    /// the join's five, S2-3a-2), with one table of open TPM challenges for every join endpoint
+    /// that uses this handle.
     pub fn with_ca(mut self, ca: Arc<torngat_pki::Ca>) -> Self {
+        let signing = signing::Signing::new(self.store.clone(), ca.clone());
+        self.seam = self.seam.with_operations(Arc::new(signing));
         self.ca = Some(ca);
         self
     }
@@ -667,7 +677,7 @@ pub enum ServeError {
     Transport(#[from] tonic::transport::Error),
 }
 
-/// When a server stops ([`serve`], [`join::serve_join`]): at once it stops accepting (its
+/// When a server stops ([`serve`], [`join_service::serve_join`]): at once it stops accepting (its
 /// listening socket is closed, so new connections are refused by the kernel), then it ends once its
 /// connections have closed, or [`STOP_GRACE`] after the stop at the latest. Calls still running
 /// then (a node's sync stream) go on with the process, and end with the store.

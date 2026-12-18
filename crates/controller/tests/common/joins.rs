@@ -136,7 +136,11 @@ impl Joins {
                 JoinPass::with_bounds(leader, Arc::new(is_member), options.bounds)
                     .from(Some(ip(id)))
             });
-            let svc = JoinService::new(store.clone(), ca.clone()).unwrap();
+            let svc = JoinService::new(
+                torngat_seam::Seam::serving(store.clone(), None).with_operations(Arc::new(
+                    torngat_controller::signing::Signing::new(store.clone(), ca.clone()),
+                )),
+            );
             let serve = tokio::spawn(async move {
                 let _ =
                     torngat_controller::serve_join(svc, listener, slot, pass, Stop::never()).await;

@@ -73,7 +73,8 @@
 //! key, such as one that hands the store to another crate) is checked only where a site does it:
 //! the known case is the standby's `ask_leader` (`crates/torngatd/src/standby_api.rs`), which
 //! hands `wired.store` to the peer transport's leader call to ask for its API certificate
-//! (`Server.Certificate`, S2-3a); that file decides no site, so it has no side here.
+//! (`Server.Certificate`, a pull request of its own, Q364 c); that file decides no site, so it
+//! has no side here.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -160,6 +161,9 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/controller/src/images.rs", &[Scheduling]),
     ("crates/controller/src/interfaces.rs", &[Scheduling]),
     ("crates/controller/src/join.rs", &[Op("Join.*")]),
+    // The join endpoint's serving half (#144 S2-3a-2): it asks the join's operations on its
+    // handle.
+    ("crates/controller/src/join_service.rs", &[Serving]),
     ("crates/controller/src/level.rs", &[Controller]),
     ("crates/controller/src/member_certs.rs", &[Controller]),
     ("crates/controller/src/membership.rs", &[Controller]),
@@ -207,6 +211,8 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "scheduler_tick",
         &[Controller, Scheduling],
     ),
+    // The controller's start: it gives its handle the operations that sign (#144 S2-3a-1).
+    ("crates/controller/src/lib.rs", "with_ca", &[Controller]),
     // Node identities: read by every control call, written by the join, the renewal and the
     // controller's housekeeping.
     (
@@ -225,10 +231,17 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "expire_renewal_tokens_once",
         &[Controller],
     ),
+    // Read by `Register` (the serving side), the join, the renewal's operation (through
+    // `caller_identity`, #144 S2-3a-1) and the controller's renewal of its own node (`resign_due`).
     (
         "crates/controller/src/identity.rs",
         "identity_record",
-        &[Serving, Op("Join.*")],
+        &[
+            Serving,
+            Controller,
+            Op("Join.*"),
+            Op("Node.RenewCertificate"),
+        ],
     ),
     (
         "crates/controller/src/identity.rs",
@@ -262,6 +275,13 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         &[Serving],
     ),
     ("crates/controller/src/images.rs", "settings", &[Serving]),
+    // The operations that sign (#144 S2-3a-1): the renewal reads the node record itself; the
+    // first certificates are `member_certs::issue`'s.
+    (
+        "crates/controller/src/signing.rs",
+        "renew_certificate",
+        &[Op("Node.RenewCertificate")],
+    ),
     // Member certificates: the first ones and the server certificates are operations; a peer's
     // renewal comes in on the peer port.
     (
@@ -1968,7 +1988,8 @@ fn the_key_prefixes_of_each_side_are_pinned() {
 }
 
 /// The uses of `Seam::unbuilt_operation` (#144 S2-2, owner's decision Q331 a: the three
-/// operations of S2-2 are built, the others still take the store): (file, function, the
+/// operations of S2-2 are built, and the two of S2-3a-1, `Node.RenewCertificate` and
+/// `Member.FirstCertificates`; the others still take the store): (file, function, the
 /// operation it hands the store to, the pull request of step 2 that builds it and removes the
 /// use).
 const UNBUILT: &[(&str, &str, &str, &str)] = &[
@@ -2002,18 +2023,6 @@ const UNBUILT: &[(&str, &str, &str, &str)] = &[
         "LevelHold",
         "S2-3c",
     ),
-    (
-        "crates/controller/src/service.rs",
-        "issue_member_certificates",
-        "MemberCertificates",
-        "S2-3a",
-    ),
-    (
-        "crates/controller/src/service.rs",
-        "renew_certificate",
-        "RenewCertificate",
-        "S2-3a",
-    ),
 ];
 
 /// Keys a serving function that writes names only in a condition of its transaction, never in
@@ -2039,9 +2048,7 @@ const CONDITION_ONLY: &[(&str, &str, &str)] = &[
 const BUILT_BY: &[(&str, &str)] = &[
     ("AdminKeys", "S2-3c"),
     ("LevelHold", "S2-3c"),
-    ("MemberCertificates", "S2-3a"),
     ("Members", "S2-3c"),
-    ("RenewCertificate", "S2-3a"),
 ];
 
 /// S2-2 (spec-144-step2 5.3, test 2's ground): no function of the serving side calls a method of

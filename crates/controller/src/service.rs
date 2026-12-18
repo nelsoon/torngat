@@ -18,7 +18,7 @@ use torngat_proto::API_VERSION;
 use torngat_proto::protocol::{NOT_OF_FORM, Speaks};
 use torngat_proto::v1::control_server::Control;
 use torngat_proto::v1::*;
-use torngat_seam::{OpError, Seam, Unbuilt};
+use torngat_seam::{OpError, Seam};
 use torngat_store::{Kv, Precondition, StoreError};
 use uuid::Uuid;
 
@@ -418,23 +418,6 @@ impl ControlService {
     }
 }
 
-fn resign_status(e: identity::ResignError) -> Status {
-    use identity::ResignError as E;
-    match e {
-        E::NotEnrolled => Status::permission_denied("node is not enrolled with this key"),
-        E::AnotherEnrollment => another_enrollment(),
-        E::OtherKey => {
-            Status::permission_denied("the CSR is not for the key this node is enrolled with")
-        }
-        E::Changed => Status::aborted("the node's identity changed, retry"),
-        E::Pki(e @ (torngat_pki::PkiError::BadCsr | torngat_pki::PkiError::UnsupportedKey)) => {
-            Status::invalid_argument(e.to_string())
-        }
-        E::Store(e) => store_err(e),
-        e => internal(e),
-    }
-}
-
 pub(crate) fn internal(e: impl std::fmt::Display) -> Status {
     tracing::error!(error = %e, "control service internal error");
     Status::internal("internal error")
@@ -461,17 +444,26 @@ pub(crate) fn store_err(e: StoreError) -> Status {
 
 /// The answer to a node for a named operation of the controller program that refused or failed
 /// (`torngat_seam::OpError`): its refusal as `FAILED_PRECONDITION`, a conflict as `ABORTED` (try
-/// again), the store's errors as [`store_err`].
+/// again), the store's errors as [`store_err`]; the refusals of the operations that sign with the
+/// codes and messages the control service (#144 S2-3a-1) and the join endpoint (S2-3a-2) gave
+/// before them.
 pub(crate) fn op_status(e: OpError) -> Status {
     match e {
         e @ (OpError::Refused(_) | OpError::Holds(_)) => Status::failed_precondition(e.to_string()),
         OpError::Conflict(m) => Status::aborted(m),
+        OpError::Denied(m) => Status::permission_denied(m),
+        OpError::Invalid(m) => Status::invalid_argument(m),
+        OpError::Unavailable(m) => Status::unavailable(m),
+        OpError::Unimplemented(m) => Status::unimplemented(m),
+        OpError::Exists(m) => Status::already_exists(m),
+        OpError::NotFound(m) => Status::not_found(m),
+        OpError::Exhausted(m) => Status::resource_exhausted(m),
         OpError::Store(e) => store_err(e),
         e @ (OpError::Member(_) | OpError::Internal(_)) => internal(e),
     }
 }
 
-fn check_version(v: &str) -> Result<(), Status> {
+pub(crate) fn check_version(v: &str) -> Result<(), Status> {
     if v == API_VERSION {
         Ok(())
     } else {
@@ -1276,33 +1268,20 @@ impl Control for ControlService {
         let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let r = req.into_inner();
         check_version(&r.api_version)?;
-        let ca =
-            self.ctl.ca.as_ref().ok_or_else(|| {
-                Status::unimplemented("this controller does not renew certificates")
-            })?;
+        self.ctl.seam.renews_certificates().map_err(op_status)?;
         if !self.renewals.allow(&me.uid, Instant::now()) {
             return Err(Status::resource_exhausted(
                 "a certificate was asked for less than a minute ago",
             ));
         }
-        // Not while it is being removed (decommissioned first, then its identity goes).
-        let key = keys::node(&me).map_err(internal)?;
-        if let Some(v) = self.ctl.seam.get(&key).await.map_err(store_err)? {
-            let node: Node = serde_json::from_slice(&v.value).map_err(internal)?;
-            if node.status.phase == NodePhase::Decommissioned {
-                return Err(Status::permission_denied("node is decommissioned"));
-            }
-        }
-        // The caller's enrollment only (#181), as `Register`.
-        let current = identity::caller_identity(&self.ctl.seam, &me)
+        // `Node.RenewCertificate` (#144 S2-3a-1): not while the node is being removed, for the
+        // caller's enrollment only (#181) and its recorded key, on the controller program's reads.
+        let issued = self
+            .ctl
+            .seam
+            .renew_certificate(me.name.clone(), me.uid, r.csr_der)
             .await
-            .map_err(resign_status)?;
-        let now = OffsetDateTime::now_utc();
-        // `Node.RenewCertificate` is not built yet (S2-3a): it still takes the store.
-        let renewing = self.ctl.seam.unbuilt_operation(Unbuilt::RenewCertificate);
-        let issued = identity::reissue(renewing, ca, &me, &r.csr_der, current, now)
-            .await
-            .map_err(resign_status)?;
+            .map_err(op_status)?;
         tracing::info!(node = %me, not_after = %issued.not_after, "node certificate renewed");
         Ok(Response::new(JoinResponse {
             cert_chain_pem: issued.chain_pem,
@@ -1324,9 +1303,10 @@ impl Control for ControlService {
                 "member certificates are issued to the caller's own node only",
             ));
         }
-        let ca = self.ctl.ca.as_ref().ok_or_else(|| {
-            Status::unimplemented("this controller does not issue member certificates")
-        })?;
+        self.ctl
+            .seam
+            .issues_member_certificates()
+            .map_err(op_status)?;
         // Taken before the records are read, so that calls at once cannot pass it together.
         let taken = Instant::now();
         if !self.member_certs.allow(&me.uid, taken) {
@@ -1334,18 +1314,13 @@ impl Control for ControlService {
                 "member certificates were asked for less than a minute ago",
             ));
         }
-        let now = OffsetDateTime::now_utc();
-        // `Member.FirstCertificates` is not built yet (S2-3a): it still takes the store.
-        let issued = crate::member_certs::issue(
-            self.ctl.seam.unbuilt_operation(Unbuilt::MemberCertificates),
-            ca,
-            &me,
-            &der,
-            &r.peer_csr_der,
-            &r.controller_csr_der,
-            now,
-        )
-        .await;
+        // `Member.FirstCertificates` (#144 S2-3a-1), on the controller program's reads.
+        let issued = self
+            .ctl
+            .seam
+            .first_certificates(me.name.clone(), der, r.peer_csr_der, r.controller_csr_der)
+            .await
+            .map_err(op_status);
         if let Err(e) = &issued {
             // No answer from the store is neither a certificate nor a refusal.
             if e.code() == tonic::Code::Unavailable {
@@ -1354,11 +1329,11 @@ impl Control for ControlService {
             tracing::warn!(node = %me, error = %e.message(), "member certificates refused");
         }
         let issued = issued?;
-        tracing::info!(node = %me, member = issued.id, not_after = %issued.peer.not_after,
+        tracing::info!(node = %me, member = issued.member, not_after = %issued.peer.not_after,
             controller = issued.controller.is_some(), "member certificates issued");
         Ok(Response::new(MemberCertificates {
             peer_chain_pem: issued.peer.chain_pem,
-            member_id: issued.id,
+            member_id: issued.member,
             controller_chain_pem: issued.controller.map(|c| c.chain_pem).unwrap_or_default(),
         }))
     }
@@ -2226,6 +2201,148 @@ mod tests {
         assert!(writes.iter().any(|w| "store.put(k, v)".contains(w)));
     }
 
+    /// `ca }`, written with an escape: a brace alone in a string would unbalance the naive brace
+    /// count of other source scans (`tests/controller_key_report.rs`).
+    const CA_CLOSE: &str = "ca \u{7d}";
+
+    /// Whether `code` names the cluster CA, and how: the type (`torngat_pki::Ca`, or `Ca` as a
+    /// whole word, as a brace import names it), a field or binding reached as `.ca` or taken in a
+    /// struct pattern (`ca,`, `ca }`), the module that hands the CA's key on
+    /// (`controller_keys::`), or a call of one of the CA's signing methods (`sign_..`). Each
+    /// starts a word; `Ca` and `.ca` also end one.
+    fn names_the_ca(code: &str) -> Vec<&'static str> {
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        let found = |what: &str, starts_word: bool, ends_word: bool| {
+            code.match_indices(what).any(|(i, _)| {
+                let before = code[..i].chars().next_back();
+                let after = code[i + what.len()..].chars().next();
+                !(starts_word && before.is_some_and(ident))
+                    && !(ends_word && after.is_some_and(ident))
+            })
+        };
+        let forms: [(&'static str, bool, bool); 7] = [
+            ("torngat_pki::Ca", true, true),
+            ("Ca", true, true),
+            (".ca", false, true),
+            ("controller_keys::", true, false),
+            ("ca,", true, false),
+            (CA_CLOSE, true, false),
+            ("sign_", true, false),
+        ];
+        forms
+            .into_iter()
+            .filter(|(what, s, e)| found(what, *s, *e))
+            .map(|(what, _, _)| what)
+            .collect()
+    }
+
+    /// #144 S2-3a-1: the serving side's control code (the control service, its `Sync` streams and
+    /// the node index) names no CA. It reaches the certificates through the controller program's
+    /// operations (`Node.RenewCertificate`, `Member.FirstCertificates`) on its handle, which signs
+    /// on the other side. A source check, on the code without its comments and tests: a CA
+    /// reached under another name would pass it.
+    #[test]
+    fn the_serving_control_code_names_no_ca() {
+        let files = [
+            ("service.rs", include_str!("service.rs")),
+            ("sync_service.rs", include_str!("sync_service.rs")),
+            ("node_index.rs", include_str!("node_index.rs")),
+            ("node_index/sync.rs", include_str!("node_index/sync.rs")),
+            // #144 S2-3a-2: the join endpoint's serving half, and the pass of a join's
+            // connection to the leader, which it uses.
+            ("join_service.rs", include_str!("join_service.rs")),
+            ("join_pass.rs", include_str!("join_pass.rs")),
+        ];
+        let named: Vec<(&str, Vec<&str>)> = files
+            .iter()
+            .map(|(f, src)| (*f, names_the_ca(&without_comments(before_test_module(src)))))
+            .filter(|(_, n)| !n.is_empty())
+            .collect();
+        assert!(
+            named.is_empty(),
+            "serving control code names the CA: {named:?}"
+        );
+        // The matcher itself: each form is seen, and only where it starts (or is) a word.
+        assert_eq!(
+            names_the_ca(
+                "let a: &torngat_pki::Ca = x; let C { ca, s } = c; let D { s, ca } = c; \
+                 crate::controller_keys::send(); self.ctl.ca.as_ref(); k.sign_peer(p)"
+            ),
+            [
+                "torngat_pki::Ca",
+                "Ca",
+                ".ca",
+                "controller_keys::",
+                "ca,",
+                CA_CLOSE,
+                "sign_"
+            ]
+        );
+        assert_eq!(names_the_ca("use torngat_pki::{Ca, Issued};"), ["Ca"]);
+        assert!(
+            names_the_ca(
+                "self.cancelled; resign_status(e); torngat_pki::CaError; x.cab; Cargo; \
+                 my_controller_keys::x; { orca, data } { ecca }"
+            )
+            .is_empty()
+        );
+    }
+
+    /// #144 S2-3a-2: the join endpoint's serving half (`join_service.rs`) holds nothing the join's
+    /// operations check with: no TPM vendor root, no join token's record, no identity, no
+    /// enrollment, and of the attestation only the size of a boot log (which bounds its
+    /// messages). It moves the request to the operation on its handle and the answer back. A
+    /// source check, on the code without its comments and tests.
+    #[test]
+    fn the_join_service_holds_nothing_the_join_checks_with() {
+        let code = without_comments(before_test_module(include_str!("join_service.rs")));
+        for word in [
+            "tpm_roots",
+            "JoinTokenRecord",
+            "NodeIdentity",
+            "identity::",
+            "enroll_",
+            "Store",
+            "boot::at_join",
+            "boot::policy",
+        ] {
+            assert!(!code.contains(word), "the join service names {word}");
+        }
+        let attest: Vec<&str> = code
+            .match_indices("torngat_attest::")
+            .map(|(i, w)| {
+                let rest = &code[i + w.len()..];
+                &rest[..rest
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                    .unwrap_or(rest.len())]
+            })
+            .collect();
+        assert!(
+            attest.iter().all(|a| *a == "boot::MAX_LOG_BYTES"),
+            "the join service names the attestation: {attest:?}"
+        );
+    }
+
+    /// #144 S2-3a-2: the join's operations (`join.rs`, the controller program's side) hold no
+    /// transport: no request of the endpoint, no peer address read from a connection, no server,
+    /// no limit of the endpoint, no version check. The serving half makes those before it asks.
+    /// A source check, on the code without its comments and tests.
+    #[test]
+    fn the_join_s_operations_hold_no_transport() {
+        let code = without_comments(before_test_module(include_str!("join.rs")));
+        for word in [
+            "tonic::Request",
+            "Request<",
+            "remote_addr",
+            "join_server",
+            "SourceLimit",
+            "api_version",
+            "serve_join",
+        ] {
+            assert!(!code.contains(word), "the join's operations name {word}");
+        }
+    }
+
     /// Every control RPC authenticates its caller first, with
     /// `identity::authenticate(&self.ctl.seam, &req).await?`, but `Heartbeat`, the one named
     /// exception, which makes the same checks through `heartbeat_check(..).await?` (the node
@@ -2441,8 +2558,18 @@ mod tests {
         let crates = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
         let mut found = std::collections::BTreeMap::new();
         let mut scanned = 0;
-        // `local`: the agent's socket (#144 step 1, S1-6), which carries no key either.
-        for krate in ["controller", "torngatd", "peer", "agent", "local"] {
+        // `local`: the agent's socket (#144 step 1, S1-6), which carries no key either. `seam`
+        // and `apiserver`: the serving program's handle and the API (#144 S2-3a-1), which reach
+        // the controller program's operations and never read a key.
+        for krate in [
+            "controller",
+            "torngatd",
+            "peer",
+            "agent",
+            "local",
+            "seam",
+            "apiserver",
+        ] {
             let mut dirs = vec![crates.join(krate).join("src")];
             while let Some(dir) = dirs.pop() {
                 for e in std::fs::read_dir(&dir).unwrap() {
