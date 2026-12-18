@@ -50,7 +50,8 @@
    the TPM, this node also gets the attestation key it proves its own boot with, as a joining node does; the
    `Attestation key:` line says how it was checked: proven in this TPM when an endorsement certificate can be read
    from it (by a `--tpm-ca` vendor root, or taken on your word when no vendor root signs it or it is not valid now),
-   or taken on your word when no endorsement certificate could be read from this TPM.
+   or taken on your word when this TPM has no endorsement certificate. If the TPM has one but it cannot be read,
+   `init` stops instead (see [troubleshooting](troubleshooting.md)).
 
    On the others, see [nodes](nodes.md). `torngatd` starts by itself at every boot from then on.
 

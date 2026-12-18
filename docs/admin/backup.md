@@ -118,7 +118,8 @@ or have no `section.json`.
 
 On a new machine the controller gets a new identity; in place it keeps its identity. A new identity with its key in
 the TPM comes with a new attestation key, checked and recorded as `init` does it (its `Attestation key:` line, see
-[install](install.md)), so the restored controller can prove its boot. Either way the administrator's
+[install](install.md); a TPM whose endorsement certificate cannot be read stops the restore, as it stops `init`), so
+the restored controller can prove its boot. Either way the administrator's
 key given with `--admin-key` is the only one the restored cluster takes. The admin token of a backup made by an
 earlier version is not restored either: that version's `torngatd` refuses to start on the restored store. An
 `admin-token` file left by an earlier version is neither read nor removed (`torngatd member reset` removes it). In
