@@ -87,11 +87,15 @@ pub fn available(tcti: &str) -> bool {
 
 /// The TPM's RSA 2048 endorsement key certificate (DER), as stored by its manufacturer.
 pub fn ek_certificate(tcti: &str) -> Result<Vec<u8>, TpmError> {
-    read_ek_certificate(&mut open(tcti)?)
+    let mut ctx = open(tcti)?;
+    Ok(ek::retrieve_ek_pubcert(
+        &mut ctx,
+        AsymmetricAlgorithm::Rsa.try_into()?,
+    )?)
 }
 
-/// [`ek_certificate`] in the TPM context `ctx`.
-fn read_ek_certificate(ctx: &mut Context) -> Result<Vec<u8>, TpmError> {
+/// [`TpmKey::attest`]'s read of the endorsement certificate, in its TPM context `ctx`.
+fn attest_ek_certificate(ctx: &mut Context) -> Result<Vec<u8>, TpmError> {
     #[cfg(feature = "tpm-test-util")]
     if test_util::EK_READ_FAILS.get() {
         return Err(other("the read failed (test)"));
@@ -609,7 +613,7 @@ impl TpmKey {
     pub fn attest(&self) -> Result<Attestation, TpmError> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let ek_cert =
-            read_ek_certificate(&mut g.ctx).map_err(|e| TpmError::EkCertificate(Box::new(e)))?;
+            attest_ek_certificate(&mut g.ctx).map_err(|e| TpmError::EkCertificate(Box::new(e)))?;
         let ak_blob = g.create_ak()?;
         let ak_public =
             g.ak.as_ref()

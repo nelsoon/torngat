@@ -89,14 +89,14 @@ pub fn nv_if_defined(tcti: &str, index: u32) -> Result<Option<Vec<u8>>, TpmError
 }
 
 thread_local! {
-    /// Whether [`super::ek_certificate`]'s read, and [`TpmKey::attest`]'s, fail on this thread
+    /// Whether [`TpmKey::attest`]'s read of the endorsement certificate fails on this thread
     /// ([`EkReadFails`]).
     pub(super) static EK_READ_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// While it lives, [`super::ek_certificate`]'s read of the endorsement certificate, and
-/// [`TpmKey::attest`]'s, fail on this thread ("the read failed (test)") without asking the TPM: a
-/// software TPM's certificate always reads.
+/// While it lives, [`TpmKey::attest`]'s read of the endorsement certificate fails on this thread
+/// ("the read failed (test)") without asking the TPM: a software TPM's certificate always reads.
+/// The other reads are not touched.
 #[derive(Debug)]
 pub struct EkReadFails(bool);
 
