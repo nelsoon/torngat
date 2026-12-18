@@ -133,11 +133,14 @@ fn internal(e: impl std::fmt::Display) -> OpError {
 /// the platform key or this module.
 ///
 /// What the serving program gives and the controller program cannot check (it does not see the
-/// TLS session): the caller's name and the id of the enrollment that authenticated it. A
-/// taken-over serving program can obtain the key of any volume in use, one call at a time, each
-/// logged here, by naming its node and writing the attachment and the pool's `node_uid` first;
-/// and have a key made for a volume whose key record is missing by clearing `formatted` in the
-/// volume's record. It cannot write, change or remove a key record or a tombstone (S2-N7).
+/// TLS session): the caller's name and the id of the enrollment that authenticated it. Every fact
+/// checked here is in a record the serving program writes (the volume's whole record, its pool,
+/// the node record), so a taken-over serving program can obtain the key of any volume whose key
+/// record is not a tombstone, one call at a time, each logged here: it names a node and first
+/// rewrites the volume's phase, deletion and attachment and the pool's `node` and `node_uid`. It
+/// can have a key made for a volume whose key record is missing by clearing `formatted` and
+/// `format_started` in the volume's record. It cannot write, change or remove a key record or a
+/// tombstone (S2-N7).
 pub struct VolumeKeys {
     store: Store,
     platform_key: Arc<PlatformKey>,

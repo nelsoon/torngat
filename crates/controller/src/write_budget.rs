@@ -94,11 +94,14 @@ impl State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
     /// Charged writes served: with [`Mode::CountOnly`] this includes the `over` ones, which are
-    /// served all the same (in [`Mode::Enforce`] they are refused and not counted here).
+    /// served all the same (in [`Mode::Enforce`] they are refused and not counted here, but for
+    /// `Volume.Key`'s, below).
     pub charged: u64,
     pub exempt: u64,
     /// Charges that found the bucket empty (refused in [`Mode::Enforce`], served in
-    /// [`Mode::CountOnly`]).
+    /// [`Mode::CountOnly`]). `Volume.Key`'s writes are charged after they were made
+    /// ([`Spend::made`]): in [`Mode::Enforce`] those are counted here and not in `charged`, and
+    /// were served all the same.
     pub over: u64,
     /// Distinct nodes among them.
     pub nodes_over: usize,

@@ -1249,10 +1249,12 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   (erased when dropped, never shown) or the refusal, with the number of writes it proposed (0 to
   2, a lost race and a refused call included). Every code and message a node gets is the one it
   got before. Limit (S2-N7): the controller program takes the serving program's word for the
-  caller; a taken-over serving program can obtain the key of any volume in use, one call at a
-  time, each logged, by writing the attachment and the pool's node first, and can have a key made
-  for a volume whose key record is missing by clearing `formatted` in the volume's record; it
-  cannot write a key record or a tombstone. The operation has no limit of its own on calls.
+  caller, and every fact it checks is in a record the serving program writes; a taken-over
+  serving program can obtain the key of any volume whose key record is not a tombstone, one call
+  at a time, each logged, by rewriting the volume's phase, deletion and attachment and its pool's
+  node first, and can have a key made for a volume whose key record is missing by clearing
+  `formatted` and `format_started` in the volume's record; it cannot write a key record or a
+  tombstone. The operation has no limit of its own on calls.
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
   heard, every 500 ms, on a socket of its own (Q311 a).
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after

@@ -461,7 +461,9 @@ async fn a_call_cut_after_its_write_leaves_the_record_and_the_next_call_makes_no
 /// Limit (S2-N7, spec H9): the controller program takes the serving program's word for the
 /// caller. A taken-over serving program, through its handle alone, reads a node's name and id
 /// from the node records, puts the volume's pool on that node and attaches the volume, and then
-/// gets the volume's key. Each call is logged on the controller program's side.
+/// gets the volume's key. Each call is logged on the controller program's side. It could rewrite
+/// the volume's phase and deletion the same way (the whole record is on its write list): any
+/// volume whose key record is not a tombstone is in its reach.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_serving_program_that_writes_the_attachment_gets_the_key() {
     let e = env_with(Vec::new(), false, false).await;
@@ -511,10 +513,12 @@ async fn a_serving_program_that_writes_the_attachment_gets_the_key() {
 
 /// Limit (S2-N7): `formatted` and `format_started` are fields of the volume's record, which the
 /// serving program writes. For a volume whose key record is missing (a store restored without
-/// it), a taken-over serving program clears `formatted` and then has a new key made. What still
-/// protects the data: the node formats only a device whose first 16 MiB are zero, or one its own
-/// record says it began formatting (docs/SECURITY-NOTES.md, storage); a new key does not open
-/// what the old one made.
+/// it), a taken-over serving program clears `formatted` and `format_started` (here `formatted`,
+/// the one set) and then has a new key made. The node's format rule does not protect the data by
+/// itself (it starts from a `formatted` the controller does not have, which was cleared). What
+/// protects a completed format is on the device: its header makes the first 16 MiB not zero, and
+/// it has a key slot, so the node never wipes it as a cut format; the new key does not open it
+/// (docs/SECURITY-NOTES.md, storage).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_serving_program_that_clears_formatted_has_a_key_made() {
     let e = env_with(Vec::new(), false, false).await;
