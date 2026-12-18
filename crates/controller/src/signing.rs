@@ -1,6 +1,8 @@
 //! The controller program's operations that use the cluster CA (#144 S2-3a-1, owner's decisions
 //! Q363 a, Q365 c, Q366 a): `Node.RenewCertificate` and `Member.FirstCertificates`, and the
-//! join's five (S2-3a-2, owner's decisions Q371 a, Q372 a: [`crate::join`]), the implementation
+//! join's five (S2-3a-2, owner's decisions Q371 a, Q372 a: [`crate::join`]), and
+//! `Server.Certificate` (Q364 c: [`server_certificate`], a voter's own server certificates, the
+//! one that confirms no leadership and reads no store), the implementation
 //! of `torngat_seam::Operations` that [`crate::Controller::with_ca`] gives its handle. The
 //! control service and the join endpoint ask them on that handle and never name the CA. Each
 //! checks its evidence on its own reads, with its own clock, and answers a chain and an expiry
@@ -12,14 +14,15 @@
 //! (for the log only). A taken-over serving program can have a certificate signed for a node's
 //! recorded key from a CSR it has seen (useless without that key), its own peer key pinned for a
 //! member not pinned yet, and a join token or a renewal token it sees used for a key of its own
-//! (S2-N7).
+//! (S2-N7); and it can have `controller.torngat` or `api.torngat` signed for a key of its own, as
+//! often as it asks: `Server.Certificate` checks the CSR and nothing else.
 
 use std::sync::Arc;
 
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::node::{Node, NodePhase};
-use torngat_pki::{Ca, Issued, PkiError};
+use torngat_pki::{Ca, Issued, LEAF_LIFETIME, PkiError, ServerRole, Validity};
 use torngat_seam::{
     Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, OpFuture, Operations, Secret,
     TpmAnswer, TpmJoin,
@@ -141,6 +144,40 @@ impl Operations for Signing {
             Ok(certificate(issued))
         })
     }
+
+    fn server_certificate(&self, role: ServerRole, csr_der: Vec<u8>) -> OpFuture<'_, Certificate> {
+        Box::pin(async move {
+            server_certificate(&self.ca, role, &csr_der, OffsetDateTime::now_utc())
+        })
+    }
+}
+
+/// `Server.Certificate` (#144 Q364 c): this controller's own server certificate for `role`, valid
+/// from `now` for [`LEAF_LIFETIME`] (backdated as every certificate), for the key of `csr_der`:
+/// the certificate the CA signed from the key itself before ([`Ca::sign_server_csr`]). It
+/// confirms no leadership and reads no store, on purpose (a voter that does not lead, a
+/// controller promoted while still a learner and a leader just deposed renew their own), and
+/// keeps no record of the keys it signed for. A CSR that does not hold is `Invalid`, any other
+/// failure `Internal`. Logged with the role's name, the key's digest and the expiry: never the
+/// CSR or the chain. Also called directly, without a handle, by a controller that stood down
+/// (`torngatd`'s `run_void`).
+pub fn server_certificate(
+    ca: &Ca,
+    role: ServerRole,
+    csr_der: &[u8],
+    now: OffsetDateTime,
+) -> Result<Certificate, OpError> {
+    let issued = ca
+        .sign_server_csr(role, csr_der, Validity::starting(now, LEAF_LIFETIME))
+        .map_err(|e| match e {
+            PkiError::BadCsr | PkiError::UnsupportedKey => OpError::Invalid(e.to_string()),
+            e => OpError::Internal(e.to_string()),
+        })?;
+    let key = torngat_pki::spki_sha256(&issued.cert_der)
+        .map_err(|e| OpError::Internal(e.to_string()))?;
+    tracing::info!(name = role.dns_name(), key_sha256 = %key, not_after = %issued.not_after,
+        "server certificate signed");
+    Ok(certificate(issued))
 }
 
 /// `Node.RenewCertificate`: a certificate valid from `now` for node `node`'s recorded key, for
