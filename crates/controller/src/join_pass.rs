@@ -47,7 +47,7 @@ pub struct PassBounds {
     /// In all, from the connection to the leader (a TPM join's challenge lives 120 s).
     pub total: Duration,
     /// Bytes toward the leader (the largest join message is 1 MiB and 64 KiB,
-    /// [`crate::join::MAX_JOIN_REQUEST`]).
+    /// [`crate::join_service::MAX_JOIN_REQUEST`]).
     pub up: u64,
     /// Bytes back to the caller.
     pub down: u64,
@@ -296,7 +296,7 @@ mod tests {
                 down: 1024 * 1024,
             }
         );
-        assert!(PASS_BOUNDS.up > crate::join::MAX_JOIN_REQUEST as u64);
+        assert!(PASS_BOUNDS.up > crate::join_service::MAX_JOIN_REQUEST as u64);
         assert!(PASS_BOUNDS.total > crate::join::CHALLENGE_TTL);
     }
 

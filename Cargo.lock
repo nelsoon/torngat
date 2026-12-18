@@ -3661,6 +3661,7 @@ dependencies = [
  "torngat-store",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

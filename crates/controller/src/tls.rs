@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn the_pending_connection_queues_are_pinned() {
         assert_eq!(crate::CONTROL_BACKLOG, 8192);
-        assert_eq!(crate::join::JOIN_BACKLOG, 128);
+        assert_eq!(crate::join_service::JOIN_BACKLOG, 128);
         assert_eq!(API_BACKLOG, 128);
     }
 

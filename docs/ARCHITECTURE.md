@@ -1137,11 +1137,13 @@ Binding the keys to the controller program through the TPM is issue 223.
 **Status: being built, in one process.** On a controller one program, `torngatd controller`,
 still holds the store, the keys, both API listeners, the control and join endpoints, the node
 index and the leader's passes. Since S2-2 the serving code (the API, the control service, the
-node index and its `Sync` streams) reaches the store only through the serving program's handle,
-`torngat_seam::Seam` (`crates/seam`), which checks every call against the serving program's
-lists below, and does the three operations of S2-2 through it; the other operations still take
-the store, through the handle's one accessor for them (`Seam::unbuilt_operation`, each use listed
-with the pull request that builds its operation). The handle is called in process: no socket,
+node index and its `Sync` streams, and since S2-3a-2 the join endpoint) reaches the store only
+through the serving program's handle, `torngat_seam::Seam` (`crates/seam`), which checks every
+call against the serving program's lists below, and does the three operations of S2-2, the two
+of S2-3a-1 and the join's five of S2-3a-2 through it; `Members.*`,
+`AdminKeys.Replace` and `Level.Hold` still take the store, through the handle's one accessor for
+them (`Seam::unbuilt_operation`, each use listed with the pull request that builds its
+operation). The handle is called in process: no socket,
 no second program yet (S2-5, S2-6). The scheduling code still calls the store itself (S2-4).
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
@@ -1172,8 +1174,8 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program
   for `status.scheduler`: in one process today it is a shared handle in memory
   (`torngat_seam::SchedulerStatusHandle`).
-- **Named operations** (the only way to the keys): `Join.*` (begin, finish, resume, renew with a
-  token), `Node.RenewCertificate`, `Member.FirstCertificates`, `Volume.Key`, `Server.Certificate`,
+- **Named operations** (the only way to the keys): `Join.*` (`Join.FileKey`, `Join.Begin`,
+  `Join.Finish`, `Join.Resume`, `Join.RenewWithToken`), `Node.RenewCertificate`, `Member.FirstCertificates`, `Volume.Key`, `Server.Certificate`,
   `Backup.Make`, `Members.*` (grant, remove, renew, set an address), `AdminKeys.Replace`,
   `Level.Hold`, and `Node.ProveBoot` asked the other way, by the controller program of the
   serving program, which relays it to the node. The controller program checks each one's
@@ -1193,6 +1195,48 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   records these checks read (a volume's phase, a node's phase, what is on a node), so a
   taken-over serving program can have a volume's key destroyed or a node removed by writing
   them first; what it cannot do is write a key record or an identity itself.
+- **The operations that sign** (S2-3a-1, owner's decisions Q363 a, Q365 c, Q366 a; built, in
+  one process): `Node.RenewCertificate` and `Member.FirstCertificates`. `crates/seam` defines
+  them (`torngat_seam::Operations`); `torngat_controller::signing::Signing` implements them with
+  the store and the CA, and `Controller::with_ca` gives that implementation to the controller's
+  handle. The control service asks them on the handle and names no CA
+  (`the_serving_control_code_names_no_ca`); a handle without them refuses both as a controller
+  without the CA did (`UNIMPLEMENTED`). The control service still authenticates the caller,
+  checks the version and counts the attempt (one a minute per node); the operation does the
+  rest on its own reads. `Node.RenewCertificate` takes the node's name, the id of the caller's
+  enrollment and the CSR: it reads the identity and the node record itself, refuses a node
+  being removed, an identity of another enrollment and a CSR of another key, and writes the
+  new expiry on the condition of the identity it read. `Member.FirstCertificates` takes the
+  node's name, the certificate it authenticated with and its CSRs, and is
+  `member_certs::issue` (the pin first, then the signature). An answer is a chain and its
+  expiry, never a private key. Every code and message a node gets is the one it got before.
+  Limit (S2-N7): the controller program does not see the TLS session, so it takes the serving
+  program's word for the caller's name, enrollment id and certificate: a taken-over serving
+  program can have a certificate signed for a node's recorded key from a CSR it has seen
+  (useless without that key), and its own peer key pinned for a member not pinned yet.
+- **The join's operations** (S2-3a-2, owner's decisions Q371 a, Q372 a; built, in one process):
+  one for each RPC of the join endpoint, `Join.FileKey` (`Join`, a key in a file), `Join.Begin`
+  (`BeginTpmJoin`), `Join.Finish` (`FinishTpmJoin`), `Join.Resume` (`ResumeJoin`) and
+  `Join.RenewWithToken` (`RenewWithToken`), on the same trait and the same `Signing` as the
+  operations that sign (`crates/controller/src/join.rs` is the operations' half). The join
+  service (`crates/controller/src/join_service.rs`, the serving program's) keeps the endpoint:
+  TLS without a client certificate and the pass to the leader, its bounds (handshakes, calls at
+  once, message sizes, 30 s a call), the version check, the node name's parse, and the attempt
+  limit of `RenewWithToken` (one a minute per address). It moves the secrets a node sends (a join
+  token's secret, a renewal token, the TPM's activated secret) into erasing values
+  (`torngat_seam::Secret`), gives the operation the request and the caller's address, and
+  answers its refusal with the code and the message of before. It names no CA, no store, no
+  vendor root and no record. Each operation does everything else, in the order the endpoint did:
+  the CSR, both policies, the join token against its record, the root disk's value (sent as the
+  node's number), the vendor roots and the TPM's proof, the boot proof, the token's expiry at the
+  finish, the leadership before the signature, the one write; a resume reads the identity
+  itself; a renewal token is parsed and redeemed there. The table of open TPM challenges is the
+  controller program's memory: one per controller, whatever endpoint began a challenge. The
+  operation writes the join's log lines, with the caller's address as the serving program says
+  it (for the log only, it decides nothing). Limit (S2-N7): the serving program ends the join's
+  TLS (Q290 a), so the tokens pass through it before the operation checks them; a taken-over
+  serving program can use a token it sees for a key of its own, and the attempt limit and the
+  endpoint's bounds are its own: the operations have none.
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
   heard, every 500 ms, on a socket of its own (Q311 a).
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after

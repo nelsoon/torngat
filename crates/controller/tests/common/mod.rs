@@ -121,8 +121,17 @@ async fn env_full(
         tls.clone(),
         torngat_controller::Stop::never(),
     ));
+    // The controller's own handle when it has the operations (one table of TPM challenges, as
+    // in the daemon); without them, a handle of its own that has them, so that joins still work.
+    let joins = if renews {
+        ctl.seam.clone()
+    } else {
+        torngat_seam::Seam::serving(store.clone(), None).with_operations(Arc::new(
+            torngat_controller::signing::Signing::new(store.clone(), ca.clone()),
+        ))
+    };
     tokio::spawn(torngat_controller::serve_join(
-        JoinService::new(store.clone(), ca.clone()).unwrap(),
+        JoinService::new(joins),
         jl,
         tls.cert,
         None,

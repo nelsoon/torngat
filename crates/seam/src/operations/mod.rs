@@ -7,22 +7,34 @@
 //! - `Node.Remove` ([`remove_node`]): a node's identity, boot record, record and removal record of
 //!   `compute`, in one write.
 //!
+//!
+//! The operations that sign ([`Operations`]) are implemented in `torngat_controller`, which holds
+//! the CA: `Node.RenewCertificate` and `Member.FirstCertificates` (S2-3a-1), and the join's five,
+//! `Join.FileKey`, `Join.Begin`, `Join.Finish`, `Join.Resume` and `Join.RenewWithToken` (S2-3a-2,
+//! their arguments in [`join`]).
+//!
 //! Not covered (S2-N7, owner's decision Q330 a): the checks read records the serving program can
 //! write itself. A taken-over serving program can mark a volume as being deleted and then have
 //! its key destroyed, or make a node look empty (decommissioned, nothing on it) and then have it
 //! removed; S2-4 narrows it. Pinned by `a_serving_program_that_marks_a_volume_deleting_has_its_key_destroyed`
 //! and `a_serving_program_that_empties_a_node_has_it_removed`.
 
+mod join;
 mod remove;
 mod renewal;
+mod signing;
 mod volume;
 
 use torngat_store::StoreError;
 
+pub(crate) use join::NO_JOIN;
+pub use join::{BootQuote, Challenge, FileKeyJoin, Secret, TpmAnswer, TpmJoin};
 #[cfg(test)]
 pub(crate) use remove::remove_between;
 pub use remove::remove_node;
 pub use renewal::set_renewal_token;
+pub use signing::{Certificate, FirstCertificates, OpFuture, Operations};
+pub(crate) use signing::{NO_MEMBER_CERTIFICATES, NO_RENEWAL};
 #[cfg(test)]
 pub(crate) use volume::destroy_between;
 pub use volume::{VolumeKeyRecord, destroy_volume_key};
@@ -42,6 +54,32 @@ pub enum OpError {
     /// again.
     #[error("{0}")]
     Conflict(String),
+    /// The caller is not allowed what it asked (a node not enrolled with the key of its request,
+    /// a key other than the one pinned): definite, nothing was written.
+    #[error("{0}")]
+    Denied(String),
+    /// The request does not hold (a CSR that does not parse, a key the CA does not sign):
+    /// definite, nothing was written.
+    #[error("{0}")]
+    Invalid(String),
+    /// No answer now (the store's, said by the operation): ask again.
+    #[error("{0}")]
+    Unavailable(String),
+    /// This controller program does not have the operation (no CA).
+    #[error("{0}")]
+    Unimplemented(String),
+    /// What it would make exists already (a join's node name, enrolled or being enrolled):
+    /// definite, nothing was written.
+    #[error("{0}")]
+    Exists(String),
+    /// What it was asked about is not there (a recent enrollment of the key a join resumes
+    /// with): definite, nothing was written.
+    #[error("{0}")]
+    NotFound(String),
+    /// Too many of its kind are in progress (a TPM join's open challenges): nothing was done;
+    /// ask again later.
+    #[error("{0}")]
+    Exhausted(String),
     /// A member record or mark that cannot be read ([`crate::on_node`]).
     #[error(transparent)]
     Member(#[from] torngat_members::MemberError),
