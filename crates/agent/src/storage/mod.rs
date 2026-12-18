@@ -698,10 +698,11 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         report: &mut VolumeReport,
     ) -> Result<(), String> {
         let (pool, uid) = (Some(pool.clone()), v.metadata.uid);
-        // Neither created nor grown while a format of it runs (left by a pass that was dropped):
-        // its device is not changed under the format (#235, Q387 a). Until it ends, the report
-        // says so and keeps what the controller has: the device exists (a format runs on it),
-        // and its size is not shown smaller than it is.
+        // Nothing of it is done while a format of it runs (left by a pass that was dropped): its
+        // device is not created, grown, detached or formatted again under the format (#235); the
+        // only check of it here, as passes run one at a time and a format starts only below.
+        // Until it ends, the report says so and keeps what the controller has: the device exists
+        // (a format runs on it), and its size is not shown smaller than it is.
         if let Err(why) = no_format_running(uid) {
             report.created = true;
             report.size_bytes = v.status.size_bytes;
@@ -740,7 +741,6 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
 
         let Some(open) = use_ else {
             // Its mapping was closed before.
-            no_format_running(uid)?;
             self.drivers
                 .get(kind)
                 .detach_volume(drv::DetachVolumeRequest {
@@ -786,7 +786,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             // stop before the report, a store restored from before `formatted`). One that does not
             // open is wiped and formatted again only if its header, read without writing, has no
             // key slot (a format that was cut: it never held data); anything else is an error on
-            // the volume. Not while a format of it runs (left by a pass that was dropped).
+            // the volume.
             let running = Formats::process()
                 .start(uid)
                 .map_err(|w| w.message().to_owned())?;
@@ -816,9 +816,6 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             }
             self.formatted_here.remove(&uid);
         } else {
-            if Formats::process().running(uid) {
-                return Err(formats::NotStarted::Running.message().into());
-            }
             match self.crypt.header(&dev).await? {
                 crypt::Header::Blank if v.status.formatted => {
                     return Err(
