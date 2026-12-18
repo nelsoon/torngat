@@ -448,10 +448,11 @@ async fn key_charged(
 
 /// #144 S2-3b (owner's decision Q367 a): a key request's writes are charged after the call, as
 /// many as `Volume.Key` proposed: 2 for its project's first key, 1 for another volume of it, none
-/// once made, none for a refusal that wrote nothing. On `Spend` and the operation together; the
-/// handler's own charge is pinned by `every_store_write_of_a_control_call_passes_the_budget`
-/// (it names `spend`) and over the endpoint by
-/// `an_enforcing_budget_gives_a_key_over_an_empty_bucket` (`tests/write_budget.rs`).
+/// once made, none for a refusal that wrote nothing. On `Spend` and the operation together, not
+/// on the handler: that `get_volume_key` charges as many as the answer counts is pinned over the
+/// endpoint by `a_key_request_takes_from_the_bucket_the_writes_the_operation_counts`
+/// (`tests/write_budget.rs`, for a call of 2 writes); that it names `spend` at all, by
+/// `every_store_write_of_a_control_call_passes_the_budget`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_key_request_is_charged_after_for_the_writes_it_proposed() {
     let (_dir, store) = store().await;

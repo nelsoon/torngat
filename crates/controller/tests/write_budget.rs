@@ -143,16 +143,9 @@ async fn another_nodes_reports_all_pass_meanwhile() {
     e.store.shutdown().await.unwrap();
 }
 
-/// #144 S2-3b (owner's decision Q367 a): a key request's writes are charged after the call, so a
-/// node over its budget still gets a volume's key (its two writes made by `Volume.Key`, then
-/// counted), and its next charged report is still refused.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_enforcing_budget_gives_a_key_over_an_empty_bucket() {
-    let e = enforcing().await;
-    let mut c = client(&e, "n1").await;
-    let uid = instance(&e, "vm-1", "n1").await;
-    let (_, refused) = alternate(&mut c, "vm-1", uid, 50).await;
-    assert!(refused > 0, "n1 is over its budget");
+/// A volume of the project on node `n1`'s pool `p1`, attached to the instance `user`: its uid.
+/// Its key is the project's first: `Volume.Key` makes two records for it.
+async fn keyed_volume(e: &Env, user: Uuid) -> Uuid {
     let put = |key, v: serde_json::Value| {
         let store = e.store.clone();
         async move {
@@ -179,24 +172,65 @@ async fn an_enforcing_budget_gives_a_key_over_an_empty_bucket() {
             "metadata": {"name": "v1", "scope": scope(), "uid": volume, "generation": 1},
             "spec": {"volume_type": "t", "size_gib": 1},
             "status": {"phase": "ready", "pool": {"name": "p1", "uid": pool},
-                       "attached_to": uid},
+                       "attached_to": user},
         }),
     )
     .await;
-    let key = c
-        .get_volume_key(torngat_proto::v1::VolumeKeyRequest {
-            org: "acme".into(),
-            project: "web".into(),
-            name: "v1".into(),
-            uid: volume.to_string(),
-        })
-        .await
-        .unwrap()
-        .into_inner()
-        .key;
-    assert_eq!(key.len(), 32);
+    volume
+}
+
+/// `GetVolumeKey` for volume `v1` of uid `volume`: its key.
+async fn volume_key(c: &mut ControlClient<Channel>, volume: Uuid) -> Vec<u8> {
+    c.get_volume_key(torngat_proto::v1::VolumeKeyRequest {
+        org: "acme".into(),
+        project: "web".into(),
+        name: "v1".into(),
+        uid: volume.to_string(),
+    })
+    .await
+    .unwrap()
+    .into_inner()
+    .key
+}
+
+/// #144 S2-3b (owner's decision Q367 a): a key request's writes are charged after the call, so a
+/// node over its budget still gets a volume's key (its two writes made by `Volume.Key`, then
+/// counted), and its next charged report is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enforcing_budget_gives_a_key_over_an_empty_bucket() {
+    let e = enforcing().await;
+    let mut c = client(&e, "n1").await;
+    let uid = instance(&e, "vm-1", "n1").await;
+    let (_, refused) = alternate(&mut c, "vm-1", uid, 50).await;
+    assert!(refused > 0, "n1 is over its budget");
+    let volume = keyed_volume(&e, uid).await;
+    assert_eq!(volume_key(&mut c, volume).await.len(), 32);
     let err = c
         .report_instance(report("vm-1", uid, "c"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    e.store.shutdown().await.unwrap();
+}
+
+/// #144 S2-3b: `GetVolumeKey` charges the node's bucket as many tokens as `Volume.Key` says it
+/// proposed, no fewer and no more. With 3 tokens left, a project's first key (2 writes) leaves
+/// one: the next changed report is served and the one after it refused. A handler that charged
+/// none would serve both; one that charged 3 or more would refuse the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_request_takes_from_the_bucket_the_writes_the_operation_counts() {
+    let e = enforcing().await;
+    let mut c = client(&e, "n1").await;
+    let uid = instance(&e, "vm-1", "n1").await;
+    let (ok, refused) = alternate(&mut c, "vm-1", uid, BURST as usize - 3).await;
+    assert_eq!((ok, refused), (BURST as usize - 3, 0), "3 tokens left");
+    let volume = keyed_volume(&e, uid).await;
+    assert_eq!(volume_key(&mut c, volume).await.len(), 32);
+    c.report_instance(report("vm-1", uid, "c"))
+        .await
+        .expect("the one token left");
+    let err = c
+        .report_instance(report("vm-1", uid, "d"))
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::ResourceExhausted);
