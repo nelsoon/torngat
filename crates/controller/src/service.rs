@@ -2065,7 +2065,8 @@ mod tests {
 
     /// Every store write that a control handler can reach passes the node's write budget (#158):
     /// each function of the files a handler runs in that makes one (`put`, `delete`, `modify`,
-    /// `create_or_get`, a transaction) is either on `SPENDING` and names `spend` in its body, or on
+    /// `create_or_get`, a transaction: `txn`, `transaction`, `transact`) is either on `SPENDING`
+    /// and names `spend` in its body, or on
     /// `OTHER` with its reason. A write in a function on neither list fails this test until it is
     /// classified. `sync_service`, `links` and `member_certs` (the `Sync`, `Requests`, `Console`
     /// tasks and the member certificates) make none: the scan finds none there, and a new one
@@ -2143,6 +2144,7 @@ mod tests {
             "create_or_get(",
             ".txn(",
             ".transaction(",
+            ".transact(",
             ".destroy_volume_key(",
         ];
         let mut found: Vec<(&str, String, bool)> = Vec::new();
@@ -2197,8 +2199,10 @@ mod tests {
                 "{file}: `{name}` is listed ({why}) but writes nothing"
             );
         }
-        // The matcher itself: the scan sees a write.
+        // The matcher itself: the scan sees a write, a transaction of the store or its serving
+        // handle included.
         assert!(writes.iter().any(|w| "store.put(k, v)".contains(w)));
+        assert!(writes.iter().any(|w| "store.transact(t)".contains(w)));
     }
 
     /// `ca }`, written with an escape: a brace alone in a string would unbalance the naive brace
