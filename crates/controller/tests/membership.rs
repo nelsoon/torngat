@@ -689,15 +689,16 @@ async fn a_standby_named_to_a_standby_made_a_controller_takes_the_log_by_appends
     assert_eq!(refused, (0, 0, 0));
 }
 
-/// #404, today's behaviour (to confirm, not a fix: the owner decides). The controller `m3` is
-/// given its record and its instruction while member 1 leads (the instruction names member 1),
-/// then the lead moves to member 2, whose reconciler adds `m3` as a learner. `m3` knows no voter,
-/// so its listener takes only member 1, which no longer sends: member 2's connections are closed
-/// before TLS (`refused_source`, counted with a debug log line only), `m3` takes no data, a
-/// blocking `add_learner` from member 2 does not complete, and its record stays `learner`. Once
-/// the lead is back on member 1, `m3` catches up.
+/// #404 (Q381 a, Q382 a, Q389 b). The controller `m3` is given its record and its instruction
+/// while member 1 leads (the instruction names member 1), then the lead moves to member 2, whose
+/// reconciler adds `m3` as a learner. `m3` knows no voter, so it asks member 1 which leader it
+/// follows; member 1 names member 2, which `m3` then takes for an append or a snapshot: `m3`
+/// applies member 2's write, a blocking `add_learner` from member 2 completes, and `m3` knows
+/// voters and holds a log. Member 2's connections before the first answer are closed before TLS
+/// (`refused_source` may count them), but its gate refuses no call. Once the lead is back on
+/// member 1, `m3` still follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_controller_named_to_a_leader_that_lost_the_lead_takes_nothing_from_the_new_one() {
+async fn a_controller_named_to_a_leader_that_lost_the_lead_takes_the_log_from_the_new_one() {
     let c = Cluster::new().await;
     let mut first = c.first().await;
     let s1 = first.store().clone();
@@ -716,30 +717,26 @@ async fn a_controller_named_to_a_leader_that_lost_the_lead_takes_nothing_from_th
     let took = joining
         .store()
         .raft()
-        .wait(Some(Duration::from_secs(10)))
+        .wait(Some(Duration::from_secs(30)))
         .applied_index_at_least(Some(r), "applied")
         .await;
     let blocking = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         s2.raft().add_learner(3, Node::default(), true),
     )
     .await;
-    let m = torngat_members::read(&s2).await.unwrap();
     let (log, _, _) = joining.store().progress();
-    let source = joining.stats.refused_source.load(Ordering::Relaxed);
-    assert!(took.is_err(), "m3 took member 2's write {r}");
-    assert!(blocking.is_err(), "a blocking add_learner completed");
-    assert_eq!(state(&m, 3), Some(MemberState::Learner));
-    assert_eq!(log, 0, "m3 holds no log");
-    assert!(!torngat_peer::knows_voters(joining.store()).await.unwrap());
-    // Refused before TLS, never by the gate.
+    assert!(took.is_ok(), "m3 never took member 2's write {r}");
     assert!(
-        source > 0,
-        "member 2's connections were not refused by address"
+        matches!(blocking, Ok(Ok(_))),
+        "a blocking add_learner did not complete: {blocking:?}"
     );
+    assert!(log >= r, "m3 holds log {log}, short of {r}");
+    assert!(torngat_peer::knows_voters(joining.store()).await.unwrap());
+    // Its gate refused none of member 2's calls.
     assert_eq!(joining.refused(), 0);
 
-    // The lead back on member 1: `m3` takes the log.
+    // The lead back on member 1: `m3` follows.
     s2.transfer_leader(1, Duration::from_secs(20))
         .await
         .unwrap();
