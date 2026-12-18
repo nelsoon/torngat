@@ -187,8 +187,8 @@ pub(crate) enum AkProof {
     /// of the cluster signs it, or it is not valid now): the attestation key lives in the TPM of
     /// that endorsement key.
     ThisTpm,
-    /// No endorsement certificate could be read from the TPM: the attestation key is taken on the
-    /// operator's word, as the node key is.
+    /// The TPM has no endorsement certificate: the attestation key is taken on the operator's
+    /// word, as the node key is. A failed read of one refuses instead (Q348 b, Q354 a).
     OperatorWord,
 }
 
