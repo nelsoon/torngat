@@ -3868,7 +3868,7 @@ mod tests {
     /// in the software TPM at `tcti` (required), the boot proof required and its signers read
     /// from the boot log in `dir` ([`test_boot`]), `tpm_ca` the vendor roots.
     #[cfg(feature = "tpm")]
-    fn init_with_tpm(data: &Path, dir: &Path, tcti: &str, tpm_ca: Vec<PathBuf>) {
+    fn init_with_tpm(data: &Path, dir: &Path, tcti: &str, tpm_ca: Vec<PathBuf>) -> Res<()> {
         let args = offline::node_half::InitArgs {
             name: "c1".into(),
             admin_key: admin_key(),
@@ -3881,7 +3881,7 @@ mod tests {
             boot_log: dir.join("boot.log"),
         };
         let launch = offline::Launch::in_process(controller_dir(data).unwrap(), false);
-        offline::node_half::init(data, &args, &launch).unwrap();
+        offline::node_half::init(data, &args, &launch)
     }
 
     /// The store of the controller set up in `data` (stopped), opened as its one voter (the
@@ -3962,7 +3962,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = test_boot(dir.path(), &tcti);
         let data = dir.path().join("torngat");
-        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]);
+        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]).unwrap();
         let ident = proves_its_boot(&data, &tcti, &log);
         // The endorsement key whose TPM proved it, and the key's file kept as the node key's.
         assert_eq!(ident.ek_sha256, Some(node_key::ek_pin(&tcti).unwrap()));
@@ -3986,12 +3986,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = test_boot(dir.path(), &tcti);
         let old = dir.path().join("old");
-        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]);
-        // A backup of its store, sealed for a recovery code made here.
+        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+        let (file, code) = backup_of(&old, dir.path());
+        let new = dir.path().join("new");
+        restore_with_tpm(&new, file, code, &tcti).unwrap();
+        proves_its_boot(&new, &tcti, &log);
+    }
+
+    /// A backup of the store of the controller set up in `data` (stopped), sealed for a recovery
+    /// code made here: its file (in `dir`) and the code.
+    #[cfg(feature = "tpm")]
+    fn backup_of(data: &Path, dir: &Path) -> (PathBuf, zeroize::Zeroizing<String>) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (sealed, code) = rt.block_on(async {
-            let store = own_store(&old).await;
-            let cdata = controller_dir(&old).unwrap();
+            let store = own_store(data).await;
+            let cdata = controller_dir(data).unwrap();
             let platform_key = load_platform_key(&store, &cdata).await.unwrap();
             let code = backup::new_code(&store, &platform_key).await.unwrap();
             let backups = backup::Backups {
@@ -4005,28 +4014,126 @@ mod tests {
             store.shutdown().await.unwrap();
             (sealed, code.encode().unwrap())
         });
-        let file = dir.path().join("backup");
+        let file = dir.join("backup");
         std::fs::write(&file, sealed).unwrap();
-        let new = dir.path().join("new");
+        (file, code)
+    }
+
+    /// `torngatd restore` of the backup `file` (sealed for `code`) onto the empty state directory
+    /// `data`, its controller half in this process, its key in the software TPM at `tcti`.
+    #[cfg(feature = "tpm")]
+    fn restore_with_tpm(
+        data: &Path,
+        file: PathBuf,
+        code: zeroize::Zeroizing<String>,
+        tcti: &str,
+    ) -> Res<()> {
         let args = offline::node_half::RestoreArgs {
             backup: file,
-            tpm_device: tcti.clone(),
+            tpm_device: tcti.into(),
             peer_address: Some("192.0.2.11:7445".parse().unwrap()),
             keep: Vec::new(),
             name: None,
             admin_key: admin_key(),
         };
         let mut code = Some(code);
-        let launch = offline::Launch::in_process(controller_dir(&new).unwrap(), false);
+        let launch = offline::Launch::in_process(controller_dir(data).unwrap(), false);
         offline::node_half::restore(
-            &new,
+            data,
             &args,
             &mut || Ok(zeroize::Zeroizing::new("yes".to_owned())),
             &mut move || code.take().ok_or_else(|| "no more codes".into()),
             &launch,
         )
-        .unwrap();
-        proves_its_boot(&new, &tcti, &log);
+    }
+
+    /// Q348 b, Q354 a (fails before the fix: `init` took the node's attestation key on the
+    /// operator's word): `init` refuses when the TPM's endorsement certificate cannot be read,
+    /// and writes no node; run again, it sets the node up.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn init_refuses_when_the_endorsement_certificate_cannot_be_read() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        test_boot(dir.path(), &tcti);
+        let data = dir.path().join("torngat");
+        let e = {
+            let _read = node_key::EkReadAs::failed();
+            init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()])
+                .expect_err("a failed read refuses")
+                .to_string()
+        };
+        assert!(e.contains("endorsement certificate"), "{e}");
+        assert!(!data.join("node.json").exists(), "a node written");
+        assert!(!data.join("join-token").exists(), "a join token written");
+        // The read comes before the key: run again, with nothing to remove, it sets the node up.
+        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+    }
+
+    /// Q348 b, Q354 a (fails before the fix: the restore took the node's attestation key on the
+    /// operator's word): a restore onto an empty state directory refuses when the TPM's
+    /// endorsement certificate cannot be read, and writes no node; run again, it restores.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn a_restore_onto_a_new_machine_refuses_when_the_endorsement_certificate_cannot_be_read() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        test_boot(dir.path(), &tcti);
+        let old = dir.path().join("old");
+        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+        let (file, code) = backup_of(&old, dir.path());
+        let new = dir.path().join("new");
+        let e = {
+            let _read = node_key::EkReadAs::failed();
+            restore_with_tpm(&new, file.clone(), code.clone(), &tcti)
+                .expect_err("a failed read refuses")
+                .to_string()
+        };
+        assert!(e.contains("endorsement certificate"), "{e}");
+        assert!(!new.join("node.json").exists(), "a node written");
+        // The read comes before the key: run again, with nothing to remove, it restores.
+        restore_with_tpm(&new, file, code, &tcti).unwrap();
+    }
+
+    /// `tpm-pin` (its `node_key::ek_pin`) refuses a failed read of the endorsement certificate,
+    /// with none of `init`'s and `restore`'s advice to remove directories: it runs on a node that
+    /// may be set up and working.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn tpm_pin_refuses_a_failed_read_without_advice_to_remove_anything() {
+        let _read = node_key::EkReadAs::failed();
+        let e = node_key::ek_pin("swtpm:host=127.0.0.1,port=1")
+            .expect_err("a failed read refuses")
+            .to_string();
+        assert!(e.contains("cannot read the endorsement certificate"), "{e}");
+        assert!(!e.contains("remove") && !e.contains("director"), "{e}");
+    }
+
+    /// Q348 b, Q354 a: a TPM that has no endorsement certificate is not refused. `init` sets the
+    /// node up as before: its attestation key taken on the operator's word, its identity with no
+    /// endorsement key, and the key proves its boot.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn init_on_a_tpm_without_an_endorsement_certificate_takes_the_key_on_the_operator_s_word() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_boot(dir.path(), &tcti);
+        let data = dir.path().join("torngat");
+        {
+            let _read = node_key::EkReadAs::absent();
+            init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+        }
+        let ident = proves_its_boot(&data, &tcti, &log);
+        assert_eq!(ident.ek_sha256, None);
     }
 
     #[test]
@@ -4560,6 +4667,40 @@ mod tests {
         assert!(!list.exists());
         assert!(fence.exists());
         // Again, with no list: done the same.
+        set_controller(data.path(), "192.0.2.9:7443").unwrap();
+        assert_eq!(
+            node_config(data.path()).unwrap().controller.as_deref(),
+            Some("192.0.2.9:7443")
+        );
+    }
+
+    /// `set-controller` removes the list of controllers before it writes `node.json` (#250): a run
+    /// cut between the two leaves the old address with no list, which dials that address alone and
+    /// can be run again; the other order could leave the new address behind a list it cannot
+    /// reach. The write of `node.json` is made to fail (its temporary name taken by a directory).
+    #[test]
+    fn set_controller_removes_the_list_before_it_writes_node_json() {
+        let data = tempfile::tempdir().unwrap();
+        let cfg = NodeConfig {
+            role: Role::Agent,
+            name: Name::new("n1").unwrap(),
+            controller: Some("192.0.2.1:7443".into()),
+            key: KeyConfig::default(),
+            member: None,
+            cleared_member: None,
+        };
+        let node_json = data.path().join("node.json");
+        std::fs::write(&node_json, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let list = data.path().join(torngat_agent::controllers::LIST_FILE);
+        std::fs::write(&list, b"{}").unwrap();
+        let before = std::fs::read(&node_json).unwrap();
+        let tmp = data.path().join("node.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(set_controller(data.path(), "192.0.2.9:7443").is_err());
+        assert!(!list.exists());
+        assert_eq!(std::fs::read(&node_json).unwrap(), before);
+        // Run again once the write can be made: done.
+        std::fs::remove_dir(&tmp).unwrap();
         set_controller(data.path(), "192.0.2.9:7443").unwrap();
         assert_eq!(
             node_config(data.path()).unwrap().controller.as_deref(),

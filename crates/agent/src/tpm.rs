@@ -21,22 +21,24 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tss_esapi::Context;
-use tss_esapi::abstraction::ek;
+use tss_esapi::abstraction::{ek, nv};
 use tss_esapi::attributes::{ObjectAttributesBuilder, SessionAttributesBuilder};
-use tss_esapi::constants::SessionType;
 use tss_esapi::constants::tss::{TPM2_RH_NULL, TPM2_ST_HASHCHECK};
-use tss_esapi::handles::{AuthHandle, KeyHandle, ObjectHandle, SessionHandle};
+use tss_esapi::constants::{CapabilityType, SessionType};
+use tss_esapi::handles::{
+    AuthHandle, KeyHandle, NvIndexTpmHandle, ObjectHandle, SessionHandle, TpmHandle,
+};
 use tss_esapi::interface_types::algorithm::{
     AsymmetricAlgorithm, HashingAlgorithm, PublicAlgorithm,
 };
 use tss_esapi::interface_types::ecc::EccCurve;
-use tss_esapi::interface_types::resource_handles::Hierarchy;
+use tss_esapi::interface_types::resource_handles::{Hierarchy, NvAuth};
 use tss_esapi::interface_types::session_handles::{AuthSession, PolicySession};
 use tss_esapi::structures::{
-    Auth, Data, Digest, EccPoint, EccScheme, EncryptedSecret, HashScheme, HashcheckTicket,
-    IdObject, KeyDerivationFunctionScheme, PcrSelectionList, PcrSlot, Private, Public,
-    PublicBuilder, PublicEccParametersBuilder, Signature, SignatureScheme, SymmetricDefinition,
-    SymmetricDefinitionObject,
+    Auth, CapabilityData, Data, Digest, EccPoint, EccScheme, EncryptedSecret, HashScheme,
+    HashcheckTicket, IdObject, KeyDerivationFunctionScheme, PcrSelectionList, PcrSlot, Private,
+    Public, PublicBuilder, PublicEccParametersBuilder, Signature, SignatureScheme,
+    SymmetricDefinition, SymmetricDefinitionObject,
 };
 use tss_esapi::tcti_ldr::TctiNameConf;
 use tss_esapi::traits::{Marshall, UnMarshall};
@@ -86,6 +88,48 @@ pub fn ek_certificate(tcti: &str) -> Result<Vec<u8>, TpmError> {
         &mut ctx,
         AsymmetricAlgorithm::Rsa.try_into()?,
     )?)
+}
+
+/// The NV index of the RSA 2048 endorsement key certificate (TCG EK Credential Profile for TPM
+/// Family 2.0, the one [`ek_certificate`] reads).
+const EK_CERT_RSA_2048: u32 = 0x01c0_0002;
+
+/// [`ek_certificate`], `None` only if the TPM has none (it does not define its NV index, which
+/// the TPM is asked). A certificate the TPM has but that cannot be read is an error, never `None`
+/// (owner's decisions Q348 b and Q354 a).
+pub fn ek_certificate_if_any(tcti: &str) -> Result<Option<Vec<u8>>, TpmError> {
+    nv_if_defined(&mut open(tcti)?, EK_CERT_RSA_2048)
+}
+
+/// The data of the NV index `index`, `None` if the TPM does not define it (`TPM2_GetCapability`,
+/// not a guess from a failed read); read whole as [`ek::retrieve_ek_pubcert`] reads it, and an
+/// error if it cannot be.
+fn nv_if_defined(ctx: &mut Context, index: u32) -> Result<Option<Vec<u8>>, TpmError> {
+    let nv_handle = NvIndexTpmHandle::new(index)?;
+    let handle = TpmHandle::NvIndex(nv_handle);
+    let (data, more) = ctx.get_capability(CapabilityType::Handles, index, 1)?;
+    let CapabilityData::Handles(listed) = data else {
+        return Err(other("the TPM did not list its NV indexes as handles"));
+    };
+    if !defines(&listed, more, handle)? {
+        return Ok(None);
+    }
+    let object = ctx.execute_without_session(|c| c.tr_from_tpm_public(handle))?;
+    Ok(Some(ctx.execute_with_nullauth_session(|c| {
+        nv::read_full(c, NvAuth::NvIndex(object.into()), nv_handle)
+    })?))
+}
+
+/// Whether the TPM's answer to `TPM2_GetCapability` (handles from `handle` on, `more`: it has
+/// more to list) shows `handle` defined. An empty list that says there is more answers nothing:
+/// refused, never taken as an absence.
+fn defines(listed: &[TpmHandle], more: bool, handle: TpmHandle) -> Result<bool, TpmError> {
+    if listed.is_empty() && more {
+        return Err(other(
+            "the TPM listed none of its NV indexes, yet said it has more: refused",
+        ));
+    }
+    Ok(listed.contains(&handle))
 }
 
 fn srk(ctx: &mut Context) -> Result<KeyHandle, TpmError> {
@@ -569,9 +613,9 @@ impl TpmKey {
     }
 
     /// Makes a new attestation key as [`TpmKey::attest`] does (kept loaded in this key's TPM
-    /// context, replacing any other), without the endorsement key: for a TPM from which no
-    /// endorsement certificate could be read, whose key `torngatd init` and `restore` take on the
-    /// operator's word. Its marshalled `TPMT_PUBLIC` and its blob, to keep beside the node key's.
+    /// context, replacing any other), without the endorsement key: for a TPM that has no
+    /// endorsement certificate, whose key `torngatd init` and `restore` take on the operator's
+    /// word. Its marshalled `TPMT_PUBLIC` and its blob, to keep beside the node key's.
     pub fn make_ak(&self) -> Result<(Vec<u8>, Vec<u8>), TpmError> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let blob = g.create_ak()?;
@@ -798,6 +842,19 @@ impl rustls::sign::Signer for TlsSigner {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    /// The TPM's answer whether it defines an NV index: listed, it does; a list without it, it
+    /// does not; an empty list that says there is more refuses, never an absence.
+    #[test]
+    fn an_empty_answer_with_more_to_come_is_not_an_absence() {
+        let at = |i: u32| TpmHandle::NvIndex(NvIndexTpmHandle::new(i).unwrap());
+        let ek = at(EK_CERT_RSA_2048);
+        assert!(defines(&[ek], false, ek).unwrap());
+        assert!(defines(&[ek], true, ek).unwrap());
+        assert!(!defines(&[at(EK_CERT_RSA_2048 + 1)], true, ek).unwrap());
+        assert!(!defines(&[], false, ek).unwrap());
+        assert!(defines(&[], true, ek).is_err());
+    }
 
     /// The node key's settings are a security decision (`docs/SECURITY-NOTES.md`, node identity):
     /// signing only, fixed to the TPM and to its parent, made inside it, usable with its (empty)

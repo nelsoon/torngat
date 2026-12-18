@@ -537,10 +537,11 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   drops the body within bounds, so that a client still sending it gets the answer. The client
   proves its key to the leader again; no controller acts or writes for another. The CLI takes
   several API addresses and goes on to the next one only when nothing was done at one (nothing
-  sent, a `503` with `Retry-After`, a `429`, a `503` to a read), with one more round after `Retry-After`
-  (at most 2 s) when no address had a leader; it follows at most 3 redirects, each to `https://`,
-  the same path and query, and a server verified as `api.torngat` by the cluster CA. `torngatd
-  run` warns when `--api-tls` does not take the peer address at port 8443. Reads served by a
+  sent, a `503` with `Retry-After`, a `429`, a `503` to a read, 3 redirects, each a `307` before
+  any handler), with one more round after `Retry-After` (at most 2 s) when no address had a
+  leader; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
+  same path and query, and a server verified as `api.torngat` by the cluster CA. `torngatd run`
+  warns when `--api-tls` does not take the peer address at port 8443. Reads served by a
   controller from its own copy come later, group by group, from the same table. A console session
   is sent to the leader in the same way, before the upgrade; a session ends, with close code 1012,
   once its controller no longer leads (`AppState.leader` not `Me`, or `AppState.current` lost after
@@ -700,10 +701,10 @@ instance's link cleared (one transaction).
 - Boot proof (`crates/attest/src/boot.rs`, `crates/controller/src/boot.rs`): the attestation key a
   node's join proves to live in its TPM is kept by the node (beside its node key) and recorded in
   its identity; the first node's is made and recorded by `init` (or a restore onto a new machine),
-  proven by the join's code where an endorsement certificate can be read from its TPM
-  (`crates/torngatd/src/own_ak.rs`). With it the node quotes PCR 7 and PCR 11 (SHA-256 bank) over
-  the controller's nonce and sends its boot event log; the controller checks the quote, replays
-  the log to the quoted PCR 7 (`crates/boottrust`), and judges what PCR 7's events show (Secure
+  proven by the join's code where its TPM has an endorsement certificate (one it cannot read
+  refuses the command; `crates/torngatd/src/own_ak.rs`). With it the node quotes PCR 7 and
+  PCR 11 (SHA-256 bank) over the controller's nonce and sends its boot event log; the
+  controller checks the quote, replays the log to the quoted PCR 7 (`crates/boottrust`), and judges what PCR 7's events show (Secure
   Boot on; PK, KEK and db holding only accepted certificates; every boot component verified by a
   certificate accepted for boot) against the cluster's setting (`platform/settings/boot`). It is
   done at join (a cluster that requires it refuses a node that cannot prove its boot) and when the
@@ -917,8 +918,9 @@ instance's link cleared (one transaction).
 - Removal of a voter: one rule (`torngat_members::voter_removal`), checked by the API when the role is taken
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a
-  majority heard from within 5 s. The leader being removed hands leadership over first (to the voter of the
-  lowest id in reach and caught up, as for a promotion, bounded by 10 s); of several voters
+  majority heard from within 5 s. The leader being removed hands leadership over first (to a voter in reach and
+  caught up, as for a promotion, else to one heard from; within each group a voter not itself `removing` first,
+  then the lowest id, so a caught-up voter being removed wins over a staying one that is behind; bounded by 10 s); of several voters
   `removing`, the first in id order that passes is taken out; one refused stays `removing` with no time limit; then the voter is taken out of the voters, kept a
   learner, in one entry; then it is removed as any learner and its record marked `removed`; its node then gets the
   leave of its membership. Each step starts from what the store and Raft say, so a crash between two is resumed
