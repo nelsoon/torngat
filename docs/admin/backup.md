@@ -106,9 +106,9 @@ Once you have typed `yes`, it names the other controllers that the node's copy o
 other controllers: ...`): each still holds the old cluster's keys, and a restore does not reach it. Stop each for good,
 or clear it with `torngatd member reset` before it starts again (on the old first controller, add `--controller
 <host>:7443`, the restored controller's control endpoint; see "Controllers of then" in the list of what a restore
-keeps, below). A controller that the old copy records as removed is not named: if it was away when it was removed, it
-may still hold the keys, so treat it the same. If that copy cannot be
-read, it says so and gives the same advice for every old controller; the restore goes on either way. It moves the
+keeps, below). It names apart the controllers that the old copy records as removed (`Controllers the old store records
+as removed: ...`): one that was away when it was removed may still hold the keys, so treat each the same. If that copy
+cannot be read, it says so and gives the same advice for every old controller; the restore goes on either way. It moves the
 node's copy of the store, if it has one, to `/var/lib/torngat-controller/replaced/<old cluster uid>-<UTC time>/` (`-2`, `-3`, ... added when run again within the same second) with its old
 membership (`section.json`), and never deletes it: that copy holds the old cluster's keys, wrapped. Each restore in
 place makes another such directory. Delete them when you no longer need them, with `torngatd` stopped:
