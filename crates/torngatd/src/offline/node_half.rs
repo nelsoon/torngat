@@ -494,6 +494,8 @@ fn make_key(ident: &Path, cfg: &KeyConfig) -> Res<(KeyMade, String)> {
         ek_sha256,
     };
     let spki = torngat_pki::hex_sha256(&key.spki()?);
+    // Closed before this returns: the controller half must never hold the TPM.
+    drop(key);
     Ok((made, spki))
 }
 

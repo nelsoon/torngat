@@ -672,8 +672,12 @@ fn the_tpm_is_closed_before_the_half_starts() {
     assert!(
         make.starts_with("fn make_key(ident: &Path, cfg: &KeyConfig) -> Res<(KeyMade, String)>")
     );
+    // The endorsement key's pin is taken from the certificate's read before the key is made
+    // (#235), so no other TPM client is open while the key is; the key is dropped before it
+    // returns.
     let dropped = at(make, "drop(key);");
-    assert!(dropped < at(make, "ek_pin(") && dropped < at(make, "Ok("));
+    assert!(at(make, "ek_pin(") < at(make, "create_or_resume("));
+    assert!(at(make, "create_or_resume(") < dropped && dropped < at(make, "Ok("));
     assert_eq!(
         make.matches("key.").count(),
         3,
