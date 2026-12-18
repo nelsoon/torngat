@@ -860,6 +860,49 @@ async fn a_member_that_cannot_catch_up_counts_no_refusal() {
     three.shutdown().await;
 }
 
+/// #442 (Q370 a), as the lab found it: a leader cut off from the others cannot read its store, so
+/// it answers the administrator `503` (`UNAVAILABLE`, "the caller's key cannot be checked now:
+/// retry", with `Retry-After`), and that is no failed authentication: past the refusal limit the
+/// administrator retrying still gets `503`, never `429` (before, the eleventh request was `429`
+/// for a minute). A real refusal from the same address still counts as before: a caller without
+/// a certificate is refused `401` up to the limit, then the address gets `429`, the
+/// administrator included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_leader_counts_no_refusal_for_a_key_it_cannot_check() {
+    let three = Three::form(Listener::Network).await;
+    let leader = three.leader_id().await;
+    // Cut off, it starts no election.
+    three.store(leader).raft().runtime_config().elect(false);
+    three.net.isolate(leader);
+    let limit = torngat_apiserver::auth::MAX_REFUSALS as usize;
+    for i in 0..limit + 2 {
+        let a = three
+            .call(three.api(leader), admin(), "GET", TOKENS, None)
+            .await;
+        assert_eq!(a.status, 503, "call {i}: {}", a.text());
+        assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
+        assert!(
+            a.json()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("key cannot be checked"),
+            "call {i}: {}",
+            a.text()
+        );
+    }
+    for i in 0..limit {
+        let a = three
+            .call(three.api(leader), None, "GET", TOKENS, None)
+            .await;
+        assert_eq!(a.status, 401, "refusal {i}: {}", a.text());
+    }
+    let a = three
+        .call(three.api(leader), admin(), "GET", TOKENS, None)
+        .await;
+    assert_eq!(a.status, 429, "{}", a.text());
+    three.shutdown().await;
+}
+
 /// #144 8d, Q102 a: a standby cut off from the leader it knows answers the administrator `503` with
 /// `Retry-After`, never the redirect it gives while it follows the leader: its copy cannot catch
 /// up, so it checks no key. Healed, it sends the administrator on again.
