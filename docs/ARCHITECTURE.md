@@ -842,8 +842,9 @@ instance's link cleared (one transaction).
   (`Cluster.IssueApiCertificate`, `crates/peer/src/api_cert.rs`, the handler on the listener's
   `Answers`): a `learner` or `ready` record of either kind, enrolled, the caller's key the pin, the
   CSR's key neither the peer key nor the node key, once a minute per member, by the confirmed
-  leader (`member_certs::issue_api`); nothing is written to the store. A voter signs its own
-  `pki/api.*` and removes the leader-issued pair at each start (`promotion::remove_leader_issued`).
+  leader (`member_certs::issue_api`); nothing is written to the store. A voter has its own
+  `pki/api.*` signed by its own controller program (`Server.Certificate`, from a CSR of the key its
+  serving code keeps) and removes the leader-issued pair at each start (`promotion::remove_leader_issued`).
 - The cluster CA's key (`pki/ca.key`) and the platform key (`keys/platform.key`) are on the first controller, and
   on each controller member once it took them. The member asks the leader on its own peer connection
   (`Cluster.TakeControllerKeys`, `crates/peer/src/keys.rs`; the leader's checks in
@@ -866,7 +867,7 @@ instance's link cleared (one transaction).
   start reads its own record behind the leader's read index, and only definitive evidence that its membership
   is over stops the attempts; a controller already serving when it is removed serves until told to leave or
   restarted), reads its settings and the platform key's record behind
-  the leader's read index, signs its own certificates with the CA it holds (removing the controller certificate a leader issued it), and
+  the leader's read index, has its own control and API certificates signed by its own controller program (`Server.Certificate`, from a CSR of keys its serving code keeps; it asks no leader) and signs its peer certificate with the CA it holds (removing the controller certificate a leader issued it), and
   reports `status.runs_controller`.
   The leader's reconciler (`membership::promotion`) then makes it a voter, one voter per change, once its node
   passes the add's checks and the level gate, reports that it runs the services, is caught up (it matched an
@@ -1134,7 +1135,7 @@ index and the leader's passes. Since S2-2 the serving code (the API, the control
 node index and its `Sync` streams, and since S2-3a-2 the join endpoint) reaches the store only
 through the serving program's handle, `torngat_seam::Seam` (`crates/seam`), which checks every
 call against the serving program's lists below, and does the three operations of S2-2, the two
-of S2-3a-1 and the join's five of S2-3a-2 through it; `Members.*`,
+of S2-3a-1, the join's five of S2-3a-2 and a voter's `Server.Certificate` (Q364 c) through it; `Members.*`,
 `AdminKeys.Replace` and `Level.Hold` still take the store, through the handle's one accessor for
 them (`Seam::unbuilt_operation`, each use listed with the pull request that builds its
 operation). The handle is called in process: no socket,
@@ -1231,6 +1232,26 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   TLS (Q290 a), so the tokens pass through it before the operation checks them; a taken-over
   serving program can use a token it sees for a key of its own, and the attempt limit and the
   endpoint's bounds are its own: the operations have none.
+- **The server certificates' operation** (Q364 c; built, in one process): `Server.Certificate`,
+  on the same trait and the same `Signing`, for a voter's own two server certificates
+  (`controller.torngat`, the control and join endpoints'; `api.torngat`, the API's listeners').
+  It takes a role (one of two, by type) and a CSR of the caller's key, and answers a chain and
+  its expiry: `torngat_controller::signing::server_certificate` signs with
+  `Ca::sign_server_csr`, from its own clock, the certificate the CA made from the key itself
+  before (same profile, held to the same bytes by a known answer). The serving half,
+  `crates/torngatd/src/certs.rs`, names no CA: it makes and keeps the keys, asks on the
+  controller's handle (`ctl.seam`) when a pair is missing at start or a certificate is due (two
+  thirds of its life, or expired; at start and hourly), checks the answer (its key, the cluster
+  CA, valid now), then writes and presents it as before. A controller that stood down
+  (`run_void`) has no store and so no handle: it calls the same function with the CA it loads.
+  What the controller program still signs outside the handle is in
+  `crates/torngatd/src/own_certs.rs`: `init`'s and a restore's first pair (the CA makes the key)
+  and its own node's certificate. No leader guard, by design: every voter serves both roles, a
+  controller promoted makes its first pair while still a learner, and a leader just deposed
+  must still renew. Limit (S2-N7): the operation checks the CSR and nothing else and has no
+  bound, so a taken-over serving program can have either name signed for a key of its own, as
+  often as it asks; it already holds both keys. The member's form (a member without the CA,
+  which asks the leader on its peer connection) is not an operation of the handle yet (S2-6).
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
   heard, every 500 ms, on a socket of its own (Q311 a).
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
