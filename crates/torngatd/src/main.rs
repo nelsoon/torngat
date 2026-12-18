@@ -4943,6 +4943,28 @@ mod tests {
         assert_eq!(services.matches("Asker::").count(), 1);
     }
 
+    /// #144 Q364 c: a controller that stood down (`run_void`) has no store and so no handle: it
+    /// asks its control endpoint's certificate of `Server.Certificate`'s function directly, with
+    /// the CA it loads, for the controller role only (it serves no API). A scan of the source, so
+    /// a signal (the function itself: `crates/controller/tests/operations.rs`).
+    #[test]
+    fn run_void_asks_the_operation_s_function_for_the_controller_role_only() {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let run = item(code_of(&text), "\nasync fn run_void(");
+        let at = |s: &str| run.find(s).expect(s);
+        let asker = at("certs::Asker::new(");
+        let call = at("torngat_controller::signing::server_certificate(&ca, role, &csr, at)");
+        let load =
+            at("certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now)");
+        assert!(asker < call && call < load);
+        assert_eq!(run.matches("load_or_issue(").count(), 1);
+        assert_eq!(run.matches("server_certificate(").count(), 1);
+        assert!(!run.contains("ServerRole::Api"), "run_void serves no API");
+        assert!(!run.contains("on_handle("), "run_void has no handle");
+    }
+
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk its
     /// services open while they run (`Services::keys`), and no other listener or desk does: a scan
     /// of the source, not a proof (the giving itself: `controller_keys`' tests).
