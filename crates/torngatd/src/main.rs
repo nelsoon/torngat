@@ -4542,6 +4542,40 @@ mod tests {
         );
     }
 
+    /// `set-controller` removes the list of controllers before it writes `node.json` (#250): a run
+    /// cut between the two leaves the old address with no list, which dials that address alone and
+    /// can be run again; the other order could leave the new address behind a list it cannot
+    /// reach. The write of `node.json` is made to fail (its temporary name taken by a directory).
+    #[test]
+    fn set_controller_removes_the_list_before_it_writes_node_json() {
+        let data = tempfile::tempdir().unwrap();
+        let cfg = NodeConfig {
+            role: Role::Agent,
+            name: Name::new("n1").unwrap(),
+            controller: Some("192.0.2.1:7443".into()),
+            key: KeyConfig::default(),
+            member: None,
+            cleared_member: None,
+        };
+        let node_json = data.path().join("node.json");
+        std::fs::write(&node_json, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let list = data.path().join(torngat_agent::controllers::LIST_FILE);
+        std::fs::write(&list, b"{}").unwrap();
+        let before = std::fs::read(&node_json).unwrap();
+        let tmp = data.path().join("node.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(set_controller(data.path(), "192.0.2.9:7443").is_err());
+        assert!(!list.exists());
+        assert_eq!(std::fs::read(&node_json).unwrap(), before);
+        // Run again once the write can be made: done.
+        std::fs::remove_dir(&tmp).unwrap();
+        set_controller(data.path(), "192.0.2.9:7443").unwrap();
+        assert_eq!(
+            node_config(data.path()).unwrap().controller.as_deref(),
+            Some("192.0.2.9:7443")
+        );
+    }
+
     /// A node's state directory (`torngat` in a temporary directory) and its controller's beside
     /// it (`torngat-controller`), as the offline commands find them (#144 step 1, S1-6).
     struct Split {
