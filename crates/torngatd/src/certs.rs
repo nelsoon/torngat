@@ -4,8 +4,9 @@
 //!
 //! This half makes and keeps their keys and names no CA: it asks the controller program for each
 //! certificate through `Server.Certificate`, with a CSR of the key ([`Asker`]), and checks the
-//! answer's leaf before it writes or presents it (for the key asked for, of the cluster CA, under
-//! the role's one DNS name, valid now; the chain after the leaf is taken as it comes).
+//! answer's leaf before it writes or presents it (the key asked for, the cluster CA, exactly one
+//! subject-alternative-name entry that is a DNS name equal to the role's, valid now; the chain
+//! after the leaf is taken as it comes).
 //! A missing pair is made at start: the key in memory, then the chain written, then the key. Each
 //! is renewed for the same key once two thirds of its lifetime have passed (or once expired),
 //! when `run` starts and then every [`CHECK_EVERY`] ([`Renewer`]). The endpoints present the new
@@ -109,7 +110,7 @@ impl Asker {
         if !torngat_pki::issued_by(&l, &self.ca_der) {
             return Err("the certificate signed is not of the cluster CA".into());
         }
-        if dns_names(&l)? != [role.dns_name()] {
+        if !for_role_alone(&l, role)? {
             return Err(format!(
                 "the certificate signed is not for {} alone",
                 role.dns_name()
@@ -127,26 +128,20 @@ impl Asker {
     }
 }
 
-/// The DNS names of a certificate (DER), as its subject alternative name lists them.
-fn dns_names(cert_der: &[u8]) -> Res<Vec<String>> {
+/// Whether a certificate (DER) names `role` and nothing else: its subject alternative name holds
+/// exactly one entry, a DNS name equal to the role's. Any other entry (an IP address, a URI, an
+/// email address, a second name) refuses it; so does a name only in the subject.
+fn for_role_alone(cert_der: &[u8], role: ServerRole) -> Res<bool> {
     use x509_parser::extensions::GeneralName;
     let (_, cert) = x509_parser::parse_x509_certificate(cert_der)
         .map_err(|_| "the certificate signed does not parse")?;
-    let names = cert
+    let san = cert
         .subject_alternative_name()
-        .map_err(|_| "the certificate signed has a bad subject alternative name")?
-        .map(|san| {
-            san.value
-                .general_names
-                .iter()
-                .filter_map(|g| match g {
-                    GeneralName::DNSName(d) => Some((*d).to_owned()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(names)
+        .map_err(|_| "the certificate signed has a bad subject alternative name")?;
+    Ok(match san.map(|s| s.value.general_names.as_slice()) {
+        Some([GeneralName::DNSName(name)]) => *name == role.dns_name(),
+        _ => false,
+    })
 }
 
 /// Makes a pair for `role` in `pki`, as `init` does but for who makes the key: a new key, here and
@@ -963,7 +958,8 @@ mod tests {
     }
 
     /// #144 Q364 c: an answer for another key, of another CA, not valid now, or for the other
-    /// role (the same key and CA, the other name) is neither written nor presented: the file and the slot stay as they were, at start and at a check.
+    /// role (the same key and CA, the other name) is neither written nor presented: the file and
+    /// the slot stay as they were, at start and at a check.
     #[tokio::test]
     async fn an_answer_that_is_not_for_its_key_is_neither_written_nor_presented() {
         let ca = Arc::new(Ca::generate().unwrap());
@@ -1017,6 +1013,48 @@ mod tests {
             assert_eq!(slot.validity(), held, "{what}");
             assert_eq!(cert.chain_pem, before, "{what}");
             assert_eq!(on_disk(), before, "{what}");
+        }
+    }
+
+    /// #144 Q364 c: an answer names its role and nothing else: one entry in its subject
+    /// alternative name, a DNS name, the role's. Refused: no such entry (none, or the name only in
+    /// the subject), an extra DNS name, an extra IP address, the other role's name.
+    #[test]
+    fn an_answer_names_its_role_and_nothing_else() {
+        use rcgen::{CertificateParams, DnType, KeyPair, SanType};
+        let key = KeyPair::generate().unwrap();
+        let cert = |sans: Vec<SanType>, cn: Option<&str>| {
+            let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.subject_alt_names = sans;
+            if let Some(cn) = cn {
+                p.distinguished_name.push(DnType::CommonName, cn);
+            }
+            p.self_signed(&key).unwrap().der().to_vec()
+        };
+        let dns = |n: &str| SanType::DnsName(n.try_into().unwrap());
+        let ip = SanType::IpAddress("192.0.2.1".parse().unwrap());
+        for role in [ServerRole::Controller, ServerRole::Api] {
+            let name = role.dns_name();
+            let other = match role {
+                ServerRole::Controller => ServerRole::Api.dns_name(),
+                ServerRole::Api => ServerRole::Controller.dns_name(),
+            };
+            assert!(for_role_alone(&cert(vec![dns(name)], Some(name)), role).unwrap());
+            for (what, der) in [
+                ("an empty SAN", cert(Vec::new(), None)),
+                ("the name only in the subject", cert(Vec::new(), Some(name))),
+                (
+                    "an extra DNS name",
+                    cert(vec![dns(name), dns("x.torngat")], Some(name)),
+                ),
+                (
+                    "an extra IP address",
+                    cert(vec![dns(name), ip.clone()], Some(name)),
+                ),
+                ("the other role", cert(vec![dns(other)], Some(other))),
+            ] {
+                assert!(!for_role_alone(&der, role).unwrap(), "{role:?}: {what}");
+            }
         }
     }
 }
