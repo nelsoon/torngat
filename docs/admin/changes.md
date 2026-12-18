@@ -26,6 +26,26 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A volume being formatted is grown only once its format ended
+
+- A volume whose first format still runs (left running by a pass of the node that was cut) is grown on its node only
+  once the format ended, as a deletion or a detach already waited. Meanwhile its `message` says it waits for the
+  format to end, and its size stays as it was.
+
+## A leader being removed prefers a controller that stays
+
+- A controller being removed while it leads hands leadership to a voter that is caught up before one that only
+  answers, as before; within each of the two, a voter that stays now comes before one being removed too. A caught-up
+  voter being removed is still chosen over a staying voter that is behind: it then hands leadership over in turn, so
+  the hand-overs are bounded by the number of caught-up voters being removed.
+
+## Upload data is removed on every controller
+
+- Every controller now removes the image upload data it holds within two minutes once the image is deleted, imported
+  or failed, whether it leads or not. Before, only the leading controller removed any, and the data of an image deleted
+  while it was still pending stayed an hour; a controller that no longer led kept its uploads until it led again.
+- Temporary files left by a controller stopped in the middle of an upload are removed when its services start.
+
 ## The leading controller's scheduler shows whether it places
 
 - `torngat node get` on the node of the controller that leads shows `status.scheduler`: `placing`, or `paused` with a

@@ -1372,11 +1372,13 @@ async fn the_agent_looks_after_its_storage() {
 }
 
 /// A running agent with fake encryption, on files under a directory: it can be stopped as a
-/// process ends (its task dropped, with what it was doing) and started again.
+/// process ends (its task dropped, with what it was doing) and started again. Its file driver is
+/// kept across a restart: what it attached stays attached, as a device does.
 struct Agent {
     cfg: torngat_agent::AgentConfig,
     root: std::path::PathBuf,
     crypt: torngat_agent::storage::FakeCrypt,
+    drivers: torngat_agent::storage::Builtin,
     task: tokio::task::JoinHandle<torngat_agent::Stopped>,
 }
 
@@ -1386,18 +1388,58 @@ impl Agent {
         root: &std::path::Path,
         crypt: &torngat_agent::storage::FakeCrypt,
     ) -> Self {
+        let files = torngat_agent::storage::FileDriver::new(root, 8 * GIB, false);
+        Self::with(
+            cfg,
+            root,
+            crypt,
+            torngat_agent::storage::Builtin::new(Some(files)),
+        )
+    }
+
+    fn with(
+        cfg: torngat_agent::AgentConfig,
+        root: &std::path::Path,
+        crypt: &torngat_agent::storage::FakeCrypt,
+        drivers: torngat_agent::storage::Builtin,
+    ) -> Self {
         let task = tokio::spawn(torngat_agent::run(
             cfg.clone(),
             torngat_agent::FakeRuntime::default(),
-            torngat_agent::storage::FileDriver::new(root, 8 * GIB, false),
+            drivers.clone(),
             crypt.clone(),
         ));
         Self {
             cfg,
             root: root.to_owned(),
             crypt: crypt.clone(),
+            drivers,
             task,
         }
+    }
+
+    /// Whether the file driver has volume `uid` of the pool `data` attached.
+    async fn attached(&self, uid: Uuid) -> bool {
+        use torngat_agent::storage::{Driver, Drivers};
+        use torngat_proto::storage::v1::{ListVolumesRequest, Pool};
+        // The pool's mark: its cluster's uid and its own.
+        let mark = std::fs::read_to_string(self.root.join("data").join(".torngat-pool")).unwrap();
+        let (cluster_uid, pool) = mark.trim().split_once(' ').unwrap();
+        let pool = Pool {
+            uid: pool.into(),
+            cluster_uid: cluster_uid.into(),
+            source: "data".into(),
+        };
+        let listed = self
+            .drivers
+            .get(torngat_api::storage::StorageDriver::Lvm)
+            .list_volumes(ListVolumesRequest { pool: Some(pool) })
+            .await
+            .unwrap();
+        listed
+            .volumes
+            .iter()
+            .any(|v| v.uid == uid.to_string() && v.attached)
     }
 
     /// Drops the agent's task, in the middle of a pass if one runs.
@@ -1408,7 +1450,7 @@ impl Agent {
     }
 
     fn restart(self) -> Self {
-        Self::start(self.cfg, &self.root, &self.crypt)
+        Self::with(self.cfg, &self.root, &self.crypt, self.drivers)
     }
 }
 
@@ -1782,13 +1824,14 @@ async fn a_deletion_waits_for_a_running_format() {
 async fn a_detach_waits_for_a_running_format() {
     let e = env(Vec::new(), false).await;
     let root = tempfile::TempDir::new().unwrap();
-    let (crypt, _, _, agent) = agent_with_a_volume(&e, root.path()).await;
+    let (crypt, _, uid, agent) = agent_with_a_volume(&e, root.path()).await;
     let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     crypt.state().hold_formats = Some(hold.clone());
     instance(&e, "i1", "n1", &["v1"]).await;
     until("format started", || async { crypt.state().formats == 1 }).await;
+    assert!(agent.attached(uid).await);
     // Left running by a dropped pass; the agent that starts again finds the volume no longer used.
-    let _agent = agent.stop().await.restart();
+    let agent = agent.stop().await.restart();
     e.store
         .delete(
             keys::instance(&scope(), &n("i1")).unwrap(),
@@ -1800,11 +1843,55 @@ async fn a_detach_waits_for_a_running_format() {
         message(&e, "v1").await.contains("format of the volume")
     })
     .await;
+    assert!(agent.attached(uid).await);
     hold.add_permits(1);
     until("detached", || async {
         !message(&e, "v1").await.contains("format of the volume")
     })
     .await;
+    // The detach then happens: the driver no longer has the volume attached.
+    until("not attached", || async { !agent.attached(uid).await }).await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// A growth of a volume waits for a running format of it (#235): its device is not grown
+/// under the format. Meanwhile the node reports the size the controller has, not less, and says
+/// why; once the format ends, the volume is grown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grow_waits_for_a_running_format() {
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, file, _, agent) = agent_with_a_volume(&e, root.path()).await;
+    let len = || std::fs::metadata(&file).unwrap().len();
+    let before = len();
+    let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    crypt.state().hold_formats = Some(hold.clone());
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("format started", || async { crypt.state().formats == 1 }).await;
+    // Left running by a dropped pass; the agent that starts again is told to grow the volume.
+    let _agent = agent.stop().await.restart();
+    change_volume(&e, "v1", |v| v.spec.size_gib = 2).await;
+    until("granted", || async {
+        volume_now(&e, "v1").await.unwrap().status.granted_bytes == 2 * GIB
+    })
+    .await;
+    // Passes run every 100 ms: still not grown a while later.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(len(), before);
+    until("grow waits", || async {
+        message(&e, "v1").await.contains("format of the volume")
+    })
+    .await;
+    assert_eq!(len(), before);
+    let v = volume_now(&e, "v1").await.unwrap();
+    assert_eq!(v.status.size_bytes, GIB);
+    assert_eq!(v.status.phase, VolumePhase::Ready);
+    hold.add_permits(1);
+    until("grown", || async {
+        volume_now(&e, "v1").await.unwrap().status.size_bytes == 2 * GIB
+    })
+    .await;
+    assert!(len() >= 2 * GIB + HEADER);
     e.store.shutdown().await.unwrap();
 }
 

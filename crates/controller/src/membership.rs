@@ -376,22 +376,31 @@ pub fn demotion(
         }
         // With no voter to hand leadership to (not expected: the rule needs other voters heard
         // from), the next voter being removed may still go.
-        if let Some(to) = hand_over_to(raft, id) {
+        if let Some(to) = hand_over_to(members, raft, id) {
             return Some(Ok(Step::HandOver(to)));
         }
     }
     (!refused.is_empty()).then_some(Err(refused))
 }
 
-/// Who the leader `leader`, being removed, hands leadership to: the voter of the lowest id that can
-/// lead at once, in reach ([`RaftView::in_reach`]: caught up, and heard from). When none is caught
-/// up, the voter of the lowest id heard from. The first controller counts as any other voter.
-fn hand_over_to(raft: &RaftView, leader: NodeId) -> Option<NodeId> {
-    let mut others = raft.voters.iter().copied().filter(|v| *v != leader);
-    others
-        .clone()
-        .find(|v| raft.in_reach(*v))
-        .or_else(|| others.find(|v| raft.heard(*v)))
+/// Who the leader `leader`, being removed, hands leadership to: a voter that can lead at once, in
+/// reach ([`RaftView::in_reach`]: caught up, and heard from), comes before one only heard from;
+/// within each group, a voter whose record in `members` is not `removing` comes before one that is
+/// (#235), then the lowest id. So a caught-up voter being removed is chosen over a staying voter
+/// that is behind; it hands leadership over in turn, and the hand-overs are bounded by the number
+/// of caught-up voters being removed. The first controller counts as any other voter.
+fn hand_over_to(members: &Members, raft: &RaftView, leader: NodeId) -> Option<NodeId> {
+    let removing: BTreeSet<NodeId> = members
+        .records()
+        .filter(|(_, r)| r.state == MemberState::Removing)
+        .map(|(id, _)| id)
+        .collect();
+    // In reach implies heard from: false sorts first.
+    raft.voters
+        .iter()
+        .copied()
+        .filter(|v| *v != leader && raft.heard(*v))
+        .min_by_key(|v| (!raft.in_reach(*v), removing.contains(v), *v))
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -2075,11 +2075,11 @@ mod tests {
 
     /// Every store write that a control handler can reach passes the node's write budget (#158):
     /// each function of the files a handler runs in that makes one (`put`, `delete`, `modify`,
-    /// `create_or_get`, a transaction) is either on `SPENDING` and names `spend` in its body, or on
-    /// `OTHER` with its reason. A write in a function on neither list fails this test until it is
-    /// classified. `sync_service`, `links` and `member_certs` (the `Sync`, `Requests`, `Console`
-    /// tasks and the member certificates) make none: the scan finds none there, and a new one
-    /// fails it too.
+    /// `create_or_get`, a transaction of any of the store's forms) is either on `SPENDING` and
+    /// names `spend` in its body, or on `OTHER` with its reason. A write in a function on neither
+    /// list fails this test until it is classified. `sync_service`, `links` and `member_certs`
+    /// (the `Sync`, `Requests`, `Console` tasks and the member certificates) make none: the scan
+    /// finds none there, and a new one fails it too.
     ///
     /// Not covered: that a function on `SPENDING` spends at every one of its writes (its own tests
     /// do), and writes through a helper outside these files.
@@ -2162,6 +2162,7 @@ mod tests {
             "create_or_get(",
             ".txn(",
             ".transaction(",
+            TRANSACT,
             ".destroy_volume_key(",
             ".volume_key(",
         ];
@@ -2217,9 +2218,20 @@ mod tests {
                 "{file}: `{name}` is listed ({why}) but writes nothing"
             );
         }
-        // The matcher itself: the scan sees a write.
+        // The matcher itself: the scan sees a write, a transaction of the store or its serving
+        // handle included.
         assert!(writes.iter().any(|w| "store.put(k, v)".contains(w)));
+        assert!(
+            writes
+                .iter()
+                .any(|w| format!("store{TRANSACT}t)").contains(w))
+        );
     }
+
+    /// The store's and the serving handle's transaction call, written with an escape: as a word
+    /// it would put this file on the store's pin of that method's callers
+    /// (`transact_is_called_only_where_allowed`, `crates/store/tests/store.rs`).
+    const TRANSACT: &str = ".trans\u{61}ct(";
 
     /// `ca }`, written with an escape: a brace alone in a string would unbalance the naive brace
     /// count of other source scans (`tests/controller_key_report.rs`).

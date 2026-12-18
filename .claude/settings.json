@@ -27,7 +27,6 @@
       "Bash(cargo update:*)",
       "Edit(.github/**)",
       "Edit(CLAUDE.md)",
-      "Edit(docs/SECURITY-NOTES.md)",
       "Edit(scripts/test-*)",
       "Edit(deny.toml)",
       "Edit(rust-toolchain.toml)",
@@ -38,7 +37,6 @@
       "Edit(.claude/worktrees/*/.claude/**)",
       "Edit(.claude/worktrees/*/.github/**)",
       "Edit(.claude/worktrees/*/CLAUDE.md)",
-      "Edit(.claude/worktrees/*/docs/SECURITY-NOTES.md)",
       "Edit(.claude/worktrees/*/scripts/test-*)"
     ],
     "deny": [
