@@ -598,6 +598,68 @@ fn leadership_is_handed_to_a_voter_that_caught_up() {
     assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(1))));
 }
 
+/// The leader being removed hands leadership to a voter in reach before one only heard from, and
+/// within each group to a voter that is not itself `removing` before one that is (#235), then the
+/// lowest id. A caught-up voter being removed still wins over a staying voter that is behind, and
+/// hands leadership over in turn: the hand-overs are bounded by the number of caught-up voters
+/// being removed.
+#[test]
+fn the_hand_over_prefers_a_voter_that_is_not_being_removed() {
+    use MemberState::*;
+    let m = |states: [MemberState; 4]| {
+        Members::from_rows((1..=4).zip(states).map(|(id, s)| {
+            (
+                torngat_members::record_key(id).unwrap(),
+                Versioned {
+                    revision: id + 1,
+                    value: torngat_members::encode(&controller("c", s)).unwrap(),
+                },
+            )
+        }))
+    };
+    let r = voters(&[1, 2, 3, 4], &[]);
+    // Member 1 leads and is removed; member 2, the lowest id in reach, is being removed too.
+    let two_removing = m([Removing, Removing, Voter, Voter]);
+    assert_eq!(demotion(&two_removing, &r, 1), Some(Ok(Step::HandOver(3))));
+    // None caught up: of those heard from, the lowest id not being removed.
+    let mut behind = r.clone();
+    for v in [2, 3, 4] {
+        behind.matched.insert(v, 0);
+    }
+    assert_eq!(
+        demotion(&two_removing, &behind, 1),
+        Some(Ok(Step::HandOver(3)))
+    );
+    // Every other voter is being removed: the lowest id in reach, as before.
+    let all_removing = m([Removing; 4]);
+    assert_eq!(demotion(&all_removing, &r, 1), Some(Ok(Step::HandOver(2))));
+    assert_eq!(
+        demotion(&all_removing, &behind, 1),
+        Some(Ok(Step::HandOver(2)))
+    );
+    // The only staying voter, 4, is behind; 2 and 3, being removed, are caught up: the caught-up
+    // one gets leadership, and each hands it on in turn: 1, 2, 3, then 4.
+    let three_removing = m([Removing, Removing, Removing, Voter]);
+    let mut four_behind = r.clone();
+    four_behind.matched.insert(4, 0);
+    assert_eq!(
+        demotion(&three_removing, &four_behind, 1),
+        Some(Ok(Step::HandOver(2)))
+    );
+    let mut without_1 = voters(&[2, 3, 4], &[]);
+    without_1.matched.insert(4, 0);
+    assert_eq!(
+        demotion(&three_removing, &without_1, 2),
+        Some(Ok(Step::HandOver(3)))
+    );
+    let mut only_3_and_4 = voters(&[3, 4], &[]);
+    only_3_and_4.matched.insert(4, 0);
+    assert_eq!(
+        demotion(&three_removing, &only_3_and_4, 3),
+        Some(Ok(Step::HandOver(4)))
+    );
+}
+
 /// A leader being removed that passes the rule always has a voter to hand leadership to (the rule
 /// needs a majority of the other voters heard from, and a heard voter is a target), so its removal
 /// never ends the pass without a step while another voter being removed could go: checked over

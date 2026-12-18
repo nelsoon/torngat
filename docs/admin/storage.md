@@ -262,7 +262,8 @@ PUT /v1/platform/settings/images
   may rewrite a damaged header even when asked only to read it) and, if it held nothing (for a volume that was never
   reported `formatted`, nothing was written to it), delete the volume. A volume with the record whose key is gone
   (a restore from a backup that lacks it) is left alone with the error "the volume's key is gone". A volume being
-  formatted is deleted only once its format ended.
+  formatted is deleted, detached or grown only once its format ended; until then its `message` says it waits for the
+  format to end, and its size stays as it was.
 - Stopping or restarting `torngatd` waits for a running format to end (seconds) instead of cutting it. The unit
   signals only the daemon (`KillMode=mixed`): the other tools still running when the daemon exits (`lvm`, `zfs`,
   `ovs-vsctl`, `cryptsetup`, ...) are killed, as in a crash of the daemon.
