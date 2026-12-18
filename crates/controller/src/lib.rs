@@ -35,6 +35,7 @@ pub mod reachability;
 pub mod removals;
 mod scheduler;
 mod service;
+pub mod signing;
 pub mod storage;
 pub mod sync_history;
 pub mod sync_plan;
@@ -134,7 +135,9 @@ pub struct Controller {
     platform_key: Arc<PlatformKey>,
     /// Image uploads, if this controller keeps them.
     pub uploads: Option<torngat_uploads::Uploads>,
-    /// The cluster CA, if this controller renews node certificates.
+    /// The cluster CA, if this controller holds it: for the keys it gives a controller member
+    /// (`controller_keys`). The control service reaches it only through the operations that sign,
+    /// on [`Controller::seam`] ([`Controller::with_ca`]).
     ca: Option<Arc<torngat_pki::Ca>>,
     /// The store's cluster uid: with it, nodes are told of their membership of the store's Raft
     /// group in their `Sync` stream.
@@ -260,8 +263,11 @@ impl Controller {
         self
     }
 
-    /// Renews node certificates with `ca` (`RenewCertificate`).
+    /// Holds `ca`: its handle gets the controller program's operations that sign with it
+    /// (`Node.RenewCertificate`, `Member.FirstCertificates`: [`signing::Signing`], #144 S2-3a-1).
     pub fn with_ca(mut self, ca: Arc<torngat_pki::Ca>) -> Self {
+        let signing = signing::Signing::new(self.store.clone(), ca.clone());
+        self.seam = self.seam.with_operations(Arc::new(signing));
         self.ca = Some(ca);
         self
     }

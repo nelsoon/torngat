@@ -99,17 +99,20 @@ impl From<StoreError> for ApiError {
 
 /// A named operation of the controller program (`torngat_seam::operations`) that refused or failed:
 /// its refusal is the caller's to fix (`FAILED_PRECONDITION`), a conflict is tried again
-/// (`ABORTED`), the store's errors as above.
+/// (`ABORTED`), the store's errors as above. The API calls none of the operations that sign
+/// (#144 S2-3a-1), whose refusals the other variants are: mapped all the same, by their kind.
 impl From<OpError> for ApiError {
     fn from(e: OpError) -> Self {
         match e {
-            e @ (OpError::Refused(_) | OpError::Holds(_)) => {
+            e @ (OpError::Refused(_) | OpError::Holds(_) | OpError::Denied(_)) => {
                 ApiError::FailedPrecondition(e.to_string())
             }
             OpError::Conflict(m) => ApiError::Aborted(m),
+            OpError::Invalid(m) => ApiError::InvalidArgument(m),
+            OpError::Unavailable(_) => ApiError::Unavailable,
             OpError::Member(e) => crate::members::member_err(e),
             OpError::Store(e) => e.into(),
-            OpError::Internal(m) => ApiError::Internal(m),
+            OpError::Internal(m) | OpError::Unimplemented(m) => ApiError::Internal(m),
         }
     }
 }
