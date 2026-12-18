@@ -1794,6 +1794,7 @@ async fn a_grow_waits_for_a_running_format() {
         message(&e, "v1").await.contains("format of the volume")
     })
     .await;
+    assert_eq!(len(), before);
     let v = volume_now(&e, "v1").await.unwrap();
     assert_eq!(v.status.size_bytes, GIB);
     assert_eq!(v.status.phase, VolumePhase::Ready);
