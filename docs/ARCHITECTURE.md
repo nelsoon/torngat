@@ -1241,8 +1241,9 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   before (same profile, held to the same bytes by a known answer). The serving half,
   `crates/torngatd/src/certs.rs`, names no CA: it makes and keeps the keys, asks on the
   controller's handle (`ctl.seam`) when a pair is missing at start or a certificate is due (two
-  thirds of its life, or expired; at start and hourly), checks the answer's leaf (its key, the
-  cluster CA, the role's one name, valid now), then writes and presents it as before. A controller that stood down
+  thirds of its life, or expired; at start and hourly), checks the answer's leaf (the key asked
+  for, the cluster CA, exactly one subject-alternative-name entry that is a DNS name equal to the
+  role's, valid now), then writes and presents it as before. A controller that stood down
   (`run_void`) has no store and so no handle: it calls the same function with the CA it loads.
   What the controller program still signs outside the handle is in
   `crates/torngatd/src/own_certs.rs`: `init`'s and a restore's first pair (the CA makes the key)
