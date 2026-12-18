@@ -1106,7 +1106,7 @@ connection on once: one that comes from another controller's address is answered
 connection lasts at most 3 minutes, 60 seconds without a byte, and 64 are passed at once on each controller; more are
 closed. A caller that opens a connection and then sends nothing holds one of the 64 for up to 60 seconds: if joins
 through a controller fail while many connections are open to its port 7444, join at the leader. When no controller leads, or the leader cannot be reached within 3 seconds, the controller asked answers
-itself: `UNAVAILABLE`, "retry" (it names no controller to a node that has not joined yet); run `torngatd join` again
+itself: `UNAVAILABLE`, "no controller leads now, or this one cannot reach it: run the command again" (it names no controller to a node that has not joined yet); run `torngatd join` again
 a few seconds later. A controller of the version before passes nothing on: while two versions run, join at a
 controller of this version, or at the leader. A joined node is served once it reaches the leader's port 7443.
 

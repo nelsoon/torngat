@@ -66,9 +66,32 @@ use torngat_store::{
 
 use uuid::Uuid;
 
+use crate::boot::PolicyError;
 use crate::identity::{self, ResignError};
 use crate::keys;
-use crate::service::{internal, new_node, store_err};
+use crate::service::{internal, new_node};
+
+/// What a join is told when a store answer is `NotLeader` (#262, spec 4.11): the caller is not
+/// authenticated, so no controller is named, by name or by address.
+pub(crate) const NO_LEADER: &str =
+    "no controller leads now, or this one cannot reach it: run the command again";
+
+/// [`crate::service::store_err`] for the join endpoint: `NotLeader` is [`NO_LEADER`], any other
+/// store error as for the control service.
+fn store_err(e: StoreError) -> Status {
+    match e {
+        StoreError::NotLeader { .. } => Status::unavailable(NO_LEADER),
+        e => crate::service::store_err(e),
+    }
+}
+
+/// The boot policy's read, as the join answers it: a store error as [`store_err`].
+fn policy_err(e: PolicyError) -> Status {
+    match e {
+        PolicyError::Store(e) => store_err(e),
+        e => e.into(),
+    }
+}
 
 /// How long after enrolling a node may fetch its certificate again without a token (lost answer).
 pub const RETRY_WINDOW: time::Duration = time::Duration::hours(1);
@@ -205,7 +228,11 @@ impl Joins {
                 "this cluster requires TPM-held node keys",
             ));
         }
-        if crate::boot::policy(&self.store).await?.required {
+        if crate::boot::policy(&self.store)
+            .await
+            .map_err(policy_err)?
+            .required
+        {
             return Err(Status::failed_precondition(
                 "this cluster requires boot proof, which needs a TPM-held node key",
             ));
@@ -382,7 +409,7 @@ impl Joins {
                 &certify_signature,
             )
             .map_err(|e| Status::permission_denied(format!("TPM attestation refused: {e}")))?;
-        let boot_policy = crate::boot::policy(&self.store).await?;
+        let boot_policy = crate::boot::policy(&self.store).await.map_err(policy_err)?;
         // As the node sent it (moved, not copied): `at_join` reads the quote, its signature,
         // the two PCR values and the log.
         let boot = boot.map(|q| torngat_proto::v1::BootQuote {
@@ -921,6 +948,38 @@ mod tests {
         }
     }
 
+    /// #262 (spec 4.11): a store answer `NotLeader` on the join endpoint is `UNAVAILABLE` with
+    /// what to do, whatever it came from (a write, a read, the boot policy's read), and names no
+    /// controller: not the leader the store knew, by id, name or address.
+    #[test]
+    fn not_leader_on_the_join_endpoint_says_what_to_do_and_names_no_controller() {
+        let node = Name::new("n1").unwrap();
+        let want = "no controller leads now, or this one cannot reach it: run the command again";
+        let leader = StoreError::NotLeader { leader: Some(7) };
+        for s in [
+            store_err(leader),
+            write_failed("tok-1", &node, StoreError::NotLeader { leader: Some(7) }),
+            policy_err(PolicyError::Store(StoreError::NotLeader {
+                leader: Some(7),
+            })),
+            redeem_status(ResignError::Store(StoreError::NotLeader {
+                leader: Some(7),
+            })),
+        ] {
+            assert_eq!(s.code(), tonic::Code::Unavailable);
+            assert_eq!(s.message(), want);
+        }
+        // Other store errors are answered as for the control service.
+        assert_eq!(
+            store_err(StoreError::Closed).message(),
+            "controller stopping, retry"
+        );
+        assert_eq!(
+            store_err(StoreError::Unavailable).message(),
+            "store unavailable, retry"
+        );
+    }
+
     /// While TPMs are required, a node that says its root is provisional or unprotected is refused
     /// with what to do; one that says nothing (the previous release) or has no marker is accepted;
     /// with TPMs not required every defined value is accepted; an undefined value never is.
@@ -990,7 +1049,10 @@ mod tests {
         }
         let s = write_failed("tok-1", &node, StoreError::NotLeader { leader: None });
         assert_eq!(s.code(), tonic::Code::Unavailable);
-        assert_eq!(s.message(), "retry");
+        assert_eq!(
+            s.message(),
+            "no controller leads now, or this one cannot reach it: run the command again"
+        );
         for e in [
             StoreError::InvalidTransaction("a key twice".into()),
             StoreError::TransactionTooLarge,

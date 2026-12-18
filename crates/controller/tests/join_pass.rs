@@ -453,7 +453,7 @@ async fn a_follower_behind_passes_to_the_leader_it_last_knew() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, JoinError::Refused(m) if m.contains("retry")),
+        matches!(&err, JoinError::Refused(m) if m == "no controller leads now, or this one cannot reach it: run the command again"),
         "{err}"
     );
     assert_eq!(

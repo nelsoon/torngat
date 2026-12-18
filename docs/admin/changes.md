@@ -26,6 +26,12 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A join that finds no leader says what to do
+
+- A join or a renewal with a token that reaches a controller which cannot find a leader, or cannot reach the one it
+  knows, is answered `UNAVAILABLE`, "no controller leads now, or this one cannot reach it: run the command again",
+  where it said "retry". It names no controller. Run `torngatd join` or `torngatd renew` again a few seconds later.
+
 ## Upload data is removed on every controller
 
 - Every controller now removes the image upload data it holds within two minutes once the image is deleted, imported
