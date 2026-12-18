@@ -413,7 +413,7 @@ async fn a_tpm_join_fails_closed_when_the_roots_cannot_be_read() {
 }
 
 /// A just-deposed leader (its store still reads and writes, but refuses the leadership
-/// confirmation) signs no node certificate: a join is refused ("retry") and its token kept, a
+/// confirmation) signs no node certificate: a join is refused ("no controller leads now") and its token kept, a
 /// resumed join too; once confirmed again both work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn joins_are_signed_only_by_the_confirmed_leader() {
@@ -426,7 +426,10 @@ async fn joins_are_signed_only_by_the_confirmed_leader() {
     let text = e.token(None, DAY, None).await;
     e.store.refuse_confirmations(true);
     let retry = |r: Result<Enrolled, JoinError>| match r {
-        Err(JoinError::Refused(m)) => assert_eq!(m, "retry"),
+        Err(JoinError::Refused(m)) => assert_eq!(
+            m,
+            "no controller leads now, or this one cannot reach it: run the command again"
+        ),
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("a certificate from a leader not confirmed"),
     };
