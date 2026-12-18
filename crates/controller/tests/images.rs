@@ -795,14 +795,15 @@ async fn upload_image(e: &Env, name: &str) -> Image {
 
 /// Whether `uid`'s upload holds no parts any more, for a wait on the clean-up. The clean-up removes
 /// the upload's directory while `parts` may be listing it: a part listed then gone before it is
-/// looked at is `NotFound`, and is removed as well. Any other error fails the test.
+/// looked at is `NotFound`, and the wait asks again (`parts` takes a directory gone for no
+/// parts). Any other error fails the test.
 async fn no_parts_left(e: &Env, uid: uuid::Uuid) -> bool {
     match e.uploads.parts(uid).await {
         Ok(parts) => parts.is_empty(),
         Err(torngat_uploads::UploadError::Io(err))
             if err.kind() == std::io::ErrorKind::NotFound =>
         {
-            true
+            false
         }
         Err(err) => panic!("the parts cannot be listed: {err}"),
     }
