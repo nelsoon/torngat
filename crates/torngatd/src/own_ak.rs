@@ -5,7 +5,7 @@
 //! node proves its boot with it later (`torngat_controller::boot::prove_boot`, step 8 of the
 //! giving of the keys a leader needs when it is given the role `controller` back).
 //!
-//! - An endorsement certificate can be read from the TPM: the join's own code
+//! - The TPM has one: the join's own code
 //!   (`torngat_attest`). The certificate is checked against the cluster's vendor roots
 //!   (`--tpm-ca`, or the backup's); when none signs it, or it is not valid now, it is taken on the
 //!   operator's word, as a join token pinned to it would be,

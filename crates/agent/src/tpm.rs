@@ -105,19 +105,31 @@ pub fn ek_certificate_if_any(tcti: &str) -> Result<Option<Vec<u8>>, TpmError> {
 /// not a guess from a failed read); read whole as [`ek::retrieve_ek_pubcert`] reads it, and an
 /// error if it cannot be.
 fn nv_if_defined(ctx: &mut Context, index: u32) -> Result<Option<Vec<u8>>, TpmError> {
-    let handle = NvIndexTpmHandle::new(index)?;
-    let (data, _) = ctx.get_capability(CapabilityType::Handles, index, 1)?;
-    let CapabilityData::Handles(defined) = data else {
+    let nv_handle = NvIndexTpmHandle::new(index)?;
+    let handle = TpmHandle::NvIndex(nv_handle);
+    let (data, more) = ctx.get_capability(CapabilityType::Handles, index, 1)?;
+    let CapabilityData::Handles(listed) = data else {
         return Err(other("the TPM did not list its NV indexes as handles"));
     };
-    if !defined.contains(&TpmHandle::NvIndex(handle)) {
+    if !defines(&listed, more, handle)? {
         return Ok(None);
     }
-    let object =
-        ctx.execute_without_session(|c| c.tr_from_tpm_public(TpmHandle::NvIndex(handle)))?;
+    let object = ctx.execute_without_session(|c| c.tr_from_tpm_public(handle))?;
     Ok(Some(ctx.execute_with_nullauth_session(|c| {
-        nv::read_full(c, NvAuth::NvIndex(object.into()), handle)
+        nv::read_full(c, NvAuth::NvIndex(object.into()), nv_handle)
     })?))
+}
+
+/// Whether the TPM's answer to `TPM2_GetCapability` (handles from `handle` on, `more`: it has
+/// more to list) shows `handle` defined. An empty list that says there is more answers nothing:
+/// refused, never taken as an absence.
+fn defines(listed: &[TpmHandle], more: bool, handle: TpmHandle) -> Result<bool, TpmError> {
+    if listed.is_empty() && more {
+        return Err(other(
+            "the TPM listed none of its NV indexes, yet said it has more: refused",
+        ));
+    }
+    Ok(listed.contains(&handle))
 }
 
 fn srk(ctx: &mut Context) -> Result<KeyHandle, TpmError> {
@@ -830,6 +842,19 @@ impl rustls::sign::Signer for TlsSigner {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    /// The TPM's answer whether it defines an NV index: listed, it does; a list without it, it
+    /// does not; an empty list that says there is more refuses, never an absence.
+    #[test]
+    fn an_empty_answer_with_more_to_come_is_not_an_absence() {
+        let at = |i: u32| TpmHandle::NvIndex(NvIndexTpmHandle::new(i).unwrap());
+        let ek = at(EK_CERT_RSA_2048);
+        assert!(defines(&[ek], false, ek).unwrap());
+        assert!(defines(&[ek], true, ek).unwrap());
+        assert!(!defines(&[at(EK_CERT_RSA_2048 + 1)], true, ek).unwrap());
+        assert!(!defines(&[], false, ek).unwrap());
+        assert!(defines(&[], true, ek).is_err());
+    }
 
     /// The node key's settings are a security decision (`docs/SECURITY-NOTES.md`, node identity):
     /// signing only, fixed to the TPM and to its parent, made inside it, usable with its (empty)

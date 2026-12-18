@@ -221,7 +221,14 @@ impl NewAk {
     /// Makes and saves the attestation key; with it what the controller half checks.
     pub fn make(ident: &Path, tcti: &str) -> Res<(Self, crate::offline::wire::AkMade)> {
         // Read first, in its own TPM session: some TPM transports take one client at a time.
-        let has_cert = ek_certificate(tcti)?.is_some();
+        let has_cert = ek_certificate(tcti)
+            .map_err(|e| {
+                format!(
+                    "{e}; remove the two directories the next run names and run it again, and if \
+                     it persists check the TPM"
+                )
+            })?
+            .is_some();
         let path = ident.join("node.tpmkey");
         let blob = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let key = torngat_agent::tpm::TpmKey::load(tcti, &blob)?;
@@ -320,8 +327,7 @@ pub fn ek_certificate(tcti: &str) -> Res<Option<Vec<u8>>> {
     read(tcti).map_err(|e| {
         format!(
             "cannot read the endorsement certificate of the TPM at {tcti} ({e}): refused, not \
-             taken as no certificate; remove the two directories the next run names and run it \
-             again, and if it persists check the TPM"
+             taken as no certificate"
         )
         .into()
     })

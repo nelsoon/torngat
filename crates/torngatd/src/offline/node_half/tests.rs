@@ -1056,8 +1056,9 @@ fn an_identity_without_a_node_is_busy_while_held_and_a_partial_setup_once_let_go
 
 /// Q348 b, Q354 a (fails before the fix: a failed read gave `ek_sha256: None`, as a TPM without
 /// a certificate does): `make_key`, for `init` and a `restore` on an empty state directory,
-/// refuses when the TPM's endorsement certificate cannot be read, and says so; a TPM that has none
-/// still gives a key without an endorsement key, and one that has one its pin.
+/// refuses when the TPM's endorsement certificate cannot be read, and says so. The read comes
+/// first: a refused one leaves no `identity/` and no key, and says only to run the command again.
+/// A TPM that has none still gives a key without an endorsement key, and one that has one its pin.
 #[cfg(feature = "tpm")]
 #[test]
 fn make_key_refuses_when_the_endorsement_certificate_cannot_be_read() {
@@ -1075,6 +1076,10 @@ fn make_key_refuses_when_the_endorsement_certificate_cannot_be_read() {
     let e = failed.expect_err("a failed read refuses").to_string();
     assert!(e.contains("endorsement certificate"), "{e}");
     assert!(e.contains("the read failed (test)"), "{e}");
+    assert!(e.contains("nothing was made: run the command again"), "{e}");
+    assert!(!e.contains("remove"), "{e}");
+    assert!(!ident.exists(), "identity/ made");
+    assert!(!ident.join("node.tpmkey").exists(), "a node key made");
     let (made, _) = {
         let _read = node_key::EkReadAs::absent();
         make_key(&ident, &cfg).unwrap()

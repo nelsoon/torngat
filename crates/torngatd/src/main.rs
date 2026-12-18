@@ -4024,7 +4024,7 @@ mod tests {
 
     /// Q348 b, Q354 a (fails before the fix: `init` took the node's attestation key on the
     /// operator's word): `init` refuses when the TPM's endorsement certificate cannot be read,
-    /// and writes no node.
+    /// and writes no node; run again, it sets the node up.
     #[cfg(feature = "tpm")]
     #[test]
     fn init_refuses_when_the_endorsement_certificate_cannot_be_read() {
@@ -4035,18 +4035,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         test_boot(dir.path(), &tcti);
         let data = dir.path().join("torngat");
-        let _read = node_key::EkReadAs::failed();
-        let e = init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()])
-            .expect_err("a failed read refuses")
-            .to_string();
+        let e = {
+            let _read = node_key::EkReadAs::failed();
+            init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()])
+                .expect_err("a failed read refuses")
+                .to_string()
+        };
         assert!(e.contains("endorsement certificate"), "{e}");
         assert!(!data.join("node.json").exists(), "a node written");
         assert!(!data.join("join-token").exists(), "a join token written");
+        // The read comes before the key: run again, with nothing to remove, it sets the node up.
+        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]).unwrap();
     }
 
     /// Q348 b, Q354 a (fails before the fix: the restore took the node's attestation key on the
     /// operator's word): a restore onto an empty state directory refuses when the TPM's
-    /// endorsement certificate cannot be read, and writes no node.
+    /// endorsement certificate cannot be read, and writes no node; run again, it restores.
     #[cfg(feature = "tpm")]
     #[test]
     fn a_restore_onto_a_new_machine_refuses_when_the_endorsement_certificate_cannot_be_read() {
@@ -4060,12 +4064,30 @@ mod tests {
         init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]).unwrap();
         let (file, code) = backup_of(&old, dir.path());
         let new = dir.path().join("new");
-        let _read = node_key::EkReadAs::failed();
-        let e = restore_with_tpm(&new, file, code, &tcti)
-            .expect_err("a failed read refuses")
-            .to_string();
+        let e = {
+            let _read = node_key::EkReadAs::failed();
+            restore_with_tpm(&new, file.clone(), code.clone(), &tcti)
+                .expect_err("a failed read refuses")
+                .to_string()
+        };
         assert!(e.contains("endorsement certificate"), "{e}");
         assert!(!new.join("node.json").exists(), "a node written");
+        // The read comes before the key: run again, with nothing to remove, it restores.
+        restore_with_tpm(&new, file, code, &tcti).unwrap();
+    }
+
+    /// `tpm-pin` (its `node_key::ek_pin`) refuses a failed read of the endorsement certificate,
+    /// with none of `init`'s and `restore`'s advice to remove directories: it runs on a node that
+    /// may be set up and working.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn tpm_pin_refuses_a_failed_read_without_advice_to_remove_anything() {
+        let _read = node_key::EkReadAs::failed();
+        let e = node_key::ek_pin("swtpm:host=127.0.0.1,port=1")
+            .expect_err("a failed read refuses")
+            .to_string();
+        assert!(e.contains("cannot read the endorsement certificate"), "{e}");
+        assert!(!e.contains("remove") && !e.contains("director"), "{e}");
     }
 
     /// Q348 b, Q354 a: a TPM that has no endorsement certificate is not refused. `init` sets the
