@@ -816,6 +816,31 @@ mod tests {
         store.shutdown().await.unwrap_or_else(|_| unreachable!());
     }
 
+    /// The status of `GET /v1/version` sent to `app` with `key`, from `source` counted in `limit`.
+    #[cfg(feature = "test-util")]
+    async fn send_version(
+        app: &axum::Router,
+        limit: &RefusalLimit,
+        source: Source,
+        key: ClientKey,
+    ) -> StatusCode {
+        use tower::ServiceExt as _;
+        let mut r = Request::builder()
+            .uri("/v1/version")
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| unreachable!());
+        r.extensions_mut().insert(key);
+        r.extensions_mut().insert(Limited {
+            limit: limit.clone(),
+            source,
+        });
+        app.clone()
+            .oneshot(r)
+            .await
+            .unwrap_or_else(|_| unreachable!())
+            .status()
+    }
+
     /// #442 (Q370 a): a key that cannot be checked now because this controller cannot read (the
     /// store, or this replica's copy, does not answer) is no failed authentication: answered `503`
     /// (`KeyUnchecked`) any number of times, the administrator's key or another, it takes nothing
@@ -830,7 +855,6 @@ mod tests {
         runs: crate::Runs,
         no_keys_yet: bool,
     ) {
-        use tower::ServiceExt as _;
         /// A leader that answers every read index at once.
         struct Answers;
         impl torngat_members::leader::ReadIndexed for Answers {
@@ -857,24 +881,7 @@ mod tests {
         let app = crate::router(state);
         let limit = RefusalLimit::default();
         let source = ip("192.0.2.1");
-        let status = |key: ClientKey| {
-            let mut r = Request::builder()
-                .uri("/v1/version")
-                .body(axum::body::Body::empty())
-                .unwrap_or_else(|_| unreachable!());
-            r.extensions_mut().insert(key);
-            r.extensions_mut().insert(Limited {
-                limit: limit.clone(),
-                source,
-            });
-            let app = app.clone();
-            async move {
-                app.oneshot(r)
-                    .await
-                    .unwrap_or_else(|_| unreachable!())
-                    .status()
-            }
-        };
+        let status = |key| send_version(&app, &limit, source, key);
         if no_keys_yet {
             let key = crate::admin_keys::admin_keys_key().unwrap_or_else(|_| unreachable!());
             store
@@ -937,6 +944,36 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_copy_without_keys_yet_counts_no_refusal() {
         a_key_that_cannot_be_checked_now_counts_no_refusal(crate::Runs::NoServices, true).await;
+    }
+
+    /// #442: only a key that cannot be checked now is given back. Stored keys that cannot be read
+    /// as keys (here, none at all) are `500`, and that still counts: past [`MAX_REFUSALS`] of them
+    /// the source gets `429`.
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unreadable_stored_keys_still_count() {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+        let store = crate::testing::open_store(dir.path()).await;
+        let key = crate::admin_keys::admin_keys_key().unwrap_or_else(|_| unreachable!());
+        store
+            .delete(key, torngat_store::Precondition::None)
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        let app = crate::router(crate::testing::state(&store, dir.path()));
+        let limit = RefusalLimit::default();
+        let source = ip("192.0.2.1");
+        for i in 0..MAX_REFUSALS {
+            assert_eq!(
+                send_version(&app, &limit, source, crate::testing::admin()).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request {i}"
+            );
+        }
+        assert_eq!(
+            send_version(&app, &limit, source, crate::testing::admin()).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        store.shutdown().await.unwrap_or_else(|_| unreachable!());
     }
 
     /// `full` takes no place: asked any number of times, the count is as it was; it says full
