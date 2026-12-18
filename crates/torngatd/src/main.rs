@@ -2785,7 +2785,7 @@ async fn start_services(
     let slot = cert.slot()?;
     let api_cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &asker, now).await?;
     let api_slot = api_cert.slot()?;
-    // It signs its own certificates now: the controller certificate a leader issued it while it
+    // It has its own certificates now: the controller certificate a leader issued it while it
     // did not vote goes (only once its own pair is in place; again at each start until it is gone).
     if let Err(e) = promotion::remove_leader_issued(data) {
         tracing::error!(error = %e,
