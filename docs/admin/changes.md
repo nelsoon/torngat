@@ -39,6 +39,13 @@ node; without them no update can be made.
   voter being removed is still chosen over a staying voter that is behind: it then hands leadership over in turn, so
   the hand-overs are bounded by the number of caught-up voters being removed.
 
+## Upload data is removed on every controller
+
+- Every controller now removes the image upload data it holds within two minutes once the image is deleted, imported
+  or failed, whether it leads or not. Before, only the leading controller removed any, and the data of an image deleted
+  while it was still pending stayed an hour; a controller that no longer led kept its uploads until it led again.
+- Temporary files left by a controller stopped in the middle of an upload are removed when its services start.
+
 ## The leading controller's scheduler shows whether it places
 
 - `torngat node get` on the node of the controller that leads shows `status.scheduler`: `placing`, or `paused` with a

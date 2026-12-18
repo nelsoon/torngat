@@ -197,12 +197,16 @@ POST /v1/platform/images?image_id=debian-13
   and copies it into the volume `<image>-image`, the size of its disk. Both are volumes of the image's scope (platform
   images have platform volumes) with `status.owner.image`, and take space like any volume. The staging volume is deleted
   once the image is ready, or failed.
-- Uploads are kept on the controller, in `/var/lib/torngat-controller/uploads/<image uid>/`, until the image is imported or failed
-  (unfinished ones for a day): leave room there for the largest image (`max_image_gib`). The image's node reads the upload
-  from the controller over its mTLS connection, and checks the checksum again. With more than one controller, uploads
-  need shared storage (not done yet): send all the parts of an upload to the same controller. An upload is kept by the
-  controller that led when it was sent: if leadership moves before the image is imported, the import fails ("the upload
-  could not be read") and the image must be uploaded again.
+- Uploads are kept on the controller, in `/var/lib/torngat-controller/uploads/<image uid>/`: leave room there for the
+  largest image (`max_image_gib`). Every controller removes the upload data it holds within two minutes once the image is
+  deleted, imported or failed; a controller that was stopped or cut off from the others does so within two minutes of
+  following a leader again. An upload not finished within a day is removed. A finished upload whose image stays pending
+  (no node with room for it) is kept until the image is deleted. The image's node reads the upload from the controller
+  over its mTLS connection, and checks the checksum again. With more than one controller, uploads need shared storage
+  (not done yet): send all the parts of an upload to the same controller. An upload is kept by the controller that led
+  when it was sent: if leadership moves before the image is imported, the import fails ("the upload could not be read")
+  and the image must be uploaded again. The parts already sent stay on the controller that took them while the image is
+  pending.
 - A volume type that an image uses cannot be deleted.
 - A boot disk made from an image goes on the image's node (`status.fill` names the image and its volume), and that node
   copies the image into it at its first use, with `qemu-img` in the same sandbox, before the instance starts
