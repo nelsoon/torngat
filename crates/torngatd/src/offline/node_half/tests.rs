@@ -1114,6 +1114,42 @@ fn make_key_refuses_a_malformed_endorsement_certificate_before_anything_is_made(
     assert!(!ident.exists(), "identity/ made");
 }
 
+/// #235 (fails before the fix: the TSS error came up as it was): when the third read of the
+/// endorsement certificate (`TpmKey::attest`'s, for the attestation key's challenge) fails, the
+/// attestation key is refused, and none saved, with the text and the advice of the second read's
+/// failure.
+#[cfg(feature = "tpm")]
+#[test]
+fn the_attestation_key_is_refused_with_advice_when_its_own_read_of_the_certificate_fails() {
+    let _tpm = crate::tests::TPM.blocking_lock();
+    let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ident = dir.path().join("identity");
+    make_key(&ident, &KeyConfig::Tpm { tcti: tcti.clone() }).unwrap();
+    let failed = {
+        let _read = torngat_agent::tpm::test_util::EkReadFails::new();
+        node_key::NewAk::make(&ident, &tcti).map(|_| ())
+    };
+    let e = failed.expect_err("a failed read refuses").to_string();
+    assert!(
+        e.contains(&format!(
+            "cannot read the endorsement certificate of the TPM at {tcti} ("
+        )),
+        "{e}"
+    );
+    assert!(e.contains("the read failed (test)"), "{e}");
+    assert!(
+        e.contains("remove the two directories the next run names and run it again"),
+        "{e}"
+    );
+    assert!(
+        !ident.join(node_key::AK_FILE).exists(),
+        "an attestation key saved"
+    );
+}
+
 /// Q348 b, Q354 a (fails before the fix: a failed read made an attestation key without an
 /// endorsement certificate, which the controller half takes on the operator's word): the
 /// attestation key of `init` and of a `restore` on an empty state directory is refused, and none

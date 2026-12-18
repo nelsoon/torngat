@@ -60,6 +60,10 @@ pub enum TpmError {
     /// answer): it is started again.
     #[error("tpm helper: {0}")]
     Helper(String),
+    /// [`TpmKey::attest`] could not read the endorsement certificate (why): refused, never taken
+    /// as no certificate.
+    #[error("cannot read the endorsement certificate ({0})")]
+    EkCertificate(Box<TpmError>),
 }
 
 /// A CSR (DER) for a key that signs elsewhere (the TPM).
@@ -83,9 +87,17 @@ pub fn available(tcti: &str) -> bool {
 
 /// The TPM's RSA 2048 endorsement key certificate (DER), as stored by its manufacturer.
 pub fn ek_certificate(tcti: &str) -> Result<Vec<u8>, TpmError> {
-    let mut ctx = open(tcti)?;
+    read_ek_certificate(&mut open(tcti)?)
+}
+
+/// [`ek_certificate`] in the TPM context `ctx`.
+fn read_ek_certificate(ctx: &mut Context) -> Result<Vec<u8>, TpmError> {
+    #[cfg(feature = "tpm-test-util")]
+    if test_util::ek_read_fails() {
+        return Err(other("the read failed (test)"));
+    }
     Ok(ek::retrieve_ek_pubcert(
-        &mut ctx,
+        ctx,
         AsymmetricAlgorithm::Rsa.try_into()?,
     )?)
 }
@@ -596,7 +608,8 @@ impl TpmKey {
     /// loaded in this key's TPM context, replacing any other) and loads the EK.
     pub fn attest(&self) -> Result<Attestation, TpmError> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let ek_cert = ek::retrieve_ek_pubcert(&mut g.ctx, AsymmetricAlgorithm::Rsa.try_into()?)?;
+        let ek_cert =
+            read_ek_certificate(&mut g.ctx).map_err(|e| TpmError::EkCertificate(Box::new(e)))?;
         let ak_blob = g.create_ak()?;
         let ak_public =
             g.ak.as_ref()

@@ -222,19 +222,20 @@ impl NewAk {
     pub fn make(ident: &Path, tcti: &str) -> Res<(Self, crate::offline::wire::AkMade)> {
         // Read first, in its own TPM session: some TPM transports take one client at a time.
         let has_cert = ek_certificate(tcti)
-            .map_err(|e| {
-                format!(
-                    "{e}; remove the two directories the next run names and run it again, and if \
-                     it persists check the TPM"
-                )
-            })?
+            .map_err(|e| format!("{e}; {AFTER_THE_KEY}"))?
             .is_some();
         let path = ident.join("node.tpmkey");
         let blob = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let key = torngat_agent::tpm::TpmKey::load(tcti, &blob)?;
         let node_key_public = key.public_marshalled()?;
         let (attestation, ak_public, ak_blob, ek_cert) = if has_cert {
-            let a = key.attest()?;
+            // The third read, `attest`'s own: refused as the second is.
+            let a = key.attest().map_err(|e| match e {
+                torngat_agent::tpm::TpmError::EkCertificate(read) => {
+                    format!("{}; {AFTER_THE_KEY}", unreadable(tcti, &read)).into()
+                }
+                e => Box::<dyn std::error::Error + Send + Sync>::from(e),
+            })?;
             let (public, blob, cert) = (a.ak_public.clone(), a.ak_blob.clone(), a.ek_cert.clone());
             (Some(a), public, blob, Some(cert))
         } else {
@@ -329,14 +330,23 @@ pub fn ek_certificate(tcti: &str) -> Res<Option<Vec<u8>>> {
     let read: EkRead = torngat_agent::tpm::ek_certificate_if_any;
     #[cfg(test)]
     let read = EK_READ.get().unwrap_or(read);
-    read(tcti).map_err(|e| {
-        format!(
-            "cannot read the endorsement certificate of the TPM at {tcti} ({e}): refused, not \
-             taken as no certificate"
-        )
-        .into()
-    })
+    read(tcti).map_err(|e| unreadable(tcti, &e).into())
 }
+
+/// Why `init` or `restore` refuses when the endorsement certificate of the TPM at `tcti` cannot be
+/// read (`e`, the read's error).
+#[cfg(feature = "tpm")]
+fn unreadable(tcti: &str, e: &torngat_agent::tpm::TpmError) -> String {
+    format!(
+        "cannot read the endorsement certificate of the TPM at {tcti} ({e}): refused, not taken as \
+         no certificate"
+    )
+}
+
+/// The advice of a refusal of `init` or `restore` after the node's key is made.
+#[cfg(feature = "tpm")]
+const AFTER_THE_KEY: &str = "remove the two directories the next run names and run it again, and if it persists check the \
+     TPM";
 
 /// Without TPM support there is no TPM to read.
 #[cfg(not(feature = "tpm"))]
