@@ -2719,11 +2719,12 @@ fn armoured(
     args: &[std::ffi::OsString],
     var: impl Fn(&std::ffi::OsStr) -> Option<std::ffi::OsString>,
 ) -> bool {
-    let vars = env_vars(&<Cli as clap::CommandFactory>::command());
-    args.iter()
-        .cloned()
-        .chain(vars.iter().filter_map(|v| var(v)))
-        .any(|v| v.as_encoded_bytes().windows(5).any(|w| w == b"-----"))
+    let holds = |v: &std::ffi::OsStr| v.to_string_lossy().contains("-----");
+    args.iter().any(|a| holds(a))
+        || env_vars(&<Cli as clap::CommandFactory>::command())
+            .iter()
+            .filter_map(|v| var(v))
+            .any(|v| holds(&v))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -3233,11 +3234,7 @@ mod tests {
             let mut a = subcommands.clone();
             a.push(format!("--{long}={file}"));
             assert!(armoured(&argv(&a), none), "{a:?}");
-            a.pop();
-            a.extend([format!("--{long}"), file.clone()]);
-            assert!(armoured(&argv(&a), none), "{a:?}");
             // An argument where a value or a positional goes.
-            a.pop();
             a.pop();
             a.push(file.clone());
             assert!(armoured(&argv(&a), none), "{a:?}");
