@@ -1185,6 +1185,16 @@ impl Joining {
     }
 }
 
+/// Asks made at once and every 20 ms, each within 1 s, warning from the start (tests).
+fn asks_now() -> crate::leader::AskTiming {
+    crate::leader::AskTiming {
+        first: Duration::ZERO,
+        every: Duration::from_millis(20),
+        wait: Duration::from_secs(1),
+        quiet: Duration::ZERO,
+    }
+}
+
 fn nothing(t: &crate::leader::NameTaken) -> bool {
     matches!(t, crate::leader::NameTaken::Nothing(_))
 }
@@ -1200,12 +1210,7 @@ async fn no_leader_is_taken_by_name_once_voters_are_known() {
     assert_eq!(j.wired.introductions().held(), None);
     // The loop: no call, and it ends.
     let calls = Arc::new(AtomicUsize::new(0));
-    let timing = crate::leader::AskTiming {
-        first: Duration::ZERO,
-        every: Duration::from_millis(10),
-        wait: Duration::from_secs(1),
-        quiet: Duration::from_secs(60),
-    };
+    let timing = asks_now();
     let counted = calls.clone();
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -1375,6 +1380,17 @@ async fn a_by_name_introduction_follows_what_the_named_leader_says() {
     assert_eq!(held(), Some(4));
     assert!(nothing(&j.take(Said::None).await));
     assert_eq!(held(), Some(4));
+    // No answer (a refusal, a timeout): the loop takes nothing, the one held is left as it is.
+    let timing = asks_now();
+    let failed = tokio::time::timeout(
+        Duration::from_millis(300),
+        crate::leader::run_named(&j.wired, &j.named, timing, |_| async {
+            Err("member 1 did not answer in time".to_string())
+        }),
+    )
+    .await;
+    assert!(failed.is_err(), "the loop ended on a failed ask");
+    assert_eq!(j.wired.introductions().held().map(|m| m.id), Some(4));
     assert_eq!(j.take(Said::Leads).await, crate::leader::NameTaken::Ended);
     assert_eq!(held(), None);
     j.wired.store.shutdown().await.unwrap();
@@ -1512,67 +1528,66 @@ async fn ask_from(d: &Dialer, to: &Member, from: u8) -> Result<Said, crate::dial
 }
 
 /// #404 U9. On sockets: a joining member asks its named leader from its own address and gets its
-/// answer (the leader's listener closes no source, admits the call); one not in the named leader's
-/// membership is refused; a named leader without a naming refuses the call as unknown; one that
-/// does not vote answers `NONE`.
+/// answer (the leader's listener closes no source, admits the call). No member is at
+/// `127.0.0.1`, where a dial bound to no address leaves from: such a dial would be refused before
+/// TLS (shown last). One not in the named leader's membership is refused; a named leader without a
+/// naming refuses the call as unknown; one that does not vote answers `NONE`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_joining_member_asks_its_named_leader_from_its_own_address() {
     let mut c = Cluster::new();
-    for id in 1..=5 {
+    for id in 2..=6 {
         c.add(id, Kind::Controller).await;
     }
+    // Member 3, the named leader, at 127.0.0.3.
     c.leader = Some(Arc::new(|| Box::pin(async { follows(9) })));
-    c.start(1, None).await;
-    lead_alone(c.store(1)).await;
-    // Member 3: a naming, but a learner of member 1 (it does not vote).
-    c.start(
-        3,
-        Some(Bootstrap {
-            leader: c.record(1),
-        }),
-    )
-    .await;
-    c.store(1)
-        .raft()
-        .add_learner(3, Node::default(), true)
-        .await
-        .unwrap();
-    // Member 4: no naming.
-    c.leader = None;
-    c.start(
-        4,
-        Some(Bootstrap {
-            leader: c.record(1),
-        }),
-    )
-    .await;
-    c.store(1)
+    c.start(3, None).await;
+    lead_alone(c.store(3)).await;
+    // Member 4: a naming, but a learner of member 3 (it does not vote).
+    let b = Bootstrap {
+        leader: c.record(3),
+    };
+    c.start(4, Some(b)).await;
+    c.store(3)
         .raft()
         .add_learner(4, Node::default(), true)
         .await
         .unwrap();
-    // Member 2, the asker: a learner of member 1. Member 5 is in no membership.
-    c.store(1)
+    // Member 5: no naming.
+    c.leader = None;
+    let b = Bootstrap {
+        leader: c.record(3),
+    };
+    c.start(5, Some(b)).await;
+    c.store(3)
+        .raft()
+        .add_learner(5, Node::default(), true)
+        .await
+        .unwrap();
+    // Member 2, the asker: a learner of member 3. Member 6 is in no membership.
+    c.store(3)
         .raft()
         .add_learner(2, Node::default(), false)
         .await
         .unwrap();
-    let (asker, stranger) = (c.dialer(2), c.dialer(5));
-    let admitted = get(&c.stats(1).admitted_calls);
-    assert_eq!(ask_from(&asker, &c.record(1), 2).await.unwrap(), follows(9));
-    assert_eq!(get(&c.stats(1).refused_source), 0);
-    assert!(get(&c.stats(1).admitted_calls) > admitted);
-    let e = ask_from(&stranger, &c.record(1), 5).await.unwrap_err();
+    let (asker, stranger) = (c.dialer(2), c.dialer(6));
+    let admitted = get(&c.stats(3).admitted_calls);
+    assert_eq!(ask_from(&asker, &c.record(3), 2).await.unwrap(), follows(9));
+    assert_eq!(get(&c.stats(3).refused_source), 0);
+    assert!(get(&c.stats(3).admitted_calls) > admitted);
+    let e = ask_from(&stranger, &c.record(3), 6).await.unwrap_err();
     assert!(
         matches!(&e, crate::dial::CallError::Status { code, .. } if *code == Code::PermissionDenied),
         "{e:?}"
     );
-    let e = ask_from(&asker, &c.record(4), 2).await.unwrap_err();
+    let e = ask_from(&asker, &c.record(5), 2).await.unwrap_err();
     assert!(
         matches!(&e, crate::dial::CallError::Status { code, .. } if *code == Code::Unimplemented),
         "{e:?}"
     );
-    assert_eq!(ask_from(&asker, &c.record(3), 2).await.unwrap(), Said::None);
+    assert_eq!(ask_from(&asker, &c.record(4), 2).await.unwrap(), Said::None);
+    // From 127.0.0.1, the address an unbound dial leaves from: closed before TLS.
+    assert!(ask_from(&asker, &c.record(3), 1).await.is_err());
+    assert_eq!(get(&c.stats(3).refused_source), 1);
     c.stop_all().await;
 }
 
@@ -1581,14 +1596,13 @@ async fn a_joining_member_asks_its_named_leader_from_its_own_address() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_that_gets_its_data_in_time_asks_no_one() {
     let c = Cluster::new();
-    for first in [Duration::from_millis(500), Duration::ZERO] {
+    // The first period long enough for a slow machine to make the first data before it.
+    for first in [Duration::from_secs(5), Duration::ZERO] {
         let j = joining(&c, &[]).await;
         let calls = Arc::new(AtomicUsize::new(0));
         let timing = crate::leader::AskTiming {
             first,
-            every: Duration::from_millis(20),
-            wait: Duration::from_secs(1),
-            quiet: Duration::from_secs(60),
+            ..asks_now()
         };
         let (w, named, counted) = (j.wired.clone(), j.named.clone(), calls.clone());
         let task = tokio::spawn(async move {
@@ -1603,7 +1617,7 @@ async fn a_join_that_gets_its_data_in_time_asks_no_one() {
         }
         // Its first data: Raft's first membership names a voter.
         init_voters(&j.wired.store, &[2]).await;
-        tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(first + Duration::from_secs(10), task)
             .await
             .expect("the loop did not end once a voter was known")
             .unwrap();
@@ -1630,4 +1644,76 @@ fn a_joining_listener_warns_of_a_refused_source_once_a_minute() {
     let other = crate::LogLimit::default();
     assert_eq!(source_line(false, &other), SourceLine::Debug);
     assert_eq!(other.keys(), 0, "a listener not joining keeps no count");
+}
+
+/// #404 round 1 (senior, Medium; SECURITY-NOTES "A joining member with no data asks the leader it
+/// was named"). A joining replica takes a leader by name only with no row and no voter, both read:
+/// a row without a voter, a membership that cannot be read and rows that cannot be read each take
+/// nothing (a row or a voter for good; a failed reading for now); an ended bootstrap rule decides
+/// over every reading; a voter known, or an unread membership, decides before the rows.
+#[test]
+fn a_joining_replica_takes_nothing_by_name_with_a_row_or_a_reading_that_failed() {
+    use crate::wired::{NotJoining, may_join};
+    let done = |r: Result<(), NotJoining>| matches!(r, Err(NotJoining::Done(_)));
+    let unread = |r: Result<(), NotJoining>| matches!(r, Err(NotJoining::Unread(_)));
+    assert_eq!(may_join(false, Some(false), Some(true)), Ok(()));
+    assert!(
+        done(may_join(false, Some(false), Some(false))),
+        "a row, no voter"
+    );
+    assert!(
+        unread(may_join(false, None, Some(true))),
+        "membership unread"
+    );
+    assert!(unread(may_join(false, Some(false), None)), "rows unread");
+    assert!(
+        done(may_join(false, Some(true), Some(true))),
+        "a voter known"
+    );
+    // In order: the ended rule first, whatever was read.
+    for knows in [Some(false), Some(true), None] {
+        for rows_empty in [Some(true), Some(false), None] {
+            assert_eq!(
+                may_join(true, knows, rows_empty),
+                Err(NotJoining::Done(
+                    "this replica has applied its own addition"
+                )),
+                "{knows:?} {rows_empty:?}"
+            );
+        }
+    }
+    // Then the membership, before the rows.
+    assert!(done(may_join(false, Some(true), None)));
+    assert!(unread(may_join(false, None, Some(false))));
+}
+
+/// #404 round 1 (senior 3). A reading that fails does not end the asks: the loop skips that
+/// period, asks no one, and reads again (here its store has stopped, so every reading fails); it
+/// ends only for a voter known, a row held or the addition applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ask_loop_goes_on_through_a_reading_that_failed() {
+    let c = Cluster::new();
+    let j = joining(&c, &[]).await;
+    j.wired.store.shutdown().await.unwrap();
+    assert!(matches!(
+        j.wired.joins_without_data().await,
+        Err(crate::wired::NotJoining::Unread(_))
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let timing = asks_now();
+    let counted = calls.clone();
+    let ran = tokio::time::timeout(
+        Duration::from_millis(500),
+        crate::leader::run_named(&j.wired, &j.named, timing, move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { Ok(Said::None) }
+        }),
+    )
+    .await;
+    assert!(ran.is_err(), "the loop ended on a reading that failed");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "asked while it could not read"
+    );
 }

@@ -818,7 +818,10 @@ async fn a_controller_named_to_a_leader_that_lost_the_lead_takes_the_log_from_th
 /// record and its instruction while member 1 leads (the instruction names member 1); the lead
 /// moves to member 2, then to member 3, whose reconciler adds `m4` as a learner. `m4` asks member 1,
 /// which names member 3: `m4` takes its log from member 3, a blocking `add_learner` completes,
-/// and its gate refuses no call.
+/// and its gate refuses no call. `m4` is not a learner while member 2 leads, so member 1 names
+/// member 2 to it at no point: this does not show a leader held by name replaced by another (that
+/// is `a_by_name_introduction_follows_what_the_named_leader_says`), only that the leader followed
+/// is the one leading once `m4` is added.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_joining_controller_follows_a_lead_that_moves_twice() {
     let c = Cluster::new().await;

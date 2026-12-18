@@ -691,7 +691,8 @@ pub enum NameTaken {
 /// the replica has no data (#404, [`Wired::joins_without_data`]): `timing.first` after the start,
 /// then every `timing.every`, each within `timing.wait`, from `source` (its own peer address), and
 /// takes the answer ([`Wired::take_named`]). Returns once the replica knows a voter, holds a record
-/// or has applied its own addition; its owner stops it with the replica.
+/// or has applied its own addition, and only then: a period whose readings fail is skipped (logged
+/// at warn, once a minute), and the next reads again. Its owner stops it with the replica.
 pub async fn follow_named(wired: Arc<Wired>, leader: Member, source: IpAddr, timing: AskTiming) {
     let dialer = wired.dialer.clone();
     let to = leader.clone();
@@ -718,13 +719,30 @@ where
     let log = crate::LogLimit::default();
     tokio::time::sleep(timing.first).await;
     loop {
-        if let Err(why) = wired.joins_without_data().await {
-            tracing::debug!(
-                named_leader = leader.id,
-                why,
-                "no longer asks the leader this member was named which leader it follows"
-            );
-            return;
+        match wired.joins_without_data().await {
+            Ok(()) => {}
+            Err(crate::wired::NotJoining::Done(why)) => {
+                tracing::debug!(
+                    named_leader = leader.id,
+                    why,
+                    "no longer asks the leader this member was named which leader it follows"
+                );
+                return;
+            }
+            // Not a reason to stop: this period is skipped, and the next one reads again.
+            Err(crate::wired::NotJoining::Unread(why)) => {
+                if let Some(held) = log.due("cannot read", crate::Who::Member(leader.id)) {
+                    tracing::warn!(
+                        named_leader = leader.id,
+                        why,
+                        held,
+                        "this member cannot tell whether it still has no data: it does not ask \
+                         the leader it was named now, and reads again in a moment"
+                    );
+                }
+                tokio::time::sleep(timing.every).await;
+                continue;
+            }
         }
         let deadline = tokio::time::Instant::now() + timing.wait;
         let why = match ask(deadline).await {
@@ -742,6 +760,8 @@ where
                     }
                     None
                 }
+                // The named leader leads again (`LEADS`): it sends the data itself, so this is
+                // no reason to warn, data or not (#404 round 1, senior 6: accepted as is).
                 NameTaken::Ended => None,
                 NameTaken::Nothing(why) => Some(why.to_string()),
             },

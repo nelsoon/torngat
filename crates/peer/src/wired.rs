@@ -147,23 +147,15 @@ impl Wired {
     }
 
     /// Whether this replica, if a leader was named to it, may take a leader on that leader's word
-    /// (#404, Q381 a, Q389 b): `Ok` while its bootstrap rule has not ended, its store knows no
+    /// now (#404, Q381 a, Q389 b): `Ok` while its bootstrap rule has not ended, its store knows no
     /// voter (read from the state Raft loaded, never from its metrics) and it holds no
-    /// `platform/raft` row (whose a row is cannot be told without a voter); else why not. A store
-    /// whose membership or rows cannot be read takes nothing.
-    pub async fn joins_without_data(&self) -> Result<(), crate::leader::Dropped> {
-        if !self.latch_open() {
-            return Err("this replica has applied its own addition");
-        }
-        match knows_voters(&self.store).await {
-            Ok(false) => {}
-            Ok(true) => return Err("this replica knows a voter"),
-            Err(_) => return Err("this replica's membership cannot be read now"),
-        }
-        if !self.raft_rows()?.is_empty() {
-            return Err("this replica holds member records");
-        }
-        Ok(())
+    /// `platform/raft` row (whose a row is cannot be told without a voter); else why not
+    /// ([`may_join`] decides from these readings).
+    pub async fn joins_without_data(&self) -> Result<(), NotJoining> {
+        let ended = !self.latch_open();
+        let knows = knows_voters(&self.store).await.ok();
+        let rows_empty = self.raft_rows().ok().map(|r| r.is_empty());
+        may_join(ended, knows, rows_empty)
     }
 
     /// What becomes of `said`, the answer of `named` (the leader this replica's section names) to
@@ -173,10 +165,11 @@ impl Wired {
     /// as the replica's introduction (renewed when it is the one held), unless that leader is
     /// this replica (its id) or `named` itself (its id, its node or its key); `LEADS` ends an
     /// introduction `named` made (the bootstrap rule takes `named`); `NONE` takes nothing and
-    /// leaves the one held to its life.
+    /// leaves the one held to its life. Only the owner of the replica's bootstrap section calls it
+    /// (its ask loop, [`crate::leader::follow_named`]), with the leader that section names.
     pub async fn take_named(&self, named: &Member, said: Said) -> NameTaken {
-        if let Err(why) = self.joins_without_data().await {
-            return NameTaken::Nothing(why);
+        if let Err(not) = self.joins_without_data().await {
+            return NameTaken::Nothing(not.why());
         }
         match said {
             Said::None => NameTaken::Nothing("the named leader names no leader"),
@@ -195,6 +188,11 @@ impl Wired {
                 NameTaken::Nothing("the named leader named itself as one it follows")
             }
             Said::Follows(n) => {
+                // A window (#404 round 1, senior 2): a voter learned between the check above and
+                // this hold leaves one introduction by name. It lasts at most its 60 s, is judged
+                // on #141's terms meanwhile (the records end it once they take or end its leader),
+                // and the latch ends it once this replica's own addition is applied. It is not
+                // renewed: the next answer is checked again.
                 let leader = n.member();
                 let new = self
                     .introductions
@@ -278,6 +276,58 @@ impl Wired {
             .iter()
             .find(|m| m.id == id && !m.removed)
             .cloned()
+    }
+}
+
+/// Why a joining replica takes no leader by name now ([`Wired::joins_without_data`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotJoining {
+    /// For good: its own addition is applied, it knows a voter, or it holds a record. The asks
+    /// of its named leader end.
+    Done(crate::leader::Dropped),
+    /// A reading failed: nothing is taken now, and the next period reads again.
+    Unread(crate::leader::Dropped),
+}
+
+impl NotJoining {
+    /// Why, for a log line.
+    pub fn why(self) -> crate::leader::Dropped {
+        match self {
+            NotJoining::Done(why) | NotJoining::Unread(why) => why,
+        }
+    }
+}
+
+/// Whether a joining replica may take a leader by name, from what was read (a pure function,
+/// [`Wired::joins_without_data`]): `latch_ended`, whether its bootstrap rule has ended; `knows`,
+/// whether its store knows a voter; `rows_empty`, whether it holds no `platform/raft` row; `None`
+/// for a reading that failed. In this order: an ended rule decides over every reading; then a
+/// voter known, or a membership that cannot be read; then a row held, or rows that cannot be read.
+pub(crate) fn may_join(
+    latch_ended: bool,
+    knows: Option<bool>,
+    rows_empty: Option<bool>,
+) -> Result<(), NotJoining> {
+    if latch_ended {
+        return Err(NotJoining::Done(
+            "this replica has applied its own addition",
+        ));
+    }
+    match knows {
+        Some(false) => {}
+        Some(true) => return Err(NotJoining::Done("this replica knows a voter")),
+        None => {
+            return Err(NotJoining::Unread(
+                "this replica's membership cannot be read now",
+            ));
+        }
+    }
+    match rows_empty {
+        Some(true) => Ok(()),
+        Some(false) => Err(NotJoining::Done("this replica holds member records")),
+        None => Err(NotJoining::Unread(
+            "this replica's records cannot be read now",
+        )),
     }
 }
 
