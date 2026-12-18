@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -6626,5 +6627,86 @@ async fn boot_checks_are_shown_to_administrators_only() {
     let (s, v) = call(&e.app, "DELETE", N, None, true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(e.store.get(&key).await.unwrap().is_none());
+    e.store.shutdown().await.unwrap();
+}
+
+/// What this thread logs, as text, while the guard lives (#248). The request runs inline in the
+/// test's own task, so a thread-local subscriber sees what the handler logs.
+struct LogCapture(Arc<Mutex<Vec<u8>>>, #[allow(dead_code)] tracing::subscriber::DefaultGuard);
+
+#[derive(Clone)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogCapture {
+    fn start() -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = LogBuf(buf.clone());
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        Self(buf, guard)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// Adding and removing an administrator key logs the fingerprint of the key the request was made
+/// with, the name and fingerprint of the key changed, and no key material: not the key file's PEM
+/// (certificate or private key) of the administrator (#248).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adding_and_removing_an_admin_key_logs_the_callers_fingerprint_and_never_the_key() {
+    let e = env().await;
+    let caller = testing::admin_key().1.to_string();
+    let (file, _) = testing::admin_key();
+    let logs = LogCapture::start();
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        KEYS,
+        Some(json!({"name": "spare", "fingerprint": fp(7)})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = logs.text();
+    let line = text.lines().find(|l| l.contains("administrator key added"));
+    let line = line.unwrap_or_else(|| panic!("no line for the addition: {text}"));
+    assert!(line.contains(&format!("by={caller}")), "{line}");
+    assert!(line.contains("name=spare"), "{line}");
+    assert!(line.contains(&format!("fingerprint={}", fp(7))), "{line}");
+    let (s, v) = call(&e.app, "DELETE", &format!("{KEYS}/spare"), None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = logs.text();
+    let line = text
+        .lines()
+        .find(|l| l.contains("administrator key removed"));
+    let line = line.unwrap_or_else(|| panic!("no line for the removal: {text}"));
+    assert!(line.contains(&format!("by={caller}")), "{line}");
+    assert!(line.contains("name=spare"), "{line}");
+    assert!(line.contains(&format!("fingerprint={}", fp(7))), "{line}");
+    // Nothing of the key file: no PEM label, and none of its base64 lines.
+    assert!(!text.contains("-----"), "{text}");
+    for l in file
+        .lines()
+        .filter(|l| l.len() > 20 && !l.starts_with("---"))
+    {
+        assert!(!text.contains(l), "a line of the key file is in the log");
+    }
     e.store.shutdown().await.unwrap();
 }
