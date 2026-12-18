@@ -97,6 +97,7 @@ thread_local! {
 /// While it lives, [`super::ek_certificate`]'s read of the endorsement certificate, and
 /// [`TpmKey::attest`]'s, fail on this thread ("the read failed (test)") without asking the TPM: a
 /// software TPM's certificate always reads.
+#[derive(Debug)]
 pub struct EkReadFails(bool);
 
 impl EkReadFails {
