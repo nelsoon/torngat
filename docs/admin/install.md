@@ -155,7 +155,7 @@ store, for example when it is cut off from the others: the API answers `503 UNAV
 be checked now: retry"; or it has not caught up with the cluster yet: "this controller has not caught up with the
 cluster yet: retry") is not a refused request and does not count: retry it, here or at another controller. The
 count clears a minute after its first refused request, and the loopback listener on the controller is not limited.
-The way in is then the controller that leads (`torngat member list` shows which): its loopback listener (`torngat` on
+When you are held back (`429`), the way in is the controller that leads (`torngat member list` shows which): its loopback listener (`torngat` on
 that controller, or an SSH tunnel to `127.0.0.1:8080`) has no such limit. Only programs on the controller and SSH users
 who can open a tunnel to it reach that listener, and they still need an administrator's key.
 
