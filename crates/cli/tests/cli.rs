@@ -2895,7 +2895,7 @@ async fn a_body_with_a_private_key_is_never_sent() {
             (data("-"), body.as_bytes()),
         ] {
             let o = exec_with(&e, &api, &args, None, stdin).await;
-            let at = format!("--data {}, body {}", &args[4], &body[..20]);
+            let at = format!("--data {}, body {}", args[4], &body[..20]);
             assert_eq!(o.code, 2, "{at}: {}", o.stderr);
             assert!(o.stdout.is_empty(), "{at}: {}", o.stdout);
             assert!(
