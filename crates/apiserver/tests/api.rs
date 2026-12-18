@@ -6632,10 +6632,10 @@ async fn boot_checks_are_shown_to_administrators_only() {
 
 /// What this thread logs, as text, while the guard lives (#248). The request runs inline in the
 /// test's own task, so a thread-local subscriber sees what the handler logs.
-struct LogCapture(
-    Arc<Mutex<Vec<u8>>>,
-    #[allow(dead_code)] tracing::subscriber::DefaultGuard,
-);
+struct LogCapture {
+    buf: Arc<Mutex<Vec<u8>>>,
+    _guard: tracing::subscriber::DefaultGuard,
+}
 
 #[derive(Clone)]
 struct LogBuf(Arc<Mutex<Vec<u8>>>);
@@ -6661,11 +6661,11 @@ impl LogCapture {
                 .with_writer(move || writer.clone())
                 .finish(),
         );
-        Self(buf, guard)
+        Self { buf, _guard: guard }
     }
 
     fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        String::from_utf8(self.buf.lock().unwrap().clone()).unwrap()
     }
 }
 
