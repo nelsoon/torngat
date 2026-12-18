@@ -540,9 +540,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   sent, a `503` with `Retry-After`, a `429`, a `503` to a read, 3 redirects, each a `307` before
   any handler), with one more round after `Retry-After` (at most 2 s) when no address had a
   leader; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
-  same path and query,
-  and a server verified as `api.torngat` by the cluster CA. `torngatd
-  run` warns when `--api-tls` does not take the peer address at port 8443. Reads served by a
+  same path and query, and a server verified as `api.torngat` by the cluster CA. `torngatd run`
+  warns when `--api-tls` does not take the peer address at port 8443. Reads served by a
   controller from its own copy come later, group by group, from the same table. A console session
   is sent to the leader in the same way, before the upgrade; a session ends, with close code 1012,
   once its controller no longer leads (`AppState.leader` not `Me`, or `AppState.current` lost after
