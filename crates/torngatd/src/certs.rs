@@ -939,24 +939,20 @@ mod tests {
         let other_ca = Arc::new(Ca::generate().unwrap());
         let now = now();
         let at = move |t| Validity::starting(t, LEAF_LIFETIME);
-        let another_key = {
-            let ca = ca.clone();
-            answering(&ca.clone(), move |role, _| {
-                let key = torngat_pki::ca::node_key().unwrap();
-                let csr = torngat_pki::ca::node_csr(&key).unwrap();
-                answer(ca.sign_server_csr(role, &csr, at(now)).unwrap())
-            })
-        };
+        let signer = ca.clone();
+        let another_key = answering(&ca, move |role, _| {
+            let key = torngat_pki::ca::node_key().unwrap();
+            let csr = torngat_pki::ca::node_csr(&key).unwrap();
+            answer(signer.sign_server_csr(role, &csr, at(now)).unwrap())
+        });
         let another_ca = answering(&ca, move |role, csr| {
             answer(other_ca.sign_server_csr(role, csr, at(now)).unwrap())
         });
-        let expired_answer = {
-            let ca = ca.clone();
-            answering(&ca.clone(), move |role, csr| {
-                let then = now - LEAF_LIFETIME * 2;
-                answer(ca.sign_server_csr(role, csr, at(then)).unwrap())
-            })
-        };
+        let signer = ca.clone();
+        let expired_answer = answering(&ca, move |role, csr| {
+            let then = now - LEAF_LIFETIME * 2;
+            answer(signer.sign_server_csr(role, csr, at(then)).unwrap())
+        });
         for (what, asker) in [
             ("another key", another_key),
             ("another CA", another_ca),
