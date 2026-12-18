@@ -304,6 +304,11 @@ impl EkReadAs {
         Self::new(|_| Ok(None))
     }
 
+    /// A certificate read whole that is not one (not DER).
+    pub(crate) fn malformed() -> Self {
+        Self::new(|_| Ok(Some(b"not a certificate".to_vec())))
+    }
+
     fn new(read: EkRead) -> Self {
         Self(EK_READ.replace(Some(read)))
     }

@@ -467,14 +467,23 @@ pub(crate) fn reset_cmd(
 /// closed before this returns: tpm2-tss opens the TPM without close-on-exec, and the controller
 /// half this process starts must never hold it (`the_tpm_is_closed_before_the_half_starts`).
 fn make_key(ident: &Path, cfg: &KeyConfig) -> Res<(KeyMade, String)> {
-    // Read before anything is made, in its own TPM session: a failed read leaves nothing of the
-    // node to remove (Q348 b, Q354 a).
-    let ek_cert = match cfg {
-        KeyConfig::Tpm { tcti } => node_key::ek_certificate(tcti).map_err(|e| {
-            format!(
-                "{e}; nothing was made: run the command again, and if it persists check the TPM"
-            )
-        })?,
+    // Read and pinned before anything is made, in its own TPM session: a failed read, or a
+    // certificate that does not parse, leaves nothing of the node to remove (Q348 b, Q354 a; #235).
+    let ek_sha256 = match cfg {
+        KeyConfig::Tpm { tcti } => node_key::ek_certificate(tcti)
+            .and_then(|cert| {
+                cert.map(|c| torngat_attest::ek_pin(&c))
+                    .transpose()
+                    .map_err(|e| {
+                        format!("the endorsement certificate of this node's TPM: {e}").into()
+                    })
+            })
+            .map_err(|e| {
+                format!(
+                    "{e}; nothing was made: run the command again, and if it persists check the \
+                     TPM"
+                )
+            })?,
         KeyConfig::File => None,
     };
     crate::private_dir(ident)?;
@@ -482,16 +491,10 @@ fn make_key(ident: &Path, cfg: &KeyConfig) -> Res<(KeyMade, String)> {
     let made = KeyMade {
         csr: key.csr()?,
         storage: key.storage(),
-        ek_sha256: None,
+        ek_sha256,
     };
     let spki = torngat_pki::hex_sha256(&key.spki()?);
-    // Closed first: some TPM transports take one client at a time.
-    drop(key);
-    let ek_sha256 = ek_cert
-        .map(|c| torngat_attest::ek_pin(&c))
-        .transpose()
-        .map_err(|e| format!("the endorsement certificate of this node's TPM: {e}"))?;
-    Ok((KeyMade { ek_sha256, ..made }, spki))
+    Ok((made, spki))
 }
 
 /// After [`make_key`], for a TPM key (#441): its attestation key, made in its TPM as a join makes

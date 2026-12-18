@@ -1089,6 +1089,31 @@ fn make_key_refuses_when_the_endorsement_certificate_cannot_be_read() {
     assert_eq!(made.ek_sha256, Some(node_key::ek_pin(&tcti).unwrap()));
 }
 
+/// #235 (fails before the fix: the pin was taken after the node key was made, in `identity/`): a
+/// certificate that `make_key`'s first read gets whole but that does not parse refuses before
+/// anything is made, as a failed read does, and says to run the command again.
+#[cfg(feature = "tpm")]
+#[test]
+fn make_key_refuses_a_malformed_endorsement_certificate_before_anything_is_made() {
+    let _tpm = crate::tests::TPM.blocking_lock();
+    let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ident = dir.path().join("identity");
+    let refused = {
+        let _read = node_key::EkReadAs::malformed();
+        make_key(&ident, &KeyConfig::Tpm { tcti })
+    };
+    let e = refused
+        .expect_err("a malformed certificate refuses")
+        .to_string();
+    assert!(e.contains("endorsement certificate"), "{e}");
+    assert!(e.contains("nothing was made: run the command again"), "{e}");
+    assert!(!e.contains("remove"), "{e}");
+    assert!(!ident.exists(), "identity/ made");
+}
+
 /// Q348 b, Q354 a (fails before the fix: a failed read made an attestation key without an
 /// endorsement certificate, which the controller half takes on the operator's word): the
 /// attestation key of `init` and of a `restore` on an empty state directory is refused, and none
