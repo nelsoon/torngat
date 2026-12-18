@@ -696,8 +696,8 @@ instance's link cleared (one transaction).
   its identity; the first node's is made and recorded by `init` (or a restore onto a new machine),
   proven by the join's code where its TPM has an endorsement certificate (one it cannot read
   refuses the command; `crates/torngatd/src/own_ak.rs`). With it the node quotes PCR 7 and
-  PCR 11 (SHA-256 bank) over the controller's nonce and sends its boot event log; the controller checks the quote, replays
-  the log to the quoted PCR 7 (`crates/boottrust`), and judges what PCR 7's events show (Secure
+  PCR 11 (SHA-256 bank) over the controller's nonce and sends its boot event log; the
+  controller checks the quote, replays the log to the quoted PCR 7 (`crates/boottrust`), and judges what PCR 7's events show (Secure
   Boot on; PK, KEK and db holding only accepted certificates; every boot component verified by a
   certificate accepted for boot) against the cluster's setting (`platform/settings/boot`). It is
   done at join (a cluster that requires it refuses a node that cannot prove its boot) and when the
