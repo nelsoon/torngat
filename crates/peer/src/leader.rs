@@ -760,8 +760,8 @@ where
                     }
                     None
                 }
-                // The named leader leads again (`LEADS`): it sends the data itself, so this is
-                // no reason to warn, data or not (#404 round 1, senior 6: accepted as is).
+                // The named leader leads again (`LEADS`): it sends the data itself, so a member
+                // waiting on it has nothing to warn about and no warn line comes from here.
                 NameTaken::Ended => None,
                 NameTaken::Nothing(why) => Some(why.to_string()),
             },
