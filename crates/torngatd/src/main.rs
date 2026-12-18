@@ -4897,6 +4897,33 @@ mod tests {
         );
     }
 
+    /// #144 Q364 c: `start_services` asks its two server certificates through `Server.Certificate`
+    /// on the controller's own handle (`ctl.seam`, which `with_ca` gave the operations), at load
+    /// and at the hourly check, and gives neither load the CA. A scan of the source, so a signal
+    /// (the serving half itself: `certs.rs`'s tests).
+    #[test]
+    fn start_services_asks_its_server_certificates_on_the_controller_s_handle() {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let code = code_of(&text);
+        let services = item(code, "\nasync fn start_services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let ca = at(".with_ca(ca.clone())");
+        let asker =
+            at("let asker = certs::Asker::on_handle(ctl.seam.clone(), ca.cert_der().to_vec());");
+        let loads = [
+            at(
+                "certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?",
+            ),
+            at("certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &asker, now).await?"),
+        ];
+        assert!(ca < asker && loads.iter().all(|l| asker < *l));
+        assert_eq!(services.matches("load_or_issue(").count(), 2);
+        assert!(services.contains("asker,"), "the renewer asks the same way");
+        assert_eq!(services.matches("Asker::").count(), 1);
+    }
+
     /// A controller's peer listener gives the keys a leader needs (`with_keys`) with the desk its
     /// services open while they run (`Services::keys`), and no other listener or desk does: a scan
     /// of the source, not a proof (the giving itself: `controller_keys`' tests).
