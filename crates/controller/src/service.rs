@@ -2067,9 +2067,9 @@ mod tests {
     /// each function of the files a handler runs in that makes one (`put`, `delete`, `modify`,
     /// `create_or_get`, a transaction of any of the store's forms) is either on `SPENDING` and
     /// names `spend` in its body, or on `OTHER` with its reason. A write in a function on neither
-    /// list fails this test until it is classified. `sync_service`, `links` and `member_certs` (the `Sync`, `Requests`, `Console`
-    /// tasks and the member certificates) make none: the scan finds none there, and a new one
-    /// fails it too.
+    /// list fails this test until it is classified. `sync_service`, `links` and `member_certs`
+    /// (the `Sync`, `Requests`, `Console` tasks and the member certificates) make none: the scan
+    /// finds none there, and a new one fails it too.
     ///
     /// Not covered: that a function on `SPENDING` spends at every one of its writes (its own tests
     /// do), and writes through a helper outside these files.
