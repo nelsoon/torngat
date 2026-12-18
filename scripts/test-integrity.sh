@@ -22,23 +22,31 @@ for p in '#\[(tokio::)?test' 'assert(_eq|_ne|_matches)?!' 'prop_assert'; do
   (( r > a )) && fail+=("net $((r - a)) fewer matches of '$p'")
 done
 # By name: the count above passes a test removed and another added. The names of the `#[test]` and
-# `#[…::test]` fns of every .rs file the diff touches, at the base and at HEAD, as multisets (a
-# test moved to another touched file is the same name; a name in two modules counts twice).
+# `#[…::test]` fns of every .rs file the diff adds, changes or deletes, at the base and at HEAD, as
+# multisets (a test moved to another touched or a new file, or in a renamed file, is the same name;
+# a name in two modules counts twice). An attribute runs until its brackets balance (escaped
+# characters and string literals left out), and the fn may follow it on the same line.
 test_names() { # REF FILE...: one name per line
   local ref=$1 f; shift
   for f in "$@"; do
     git cat-file -e "$ref:$f" 2>/dev/null || continue
     git show "$ref:$f" | awk '
+      function nesting(s) { gsub(/\\./, "", s); gsub(/"[^"]*"/, "", s); return gsub(/[[(]/, "", s) - gsub(/[])]/, "", s) }
       { sub(/^[[:space:]]+/, "") }
-      /^#\[([A-Za-z_]+::)*test([](]|$)/ { pending = 1; next }
-      /^#\[/ || /^\/\// || $0 == "" { next }
+      depth > 0 { depth += nesting($0); next }
+      /^\/\// || $0 == "" { next }
+      /^#\[/ {
+        if ($0 ~ /^#\[([A-Za-z_]+::)*test([](]|$)/) pending = 1
+        depth = nesting($0)
+        if (depth > 0 || $0 !~ /(^|[^A-Za-z0-9_])fn [A-Za-z0-9_]+/) next
+      }
       pending && match($0, /(^|[^A-Za-z0-9_])fn [A-Za-z0-9_]+/) {
         n = substr($0, RSTART, RLENGTH); sub(/.*fn /, "", n); print n
       }
       { pending = 0 }'
   done
 }
-mapfile -t touched < <(git diff --no-renames --name-only --diff-filter=MD "$base" HEAD -- '*.rs')
+mapfile -d '' -t touched < <(git diff -z --no-renames --name-only --diff-filter=AMD "$base" HEAD -- '*.rs')
 if (( ${#touched[@]} )); then
   gone_tests=$(comm -23 <(test_names "$base" "${touched[@]}" | sort) <(test_names HEAD "${touched[@]}" | sort) | tr '\n' ' ' || true)
   [[ -n "${gone_tests// /}" ]] && fail+=("removes or renames tests: $gone_tests")

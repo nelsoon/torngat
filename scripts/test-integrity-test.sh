@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Test for the by-name check of scripts/test-integrity.sh: a scratch repository whose branches
-# remove, rename, add and move tests. Usage: scripts/test-integrity-test.sh [SCRIPT]
-# (SCRIPT defaults to scripts/test-integrity.sh; pass the previous copy to see the cases it misses.)
+# remove, rename, add and move tests (also to a new file, and with the file renamed), with the
+# attribute on several lines or on the fn's own line, and in a file with a non-ASCII name.
+# Usage: scripts/test-integrity-test.sh [SCRIPT] (SCRIPT defaults to scripts/test-integrity.sh; pass the previous copy to see the cases it misses.)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 script=$(realpath "${1:-scripts/test-integrity.sh}")
@@ -22,9 +23,26 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_two() { assert!(true); }
+
+    #[tokio::test(
+        flavor = "multi_thread",
+    )]
+    async fn keeps_multi_line() { assert!(true); }
+
+    #[test] fn keeps_one_line() { assert!(true); }
+
+    #[test]
+    fn string_holder() {
+        let _ = "x\n\
+                 #[cfg(all(test, feature = \"y\"))]\n";
+    }
+
+    #[test]
+    fn after_string() {}
 }
 RS
 echo 'fn other() {}' >crates/x/src/other.rs
+printf '#[test]\nfn keeps_utf8() {}\n' >crates/x/src/ünï.rs
 git add -A && git commit -qm base
 
 pass=0 fail=0
@@ -51,11 +69,24 @@ sub '/#\[tokio::test\]/,/keeps_two/d'
 check 1 "a removed test" 'removes or renames tests: keeps_two'
 sub 's/^}$/    #[test]\n    fn a_third() {}\n}/'
 check 0 "an added test" 'test-integrity: ok'
-sub '/#\[test\]/,/keeps_one/d'
+sub '/#\[test\]$/{N;/fn keeps_one()/d}'
 printf '#[test]\nfn keeps_one() { assert!(true); }\n' >>crates/x/src/other.rs
 check 0 "a test moved to another touched file" 'test-integrity: ok'
+sub '/#\[test\]$/{N;/fn keeps_one()/d}'
+printf '#[test]\nfn keeps_one() { assert!(true); }\n' >crates/x/src/new.rs
+check 0 "a test moved to a new file" 'test-integrity: ok'
+git mv crates/x/src/lib.rs crates/x/src/moved.rs
+check 0 "a file with tests renamed" 'test-integrity: ok'
+sub 's/fn keeps_multi_line/fn renamed_multi_line/'
+check 1 "a renamed test whose attribute spans lines" 'removes or renames tests: keeps_multi_line'
+sub 's/fn keeps_one_line/fn renamed_one_line/'
+check 1 "a renamed test whose attribute is on the fn's line" 'removes or renames tests: keeps_one_line'
+sub 's/fn after_string/fn renamed_after_string/'
+check 1 "a renamed test after a string line that looks like an attribute" 'removes or renames tests: after_string'
+sed -i 's/fn keeps_utf8/fn renamed_utf8/' crates/x/src/ünï.rs
+check 1 "a renamed test in a file with a non-ASCII name" 'removes or renames tests: keeps_utf8'
 rm crates/x/src/lib.rs
-check 1 "a file with tests deleted" 'removes or renames tests: keeps_one keeps_two'
+check 1 "a file with tests deleted" 'removes or renames tests: after_string keeps_multi_line keeps_one keeps_one_line keeps_two string_holder'
 echo '// a comment' >>crates/x/src/other.rs
 check 0 "a change with no test touched" 'test-integrity: ok'
 
