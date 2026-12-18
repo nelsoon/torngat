@@ -32,6 +32,19 @@ node; without them no update can be made.
   knows, is answered `UNAVAILABLE`, "no controller leads now, or this one cannot reach it: run the command again",
   where it said "retry". It names no controller. Run `torngatd join` or `torngatd renew` again a few seconds later.
 
+## A volume being formatted is grown only once its format ended
+
+- A volume whose first format still runs (left running by a pass of the node that was cut) is grown on its node only
+  once the format ended, as a deletion or a detach already waited. Meanwhile its `message` says it waits for the
+  format to end, and its size stays as it was.
+
+## A leader being removed prefers a controller that stays
+
+- A controller being removed while it leads hands leadership to a voter that is caught up before one that only
+  answers, as before; within each of the two, a voter that stays now comes before one being removed too. A caught-up
+  voter being removed is still chosen over a staying voter that is behind: it then hands leadership over in turn, so
+  the hand-overs are bounded by the number of caught-up voters being removed.
+
 ## Upload data is removed on every controller
 
 - Every controller now removes the image upload data it holds within two minutes once the image is deleted, imported
