@@ -1945,6 +1945,54 @@ async fn redirects_are_bounded() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #256: a `307` is answered before any handler, so nothing was done where the redirects went:
+/// after 3 of them, the CLI tries its next address, which answers. A write is made there once.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_its_redirects_the_cli_tries_the_next_address() {
+    let e = Env::new().await;
+    let other = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let (a_got, b_got) = (counter(), counter());
+    let to_b = other.clone();
+    let a = redirector(
+        &e,
+        std::sync::Arc::new(move |p| format!("{}{p}", to_b.lock().unwrap())),
+        a_got.clone(),
+    )
+    .await;
+    let to_a = a.clone();
+    let b = redirector(
+        &e,
+        std::sync::Arc::new(move |p| format!("{to_a}{p}")),
+        b_got.clone(),
+    )
+    .await;
+    *other.lock().unwrap() = b;
+    let both = format!("{a},{}", e.api);
+    let o = e.exec(&["node", "list"], "key", &both).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("n1"), "{}", o.stdout);
+    assert_eq!(count(&a_got) + count(&b_got), 4);
+    let body = e.dir.path().join("token.json");
+    std::fs::write(&body, json!({"ttl_seconds": 3600}).to_string()).unwrap();
+    let o = e
+        .exec(
+            &[
+                "api",
+                "POST",
+                "/v1/platform/joinTokens",
+                "--data",
+                body.to_str().unwrap(),
+            ],
+            "key",
+            &both,
+        )
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(count(&a_got) + count(&b_got), 8);
+    assert_eq!(join_tokens(&e).await, 1);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Case 5: a redirect is followed only to `https://`, the same path and query, and a server that
 /// the cluster CA verifies as `api.torngat`: to plain HTTP, another path, a user name, a server of
 /// another CA's API, or a node's certificate of this CA, it is not followed, or stops in TLS,
@@ -1997,6 +2045,15 @@ async fn a_redirect_is_followed_only_to_the_api() {
         (
             std::sync::Arc::new(|p: &str| p.to_owned()),
             "a relative address",
+        ),
+        // #256: a name, even one that resolves to the API's own address, is neither looked up
+        // nor reached: only an IP address.
+        (
+            std::sync::Arc::new({
+                let named = plain.replacen("127.0.0.1", "localhost", 1);
+                move |p: &str| format!("{named}{p}")
+            }),
+            "a host name",
         ),
     ] {
         let a = redirector(&e, to, counter()).await;
@@ -2639,6 +2696,138 @@ async fn pasted_key_text_is_never_printed() {
             never_printed(&o, pos, text);
         }
     }
+    e.store.shutdown().await.unwrap();
+}
+
+/// #257: a whole key file, its armour lines included, given to any free-text input of the CLI (an
+/// option or argument the parser takes as it is, or a `TORNGAT_*` variable) is refused before
+/// parsing, with a fixed message (exit 2): none of it is printed, and nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_armour_is_refused_in_every_free_text_input() {
+    let e = Env::new().await;
+    let (file, _) = torngat_pki::admin::new_admin_key("pasted").unwrap();
+    let got = counter();
+    let api = counting(e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes(), got.clone()).await;
+    let hex = "ab".repeat(32);
+    let image = |rest: &'static [&'static str]| {
+        let mut v = vec![
+            "image",
+            "import",
+            "debian",
+            "--type",
+            "fast",
+            "--url",
+            "https://cloud.example/d.qcow2",
+        ];
+        v.extend_from_slice(rest);
+        v
+    };
+    // `@` is the key file.
+    let positions: Vec<Vec<&str>> = vec![
+        vec!["--api=@", "node", "list"],
+        vec!["--project=@", "volume", "list"],
+        vec!["trust", "--ca-fingerprint=@"],
+        vec!["admin-key", "add", "x", "@"],
+        vec!["admin-key", "remove", "x", "--fingerprint=@"],
+        vec!["admin-key", "new", "--label=@"],
+        vec!["boot", "add-signer", "db", "--sha256=@"],
+        image(&["--description=@", "--sha256", "ab"]),
+        image(&["--sha256=@"]),
+        image(&["--sha512=@"]),
+        vec![
+            "image", "import", "debian", "--type", "fast", "--sha256", &hex, "--url=@",
+        ],
+        vec![
+            "pool",
+            "create",
+            "p",
+            "--node",
+            "n1",
+            "--driver",
+            "zfs",
+            "--source=@",
+        ],
+        vec![
+            "volume-type",
+            "create",
+            "t",
+            "--pool",
+            "p",
+            "--description=@",
+        ],
+        vec![
+            "network",
+            "create",
+            "h",
+            "--kind",
+            "host",
+            "--node",
+            "n1",
+            "--role",
+            "platform",
+            "--uplink=@",
+        ],
+        vec!["api", "GET", "@"],
+        vec!["api", "GET", "/v1/platform/nodes?x=@"],
+        vec!["api", "@", "/v1/platform/nodes"],
+        vec!["node", "set-labels", "n1", "@"],
+        vec!["node", "set-host-version", "n1", "@"],
+        vec!["node", "register", "n2", "--label=a=@"],
+    ];
+    let run = async |args: &[String], var: Option<(&str, &str)>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_torngat"));
+        cmd.args(args)
+            .current_dir(e.dir.path())
+            .env("TORNGAT_API", &api)
+            .env("TORNGAT_KEY_FILE", "key")
+            .env("TORNGAT_CA_FILE", e.dir.path().join(CA))
+            .env("TORNGAT_PROJECT", "o/p")
+            .env("HOME", e.dir.path().join("home"));
+        if let Some((name, value)) = var {
+            cmd.env(name, value);
+        }
+        let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap();
+        Out {
+            code: o.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }
+    };
+    let refused = |o: &Out, at: &str| {
+        assert_eq!(o.code, 2, "{at}: {}", o.stderr);
+        assert!(o.stdout.is_empty(), "{at}: {}", o.stdout);
+        assert!(o.stderr.contains("PEM armour"), "{at}: {}", o.stderr);
+        let parts = file.lines().map(str::trim).filter(|l| l.len() >= 8).chain([
+            "BEGIN",
+            "PRIVATE",
+            "CERTIFICATE",
+            "-----",
+        ]);
+        for part in parts {
+            assert!(
+                !o.stderr.contains(part),
+                "{at} printed {part:?}: {}",
+                o.stderr
+            );
+        }
+    };
+    for pos in &positions {
+        let args: Vec<String> = pos.iter().map(|a| a.replace('@', &file)).collect();
+        let o = run(&args, None).await;
+        refused(&o, &format!("{pos:?}"));
+    }
+    for name in [
+        "TORNGAT_API",
+        "TORNGAT_PROJECT",
+        "TORNGAT_KEY_FILE",
+        "TORNGAT_CA_FILE",
+    ] {
+        let o = run(&["volume".into(), "list".into()], Some((name, &file))).await;
+        refused(&o, name);
+    }
+    assert_eq!(count(&got), 0, "sent to the API");
     e.store.shutdown().await.unwrap();
 }
 

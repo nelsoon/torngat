@@ -2699,8 +2699,40 @@ fn without_input(mut e: clap::Error) -> clap::Error {
     e
 }
 
+/// Said when an argument or a variable holds PEM armour ([`armoured`]); it names none of them.
+const ARMOUR_REFUSED: &str = "an argument or a TORNGAT_ variable holds PEM armour (five dashes): \
+     it is key text, not shown, and nothing was done. Give a key file by its path (--key-file)";
+
+/// The environment variables the parser reads (`TORNGAT_*`), from its own definitions.
+fn env_vars(cmd: &clap::Command) -> Vec<std::ffi::OsString> {
+    cmd.get_arguments()
+        .filter_map(|a| a.get_env().map(std::ffi::OsStr::to_owned))
+        .chain(cmd.get_subcommands().flat_map(env_vars))
+        .collect()
+}
+
+/// Whether any argument in `args`, or any variable the parser reads (as `var` gives it), holds
+/// PEM armour (`-----`): a key file pasted by mistake (#257). Looked at before parsing, so that no
+/// free text (a description, a source, an uplink, the method and path of `torngat api`, a
+/// fingerprint, a label, an address, a project) carries it to the API or into a message.
+fn armoured(
+    args: &[std::ffi::OsString],
+    var: impl Fn(&std::ffi::OsStr) -> Option<std::ffi::OsString>,
+) -> bool {
+    let vars = env_vars(&<Cli as clap::CommandFactory>::command());
+    args.iter()
+        .cloned()
+        .chain(vars.iter().filter_map(|v| var(v)))
+        .any(|v| v.as_encoded_bytes().windows(5).any(|w| w == b"-----"))
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if armoured(&args, |v| std::env::var_os(v)) {
+        eprintln!("error: {ARMOUR_REFUSED}");
+        return ExitCode::from(2);
+    }
     let cli = Cli::try_parse().unwrap_or_else(|e| without_input(e).exit());
     match run(&cli).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -3179,6 +3211,75 @@ mod tests {
         assert!(without_input(e).render().to_string().contains("--nope"));
     }
 
+    /// #257: a key file, its armour included, is refused before parsing wherever it is given:
+    /// every option of the CLI (`FREE_TEXT` above among them), an argument, or a variable the
+    /// parser reads; with a message that holds none of it. Text without armour goes on to the
+    /// parser.
+    #[test]
+    fn key_armour_is_refused_before_parsing() {
+        use std::ffi::{OsStr, OsString};
+        let file = torngat_pki::admin::new_admin_key("t")
+            .unwrap()
+            .0
+            .to_string();
+        let none = |_: &OsStr| None::<OsString>;
+        let argv = |a: &[String]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        let mut all = Vec::new();
+        options_of(&<Cli as clap::CommandFactory>::command(), &[], &mut all);
+        for long in FREE_TEXT {
+            assert!(all.iter().any(|(_, l)| l == long), "{long}");
+        }
+        for (subcommands, long) in &all {
+            let mut a = subcommands.clone();
+            a.push(format!("--{long}={file}"));
+            assert!(armoured(&argv(&a), none), "{a:?}");
+            a.pop();
+            a.extend([format!("--{long}"), file.clone()]);
+            assert!(armoured(&argv(&a), none), "{a:?}");
+            // An argument where a value or a positional goes.
+            a.pop();
+            a.pop();
+            a.push(file.clone());
+            assert!(armoured(&argv(&a), none), "{a:?}");
+        }
+        // The variables: those the parser reads, each one.
+        let mut vars = env_vars(&<Cli as clap::CommandFactory>::command());
+        vars.sort();
+        vars.dedup();
+        assert_eq!(
+            vars,
+            [
+                "TORNGAT_API",
+                "TORNGAT_CA_FILE",
+                "TORNGAT_KEY_FILE",
+                "TORNGAT_PROJECT"
+            ]
+        );
+        let args = argv(&["node".into(), "list".into()]);
+        for name in &vars {
+            let set = |v: &OsStr| (v == name).then(|| OsString::from(&file));
+            assert!(armoured(&args, set), "{name:?}");
+        }
+        // Another variable is not read; text without the armour goes on.
+        assert!(!armoured(&args, |v: &OsStr| {
+            (v == "TORNGAT_OTHER").then(|| OsString::from(&file))
+        }));
+        let plain = argv(&[
+            "volume-type".into(),
+            "create".into(),
+            "t".into(),
+            "--pool".into(),
+            "p".into(),
+            "--description".into(),
+            "fast -- tier 1 ---- ssd".into(),
+        ]);
+        assert!(!armoured(&plain, none));
+        assert!(!armoured(&[], |_: &OsStr| Some(OsString::from("----"))));
+        for part in ["BEGIN", "PRIVATE", "-----"] {
+            assert!(!ARMOUR_REFUSED.contains(part), "{part}");
+        }
+    }
+
     /// The last line of the PEM block of an RSA key, and of an OpenSSH key; a 64-hex value (a
     /// raw P-256 scalar); a base64url one (a JWK `d`). Shapes, not real keys.
     const RSA_LAST_LINE: &str = "o8hBaJm3nWq7fXr2Kd9LpE5ZsYtU1vGcHx4iMbN6eQ==";
@@ -3258,7 +3359,8 @@ mod tests {
     /// when it has the shape of one: `Api::is_shown`; `--project`, the fingerprints,
     /// `--sha256`, `--sha512`, `--url`), or sent to the API, whose checks name none either
     /// (`--description`, `--source`, `--uplink`). A value the API takes and keeps is printed in its
-    /// answer, like any stored value.
+    /// answer, like any stored value. PEM armour in any of them is refused before parsing
+    /// (`armoured`, `key_armour_is_refused_before_parsing`).
     const FREE_TEXT: &[&str] = &[
         "api",
         "project",

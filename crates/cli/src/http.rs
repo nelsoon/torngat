@@ -11,9 +11,10 @@
 //! may have been made. After a round of every
 //! address in which nothing was done and one said `Retry-After`, it waits that long (at most
 //! [`MAX_RETRY_WAIT`]) and makes one more round. A controller that does not lead sends the
-//! administrator to the leader with a `307`: followed at most [`MAX_REDIRECTS`] times, only to
-//! `https://` and the same path and query, under the same checks as any address (the cluster CA,
-//! `api.torngat`, the same key proved again).
+//! administrator to the leader with a `307`: followed at most [`MAX_REDIRECTS`] times (past them,
+//! nothing was done: the next address), only to `https://` at an IP address and the same path
+//! and query, under the same checks as any address (the cluster CA, `api.torngat`, the same key
+//! proved again).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -115,9 +116,10 @@ impl Api {
             })
     }
 
-    /// Where a `307` of the API sends a request for `path`: `https://` to a host and port, with
-    /// `path` again (its query included), nothing else. `None` for anything else, which is not
-    /// followed.
+    /// Where a `307` of the API sends a request for `path`: `https://` to an IP address and a
+    /// port, with `path` again (its query included), nothing else. `None` for anything else,
+    /// which is not followed: a name above all, which would be looked up and reached at an
+    /// address a controller chose (the API sends only its leader's IP address).
     fn redirect(location: &str, path: &str) -> Option<Self> {
         let uri: Uri = location.parse().ok()?;
         let authority = uri.authority()?;
@@ -128,7 +130,8 @@ impl Api {
             return None;
         }
         let host = uri.host()?.trim_start_matches('[').trim_end_matches(']');
-        Some(Self::new(host.to_string(), uri.port_u16().unwrap_or(443)))
+        let ip: std::net::IpAddr = host.parse().ok()?;
+        Some(Self::new(ip.to_string(), uri.port_u16().unwrap_or(443)))
     }
 }
 
@@ -421,11 +424,13 @@ impl Client {
                 .ok_or_else(|| {
                     Failed::Sent(local(format!(
                         "{at} sent the request elsewhere than to the same path at an https:// \
-                         address: not followed"
+                         IP address: not followed"
                     )))
                 })?;
         }
-        Err(Failed::Sent(local(format!(
+        // Each answer was a `307`, given before any handler: nothing was done, so the next
+        // address may be tried (another controller may know the leader).
+        Err(Failed::NothingDone(local(format!(
             "the cluster has no leader now: the request was sent on {MAX_REDIRECTS} times from \
              {api} without reaching it; try again"
         ))))
@@ -852,6 +857,32 @@ mod tests {
             "",
         ] {
             assert_eq!(at(bad), None, "{bad}");
+        }
+    }
+
+    /// #256: a redirect is kept only to an IP address, never to a name: nothing is looked up or
+    /// reached at a host a controller names.
+    #[test]
+    fn a_redirect_is_kept_only_to_an_ip_address() {
+        let path = "/v1/platform/nodes";
+        let at = |l: &str| Api::redirect(l, path).map(|a| a.authority);
+        assert_eq!(
+            at("https://10.0.0.2:8443/v1/platform/nodes"),
+            Some("10.0.0.2:8443".into())
+        );
+        assert_eq!(
+            at("https://[fd00::2]/v1/platform/nodes"),
+            Some("[fd00::2]:443".into())
+        );
+        for named in [
+            "https://localhost:8443/v1/platform/nodes",
+            "https://ctl-1.example.net:8443/v1/platform/nodes",
+            "https://api.torngat:8443/v1/platform/nodes",
+            "https://10.0.0.2.nip.io:8443/v1/platform/nodes",
+            "https://10.2:8443/v1/platform/nodes",
+            "https://0x0a000002:8443/v1/platform/nodes",
+        ] {
+            assert_eq!(at(named), None, "{named}");
         }
     }
 
