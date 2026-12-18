@@ -383,11 +383,12 @@ pub fn demotion(
     (!refused.is_empty()).then_some(Err(refused))
 }
 
-/// Who the leader `leader`, being removed, hands leadership to: the voter of the lowest id that can
-/// lead at once, in reach ([`RaftView::in_reach`]: caught up, and heard from). When none is caught
-/// up, the voter of the lowest id heard from. In each case a voter whose record in `members` is
-/// not `removing` comes before one that is, which would hand leadership over again (#235); one
-/// being removed is taken only when no other is. The first controller counts as any other voter.
+/// Who the leader `leader`, being removed, hands leadership to: a voter that can lead at once, in
+/// reach ([`RaftView::in_reach`]: caught up, and heard from), comes before one only heard from;
+/// within each group, a voter whose record in `members` is not `removing` comes before one that is
+/// (#235), then the lowest id. So a caught-up voter being removed is chosen over a staying voter
+/// that is behind; it hands leadership over in turn, and the hand-overs are bounded by the number
+/// of caught-up voters being removed. The first controller counts as any other voter.
 fn hand_over_to(members: &Members, raft: &RaftView, leader: NodeId) -> Option<NodeId> {
     let removing: BTreeSet<NodeId> = members
         .records()
