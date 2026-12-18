@@ -99,12 +99,18 @@ fn part_name(n: u32) -> String {
     format!("part-{n:05}")
 }
 
-/// The image of an upload's directory named `name`: only a uid in the form [`Uploads`] names
-/// them (lowercase, hyphenated), so that one directory is never taken for another's.
+/// The name of `image`'s upload directory: its uid, lowercase and hyphenated.
+fn dir_name(image: Uuid) -> String {
+    image.hyphenated().to_string()
+}
+
+/// The image of an upload's directory named `name`: only a uid in the form [`dir_name`] gives
+/// (not braced, URN, uppercase or without hyphens), so that one directory is never taken for
+/// another's.
 fn upload_uid(name: &str) -> Option<Uuid> {
     Uuid::parse_str(name)
         .ok()
-        .filter(|uid| uid.hyphenated().to_string() == name)
+        .filter(|uid| dir_name(*uid) == name)
 }
 
 fn part_number(name: &str) -> Option<u32> {
@@ -117,7 +123,7 @@ impl Uploads {
     }
 
     fn dir(&self, image: Uuid) -> PathBuf {
-        self.root.join(image.hyphenated().to_string())
+        self.root.join(dir_name(image))
     }
 
     /// Writes part `n` of `image`'s upload from `body`. The part replaces one of the same number
