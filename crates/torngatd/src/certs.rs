@@ -4,15 +4,17 @@
 //!
 //! This half makes and keeps their keys and names no CA: it asks the controller program for each
 //! certificate through `Server.Certificate`, with a CSR of the key ([`Asker`]), and checks the
-//! answer before it writes or presents it (for the key asked for, of the cluster CA, valid now).
+//! answer's leaf before it writes or presents it (for the key asked for, of the cluster CA, under
+//! the role's one DNS name, valid now; the chain after the leaf is taken as it comes).
 //! A missing pair is made at start: the key in memory, then the chain written, then the key. Each
 //! is renewed for the same key once two thirds of its lifetime have passed (or once expired),
 //! when `run` starts and then every [`CHECK_EVERY`] ([`Renewer`]). The endpoints present the new
 //! one from their next handshake on. At start, a failed renewal is fatal only once the
 //! certificate has expired.
 //!
-//! The renewer also has the controller program re-sign its node's certificate
-//! ([`crate::own_certs`], which holds the CA, as `init`'s first pair does).
+//! "Names no CA" is about the server certificates' path only: until S2-6 the renewer still holds
+//! the controller program's [`OwnNode`] (the CA and the store, [`crate::own_certs`]), with which
+//! it has its node's own certificate re-signed at each check.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -107,6 +109,13 @@ impl Asker {
         if !torngat_pki::issued_by(&l, &self.ca_der) {
             return Err("the certificate signed is not of the cluster CA".into());
         }
+        if dns_names(&l)? != [role.dns_name()] {
+            return Err(format!(
+                "the certificate signed is not for {} alone",
+                role.dns_name()
+            )
+            .into());
+        }
         if !v.contains(now) {
             return Err(format!(
                 "the certificate signed is not valid now ({} to {})",
@@ -116,6 +125,28 @@ impl Asker {
         }
         Ok((chain, v))
     }
+}
+
+/// The DNS names of a certificate (DER), as its subject alternative name lists them.
+fn dns_names(cert_der: &[u8]) -> Res<Vec<String>> {
+    use x509_parser::extensions::GeneralName;
+    let (_, cert) = x509_parser::parse_x509_certificate(cert_der)
+        .map_err(|_| "the certificate signed does not parse")?;
+    let names = cert
+        .subject_alternative_name()
+        .map_err(|_| "the certificate signed has a bad subject alternative name")?
+        .map(|san| {
+            san.value
+                .general_names
+                .iter()
+                .filter_map(|g| match g {
+                    GeneralName::DNSName(d) => Some((*d).to_owned()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(names)
 }
 
 /// Makes a pair for `role` in `pki`, as `init` does but for who makes the key: a new key, here and
@@ -931,8 +962,8 @@ mod tests {
         assert!(e.contains("expired"), "{e}");
     }
 
-    /// #144 Q364 c: an answer for another key, of another CA, or not valid now is neither written
-    /// nor presented: the file and the slot stay as they were, at start and at a check.
+    /// #144 Q364 c: an answer for another key, of another CA, not valid now, or for the other
+    /// role (the same key and CA, the other name) is neither written nor presented: the file and the slot stay as they were, at start and at a check.
     #[tokio::test]
     async fn an_answer_that_is_not_for_its_key_is_neither_written_nor_presented() {
         let ca = Arc::new(Ca::generate().unwrap());
@@ -953,10 +984,19 @@ mod tests {
             let then = now - LEAF_LIFETIME * 2;
             answer(signer.sign_server_csr(role, csr, at(then)).unwrap())
         });
+        let signer = ca.clone();
+        let other_role = answering(&ca, move |role, csr| {
+            let other = match role {
+                ServerRole::Controller => ServerRole::Api,
+                ServerRole::Api => ServerRole::Controller,
+            };
+            answer(signer.sign_server_csr(other, csr, at(now)).unwrap())
+        });
         for (what, asker) in [
             ("another key", another_key),
             ("another CA", another_ca),
             ("expired", expired_answer),
+            ("the other role", other_role),
         ] {
             let dir = tempfile::tempdir().unwrap();
             write(dir.path(), &ca, late(now));

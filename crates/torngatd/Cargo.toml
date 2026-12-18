@@ -29,6 +29,9 @@ tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "net", "sig
 # The unique id of the node a controller is set up or restored on (#181).
 uuid.workspace = true
 tracing = "0.1"
+# The name of a server certificate the controller program answers (`certs.rs`), as `torngat-pki`
+# and `torngat-controller` read certificates: the same version, already in the lock file.
+x509-parser = "0.18"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 torngat-agent = { path = "../agent" }
 torngat-api = { path = "../../api" }
