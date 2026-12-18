@@ -683,6 +683,7 @@ impl Members {
     /// restored store.
     pub fn restorable(&self, node: &Name) -> Result<Restorable, MemberError> {
         if self.next.is_none() {
+            // Reachable by design (PR #399, Q388 a): a backup with no records and no counter.
             return if self.records.is_empty() {
                 Ok(Restorable {
                     id: FIRST_ID,
