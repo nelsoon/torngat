@@ -679,12 +679,12 @@ fn the_tpm_is_closed_before_the_half_starts() {
     // the TPM for it, before the key's own client is opened; never through `node_key::ek_pin`,
     // which opens the TPM again.
     assert_eq!(
-        make.matches("ek_certificate(").count(),
+        make.matches("ek_certificate").count(),
         1,
         "make_key reads the endorsement certificate once (#367: one TPM client at a time)"
     );
     assert!(
-        at(make, "ek_certificate(") < at(make, "create_or_resume("),
+        at(make, "ek_certificate") < at(make, "create_or_resume("),
         "the certificate's TPM session comes before the key's (#367: one TPM client at a time)"
     );
     assert!(
@@ -1134,7 +1134,10 @@ fn make_key_refuses_a_malformed_endorsement_certificate_before_anything_is_made(
     let e = refused
         .expect_err("a malformed certificate refuses")
         .to_string();
-    assert!(e.contains("endorsement certificate"), "{e}");
+    assert!(
+        e.contains("the endorsement certificate of this node's TPM: "),
+        "{e}"
+    );
     assert!(e.contains("nothing was made: run the command again"), "{e}");
     assert!(!e.contains("remove"), "{e}");
     assert!(!ident.exists(), "identity/ made");
