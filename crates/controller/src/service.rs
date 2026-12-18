@@ -2202,7 +2202,11 @@ mod tests {
         // The matcher itself: the scan sees a write, a transaction of the store or its serving
         // handle included.
         assert!(writes.iter().any(|w| "store.put(k, v)".contains(w)));
-        assert!(writes.iter().any(|w| format!("store{TRANSACT}t)").contains(w)));
+        assert!(
+            writes
+                .iter()
+                .any(|w| format!("store{TRANSACT}t)").contains(w))
+        );
     }
 
     /// The store's and the serving handle's transaction call, written with an escape: as a word
