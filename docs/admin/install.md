@@ -152,7 +152,8 @@ authentications from this address") until the minute has passed, even with the a
 the same NAT or in the same /64 share that count, so a stray or hostile one there can keep you out of the network
 listener a minute at a time. A request whose key cannot be checked now (the controller cannot read the cluster's
 store, for example when it is cut off from the others: the API answers `503 UNAVAILABLE`, "the caller's key cannot
-be checked now: retry") is not a refused request and does not count: retry it, here or at another controller. The
+be checked now: retry"; or it has not caught up with the cluster yet: "this controller has not caught up with the
+cluster yet: retry") is not a refused request and does not count: retry it, here or at another controller. The
 count clears a minute after its first refused request, and the loopback listener on the controller is not limited.
 The way in is then the controller that leads (`torngat member list` shows which): its loopback listener (`torngat` on
 that controller, or an SSH tunnel to `127.0.0.1:8080`) has no such limit. Only programs on the controller and SSH users

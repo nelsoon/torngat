@@ -302,9 +302,10 @@ pub async fn require_admin(
     let place_held = Held { limited, reserved };
     // A key not in the list read at most a second ago is refused from it; one in it is confirmed
     // by a read now (of the store, or of this replica's copy). A key that cannot be checked now
-    // (the store, or the copy, does not answer) is no failed authentication (#442, Q370 a): its
-    // place is given back, so an administrator retrying against a controller that cannot read is
-    // not held back. Any other failure keeps its place, as a refusal does.
+    // (the store, or the copy, does not answer; or the copy holds no keys yet) is no failed
+    // authentication (#442, Q370 a, Q380 b): its place is given back, so an administrator
+    // retrying against a controller that cannot read is not held back. Any other failure keeps
+    // its place, as a refusal does.
     let checked = match presented {
         None => Ok(false),
         Some(fp) => match check {
@@ -315,7 +316,7 @@ pub async fn require_admin(
     };
     match checked {
         Ok(true) => drop(place_held),
-        Err(e @ ApiError::KeyUnchecked) => {
+        Err(e @ (ApiError::KeyUnchecked | ApiError::NotCaughtUp)) => {
             drop(place_held);
             return Err(e);
         }
