@@ -1365,7 +1365,7 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
         "{said}"
     );
     assert!(
-        said.contains("The old store names other controllers: k7 (member 7)."),
+        said.contains("The old store names another controller: k7 (member 7). On it, stop it"),
         "{said}"
     );
     assert_eq!(node_json(&a)["member"]["id"], json(2), "{said}");

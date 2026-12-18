@@ -343,20 +343,24 @@ fn old_controllers_note(found: Res<OldControllers>) -> Option<String> {
         }
     };
     let mut note = Vec::new();
-    if !found.current.is_empty() {
-        note.push(format!(
+    match found.current.as_slice() {
+        [] => {}
+        [one] => note.push(format!(
+            "The old store names another controller: {one}. On it, {RESET}."
+        )),
+        several => note.push(format!(
             "The old store names other controllers: {}. On each, {RESET}.",
-            found.current.join(", ")
-        ));
+            several.join(", ")
+        )),
     }
     if !found.removed.is_empty() {
         let advice = if found.current.is_empty() {
             format!("on each, {RESET}")
         } else {
-            "treat it the same".to_owned()
+            "treat each the same".to_owned()
         };
         note.push(format!(
-            "Controllers the old store records as removed: {}. One that was away when it was \
+            "Controllers the old store records as removed: {}. Any that was away when it was \
              removed may still hold the keys: {advice}.",
             found.removed.join(", ")
         ));
@@ -1477,8 +1481,8 @@ mod tests {
             ) && note.contains("`torngatd member reset`")
                 && note.contains("keeps the old cluster's keys")
                 && note.ends_with(
-                    " Controllers the old store records as removed: c5 (member 5). One that was \
-                     away when it was removed may still hold the keys: treat it the same."
+                    " Controllers the old store records as removed: c5 (member 5). Any that was \
+                     away when it was removed may still hold the keys: treat each the same."
                 ),
             "{note}"
         );
@@ -1505,6 +1509,19 @@ mod tests {
                 && note.contains("may still hold the keys")
                 && note.contains("`torngatd member reset`")
                 && !note.contains("names other controllers"),
+            "{note}"
+        );
+        // A single other controller: named in the singular.
+        let single = data.path().join("single");
+        old_store(
+            &single,
+            &[(1, "c1", Controller, Voter), (3, "c3", Controller, Voter)],
+            &[],
+        )
+        .await;
+        let note = old_controllers_note(old_controllers(&single, &me)).unwrap_or_default();
+        assert!(
+            note.starts_with("The old store names another controller: c3 (member 3). On it, stop"),
             "{note}"
         );
         // Only a removed one, itself not in the store.
