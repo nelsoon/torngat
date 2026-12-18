@@ -371,13 +371,10 @@ pub(crate) enum SourceLine {
 /// not one per address: the address is the caller's choice), with the count held back since; the
 /// others, and every other listener's, at debug.
 pub(crate) fn source_line(joining: bool, log: &LogLimit) -> SourceLine {
-    match joining
-        .then(|| log.due("refused source", Who::Unknown))
-        .flatten()
-    {
-        Some(held) => SourceLine::Warn(held),
-        None => SourceLine::Debug,
+    if joining && let Some(held) = log.due("refused source", Who::Unknown) {
+        return SourceLine::Warn(held);
     }
+    SourceLine::Debug
 }
 
 /// A place among the established connections for the member `s` authenticated as (the TLS

@@ -231,9 +231,9 @@ impl Dialer {
     pub(crate) fn channel_from(
         &self,
         member: &Member,
-        source: Option<IpAddr>,
+        source: IpAddr,
     ) -> Result<Channel, CallError> {
-        self.connect(member, source)
+        self.connect(member, Some(source))
     }
 
     /// Logs at error, once a minute per cause and member, a failure Raft sees only as

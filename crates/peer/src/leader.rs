@@ -167,7 +167,7 @@ pub(crate) async fn ask_named(
     nonce: &[u8; NONCE_LEN],
     deadline: tokio::time::Instant,
 ) -> Result<Said, CallError> {
-    let channel = dialer.channel_from(leader, Some(source))?;
+    let channel = dialer.channel_from(leader, source)?;
     ask_on(dialer, channel, leader.id, nonce, deadline).await
 }
 
