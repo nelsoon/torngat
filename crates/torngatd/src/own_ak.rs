@@ -5,17 +5,17 @@
 //! node proves its boot with it later (`torngat_controller::boot::prove_boot`, step 8 of the
 //! giving of the keys a leader needs when it is given the role `controller` back).
 //!
-//! - An endorsement certificate can be read from the TPM: the join's own code
+//! - The TPM has one: the join's own code
 //!   (`torngat_attest`). The certificate is checked against the cluster's vendor roots
 //!   (`--tpm-ca`, or the backup's); when none signs it, or it is not valid now, it is taken on the
 //!   operator's word, as a join token pinned to it would be,
 //!   since the operator runs this command on this machine. Then the challenge of a join, which
 //!   only the TPM of that endorsement key, holding that attestation key, can activate, and the
 //!   attestation key's certification of the node key over its nonce. A failure refuses the command.
-//! - None could be read from the TPM (whether it has none or the read failed): the key is taken
-//!   on the operator's word, as the node key and the boot
+//! - The TPM has none: the key is taken on the operator's word, as the node key and the boot
 //!   lists are (owner's decision Q328 a), after the checks of its shape the join makes
-//!   ([`torngat_attest::check_keys`]).
+//!   ([`torngat_attest::check_keys`]). A read that fails refuses in the node half, before any of
+//!   this (owner's decisions Q348 b and Q354 a).
 //!
 //! Nothing here logs; a refusal names the check, never what the node half sent.
 
