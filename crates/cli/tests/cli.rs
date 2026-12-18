@@ -2775,25 +2775,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["node", "register", "n2", "--label=a=@"],
     ];
     let run = async |args: &[String], var: Option<(&str, &str)>| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_torngat"));
-        cmd.args(args)
-            .current_dir(e.dir.path())
-            .env("TORNGAT_API", &api)
-            .env("TORNGAT_KEY_FILE", "key")
-            .env("TORNGAT_CA_FILE", e.dir.path().join(CA))
-            .env("TORNGAT_PROJECT", "o/p")
-            .env("HOME", e.dir.path().join("home"));
-        if let Some((name, value)) = var {
-            cmd.env(name, value);
-        }
-        let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
-            .await
-            .unwrap();
-        Out {
-            code: o.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-        }
+        exec_with(&e, &api, args, var, b"").await
     };
     let refused = |o: &Out, at: &str| {
         assert_eq!(o.code, 2, "{at}: {}", o.stderr);
@@ -2828,6 +2810,126 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         refused(&o, name);
     }
     assert_eq!(count(&got), 0, "sent to the API");
+    e.store.shutdown().await.unwrap();
+}
+
+/// Runs the binary in `e`'s directory against `api`, with every `TORNGAT_*` variable set (`var`
+/// replacing one) and `stdin` on its standard input.
+async fn exec_with(
+    e: &Env,
+    api: &str,
+    args: &[String],
+    var: Option<(&str, &str)>,
+    stdin: &[u8],
+) -> Out {
+    use std::io::Write;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_torngat"));
+    cmd.args(args)
+        .current_dir(e.dir.path())
+        .env("TORNGAT_API", api)
+        .env("TORNGAT_KEY_FILE", "key")
+        .env("TORNGAT_CA_FILE", e.dir.path().join(CA))
+        .env("TORNGAT_PROJECT", "o/p")
+        .env("HOME", e.dir.path().join("home"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some((name, value)) = var {
+        cmd.env(name, value);
+    }
+    let stdin = stdin.to_vec();
+    let o = tokio::task::spawn_blocking(move || {
+        let mut child = cmd.spawn().unwrap();
+        // The CLI may exit before it reads its input: a closed pipe is not a failure here.
+        let _ = child.stdin.take().unwrap().write_all(&stdin);
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    }
+}
+
+/// Q386 a (#257): `torngat api --data` refuses a body, from a file or from standard input, that
+/// holds a private key's PEM armour (PKCS#8, RSA, EC, OpenSSH, encrypted), raw or inside JSON:
+/// exit 2, a fixed message that shows none of it, nothing sent. A certificate still goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_with_a_private_key_is_never_sent() {
+    let e = Env::new().await;
+    let got = counter();
+    let api = counting(e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes(), got.clone()).await;
+    let (file, _) = torngat_pki::admin::new_admin_key("pasted").unwrap();
+    let block = |label: &str| {
+        format!(
+            "-----BEGIN {label}-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7\n-----END {label}-----\n"
+        )
+    };
+    let labels = [
+        "PRIVATE KEY",
+        "RSA PRIVATE KEY",
+        "EC PRIVATE KEY",
+        "OPENSSH PRIVATE KEY",
+        "ENCRYPTED PRIVATE KEY",
+    ];
+    let bodies: Vec<String> = [file.to_string()]
+        .into_iter()
+        .chain(labels.iter().map(|l| block(l)))
+        .flat_map(|raw| {
+            let in_json = json!({"spec": {"user_data": raw}}).to_string();
+            [raw, in_json]
+        })
+        .collect();
+    let path = e.dir.path().join("body");
+    let data = |from: &str| -> Vec<String> {
+        ["api", "POST", "/v1/platform/joinTokens", "--data", from]
+            .map(str::to_owned)
+            .to_vec()
+    };
+    for body in &bodies {
+        std::fs::write(&path, body).unwrap();
+        for (args, stdin) in [
+            (data(path.to_str().unwrap()), &b""[..]),
+            (data("-"), body.as_bytes()),
+        ] {
+            let o = exec_with(&e, &api, &args, None, stdin).await;
+            let at = format!("--data {}, body {}", &args[4], &body[..20]);
+            assert_eq!(o.code, 2, "{at}: {}", o.stderr);
+            assert!(o.stdout.is_empty(), "{at}: {}", o.stdout);
+            assert!(
+                o.stderr.contains("holds a private key"),
+                "{at}: {}",
+                o.stderr
+            );
+            let parts = body
+                .split(['\n', '"'])
+                .flat_map(|l| l.split("\\n"))
+                .map(str::trim)
+                .filter(|l| l.len() >= 8)
+                .chain(["BEGIN", "-----", "MIIB"]);
+            for part in parts {
+                assert!(
+                    !o.stderr.contains(part),
+                    "{at} printed {part:?}: {}",
+                    o.stderr
+                );
+            }
+        }
+    }
+    assert_eq!(count(&got), 0, "sent to the API");
+    // A certificate is no private key: sent, from a file and from standard input.
+    let cert = json!({"cert": e.ca.cert_pem()}).to_string();
+    std::fs::write(&path, &cert).unwrap();
+    for (args, stdin) in [
+        (data(path.to_str().unwrap()), &b""[..]),
+        (data("-"), cert.as_bytes()),
+    ] {
+        let o = exec_with(&e, &api, &args, None, stdin).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+    }
+    assert_eq!(count(&got), 2);
     e.store.shutdown().await.unwrap();
 }
 

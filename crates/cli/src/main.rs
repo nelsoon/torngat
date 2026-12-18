@@ -1749,7 +1749,46 @@ async fn replace_admin_key(cli: &Cli, new_key_file: &FileArg, name: &Name) -> Re
     Ok(())
 }
 
-async fn run(cli: &Cli) -> Result<(), String> {
+/// `torngat api`'s body, from the file given to `--data` or from standard input (`-`): held in
+/// memory erased when dropped, since it is refused when it holds a private key.
+fn api_body(data: Option<&std::path::Path>) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
+    let Some(f) = data else {
+        return Ok(None);
+    };
+    let mut b = zeroize::Zeroizing::new(Vec::new());
+    if f.as_os_str() == "-" {
+        std::io::stdin()
+            .read_to_end(&mut b)
+            .map_err(|e| format!("cannot read standard input: {e}"))?;
+    } else {
+        std::fs::File::open(f)
+            .and_then(|mut file| file.read_to_end(&mut b))
+            .map_err(|e| format!("cannot read the file given to --data: {e}"))?;
+    }
+    Ok(Some(b))
+}
+
+/// Whether `body` holds a private key's PEM armour anywhere, on a line of its own or inside a
+/// JSON string: `-----BEGIN `, a label that ends in `PRIVATE KEY` (PKCS#8, RSA, EC, OPENSSH,
+/// ENCRYPTED, ...), then `-----` (Q386 a, #257). A certificate's armour is not one.
+fn holds_private_key(body: &[u8]) -> bool {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    (0..body.len())
+        .filter(|&i| body[i..].starts_with(BEGIN))
+        .any(|i| {
+            let label = &body[i + BEGIN.len()..];
+            label
+                .windows(5)
+                .position(|w| w == b"-----")
+                .is_some_and(|end| label[..end].ends_with(b"PRIVATE KEY"))
+        })
+}
+
+/// Said when the body given to `torngat api --data` holds a private key; it shows none of it.
+const PRIVATE_KEY_REFUSED: &str = "the body given to --data holds a private key (PEM armour): it \
+     is not shown, and nothing was sent. A request never carries a private key";
+
+async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(), String> {
     match &cli.command {
         // Works without a key or a reachable server: the client's version is always known.
         Command::Version => {
@@ -2045,24 +2084,11 @@ async fn run(cli: &Cli) -> Result<(), String> {
         | Command::AdminKey(
             AdminKeyCmd::New { .. } | AdminKeyCmd::Fingerprint | AdminKeyCmd::Replace { .. },
         ) => Ok(()),
-        Command::Api { method, path, data } => {
+        Command::Api { method, path, .. } => {
             if !path.starts_with('/') {
                 return Err("the path must start with /".into());
             }
-            let body = match data.as_deref() {
-                None => None,
-                Some(f) if f.as_os_str() == "-" => {
-                    let mut b = Vec::new();
-                    std::io::stdin()
-                        .read_to_end(&mut b)
-                        .map_err(|e| format!("cannot read standard input: {e}"))?;
-                    Some(b)
-                }
-                Some(f) => Some(
-                    std::fs::read(f)
-                        .map_err(|e| format!("cannot read the file given to --data: {e}"))?,
-                ),
-            };
+            let body = body.map(|mut b| std::mem::take(&mut *b));
             let out = c.request(method, path, body).await?;
             // JSON stays JSON (hidden characters escaped); anything else is shown safely.
             match serde_json::from_slice::<Value>(&out) {
@@ -2735,7 +2761,21 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let cli = Cli::try_parse().unwrap_or_else(|e| without_input(e).exit());
-    match run(&cli).await {
+    // `torngat api`'s body is read first: one that holds a private key is refused before
+    // anything else, as a usage error.
+    let data = match &cli.command {
+        Command::Api { data, .. } => data.as_deref(),
+        _ => None,
+    };
+    let result = match api_body(data) {
+        Ok(Some(b)) if holds_private_key(&b) => {
+            eprintln!("error: {PRIVATE_KEY_REFUSED}");
+            return ExitCode::from(2);
+        }
+        Ok(body) => run(&cli, body).await,
+        Err(e) => Err(e),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // Error text may echo what a tenant wrote.
@@ -3274,6 +3314,46 @@ mod tests {
         assert!(!armoured(&[], |_: &OsStr| Some(OsString::from("----"))));
         for part in ["BEGIN", "PRIVATE", "-----"] {
             assert!(!ARMOUR_REFUSED.contains(part), "{part}");
+        }
+    }
+
+    /// Q386 a: a body holds a private key when it has a private key's armour, raw or in a JSON
+    /// string; a certificate, the words alone or an armour that is not closed are not one.
+    #[test]
+    fn a_private_key_is_found_in_a_body() {
+        let (file, _) = torngat_pki::admin::new_admin_key("t").unwrap();
+        let block = |l: &str| format!("-----BEGIN {l}-----\nMIIB\n-----END {l}-----\n");
+        for label in [
+            "PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "DSA PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+        ] {
+            for body in [
+                block(label),
+                json!({"spec": {"user_data": block(label)}}).to_string(),
+                format!("x{}", block(label).replace('\n', "\r\n")),
+            ] {
+                assert!(holds_private_key(body.as_bytes()), "{body:?}");
+            }
+        }
+        assert!(holds_private_key(file.as_bytes()));
+        let cert_only = &file[..file.find("-----BEGIN PRIVATE KEY").unwrap()];
+        for body in [
+            cert_only.to_owned(),
+            json!({"cert": cert_only}).to_string(),
+            block("PUBLIC KEY"),
+            "a PRIVATE KEY, said in words".to_owned(),
+            "-----BEGIN PRIVATE KEY".to_owned(),
+            "-----BEGIN ".to_owned(),
+            String::new(),
+        ] {
+            assert!(!holds_private_key(body.as_bytes()), "{body:?}");
+        }
+        for part in ["BEGIN", "-----", "PRIVATE KEY-"] {
+            assert!(!PRIVATE_KEY_REFUSED.contains(part), "{part}");
         }
     }
 
