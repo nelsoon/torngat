@@ -101,6 +101,7 @@ thread_local! {
 pub struct EkReadFails(bool);
 
 impl EkReadFails {
+    #[must_use]
     pub fn new() -> Self {
         Self(EK_READ_FAILS.replace(true))
     }
