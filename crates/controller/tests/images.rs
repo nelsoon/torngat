@@ -784,7 +784,12 @@ async fn upload_image(e: &Env, name: &str) -> Image {
         json!({"source": {"checksum": {"sha256": "0".repeat(64)}}, "volume_type": "fast"}),
         json!({}),
     );
-    put(&e.store, keys::image(&Scope::Platform, &n(name)).unwrap(), &o).await;
+    put(
+        &e.store,
+        keys::image(&Scope::Platform, &n(name)).unwrap(),
+        &o,
+    )
+    .await;
     serde_json::from_value(o).unwrap()
 }
 

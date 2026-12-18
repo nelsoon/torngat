@@ -69,15 +69,10 @@ struct Images {
     blind: usize,
 }
 
-/// Only the uid of a record that does not decode as a whole.
-#[derive(serde::Deserialize)]
-struct UidOnly {
-    metadata: UidMeta,
-}
-
-#[derive(serde::Deserialize)]
-struct UidMeta {
-    uid: Uuid,
+/// The uid of a record that does not decode as an image, if it can be read alone.
+fn uid_of(value: &[u8]) -> Option<Uuid> {
+    let v: serde_json::Value = serde_json::from_slice(value).ok()?;
+    v.pointer("/metadata/uid")?.as_str()?.parse().ok()
 }
 
 impl Images {
@@ -92,9 +87,9 @@ impl Images {
                 Ok(i) => (i.metadata.uid, verdict(Some(&i))),
                 Err(_) => {
                     images.undecoded += 1;
-                    match serde_json::from_slice::<UidOnly>(&v.value) {
-                        Ok(u) => (u.metadata.uid, Verdict::Unknown),
-                        Err(_) => {
+                    match uid_of(&v.value) {
+                        Some(uid) => (uid, Verdict::Unknown),
+                        None => {
                             images.blind += 1;
                             continue;
                         }
@@ -202,7 +197,6 @@ pub async fn run(ctl: Controller, uploads: Uploads, every: Duration) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
     use serde_json::json;
@@ -226,7 +220,11 @@ mod tests {
     }
 
     fn row(n: u64, value: Vec<u8>) -> (Key, Versioned) {
-        let key = keys::image(&Scope::Platform, &torngat_api::Name::new(format!("i{n}")).unwrap()).unwrap();
+        let key = keys::image(
+            &Scope::Platform,
+            &torngat_api::Name::new(format!("i{n}")).unwrap(),
+        )
+        .unwrap();
         (key, Versioned { revision: n, value })
     }
 
@@ -311,7 +309,7 @@ mod tests {
     async fn the_read_comes_after_the_listing() {
         let (gone, later) = (Uuid::now_v7(), Uuid::now_v7());
         let (_dir, uploads) = with_parts(&[gone]).await;
-        let u = Arc::new(uploads.clone());
+        let u = uploads.clone();
         let r = sweep_once(&uploads, || async move {
             u.put_part(later, 1, &b"b"[..]).await.unwrap();
             Ok(Rows::new())
