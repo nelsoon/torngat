@@ -172,4 +172,26 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(PlatformKey::load(&path).is_err());
     }
+
+    /// `load_read_only` reads the same key as `load` and leaves a second copy that a crash left,
+    /// which `load` removes; a file others can read is refused by both.
+    #[test]
+    fn a_read_only_load_leaves_the_second_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("platform.key");
+        let tmp = path.with_extension("tmp");
+        assert!(PlatformKey::load_read_only(&path).unwrap().is_none());
+        let k = PlatformKey::generate().unwrap();
+        k.save(&path).unwrap();
+        std::fs::write(&tmp, "half").unwrap();
+        let l = PlatformKey::load_read_only(&path).unwrap().unwrap();
+        assert_eq!(l.id(), k.id());
+        assert_eq!(l.key().expose(), k.key().expose());
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"half", "left as it was");
+        assert_eq!(PlatformKey::load(&path).unwrap().unwrap().id(), k.id());
+        assert!(!tmp.exists(), "load removes it");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(PlatformKey::load_read_only(&path).is_err());
+    }
 }
