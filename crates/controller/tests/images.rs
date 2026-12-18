@@ -793,6 +793,21 @@ async fn upload_image(e: &Env, name: &str) -> Image {
     serde_json::from_value(o).unwrap()
 }
 
+/// Whether `uid`'s upload holds no parts any more, for a wait on the clean-up. The clean-up removes
+/// the upload's directory while `parts` may be listing it: a part listed then gone before it is
+/// looked at is `NotFound`, and is removed as well. Any other error fails the test.
+async fn no_parts_left(e: &Env, uid: uuid::Uuid) -> bool {
+    match e.uploads.parts(uid).await {
+        Ok(parts) => parts.is_empty(),
+        Err(torngat_uploads::UploadError::Io(err))
+            if err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            true
+        }
+        Err(err) => panic!("the parts cannot be listed: {err}"),
+    }
+}
+
 /// #443 (I1): the parts of a pending image that is deleted (gone from the store at once: it has
 /// no node) go at the next clean-up, not an hour later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -812,10 +827,7 @@ async fn a_deleted_pending_image_s_parts_go_without_the_hour() {
         )
         .await
         .unwrap();
-    until("its parts removed", || async {
-        e.uploads.parts(uid).await.unwrap().is_empty()
-    })
-    .await;
+    until("its parts removed", || no_parts_left(&e, uid)).await;
 }
 
 /// #443 (I3), edge case 3: a part that lands after its image was deleted (a request in flight)
@@ -833,18 +845,5 @@ async fn a_part_that_lands_after_the_delete_leaves_nothing() {
         .await
         .unwrap();
     e.uploads.put_part(uid, 1, &b"late"[..]).await.unwrap();
-    // The clean-up removes the upload's directory while `parts` may be listing it: a part listed
-    // then gone before it is looked at is `NotFound`, and is removed as well.
-    until("the late part removed", || async {
-        match e.uploads.parts(uid).await {
-            Ok(parts) => parts.is_empty(),
-            Err(torngat_uploads::UploadError::Io(err))
-                if err.kind() == std::io::ErrorKind::NotFound =>
-            {
-                true
-            }
-            Err(err) => panic!("the parts cannot be listed: {err}"),
-        }
-    })
-    .await;
+    until("the late part removed", || no_parts_left(&e, uid)).await;
 }
