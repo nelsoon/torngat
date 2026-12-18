@@ -126,7 +126,8 @@ impl Window {
 
 /// A request's place in its source's count, taken before its credentials are looked at: one
 /// check-and-count under the lock, so that parallel requests cannot pass the limit together.
-/// Given back if the request is authenticated ([`RefusalLimit::release`]); kept if it is refused.
+/// Given back if the request is authenticated, or its key cannot be checked now
+/// ([`RefusalLimit::release`]); kept if it is refused.
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Reservation {
@@ -301,8 +302,10 @@ pub async fn require_admin(
     let place_held = Held { limited, reserved };
     // A key not in the list read at most a second ago is refused from it; one in it is confirmed
     // by a read now (of the store, or of this replica's copy). A key that cannot be checked now
-    // (the store does not answer) keeps its place in the caller's count, as a refusal does: a
-    // store outage gives no free tries.
+    // (the store, or the copy, does not answer; or the copy holds no keys yet) is no failed
+    // authentication (#442, Q370 a, Q380 b): its place is given back, so an administrator
+    // retrying against a controller that cannot read is not held back. Any other failure keeps
+    // its place, as a refusal does.
     let checked = match presented {
         None => Ok(false),
         Some(fp) => match check {
@@ -313,6 +316,10 @@ pub async fn require_admin(
     };
     match checked {
         Ok(true) => drop(place_held),
+        Err(e @ (ApiError::KeyUnchecked | ApiError::NotCaughtUp)) => {
+            drop(place_held);
+            return Err(e);
+        }
         Ok(false) => {
             place_held.count();
             return Err(ApiError::Unauthenticated);
@@ -341,9 +348,9 @@ pub async fn require_admin(
 }
 
 /// A caller's place in its refusal count, taken before its key is looked at (after its copy
-/// caught up): given back when dropped (its key matched, or the request was cancelled while its
-/// key was checked: it had no answer, so learned nothing), unless the refusal is counted
-/// ([`Held::count`]).
+/// caught up): given back when dropped (its key matched; its key could not be checked now, #442;
+/// or the request was cancelled while its key was checked: it had no answer, so learned nothing),
+/// unless the refusal is counted ([`Held::count`]).
 struct Held<'a> {
     limited: Option<&'a Limited>,
     reserved: Option<Reservation>,
@@ -806,6 +813,166 @@ mod tests {
             .unwrap_or_else(|_| unreachable!("a full count waited in a catch-up"))
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(r.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        store.shutdown().await.unwrap_or_else(|_| unreachable!());
+    }
+
+    /// The status of `GET /v1/version` sent to `app` with `key`, from `source` counted in `limit`.
+    #[cfg(feature = "test-util")]
+    async fn send_version(
+        app: &axum::Router,
+        limit: &RefusalLimit,
+        source: Source,
+        key: ClientKey,
+    ) -> StatusCode {
+        use tower::ServiceExt as _;
+        let mut r = Request::builder()
+            .uri("/v1/version")
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| unreachable!());
+        r.extensions_mut().insert(key);
+        r.extensions_mut().insert(Limited {
+            limit: limit.clone(),
+            source,
+        });
+        app.clone()
+            .oneshot(r)
+            .await
+            .unwrap_or_else(|_| unreachable!())
+            .status()
+    }
+
+    /// #442 (Q370 a): a key that cannot be checked now because this controller cannot read (the
+    /// store, or this replica's copy, does not answer) is no failed authentication: answered `503`
+    /// (`KeyUnchecked`) any number of times, the administrator's key or another, it takes nothing
+    /// from the caller's count, on a member that `runs`: with the services and leading, the gate
+    /// checks the key against the store now; without them, against this replica's copy (fresh
+    /// here). With `no_keys_yet` (Q380 b), the store answers but this replica's copy holds no keys
+    /// yet (`NotCaughtUp`, `503`): the same. A real refusal still counts as before, meanwhile: a
+    /// caller without a certificate is refused `401` [`MAX_REFUSALS`] times, then the source gets
+    /// `429`, the administrator included.
+    #[cfg(feature = "test-util")]
+    async fn a_key_that_cannot_be_checked_now_counts_no_refusal(
+        runs: crate::Runs,
+        no_keys_yet: bool,
+    ) {
+        /// A leader that answers every read index at once.
+        struct Answers;
+        impl torngat_members::leader::ReadIndexed for Answers {
+            fn apply_read_index(
+                &self,
+                _deadline: tokio::time::Instant,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<u64, torngat_members::leader::ReadIndexError>,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Ok(1) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_admin_key(&store).await;
+        let mut state = crate::testing::state(&store, dir.path());
+        state.runs = runs;
+        assert!(state.current.read_from(Arc::new(Answers)));
+        let app = crate::router(state);
+        let limit = RefusalLimit::default();
+        let source = ip("192.0.2.1");
+        let status = |key| send_version(&app, &limit, source, key);
+        if no_keys_yet {
+            let key = crate::admin_keys::admin_keys_key().unwrap_or_else(|_| unreachable!());
+            store
+                .delete(key, torngat_store::Precondition::None)
+                .await
+                .unwrap_or_else(|_| unreachable!());
+        } else {
+            store.shutdown().await.unwrap_or_else(|_| unreachable!());
+        }
+        let stranger = ClientKey(Some(AdminFingerprint([9; 32])));
+        for i in 0..3 * MAX_REFUSALS {
+            let key = if i % 2 == 0 {
+                crate::testing::admin()
+            } else {
+                stranger
+            };
+            assert_eq!(
+                status(key).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{runs:?} request {i}"
+            );
+        }
+        assert!(!limit.full(source, Instant::now()), "{runs:?}");
+        assert_eq!(len(&limit), 0, "{runs:?}: nothing counted");
+        for i in 0..MAX_REFUSALS {
+            assert_eq!(
+                status(ClientKey(None)).await,
+                StatusCode::UNAUTHORIZED,
+                "{runs:?} refusal {i}"
+            );
+        }
+        assert_eq!(
+            status(crate::testing::admin()).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{runs:?}"
+        );
+        if no_keys_yet {
+            store.shutdown().await.unwrap_or_else(|_| unreachable!());
+        }
+    }
+
+    /// [`a_key_that_cannot_be_checked_now_counts_no_refusal`], checked against the store now.
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_the_store_cannot_check_now_counts_no_refusal() {
+        a_key_that_cannot_be_checked_now_counts_no_refusal(crate::Runs::Services, false).await;
+    }
+
+    /// [`a_key_that_cannot_be_checked_now_counts_no_refusal`], checked against this replica's
+    /// copy.
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_this_copy_cannot_check_now_counts_no_refusal() {
+        a_key_that_cannot_be_checked_now_counts_no_refusal(crate::Runs::NoServices, false).await;
+    }
+
+    /// Q380 b: [`a_key_that_cannot_be_checked_now_counts_no_refusal`] on a copy that holds no
+    /// keys yet (`NotCaughtUp`).
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_without_keys_yet_counts_no_refusal() {
+        a_key_that_cannot_be_checked_now_counts_no_refusal(crate::Runs::NoServices, true).await;
+    }
+
+    /// #442: only a key that cannot be checked now is given back. Stored keys that cannot be read
+    /// as keys (here, none at all) are `500`, and that still counts: past [`MAX_REFUSALS`] of them
+    /// the source gets `429`.
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unreadable_stored_keys_still_count() {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+        let store = crate::testing::open_store(dir.path()).await;
+        let key = crate::admin_keys::admin_keys_key().unwrap_or_else(|_| unreachable!());
+        store
+            .delete(key, torngat_store::Precondition::None)
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        let app = crate::router(crate::testing::state(&store, dir.path()));
+        let limit = RefusalLimit::default();
+        let source = ip("192.0.2.1");
+        for i in 0..MAX_REFUSALS {
+            assert_eq!(
+                send_version(&app, &limit, source, crate::testing::admin()).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request {i}"
+            );
+        }
+        assert_eq!(
+            send_version(&app, &limit, source, crate::testing::admin()).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
         store.shutdown().await.unwrap_or_else(|_| unreachable!());
     }
 
