@@ -238,8 +238,8 @@ enum NewNodesCmd {
 enum NodeWritesCmd {
     /// Show the node write budget: writes a second, burst and mode
     Show,
-    /// Change the node write budget; what is not given is kept. Refused if someone else changed
-    /// it meanwhile: run it again
+    /// Change the node write budget: only what is given is stored, the rest is kept as it was
+    /// (stored, or the default). Refused if someone else changed it meanwhile: run it again
     Set(NodeWritesSet),
 }
 
@@ -256,6 +256,15 @@ struct NodeWritesSet {
     /// when to come back
     #[arg(long, value_parser = ["count", "enforce"])]
     mode: Option<String>,
+    /// Writes a second back to the release's default
+    #[arg(long, conflicts_with = "writes_per_second")]
+    default_writes_per_second: bool,
+    /// The burst back to the release's default
+    #[arg(long, conflicts_with = "burst")]
+    default_burst: bool,
+    /// The mode back to the release's default
+    #[arg(long, conflicts_with = "mode")]
+    default_mode: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1574,22 +1583,43 @@ async fn node_writes(c: &Client, cmd: &NodeWritesCmd) -> Result<(), String> {
     let out = match cmd {
         NodeWritesCmd::Show => parse(&c.request("GET", PATH, None).await?)?,
         NodeWritesCmd::Set(set) => {
-            change_setting(c, PATH, |setting| {
-                if let Some(n) = set.writes_per_second {
-                    setting["writes_per_second"] = json!(n);
-                }
-                if let Some(n) = set.burst {
-                    setting["burst"] = json!(n);
-                }
-                if let Some(m) = &set.mode {
-                    setting["mode"] = json!(m);
-                }
-                Ok(())
-            })
-            .await?
+            change_setting(c, PATH, |setting| node_writes_change(setting, set)).await?
         }
     };
     print_json(&out);
+    Ok(())
+}
+
+/// The `PUT` body of `node-writes set` from the answer of `GET`: the fields the setting stores
+/// (those `defaults` does not name), the etag, then `set` applied. A field left out of the body is
+/// the default (#158), so a field the answer names a default stays one unless `set` gives it.
+fn node_writes_change(setting: &mut Value, set: &NodeWritesSet) -> Result<(), String> {
+    let o = setting
+        .as_object_mut()
+        .ok_or("the node write budget setting is not a JSON object")?;
+    let defaults = o.remove("defaults").unwrap_or(Value::Null);
+    for name in defaults.as_array().into_iter().flatten() {
+        o.remove(name.as_str().ok_or("a default is not named by a string")?);
+    }
+    for (given, name, to_default) in [
+        (
+            set.writes_per_second.map(|n| json!(n)),
+            "writes_per_second",
+            set.default_writes_per_second,
+        ),
+        (set.burst.map(|n| json!(n)), "burst", set.default_burst),
+        (
+            set.mode.as_ref().map(|m| json!(m)),
+            "mode",
+            set.default_mode,
+        ),
+    ] {
+        if let Some(v) = given {
+            o.insert(name.into(), v);
+        } else if to_default {
+            o.remove(name);
+        }
+    }
     Ok(())
 }
 
@@ -3908,15 +3938,17 @@ mod tests {
     }
 
     /// #158: `node-writes show` and `node-writes set` with at least one of `--writes-per-second`,
-    /// `--burst` and `--mode count|enforce`; the bounds are the API's.
+    /// `--burst`, `--mode count|enforce` and the `--default-...` flags that return a field to the
+    /// release's default; a value and its `--default-...` together are refused. The bounds are
+    /// the API's.
     #[test]
     fn node_writes_commands() {
         assert!(matches!(
             parsed(&["node-writes", "show"]),
             Command::NodeWrites(NodeWritesCmd::Show)
         ));
-        for (args, want) in [
-            (&["--burst", "400"][..], (None, Some(400), None)),
+        for (args, want, defaults) in [
+            (&["--burst", "400"][..], (None, Some(400), None), [false; 3]),
             (
                 &[
                     "--writes-per-second",
@@ -3927,15 +3959,43 @@ mod tests {
                     "enforce",
                 ],
                 (Some(10), Some(400), Some("enforce")),
+                [false; 3],
             ),
-            (&["--mode", "count"], (None, None, Some("count"))),
+            (
+                &["--mode", "count"],
+                (None, None, Some("count")),
+                [false; 3],
+            ),
+            (
+                &["--default-burst"],
+                (None, None, None),
+                [false, true, false],
+            ),
+            (
+                &[
+                    "--mode",
+                    "count",
+                    "--default-writes-per-second",
+                    "--default-burst",
+                ],
+                (None, None, Some("count")),
+                [true, true, false],
+            ),
+            (
+                &["--default-mode"],
+                (None, None, None),
+                [false, false, true],
+            ),
         ] {
             let mut v = vec!["node-writes", "set"];
             v.extend_from_slice(args);
             match parsed(&v) {
                 Command::NodeWrites(NodeWritesCmd::Set(s)) => assert_eq!(
-                    (s.writes_per_second, s.burst, s.mode.as_deref()),
-                    want,
+                    (
+                        (s.writes_per_second, s.burst, s.mode.as_deref()),
+                        [s.default_writes_per_second, s.default_burst, s.default_mode]
+                    ),
+                    (want, defaults),
                     "{args:?}"
                 ),
                 c => panic!("{args:?}: {c:?}"),
@@ -3948,10 +4008,74 @@ mod tests {
             &["node-writes", "set", "--burst", "-1"],
             &["node-writes", "set", "--burst", "many"],
             &["node-writes", "show", "now"],
+            &["node-writes", "set", "--burst", "400", "--default-burst"],
+            &["node-writes", "set", "--mode", "count", "--default-mode"],
+            &[
+                "node-writes",
+                "set",
+                "--writes-per-second",
+                "5",
+                "--default-writes-per-second",
+            ],
+            &["node-writes", "set", "--default-burst", "400"],
         ] {
             let mut v = vec!["torngat"];
             v.extend_from_slice(bad);
             assert!(Cli::try_parse_from(v).is_err(), "{bad:?}");
+        }
+    }
+
+    /// #158: `node-writes set` sends back only the fields the setting stores (those the answer
+    /// does not name in `defaults`) and the etag, with what was given applied: `--mode count` on a
+    /// cluster that never set anything stores the mode alone, a field stored stays stored, and a
+    /// `--default-...` flag leaves its field out.
+    #[test]
+    fn node_writes_set_sends_only_what_is_stored() {
+        let set = |args: &[&str]| {
+            let mut v = vec!["node-writes", "set"];
+            v.extend_from_slice(args);
+            match parsed(&v) {
+                Command::NodeWrites(NodeWritesCmd::Set(s)) => s,
+                c => panic!("{args:?}: {c:?}"),
+            }
+        };
+        let fresh = json!({"writes_per_second": 5, "burst": 200, "mode": "enforce",
+            "defaults": ["writes_per_second", "burst", "mode"], "etag": "\"0\""});
+        let burst_set = json!({"writes_per_second": 5, "burst": 400, "mode": "count",
+            "defaults": ["writes_per_second"], "etag": "\"9\""});
+        for (answer, args, body) in [
+            (
+                &fresh,
+                &["--mode", "count"][..],
+                json!({"mode": "count", "etag": "\"0\""}),
+            ),
+            (&fresh, &["--default-burst"], json!({"etag": "\"0\""})),
+            (
+                &burst_set,
+                &["--writes-per-second", "10"],
+                json!({"writes_per_second": 10, "burst": 400, "mode": "count", "etag": "\"9\""}),
+            ),
+            (
+                &burst_set,
+                &["--default-burst", "--mode", "enforce"],
+                json!({"mode": "enforce", "etag": "\"9\""}),
+            ),
+            (
+                &burst_set,
+                &["--default-writes-per-second"],
+                json!({"burst": 400, "mode": "count", "etag": "\"9\""}),
+            ),
+        ] {
+            let mut v = answer.clone();
+            assert_eq!(node_writes_change(&mut v, &set(args)), Ok(()), "{args:?}");
+            assert_eq!(v, body, "{args:?}");
+        }
+        for bad in [json!([1]), json!({"defaults": [1], "mode": "count"})] {
+            let mut v = bad.clone();
+            assert!(
+                node_writes_change(&mut v, &set(&["--burst", "400"])).is_err(),
+                "{bad}"
+            );
         }
     }
 

@@ -6,7 +6,8 @@ use axum::extract::rejection::JsonRejection;
 use torngat_api::Etag;
 use torngat_api::settings::{
     BootSettings, ImageSettings, LevelHold, LevelSettings, NewNodes, NewNodesSettings, NodeStreams,
-    NodeStreamsSettings, NodeWrites, NodeWritesSettings, StreamsFrom, TpmSettings,
+    NodeStreamsSettings, NodeWrites, NodeWritesChange, NodeWritesSettings, StreamsFrom,
+    TpmSettings,
 };
 use torngat_members::level::{self, LevelError, Stored};
 use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_KEY, TpmPolicy};
@@ -277,18 +278,8 @@ fn node_writes_key() -> Result<Key, ApiError> {
     Key::new("platform", ["settings", "nodewrites"]).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-fn node_writes_answer(w: NodeWrites, etag: Etag) -> Json<NodeWritesSettings> {
-    Json(NodeWritesSettings {
-        writes_per_second: w.writes_per_second(),
-        burst: w.burst(),
-        mode: w.mode(),
-        etag: Some(etag),
-    })
-}
-
-/// The setting and the etag of its record (that of revision 0: no record yet, which reads
-/// [`NodeWrites::default`]). A stored value that does not decode is an error, never read as a
-/// value.
+/// The setting and the etag of its record (that of revision 0: no record yet, which is every
+/// default). A stored value that does not decode is an error, never read as a value.
 pub async fn get_node_writes(
     State(st): State<AppState>,
 ) -> Result<Json<NodeWritesSettings>, ApiError> {
@@ -303,16 +294,16 @@ pub async fn get_node_writes(
         ),
         None => (NodeWrites::default(), etag(st.cluster, 0)),
     };
-    Ok(node_writes_answer(setting, etag))
+    Ok(Json(NodeWritesSettings::new(setting, etag)))
 }
 
-/// Replaces the setting, stored as the versioned record [`NodeWrites`]: both numbers in their
-/// bounds, or `400`. With an `etag` (as `GET` gives it), only if the setting has not changed
-/// since, otherwise `409`; without one, unconditionally (it also replaces a stored value that does
-/// not decode).
+/// Replaces the setting, stored as the versioned record [`NodeWrites`] with only the fields given
+/// (one left out is the default, and follows the release's); each number given in its bounds, or
+/// `400`. With an `etag` (as `GET` gives it), only if the setting has not changed since, otherwise
+/// `409`; without one, unconditionally (it also replaces a stored value that does not decode).
 pub async fn put_node_writes(
     State(st): State<AppState>,
-    b: Result<Json<NodeWritesSettings>, JsonRejection>,
+    b: Result<Json<NodeWritesChange>, JsonRejection>,
 ) -> Result<Json<NodeWritesSettings>, ApiError> {
     let req = body(b)?;
     let setting = NodeWrites::new(req.writes_per_second, req.burst, req.mode)
@@ -332,13 +323,15 @@ pub async fn put_node_writes(
             ),
             e => e.into(),
         })?;
+    let answer = NodeWritesSettings::new(setting, etag(st.cluster, rev));
     tracing::info!(
-        writes_per_second = setting.writes_per_second(),
-        burst = setting.burst(),
-        mode = ?setting.mode(),
+        writes_per_second = answer.writes_per_second,
+        burst = answer.burst,
+        mode = ?answer.mode,
+        defaults = ?answer.defaults,
         "the node write budget setting changed"
     );
-    Ok(node_writes_answer(setting, etag(st.cluster, rev)))
+    Ok(Json(answer))
 }
 
 fn images_key() -> Result<Key, ApiError> {
