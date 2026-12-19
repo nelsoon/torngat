@@ -461,6 +461,16 @@ mod tests {
         assert_eq!(MAX_NODES, 65_536);
     }
 
+    /// #158: the numbers the budget runs on until it reads its setting are the setting's
+    /// defaults, so that the two cannot drift apart. The mode is not compared: the product counts
+    /// only until it reads the setting, whose default is `enforce`.
+    #[test]
+    fn the_constants_are_the_settings_defaults() {
+        let d = torngat_api::settings::NodeWrites::default();
+        assert_eq!(BURST, d.burst());
+        assert_eq!(EVERY * d.writes_per_second(), Duration::from_secs(1));
+    }
+
     #[test]
     fn a_bucket_serves_its_burst_then_one_write_per_200_ms() {
         let b = budget(Mode::Enforce, 3, 10);

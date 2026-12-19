@@ -141,7 +141,15 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   bucket of 200, refilled at 5 a second (#158): today it only counts and logs, once a minute when
   anything moved; nothing is refused. A key request's writes (`GetVolumeKey`: its project's key
   record and its volume's, each made once) are charged after the call, as many as `Volume.Key`
-  says it proposed, and are never refused (#144 S2-3b, owner's decision Q367 a).
+  says it proposed, and are never refused (#144 S2-3b, owner's decision Q367 a). The setting that
+  will tune it (`platform/settings/nodewrites`, `torngat_api::settings::NodeWrites`, versioned,
+  strict reader: writes a second 1 to 50, burst 50 to 5,000, mode `count` or `enforce`, each field
+  optional; a field absent, or no record, is the release's default, 5, 200 and `enforce`, and is
+  named in the answer's `defaults`; a value that does not decode is a `500` from the API, and will
+  be the defaults for the controllers (#158, the enforcing change); `GET`/`PUT
+  /v1/platform/settings/nodewrites`, `torngat node-writes`) is read by nothing but the API yet:
+  the budget runs on its constants, counting only, until the enforcing change of #158
+  (`the_constants_are_the_settings_defaults` keeps the numbers equal).
 - A node is its name and its unique id (#181): its join makes one id and writes it into the node's identity
   (`NodeIdentity.node_uid`) and its record (`metadata.uid`) in the same write; `torngatd init`, for the first node,
   writes one id into both in two writes (an offline command).
@@ -1161,16 +1169,16 @@ index and the leader's passes. Since S2-2 the serving code (the API, the control
 node index and its `Sync` streams, and since S2-3a-2 the join endpoint) reaches the store only
 through the serving program's handle, `torngat_seam::Seam` (`crates/seam`), which checks every
 call against the serving program's lists below, and does the three operations of S2-2, the two
-of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c) and
-`Volume.Key` (S2-3b) through it; `Members.*`,
-`AdminKeys.Replace` and `Level.Hold` still take the store, through the handle's one accessor for
-them (`Seam::unbuilt_operation`, each use listed with the pull request that builds its
-operation). The handle is called in process: no socket,
+of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
+`Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
+(S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
+answers the store or Raft. The handle is called in process: no socket,
 no second program yet (S2-5, S2-6). The scheduling code still calls the store itself (S2-4).
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
-(the names), Q309 to Q313, Q320 to Q325, Q330 to Q332.
+(the names), Q309 to Q313, Q320 to Q325, Q330 to Q332, Q363, Q368, Q398 (where S2-3c's
+operations are: plain functions in `crates/seam`) and Q399 (what the removal's mark checks).
 
 "Controller" stays the node role. The three programs are one executable:
 
@@ -1198,7 +1206,9 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   (`torngat_seam::SchedulerStatusHandle`).
 - **Named operations** (the only way to the keys): `Join.*` (`Join.FileKey`, `Join.Begin`,
   `Join.Finish`, `Join.Resume`, `Join.RenewWithToken`), `Node.RenewCertificate`, `Member.FirstCertificates`, `Volume.Key`, `Server.Certificate`,
-  `Backup.Make`, `Members.*` (grant, remove, renew, set an address), `AdminKeys.Replace`,
+  `Backup.Make`, `Members.*` (`Members.Create`, `Members.MarkRemoving`, `Members.Renew`,
+  `Members.SetAddress`, `Members.MakeController`, `Members.EndWait`: one per write of a member
+  record), `AdminKeys.Replace`,
   `Level.Hold`, and `Node.ProveBoot` asked the other way, by the controller program of the
   serving program, which relays it to the node. The controller program checks each one's
   evidence itself. It takes the serving program's word for the rest (Q286 a): a taken-over
@@ -1217,6 +1227,27 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   records these checks read (a volume's phase, a node's phase, what is on a node), so a
   taken-over serving program can have a volume's key destroyed or a node removed by writing
   them first; what it cannot do is write a key record or an identity itself.
+- **The operations of S2-3c** (owner's decisions Q363 a, Q368 a, Q398 b, Q399 a; built,
+  in `crates/seam/src/operations/`, plain functions like those of S2-2, asked through methods of
+  `Seam` that take and answer plain data): the six on member records (`members.rs`),
+  `AdminKeys.Replace` with the administrator keys' stored format (`admin_keys.rs`, re-exported
+  by the API under its old names) and `Level.Hold` (`level.rs`). The API keeps its loop over a
+  node's roles, its undo and its checks and messages, which answer first; each operation checks
+  again on its own reads, and what changed since the API read it is `Conflict`, which the loop
+  reads again (the re-check narrows the window and does not close it: the node is read again,
+  but the write has no condition on the node record's revision). `Members.Create` runs the
+  grant's checks and the member gate itself and takes the record's key from the node's
+  identity; `Members.MakeController` runs a controller's checks again, and a refusal once the
+  roles are stored undoes the update as an address not applied does (the node keeps
+  `standby-controller` and its record); `Members.MarkRemoving` checks only that the node no
+  longer holds the record's role (the voter rule stays the reconciler's, on its own Raft view);
+  `AdminKeys.Replace` writes only over the revision read. Limit (S2-N7): the controller
+  program takes the serving program's word for who asked and reads the node records it writes,
+  so a taken-over serving program can have a member made or marked by writing a node's roles
+  first, have any reachable peer address set on a member still `adding` by writing the node's
+  `spec.peer_address` first (its pinned peer key still decides who may answer there), replace
+  the administrator keys, end a wait under any fingerprint and set the hold
+  (docs/SECURITY-NOTES.md, the three programs).
 - **The operations that sign** (S2-3a-1, owner's decisions Q363 a, Q365 c, Q366 a; built, in
   one process): `Node.RenewCertificate` and `Member.FirstCertificates`. `crates/seam` defines
   them (`torngat_seam::Operations`); `torngat_controller::signing::Signing` implements them with
@@ -1334,11 +1365,16 @@ that the read list does not hold, a read of a prefix wider than a listed one (`p
 or any write off the write list (nothing of it written). `LocalGet` reads the administrator keys
 only. Three more scans of `store_sides.rs` hold the source to it:
 `the_serving_side_calls_no_store_but_through_the_seam` (a serving function names no `Store` and
-calls the store only through the handle, but a use of `Seam::unbuilt_operation`),
+calls the store only through the handle),
 `the_serving_side_s_keys_are_on_the_seam_s_lists` (each key a serving function reads is on the
 handle's read list, and each it writes on its write list), and
-`each_unbuilt_operation_is_listed_with_the_pr_that_builds_it` (each use of the accessor, and
-the pull request that removes it). The handle has no `raft()`: the node index and the `Sync`
+`each_unbuilt_operation_is_listed_with_the_pr_that_builds_it` (each use of the accessor the
+operations not built yet had, with the pull request that removes it: none since S2-3c, which
+removed the accessor), and `the_serving_program_names_no_key_and_no_store_file` (since S2-3c:
+no serving function reaches the store itself, the accessor is named nowhere, no method of `Seam`
+answers the store or Raft, and the serving files name no key, key holder, CA or store file but
+what it lists until S2-6: the `Controller` value in the control service and in the clean-up of
+uploads, `OwnNode` and `pki` in the server certificates' renewer). The handle has no `raft()`: the node index and the `Sync`
 streams read Raft's view through `Seam::view` (this replica's id, the leader it knows, whether
 it votes, its group and progress, a wait for an applied index, and the changes). The lists of
 the planned seam are the step 2 spec's; the scan shows where the code differs from them:

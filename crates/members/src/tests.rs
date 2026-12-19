@@ -2254,3 +2254,125 @@ async fn a_restore_pins_the_restored_controller_and_keeps_the_ended_pins() {
     );
     s.shutdown().await.unwrap();
 }
+
+/// #144 S2-3c: every member error is sorted by both lists, [`MemberError::is_refusal`] (an
+/// operation's refusal) and [`MemberError::renewal_refusal`] (what a renewal says it cannot be
+/// renewed for), and the second is part of the first. The match below has no wildcard: a new
+/// variant does not build until it is sorted here as well.
+#[test]
+fn every_member_error_is_sorted_as_a_refusal_or_not() {
+    use torngat_api::node::Role;
+    let key_error = torngat_store::Key::new("platform", ["a/b"]).unwrap_err();
+    let (id, node) = (2, name("n1"));
+    let all = [
+        MemberError::AlreadyMember {
+            node: node.clone(),
+            id,
+        },
+        MemberError::NoCounter,
+        MemberError::NoRecord(id),
+        MemberError::Removed(id),
+        MemberError::State {
+            id,
+            state: MemberState::Adding,
+        },
+        MemberError::Format {
+            key: "k".into(),
+            error: FormatError,
+        },
+        MemberError::Duplicate(node.clone()),
+        MemberError::Contended,
+        MemberError::AddressFixed {
+            id,
+            state: MemberState::Ready,
+        },
+        MemberError::BadAddress,
+        MemberError::NoPeerAddress,
+        MemberError::Restore("r".into()),
+        MemberError::Recover("r".into()),
+        MemberError::NotMember(node.clone()),
+        MemberError::Controller(id),
+        MemberError::KeysSent(id),
+        MemberError::OtherKey(id),
+        MemberError::Removal(removal::NotAStep { key: "k".into() }),
+        MemberError::BadForm {
+            what: "a mark",
+            key: "k".into(),
+        },
+        MemberError::NotEnded {
+            id,
+            state: MemberState::Ready,
+        },
+        MemberError::NotCleared {
+            node: node.clone(),
+            id,
+        },
+        MemberError::OtherNode {
+            node: node.clone(),
+            id,
+        },
+        MemberError::OtherRole {
+            id,
+            kind: MemberKind::NonVoting,
+            role: Role::Controller,
+        },
+        MemberError::StillMember {
+            node: node.clone(),
+            id,
+        },
+        MemberError::ReportAhead {
+            node: node.clone(),
+            reported: at(400),
+            now: at(0),
+        },
+        MemberError::AlreadyEnded {
+            id,
+            how: cleared::How::Forced,
+            time: at(0),
+        },
+        MemberError::NoRemovalRecord("storage".into()),
+        MemberError::Key(key_error),
+        MemberError::Store(torngat_store::StoreError::Unavailable),
+    ];
+    let kinds: BTreeSet<String> = all
+        .iter()
+        .map(|e| format!("{:?}", std::mem::discriminant(e)))
+        .collect();
+    assert_eq!(kinds.len(), all.len(), "one value of each variant");
+    for e in &all {
+        // (an operation's refusal, a renewal's refusal)
+        let sorted = match e {
+            MemberError::NoCounter
+            | MemberError::Contended
+            | MemberError::AddressFixed { .. }
+            | MemberError::BadAddress
+            | MemberError::NotMember(_)
+            | MemberError::Controller(_)
+            | MemberError::State { .. }
+            | MemberError::NotCleared { .. }
+            | MemberError::BadForm { .. }
+            | MemberError::NotEnded { .. }
+            | MemberError::OtherNode { .. }
+            | MemberError::OtherRole { .. }
+            | MemberError::StillMember { .. }
+            | MemberError::ReportAhead { .. }
+            | MemberError::AlreadyEnded { .. } => (true, true),
+            MemberError::AlreadyMember { .. }
+            | MemberError::NoRecord(_)
+            | MemberError::Removed(_)
+            | MemberError::KeysSent(_)
+            | MemberError::OtherKey(_)
+            | MemberError::Removal(_)
+            | MemberError::NoRemovalRecord(_) => (true, false),
+            MemberError::Format { .. }
+            | MemberError::Duplicate(_)
+            | MemberError::NoPeerAddress
+            | MemberError::Restore(_)
+            | MemberError::Recover(_)
+            | MemberError::Key(_)
+            | MemberError::Store(_) => (false, false),
+        };
+        assert_eq!((e.is_refusal(), e.renewal_refusal()), sorted, "{e:?}");
+        assert!(!e.renewal_refusal() || e.is_refusal(), "{e:?}");
+    }
+}

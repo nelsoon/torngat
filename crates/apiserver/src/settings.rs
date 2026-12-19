@@ -6,11 +6,11 @@ use axum::extract::rejection::JsonRejection;
 use torngat_api::Etag;
 use torngat_api::settings::{
     BootSettings, ImageSettings, LevelHold, LevelSettings, NewNodes, NewNodesSettings, NodeStreams,
-    NodeStreamsSettings, StreamsFrom, TpmSettings,
+    NodeStreamsSettings, NodeWrites, NodeWritesChange, NodeWritesSettings, StreamsFrom,
+    TpmSettings,
 };
 use torngat_members::level::{self, LevelError, Stored};
 use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_KEY, TpmPolicy};
-use torngat_seam::Unbuilt;
 use torngat_store::{Key, Precondition, StoreError};
 
 use crate::handlers::body;
@@ -271,6 +271,68 @@ pub async fn put_new_nodes(
     }))
 }
 
+/// The node write budget's setting (#158). Nothing reads it yet but this API: the budget of the
+/// control service still runs on its constants, counting only.
+fn node_writes_key() -> Result<Key, ApiError> {
+    Key::new("platform", ["settings", "nodewrites"]).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+/// The setting and the etag of its record (that of revision 0: no record yet, which is every
+/// default). A stored value that does not decode is an error, never read as a value.
+pub async fn get_node_writes(
+    State(st): State<AppState>,
+) -> Result<Json<NodeWritesSettings>, ApiError> {
+    let (setting, etag) = match st.seam.get(&node_writes_key()?).await? {
+        Some(v) => (
+            NodeWrites::decode(&v.value).map_err(|e| {
+                ApiError::Internal(format!(
+                    "the stored node write budget setting is unreadable: {e}"
+                ))
+            })?,
+            etag(st.cluster, v.revision),
+        ),
+        None => (NodeWrites::default(), etag(st.cluster, 0)),
+    };
+    Ok(Json(NodeWritesSettings::new(setting, etag)))
+}
+
+/// Replaces the setting, stored as the versioned record [`NodeWrites`] with only the fields given
+/// (one left out is the default, and follows the release's); each number given in its bounds, or
+/// `400`. With an `etag` (as `GET` gives it), only if the setting has not changed since, otherwise
+/// `409`; without one, unconditionally (it also replaces a stored value that does not decode).
+pub async fn put_node_writes(
+    State(st): State<AppState>,
+    b: Result<Json<NodeWritesChange>, JsonRejection>,
+) -> Result<Json<NodeWritesSettings>, ApiError> {
+    let req = body(b)?;
+    let setting = NodeWrites::new(req.writes_per_second, req.burst, req.mode)
+        .map_err(ApiError::InvalidArgument)?;
+    let precondition = precondition(&st, req.etag.as_ref())?;
+    let rev = st
+        .seam
+        .put(
+            node_writes_key()?,
+            serde_json::to_vec(&setting)?,
+            precondition,
+        )
+        .await
+        .map_err(|e| match e {
+            StoreError::PreconditionFailed { .. } => ApiError::Aborted(
+                "the node write budget setting changed; read it again and retry".into(),
+            ),
+            e => e.into(),
+        })?;
+    let answer = NodeWritesSettings::new(setting, etag(st.cluster, rev));
+    tracing::info!(
+        writes_per_second = answer.writes_per_second,
+        burst = answer.burst,
+        mode = ?answer.mode,
+        defaults = ?answer.defaults,
+        "the node write budget setting changed"
+    );
+    Ok(Json(answer))
+}
+
 fn images_key() -> Result<Key, ApiError> {
     Key::new("platform", ["settings", "images"]).map_err(|e| ApiError::Internal(e.to_string()))
 }
@@ -330,7 +392,7 @@ pub async fn put_level(
     b: Result<Json<LevelHold>, JsonRejection>,
 ) -> Result<Json<LevelSettings>, ApiError> {
     let req = body(b)?;
-    let stored = level::set_hold(st.seam.unbuilt_operation(Unbuilt::LevelHold), req.hold).await?;
+    let stored = st.seam.set_level_hold(req.hold).await?;
     tracing::info!(level = %stored.level, hold = stored.hold, "cluster level hold changed");
     Ok(level_answer(stored))
 }
