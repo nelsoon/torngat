@@ -1226,11 +1226,14 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   by the API under its old names) and `Level.Hold` (`level.rs`). The API keeps its loop over a
   node's roles, its undo and its checks and messages, which answer first; each operation checks
   again on its own reads, and what changed since the API read it is `Conflict`, which the loop
-  reads again. `Members.Create` runs the grant's checks and the member gate itself and takes the
-  record's key from the node's identity; `Members.MakeController` runs a controller's checks
-  again (a new refusal once the roles are stored); `Members.MarkRemoving` checks only that the
-  node no longer holds the record's role (the voter rule stays the reconciler's, on its own Raft
-  view); `AdminKeys.Replace` writes only over the revision read. Limit (S2-N7): the controller
+  reads again (the re-check narrows the window and does not close it: the node is read again,
+  but the write has no condition on the node record's revision). `Members.Create` runs the
+  grant's checks and the member gate itself and takes the record's key from the node's
+  identity; `Members.MakeController` runs a controller's checks again, and a refusal once the
+  roles are stored undoes the update as an address not applied does (the node keeps
+  `standby-controller` and its record); `Members.MarkRemoving` checks only that the node no
+  longer holds the record's role (the voter rule stays the reconciler's, on its own Raft view);
+  `AdminKeys.Replace` writes only over the revision read. Limit (S2-N7): the controller
   program takes the serving program's word for who asked and reads the node records it writes,
   so a taken-over serving program can have a member made or marked by writing a node's roles
   first, replace the administrator keys, end a wait under any fingerprint and set the hold
