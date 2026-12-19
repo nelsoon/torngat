@@ -253,7 +253,9 @@ impl KeyCache {
     /// but from this copy: `false` from the copy read at most [`CACHE_MAX_AGE`] ago if the key is
     /// not there (an unknown key, however many requests carry it, costs at most one blocking read
     /// per [`CACHE_MAX_AGE`]), else from a read of the copy now. The copy may be behind: a key
-    /// removed lately may still pass here, and the leader then refuses it; a key added lately may
+    /// removed may still pass here, and the leader then refuses it, but only while the copy
+    /// follows the leader closely (the caller has checked it: at most 3 s after the removal's
+    /// commit; a copy that cannot catch up checks no key); a key added lately may
     /// be refused here, `401`, until it is applied (and up to [`CACHE_MAX_AGE`] after). `503` with
     /// `Retry-After` ([`ApiError::NotCaughtUp`]) when this replica holds no keys yet (it has not
     /// applied them: nothing was done), `503` when it cannot read its copy, `500` when they cannot

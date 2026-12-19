@@ -25,7 +25,7 @@ use uuid::Uuid;
 use torngat_api::storage::StorageCapabilities;
 
 use crate::node_index::{As, NodeIndex};
-use crate::{Controller, identity, images, keys, storage, volume_keys};
+use crate::{Controller, identity, images, keys, storage};
 
 /// Retries for compare-and-swap loops.
 const CAS_RETRIES: usize = 8;
@@ -446,7 +446,8 @@ pub(crate) fn store_err(e: StoreError) -> Status {
 /// (`torngat_seam::OpError`): its refusal as `FAILED_PRECONDITION`, a conflict as `ABORTED` (try
 /// again), the store's errors as [`store_err`]; the refusals of the operations that sign with the
 /// codes and messages the control service (#144 S2-3a-1) and the join endpoint (S2-3a-2) gave
-/// before them.
+/// before them, and `Volume.Key`'s (S2-3b) likewise: a key lost for good as `INTERNAL` with its
+/// text, which the node shows.
 pub(crate) fn op_status(e: OpError) -> Status {
     match e {
         e @ (OpError::Refused(_) | OpError::Holds(_)) => Status::failed_precondition(e.to_string()),
@@ -460,6 +461,8 @@ pub(crate) fn op_status(e: OpError) -> Status {
         OpError::Exhausted(m) => Status::resource_exhausted(m),
         OpError::Store(e) => store_err(e),
         e @ (OpError::Member(_) | OpError::Internal(_)) => internal(e),
+        // The node shows it (`Volume.Key`'s key gone for good): its own text.
+        OpError::Lost(m) => Status::internal(m),
     }
 }
 
@@ -737,7 +740,7 @@ impl Control for ControlService {
         let now = OffsetDateTime::now_utc();
         // Where the node's control connection comes from (the default of its peer address, if it
         // becomes a member): the controller's view of the connection, never the node's report.
-        let control_address = req.remote_addr().map(|a| a.ip().to_canonical());
+        let seen = req.remote_addr().map(|a| a.ip().to_canonical());
         let req = req.into_inner();
         // The control protocol first: refused, nothing of the report is read, nothing written,
         // and the node is not counted live.
@@ -746,7 +749,6 @@ impl Control for ControlService {
         let (mut reported, sent_host) = serde_json::from_slice::<Report>(&req.node_status_json)
             .map_err(|_| Status::invalid_argument("malformed node status"))?
             .split(now);
-        reported.control_address = control_address;
         // Server-set: from the registration's own field, never from the report ("none": absent).
         reported.control_protocol = (speaks.own != 0).then_some(speaks.own);
         // Untrusted (#240 RR-5, owner's decision Q262 a): a compute report that fails its checks
@@ -836,6 +838,7 @@ impl Control for ControlService {
                     node.status.reachability.as_ref(),
                     now,
                 )),
+                control_address: control_address(seen, node.status.control_address),
                 ..reported.clone()
             };
             // Nothing new: nothing is written (nor its update time moved). The same report keeps
@@ -1346,8 +1349,15 @@ impl Control for ControlService {
         let _slot = self.slot(&me).await;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
-        let key =
-            volume_keys::volume_key(&self.ctl, &me, &scope, &name, uid, self.spend(&me)).await?;
+        // `Volume.Key`, the controller program's operation (#144 S2-3b). Its writes are made:
+        // charged after the call, whatever its answer, and never refused (Q367 a).
+        let answer = self
+            .ctl
+            .seam
+            .volume_key(me.name.clone(), me.uid, scope, name, uid)
+            .await;
+        self.spend(&me).made(answer.writes);
+        let key = answer.key.map_err(op_status)?;
         Ok(Response::new(VolumeKeyResponse {
             key: key.expose().to_vec(),
         }))
@@ -1488,6 +1498,17 @@ pub(crate) async fn heartbeat_check(
         .unwrap_or_else(|_| Err(Status::unavailable("retry")))
 }
 
+/// The control address a registration records: `seen`, the source of its connection as the
+/// controller sees it, unless it is loopback (the agent of the controller's own node, which no
+/// other member can reach there) or unknown; then the node keeps `kept`, the one it had, or none
+/// (#141 F-8).
+fn control_address(
+    seen: Option<std::net::IpAddr>,
+    kept: Option<std::net::IpAddr>,
+) -> Option<std::net::IpAddr> {
+    seen.filter(|ip| !ip.is_loopback()).or(kept)
+}
+
 /// How long a heartbeat that the node index cannot answer waits for the store.
 const HEARTBEAT_STORE: Duration = Duration::from_secs(5);
 
@@ -1571,6 +1592,31 @@ mod tests {
         }
         let s = store_err(StoreError::Raft("raft stopped".into()));
         assert_eq!(s.code(), tonic::Code::Internal);
+    }
+
+    /// #141 F-8: a registration from a real address records it; one
+    /// from loopback (IPv4, IPv6, or IPv4 mapped in IPv6 once made canonical as `register` does)
+    /// or from no known address leaves the address the node had, or none.
+    #[test]
+    fn a_loopback_source_is_not_recorded_as_the_control_address() {
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+        let kept = ip("192.0.2.7");
+        assert_eq!(control_address(ip("192.0.2.9"), kept), ip("192.0.2.9"));
+        assert_eq!(control_address(ip("2001:db8::9"), None), ip("2001:db8::9"));
+        let mapped = "::ffff:127.0.0.1"
+            .parse::<std::net::IpAddr>()
+            .unwrap()
+            .to_canonical();
+        for seen in [
+            ip("127.0.0.1"),
+            ip("127.0.0.2"),
+            ip("::1"),
+            Some(mapped),
+            None,
+        ] {
+            assert_eq!(control_address(seen, kept), kept, "{seen:?}");
+            assert_eq!(control_address(seen, None), None, "{seen:?}");
+        }
     }
 
     /// RR-5 (#240): the most instances a node may report it keeps is what one kind of the sync
@@ -2076,18 +2122,17 @@ mod tests {
     #[test]
     fn every_store_write_of_a_control_call_passes_the_budget() {
         // (file, function): spends from the node's budget.
-        const SPENDING: [(&str, &str); 8] = [
+        const SPENDING: [(&str, &str); 7] = [
             ("service.rs", "register"),
             ("service.rs", "report_instance"),
+            ("service.rs", "get_volume_key"),
             ("storage.rs", "report_pool"),
             ("storage.rs", "report_volume"),
             ("storage.rs", "remove_volume"),
             ("images.rs", "report_image"),
-            ("volume_keys.rs", "check_and_get"),
-            ("volume_keys.rs", "project_key"),
         ];
         // (file, function, why it does not spend).
-        const OTHER: [(&str, &str, &str); 15] = [
+        const OTHER: [(&str, &str, &str); 17] = [
             (
                 "service.rs",
                 "create_first_node",
@@ -2113,7 +2158,17 @@ mod tests {
             (
                 "volume_keys.rs",
                 "create_or_get",
-                "the helper: its callers spend",
+                "the helper: its callers count its writes",
+            ),
+            (
+                "volume_keys.rs",
+                "check_and_get",
+                "`Volume.Key`: it answers its writes, `get_volume_key` charges them after (Q367 a)",
+            ),
+            (
+                "volume_keys.rs",
+                "project_key",
+                "`Volume.Key`: it answers its writes, `get_volume_key` charges them after (Q367 a)",
             ),
             // `destroy` is `Volume.DestroyKey` since #144 S2-2 (`crates/seam`, outside these
             // files): `remove_volume` spends exempt before it asks.
@@ -2145,6 +2200,7 @@ mod tests {
             ".transaction(",
             TRANSACT,
             ".destroy_volume_key(",
+            ".volume_key(",
         ];
         let mut found: Vec<(&str, String, bool)> = Vec::new();
         for (file, src) in files {
@@ -2298,6 +2354,102 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// The words of `words` that `code` names as whole words (no letter, digit or `_` right
+    /// before or after; `crate::service` and `volume_keys` are found after `::` too).
+    fn names_words<'w>(code: &str, words: &[&'w str]) -> Vec<&'w str> {
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        words
+            .iter()
+            .copied()
+            .filter(|w| {
+                code.match_indices(w).any(|(i, _)| {
+                    !code[..i].chars().next_back().is_some_and(ident)
+                        && !code[i + w.len()..].chars().next().is_some_and(ident)
+                })
+            })
+            .collect()
+    }
+
+    /// #144 S2-3b: the serving side's control code (the files of
+    /// `the_serving_control_code_names_no_ca`) reaches the release of volume keys and the platform
+    /// key only through the operation `Volume.Key` on its handle: it names no `volume_keys`, no
+    /// `torngat_keys`, no `PlatformKey`, no `platform_key`. A source check, on the code without its
+    /// comments and tests: the key reached under another name would pass it.
+    #[test]
+    fn the_serving_control_code_reaches_the_platform_key_only_through_its_handle() {
+        const WORDS: [&str; 4] = ["volume_keys", "torngat_keys", "PlatformKey", "platform_key"];
+        let files = [
+            ("service.rs", include_str!("service.rs")),
+            ("sync_service.rs", include_str!("sync_service.rs")),
+            ("node_index.rs", include_str!("node_index.rs")),
+            ("node_index/sync.rs", include_str!("node_index/sync.rs")),
+            ("join_service.rs", include_str!("join_service.rs")),
+            ("join_pass.rs", include_str!("join_pass.rs")),
+        ];
+        let named: Vec<(&str, Vec<&str>)> = files
+            .iter()
+            .map(|(f, src)| {
+                let code = without_comments(before_test_module(src));
+                (*f, names_words(&code, &WORDS))
+            })
+            .filter(|(_, n)| !n.is_empty())
+            .collect();
+        assert!(
+            named.is_empty(),
+            "serving control code names the platform key or its release: {named:?}"
+        );
+        // The matcher itself: each word is seen, and only as a whole word.
+        assert_eq!(
+            names_words(
+                "use crate::{keys, volume_keys}; let k: torngat_keys::Secret; \
+                 Arc<PlatformKey>; self.ctl.platform_key.id()",
+                &WORDS
+            ),
+            WORDS
+        );
+        assert!(
+            names_words(
+                "destroy_volume_keys_once(); load_platform_key(); PlatformKeyRecord; \
+                 my_torngat_keys",
+                &WORDS
+            )
+            .is_empty()
+        );
+    }
+
+    /// #144 S2-3b: the operation `Volume.Key` (`volume_keys.rs`, the controller program's side)
+    /// holds no transport and no budget: no `tonic`, no `Status`, nothing of `crate::service`, no
+    /// `write_budget`, no `Spend`, no `Controller`. It answers an `OpError` and the writes it
+    /// proposed; the control service charges them and makes the node's answer. A source check, on
+    /// the code without its comments and tests.
+    #[test]
+    fn the_volume_key_s_operation_holds_no_transport_and_no_budget() {
+        const WORDS: [&str; 6] = [
+            "tonic",
+            "Status",
+            "crate::service",
+            "write_budget",
+            "Spend",
+            "Controller",
+        ];
+        let code = without_comments(before_test_module(include_str!("volume_keys.rs")));
+        assert_eq!(
+            names_words(&code, &WORDS),
+            Vec::<&str>::new(),
+            "the volume key's operation names them"
+        );
+        // The matcher itself.
+        assert_eq!(
+            names_words(
+                "use tonic::Status; use crate::service::{internal}; \
+                 crate::write_budget::Spend<'_>; ctl: &Controller",
+                &WORDS
+            ),
+            WORDS
+        );
+        assert!(names_words("volume.status.phase; NodeStatus; ControllerKeys", &WORDS).is_empty());
     }
 
     /// #144 S2-3a-2: the join endpoint's serving half (`join_service.rs`) holds nothing the join's

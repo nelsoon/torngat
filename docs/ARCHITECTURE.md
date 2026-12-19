@@ -104,7 +104,10 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   yet (a retry hint) is dialed again, after spread waits (0.5 s doubling, each drawn over the
   upper half of its step), within that hint and at most 10 s, before the round goes on. Calls
   made once (member certificates,
-  the host target) go through the same rounds (`to_leader`). The agent keeps a fence on disk (the
+  the host target) go through the same rounds (`to_leader`); they move on after any `UNAVAILABLE`, a leader's own
+  included, and follow no hint back to a controller that answered them an `UNAVAILABLE` other than the refusal of
+  a controller that does not lead in the round (a hint back to one that refused that way is followed: it may lead
+  now, or know the leader). The agent keeps a fence on disk (the
   store history and the highest revision it acted on) and refuses a comparison of that history
   below it. Only a whole round without a session waits. They connect again after a random
   wait under a cap that starts at 1 s and doubles to 20 s, reset only by a session whose stream reached
@@ -136,7 +139,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   calls (`Register`, the reports, `GetVolumeKey`) to 16 in flight, by the node's id; more wait.
   `crates/controller/src/write_budget.rs` counts the store writes each node's calls cause against a
   bucket of 200, refilled at 5 a second (#158): today it only counts and logs, once a minute when
-  anything moved; nothing is refused.
+  anything moved; nothing is refused. A key request's writes (`GetVolumeKey`: its project's key
+  record and its volume's, each made once) are charged after the call, as many as `Volume.Key`
+  says it proposed, and are never refused (#144 S2-3b, owner's decision Q367 a).
 - A node is its name and its unique id (#181): its join makes one id and writes it into the node's identity
   (`NodeIdentity.node_uid`) and its record (`metadata.uid`) in the same write; `torngatd init`, for the first node,
   writes one id into both in two writes (an offline command).
@@ -872,9 +877,10 @@ instance's link cleared (one transaction).
   (`crates/torngatd/src/main.rs`, `run_controller`) starts its agent, then its store and peer listener, kept up for
   the whole run, then its services once a leader is known (tried again every 30 s, the store voting meanwhile; each
   start reads its own record behind the leader's read index, and only definitive evidence that its membership
-  is over stops the attempts; a controller already serving when it is removed serves until told to leave or
-  restarted), reads its settings and the platform key's record behind
-  the leader's read index, has its own control and API certificates signed by its own controller program (`Server.Certificate`, from a CSR of keys its serving code keeps; it asks no leader) and signs its peer certificate with the CA it holds (removing the controller certificate a leader issued it), and
+  is over stops the attempts; a controller already serving when it is removed keeps its listeners until told to
+  leave or restarted, but its copy cannot catch up with the leader, which refuses it as removed, so within 3 s of its removal's commit its API
+  answers every request `503` with `Retry-After`, as a member cut off from the leader does, and it never leads), reads its settings and the
+  platform key's record behind the leader's read index, has its own control and API certificates signed by its own controller program (`Server.Certificate`, from a CSR of keys its serving code keeps; it asks no leader) and signs its peer certificate with the CA it holds (removing the controller certificate a leader issued it), and
   reports `status.runs_controller`.
   The leader's reconciler (`membership::promotion`) then makes it a voter, one voter per change, once its node
   passes the add's checks and the level gate, reports that it runs the services, is caught up (it matched an
@@ -1155,7 +1161,8 @@ index and the leader's passes. Since S2-2 the serving code (the API, the control
 node index and its `Sync` streams, and since S2-3a-2 the join endpoint) reaches the store only
 through the serving program's handle, `torngat_seam::Seam` (`crates/seam`), which checks every
 call against the serving program's lists below, and does the three operations of S2-2, the two
-of S2-3a-1, the join's five of S2-3a-2 and a voter's `Server.Certificate` (Q364 c) through it; `Members.*`,
+of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c) and
+`Volume.Key` (S2-3b) through it; `Members.*`,
 `AdminKeys.Replace` and `Level.Hold` still take the store, through the handle's one accessor for
 them (`Seam::unbuilt_operation`, each use listed with the pull request that builds its
 operation). The handle is called in process: no socket,
@@ -1273,6 +1280,28 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   bound, so a taken-over serving program can have either name signed for a key of its own, as
   often as it asks; it already holds both keys. The member's form (a member without the CA,
   which asks the leader on its peer connection) is not an operation of the handle yet (S2-6).
+- **The operation that uses the platform key** (S2-3b, owner's decisions Q363 a, Q365 c,
+  Q367 a; built): `Volume.Key`, defined in `crates/seam` (`torngat_seam::PlatformKeyOperations`),
+  implemented in `crates/controller/src/volume_keys.rs` (`VolumeKeys`, with the store and the
+  platform key) and given to every controller's handle by `Controller::new` (a controller without
+  the CA too: not a method of the operations that sign). The control service's `GetVolumeKey`
+  authenticates the node, takes a place of its writing calls, parses the request, asks the
+  operation with the node's name, the id of its enrollment and the volume, charges the writes the
+  answer counts to the node's budget, and answers the key or the refusal; it names no platform
+  key and not the release rule. The operation checks on its own reads, in the order the endpoint
+  did (the volume on the caller's pool by its id, the node in service, the volume in use and
+  attached or being imported or filled, a formatted volume without a key record, a tombstone),
+  makes the project's key record and the volume's with `Absent` (a tombstone written meanwhile
+  wins), confirms its leadership, unwraps the key, logs it given or refused, and answers the key
+  (erased when dropped, never shown) or the refusal, with the number of writes it proposed (0 to
+  2, a lost race and a refused call included). Every code and message a node gets is the one it
+  got before. Limit (S2-N7): the controller program takes the serving program's word for the
+  caller, and every fact it checks is in a record the serving program writes; a taken-over
+  serving program can obtain the key of any volume whose key record is not a tombstone, one call
+  at a time, each logged, by rewriting first the volume's record (its phase, deletion, attachment
+  and pool) and its pool's `node` and `node_uid`, and can have a key made for a volume whose
+  key record is missing by clearing `formatted` and `format_started` in the volume's record; it
+  cannot write a key record or a tombstone. The operation has no limit of its own on calls.
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
   heard, every 500 ms, on a socket of its own (Q311 a).
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
