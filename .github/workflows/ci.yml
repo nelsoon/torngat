@@ -196,7 +196,10 @@ jobs:
       # Every test runs in exactly one partition (a hash of its name; no filter).
       # Not `eval "$(...)"`: that returns 0 when the start fails, and the TPM tests would skip and pass.
       # The config is the checkout's, named so that the swtpm test group applies.
-      - run: out=$(scripts/swtpm.sh start) && eval "$out" && cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --config-file .config/nextest.toml --partition hash:${{ matrix.shard }}/3
+      # The archive's target/ is extracted to ./target, where build-tests built it, not to a temporary
+      # directory: env!("CARGO_BIN_EXE_torngatd"), the daemon the torngatd tests start, is compiled in
+      # as that path. --extract-overwrite: the checkout is not empty (swtpm.sh keeps its state in target/).
+      - run: out=$(scripts/swtpm.sh start) && eval "$out" && cargo-nextest nextest run --archive-file nextest-archive.tar.zst --extract-to . --extract-overwrite --workspace-remap . --config-file .config/nextest.toml --partition hash:${{ matrix.shard }}/3
   # The only job that writes the cache and the mtimes manifest. It runs on main (and the weekly run)
   # after scripts, lint and test succeeded, builds from the entry it restored what the others built
   # in parts (clippy in `lint`, the test programs in `build-tests`), and saves the whole. It builds both

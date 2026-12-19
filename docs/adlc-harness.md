@@ -255,14 +255,19 @@ uploaded with `actions/upload-artifact` (pinned to a commit; one-day retention, 
 compression, `overwrite` so that a re-run of `build-tests` replaces it). `test` is a matrix over
 `shard` 1, 2 and 3 with `fail-fast: false`. A shard checks out the code (the tests read source files
 and scripts), installs `libtss2-dev` and `swtpm` and nextest, downloads the archive and runs
-`cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --config-file
-.config/nextest.toml --partition hash:<shard>/3`. It has no cache, no mtimes step and no Rust
-toolchain: no test runs `cargo` or `rustc`, and `cargo-nextest nextest run` (the binary `cargo
-nextest` calls) needs neither. `--workspace-remap .` sets `CARGO_MANIFEST_DIR` and the working
-directory to the shard's checkout, and `--config-file` names the repository's `nextest.toml` (the
-swtpm test group, the slow timeout) explicitly; the archive carries the binaries, not the config. The
-runner's path of the checkout is the same in every job, so a path compiled into a test program
-(`env!("CARGO_MANIFEST_DIR")`, `CARGO_BIN_EXE_*`) is also the shard's own. A test's partition
+`cargo-nextest nextest run --archive-file nextest-archive.tar.zst --extract-to . --extract-overwrite
+--workspace-remap . --config-file .config/nextest.toml --partition hash:<shard>/3`. It has no cache,
+no mtimes step and no Rust toolchain: no test runs `cargo` or `rustc`, and `cargo-nextest nextest
+run` (the binary `cargo nextest` calls) needs neither. `--workspace-remap .` sets `CARGO_MANIFEST_DIR`
+and the working directory to the shard's checkout, and `--config-file` names the repository's
+`nextest.toml` (the swtpm test group, the slow timeout) explicitly; the archive carries the binaries,
+not the config. nextest extracts an archive to a temporary directory by default, which would leave a
+path compiled into a test program pointing at nothing: `env!("CARGO_BIN_EXE_torngatd")`, the daemon
+the torngatd tests start, is `<checkout>/target/debug/torngatd` of the `build-tests` job.
+`--extract-to .` puts the archive's `target/` at the shard's `./target` instead, and the runner's
+path of the checkout is the same in every job, so that compiled-in path, and
+`env!("CARGO_MANIFEST_DIR")`, is also the shard's own (`--extract-overwrite`: the checkout is not
+empty, and `swtpm.sh` keeps its state under `target/`). A test's partition
 depends on its name only, so every test runs in exactly one shard, with no filter, and one shard is
 run locally with the same flag (`cargo nextest run --workspace --all-features --locked --partition
 hash:<shard>/3`, which builds first). A re-run of a failed partition compiles nothing: the artifact

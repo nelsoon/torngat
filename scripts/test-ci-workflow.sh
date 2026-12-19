@@ -117,13 +117,13 @@ bad("test: fail-fast is false (one run shows every failing partition)", tj.get("
 bad("test: the matrix is one list `shard` and nothing else", list(tj.get("strategy", {}).get("matrix", {})) == ["shard"])
 nxl = [r for r in runs("test") if "nextest run" in r]
 bad("test: exactly one nextest line", len(nxl) == 1)
-m = re.fullmatch(r'out=\$\(scripts/swtpm\.sh start\) && eval "\$out" && cargo-nextest nextest run --archive-file nextest-archive\.tar\.zst --workspace-remap \. --config-file \.config/nextest\.toml --partition hash:\$\{\{ matrix\.shard \}\}/(\d+)',
+m = re.fullmatch(r'out=\$\(scripts/swtpm\.sh start\) && eval "\$out" && cargo-nextest nextest run --archive-file nextest-archive\.tar\.zst --extract-to \. --extract-overwrite --workspace-remap \. --config-file \.config/nextest\.toml --partition hash:\$\{\{ matrix\.shard \}\}/(\d+)',
                  nxl[0]) if len(nxl) == 1 else None
 # `eval "$(scripts/swtpm.sh start)"` returns 0 when the start fails (eval of ""), and the TPM tests skip and pass.
 bad("test: the swtpm start is not eval \"$(...)\" (a failed start would pass)", len(nxl) == 1 and 'eval "$(' not in nxl[0])
 bad("test: the job sets TORNGAT_REQUIRE_TPM to 1 for its steps (a TPM test must fail, not skip, without a TPM)",
     str((tj.get("env") or {}).get("TORNGAT_REQUIRE_TPM")) == "1" and not any("TORNGAT_REQUIRE_TPM" in (s.get("env") or {}) for s in steps("test")))
-bad("test: the nextest line runs the archive, remapped to the checkout, with the repo's config and --partition hash:${{ matrix.shard }}/N, with no filter and no --no-run", m is not None)
+bad("test: the nextest line runs the archive, extracted into and remapped to the checkout, with the repo's config and --partition hash:${{ matrix.shard }}/N, with no filter and no --no-run", m is not None)
 bad("test: the shards are 1 to N with no gap, N being the denominator",
     m is not None and isinstance(shards, list) and shards == list(range(1, int(m.group(1)) + 1)) and len(shards) >= 2)
 bad(".config/nextest.toml has no default-filter", "default-filter" not in open(nxp).read())
@@ -143,6 +143,8 @@ bad("exactly one download-artifact in the file, in test", len(downs) == 1 and do
 if len(ups) == 1 and len(downs) == 1:
     uw, dw = ups[0][1].get("with", {}), downs[0][1].get("with", {})
     bad("the upload and the download use one artifact name", uw.get("name") and uw.get("name") == dw.get("name"))
+    # No run-id, github-token, repository or pattern: the download reads this run's artifact, by name.
+    bad("the download names the artifact and nothing else", list(dw) == ["name"])
     bad("the upload is the archive file, and it must exist", uw.get("path") == "nextest-archive.tar.zst" and uw.get("if-no-files-found") == "error")
     bad("the artifact is kept one or two days", str(uw.get("retention-days")) in ("1", "2"))
     bad("a re-run of build-tests may replace the artifact (overwrite)", uw.get("overwrite") is True)
@@ -251,7 +253,7 @@ def norm(c, local=False):
     c = re.sub(r" --partition hash:.*$", "", c)
     # The archive build and the run from the archive stand for the one nextest run of ci-local.sh.
     c = re.sub(r"^cargo nextest archive (--workspace --all-features --locked) --archive-file nextest-archive\.tar\.zst$", r"cargo nextest run \1", c)
-    c = re.sub(r"^cargo-nextest nextest run --archive-file nextest-archive\.tar\.zst --workspace-remap \. --config-file \.config/nextest\.toml$",
+    c = re.sub(r"^cargo-nextest nextest run --archive-file nextest-archive\.tar\.zst --extract-to \. --extract-overwrite --workspace-remap \. --config-file \.config/nextest\.toml$",
                "cargo nextest run --workspace --all-features --locked", c)
     # Only ci-local.sh may filter a command's output: in ci.yml a pipe would give the step the
     # status of the last command (the default shell has no pipefail), and a failure would pass.
@@ -390,6 +392,8 @@ mutant 'a literal partition' 'test: the nextest line' 's|hash:\${{ matrix.shard 
 mutant 'a filter on the nextest line' 'test: the nextest line' "s|--workspace-remap|-E 'package(torngat-pki)' --workspace-remap|"
 mutant 'no-run on the test line' 'test: the nextest line' 's|--workspace-remap|--no-run --workspace-remap|'
 mutant 'no workspace remap on the test line' 'test: the nextest line' 's| --workspace-remap \. | |'
+mutant 'the archive extracted to a temporary directory' 'test: the nextest line' 's| --extract-to \. --extract-overwrite | |'
+mutant 'the archive extracted elsewhere' 'test: the nextest line' 's| --extract-to \. | --extract-to /tmp/x |'
 mutant 'no config file on the test line' 'test: the nextest line' 's| --config-file \.config/nextest.toml||'
 mutant 'a default-filter in nextest.toml' '.config/nextest.toml has no default-filter' 's|^\[profile.default\]$|&\ndefault-filter = "package(torngat-pki)"|' "$nx"
 # The prefix:
@@ -404,6 +408,10 @@ mutant 'a cache restore in test' 'test: no cache and no mtimes' "${in_test}"'s|^
 mutant 'the download dropped from test' 'exactly one download-artifact in the file, in test' '/uses: actions\/download-artifact@/,+2d'
 mutant 'the upload dropped from build-tests' 'exactly one upload-artifact in the file' '/uses: actions\/upload-artifact@/,+7d'
 mutant 'another artifact name on the download' 'the upload and the download use one artifact name' "${in_test}"'s/name: nextest-archive/name: other/'
+mutant 'a run-id on the download' 'the download names the artifact and nothing else' "${in_test}"'s/^          name: nextest-archive$/&\n          run-id: 1/'
+mutant 'a github-token on the download' 'the download names the artifact and nothing else' "${in_test}"'s/^          name: nextest-archive$/&\n          github-token: x/'
+mutant 'a pattern on the download' 'the download names the artifact and nothing else' "${in_test}"'s/^          name: nextest-archive$/&\n          pattern: "*"/'
+mutant 'a repository on the download' 'the download names the artifact and nothing else' "${in_test}"'s/^          name: nextest-archive$/&\n          repository: other\/repo/'
 mutant 'a long retention' 'the artifact is kept one or two days' 's/retention-days: 1$/retention-days: 30/'
 mutant 'a missing archive passing silently' 'the upload is the archive file, and it must exist' 's/if-no-files-found: error/if-no-files-found: warn/'
 mutant 'no overwrite on the upload' 'a re-run of build-tests may replace the artifact' '/^          overwrite: true$/d'
