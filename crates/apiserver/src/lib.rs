@@ -182,9 +182,9 @@ impl Listener {
 /// Serves the API on TLS connections (handshake done, by the caller) until `incoming` ends: only
 /// TLS streams are taken, so there is no way to fall back to plain HTTP. On the [`Network`]
 /// listener refused requests, and key checks in flight, are limited per address
-/// ([`auth::RefusalLimit`]); the [`Loopback`] one serves loopback callers only. Each request carries the key its connection's client proved
-/// in the handshake ([`ClientKey`]): the server's TLS must check that proof
-/// ([`torngat_pki::admin::AdminVerifier`]).
+/// ([`auth::RefusalLimit`]); the [`Loopback`] one serves loopback callers only. Each request
+/// carries the key its connection's client proved in the handshake ([`ClientKey`]): the server's
+/// TLS must check that proof ([`torngat_pki::admin::AdminVerifier`]).
 ///
 /// [`Network`]: Listener::Network
 /// [`Loopback`]: Listener::Loopback

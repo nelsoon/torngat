@@ -5,8 +5,9 @@
 //! It takes the API addresses of several controllers and tries them in order: the next one only
 //! when nothing was done at one: nothing could be sent (no connection, no verified handshake, also
 //! at the leader it was sent to), or it answered `503` with `Retry-After` (no leader known, said
-//! before any handler) or `429` (its address held back, before any handler), or `503` to a `GET`
-//! or `HEAD` (a read changes nothing). Any other answer, a `503` to a write included (its outcome
+//! before any handler) or `429` (its address held back after refused requests, or with too many
+//! key checks in flight: both before any handler), or `503` to a `GET` or `HEAD` (a read changes
+//! nothing). Any other answer, a `503` to a write included (its outcome
 //! may be unknown), is the answer; so is a write sent whose answer is lost, with a note that it
 //! may have been made. After a round of every
 //! address in which nothing was done and one said `Retry-After`, it waits that long (at most
@@ -153,7 +154,8 @@ impl std::fmt::Display for Api {
 /// How one try of a request ended, when it gave no answer to keep.
 enum Failed {
     /// Nothing was done: nothing was sent (no connection, or no verified handshake), or the
-    /// caller's address is held back (`429`, answered before any handler).
+    /// caller's address is held back, or has too many key checks in flight (`429`, either one
+    /// answered before any handler).
     NothingDone(ApiError),
     /// `503` with `Retry-After`: no leader known (or a controller that has not caught up), said
     /// before any handler, so nothing was done. Its wait, in seconds as the server said it.
@@ -416,7 +418,8 @@ impl Client {
                         status,
                         text: text + UNKNOWN_OUTCOME,
                     }),
-                    // The refusal limit, before the key is looked at: nothing was done.
+                    // The refusal limit, or the cap on key checks in flight: both before the
+                    // key is looked at, nothing was done.
                     (429, _) => Failed::NothingDone(ApiError { status, text }),
                     _ => Failed::Sent(ApiError { status, text }),
                 });

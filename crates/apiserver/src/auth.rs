@@ -241,7 +241,8 @@ impl RefusalLimit {
         let Some(w) = window else { return };
         w.in_flight = w.in_flight.saturating_sub(1);
         if let Some(now) = refused {
-            if !w.open(now) {
+            // The window opens at the first refusal, not when the counts were made (#157).
+            if !w.open(now) || w.refused == 0 {
                 w.start = now;
                 w.refused = 0;
             }
@@ -1297,7 +1298,8 @@ mod tests {
 
     /// #157 (owner 2026-12-19): a request whose key matches takes nothing from its source's
     /// count. Before, it held a place in the count while its key was looked at; that assertion
-    /// went with the decision (see [`valid_requests_in_flight_take_nothing_from_the_refusal_count`]).
+    /// went with the decision (see
+    /// [`valid_requests_in_flight_take_nothing_from_the_refusal_count`]).
     #[test]
     fn an_authenticated_request_gives_its_place_back() {
         let t0 = Instant::now();
@@ -1435,6 +1437,34 @@ mod tests {
         assert!(
             l.full(kept, later),
             "the refusal was not counted in its entry"
+        );
+    }
+
+    /// #157: a source's window opens at its first refusal, however long it has had checks in
+    /// flight: refused [`MAX_REFUSALS`] times 50 s after a check it still holds began, it is held
+    /// back for a whole [`REFUSAL_WINDOW`] from that first refusal, not until a minute after the
+    /// check began. The overflow's window too.
+    #[test]
+    fn the_window_opens_at_the_first_refusal() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let l = RefusalLimit::at(t0);
+        let a = ip("192.0.2.1");
+        let _held = l.admit(a, t0).unwrap_or_else(|e| unreachable!("{e}"));
+        refuse(&l, a, at(50), MAX_REFUSALS);
+        assert!(held_back(&l, a, at(61)), "the window began with the check");
+        assert!(!held_back(&l, a, at(111)));
+
+        // The overflow, whose counts exist from the start.
+        let l = RefusalLimit::at(t0);
+        for i in 0..MAX_SOURCES {
+            refuse(&l, v4(i), at(50), 1);
+        }
+        let x = v4(MAX_SOURCES);
+        refuse(&l, x, at(50), MAX_REFUSALS);
+        assert!(
+            held_back(&l, x, at(61)),
+            "the overflow's window began at t0"
         );
     }
 
