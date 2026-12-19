@@ -1167,7 +1167,8 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c) 
 them (`Seam::unbuilt_operation`, each use listed with the pull request that builds its
 operation). The handle is called in process: no socket,
 no second program yet (S2-5, S2-6). The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 1); nothing speaks it yet. The scheduling code still calls the store itself (S2-4).
+(`crates/proto/proto/seam.proto`, protocol 1, with its conversions in `torngat_seam::wire`);
+nothing speaks it yet. The scheduling code still calls the store itself (S2-4).
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e

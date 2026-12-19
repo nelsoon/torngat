@@ -31,6 +31,7 @@
 
 mod on_node;
 pub mod operations;
+pub mod wire;
 
 use std::sync::Arc;
 use std::time::Duration;

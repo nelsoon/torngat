@@ -14,6 +14,40 @@ use uuid::Uuid;
 
 use crate::OpError;
 
+/// Every name [`on_node`] and [`compute_removal`] give of what keeps a node: an
+/// `OpError::Holds` that crosses the seam's socket is taken back for these names only
+/// (`crate::wire`).
+pub(crate) const HOLDS: [&str; 10] = [
+    COMPUTE_REMOVAL,
+    COMPUTE_REMOVAL_UNREAD,
+    STORAGE_POOLS,
+    INSTANCES,
+    HOST_NETWORKS,
+    IMAGES,
+    STANDBY_MEMBER,
+    CONTROLLER_MEMBER,
+    MEMBER_REMOVAL,
+    MEMBER_REMOVAL_UNREAD,
+];
+
+const COMPUTE_REMOVAL: &str = "a removal of compute that is not over (see `torngat node removals`: it ends once no \
+    instance is on the node and the node reports it, or by its force)";
+const COMPUTE_REMOVAL_UNREAD: &str =
+    "a removal of compute that cannot be told (its record cannot be read)";
+const STORAGE_POOLS: &str = "storage pools";
+const INSTANCES: &str = "instances";
+const HOST_NETWORKS: &str = "host networks";
+const IMAGES: &str = "images being imported";
+const STANDBY_MEMBER: &str = "a member record of the store (take its standby-controller role away)";
+const CONTROLLER_MEMBER: &str = "a member record of the store (take its controller role away; the store's last voter is \
+    not removed)";
+const MEMBER_REMOVAL: &str = "a removal of a member role that is not over (its node has not reported the membership \
+    cleared, see `torngat node removals`: wait for it, run `torngatd member reset` on the \
+    node, or end the wait from here with `torngat member forget`, which erases nothing on \
+    the node)";
+const MEMBER_REMOVAL_UNREAD: &str =
+    "a removal of a member role that cannot be told (a cleared mark that cannot be read)";
+
 /// Rows read per page of a listing.
 const PAGE: usize = 100;
 
@@ -52,11 +86,8 @@ pub async fn compute_removal(
     };
     Ok(match torngat_members::removal::decode_removal(&v.value) {
         Ok(r) if r.is_over() => Ok(Some(v.revision)),
-        Ok(_) => Err(
-            "a removal of compute that is not over (see `torngat node removals`: it ends once no \
-             instance is on the node and the node reports it, or by its force)",
-        ),
-        Err(_) => Err("a removal of compute that cannot be told (its record cannot be read)"),
+        Ok(_) => Err(COMPUTE_REMOVAL),
+        Err(_) => Err(COMPUTE_REMOVAL_UNREAD),
     })
 }
 
@@ -80,7 +111,7 @@ pub async fn on_node(kv: &impl Kv, n: &Name) -> Result<Vec<&'static str>, OpErro
     })
     .await?
     {
-        found.push("storage pools");
+        found.push(STORAGE_POOLS);
     }
     let instances = Prefix::new("compute", ["orgs"])?;
     if any(kv, &instances, |i: &Instance| {
@@ -88,7 +119,7 @@ pub async fn on_node(kv: &impl Kv, n: &Name) -> Result<Vec<&'static str>, OpErro
     })
     .await?
     {
-        found.push("instances");
+        found.push(INSTANCES);
     }
     let networks = Prefix::new("platform", ["hostnetworks"])?;
     if any(kv, &networks, |h: &HostNetwork| {
@@ -96,7 +127,7 @@ pub async fn on_node(kv: &impl Kv, n: &Name) -> Result<Vec<&'static str>, OpErro
     })
     .await?
     {
-        found.push("host networks");
+        found.push(HOST_NETWORKS);
     }
     // Ready ones are in its pools; failed ones hold nothing.
     let images = Prefix::new("images", [])?;
@@ -106,7 +137,7 @@ pub async fn on_node(kv: &impl Kv, n: &Name) -> Result<Vec<&'static str>, OpErro
     })
     .await?
     {
-        found.push("images being imported");
+        found.push(IMAGES);
     }
     // A member of the store's Raft group leaves it first (its record removed, kept for good), and
     // the removal of its role is over (its records cleared: the node reported it, role removal).
@@ -117,26 +148,14 @@ pub async fn on_node(kv: &impl Kv, n: &Name) -> Result<Vec<&'static str>, OpErro
             "member records cannot be read: no node's membership can be told");
     }
     match members.current(n)?.map(|(_, _, r)| r.kind) {
-        Some(MemberKind::NonVoting) => {
-            found.push("a member record of the store (take its standby-controller role away)")
-        }
-        Some(MemberKind::Controller) => found.push(
-            "a member record of the store (take its controller role away; the store's last \
-             voter is not removed)",
-        ),
+        Some(MemberKind::NonVoting) => found.push(STANDBY_MEMBER),
+        Some(MemberKind::Controller) => found.push(CONTROLLER_MEMBER),
         None => {}
     }
     match members.uncleared(n) {
         Ok(waiting) if waiting.is_empty() => {}
-        Ok(_) => found.push(
-            "a removal of a member role that is not over (its node has not reported the \
-             membership cleared, see `torngat node removals`: wait for it, run `torngatd member \
-             reset` on the node, or end the wait from here with `torngat member forget`, which \
-             erases nothing on the node)",
-        ),
-        Err(_) => found.push(
-            "a removal of a member role that cannot be told (a cleared mark that cannot be read)",
-        ),
+        Ok(_) => found.push(MEMBER_REMOVAL),
+        Err(_) => found.push(MEMBER_REMOVAL_UNREAD),
     }
     // A removal of `compute` that is not over (D5): its instances and its node's report are
     // waited for, or its force; a record that cannot be read is not decided from.
