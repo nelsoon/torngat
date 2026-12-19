@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 use super::*;
 
+mod members;
+
 /// A store of one node, in `dir`, with itself as leader.
 pub(crate) async fn open(dir: &std::path::Path) -> Store {
     let net = TestNet::default();

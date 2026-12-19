@@ -264,8 +264,9 @@ const MEMBERSHIP_READERS: [(&str, &str); 9] = [
     // Q83 a): display only. Force and forget do not read the report.
     ("crates/apiserver/src/removals.rs", "list"),
     // The renewal's pre-check refuses a node that sends no report, or one with an unknown part
-    // (owner's decision Q78 a): only whether there is a report it can read.
-    ("crates/apiserver/src/members.rs", "renew"),
+    // (owner's decision Q78 a): only whether there is a report it can read. One function for the
+    // API's `renew` and the operation `Members.Renew` since #144 S2-3c.
+    ("crates/members/src/admit.rs", "renewable"),
     // openraft's stored membership in a snapshot's head, not the node's report.
     ("crates/peer/src/wire.rs", "decode_head"),
 ];

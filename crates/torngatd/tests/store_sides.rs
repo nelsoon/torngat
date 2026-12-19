@@ -23,9 +23,12 @@
 //! - a function of the serving side calls no method of the store and names no store, only its
 //!   handle (`the_serving_side_calls_no_store_but_through_the_seam`), and the serving side's keys
 //!   are on the handle's lists (`the_serving_side_s_keys_are_on_the_seam_s_lists`);
-//! - the serving code still hands the store to the operations not built yet, through
-//!   `Seam::unbuilt_operation` only, each use listed with the pull request that removes it
-//!   ([`UNBUILT`], `each_unbuilt_operation_is_listed_with_the_pr_that_builds_it`).
+//! - the serving code hands the store to nothing: the accessor of the operations not built yet,
+//!   `Seam::unbuilt_operation`, went with S2-3c, and a use of it would be listed with the pull
+//!   request that removes it ([`UNBUILT`], empty,
+//!   `each_unbuilt_operation_is_listed_with_the_pr_that_builds_it`); the serving files name no
+//!   store, key or key holder but those listed until S2-6
+//!   (`the_serving_program_names_no_key_and_no_store_file`).
 //!
 //! A review aid for the scheduling side: its lists pin what the code does today, its differences
 //! from the seam's planned lists included, so a passing run enforces nothing of it (S2-4 moves its
@@ -131,6 +134,14 @@ const SIDES: &[(&str, &[Side])] = &[
     // operation is its own; what is on a node is checked by the API and again by `Node.Remove`.
     ("crates/seam/src/lib.rs", &[Controller]),
     ("crates/seam/src/on_node.rs", &[Serving, Op("Node.Remove")]),
+    // The operations of S2-3c (#144): the administrator keys' write; the six on member records.
+    // (`Level.Hold`, `crates/seam/src/operations/level.rs`, names no key and calls no store
+    // method itself: `torngat_members::level::set_hold` does, so the file decides no site.)
+    (
+        "crates/seam/src/operations/admin_keys.rs",
+        &[Op("AdminKeys.Replace")],
+    ),
+    ("crates/seam/src/operations/members.rs", &[Op("Members.*")]),
     ("crates/seam/src/operations/remove.rs", &[Op("Node.Remove")]),
     (
         "crates/seam/src/operations/renewal.rs",
@@ -191,22 +202,6 @@ const SIDES: &[(&str, &[Side])] = &[
 /// Functions whose side is not their path's: (file, function, sides). Functions of one name in
 /// one file are one entry.
 const FUNCTIONS: &[(&str, &str, &[Side])] = &[
-    // The API: the writes the spec makes operations of the controller program.
-    (
-        "crates/apiserver/src/admin_keys.rs",
-        "replace",
-        &[Op("AdminKeys.Replace")],
-    ),
-    (
-        "crates/apiserver/src/members.rs",
-        "follow_roles",
-        &[Op("Members.*")],
-    ),
-    (
-        "crates/apiserver/src/members.rs",
-        "renew",
-        &[Op("Members.*")],
-    ),
     // The controller's round: the passes that stay with the keys and the resource passes.
     (
         "crates/controller/src/lib.rs",
@@ -378,14 +373,18 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     (
         "crates/members/src/admit.rs",
         "admissible",
-        &[Serving, Controller],
+        &[Serving, Controller, Op("Members.*")],
     ),
     (
         "crates/members/src/admit.rs",
         "controller_checks",
-        &[Serving, Controller],
+        &[Serving, Controller, Op("Members.*")],
     ),
-    ("crates/members/src/admit.rs", "get", &[Serving, Controller]),
+    (
+        "crates/members/src/admit.rs",
+        "get",
+        &[Serving, Controller, Op("Members.*")],
+    ),
     (
         "crates/members/src/cleared.rs",
         "clear_report_time",
@@ -777,6 +776,22 @@ fn seam_methods(src: &str) -> BTreeMap<String, Method> {
 
 /// The `pub` functions of `impl <ty>` in `src`, outside test code.
 fn methods_of(src: &str, ty: &str) -> BTreeMap<String, Method> {
+    signatures_of(src, ty)
+        .into_iter()
+        .map(|(name, sig)| {
+            let names = |w: &str| sig.iter().any(|x| is_ident(Some(x), w));
+            let method = Method {
+                writes: names("Precondition") || names("Transaction"),
+                keyed: names("Key") || names("Prefix") || names("Transaction"),
+            };
+            (name, method)
+        })
+        .collect()
+}
+
+/// The `pub` functions of `impl <ty>` in `src`, outside test code, each with its signature's
+/// tokens (from `fn`: its parameters and return type, up to the body).
+fn signatures_of(src: &str, ty: &str) -> Vec<(String, Vec<Tok>)> {
     let (t, _) = strip_tests(&lex(src));
     let at = (0..t.len())
         .find(|&i| {
@@ -784,11 +799,11 @@ fn methods_of(src: &str, ty: &str) -> BTreeMap<String, Method> {
         })
         .unwrap_or_else(|| panic!("impl {ty}"));
     let end = close(&t, at + 2);
-    let mut out = BTreeMap::new();
+    let mut out = Vec::new();
     let mut i = at + 3;
     while i < end {
         if is_punct(t.get(i), '{') {
-            // A function's body: nothing in it is a method of the store.
+            // A function's body: nothing in it is a method of the type.
             i = close(&t, i) + 1;
             continue;
         }
@@ -802,16 +817,8 @@ fn methods_of(src: &str, ty: &str) -> BTreeMap<String, Method> {
             is_ident(t.get(k), "fn"),
             t.get(k + 1),
         ) {
-            // The signature: parameters and return type, up to the body.
             let body = (k..end).find(|&j| is_punct(t.get(j), '{')).unwrap_or(end);
-            let names = |w: &str| t[k..body].iter().any(|x| is_ident(Some(x), w));
-            out.insert(
-                name.clone(),
-                Method {
-                    writes: names("Precondition") || names("Transaction"),
-                    keyed: names("Key") || names("Prefix") || names("Transaction"),
-                },
-            );
+            out.push((name.clone(), t[k..body].to_vec()));
             i = body;
             continue;
         }
@@ -1994,43 +2001,12 @@ fn the_key_prefixes_of_each_side_are_pinned() {
     assert!(differ.is_empty(), "the lists the scan finds now:{differ}");
 }
 
-/// The uses of `Seam::unbuilt_operation` (#144 S2-2, owner's decision Q331 a: the three
-/// operations of S2-2 are built, and the two of S2-3a-1, `Node.RenewCertificate` and
-/// `Member.FirstCertificates`; the others still take the store): (file, function, the
-/// operation it hands the store to, the pull request of step 2 that builds it and removes the
-/// use).
-const UNBUILT: &[(&str, &str, &str, &str)] = &[
-    (
-        "crates/apiserver/src/admin_keys.rs",
-        "replace",
-        "AdminKeys",
-        "S2-3c",
-    ),
-    (
-        "crates/apiserver/src/members.rs",
-        "follow_roles",
-        "Members",
-        "S2-3c",
-    ),
-    (
-        "crates/apiserver/src/members.rs",
-        "renew",
-        "Members",
-        "S2-3c",
-    ),
-    (
-        "crates/apiserver/src/removals.rs",
-        "end",
-        "Members",
-        "S2-3c",
-    ),
-    (
-        "crates/apiserver/src/settings.rs",
-        "put_level",
-        "LevelHold",
-        "S2-3c",
-    ),
-];
+/// The uses of `Seam::unbuilt_operation` (#144 S2-2, owner's decision Q331 a): (file, function,
+/// the operation it handed the store to, the pull request of step 2 that built it and removed the
+/// use). Empty since S2-3c built the last three, `Members.*`, `AdminKeys.Replace` and
+/// `Level.Hold`, and removed the accessor; kept, with its test, so that it cannot come back
+/// unlisted.
+const UNBUILT: &[(&str, &str, &str, &str)] = &[];
 
 /// Keys a serving function that writes names only in a condition of its transaction, never in
 /// an operation: (file, function, family). The scan counts every key of a function that writes as
@@ -2051,36 +2027,19 @@ const CONDITION_ONLY: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The pull request that builds each operation of `torngat_seam::Unbuilt`.
-const BUILT_BY: &[(&str, &str)] = &[
-    ("AdminKeys", "S2-3c"),
-    ("LevelHold", "S2-3c"),
-    ("Members", "S2-3c"),
-];
+/// The pull request that builds each operation of `torngat_seam::Unbuilt`: none left since
+/// S2-3c (#144).
+const BUILT_BY: &[(&str, &str)] = &[];
 
 /// S2-2 (spec-144-step2 5.3, test 2's ground): no function of the serving side calls a method of
 /// the store itself or names a store (the type, a field or a binding of one): it reaches the
-/// store through its handle, `torngat_seam::Seam`, whose every call is checked against its lists,
-/// or hands it to an operation not built yet through `Seam::unbuilt_operation`, which names no
-/// store. Functions shared with another side count (they take `&impl Kv`).
+/// store through its handle, `torngat_seam::Seam`, whose every call is checked against its lists
+/// (since S2-3c there is no accessor for an operation not built yet). Functions shared with another
+/// side count (they take `&impl Kv`).
 #[test]
 fn the_serving_side_calls_no_store_but_through_the_seam() {
-    let serving: Vec<_> = SCAN
-        .sites
-        .iter()
-        .filter(|((f, g), _)| sides_of(f, g).is_some_and(|s| s.contains(&Serving)))
-        .collect();
-    let direct: Vec<_> = serving
-        .iter()
-        .filter(|(_, s)| s.direct || s.names_store)
-        .map(|((f, g), s)| {
-            format!(
-                "\n    {f} {g}: {}{}",
-                if s.direct { "calls the store " } else { "" },
-                if s.names_store { "names a store" } else { "" }
-            )
-        })
-        .collect();
+    let serving = serving_sites();
+    let direct = reaching_the_store(&serving);
     assert!(
         direct.is_empty(),
         "serving functions that reach the store itself:{}",
@@ -2138,6 +2097,258 @@ fn the_serving_side_calls_no_store_but_through_the_seam() {
     assert_eq!(named, [true, false, true]);
 }
 
+/// The sites of the serving side.
+fn serving_sites() -> Vec<(&'static (String, String), &'static Site)> {
+    SCAN.sites
+        .iter()
+        .filter(|((f, g), _)| sides_of(f, g).is_some_and(|s| s.contains(&Serving)))
+        .collect()
+}
+
+/// Of `serving`, the functions that call the store itself or name a store, each said.
+fn reaching_the_store(serving: &[(&(String, String), &Site)]) -> Vec<String> {
+    serving
+        .iter()
+        .filter(|(_, s)| s.direct || s.names_store)
+        .map(|((f, g), s)| {
+            format!(
+                "\n    {f} {g}: {}{}",
+                if s.direct { "calls the store " } else { "" },
+                if s.names_store { "names a store" } else { "" }
+            )
+        })
+        .collect()
+}
+
+/// What the serving files still name until a later pull request of step 2 removes it: (file,
+/// word, that pull request). Until S2-6 takes the serving program out of the controller's process,
+/// the control service holds the `Controller` value (its store, CA and platform key in it) and the
+/// server certificates' renewer the controller program's `OwnNode` (the CA and the store), and
+/// keeps its own keys in `pki/`, beside the CA's, until S2-6 moves them to the serving program's
+/// directory (spec-144-step2 8.2); the clean-up of the uploads reads the images through the
+/// `Controller` value it is given (docs/SECURITY-NOTES.md, the three programs).
+const SERVING_NAMES_UNTIL: &[(&str, &str, &str)] = &[
+    ("crates/controller/src/service.rs", "Controller", "S2-6"),
+    ("crates/controller/src/uploads.rs", "Controller", "S2-6"),
+    ("crates/torngatd/src/certs.rs", "OwnNode", "S2-6"),
+    ("crates/torngatd/src/certs.rs", "pki", "S2-6"),
+];
+
+/// The words of `t` (code without comments and tests) that name a key, a holder of a key or of the
+/// store, the CA, or the store's or the keys' files: `torngat_keys`, `PlatformKey`, `platform_key`;
+/// the CA's forms (`Ca`, a field or binding `ca` but the module path `torngat_pki::ca::` of the
+/// CSR's helpers, the module `controller_keys::` but a field of that name, a `sign_` method); the
+/// holders
+/// `OwnNode`, `Secrets` and the type `Controller` (not a variant: `MemberKind::Controller`,
+/// `Role::Controller` are not it, `crate::Controller` and `torngat_controller::Controller` are);
+/// the module of the key files and its names (`key_files`, `PLATFORM_KEY`, `PKI_DIR`); and, in
+/// each `/`-separated part of a literal, the files and directories `ca.key`, `platform.key`,
+/// `pki`, `keys`, `store`, and any other part that ends in `.key` (said as `.key`) but the serving
+/// program's own server keys, `controller.key` and `api.key` (owner's decision Q364 c: the key is
+/// the serving program's, the controller program signs its CSR; spec-144-step2 8.2).
+fn names_a_key_or_a_store_file(t: &[Tok]) -> BTreeSet<&'static str> {
+    const WORDS: &[&str] = &[
+        "torngat_keys",
+        "PlatformKey",
+        "platform_key",
+        "Ca",
+        "OwnNode",
+        "Secrets",
+        "key_files",
+        "PLATFORM_KEY",
+        "PKI_DIR",
+    ];
+    const FILES: &[&str] = &["ca.key", "platform.key", "pki", "keys", "store"];
+    const OWN_KEYS: &[&str] = &["controller.key", "api.key"];
+    let mut out = BTreeSet::new();
+    for (i, x) in t.iter().enumerate() {
+        match x {
+            Tok::Ident(w) => {
+                let path_next = is_punct(t.get(i + 1), ':') && is_punct(t.get(i + 2), ':');
+                if let Some(found) = WORDS.iter().find(|k| **k == w.as_str()) {
+                    out.insert(*found);
+                } else if w == "ca" && !path_next {
+                    out.insert("ca");
+                } else if w == "controller_keys" && path_next {
+                    out.insert("controller_keys");
+                } else if w.starts_with("sign_") {
+                    out.insert("sign_");
+                } else if w == "Controller" {
+                    // After `<x>::`: the type only under a crate's path.
+                    let path = is_punct(t.get(i.wrapping_sub(1)), ':')
+                        && is_punct(t.get(i.wrapping_sub(2)), ':');
+                    let krate = matches!(t.get(i.wrapping_sub(3)),
+                        Some(Tok::Ident(p)) if p == "crate" || p == "torngat_controller");
+                    if !path || krate {
+                        out.insert("Controller");
+                    }
+                }
+            }
+            Tok::Str(v) => {
+                for part in v.split('/') {
+                    if let Some(found) = FILES.iter().find(|k| **k == part) {
+                        out.insert(*found);
+                    } else if part.ends_with(".key") && !OWN_KEYS.contains(&part) {
+                        out.insert(".key");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// #144 S2-3c (spec-144-step2 10.1, test 1): the serving program names no key and no store file.
+/// (1) No function of the serving side calls the store itself or names a store: the scan of
+/// `the_serving_side_calls_no_store_but_through_the_seam`, with no accessor left to pass through.
+/// (2) The accessor of the operations not built yet is gone: `unbuilt_operation` and `Unbuilt`
+/// are named in no production file under `crates/`, and no `pub fn` of `impl Seam` answers a
+/// `Store` or Raft. (3) The serving files (the paths of [`SIDES`] with the serving side), without
+/// their comments and tests, name no key, key holder, CA or store file
+/// ([`names_a_key_or_a_store_file`]) but what [`SERVING_NAMES_UNTIL`] lists, checked both ways
+/// (each listed word found, each found word listed). A source check: a key reached under another
+/// name would pass it; the handle's checks at run time are the boundary.
+#[test]
+fn the_serving_program_names_no_key_and_no_store_file() {
+    let direct = reaching_the_store(&serving_sites());
+    assert!(
+        direct.is_empty(),
+        "serving functions that reach the store itself:{}",
+        direct.concat()
+    );
+    let files = read_files(&root());
+    let accessor: Vec<_> = files
+        .iter()
+        .filter(|f| {
+            f.toks
+                .iter()
+                .any(|x| is_ident(Some(x), "unbuilt_operation") || is_ident(Some(x), "Unbuilt"))
+        })
+        .map(|f| f.path.as_str())
+        .collect();
+    assert!(accessor.is_empty(), "the accessor is named in {accessor:?}");
+    let seam = std::fs::read_to_string(root().join("crates/seam/src/lib.rs")).unwrap();
+    let gives = seam_returns(&seam);
+    assert!(
+        gives.len() > 20,
+        "the scan read {} methods of Seam",
+        gives.len()
+    );
+    let store: Vec<_> = gives
+        .iter()
+        .filter(|(_, ret)| ret.iter().any(|w| w == "Store" || w.contains("Raft")))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        store.is_empty(),
+        "methods of Seam that give the store or Raft: {store:?}"
+    );
+    // (3)
+    let serving = |p: &str| path_of(p).is_some_and(|(_, s)| s.contains(&Serving));
+    let found: BTreeSet<(String, &str)> = files
+        .iter()
+        .filter(|f| serving(&f.path))
+        .flat_map(|f| {
+            names_a_key_or_a_store_file(&f.toks)
+                .into_iter()
+                .map(|w| (f.path.clone(), w))
+        })
+        .collect();
+    let listed: BTreeSet<(String, &str)> = SERVING_NAMES_UNTIL
+        .iter()
+        .map(|(f, w, _)| (f.to_string(), *w))
+        .collect();
+    let new: Vec<_> = found.difference(&listed).collect();
+    let gone: Vec<_> = listed.difference(&found).collect();
+    assert!(
+        new.is_empty() && gone.is_empty(),
+        "serving files that name a key, a key holder or a store file, not listed in \
+         SERVING_NAMES_UNTIL: {new:?}; listed and no longer named: {gone:?}"
+    );
+    assert!(SERVING_NAMES_UNTIL.iter().all(|(_, _, pr)| *pr == "S2-6"));
+    // The matcher itself: each form is seen, and only as itself.
+    let seen = names_a_key_or_a_store_file(&lex(
+        "use torngat_keys::Secret; Arc<PlatformKey>; self.platform_key; let a: &Ca = x; \
+         let C { ca, s } = c; crate::controller_keys::send(); k.sign_peer(p); ctl: OwnNode; \
+         use crate::{Controller, x}; torngat_controller::Controller::new(); \
+         d.join(\"ca.key\"); d.join(\"platform.key\"); d.join(\"pki\"); d.join(\"keys\"); \
+         d.join(\"store\"); s: Secrets; d.join(torngat_controller::key_files::PLATFORM_KEY); \
+         d.join(PKI_DIR); d.join(\"node/other.key\")",
+    ));
+    let all: BTreeSet<&str> = [
+        "torngat_keys",
+        "PlatformKey",
+        "platform_key",
+        "Ca",
+        "ca",
+        "controller_keys",
+        "sign_",
+        "OwnNode",
+        "Controller",
+        "Secrets",
+        "key_files",
+        "PLATFORM_KEY",
+        "PKI_DIR",
+        "ca.key",
+        "platform.key",
+        "pki",
+        "keys",
+        "store",
+        ".key",
+    ]
+    .into();
+    assert_eq!(seen, all);
+    // A path in one literal: each of its parts.
+    for (path, parts) in [
+        ("keys/platform.key", &["keys", "platform.key"][..]),
+        ("pki/ca.key", &["pki", "ca.key"][..]),
+        ("/var/lib/torngat/store/x", &["store"][..]),
+    ] {
+        let seen = names_a_key_or_a_store_file(&lex(&format!("d.join(\"{path}\")")));
+        assert_eq!(seen, parts.iter().copied().collect(), "{path}");
+    }
+    assert!(
+        names_a_key_or_a_store_file(&lex(
+            "MemberKind::Controller; Role::Controller; CaError; cab; resign(x); my_platform_key; \
+             x.store(); \"the store\"; \"cakey\"; storage; torngat_pki::ca::node_key(); \
+             S { controller_keys: None }; d.join(\"api.key\"); d.join(\"tls/controller.key\")"
+        ))
+        .is_empty()
+    );
+    // And the check of what a method of Seam gives.
+    let r = seam_returns(
+        "pub struct Seam; impl Seam { pub fn a(&self) -> &Store { x } \
+         pub async fn b(&self) -> Result<u64, E> { y } fn c(&self) -> Raft { z } \
+         pub fn d(&self) -> openraft::Raft<T> where T: X { w } }",
+    );
+    let names: Vec<_> = r.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "b", "d"]);
+    assert!(r[0].1.contains(&"Store".to_string()) && r[2].1.contains(&"Raft".to_string()));
+}
+
+/// The `pub` functions of `impl Seam` in `src` (outside test code), each with the words of its
+/// return type (none for a function that returns nothing).
+fn seam_returns(src: &str) -> Vec<(String, Vec<String>)> {
+    signatures_of(src, "Seam")
+        .into_iter()
+        .map(|(name, sig)| {
+            let arrow = (0..sig.len())
+                .find(|&j| is_punct(sig.get(j), '-') && is_punct(sig.get(j + 1), '>'));
+            let ret = arrow.map_or_else(Vec::new, |a| {
+                sig[a + 2..]
+                    .iter()
+                    .take_while(|x| !is_ident(Some(x), "where"))
+                    .filter_map(|x| match x {
+                        Tok::Ident(w) => Some(w.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            (name, ret)
+        })
+        .collect()
+}
 /// S2-2: the keys the scan finds on the serving side are on the serving program's lists, the ones
 /// its handle enforces (`torngat_seam::SERVING_READS`, `SERVING_WRITES`): a family read whole
 /// (`platform/raft/`) must be readable whole.
