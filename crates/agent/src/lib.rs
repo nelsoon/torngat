@@ -3984,12 +3984,13 @@ mod tests {
     /// names a storage or unit tool.
     #[test]
     fn no_drop_in_the_agent_runs_a_tool() {
-        const REVIEWED: [&str; 10] = [
+        const REVIEWED: [&str; 11] = [
             "Aborting",      // aborts a task of this process
             "Attached",      // counts a console session
             "Attestation",   // flushes TPM handles
             "Conn",          // ends this process's own tpm-helper child
             "Counted",       // counts metadata requests
+            "EkReadFails",   // tests only: sets a thread-local flag back
             "FileDisk",      // tests only: unlocks its lock file
             "FormatRunning", // ends a volume format's count in `storage::Formats`; runs no tool
             "Hub",           // aborts its console tasks
