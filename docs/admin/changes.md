@@ -32,6 +32,17 @@ node; without them no update can be made.
   knows, is answered `UNAVAILABLE`, "no controller leads now, or this one cannot reach it: run the command again",
   where it said "retry". It names no controller. Run `torngatd join` or `torngatd renew` again a few seconds later.
 
+## A new member follows a lead that moved before its first data
+
+- A controller or standby being added takes its first copy of the store only from the controller that led when it
+  was added. If the lead moved to another controller before that copy arrived, the new member stayed empty, a
+  `learner` in `torngat member list`, until `torngat member renew`. Now, while it has no data, it asks that controller
+  every 10 seconds which controller leads, and takes its copy from the one named. Nothing changes once it has data.
+- While a new member has no data, its log says at warn, once a minute, why the controller it was named named no
+  leader, and that it closed connections from an address that is not a member's. See
+  [Troubleshooting](troubleshooting.md#controller-members).
+- The controllers already answer this question; no step is needed when updating.
+
 ## A volume being formatted is grown only once its format ended
 
 - A volume whose first format still runs (left running by a pass of the node that was cut) is grown on its node only

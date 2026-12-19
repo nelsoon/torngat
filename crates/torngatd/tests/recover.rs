@@ -1351,10 +1351,11 @@ fn trees(d: &Path) -> [BTreeMap<PathBuf, Option<Vec<u8>>>; 2] {
 /// named exactly, a wrong confirmation, no or a bad administrator key, a standby to keep that is a
 /// controller or whose node no longer holds the role, the state directory held by a running
 /// torngatd, a store of another cluster uid than `node.json`'s, a cluster CA in `pki/` that is not
-/// the node's own, a platform key that is not the stored one, stored settings this release does
-/// not read, a voter without a member record or without a pinned peer key, a node that is not a
-/// controller, a controller that is the only voter, and one that is not a voter in every
-/// membership it holds (the refusal names the way out: a backup).
+/// the node's own, a platform key that is not the stored one, a wrong confirmation with a temp
+/// file of the platform key that a crash left (which the checks leave), stored settings this
+/// release does not read, a voter without a member record or without a pinned peer key, a node
+/// that is not a controller, a controller that is the only voter, and one that is not a voter in
+/// every membership it holds (the refusal names the way out: a backup).
 #[test]
 fn a_recovery_refused_leaves_the_node_as_it_was() {
     let lost = Lost::new();
@@ -1457,6 +1458,12 @@ fn a_recovery_refused_leaves_the_node_as_it_was() {
         },
         "is not the platform key the store records",
     );
+    // A second copy of the platform key that a crash while saving left: the checks read the key
+    // and leave the copy where it is.
+    let tmp = common::file_of(d, "keys/platform.tmp");
+    std::fs::write(&tmp, "half").unwrap();
+    refused(&both, "12345678\n", "not recovered");
+    std::fs::remove_file(&tmp).unwrap();
     assert!(
         said(&lost.recover(&Lost::without(), "no\n"))
             .1

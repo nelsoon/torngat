@@ -1,7 +1,8 @@
 //! The controller program's operations that use the cluster CA (#144 S2-3a-1, owner's decisions
 //! Q363 a, Q365 c, Q366 a): `Node.RenewCertificate` and `Member.FirstCertificates`; and the
 //! join's five (S2-3a-2, owner's decisions Q371 a, Q372 a), `Join.FileKey`, `Join.Begin`,
-//! `Join.Finish`, `Join.Resume` and `Join.RenewWithToken`. The seam defines them;
+//! `Join.Finish`, `Join.Resume` and `Join.RenewWithToken`; and `Server.Certificate` (Q364 c), a
+//! controller's own two server certificates. The seam defines them;
 //! `torngat_controller` implements them with the store and the CA, and a [`Seam`] given that
 //! implementation ([`Seam::with_operations`]) calls it. S2-5's socket client is a second
 //! implementation of the same trait.
@@ -18,6 +19,7 @@ use std::pin::Pin;
 
 use time::OffsetDateTime;
 use torngat_api::Name;
+use torngat_pki::ServerRole;
 use torngat_store::NodeId;
 use uuid::Uuid;
 
@@ -98,6 +100,16 @@ pub trait Operations: Send + Sync {
         csr_der: Vec<u8>,
         peer: Option<SocketAddr>,
     ) -> OpFuture<'_, Certificate>;
+
+    /// `Server.Certificate` (#144 Q364 c): a certificate for this controller's own server role
+    /// `role` (`controller.torngat`, its control and join endpoints'; `api.torngat`, its API's),
+    /// for the key of `csr_der`, whose signature proves the caller holds it. The caller (the
+    /// serving half) makes and keeps the key; it never comes here. Unlike the others, it confirms
+    /// no leadership and reads no store, by design (docs/SECURITY-NOTES.md, **leader-only
+    /// work**): every voter serves both roles and only one leads, a controller promoted makes its
+    /// first pair while still a learner, and a leader just deposed must still renew its own.
+    /// Nothing is checked but the CSR: no record of the keys signed for, no bound (S2-N7).
+    fn server_certificate(&self, role: ServerRole, csr_der: Vec<u8>) -> OpFuture<'_, Certificate>;
 }
 
 /// Without the operations: `RenewCertificate`'s refusal.
@@ -105,3 +117,5 @@ pub(crate) const NO_RENEWAL: &str = "this controller does not renew certificates
 /// Without the operations: `IssueMemberCertificates`'s refusal.
 pub(crate) const NO_MEMBER_CERTIFICATES: &str =
     "this controller does not issue member certificates";
+/// Without the operations: `Server.Certificate`'s refusal.
+pub(crate) const NO_SERVER_CERTIFICATES: &str = "this controller does not sign server certificates";
