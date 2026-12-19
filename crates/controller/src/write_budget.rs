@@ -94,11 +94,14 @@ impl State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
     /// Charged writes served: with [`Mode::CountOnly`] this includes the `over` ones, which are
-    /// served all the same (in [`Mode::Enforce`] they are refused and not counted here).
+    /// served all the same (in [`Mode::Enforce`] they are refused and not counted here;
+    /// `Volume.Key`'s are served and not counted here either, see `over`).
     pub charged: u64,
     pub exempt: u64,
     /// Charges that found the bucket empty (refused in [`Mode::Enforce`], served in
-    /// [`Mode::CountOnly`]).
+    /// [`Mode::CountOnly`]). `Volume.Key`'s writes are charged after they were made
+    /// ([`Spend::made`]): in [`Mode::Enforce`] those are counted here and not in `charged`, and
+    /// were served all the same.
     pub over: u64,
     /// Distinct nodes among them.
     pub nodes_over: usize,
@@ -403,6 +406,17 @@ impl Spend<'_> {
                 wait.max(MIN_RETRY),
             )
         })
+    }
+
+    /// `writes` charged writes already proposed (`Volume.Key`'s, which the control service charges
+    /// after the call: #144 S2-3b, owner's decision Q367 a): a token for each, as
+    /// [`Spend::charged`] takes it, never refused. One that finds the bucket empty is counted as
+    /// over (and, under [`Mode::Enforce`], not as charged): the write was made all the same.
+    pub fn made(&self, writes: u8) {
+        for _ in 0..writes {
+            // Already made: a refusal would refuse nothing.
+            let _over = self.budget.charge(self.node);
+        }
     }
 
     /// A write that gives back is about to be proposed: never refused.

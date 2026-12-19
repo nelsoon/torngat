@@ -139,7 +139,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   calls (`Register`, the reports, `GetVolumeKey`) to 16 in flight, by the node's id; more wait.
   `crates/controller/src/write_budget.rs` counts the store writes each node's calls cause against a
   bucket of 200, refilled at 5 a second (#158): today it only counts and logs, once a minute when
-  anything moved; nothing is refused.
+  anything moved; nothing is refused. A key request's writes (`GetVolumeKey`: its project's key
+  record and its volume's, each made once) are charged after the call, as many as `Volume.Key`
+  says it proposed, and are never refused (#144 S2-3b, owner's decision Q367 a).
 - A node is its name and its unique id (#181): its join makes one id and writes it into the node's identity
   (`NodeIdentity.node_uid`) and its record (`metadata.uid`) in the same write; `torngatd init`, for the first node,
   writes one id into both in two writes (an offline command).
@@ -1159,7 +1161,8 @@ index and the leader's passes. Since S2-2 the serving code (the API, the control
 node index and its `Sync` streams, and since S2-3a-2 the join endpoint) reaches the store only
 through the serving program's handle, `torngat_seam::Seam` (`crates/seam`), which checks every
 call against the serving program's lists below, and does the three operations of S2-2, the two
-of S2-3a-1, the join's five of S2-3a-2 and a voter's `Server.Certificate` (Q364 c) through it; `Members.*`,
+of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c) and
+`Volume.Key` (S2-3b) through it; `Members.*`,
 `AdminKeys.Replace` and `Level.Hold` still take the store, through the handle's one accessor for
 them (`Seam::unbuilt_operation`, each use listed with the pull request that builds its
 operation). The handle is called in process: no socket,
@@ -1277,6 +1280,28 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   bound, so a taken-over serving program can have either name signed for a key of its own, as
   often as it asks; it already holds both keys. The member's form (a member without the CA,
   which asks the leader on its peer connection) is not an operation of the handle yet (S2-6).
+- **The operation that uses the platform key** (S2-3b, owner's decisions Q363 a, Q365 c,
+  Q367 a; built): `Volume.Key`, defined in `crates/seam` (`torngat_seam::PlatformKeyOperations`),
+  implemented in `crates/controller/src/volume_keys.rs` (`VolumeKeys`, with the store and the
+  platform key) and given to every controller's handle by `Controller::new` (a controller without
+  the CA too: not a method of the operations that sign). The control service's `GetVolumeKey`
+  authenticates the node, takes a place of its writing calls, parses the request, asks the
+  operation with the node's name, the id of its enrollment and the volume, charges the writes the
+  answer counts to the node's budget, and answers the key or the refusal; it names no platform
+  key and not the release rule. The operation checks on its own reads, in the order the endpoint
+  did (the volume on the caller's pool by its id, the node in service, the volume in use and
+  attached or being imported or filled, a formatted volume without a key record, a tombstone),
+  makes the project's key record and the volume's with `Absent` (a tombstone written meanwhile
+  wins), confirms its leadership, unwraps the key, logs it given or refused, and answers the key
+  (erased when dropped, never shown) or the refusal, with the number of writes it proposed (0 to
+  2, a lost race and a refused call included). Every code and message a node gets is the one it
+  got before. Limit (S2-N7): the controller program takes the serving program's word for the
+  caller, and every fact it checks is in a record the serving program writes; a taken-over
+  serving program can obtain the key of any volume whose key record is not a tombstone, one call
+  at a time, each logged, by rewriting first the volume's record (its phase, deletion, attachment
+  and pool) and its pool's `node` and `node_uid`, and can have a key made for a volume whose
+  key record is missing by clearing `formatted` and `format_started` in the volume's record; it
+  cannot write a key record or a tombstone. The operation has no limit of its own on calls.
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
   heard, every 500 ms, on a socket of its own (Q311 a).
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
