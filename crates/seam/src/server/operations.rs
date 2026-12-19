@@ -22,7 +22,7 @@ use torngat_api::{Name, Scope};
 use torngat_proto::seam::v1;
 use uuid::Uuid;
 
-use super::{Server, conn, holding, invalid, place, to_its_end};
+use super::{Messages, Server, conn, invalid, place, stream, to_its_end};
 use crate::wire::{self, Wire, WireError};
 use crate::{OpError, Seam};
 
@@ -52,15 +52,7 @@ impl Ops {
     }
 }
 
-type Parts = tokio_stream::Iter<std::vec::IntoIter<Result<v1::BackupPart, Status>>>;
-
-/// `parts`, their answer holding `place` until the last is sent.
-fn parts(parts: Vec<v1::BackupPart>, place: impl Send + Sync + 'static) -> Response<Parts> {
-    holding(
-        tokio_stream::iter(parts.into_iter().map(Ok).collect::<Vec<_>>()),
-        place,
-    )
-}
+type Parts = Messages<v1::BackupPart>;
 
 #[tonic::async_trait]
 impl v1::operations_server::Operations for Ops {
@@ -205,7 +197,7 @@ impl v1::operations_server::Operations for Ops {
     async fn backup_make(&self, _: Request<v1::BackupRequest>) -> Result<Response<Parts>, Status> {
         let Ok(backup) = self.0.backups.clone().try_acquire_owned() else {
             let busy = Err(OpError::Conflict(crate::BACKUP_BUSY.into()));
-            return Ok(parts(wire::backup_parts(busy), ()));
+            return Ok(stream(wire::backup_parts(busy), ()));
         };
         let reading = place(&self.0.readings, "full readings")?;
         let seam = self.0.seam.clone();
@@ -213,6 +205,6 @@ impl v1::operations_server::Operations for Ops {
             tokio::spawn(async move { (seam.make_backup().await, (backup, reading)) })
                 .await
                 .map_err(|_| Status::internal("a backup's task failed"))?;
-        Ok(parts(wire::backup_parts(made), held))
+        Ok(stream(wire::backup_parts(made), held))
     }
 }

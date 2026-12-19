@@ -1060,11 +1060,20 @@ mod operations {
             a.finish()
         };
         assert_eq!(assemble(parts.clone()).unwrap(), sealed);
-        let mut longer = parts.clone();
-        longer.push(v1::BackupPart {
+        let extra = v1::BackupPart {
             part: Some(v1::backup_part::Part::Chunk(vec![0])),
-        });
+        };
+        let mut longer = parts.clone();
+        longer.push(extra.clone());
         assert!(assemble(longer).is_err());
+        // Refused when it comes, not gathered and refused at the end.
+        let BackupFirst::Follows(mut a) = backup_first(parts[0].clone()).unwrap() else {
+            panic!("a backup follows");
+        };
+        for p in &parts[1..] {
+            a.push(p.clone()).unwrap();
+        }
+        assert!(a.push(extra).is_err());
         let mut shorter = parts.clone();
         shorter.pop();
         assert!(assemble(shorter).is_err());

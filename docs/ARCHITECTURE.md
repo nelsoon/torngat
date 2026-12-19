@@ -1182,9 +1182,10 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The handle is called in process: no socket,
 no second program yet (S2-5, S2-6). The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 2 since S2-5b, with its conversions in
-`torngat_seam::wire`), and since S2-5b a server and a client of its store calls
-(`torngat_seam::server`, `torngat_seam::client`) that only tests run yet. The scheduling code still calls the store itself (S2-4).
+(`crates/proto/proto/seam.proto`, protocol 3 since S2-5c, with its conversions in
+`torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
+its operations and `Backup.Make` (`torngat_seam::server`, `torngat_seam::client`), that only
+tests run yet. The scheduling code still calls the store itself (S2-4).
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
@@ -1237,7 +1238,13 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   progress requests waiting per watch; one over is refused at once (`RESOURCE_EXHAUSTED`), and
   the client waits on its side. A call holds its place until its answer is sent, not only until
   it is made; the client's write holds its own until the write ends, also when its caller goes
-  away, so that a write of a client of this version is never refused. A read is not covered: one
+  away, so that a write of a client of this version is never refused; an operation likewise
+  (S2-5c), each refusal inside its answer, never a status (no operation answers
+  `FAILED_PRECONDITION`, the protocol number's refusal, on which the client's program ends). A
+  lost answer of an operation is `OpError::Store(Unavailable)`, `Volume.Key`'s counted 2 writes.
+  `Backup.Make` is a stream: its length, then chunks of at most 1 MiB that must add up to it; one
+  at a time on the server, a second answered `conflict` with the API's text, and one of the 4
+  full readings. A read is not covered: one
   its caller cancels gives the client's place back before the server has seen the stream reset,
   so a call sent in that moment can be refused (`RESOURCE_EXHAUSTED`). The server's HTTP/2
   limits are the peer listener's (`torngat_proto::http2`). When the server stops it lets calls
@@ -1258,7 +1265,12 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   record), `AdminKeys.Replace`,
   `Level.Hold`, and `Node.ProveBoot` asked the other way, by the controller program of the
   serving program, which relays it to the node. The controller program checks each one's
-  evidence itself. It takes the serving program's word for the rest (Q286 a): a taken-over
+  evidence itself. `Backup.Make` (Q383 c, S2-5c) is a trait of the seam, `BackupOperations`,
+  implemented by `torngatd`'s `Backups` (it confirms its own leadership and seals for the
+  recovery code) and given to the API's handle. On the seam's wire since S2-5c: the S2-2 three,
+  the signing two, the join's five, `Server.Certificate`, `Volume.Key` and `Backup.Make`; the
+  S2-3c eight come in S2-5d, `Node.ProveBoot` after S2-4 (pinned by
+  `the_list_of_operations_is_pinned`). It takes the serving program's word for the rest (Q286 a): a taken-over
   serving program can do what the administrator can.
 - **The operations of S2-2** (no key involved; owner's decisions Q320 a, Q322 a, Q323 a,
   Q332 a; built, in `crates/seam/src/operations/`): `Volume.DestroyKey` (the last step of a

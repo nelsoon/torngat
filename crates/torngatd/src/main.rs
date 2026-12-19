@@ -2785,7 +2785,7 @@ async fn start_services(
         .with_cluster(*uid)
         .with_leader(leader.clone())
         .with_placement_hold(torngat_controller::PLACEMENT_HOLD);
-    let backups = torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone()))
+    let backup_seam = torngat_seam::Seam::serving(ctl.store.clone(), Some(node.clone()))
         .with_backup_operations(Arc::new(backup::Backups {
             store: store.clone(),
             platform_key,
@@ -2823,7 +2823,7 @@ async fn start_services(
         // `Backup.Make`, the controller program's operation (#144 S2-5c, Q383 c), through a
         // handle given it.
         backup: torngat_apiserver::Backup::new(move || {
-            let seam = backups.clone();
+            let seam = backup_seam.clone();
             async move {
                 seam.make_backup()
                     .await
