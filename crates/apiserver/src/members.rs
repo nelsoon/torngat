@@ -31,7 +31,7 @@ use torngat_api::node::{
 };
 use torngat_members::admit::Grant;
 use torngat_members::{MemberError, Members, NewMember};
-use torngat_seam::Unbuilt;
+use torngat_seam::OpError;
 
 use crate::handlers::{decode, name, node_key};
 use crate::{ApiError, AppState};
@@ -301,62 +301,19 @@ pub(crate) async fn renew(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("platform/nodes/{n}")))?;
     let found: Node = decode(&st, v)?;
-    if found.status.phase == NodePhase::Decommissioned {
-        return Err(ApiError::FailedPrecondition(format!(
-            "node {n} is being removed"
-        )));
-    }
-    if !found.spec.roles.contains(&Role::StandbyController) {
-        return Err(ApiError::FailedPrecondition(format!(
-            "node {n} does not hold the role standby-controller: only a standby controller's \
-             membership is renewed"
-        )));
-    }
-    // The new member is made under these checks: refused now, with the reason, rather than left
-    // with the role and no membership.
+    // The new member is made under the checks of the role's grant: refused now, with the reason,
+    // rather than left with the role and no membership. The same rules as the operation's, which
+    // runs them again on its own reads (`torngat_members::admit::renewable`).
     let members = read(&st).await?;
-    if let Some((id, _, r)) = members.current(&n).map_err(member_err)?
-        && r.kind == MemberKind::Controller
-    {
-        return Err(member_err(MemberError::Controller(id)));
-    }
-    // A node that does not report its membership (an earlier release), or reports a part this
-    // release does not know (a later one), could never pass the gate of the new member: refused
-    // now (owner's decision Q78 a), each with what to update.
-    let refused = match &found.status.membership {
-        None => Some("runs a release that does not report its membership: update it first"),
-        Some(m) if m.has_unknown_parts() => {
-            Some("runs a newer release than the controllers: update the controllers first")
-        }
-        Some(_) => None,
-    };
-    if let Some(why) = refused {
-        return Err(ApiError::FailedPrecondition(format!("node {n} {why}")));
-    }
-    // Otherwise not gated: the node necessarily holds the membership it renews. The new member
-    // the reconciler makes after it is (`follow_roles`).
-    joins(&st, &found, &members, Grant::SameMember)
+    torngat_members::admit::renewable(&st.seam, &found, &members)
         .await
-        .map_err(|e| match e {
-            ApiError::InvalidArgument(m) | ApiError::FailedPrecondition(m) => {
-                ApiError::FailedPrecondition(format!(
-                    "node {n} cannot be renewed: it could not be made a member again: {m}"
-                ))
-            }
-            e => e,
-        })?;
-    let (id, r) = torngat_members::renew(
-        st.seam.unbuilt_operation(Unbuilt::Members),
-        &n,
-        OffsetDateTime::now_utc(),
-    )
-    .await
-    .map_err(|e| match e {
-        MemberError::State { id, .. } => ApiError::FailedPrecondition(format!(
+        .map_err(refusal)?;
+    let (id, r) = st.seam.member_renew(&n).await.map_err(|e| match e {
+        OpError::Member(MemberError::State { id, .. }) => ApiError::FailedPrecondition(format!(
             "member {id} of node {n} is already being removed (a renewal, or its role taken \
                  away, under way): try again once it has ended"
         )),
-        e => member_err(e),
+        e => e.into(),
     })?;
     tracing::info!(node = %n, member = id, "member renewed: marked removing, a new member follows");
     Ok(axum::Json(r.status(id)))
@@ -375,6 +332,34 @@ fn stored_without_member(node: &Name, e: ApiError) -> ApiError {
         }
         e => e,
     }
+}
+
+/// The answer when node `n` holds the role `controller` as stored and its standby record `id` was
+/// not made a controller's (`why`). Sending any update of the node again, one that changes nothing
+/// included, makes the record follow the roles again (`follow_roles` runs after every update of a
+/// node). While the stored roles keep `standby-controller`, the record stays as it is until then;
+/// once they do not, the reconciler may mark it `removing` first (#144 S2-3c), and the update sent
+/// again then makes a new controller member only once that record is removed.
+fn not_made_controller(n: &Node, id: torngat_store::NodeId, why: &str) -> ApiError {
+    let node = &n.metadata.name;
+    let then = if n.spec.roles.contains(&Role::StandbyController) {
+        "once that is fixed, send the same update again (the record is made a controller's \
+         then), or take the role controller away"
+            .to_owned()
+    } else {
+        format!(
+            "the node no longer holds standby-controller, so the controller may mark that record \
+             removing at any time. Give the node standby-controller back in place of controller to \
+             keep it; or, once that is fixed, send the same update again: a record that is still \
+             learner or ready is made a controller's then, and one being removed is not (send it \
+             again once `torngat member list` no longer lists member {id}: a new controller member \
+             is made then)"
+        )
+    };
+    ApiError::FailedPrecondition(format!(
+        "{why}; the roles of node {node} were stored, and its member record {id} is still a \
+         standby controller's: {then}"
+    ))
 }
 
 /// The checks of an update of `old`'s spec to `new` that concern its member record, made before
@@ -506,14 +491,20 @@ async fn joins(
     members: &Members,
     grant: Grant,
 ) -> Result<NewMember, ApiError> {
-    use torngat_members::admit::Refusal;
     torngat_members::admit::admissible(&st.seam, node, members, grant)
         .await
-        .map_err(|e| match e {
-            Refusal::Invalid(m) => ApiError::InvalidArgument(m),
-            Refusal::Precondition(m) => ApiError::FailedPrecondition(m),
-            Refusal::Member(e) => member_err(e),
-        })
+        .map_err(refusal)
+}
+
+/// A refusal of the grant's checks: what the node or the request lacks is `INVALID_ARGUMENT`, what
+/// the cluster or the node is not ready for `FAILED_PRECONDITION`.
+fn refusal(e: torngat_members::admit::Refusal) -> ApiError {
+    use torngat_members::admit::Refusal;
+    match e {
+        Refusal::Invalid(m) => ApiError::InvalidArgument(m),
+        Refusal::Precondition(m) => ApiError::FailedPrecondition(m),
+        Refusal::Member(e) => member_err(e),
+    }
 }
 
 /// What an update of a node wrote, so that it can be undone ([`follow_roles`]): the spec it
@@ -559,6 +550,23 @@ async fn write_spec(
     }
 }
 
+/// Marks member `id`, of `kind`, `removing` through the controller program's operation
+/// `Members.MarkRemoving`: a record or a node that moved on meanwhile is read again by the caller.
+async fn mark_removing(
+    st: &AppState,
+    id: torngat_store::NodeId,
+    kind: MemberKind,
+) -> Result<(), ApiError> {
+    match st.seam.member_mark_removing(id, kind).await {
+        Ok(_)
+        | Err(
+            OpError::Member(MemberError::State { .. } | MemberError::Removed(_))
+            | OpError::Conflict(_),
+        ) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Makes `node`'s member record follow its roles as they are now: a record made for a role that
 /// makes one, its peer address set to the one asked for while the record may take it, a
 /// non-voting record marked `removing` once no role wants it, or once the node is gone or being
@@ -587,20 +595,20 @@ pub(crate) async fn follow_roles(
         let wants = live.and_then(|n| torngat_members::admit::wanted(&n.spec.roles));
         let members = read(st).await?;
         let current = members.current(node).map_err(member_err)?;
-        let now = OffsetDateTime::now_utc();
         if let (Some(n), Some((id, _, r))) = (live, current)
             && let Some(a) = n.spec.peer_address
             && r.address != Some(a)
             && r.address_may_change()
             && wants == Some(r.kind)
         {
-            match torngat_members::set_address(st.seam.unbuilt_operation(Unbuilt::Members), id, a)
-                .await
-            {
-                Ok(_) => tracing::info!(%node, member = id, address = %a, "member address set"),
+            match st.seam.member_set_address(id, a).await {
                 // Moved on meanwhile: read again (the step below answers it).
-                Err(MemberError::AddressFixed { .. } | MemberError::Removed(_)) => {}
-                Err(e) => return Err(member_err(e)),
+                Ok(_)
+                | Err(
+                    OpError::Member(MemberError::AddressFixed { .. } | MemberError::Removed(_))
+                    | OpError::Conflict(_),
+                ) => {}
+                Err(e) => return Err(e.into()),
             }
             continue;
         }
@@ -663,18 +671,52 @@ pub(crate) async fn follow_roles(
                 if r.kind == MemberKind::NonVoting
                     && matches!(r.state, MemberState::Learner | MemberState::Ready) =>
             {
-                match torngat_members::make_controller(
-                    st.seam.unbuilt_operation(Unbuilt::Members),
-                    id,
-                    now,
-                )
-                .await
-                {
-                    Ok(_) => tracing::info!(%node, member = id,
-                        "member record made a controller's (learner)"),
+                match st.seam.member_make_controller(id).await {
                     // Moved on meanwhile: read again.
-                    Err(MemberError::State { .. } | MemberError::Removed(_)) => {}
-                    Err(e) => return Err(member_err(e)),
+                    Ok(_)
+                    | Err(
+                        OpError::Member(MemberError::State { .. } | MemberError::Removed(_))
+                        | OpError::Conflict(_),
+                    ) => {}
+                    // A controller's checks, run again by the operation on its reads (#144
+                    // S2-3c), refused: what this check let through changed since (the node's key
+                    // storage, the boot setting). This update is undone as one whose peer address
+                    // was not applied is, if nothing changed the spec since: the node keeps
+                    // `standby-controller` and its record. Otherwise the roles stay as stored and
+                    // the record a standby's, and the update says so.
+                    Err(e @ (OpError::Refused(_) | OpError::Invalid(_))) => {
+                        let why = format!("node {node} cannot be made a controller now: {e}");
+                        // `live` is the node read this round (its roles want a controller).
+                        let Some(n) = live else { continue };
+                        let Some(u) = undo.filter(|u| u.generation == n.metadata.generation) else {
+                            return Err(not_made_controller(n, id, &why));
+                        };
+                        match write_spec(st, n.clone(), rev, u.before.clone()).await {
+                            Ok(true) => {
+                                tracing::info!(%node, member = id,
+                                    "node update undone: the node cannot be made a controller now");
+                                return Err(ApiError::FailedPrecondition(format!(
+                                    "{why}; nothing of this update of node {node} was saved (its \
+                                     spec is as it was before, and member record {id} is still a \
+                                     standby controller's): send it again once that is fixed"
+                                )));
+                            }
+                            Ok(false) => {}
+                            // The undo would give `compute` back, which its removal refuses now.
+                            Err(ApiError::FailedPrecondition(refused)) => {
+                                return Err(not_made_controller(
+                                    n,
+                                    id,
+                                    &format!(
+                                        "{why}; this update was not undone: compute cannot be \
+                                         given back ({refused})"
+                                    ),
+                                ));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
                 }
             }
             // The role `controller` held while the node's record is still a standby's that is not
@@ -708,21 +750,7 @@ pub(crate) async fn follow_roles(
                             | MemberState::Voter
                     ) =>
             {
-                use MemberState::*;
-                match torngat_members::set_state_of(
-                    st.seam.unbuilt_operation(Unbuilt::Members),
-                    id,
-                    MemberKind::Controller,
-                    &[Adding, Learner, Ready, Voter],
-                    Removing,
-                    now,
-                )
-                .await
-                {
-                    Ok(_) => tracing::info!(%node, member = id, "member record marked removing"),
-                    Err(MemberError::State { .. } | MemberError::Removed(_)) => {}
-                    Err(e) => return Err(member_err(e)),
-                }
+                mark_removing(st, id, MemberKind::Controller).await?;
             }
             (Some(_), None) => {
                 let Some(n) = live else {
@@ -731,45 +759,32 @@ pub(crate) async fn follow_roles(
                 let new = joins(st, n, &members, Grant::NewMember)
                     .await
                     .map_err(|e| stored_without_member(node, e))?;
-                match torngat_members::create(
-                    st.seam.unbuilt_operation(Unbuilt::Members),
-                    &new,
-                    now,
-                )
-                .await
-                {
-                    Ok(id) => {
-                        tracing::info!(%node, member = id, kind = ?new.kind,
-                            "member record made (adding)");
+                match st.seam.member_create(node, new.kind).await {
+                    // Made, or moved on meanwhile (another update made it, or took the role
+                    // away): read again.
+                    Ok(_)
+                    | Err(
+                        OpError::Member(MemberError::AlreadyMember { .. }) | OpError::Conflict(_),
+                    ) => {}
+                    // The grant's checks or the member gate, run again in the operation's own view:
+                    // a removed record of the node not cleared (`NotCleared`), one of its cleared
+                    // marks that cannot be read (`BadForm`), or a refusal of the grant.
+                    Err(
+                        e @ (OpError::Member(
+                            MemberError::NotCleared { .. } | MemberError::BadForm { .. },
+                        )
+                        | OpError::Refused(_)
+                        | OpError::Invalid(_)),
+                    ) => {
+                        return Err(stored_without_member(node, e.into()));
                     }
-                    Err(MemberError::AlreadyMember { .. }) => {}
-                    // The member gate's first half, in `create`'s own view (`BadForm`: one of the
-                    // node's cleared marks that cannot be read; an unreadable counter is `Format`).
-                    Err(e @ (MemberError::NotCleared { .. } | MemberError::BadForm { .. })) => {
-                        return Err(stored_without_member(node, member_err(e)));
-                    }
-                    Err(e) => return Err(member_err(e)),
+                    Err(e) => return Err(e.into()),
                 }
             }
             (None, Some((id, _, r)))
                 if r.kind == MemberKind::NonVoting && r.state != MemberState::Removing =>
             {
-                use MemberState::*;
-                match torngat_members::set_state_of(
-                    st.seam.unbuilt_operation(Unbuilt::Members),
-                    id,
-                    MemberKind::NonVoting,
-                    &[Adding, Learner, Ready, Voter],
-                    Removing,
-                    now,
-                )
-                .await
-                {
-                    Ok(_) => tracing::info!(%node, member = id, "member record marked removing"),
-                    // Moved on meanwhile: read again.
-                    Err(MemberError::State { .. } | MemberError::Removed(_)) => {}
-                    Err(e) => return Err(member_err(e)),
-                }
+                mark_removing(st, id, MemberKind::NonVoting).await?;
             }
             // The role is held while its record is on its way out (a renewal, or the role taken
             // away and given back by updates that crossed): once it is removed, the reconciler
@@ -799,6 +814,7 @@ pub(crate) async fn follow_roles(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use std::collections::BTreeSet;
     use std::net::SocketAddr;
 
     /// A role update racing with the node's removal: the removal ran its checks while there was
@@ -1483,5 +1499,379 @@ mod tests {
         .unwrap();
         assert!(r.force_waits(), "{r:?}");
         store.shutdown().await.unwrap();
+    }
+
+    /// A store with the first member, and node `n1` holding `roles`, active, enrolled with a key
+    /// in its TPM, asking for a peer address and reporting no membership held.
+    async fn race_env(dir: &std::path::Path, roles: serde_json::Value) -> torngat_store::Store {
+        let store = crate::testing::open_store(dir).await;
+        let now = OffsetDateTime::now_utc();
+        torngat_members::init_first(
+            &store,
+            NewMember {
+                node: Name::new("c0").unwrap(),
+                kind: MemberKind::Controller,
+                address: Some("10.0.0.1:7445".parse().unwrap()),
+                spki_sha256: "00".repeat(32),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        set_roles(&store, roles).await;
+        store
+            .put(
+                torngat_store::Key::new("platform", ["nodeidentities", "n1"]).unwrap(),
+                serde_json::to_vec(&serde_json::json!({"spki_sha256": "cd".repeat(32),
+                    "key_storage": "tpm", "issue_time": "2027-01-01T00:00:00Z",
+                    "not_after": "2028-01-01T00:00:00Z"}))
+                .unwrap(),
+                torngat_store::Precondition::None,
+            )
+            .await
+            .unwrap();
+        store
+    }
+
+    /// Writes node `n1` with `roles`, as an update of another administrator does.
+    async fn set_roles(store: &torngat_store::Store, roles: serde_json::Value) {
+        let node = serde_json::json!({
+            "metadata": {"name": "n1", "scope": {"kind": "platform"}},
+            "spec": {"roles": roles, "peer_address": "10.0.0.5:7445"},
+            "status": {"phase": "active", "membership": {}},
+        });
+        store
+            .put(
+                node_key(&Name::new("n1").unwrap()).unwrap(),
+                serde_json::to_vec(&node).unwrap(),
+                torngat_store::Precondition::None,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// #144 S2-3c: the role taken away by another update after this one read the node (while its
+    /// grant's checks read the identity), before `Members.Create` reads it: the operation refuses
+    /// (`Conflict`), the loop reads again and ends without a record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_role_taken_away_between_the_api_s_read_and_the_operation_s_makes_no_member() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = race_env(dir.path(), serde_json::json!(["standby-controller"])).await;
+        let st = crate::testing::state(&store, dir.path());
+        let n1 = Name::new("n1").unwrap();
+        let (reached, release) = store
+            .pause_next_get(torngat_store::Key::new("platform", ["nodeidentities", "n1"]).unwrap());
+        let follow = tokio::spawn({
+            let (st, n1) = (st.clone(), n1.clone());
+            async move { follow_roles(&st, &n1, None).await }
+        });
+        reached.await.unwrap();
+        set_roles(&store, serde_json::json!(["compute"])).await;
+        drop(release);
+        let members = follow.await.unwrap().unwrap();
+        assert!(members.current(&n1).unwrap().is_none());
+        let stored = torngat_members::read(&store).await.unwrap();
+        assert!(stored.current(&n1).unwrap().is_none());
+        store.shutdown().await.unwrap();
+    }
+
+    /// #144 S2-3c: the role given back by another update after this one read the node without it,
+    /// before `Members.MarkRemoving` reads the node: the operation refuses (`Conflict`), the loop
+    /// reads again, and the record is as it was, byte for byte.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_role_given_back_before_the_mark_leaves_the_record_as_it_was() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = race_env(dir.path(), serde_json::json!(["compute"])).await;
+        let st = crate::testing::state(&store, dir.path());
+        let n1 = Name::new("n1").unwrap();
+        let now = OffsetDateTime::now_utc();
+        let id = torngat_members::create(
+            &store,
+            &NewMember {
+                node: n1.clone(),
+                kind: MemberKind::NonVoting,
+                address: Some("10.0.0.5:7445".parse().unwrap()),
+                spki_sha256: "cd".repeat(32),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        torngat_members::set_state(&store, id, &[MemberState::Adding], MemberState::Ready, now)
+            .await
+            .unwrap();
+        let key = torngat_members::record_key(id).unwrap();
+        let before = store.get(&key).await.unwrap().unwrap().value;
+        let (reached, release) = store.pause_next_get(key.clone());
+        let follow = tokio::spawn({
+            let (st, n1) = (st.clone(), n1.clone());
+            async move { follow_roles(&st, &n1, None).await }
+        });
+        reached.await.unwrap();
+        set_roles(&store, serde_json::json!(["standby-controller"])).await;
+        drop(release);
+        follow.await.unwrap().unwrap();
+        assert_eq!(store.get(&key).await.unwrap().unwrap().value, before);
+        store.shutdown().await.unwrap();
+    }
+
+    /// What [`refused_make_controller`] leaves: the store, the node before the update, its
+    /// standby record as it was, and the update's answer.
+    struct NotMade {
+        _dir: tempfile::TempDir,
+        store: torngat_store::Store,
+        st: AppState,
+        old: Node,
+        record_key: torngat_store::Key,
+        record: Vec<u8>,
+        err: ApiError,
+    }
+
+    impl NotMade {
+        async fn node(&self) -> Node {
+            let v = self
+                .store
+                .get(&node_key(&Name::new("n1").unwrap()).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            serde_json::from_slice(&v.value).unwrap()
+        }
+
+        async fn record_kept(&self) {
+            assert_eq!(
+                self.store
+                    .get(&self.record_key)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .value,
+                self.record
+            );
+        }
+    }
+
+    /// Node `n1` with `before` roles and a `ready` standby record; an update whose check passes
+    /// (`check_roles`) gives it `controller` in place of `standby-controller` (the other roles
+    /// taken away too) and writes it. Then the boot setting loses its signers while
+    /// `Members.MakeController` reads it, so a controller's checks, run again there, refuse;
+    /// `meanwhile` runs at that point too. The update's answer is the error of `follow_roles`.
+    async fn refused_make_controller(
+        before: serde_json::Value,
+        meanwhile: impl AsyncFnOnce(&torngat_store::Store),
+    ) -> NotMade {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = race_env(dir.path(), before).await;
+        let st = crate::testing::state(&store, dir.path());
+        let n1 = Name::new("n1").unwrap();
+        let now = OffsetDateTime::now_utc();
+        let boot_key = torngat_store::Key::new(
+            torngat_pki::BOOT_POLICY_KEY.0,
+            torngat_pki::BOOT_POLICY_KEY.1,
+        )
+        .unwrap();
+        let boot = |list: Vec<String>| {
+            serde_json::to_vec(&serde_json::json!({"version": 1, "required": false,
+                "pk": list, "kek": list, "db": list, "boot": list}))
+            .unwrap()
+        };
+        store
+            .put(
+                boot_key.clone(),
+                boot(vec!["ab".repeat(32)]),
+                torngat_store::Precondition::None,
+            )
+            .await
+            .unwrap();
+        let id = torngat_members::create(
+            &store,
+            &NewMember {
+                node: n1.clone(),
+                kind: MemberKind::NonVoting,
+                address: Some("10.0.0.5:7445".parse().unwrap()),
+                spki_sha256: "cd".repeat(32),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        torngat_members::set_state(&store, id, &[MemberState::Adding], MemberState::Ready, now)
+            .await
+            .unwrap();
+        let record_key = torngat_members::record_key(id).unwrap();
+        let record = store.get(&record_key).await.unwrap().unwrap().value;
+        let key = node_key(&n1).unwrap();
+        // The update: its check passes, then it writes the role `controller`.
+        let v = store.get(&key).await.unwrap().unwrap();
+        let old: Node = serde_json::from_slice(&v.value).unwrap();
+        let mut new = old.clone();
+        new.spec.roles = [Role::Controller].into();
+        check_roles(&st, &old, &new.spec).await.unwrap();
+        new.metadata.generation += 1;
+        store
+            .put(
+                key,
+                serde_json::to_vec(&new).unwrap(),
+                torngat_store::Precondition::Revision(v.revision),
+            )
+            .await
+            .unwrap();
+        let undo = Undo {
+            before: old.spec.clone(),
+            generation: new.metadata.generation,
+        };
+        // The boot setting loses its signers while the operation reads it.
+        let (reached, release) = store.pause_next_get(boot_key.clone());
+        let follow = tokio::spawn({
+            let (st, n1, undo) = (st.clone(), n1.clone(), undo.clone());
+            async move { follow_roles(&st, &n1, Some(&undo)).await }
+        });
+        reached.await.unwrap();
+        meanwhile(&store).await;
+        store
+            .put(boot_key, boot(vec![]), torngat_store::Precondition::None)
+            .await
+            .unwrap();
+        drop(release);
+        let err = follow.await.unwrap().unwrap_err();
+        NotMade {
+            _dir: dir,
+            store,
+            st,
+            old,
+            record_key,
+            record,
+            err,
+        }
+    }
+
+    /// #144 S2-3c, owner's decision on review round 1: a standby given `controller` passes the
+    /// update's check (`check_roles`), then the boot setting changes before `Members.MakeController`
+    /// runs a controller's checks again, which refuse. The update is undone as one whose address
+    /// was not applied: `FailedPrecondition`, the node's roles back to `standby-controller`, its
+    /// record as it was, byte for byte. Here the roles before were `standby-controller` alone, so
+    /// once undone they want the record's kind again, and neither the reconciler nor another round
+    /// marks it (a round with no update leaves it as it is).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_controller_s_checks_refused_after_the_roles_are_stored_undo_the_update() {
+        let r =
+            refused_make_controller(serde_json::json!(["standby-controller"]), async |_| {}).await;
+        let e = &r.err;
+        assert!(
+            matches!(e, ApiError::FailedPrecondition(m)
+                if m.contains("cannot be made a controller now")
+                    && m.contains("accepts no certificate")
+                    && m.contains("nothing of this update")),
+            "{e:?}"
+        );
+        let after = r.node().await;
+        assert_eq!(after.spec, r.old.spec, "the roles as before the update");
+        assert_eq!(
+            torngat_members::admit::wanted(&after.spec.roles),
+            Some(MemberKind::NonVoting)
+        );
+        r.record_kept().await;
+        // A later round (an update that changes nothing) leaves the record as it is.
+        follow_roles(&r.st, &Name::new("n1").unwrap(), None)
+            .await
+            .unwrap();
+        r.record_kept().await;
+        r.store.shutdown().await.unwrap();
+    }
+
+    /// #144 S2-3c: a controller's checks refused after the roles are stored, and another update
+    /// wrote the node's spec in between (its generation is not the one this update wrote): the
+    /// update is not undone, the roles stay as that other update stored them and the record a
+    /// standby's. The answer says what sending the update again does, by whether the stored roles
+    /// still hold `standby-controller` (the reconciler leaves the record alone) or not (it may mark
+    /// it `removing` first).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_controller_s_checks_refused_after_another_update_keep_the_roles_as_stored() {
+        for (roles, kept) in [
+            (BTreeSet::from([Role::Controller]), false),
+            (
+                BTreeSet::from([Role::Controller, Role::StandbyController]),
+                true,
+            ),
+        ] {
+            let stored = roles.clone();
+            let r = refused_make_controller(
+                serde_json::json!(["standby-controller"]),
+                async move |store| {
+                    let key = node_key(&Name::new("n1").unwrap()).unwrap();
+                    let v = store.get(&key).await.unwrap().unwrap();
+                    let mut n: Node = serde_json::from_slice(&v.value).unwrap();
+                    n.spec.roles = roles;
+                    n.metadata.generation += 1;
+                    store
+                        .put(
+                            key,
+                            serde_json::to_vec(&n).unwrap(),
+                            torngat_store::Precondition::Revision(v.revision),
+                        )
+                        .await
+                        .unwrap();
+                },
+            )
+            .await;
+            let e = &r.err;
+            assert!(
+                matches!(e, ApiError::FailedPrecondition(m)
+                    if m.contains("cannot be made a controller now")
+                        && m.contains("accepts no certificate")
+                        && m.contains("were stored")
+                        && m.contains("is still a standby controller's")
+                        && !m.contains("nothing of this update")
+                        && m.contains("send the same update again")
+                        && m.contains("may mark that record removing") != kept
+                        && m.contains("take the role controller away") == kept),
+                "{kept}: {e:?}"
+            );
+            assert_eq!(r.node().await.spec.roles, stored, "the roles as stored");
+            r.record_kept().await;
+            r.store.shutdown().await.unwrap();
+        }
+    }
+
+    /// #144 S2-3c: a controller's checks refused after the roles are stored, and the undo would
+    /// give back `compute`, which its removal refuses now (a force landed since this update took it
+    /// away): the update is not undone, the roles stay as it stored them (`controller` only), the
+    /// record a standby's, and the answer says both, and that the reconciler may mark the record
+    /// `removing` (the node no longer holds `standby-controller`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_controller_s_checks_refused_when_compute_cannot_be_given_back_keep_the_roles() {
+        use torngat_members::removal::{self, Removal};
+        let r = refused_make_controller(
+            serde_json::json!(["standby-controller", "compute"]),
+            async |store| {
+                let (n1, now) = (Name::new("n1").unwrap(), OffsetDateTime::now_utc());
+                removal::change(store, &n1, Role::Compute, |_| Some(Removal::open(1, now)))
+                    .await
+                    .unwrap();
+                removal::change(store, &n1, Role::Compute, |l| {
+                    l?.with_force(now, None, time::Duration::hours(1))
+                })
+                .await
+                .unwrap();
+            },
+        )
+        .await;
+        let e = &r.err;
+        assert!(
+            matches!(e, ApiError::FailedPrecondition(m)
+                if m.contains("cannot be made a controller now")
+                    && m.contains("this update was not undone")
+                    && m.contains("withdraw the force first")
+                    && m.contains("is still a standby controller's")
+                    && m.contains("may mark that record removing")),
+            "{e:?}"
+        );
+        assert_eq!(
+            r.node().await.spec.roles,
+            BTreeSet::from([Role::Controller]),
+            "the roles as this update stored them"
+        );
+        r.record_kept().await;
+        r.store.shutdown().await.unwrap();
     }
 }

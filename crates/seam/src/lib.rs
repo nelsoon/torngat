@@ -21,8 +21,12 @@
 //! (Q364 c: a voter's own server certificates, from a CSR; no leadership asked); and, through the
 //! implementation every controller's handle is given ([`PlatformKeyOperations`],
 //! [`Seam::with_platform_key_operations`]), the one that uses the platform key, `Volume.Key`
-//! (S2-3b, owner's decisions Q363 a, Q365 c, Q367 a). `Members.*`, `AdminKeys.Replace` and
-//! `Level.Hold` (S2-3c) still take the store itself, through [`Seam::unbuilt_operation`] alone.
+//! (S2-3b, owner's decisions Q363 a, Q365 c, Q367 a); and, as plain functions like the three of
+//! S2-2, the six on member records, `Members.Create`, `Members.MarkRemoving`, `Members.Renew`,
+//! `Members.SetAddress`, `Members.MakeController` and `Members.EndWait`, and `AdminKeys.Replace`
+//! and `Level.Hold` (#144 S2-3c). Each method of
+//! the handle for them takes and answers plain data: no store, no closure, no key. No method of
+//! the handle gives the store or Raft itself.
 //!
 //! In one process until S2-5 puts the seam on a Unix socket: the checks here are the ones the
 //! controller program's server will run for each call that comes in.
@@ -32,11 +36,17 @@
 mod on_node;
 pub mod operations;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver as _;
+use time::OffsetDateTime;
+use torngat_api::node::MemberKind;
 use torngat_api::{Name, Scope};
+use torngat_members::Record;
+use torngat_members::cleared::Mark;
+use torngat_members::level::Stored as LevelStored;
 use torngat_store::{
     GroupView, Key, Kv, Leadership, LocalRead, NodeId, Precondition, Prefix, Rows, Store,
     StoreError, Transaction, TypeConfig, Unconfirmed, Versioned, Watch,
@@ -45,9 +55,9 @@ use uuid::Uuid;
 
 pub use on_node::{compute_removal, on_node};
 pub use operations::{
-    BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, KeyFuture, OpError,
-    OpFuture, Operations, PlatformKeyOperations, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
-    VolumeKeyRecord,
+    AdminKey, AdminKeys, BootQuote, Certificate, Challenge, EndWait, FileKeyJoin,
+    FirstCertificates, KeyFuture, OpError, OpFuture, Operations, PlatformKeyOperations, Secret,
+    TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
 };
 
 /// Who calls the controller program through a seam.
@@ -186,19 +196,6 @@ pub const SERVING_WRITES: List = List {
 /// administrator keys, for the API's check on a member that does not lead (SECURITY-NOTES, the
 /// local reads).
 pub const SERVING_LOCAL_GETS: &[&str] = &["platform/settings/adminkeys"];
-
-/// A named operation of the controller program not built yet: the serving code still hands the
-/// store to it, through [`Seam::unbuilt_operation`] only, until the pull request that builds it
-/// (`crates/torngatd/tests/store_sides.rs` lists each use with that pull request).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unbuilt {
-    /// `Members.*` (S2-3c).
-    Members,
-    /// `AdminKeys.Replace` (S2-3c).
-    AdminKeys,
-    /// `Level.Hold` (S2-3c).
-    LevelHold,
-}
 
 /// The scheduler's state as the leader's scheduling side last told it, read by the serving side
 /// for `status.scheduler` on its own node (#157 PR B2, owner's decision Q361 a). Memory only:
@@ -438,10 +435,57 @@ impl Seam {
         self.store.transact(txn).await
     }
 
-    /// The store itself, for a named operation that is not built yet ([`Unbuilt`]): the one way
-    /// the serving code still reaches it, until the pull request that builds the operation.
-    pub fn unbuilt_operation(&self, _op: Unbuilt) -> &Store {
-        &self.store
+    /// `Members.Create` ([`operations::create_member`]): the new record's id.
+    pub async fn member_create(&self, node: &Name, kind: MemberKind) -> Result<NodeId, OpError> {
+        operations::create_member(&self.store, node, kind, OffsetDateTime::now_utc()).await
+    }
+
+    /// `Members.MarkRemoving` ([`operations::mark_member_removing`]): the record as written.
+    pub async fn member_mark_removing(
+        &self,
+        id: NodeId,
+        kind: MemberKind,
+    ) -> Result<Record, OpError> {
+        operations::mark_member_removing(&self.store, id, kind, OffsetDateTime::now_utc()).await
+    }
+
+    /// `Members.Renew` ([`operations::renew_member`]): the record's id and the record as written.
+    pub async fn member_renew(&self, node: &Name) -> Result<(NodeId, Record), OpError> {
+        operations::renew_member(&self.store, node, OffsetDateTime::now_utc()).await
+    }
+
+    /// `Members.SetAddress` ([`operations::set_member_address`]): the record as written.
+    pub async fn member_set_address(
+        &self,
+        id: NodeId,
+        address: SocketAddr,
+    ) -> Result<Record, OpError> {
+        operations::set_member_address(&self.store, id, address).await
+    }
+
+    /// `Members.MakeController` ([`operations::make_member_controller`]): the record as written.
+    pub async fn member_make_controller(&self, id: NodeId) -> Result<Record, OpError> {
+        operations::make_member_controller(&self.store, id, OffsetDateTime::now_utc()).await
+    }
+
+    /// `Members.EndWait` ([`operations::end_member_wait`]): the record and the mark as stored.
+    pub async fn member_end_wait(
+        &self,
+        node: &Name,
+        id: NodeId,
+        ending: EndWait,
+    ) -> Result<(Record, Mark), OpError> {
+        operations::end_member_wait(&self.store, node, id, ending, OffsetDateTime::now_utc()).await
+    }
+
+    /// `AdminKeys.Replace` ([`operations::replace_admin_keys`]).
+    pub async fn replace_admin_keys(&self, keys: &AdminKeys, revision: u64) -> Result<(), OpError> {
+        operations::replace_admin_keys(&self.store, keys, revision).await
+    }
+
+    /// `Level.Hold` ([`operations::set_level_hold`]): what is stored after.
+    pub async fn set_level_hold(&self, hold: bool) -> Result<LevelStored, OpError> {
+        operations::set_level_hold(&self.store, hold).await
     }
 
     /// `Volume.DestroyKey` ([`operations::destroy_volume_key`]).

@@ -7,6 +7,16 @@
 //! - `Node.Remove` ([`remove_node`]): a node's identity, boot record, record and removal record of
 //!   `compute`, in one write.
 //!
+//! And the eight of S2-3c (#144: plain functions here, reached through the methods of
+//! [`crate::Seam`]), each checking again on its own reads what the API checked before it asked:
+//!
+//! - the six on member records: `Members.Create` ([`create_member`]),
+//!   `Members.MarkRemoving` ([`mark_member_removing`]), `Members.Renew` ([`renew_member`]),
+//!   `Members.SetAddress` ([`set_member_address`]), `Members.MakeController`
+//!   ([`make_member_controller`]) and `Members.EndWait` ([`end_member_wait`]);
+//! - `AdminKeys.Replace` ([`replace_admin_keys`]), with the stored format of the administrator
+//!   keys ([`AdminKeys`]);
+//! - `Level.Hold` ([`set_level_hold`]).
 //!
 //! The operations that sign ([`Operations`]) are implemented in `torngat_controller`, which holds
 //! the CA: `Node.RenewCertificate` and `Member.FirstCertificates` (S2-3a-1), and the join's five,
@@ -24,7 +34,10 @@
 //! removed; S2-4 narrows it. Pinned by `a_serving_program_that_marks_a_volume_deleting_has_its_key_destroyed`
 //! and `a_serving_program_that_empties_a_node_has_it_removed`.
 
+pub mod admin_keys;
 mod join;
+mod level;
+mod members;
 mod platform;
 mod remove;
 mod renewal;
@@ -33,8 +46,16 @@ mod volume;
 
 use torngat_store::StoreError;
 
+pub use admin_keys::{
+    AdminKey, AdminKeys, MAX_ADMIN_KEYS, admin_keys_key, former_token_key, replace_admin_keys,
+};
 pub(crate) use join::NO_JOIN;
 pub use join::{BootQuote, Challenge, FileKeyJoin, Secret, TpmAnswer, TpmJoin};
+pub use level::set_level_hold;
+pub use members::{
+    EndWait, create_member, end_member_wait, make_member_controller, mark_member_removing,
+    renew_member, set_member_address,
+};
 pub(crate) use platform::NO_VOLUME_KEYS;
 pub use platform::{KeyFuture, PlatformKeyOperations, VolumeKeyAnswer};
 #[cfg(test)]
@@ -88,9 +109,12 @@ pub enum OpError {
     /// ask again later.
     #[error("{0}")]
     Exhausted(String),
-    /// A member record or mark that cannot be read ([`crate::on_node`]).
+    /// A refusal by the rules of the member records (#144 S2-3c): definite, nothing was written.
+    /// Only the refusal variants of `torngat_members::MemberError` are carried here (see the
+    /// `From` below); they are the fixed names S2-5 will serialise. Its store errors are
+    /// [`OpError::Store`], its records or keys that cannot be read [`OpError::Internal`].
     #[error(transparent)]
-    Member(#[from] torngat_members::MemberError),
+    Member(torngat_members::MemberError),
     #[error(transparent)]
     Store(#[from] StoreError),
     /// A record that does not decode, a key that cannot be made.
@@ -100,6 +124,21 @@ pub enum OpError {
     /// whose record is gone): definite, nothing was written. Its text is the caller's to show.
     #[error("{0}")]
     Lost(String),
+}
+
+impl From<torngat_members::MemberError> for OpError {
+    /// By the error's kind (#144 S2-3c, owner's decision on review round 1): a refusal
+    /// ([`torngat_members::MemberError::is_refusal`], which sorts every variant) is
+    /// [`OpError::Member`], the store's error [`OpError::Store`], and what cannot be read or made
+    /// (a record, a key, two current records of one node, a restore's or recovery's input)
+    /// [`OpError::Internal`].
+    fn from(e: torngat_members::MemberError) -> Self {
+        match e {
+            torngat_members::MemberError::Store(e) => OpError::Store(e),
+            e if e.is_refusal() => OpError::Member(e),
+            e => OpError::Internal(e.to_string()),
+        }
+    }
 }
 
 impl From<serde_json::Error> for OpError {
