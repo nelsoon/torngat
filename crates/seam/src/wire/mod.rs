@@ -4,8 +4,10 @@
 //! Every error crosses as the variant and the text it had in one process, so that every code and
 //! message a node or an API client gets is the one it got before: the conversions match without a
 //! wildcard, and a new variant does not compile until it is given a form. Two exceptions, said
-//! where they are: a store error of `Io` comes back as its text in an `Io`, and a member record's
-//! error other than the store's comes back as an [`OpError::Internal`] of the same text.
+//! where they are: a store error of `Io` comes back as its text in an `Io`, and an
+//! [`OpError::Member`] that holds a member error that is no refusal (which no operation gives)
+//! comes back as `From<MemberError> for OpError` gives it. A member record's refusal crosses with
+//! its fields, and its text is made again from them.
 //!
 //! A message that does not convert (a key that is not one, a kind this version does not know, a
 //! `oneof` or a message field left unset, more prefixes than [`MAX_PREFIXES`]) is refused
@@ -17,6 +19,10 @@
 
 use std::sync::Arc;
 
+use time::OffsetDateTime;
+use torngat_api::Name;
+use torngat_api::node::{MemberKind, MemberState, Role};
+use torngat_members::{Form, MemberError, cleared::How, removal::NotAStep};
 use torngat_proto::seam::{MAX_PREFIXES, v1};
 use torngat_store::{
     Condition, Event, FailedCondition, Key, KeyError, Operation, Precondition, Prefix, StoreError,
@@ -381,7 +387,6 @@ impl Wire for Unconfirmed {
 impl Wire for OpError {
     type Message = v1::OpFailure;
     fn to_wire(self) -> v1::OpFailure {
-        use v1::member_failure::Kind as Member;
         use v1::op_failure::Kind;
         let kind = match self {
             OpError::Refused(m) => Kind::Refused(m),
@@ -396,14 +401,7 @@ impl Wire for OpError {
             OpError::Exists(m) => Kind::Exists(m),
             OpError::NotFound(m) => Kind::NotFound(m),
             OpError::Exhausted(m) => Kind::Exhausted(m),
-            OpError::Member(torngat_members::MemberError::Store(e)) => {
-                Kind::Member(v1::MemberFailure {
-                    kind: Some(Member::Store(e.to_wire())),
-                })
-            }
-            OpError::Member(e) => Kind::Member(v1::MemberFailure {
-                kind: Some(Member::Other(e.to_string())),
-            }),
+            OpError::Member(e) => member_to_wire(e),
             OpError::Store(e) => Kind::Store(e.to_wire()),
             OpError::Internal(m) => Kind::Internal(m),
             OpError::Lost(m) => Kind::Lost(m),
@@ -411,7 +409,6 @@ impl Wire for OpError {
         v1::OpFailure { kind: Some(kind) }
     }
     fn from_wire(m: v1::OpFailure) -> Result<Self, WireError> {
-        use v1::member_failure::Kind as Member;
         use v1::op_failure::Kind;
         Ok(
             match m.kind.ok_or_else(|| unknown("an operation's error"))? {
@@ -439,16 +436,7 @@ impl Wire for OpError {
                 Kind::Exists(m) => OpError::Exists(m),
                 Kind::NotFound(m) => OpError::NotFound(m),
                 Kind::Exhausted(m) => OpError::Exhausted(m),
-                Kind::Member(f) => {
-                    match f.kind.ok_or_else(|| unknown("a member record's error"))? {
-                        Member::Store(e) => OpError::Member(torngat_members::MemberError::Store(
-                            StoreError::from_wire(e)?,
-                        )),
-                        // Not rebuilt: the same text, and the code every caller gives either today
-                        // (`INTERNAL`) for the ones the operations on the wire can give (#144).
-                        Member::Other(m) => OpError::Internal(m),
-                    }
-                }
+                Kind::Member(f) => OpError::Member(member_from_wire(f)?),
                 Kind::Store(e) => OpError::Store(StoreError::from_wire(e)?),
                 Kind::Internal(m) => OpError::Internal(m),
                 Kind::Lost(m) => OpError::Lost(m),
@@ -457,21 +445,245 @@ impl Wire for OpError {
     }
 }
 
-/// A server role: one this version knows, or refused (never taken as a default).
-impl Wire for torngat_pki::ServerRole {
-    type Message = i32;
-    fn to_wire(self) -> i32 {
-        match self {
-            torngat_pki::ServerRole::Controller => v1::ServerRole::Controller,
-            torngat_pki::ServerRole::Api => v1::ServerRole::Api,
+/// An enumeration and its `seam.proto` enum, value by value (each of the same name): one this
+/// version knows, or refused, the unstated value (0) among them (never taken as a default).
+macro_rules! wire_enum {
+    ($t:ty, $m:ident, $what:literal, $($v:ident),* $(,)?) => {
+        impl Wire for $t {
+            type Message = i32;
+            fn to_wire(self) -> i32 {
+                match self {
+                    $(<$t>::$v => v1::$m::$v,)*
+                }
+                .into()
+            }
+            fn from_wire(value: i32) -> Result<Self, WireError> {
+                match v1::$m::try_from(value) {
+                    $(Ok(v1::$m::$v) => Ok(<$t>::$v),)*
+                    Ok(v1::$m::Unstated) | Err(_) => Err(unknown($what)),
+                }
+            }
         }
-        .into()
-    }
-    fn from_wire(role: i32) -> Result<Self, WireError> {
-        match v1::ServerRole::try_from(role) {
-            Ok(v1::ServerRole::Controller) => Ok(torngat_pki::ServerRole::Controller),
-            Ok(v1::ServerRole::Api) => Ok(torngat_pki::ServerRole::Api),
-            Ok(v1::ServerRole::Unstated) | Err(_) => Err(unknown("a server role")),
+    };
+}
+
+wire_enum!(
+    torngat_pki::ServerRole,
+    ServerRole,
+    "a server role",
+    Controller,
+    Api
+);
+wire_enum!(
+    MemberState,
+    MemberState,
+    "a member's state",
+    Adding,
+    Learner,
+    Ready,
+    Voter,
+    Removing,
+    Removed,
+);
+wire_enum!(
+    MemberKind,
+    MemberKind,
+    "a member's kind",
+    Controller,
+    NonVoting
+);
+wire_enum!(
+    Role,
+    NodeRole,
+    "a node's role",
+    Controller,
+    Compute,
+    Storage,
+    Gateway,
+    StandbyController,
+);
+wire_enum!(
+    Form,
+    RecordForm,
+    "a record's form",
+    ClearedMark,
+    RemovalRecord,
+    NodeRecord
+);
+wire_enum!(
+    How,
+    EndedHow,
+    "how a wait ended",
+    Reported,
+    NeverJoined,
+    Forgotten,
+    Forced,
+    Restore,
+);
+
+/// A time, in UTC: the same instant comes back (its offset, when it had another, does not).
+impl Wire for OffsetDateTime {
+    type Message = v1::Time;
+    fn to_wire(self) -> v1::Time {
+        // The whole seconds before it (also before 1970) and the nanoseconds after them.
+        v1::Time {
+            unix_seconds: self.unix_timestamp(),
+            nanos: self.nanosecond(),
         }
     }
+    fn from_wire(t: v1::Time) -> Result<Self, WireError> {
+        if i128::from(t.nanos) >= NANOS {
+            return Err(refused("a time of more nanoseconds than a second has"));
+        }
+        OffsetDateTime::from_unix_timestamp_nanos(
+            i128::from(t.unix_seconds) * NANOS + i128::from(t.nanos),
+        )
+        .map_err(|_| refused("a time out of range"))
+    }
+}
+
+/// Nanoseconds in a second.
+const NANOS: i128 = 1_000_000_000;
+
+/// A node's name, or refused (said without its text).
+fn name(node: String) -> Result<Name, WireError> {
+    Name::new(node).map_err(|_| refused("a node's name that is not one"))
+}
+
+/// An [`OpError::Member`]'s form. A refusal crosses with its fields; a member error that is no
+/// refusal (no operation gives one) as `From<MemberError> for OpError` gives it: the store's as
+/// itself, the rest as [`OpError::Internal`] with its text. No wildcard: a new variant does not
+/// compile until it is given a form.
+fn member_to_wire(e: MemberError) -> v1::op_failure::Kind {
+    use v1::member_failure::Kind as M;
+    use v1::op_failure::Kind;
+    let node_member = |node: Name, id| v1::NodeMember {
+        node: node.as_str().to_owned(),
+        id,
+    };
+    let in_state = |id, state: MemberState| v1::MemberInState {
+        id,
+        state: state.to_wire(),
+    };
+    let kind = match e {
+        MemberError::AlreadyMember { node, id } => M::AlreadyMember(node_member(node, id)),
+        MemberError::NoCounter => M::NoCounter(v1::Unit {}),
+        MemberError::NoRecord(id) => M::NoRecord(id),
+        MemberError::Removed(id) => M::Removed(id),
+        MemberError::State { id, state } => M::State(in_state(id, state)),
+        MemberError::Contended => M::Contended(v1::Unit {}),
+        MemberError::AddressFixed { id, state } => M::AddressFixed(in_state(id, state)),
+        MemberError::BadAddress => M::BadAddress(v1::Unit {}),
+        MemberError::NotMember(node) => M::NotMember(node.as_str().to_owned()),
+        MemberError::Controller(id) => M::Controller(id),
+        MemberError::KeysSent(id) => M::KeysSent(id),
+        MemberError::OtherKey(id) => M::OtherKey(id),
+        MemberError::Removal(NotAStep { key }) => M::Removal(key),
+        MemberError::BadForm { what, key } => M::BadForm(v1::BadForm {
+            what: what.to_wire(),
+            key,
+        }),
+        MemberError::NotEnded { id, state } => M::NotEnded(in_state(id, state)),
+        MemberError::NotCleared { node, id } => M::NotCleared(node_member(node, id)),
+        MemberError::OtherNode { node, id } => M::OtherNode(node_member(node, id)),
+        MemberError::OtherRole { id, kind, role } => M::OtherRole(v1::OtherRole {
+            id,
+            kind: kind.to_wire(),
+            role: role.to_wire(),
+        }),
+        MemberError::StillMember { node, id } => M::StillMember(node_member(node, id)),
+        MemberError::ReportAhead {
+            node,
+            reported,
+            now,
+        } => M::ReportAhead(v1::ReportAhead {
+            node: node.as_str().to_owned(),
+            reported: Some(reported.to_wire()),
+            now: Some(now.to_wire()),
+        }),
+        MemberError::AlreadyEnded { id, how, time } => M::AlreadyEnded(v1::AlreadyEnded {
+            id,
+            how: how.to_wire(),
+            time: Some(time.to_wire()),
+        }),
+        MemberError::NoRemovalRecord(role) => M::NoRemovalRecord(role),
+        MemberError::Store(e) => return Kind::Store(e.to_wire()),
+        e @ (MemberError::Format { .. }
+        | MemberError::Duplicate(_)
+        | MemberError::NoPeerAddress
+        | MemberError::Restore(_)
+        | MemberError::Recover(_)
+        | MemberError::Key(_)) => return Kind::Internal(e.to_string()),
+    };
+    Kind::Member(v1::MemberFailure { kind: Some(kind) })
+}
+
+/// A member record's refusal, with its fields; one this version does not know, or a field it
+/// needs left unset or not one, is refused.
+fn member_from_wire(m: v1::MemberFailure) -> Result<MemberError, WireError> {
+    use v1::member_failure::Kind as M;
+    let in_state =
+        |s: v1::MemberInState| Ok::<_, WireError>((s.id, MemberState::from_wire(s.state)?));
+    Ok(
+        match m.kind.ok_or_else(|| unknown("a member record's refusal"))? {
+            M::AlreadyMember(m) => MemberError::AlreadyMember {
+                node: name(m.node)?,
+                id: m.id,
+            },
+            M::NoCounter(_) => MemberError::NoCounter,
+            M::NoRecord(id) => MemberError::NoRecord(id),
+            M::Removed(id) => MemberError::Removed(id),
+            M::State(s) => {
+                let (id, state) = in_state(s)?;
+                MemberError::State { id, state }
+            }
+            M::Contended(_) => MemberError::Contended,
+            M::AddressFixed(s) => {
+                let (id, state) = in_state(s)?;
+                MemberError::AddressFixed { id, state }
+            }
+            M::BadAddress(_) => MemberError::BadAddress,
+            M::NotMember(node) => MemberError::NotMember(name(node)?),
+            M::Controller(id) => MemberError::Controller(id),
+            M::KeysSent(id) => MemberError::KeysSent(id),
+            M::OtherKey(id) => MemberError::OtherKey(id),
+            M::Removal(key) => MemberError::Removal(NotAStep { key }),
+            M::BadForm(b) => MemberError::BadForm {
+                what: Form::from_wire(b.what)?,
+                key: b.key,
+            },
+            M::NotEnded(s) => {
+                let (id, state) = in_state(s)?;
+                MemberError::NotEnded { id, state }
+            }
+            M::NotCleared(m) => MemberError::NotCleared {
+                node: name(m.node)?,
+                id: m.id,
+            },
+            M::OtherNode(m) => MemberError::OtherNode {
+                node: name(m.node)?,
+                id: m.id,
+            },
+            M::OtherRole(o) => MemberError::OtherRole {
+                id: o.id,
+                kind: MemberKind::from_wire(o.kind)?,
+                role: Role::from_wire(o.role)?,
+            },
+            M::StillMember(m) => MemberError::StillMember {
+                node: name(m.node)?,
+                id: m.id,
+            },
+            M::ReportAhead(r) => MemberError::ReportAhead {
+                node: name(r.node)?,
+                reported: required(r.reported, "a report's time")?,
+                now: required(r.now, "a controller's time")?,
+            },
+            M::AlreadyEnded(a) => MemberError::AlreadyEnded {
+                id: a.id,
+                how: How::from_wire(a.how)?,
+                time: required(a.time, "a wait's end")?,
+            },
+            M::NoRemovalRecord(role) => MemberError::NoRemovalRecord(role),
+        },
+    )
 }

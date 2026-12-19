@@ -145,8 +145,9 @@ fn the_seam_s_calls_are_the_pinned_list() {
     }
 }
 
-/// The encoding of three messages, byte by byte: the field numbers and the `oneof`s are the
-/// contract. Changed only with the protocol number.
+/// The encoding of four messages, byte by byte: the field numbers, the `oneof`s and the enums'
+/// values are the contract. A vector is never edited or deleted; a new protocol number adds new
+/// ones (CLAUDE.md, "Formats").
 #[test]
 fn seam_messages_encode_as_known_answers() {
     let put = v1::PutRequest {
@@ -179,6 +180,21 @@ fn seam_messages_encode_as_known_answers() {
         message: Some(v1::watch_message::Message::Progress(9)),
     };
     assert_eq!(mark.encode_to_vec(), [0x18, 9]);
+    let refused = v1::OpAnswer {
+        answer: Some(v1::op_answer::Answer::Failed(v1::OpFailure {
+            kind: Some(v1::op_failure::Kind::Member(v1::MemberFailure {
+                kind: Some(v1::member_failure::Kind::NotEnded(v1::MemberInState {
+                    id: 2,
+                    state: v1::MemberState::Removing.into(),
+                })),
+            })),
+        })),
+    };
+    assert_eq!(
+        refused.encode_to_vec(),
+        // failed { member { not_ended { id: 2, state: REMOVING } } }
+        [0x12, 8, 0x5a, 6, 0x7a, 4, 0x08, 2, 0x10, 5]
+    );
 }
 
 /// Neither the cluster CA's key nor the platform key is a field of any seam message: nothing

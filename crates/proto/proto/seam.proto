@@ -19,7 +19,10 @@
 // refused (`INVALID_ARGUMENT`). Only a field marked `optional` may be left unset, and its comment
 // says what unset means. Each message has a size bound, checked on its encoded bytes before
 // decoding (`torngat_proto::seam::max_bytes`); the largest, `MAX_MESSAGE_BYTES`, is within
-// tonic's default limit of 4 MiB.
+// tonic's default limit of 4 MiB. A zero count or time (`ListRequest.limit`, `ConfirmWithin`'s
+// `quorum_ms` and `apply_ms`, the `within_ms` of `WaitAppliedRequest`, `ApplyReadIndexRequest`
+// and `ReadBehindLeaderRequest`) has no meaning of its own in this protocol yet: S2-5b decides
+// whether it is refused or taken as the store takes it in one process, and says so here.
 //
 // Callers. Each call says which caller may make it: the serving program, the scheduling program,
 // or both (no word: both). The split is documented here only: nothing enforces it before S2-5b,
@@ -161,6 +164,7 @@ message GetAnswer {
 
 message ListRequest {
   string prefix = 1;
+  // The rows after this key. Unset: from the prefix's first.
   optional string start_after = 2;
   uint64 limit = 3;
 }
@@ -177,7 +181,9 @@ message RowsPage {
   repeated Row rows = 1;
   bool last = 2;
   // On the last page of a read of prefixes: the index of the last entry applied in its view.
+  // Unset on every other page, and on every page of a listing.
   optional uint64 index = 3;
+  // Set: the read failed, and this page is the last. Unset: it did not fail.
   optional StoreFailure failed = 4;
 }
 
@@ -304,17 +310,22 @@ message WatchMessage {
 
 message ViewRequest {}
 
+// Another member, as the leader sees it.
 message Follower {
   uint64 id = 1;
+  // Its last matched log index. Unset: none yet.
   optional uint64 matched = 2;
+  // The time since it last acknowledged a heartbeat or an append. Unset: never.
   optional uint64 contact_ms = 3;
 }
 
 message ViewState {
   uint64 id = 1;
   bool believes_leader = 2;
+  // The leader this replica knows of. Unset: none.
   optional uint64 leader = 3;
-  // The known leader's node and peer address, from this replica's member records.
+  // The known leader's node and peer address, from this replica's member records. Unset: no
+  // leader known, or no record of it says.
   optional string leader_node = 4;
   optional string leader_address = 5;
   bool votes = 6;
@@ -338,7 +349,9 @@ message LocalGetAnswer {
 }
 
 message LocalRead {
+  // Unset: no such key.
   optional Versioned value = 1;
+  // The last entry this replica had applied when it read. Unset: none yet.
   optional uint64 applied_index = 2;
 }
 
@@ -361,6 +374,7 @@ message ReadBehindLeaderRequest {
 
 message FailedCondition {
   uint64 position = 1;
+  // The key's revision just before the transaction. Unset: the key was absent.
   optional uint64 current = 2;
 }
 
@@ -386,6 +400,7 @@ message StoreFailure {
 }
 
 message PreconditionFailed {
+  // The key's revision. Unset: the key is absent, or its revision is not known.
   optional uint64 current = 1;
 }
 
@@ -394,6 +409,7 @@ message ConditionFailed {
 }
 
 message NotLeader {
+  // The leader this replica knows of. Unset: none.
   optional uint64 leader = 1;
 }
 
@@ -436,12 +452,119 @@ message Holds {
   repeated string what = 1;
 }
 
-// A member record's error: the store's as itself, any other as its text.
+// A refusal by the rules of the member records (`torngat_members::MemberError`, the variants its
+// `is_refusal` names), variant by variant with its fields: it comes back as itself, its text
+// made again from them. `contended` (the records kept changing) is a refusal, as in one process,
+// not `OpFailure.conflict`. A member error that is no refusal is never one of these: the store's
+// crosses as `OpFailure.store`, the rest (a record that cannot be read, two current records of
+// one node, a key that cannot be made, a restore's or a recovery's input) as `OpFailure.internal`
+// with its text, as the operations convert them in one process; but `Members.EndWait` answers a
+// record that cannot be read and two current records of one node as `OpFailure.refused`, with
+// the error's text (its rule in one process).
 message MemberFailure {
   oneof kind {
-    StoreFailure store = 1;
-    string other = 2;
+    NodeMember already_member = 1;
+    Unit no_counter = 2;
+    uint64 no_record = 3;
+    uint64 removed = 4;
+    MemberInState state = 5;
+    Unit contended = 6;
+    MemberInState address_fixed = 7;
+    Unit bad_address = 8;
+    // A node's name.
+    string not_member = 9;
+    uint64 controller = 10;
+    uint64 keys_sent = 11;
+    uint64 other_key = 12;
+    // The removal record's key: a step it does not take.
+    string removal = 13;
+    BadForm bad_form = 14;
+    MemberInState not_ended = 15;
+    NodeMember not_cleared = 16;
+    NodeMember other_node = 17;
+    OtherRole other_role = 18;
+    NodeMember still_member = 19;
+    ReportAhead report_ahead = 20;
+    AlreadyEnded already_ended = 21;
+    // A role's name.
+    string no_removal_record = 22;
   }
+}
+
+message NodeMember {
+  string node = 1;
+  uint64 id = 2;
+}
+
+message MemberInState {
+  uint64 id = 1;
+  MemberState state = 2;
+}
+
+message BadForm {
+  RecordForm what = 1;
+  string key = 2;
+}
+
+message OtherRole {
+  uint64 id = 1;
+  MemberKind kind = 2;
+  NodeRole role = 3;
+}
+
+message ReportAhead {
+  string node = 1;
+  Time reported = 2;
+  Time now = 3;
+}
+
+message AlreadyEnded {
+  uint64 id = 1;
+  EndedHow how = 2;
+  Time time = 3;
+}
+
+enum MemberState {
+  MEMBER_STATE_UNSTATED = 0;
+  MEMBER_STATE_ADDING = 1;
+  MEMBER_STATE_LEARNER = 2;
+  MEMBER_STATE_READY = 3;
+  MEMBER_STATE_VOTER = 4;
+  MEMBER_STATE_REMOVING = 5;
+  MEMBER_STATE_REMOVED = 6;
+}
+
+enum MemberKind {
+  MEMBER_KIND_UNSTATED = 0;
+  MEMBER_KIND_CONTROLLER = 1;
+  MEMBER_KIND_NON_VOTING = 2;
+}
+
+enum NodeRole {
+  NODE_ROLE_UNSTATED = 0;
+  NODE_ROLE_CONTROLLER = 1;
+  NODE_ROLE_COMPUTE = 2;
+  NODE_ROLE_STORAGE = 3;
+  NODE_ROLE_GATEWAY = 4;
+  NODE_ROLE_STANDBY_CONTROLLER = 5;
+}
+
+// What a record that is not in a form this version reads or writes is.
+enum RecordForm {
+  RECORD_FORM_UNSTATED = 0;
+  RECORD_FORM_CLEARED_MARK = 1;
+  RECORD_FORM_REMOVAL_RECORD = 2;
+  RECORD_FORM_NODE_RECORD = 3;
+}
+
+// How the wait for a removed member ended (`torngat_members::cleared::How`).
+enum EndedHow {
+  ENDED_HOW_UNSTATED = 0;
+  ENDED_HOW_REPORTED = 1;
+  ENDED_HOW_NEVER_JOINED = 2;
+  ENDED_HOW_FORGOTTEN = 3;
+  ENDED_HOW_FORCED = 4;
+  ENDED_HOW_RESTORE = 5;
 }
 
 message OpAnswer {
@@ -476,6 +599,7 @@ message NodeRequest {
   string node = 1;
 }
 
+// A time in UTC: seconds since 1970 and the nanoseconds after them (below 1 000 000 000).
 message Time {
   int64 unix_seconds = 1;
   uint32 nanos = 2;
@@ -533,6 +657,7 @@ message FirstCertificatesAnswer {
 message FirstCertificates {
   uint64 member = 1;
   Certificate peer = 2;
+  // Unset: not asked for.
   optional Certificate controller = 3;
 }
 
@@ -541,7 +666,7 @@ message FileKeyJoinRequest {
   string token_id = 2;
   bytes token_secret = 3;
   bytes csr_der = 4;
-  // The node's address as the serving program says it: for the log only.
+  // The node's address as the serving program says it: for the log only. Unset: not known.
   optional string peer = 5;
 }
 
@@ -584,19 +709,23 @@ message TpmAnswerRequest {
   bytes activated_secret = 2;
   bytes certify_attest = 3;
   bytes certify_signature = 4;
+  // Unset: the node sent none.
   optional BootQuote boot = 5;
+  // As `FileKeyJoinRequest.peer`.
   optional string peer = 6;
 }
 
 message JoinResumeRequest {
   string node = 1;
   bytes csr_der = 2;
+  // As `FileKeyJoinRequest.peer`.
   optional string peer = 3;
 }
 
 message RenewWithTokenRequest {
   bytes token = 1;
   bytes csr_der = 2;
+  // As `FileKeyJoinRequest.peer`.
   optional string peer = 3;
 }
 

@@ -128,7 +128,7 @@ fn every_operation_error_crosses_as_itself() {
         OpError::Exists("e".into()),
         OpError::NotFound("n".into()),
         OpError::Exhausted("x".into()),
-        OpError::Member(torngat_members::MemberError::Store(StoreError::Unavailable)),
+        OpError::Member(torngat_members::MemberError::Contended),
         OpError::Store(StoreError::NotLeader { leader: Some(4) }),
         OpError::Internal("encoding".into()),
         OpError::Lost("the volume's key is lost".into()),
@@ -156,19 +156,229 @@ fn every_operation_error_crosses_as_itself() {
     }
 }
 
-/// A member record's error other than the store's comes back as `Internal`, with its text: what
-/// the control service and the API answer for both today.
-#[test]
-fn a_member_record_s_error_crosses_as_its_text() {
-    let e = OpError::Member(torngat_members::MemberError::Duplicate(
-        torngat_api::Name::new("n1").expect("name"),
-    ));
-    let text = e.to_string();
-    let back = round(e);
-    assert!(
-        matches!(&back, OpError::Internal(m) if *m == text),
-        "{back:?}"
+/// One of each refusal of the member records (`MemberError::is_refusal`), with its fields: the
+/// match has no wildcard, so a new variant does not compile until it is sorted here.
+fn member_refusals() -> Vec<torngat_members::MemberError> {
+    use torngat_api::node::{MemberKind, MemberState, Role};
+    use torngat_members::{Form, MemberError, cleared::How, removal::NotAStep};
+    let node = || torngat_api::Name::new("n1").expect("name");
+    let at = |s: i64, ns: i64| {
+        time::OffsetDateTime::from_unix_timestamp_nanos(
+            i128::from(s) * 1_000_000_000 + i128::from(ns),
+        )
+        .expect("a time")
+    };
+    let mut all = vec![
+        MemberError::AlreadyMember {
+            node: node(),
+            id: 2,
+        },
+        MemberError::NoCounter,
+        MemberError::NoRecord(3),
+        MemberError::Removed(4),
+        MemberError::Contended,
+        MemberError::BadAddress,
+        MemberError::NotMember(node()),
+        MemberError::Controller(5),
+        MemberError::KeysSent(6),
+        MemberError::OtherKey(u64::MAX),
+        MemberError::Removal(NotAStep {
+            key: "platform/removals/n1/compute".into(),
+        }),
+        MemberError::NotCleared {
+            node: node(),
+            id: 7,
+        },
+        MemberError::OtherNode {
+            node: node(),
+            id: 8,
+        },
+        MemberError::StillMember {
+            node: node(),
+            id: 9,
+        },
+        MemberError::ReportAhead {
+            node: node(),
+            reported: at(1_900_000_000, 123_456_789),
+            now: at(1_800_000_000, 0),
+        },
+        MemberError::NoRemovalRecord("storage".into()),
+    ];
+    for state in [
+        MemberState::Adding,
+        MemberState::Learner,
+        MemberState::Ready,
+        MemberState::Voter,
+        MemberState::Removing,
+        MemberState::Removed,
+    ] {
+        all.extend([
+            MemberError::State { id: 10, state },
+            MemberError::AddressFixed { id: 11, state },
+            MemberError::NotEnded { id: 12, state },
+        ]);
+    }
+    all.extend(
+        [Form::ClearedMark, Form::RemovalRecord, Form::NodeRecord].map(|what| {
+            MemberError::BadForm {
+                what,
+                key: "platform/raft/cleared/3".into(),
+            }
+        }),
     );
+    for kind in [MemberKind::Controller, MemberKind::NonVoting] {
+        all.extend(Role::ALL.map(|role| MemberError::OtherRole { id: 13, kind, role }));
+    }
+    all.extend(
+        [
+            How::Reported,
+            How::NeverJoined,
+            How::Forgotten,
+            How::Forced,
+            How::Restore,
+        ]
+        .map(|how| MemberError::AlreadyEnded {
+            id: 14,
+            how,
+            time: at(-1, 999_999_999),
+        }),
+    );
+    for e in &all {
+        match e {
+            MemberError::AlreadyMember { .. }
+            | MemberError::NoCounter
+            | MemberError::NoRecord(_)
+            | MemberError::Removed(_)
+            | MemberError::State { .. }
+            | MemberError::Contended
+            | MemberError::AddressFixed { .. }
+            | MemberError::BadAddress
+            | MemberError::NotMember(_)
+            | MemberError::Controller(_)
+            | MemberError::KeysSent(_)
+            | MemberError::OtherKey(_)
+            | MemberError::Removal(_)
+            | MemberError::BadForm { .. }
+            | MemberError::NotEnded { .. }
+            | MemberError::NotCleared { .. }
+            | MemberError::OtherNode { .. }
+            | MemberError::OtherRole { .. }
+            | MemberError::StillMember { .. }
+            | MemberError::ReportAhead { .. }
+            | MemberError::AlreadyEnded { .. }
+            | MemberError::NoRemovalRecord(_) => assert!(e.is_refusal(), "{e:?}"),
+            MemberError::Format { .. }
+            | MemberError::Duplicate(_)
+            | MemberError::NoPeerAddress
+            | MemberError::Restore(_)
+            | MemberError::Recover(_)
+            | MemberError::Key(_)
+            | MemberError::Store(_) => panic!("not a refusal: {e:?}"),
+        }
+    }
+    all
+}
+
+/// #144: every refusal of the member records comes back as the same variant, with the same
+/// fields and the same text (`Contended` among them: a refusal, as in one process).
+#[test]
+fn every_member_refusal_crosses_as_itself() {
+    for e in member_refusals() {
+        let e = OpError::Member(e);
+        let (text, debug) = (e.to_string(), format!("{e:?}"));
+        let back = round(e);
+        assert!(matches!(back, OpError::Member(_)), "{back:?}");
+        assert_eq!((back.to_string(), format!("{back:?}")), (text, debug));
+    }
+}
+
+/// #144: an `OpError::Member` that holds a member error that is no refusal (which the
+/// operations never give: their conversion sorts it out first) crosses as that conversion gives
+/// it: the store's error as `OpError::Store`, the rest as `OpError::Internal` with its text.
+#[test]
+fn a_member_error_that_is_no_refusal_crosses_as_the_conversion_gives_it() {
+    use torngat_members::{FormatError, MemberError};
+    let all = || {
+        vec![
+            MemberError::Format {
+                key: "platform/raft/members/2".into(),
+                error: FormatError,
+            },
+            MemberError::Duplicate(torngat_api::Name::new("n1").expect("name")),
+            MemberError::NoPeerAddress,
+            MemberError::Restore("r".into()),
+            MemberError::Recover("r".into()),
+            MemberError::Key(Key::new("platform", ["a/b"]).expect_err("not a key")),
+            MemberError::Store(StoreError::Unavailable),
+        ]
+    };
+    for (e, same) in all().into_iter().zip(all()) {
+        assert!(!e.is_refusal(), "{e:?}");
+        let back = round(OpError::Member(e));
+        assert_eq!(format!("{back:?}"), format!("{:?}", OpError::from(same)));
+    }
+}
+
+/// #144: a member record's refusal this version cannot read is refused, never defaulted: a state,
+/// a kind, a role, a record's form or how a wait ended that it does not know (the unstated 0
+/// among them), a time left unset or of more nanoseconds than a second has, a node's name that is
+/// not one (not echoed).
+#[test]
+fn a_member_refusal_this_version_cannot_read_is_refused() {
+    use v1::member_failure::Kind as M;
+    let time = |nanos| {
+        Some(v1::Time {
+            unix_seconds: 1,
+            nanos,
+        })
+    };
+    let in_state = |state| v1::MemberInState { id: 2, state };
+    let mut wrong = vec![
+        M::State(in_state(0)),
+        M::AddressFixed(in_state(7)),
+        M::NotEnded(in_state(-1)),
+        M::BadForm(v1::BadForm {
+            what: 0,
+            key: "k".into(),
+        }),
+        M::NotMember("Secret-Name".into()),
+        M::StillMember(v1::NodeMember {
+            node: String::new(),
+            id: 2,
+        }),
+        M::ReportAhead(v1::ReportAhead {
+            node: "n1".into(),
+            reported: None,
+            now: time(0),
+        }),
+        M::ReportAhead(v1::ReportAhead {
+            node: "n1".into(),
+            reported: time(0),
+            now: time(1_000_000_000),
+        }),
+        M::AlreadyEnded(v1::AlreadyEnded {
+            id: 2,
+            how: 0,
+            time: time(0),
+        }),
+        M::AlreadyEnded(v1::AlreadyEnded {
+            id: 2,
+            how: 1,
+            time: None,
+        }),
+    ];
+    for (kind, role) in [(0, 1), (3, 1), (1, 0), (1, 6)] {
+        wrong.push(M::OtherRole(v1::OtherRole { id: 2, kind, role }));
+    }
+    for kind in wrong {
+        let failure = v1::OpFailure {
+            kind: Some(v1::op_failure::Kind::Member(v1::MemberFailure {
+                kind: Some(kind.clone()),
+            })),
+        };
+        let e = OpError::from_wire(failure).expect_err("refused");
+        assert!(!format!("{e} {e:?}").contains("ecret"), "{kind:?}: {e}");
+    }
 }
 
 /// What keeps a node comes back only as one of the names `on_node` gives, each of which is
@@ -312,8 +522,24 @@ fn the_store_s_largest_messages_fit_their_bounds() {
         answer: Some(v1::get_answer::Answer::Found(row.value.clone().expect("v"))),
     };
     assert!(get.encoded_len() <= seam::max_bytes::<v1::GetAnswer>().expect("bound"));
+    // A page whose rows, each with its field's tag and length, are exactly `MAX_PAGE_BYTES`:
+    // the largest rows, and a last one made to fill what is left.
+    let in_page = |r: &v1::Row| prost::encoding::message::encoded_len(1, r);
+    let mut rows = vec![row.clone(); seam::MAX_PAGE_BYTES / in_page(&row)];
+    let left = seam::MAX_PAGE_BYTES - rows.iter().map(in_page).sum::<usize>();
+    let mut last = row;
+    last.value.as_mut().expect("v").value.truncate(left);
+    while in_page(&last) > left {
+        last.value.as_mut().expect("v").value.pop();
+    }
+    assert_eq!(in_page(&last), left, "a row that fills what is left");
+    rows.push(last);
+    assert_eq!(
+        rows.iter().map(in_page).sum::<usize>(),
+        seam::MAX_PAGE_BYTES
+    );
     let page = v1::RowsPage {
-        rows: vec![row; seam::MAX_PAGE_BYTES / (MAX_VALUE_LEN + MAX_KEY_LEN)],
+        rows,
         last: true,
         index: Some(u64::MAX),
         failed: None,
@@ -417,7 +643,9 @@ fn a_refused_key_is_not_echoed() {
 }
 
 /// An unset message field is refused, never taken as its default: a `Put` or a `Delete` without
-/// its precondition, a `Transact` without its transaction.
+/// its precondition, a `Transact` without its transaction. Only through [`super::required`]: the
+/// request messages have no conversion of their own yet, so S2-5b's conversions of `Put`,
+/// `Delete` and `Transact` must take these fields by `required` (docs/SECURITY-NOTES.md).
 #[test]
 fn an_unset_field_is_refused() {
     let put = v1::PutRequest {

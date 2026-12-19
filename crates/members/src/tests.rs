@@ -2296,7 +2296,7 @@ fn every_member_error_is_sorted_as_a_refusal_or_not() {
         MemberError::OtherKey(id),
         MemberError::Removal(removal::NotAStep { key: "k".into() }),
         MemberError::BadForm {
-            what: "a mark",
+            what: Form::ClearedMark,
             key: "k".into(),
         },
         MemberError::NotEnded {
