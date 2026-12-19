@@ -78,7 +78,7 @@ pub struct Client {
 }
 
 /// Where an API is: its host and port, and both as the `Host` header writes them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Api {
     host: String,
     port: u16,
@@ -136,6 +136,16 @@ impl Api {
             None => host.parse::<std::net::Ipv4Addr>().ok()?.into(),
         };
         Some(Self::new(ip.to_string(), uri.port_u16().unwrap_or(443)))
+    }
+}
+
+/// The port only: a host given could be key text pasted by mistake (#257). `Client`'s derived
+/// `Debug` shows its addresses through this one.
+impl std::fmt::Debug for Api {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Api")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
     }
 }
 
@@ -825,6 +835,22 @@ mod tests {
         assert!(e.contains("P-256"), "{e}");
         for e in [e, KeyFile::parse(swapped.as_bytes()).unwrap_err()] {
             assert!(!e.contains("PRIVATE") && !e.contains("MI"), "{e}");
+        }
+    }
+
+    /// #257: `Debug` shows no host, whichever it is (one given could be key text).
+    #[test]
+    fn no_host_is_shown_in_debug() {
+        for host in [
+            "192.0.2.7",
+            "ctl-1.example.net",
+            "x9f86d081884c7d659a2feaa0c55ad015",
+        ] {
+            let apis = vec![Api::parse(&format!("https://{host}:8443")).unwrap()];
+            for shown in [format!("{apis:?}"), format!("{apis:#?}")] {
+                assert!(!shown.contains(host), "{shown}");
+                assert!(shown.contains("8443"), "{shown}");
+            }
         }
     }
 
