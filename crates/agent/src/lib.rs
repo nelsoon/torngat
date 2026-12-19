@@ -1325,6 +1325,8 @@ struct KeptState {
     reported_host: std::sync::Mutex<Option<Option<torngat_api::node::HostStatus>>>,
     /// Where the host status is read: `/`, or a made-up tree in tests.
     host_root: std::path::PathBuf,
+    /// Where the disks are read ([`disks::collect`]): `/`, or a made-up tree in tests.
+    disk_root: std::path::PathBuf,
     /// Looks the refresh finished (each: the host status, and the full inventory when due).
     looks: std::sync::atomic::AtomicU64,
     /// The ready marker ([`ready`]), written at the first completed comparison of this run of the
@@ -1426,12 +1428,23 @@ impl Kept {
     /// Like [`Kept::default`], sweeping a node's guests with `sweeper` instead of systemd
     /// ([`sweep`]; tests).
     pub fn with_sweeper(sweeper: std::sync::Arc<dyn Sweeper>) -> Self {
-        Self::with("/".into(), None, sweeper)
+        Self::with("/".into(), "/".into(), None, sweeper)
+    }
+
+    /// Like [`Kept::default`], reading the disks under `disk_root` instead of `/` (tests).
+    pub fn with_disk_root(disk_root: std::path::PathBuf) -> Self {
+        Self::with(
+            "/".into(),
+            disk_root,
+            None,
+            std::sync::Arc::new(qemu::SystemdSweep::default()),
+        )
     }
 
     fn new(host_root: std::path::PathBuf, ready: Option<std::path::PathBuf>) -> Self {
         Self::with(
             host_root,
+            "/".into(),
             ready,
             std::sync::Arc::new(qemu::SystemdSweep::default()),
         )
@@ -1439,6 +1452,7 @@ impl Kept {
 
     fn with(
         host_root: std::path::PathBuf,
+        disk_root: std::path::PathBuf,
         ready: Option<std::path::PathBuf>,
         sweeper: std::sync::Arc<dyn Sweeper>,
     ) -> Self {
@@ -1447,6 +1461,7 @@ impl Kept {
             host: Default::default(),
             reported_host: Default::default(),
             host_root,
+            disk_root,
             looks: Default::default(),
             ready,
             ready_written: Default::default(),
@@ -1867,17 +1882,24 @@ fn speaks_of(cfg: &AgentConfig) -> Speaks {
         .map_or(Speaks::THIS_RELEASE, |f| f.speaks)
 }
 
-/// Sends `now` when it differs from what the controller has (`last`), which it then becomes. A
-/// failure is tried again at the next look.
+/// Sends `now` when it differs from what the controller has (`last`), which it then becomes,
+/// unless a refusal for the write budget holds it back (`held`: until when, [`budget`]). A refusal
+/// for the budget holds back what follows until its wait is over; any other failure is tried
+/// again at the next look. Whether `now` is held back, by a wait running or by this refusal: the
+/// caller sends it again once the wait is over.
 async fn report(
     client: &mut ControlClient<Channel>,
     last: &mut torngat_api::node::NodeStatus,
     now: torngat_api::node::NodeStatus,
     kept: &Kept,
     speaks: Speaks,
-) {
+    held: &mut Option<tokio::time::Instant>,
+) -> bool {
     if now == *last {
-        return;
+        return false;
+    }
+    if holding(*held) {
+        return true;
     }
     match serde_json::to_vec(&now) {
         Err(e) => tracing::error!(error = %e, "cannot encode the inventory"),
@@ -1888,9 +1910,56 @@ async fn report(
                     kept.reported(&now);
                     *last = now;
                 }
-                Err(e) => tracing::warn!(error = %e, "cannot send the inventory"),
+                Err(e) => match budget::wait_after(&e, backoff::spread_seed()) {
+                    Some(wait) => {
+                        tracing::info!(
+                            wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                            "the controller refused the node's status: it waits"
+                        );
+                        *held = Some(tokio::time::Instant::now() + wait);
+                        return true;
+                    }
+                    None => tracing::warn!(error = %e, "cannot send the inventory"),
+                },
             }
         }
+    }
+    false
+}
+
+/// Whether a refusal's wait (`held`) is still running.
+fn holding(held: Option<tokio::time::Instant>) -> bool {
+    held.is_some_and(|until| tokio::time::Instant::now() < until)
+}
+
+/// `Register` of `json` at a session's start: refused for the write budget, sent again on the same
+/// connection once its wait is over, at most [`budget::REGISTER_RESENDS`] times; any other
+/// failure, or one refusal more, is the session's end, as before.
+async fn register_at_start(
+    client: &mut ControlClient<Channel>,
+    json: &[u8],
+    speaks: Speaks,
+) -> Result<torngat_proto::v1::RegisterResponse, tonic::Status> {
+    let mut resent = 0;
+    loop {
+        let refused = match client
+            .register(register_request(json.to_vec(), speaks))
+            .await
+        {
+            Ok(answer) => return Ok(answer.into_inner()),
+            Err(s) => s,
+        };
+        let wait = budget::wait_after(&refused, backoff::spread_seed());
+        let Some(wait) = wait.filter(|_| resent < budget::REGISTER_RESENDS) else {
+            return Err(refused);
+        };
+        resent += 1;
+        tracing::info!(
+            wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            resent,
+            "the controller refused the registration: sent again after the wait"
+        );
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -1911,7 +1980,11 @@ async fn refresh_inventory(
     let mut full_look = tokio::time::Instant::now();
     let mut next_look = backoff::phase(INVENTORY_EVERY, backoff::spread_seed());
     let speaks = speaks_of(&cfg);
+    // Until when a refusal for the write budget holds the status back.
+    let mut held = None;
     loop {
+        // A wait that is over holds nothing back, and wakes no later pass.
+        held = held.filter(|_| holding(held));
         // First, and alone: it is quick, and a full look waits for the disks. The controller key
         // ids too: they change once, when the daemon has taken the keys.
         let host = kept.host().await;
@@ -1939,18 +2012,25 @@ async fn refresh_inventory(
                 compute: compute.clone(),
                 ..last.clone()
             };
-            report(&mut client, &mut last, now, &kept, speaks).await;
+            report(&mut client, &mut last, now, &kept, speaks, &mut held).await;
         }
-        if tokio::time::Instant::now() >= full_look {
+        // A full look waits for the hold to be over, not for the next period.
+        if tokio::time::Instant::now() >= full_look && !holding(held) {
             full_look = tokio::time::Instant::now() + next_look;
             next_look = INVENTORY_EVERY;
             let mut now = inventory::collect(env!("CARGO_PKG_VERSION"));
-            now.inventory.devices = disks::collect(&last.inventory.devices).await;
+            now.inventory.devices =
+                disks::collect(&kept.0.disk_root, &last.inventory.devices).await;
             // A renewed certificate is reported within one look.
             now.held_certificate_expire_time = held_expiry(&cfg);
             now.host = host;
             now.compute = compute;
-            report(&mut client, &mut last, now, &kept, speaks).await;
+            // Refused for the budget: looked at again once the wait is over, not a period later.
+            if report(&mut client, &mut last, now, &kept, speaks, &mut held).await
+                && let Some(until) = held
+            {
+                full_look = until;
+            }
         }
         kept.0
             .looks
@@ -1958,10 +2038,19 @@ async fn refresh_inventory(
         // The membership and the member fault are sent at once when they change
         // (`inventory::set_membership`, `inventory::set_member_fault`), and so is the compute
         // report (`Kept::compute_report`).
+        // The end of a hold sends what was held back; one that ended since the top of this pass
+        // ends at once.
+        let hold_over = async {
+            match held {
+                Some(until) => tokio::time::sleep_until(until).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             () = tokio::time::sleep(HOST_EVERY) => {}
             () = inventory::changed() => {}
             () = kept.0.sweeps.changed() => {}
+            () = hold_over => {}
         }
     }
 }
@@ -2164,10 +2253,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 .await
                 .unwrap_or_default(),
         };
-        let answer = client
-            .register(register_request(serde_json::to_vec(&status)?, speaks))
-            .await?
-            .into_inner();
+        let answer =
+            register_at_start(&mut client, &serde_json::to_vec(&status)?, speaks).await?;
         // The controller's control protocol numbers, judged before anything else of the session
         // starts: with none in common (or not of their form) it ends here, before its first
         // heartbeat, its renewal, `Sync` and `Requests`.

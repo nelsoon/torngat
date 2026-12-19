@@ -242,7 +242,9 @@ impl Controller {
     }
 
     /// Makes the control service refuse a node's writes past a write budget of `burst`, refilled
-    /// at one a `every` (tests of what enforcement does: the product only counts, #158).
+    /// at one a `every`, whatever the setting says (tests of what enforcement does with small
+    /// numbers: the product follows the setting `platform/settings/nodewrites`, whose bounds
+    /// are larger, #158).
     #[cfg(any(test, feature = "test-util"))]
     pub fn with_enforced_write_budget(mut self, burst: u32, every: Duration) -> Self {
         self.enforced_budget = Some((burst, every));

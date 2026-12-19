@@ -72,7 +72,7 @@ use torngat_api::{Name, Object, Scope};
 // What the index may do for this replica, as leader: it serves while `Lead::Serving`; while
 // `Lead::Waiting` it sends nothing, and heartbeats read the store; once `Lead::Lost` streams end.
 // As a voting member that does not lead (7d): while its copy follows the leader (`Follow`).
-use torngat_api::settings::{NodeStreams, StreamsFrom};
+use torngat_api::settings::{NodeStreams, NodeWrites, StreamsFrom};
 use torngat_members::leader::{Current, Follow, Lead, Wants};
 use torngat_seam::Seam;
 #[cfg(test)]
@@ -220,6 +220,9 @@ enum Kind {
     PeerKey,
     /// Where nodes take their `Sync` stream ([`NodeStreams`], 7d).
     Streams,
+    /// The node write budget's setting ([`NodeWrites`], #158): what the control service's budget
+    /// runs on ([`NodeIndex::node_writes`]); it reaches no node.
+    Writes,
     /// A removal record of `compute` (`torngat_members::removal`, #240 RR-6): what a node is
     /// told of the removal of its role.
     Removal,
@@ -232,12 +235,14 @@ struct Layout {
     settings: Key,
     history: Key,
     streams: Key,
+    writes: Key,
 }
 
 impl Layout {
     fn new() -> Result<Self, KeyError> {
         let settings = keys::image_settings()?;
         let streams = keys::node_streams()?;
+        let writes = keys::node_writes()?;
         Ok(Self {
             prefixes: vec![
                 (Kind::Instance, keys::all_instances()?),
@@ -258,11 +263,13 @@ impl Layout {
                 (Kind::Member, torngat_members::records_prefix()?),
                 (Kind::PeerKey, torngat_members::pins_prefix()?),
                 (Kind::Streams, Prefix::from(&streams)),
+                (Kind::Writes, Prefix::from(&writes)),
                 (Kind::Removal, torngat_members::removal::removals_prefix()?),
             ],
             settings,
             history: keys::sync_history()?,
             streams,
+            writes,
         })
     }
 
@@ -285,6 +292,7 @@ impl Layout {
             Kind::Settings => (*key == self.settings).then_some(*kind),
             Kind::History => (*key == self.history).then_some(*kind),
             Kind::Streams => (*key == self.streams).then_some(*kind),
+            Kind::Writes => (*key == self.writes).then_some(*kind),
             _ => Some(*kind),
         }
     }
@@ -528,6 +536,9 @@ pub(crate) struct World {
     /// Where nodes take their `Sync` stream (7d); `None`: not stored; `Err`: a value of another
     /// version or shape. Only `Some(Ok(Voters))` turns it on.
     streams: Option<Result<StreamsFrom, ()>>,
+    /// The node write budget's setting (#158); `None`: not stored; `Err`: a value of another
+    /// version or shape, or out of bounds. Both read as the defaults ([`World::node_writes`]).
+    writes: Option<Result<NodeWrites, ()>>,
 }
 
 /// Which nodes' sets a change can change.
@@ -606,7 +617,7 @@ impl World {
     ) -> Option<Result<T, B>> {
         match row {
             Some(Err((b, class))) => {
-                if self.logged.insert(key.clone(), revision) != Some(revision) {
+                if self.first_noted(key, revision) {
                     tracing::error!(key = key.as_str(), revision, class = ?class,
                         "an object does not decode: what depends on it is held or marked unavailable");
                 }
@@ -617,6 +628,12 @@ impl World {
                 row.map(|r| r.map_err(|(b, _)| b))
             }
         }
+    }
+
+    /// Whether `key` at `revision` that does not decode is noted for the first time (and is from
+    /// now on): what does not decode is logged once per revision.
+    fn first_noted(&mut self, key: &Key, revision: u64) -> bool {
+        self.logged.insert(key.clone(), revision) != Some(revision)
     }
 
     /// Everything up to `index` (a confirmation's read index) is in the index: what was written
@@ -923,8 +940,33 @@ impl World {
                 t.all = row != self.streams;
                 self.streams = row;
             }
+            Kind::Writes => {
+                // No stream is woken: it reaches no node.
+                self.writes = match value.map(NodeWrites::decode) {
+                    Some(Err(_)) => {
+                        // Once per revision that does not decode: its key, never the value.
+                        if self.first_noted(key, revision) {
+                            tracing::error!(key = key.as_str(), revision, class = ?Category::Data,
+                                "the node write budget's setting does not decode: \
+                                 the defaults are enforced");
+                        }
+                        Some(Err(()))
+                    }
+                    row => {
+                        self.logged.remove(key);
+                        row.map(|r| r.map_err(|_| ()))
+                    }
+                };
+            }
         }
         t
+    }
+
+    /// The node write budget's setting in effect (#158): the stored one, or the defaults when
+    /// there is none or it does not decode (owner's decision of 2026-12-19: `enforce`, never "no
+    /// limit").
+    fn node_writes(&self) -> NodeWrites {
+        self.writes.and_then(Result::ok).unwrap_or_default()
     }
 
     /// Whether the cluster's setting turns 7d on: `voters`, of a version and shape this release
@@ -1662,6 +1704,9 @@ struct Shared {
     /// knows then: as before this wait existed, and no stream of that term was ever served (a
     /// stream opens only while the index serves).
     naming: Mutex<Option<watch::Receiver<bool>>>,
+    /// The node write budget's setting in effect, as the index last applied it (#158): `None`
+    /// until it is first built.
+    writes: watch::Sender<Option<NodeWrites>>,
 }
 
 impl Shared {
@@ -1675,6 +1720,16 @@ impl Shared {
 
     fn wake_all(&self) {
         self.all.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// Tells the followers of the node write budget's setting what `world` holds, if it changed.
+    fn publish_writes(&self, world: &World) {
+        let now = Some(world.node_writes());
+        self.writes.send_if_modified(|w| {
+            let changed = *w != now;
+            *w = now;
+            changed
+        });
     }
 
     fn set_status(&self, status: Status) {
@@ -2035,6 +2090,7 @@ impl NodeIndex {
             started: Instant::now(),
             leader: std::sync::OnceLock::new(),
             naming: Mutex::default(),
+            writes: watch::Sender::new(None),
         });
         let task = tokio::spawn(supervise(shared.clone(), sync_rx));
         let history = tokio::spawn(sync::make_history(shared.clone()));
@@ -2043,6 +2099,14 @@ impl NodeIndex {
             _task: Arc::new(Task(task)),
             _history: Arc::new(Task(history)),
         }
+    }
+
+    /// The node write budget's setting in effect (#158), changed as the index applies the
+    /// setting's changes: `None` until the index is first built; then the stored setting, or the
+    /// defaults when it is absent or does not decode. While the index is rebuilt or unavailable it
+    /// keeps the last value.
+    pub(crate) fn node_writes(&self) -> watch::Receiver<Option<NodeWrites>> {
+        self.shared.writes.subscribe()
     }
 
     /// Wakes on what may change `node`'s set (and its identity), from now on.
@@ -2394,6 +2458,7 @@ fn apply_event(e: Event, feed: &mut Feed, layout: &Layout, applied: u64, shared:
             Err(Cut) => return,
         };
     }
+    shared.publish_writes(&st.world);
     let no_history = if touched.all {
         st.track_all(&shared.counters)
     } else {
@@ -2653,6 +2718,7 @@ async fn run(
                 let history_replaced =
                     st.world.history.is_some() && st.world.history != world.history;
                 st.world = world;
+                shared.publish_writes(&st.world);
                 if history_replaced {
                     st.end_all();
                 }

@@ -1,7 +1,9 @@
 //! The write budget of a node, with the control service enforcing it (#158): what the store's
 //! write counter sees of a node that changes its reports in a loop, that other nodes are not
-//! slowed by it, and that a node's first registration is never refused. (The product only counts;
-//! enforcement is switched on here by the test-only `with_enforced_write_budget`.)
+//! slowed by it, and that a node's first registration is never refused. Most tests fix a small
+//! budget with the test-only `with_enforced_write_budget`; the product's, which follows the
+//! setting `platform/settings/nodewrites`, is tested by
+//! `the_setting_changes_the_budget_once_the_index_applies_it`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -9,7 +11,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Env, env_enforcing, n, node_cfg, set_phase};
+use common::{Env, env_enforcing, env_with, n, node_cfg, set_phase};
 use serde_json::json;
 use tonic::transport::Channel;
 use torngat_api::node::NodeStatus;
@@ -193,9 +195,9 @@ async fn volume_key(c: &mut ControlClient<Channel>, volume: Uuid) -> Vec<u8> {
     .key
 }
 
-/// #144 S2-3b (owner's decision Q367 a): a key request's writes are charged after the call, so a
-/// node over its budget still gets a volume's key (its two writes made by `Volume.Key`, then
-/// counted), and its next charged report is still refused.
+/// #144 S2-3b (owner's decision Q367 a): a key request's writes are counted as exempt after the
+/// call (#158), so a node over its budget still gets a volume's key (its two writes made by
+/// `Volume.Key`, then counted), and its next charged report is still refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_enforcing_budget_gives_a_key_over_an_empty_bucket() {
     let e = enforcing().await;
@@ -478,5 +480,67 @@ async fn a_report_that_is_not_the_step_of_the_nodes_own_removal_is_refused() {
         .await
         .unwrap();
     the_step_report_is_refused(&e).await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// Stores the node write budget's setting as `value` (raw bytes: a value that does not decode is
+/// stored as is).
+async fn set_node_writes(e: &Env, value: &str) {
+    e.store
+        .put(
+            keys::node_writes().unwrap(),
+            value.as_bytes().to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+}
+
+/// Sends batches of 40 changed reports until one is served whole (`count`) or one is refused in
+/// part (`!count`), at most for `within`.
+async fn until_mode(c: &mut ControlClient<Channel>, uid: Uuid, count: bool, within: Duration) {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let (_, refused) = alternate(c, "vm-1", uid, 40).await;
+        if (refused == 0) == count {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not {} within {within:?}",
+            if count { "count" } else { "enforce" }
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #158: the product's budget (no test override). With no setting stored it enforces the
+/// defaults: a node that changes its reports in a loop makes 200 writes and what refills at 5 a
+/// second, no more. The setting `count`, stored, is followed once the node index applies it (its
+/// watch): the same node is served whole. A value that does not decode is the defaults again
+/// (owner's decision of 2026-12-19): refused again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_setting_changes_the_budget_once_the_index_applies_it() {
+    let e = env_with(Vec::new(), false, false).await;
+    let mut c = client(&e, "n1").await;
+    let uid = instance(&e, "vm-1", "n1").await;
+    let (_, before) = e.store.op_counts();
+    let started = std::time::Instant::now();
+    let (ok, refused) = alternate(&mut c, "vm-1", uid, 600).await;
+    let (_, after) = e.store.op_counts();
+    let refilled = 5 * started.elapsed().as_secs() + 5;
+    assert!(refused > 0, "the default enforces: {ok} served");
+    let writes = after - before;
+    assert!(
+        (200..=200 + refilled).contains(&writes),
+        "{writes} writes: the default burst and the refill, no more"
+    );
+    let within = Duration::from_secs(5);
+    set_node_writes(&e, r#"{"version":1,"mode":"count"}"#).await;
+    until_mode(&mut c, uid, true, within).await;
+    let (ok, refused) = alternate(&mut c, "vm-1", uid, 300).await;
+    assert_eq!((ok, refused), (300, 0), "count serves");
+    set_node_writes(&e, r#"{"version":1,"mode":"off"}"#).await;
+    until_mode(&mut c, uid, false, within).await;
     e.store.shutdown().await.unwrap();
 }

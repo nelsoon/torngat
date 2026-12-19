@@ -79,6 +79,11 @@ pub fn node_streams() -> Result<Key, KeyError> {
     Key::new("platform", ["settings", "nodestreams"])
 }
 
+/// The node write budget's setting ([`torngat_api::settings::NodeWrites`], #158).
+pub fn node_writes() -> Result<Key, KeyError> {
+    Key::new("platform", ["settings", "nodewrites"])
+}
+
 pub fn storage_pool(name: &Name) -> Result<Key, KeyError> {
     Key::new("platform", ["storagepools", name.as_str()])
 }

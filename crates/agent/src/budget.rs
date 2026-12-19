@@ -1,6 +1,6 @@
 //! The node's side of the controller's write budget (#158): what a session does when the
 //! controller refuses one of its reports (`ReportInstance`, `ReportPool`, `ReportVolume`,
-//! `ReportImage`) because the node made too many store writes.
+//! `ReportImage`) or its `Register` because the node made too many store writes.
 //!
 //! - The refusal is `RESOURCE_EXHAUSTED` **with** how long to wait in
 //!   [`torngat_proto::leader::RETRY_AFTER`]. The session goes on: the report is not marked as
@@ -19,10 +19,22 @@
 //!   between: that one is handled as before (it ends the session), so that a controller that cuts
 //!   every call does not keep the node in a session that does nothing.
 //! - Nothing else waits for it: a refused report delays no start and no stop, except a volume's
-//!   first format, which waits for its `format_started` report (up to about 75 s).
+//!   first format, which waits for its `format_started` report (about a second in this release,
+//!   as the controller's hint is 1 s; at most 75 s if a controller asks for more).
 //!
-//! `Register` is not covered: a failed `Register` of the status loop is logged and sent again, as
-//! before.
+//! `Register`, refused the same way (`RESOURCE_EXHAUSTED` with the hint; owner's decision of
+//! 2026-12-19), waits as long ([`wait_after`]):
+//!
+//! - at a session's start, it is sent again on the same connection once the wait is over, at
+//!   most [`REGISTER_RESENDS`] times; refused once more, or failed in any other way, it ends the
+//!   session as before, and the node comes back by its backoff. Nothing else of the session
+//!   (heartbeats, `Sync`, reports) starts meanwhile: the node is not heard for the waits.
+//! - in the status loop, nothing is sent before the wait is over; then the latest status is,
+//!   the full inventory included when the refused `Register` was a full look's (it is looked at
+//!   again once the wait is over, not a period later). That wait also delays a `Register` the
+//!   controller would take as exempt, such as the one that ends the wait of a removal of the
+//!   node's controller role, by up to the hint. Any other failure is logged and sent again at the
+//!   next look, as before.
 
 use std::time::Duration;
 
@@ -32,6 +44,9 @@ use torngat_proto::leader::RETRY_AFTER;
 /// The wait after a refusal that names none (or names less), and after `CANCELLED`: the
 /// controller's own floor.
 pub const NO_HINT: Duration = Duration::from_secs(1);
+
+/// Times a session's first `Register`, refused for the budget, is sent again after its wait.
+pub const REGISTER_RESENDS: u32 = 3;
 
 /// The `CANCELLED` answer, counted in a row with no report taken in between, that is no longer
 /// taken as a refusal ([`HeldBack::refused`]): five, about five seconds of cut calls at least.
@@ -93,7 +108,7 @@ impl HeldBack {
             }
             _ => return false,
         };
-        let until = now + wait + crate::backoff::phase(wait / 4, random);
+        let until = now + spread(wait, random);
         self.refusals += 1;
         if self.until.is_none() {
             tracing::info!(
@@ -105,6 +120,22 @@ impl HeldBack {
         self.until = Some(self.until.map_or(until, |u| u.max(until)));
         true
     }
+}
+
+/// How long to wait after `status`, a refusal for the budget (`RESOURCE_EXHAUSTED` with its hint),
+/// as after a refused report: the hint as [`crate::sync::accepted_retry_hint`] takes it, at least
+/// [`NO_HINT`], plus up to a quarter at random (`random`). `None`: not such a refusal.
+pub fn wait_after(status: &tonic::Status, random: u64) -> Option<Duration> {
+    if status.code() != tonic::Code::ResourceExhausted {
+        return None;
+    }
+    hint(status).map(|wait| spread(wait, random))
+}
+
+/// `wait`, plus up to a quarter of it chosen by `random`, so that nodes refused together do not
+/// come back together.
+fn spread(wait: Duration, random: u64) -> Duration {
+    wait + crate::backoff::phase(wait / 4, random)
 }
 
 /// The wait `status` asks for, if it carries a hint: accepted as
@@ -161,6 +192,33 @@ mod tests {
         }
         // The server's cut: as no hint.
         assert_eq!(waits(&tonic::Status::cancelled("timeout")).0, NO_HINT);
+    }
+
+    /// #158: a refused `Register` waits as a refused report does: the hint, at least a second, at
+    /// most a minute, plus up to a quarter; only `RESOURCE_EXHAUSTED` with its hint (a `CANCELLED`
+    /// `Register` is not taken as a refusal: it ends a session's start as before).
+    #[test]
+    fn a_refused_register_waits_as_a_report_does() {
+        let ms = Duration::from_millis;
+        for (status, (short, long)) in [
+            (exhausted(Some("4000")), waits(&exhausted(Some("4000")))),
+            (
+                exhausted(Some("3600000")),
+                waits(&exhausted(Some("3600000"))),
+            ),
+            (exhausted(Some("soon")), waits(&exhausted(Some("soon")))),
+        ] {
+            assert_eq!(wait_after(&status, 0), Some(short));
+            assert_eq!(wait_after(&status, u64::MAX), Some(long));
+        }
+        assert_eq!(wait_after(&exhausted(Some("4000")), 0), Some(ms(4000)));
+        for status in [
+            exhausted(None),
+            tonic::Status::cancelled("Timeout expired"),
+            tonic::Status::unavailable("x"),
+        ] {
+            assert_eq!(wait_after(&status, 0), None, "{status:?}");
+        }
     }
 
     /// `RESOURCE_EXHAUSTED` without the header is not the budget's (tonic's own, for a message
