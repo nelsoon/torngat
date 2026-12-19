@@ -236,6 +236,8 @@ pub async fn console_session(
     Ok(ws
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
+        .write_buffer_size(WRITE_BUFFER)
+        .max_write_buffer_size(MAX_WRITE_BUFFER)
         .on_upgrade(move |socket| async move {
             let started = tokio::time::Instant::now();
             let since = started.into_std();
@@ -271,6 +273,20 @@ pub const NO_LONGER_LEADS: &str = "this controller no longer leads: open the ses
 fn leads(st: &AppState, since: std::time::Instant) -> bool {
     st.leader.leading() == torngat_members::leader::Leading::Me && !st.current.lost_since(since)
 }
+
+/// What a session's socket collects before it writes (tungstenite's default is 128 KiB): four
+/// pieces of the largest size. Sends flush, so output is not held back by it.
+const WRITE_BUFFER: usize = 4 * MAX_MESSAGE;
+
+/// What a session's write buffer may hold when the client does not read (#262). The pong owed to
+/// a ping of such a client is queued there, and tungstenite has no other limit (the default is
+/// none): the bound is what keeps the memory of a client that pings and never reads. 128 KiB is 32
+/// pieces of the largest size ([`MAX_MESSAGE`]) above [`WRITE_BUFFER`]: tungstenite wants the
+/// bound at least one message above the flush size, and the relay sends one piece at a time, so
+/// what ever waits there is the pongs of a client that is behind by that much. Past it a pong
+/// waits (a later ping replaces it) and the next send of the guest's output fails, which ends the
+/// session; a session holds at most this much, 8 per console, 1024 connections.
+const MAX_WRITE_BUFFER: usize = 32 * MAX_MESSAGE;
 
 /// How long the close frame may take to go: a client that does not read does not hold the
 /// session's end.

@@ -1699,6 +1699,58 @@ async fn a_client_that_pings_but_does_not_read_does_not_hold_a_session() {
     three.shutdown().await;
 }
 
+/// #262: the memory of a session whose client pings and never reads is bounded. The pong owed to
+/// a ping queues in the socket's write buffer once the socket is full; past its bound (128 KiB)
+/// a pong waits and the next piece of the guest's output cannot be queued: the session ends and
+/// the node's side is released, soon, though the client keeps pinging (so the idle limit does not
+/// end it) and the send bound is 30 s. With no bound the piece is queued after the pongs and its
+/// send waits for the 30 s: the session is still held 15 s after that piece.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_pings_and_never_reads_does_not_grow_the_write_buffer_without_end() {
+    use futures_util::SinkExt;
+    use tokio::sync::mpsc::error::TrySendError;
+    use tokio_tungstenite::tungstenite::Message;
+    // Pings before the first piece: 150,000 of 127 bytes is 19 MB of pongs owed, past what the
+    // sockets (a few MB) and TLS hold, so the write buffer is full when the piece comes.
+    const FILL: usize = 150_000;
+    let (three, nodes) = Three::with_consoles(LONG).await;
+    let leader = three.leader_id().await;
+    let mut ws = three.session(three.api(leader), CONSOLE).await.unwrap();
+    let (typed, guest) = nodes[&leader].last();
+    let mut piece_at = None;
+    let mut ended = false;
+    for i in 0..1_000_000 {
+        // Once the relay has closed the socket, a ping may fail: the session ended.
+        // 125 bytes is the largest payload of a ping; each owes a pong of the same size.
+        if ws.send(Message::Ping(vec![0; 125].into())).await.is_err() {
+            ended = true;
+            break;
+        }
+        if i < FILL || i % 500 != 0 {
+            continue;
+        }
+        // A piece of the guest's output now and then; the send fails when the buffer is full of
+        // pongs, and the session is dropped (`Closed`). Well within the 30 s of the send bound.
+        let at = *piece_at.get_or_insert_with(Instant::now);
+        if at.elapsed() > Duration::from_secs(15) {
+            break;
+        }
+        if matches!(
+            guest.try_send(vec![b'x'; 1024]),
+            Err(TrySendError::Closed(_))
+        ) {
+            ended = true;
+            break;
+        }
+    }
+    assert!(
+        ended,
+        "the session was still held 15 s after the first piece"
+    );
+    released((typed, guest)).await;
+    three.shutdown().await;
+}
+
 /// PR 8b, case 23: just after a leader change the node is not served by the new leader yet: a
 /// session asked there is `503`, nothing opened; once the node is served, it opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
