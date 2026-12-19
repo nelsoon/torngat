@@ -1294,21 +1294,23 @@ impl Three {
     /// The cluster, with a fake node per controller ([`consoles`]), and a `Current` with the
     /// bounds `bounds` that the test records; instance `vm-1` placed on a node.
     async fn with_consoles(bounds: (Duration, Duration)) -> (Self, Nodes) {
-        Self::with_consoles_closing(bounds, None).await
+        Self::with_consoles_closing(bounds, None, None).await
     }
 
     /// As [`Self::with_consoles`], with the time a session's close frame may take set to
-    /// `close_within` if given.
+    /// `close_within` and the time one send to the client may take set to `send_within`, if given.
     async fn with_consoles_closing(
         bounds: (Duration, Duration),
         close_within: Option<Duration>,
+        send_within: Option<Duration>,
     ) -> (Self, Nodes) {
         let nodes: Nodes = (1..=3).map(|id| (id, Default::default())).collect();
         let dir = TempDir::new().unwrap();
         let of = consoles(&nodes);
-        let consoles = move |id| match close_within {
-            Some(d) => of(id).with_close_within(d),
-            None => of(id),
+        let consoles = move |id| {
+            let c = of(id);
+            let c = close_within.map_or(c.clone(), |d| c.with_close_within(d));
+            send_within.map_or(c.clone(), |d| c.with_send_within(d))
         };
         let cluster =
             testing::Three::form_with(dir.path(), Listener::Network, consoles, bounds).await;
@@ -1580,8 +1582,12 @@ async fn a_client_that_does_not_read_does_not_hold_the_end_of_a_session() {
     // Longer than in production (1 s), so that the gap to the release is wide.
     const CLOSE_WITHIN: Duration = Duration::from_secs(5);
     let grace = Duration::from_secs(1);
-    let (three, nodes) =
-        Three::with_consoles_closing((Duration::from_millis(300), grace), Some(CLOSE_WITHIN)).await;
+    let (three, nodes) = Three::with_consoles_closing(
+        (Duration::from_millis(300), grace),
+        Some(CLOSE_WITHIN),
+        None,
+    )
+    .await;
     let leader = three.leader_id().await;
     let current = three.current(leader).clone();
     let confirming = tokio::spawn(async move {
@@ -1642,6 +1648,45 @@ async fn a_client_that_does_not_read_does_not_hold_the_end_of_a_session() {
     assert!(
         !closed,
         "the close frame was still sent to a client that did not read"
+    );
+    three.shutdown().await;
+}
+
+/// #262: a client that sends pings but never reads does not keep a session. The guest fills what
+/// the socket can hold and the relay is stuck in its send to the client; with the leader still in
+/// place and the client still pinging, the send is given up after its bound (1 s here, 30 s in
+/// production) and the node's side is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_pings_but_does_not_read_does_not_hold_a_session() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let (three, nodes) =
+        Three::with_consoles_closing(LONG, None, Some(Duration::from_secs(1))).await;
+    let leader = three.leader_id().await;
+    let mut ws = three.session(three.api(leader), CONSOLE).await.unwrap();
+    let (typed, guest) = nodes[&leader].last();
+    let mut sent = 0;
+    // The guest writes until a send is blocked (buffers and channel full), the client pinging
+    // meanwhile and never reading.
+    loop {
+        ws.send(Message::Ping(Vec::new().into())).await.unwrap();
+        match guest
+            .send_timeout(vec![b'x'; 64 * 1024], Duration::from_secs(2))
+            .await
+        {
+            Ok(()) => {}
+            // Full, or already given up by the relay (the bound is short here).
+            Err(_) => break,
+        }
+        sent += 1;
+        assert!(sent < 1_000, "the buffers never filled");
+    }
+    let stuck = Instant::now();
+    released((typed, guest)).await;
+    assert!(
+        stuck.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        stuck.elapsed()
     );
     three.shutdown().await;
 }

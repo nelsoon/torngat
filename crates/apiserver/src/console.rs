@@ -73,6 +73,7 @@ pub struct Consoles {
     read: Arc<Read>,
     open: Arc<Open>,
     close_within: Duration,
+    send_within: Duration,
 }
 
 impl std::fmt::Debug for Consoles {
@@ -94,6 +95,7 @@ impl Consoles {
             read: Arc::new(move |n, u, b| Box::pin(read(n, u, b))),
             open: Arc::new(move |n, u, w| Box::pin(open(n, u, w))),
             close_within: CLOSE_WITHIN,
+            send_within: SEND_WITHIN,
         }
     }
 
@@ -102,6 +104,14 @@ impl Consoles {
     #[must_use]
     pub fn with_close_within(mut self, close_within: Duration) -> Self {
         self.close_within = close_within;
+        self
+    }
+
+    /// For tests: how long one send to the client may take ([`SEND_WITHIN`] by default).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_send_within(mut self, send_within: Duration) -> Self {
+        self.send_within = send_within;
         self
     }
 }
@@ -221,9 +231,16 @@ pub async fn console_session(
         .on_upgrade(move |socket| async move {
             let started = tokio::time::Instant::now();
             let since = started.into_std();
-            let close_within = st.consoles.close_within;
+            let Consoles {
+                close_within,
+                send_within,
+                ..
+            } = st.consoles.clone();
             let (end, typed, shown) =
-                relay(socket, session, q.mode, close_within, || leads(&st, since)).await;
+                relay(socket, session, q.mode, (close_within, send_within), || {
+                    leads(&st, since)
+                })
+                .await;
             // What was typed is never logged: only how much.
             tracing::info!(
                 instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
@@ -256,6 +273,10 @@ fn leads(st: &AppState, since: std::time::Instant) -> bool {
 /// How long the close frame may take to go: a client that does not read does not hold the
 /// session's end.
 const CLOSE_WITHIN: Duration = Duration::from_secs(1);
+
+/// How long one send of the guest's output to the client may take (#262): a client that sends
+/// pings but never reads does not keep the session, its task and its socket.
+const SEND_WITHIN: Duration = Duration::from_secs(30);
 
 /// Input allowed per second.
 struct Budget {
@@ -295,7 +316,7 @@ async fn relay(
     socket: WebSocket,
     session: Session,
     mode: Mode,
-    close_within: Duration,
+    (close_within, send_within): (Duration, Duration),
     leads: impl Fn() -> bool,
 ) -> (&'static str, usize, usize) {
     let (mut sink, mut stream) = socket.split();
@@ -328,8 +349,11 @@ async fn relay(
     let to_client = async {
         while let Some(data) = output.recv().await {
             shown += data.len();
-            if sink.send(Message::Binary(data.into())).await.is_err() {
-                return "closed by the client";
+            let sent = tokio::time::timeout(send_within, sink.send(Message::Binary(data.into())));
+            match sent.await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return "closed by the client",
+                Err(_) => return "client not reading",
             }
         }
         BY_THE_NODE
