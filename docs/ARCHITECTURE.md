@@ -1169,8 +1169,8 @@ no second program yet (S2-5, S2-6). The scheduling code still calls the store it
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
-(the names), Q309 to Q313, Q320 to Q325, Q330 to Q332, Q363, Q368, and on 2026-12-19 where
-S2-3c's operations are (plain functions in `crates/seam`) and what the removal's mark checks.
+(the names), Q309 to Q313, Q320 to Q325, Q330 to Q332, Q363, Q368, Q398 (where S2-3c's
+operations are: plain functions in `crates/seam`) and Q399 (what the removal's mark checks).
 
 "Controller" stays the node role. The three programs are one executable:
 
@@ -1219,7 +1219,7 @@ S2-3c's operations are (plain functions in `crates/seam`) and what the removal's
   records these checks read (a volume's phase, a node's phase, what is on a node), so a
   taken-over serving program can have a volume's key destroyed or a node removed by writing
   them first; what it cannot do is write a key record or an identity itself.
-- **The operations of S2-3c** (owner's decisions Q363 a, Q368 a, and two of 2026-12-19; built,
+- **The operations of S2-3c** (owner's decisions Q363 a, Q368 a, Q398 b, Q399 a; built,
   in `crates/seam/src/operations/`, plain functions like those of S2-2, asked through methods of
   `Seam` that take and answer plain data): the six on member records (`members.rs`),
   `AdminKeys.Replace` with the administrator keys' stored format (`admin_keys.rs`, re-exported
