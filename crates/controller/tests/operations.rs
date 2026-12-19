@@ -339,3 +339,211 @@ async fn the_first_certificates_pin_before_they_sign_through_the_operation() {
     assert_eq!(pinned(&e, 1).await, Some(h1));
     e.store.shutdown().await.unwrap();
 }
+
+/// The leaf (DER) of a chain (PEM).
+fn leaf_of(chain_pem: &str) -> Vec<u8> {
+    torngat_pki::pem_certs(chain_pem.as_bytes())
+        .unwrap()
+        .remove(0)
+}
+
+/// A certificate's to-be-signed part (DER) with its serial's 16 bytes blanked.
+fn tbs_without_serial(der: &[u8]) -> Vec<u8> {
+    let (_, c) = x509_parser::parse_x509_certificate(der).unwrap();
+    let serial = c.tbs_certificate.raw_serial().to_vec();
+    assert_eq!(serial.len(), 16);
+    let mut tbs = c.tbs_certificate.as_ref().to_vec();
+    let at = tbs.windows(16).position(|w| w == serial).unwrap();
+    tbs[at..at + 16].fill(0);
+    tbs
+}
+
+/// What is written to the log while `f` runs on this thread.
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone)]
+    struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf(Default::default());
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("torngat=trace"))
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+const ROLES: [torngat_pki::ServerRole; 2] = [
+    torngat_pki::ServerRole::Controller,
+    torngat_pki::ServerRole::Api,
+];
+
+/// #144 Q364 c: `Server.Certificate` signs a server certificate for the CSR's key under the
+/// role's one name: a chain of the leaf and the CA. Through the operation's function with a
+/// fixed clock it is, but for its serial, the certificate the CA signed from the key itself
+/// before (`Ca::reissue_server`, `LEAF_LIFETIME` from that time, backdated five minutes). Its
+/// one log line names the role and the key's digest, and holds no PEM.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_certificate_is_signed_for_the_csr_s_key_under_the_role_s_name() {
+    let e = env_with(Vec::new(), false, false).await;
+    for role in ROLES {
+        let key = torngat_pki::ca::node_key().unwrap();
+        let csr = torngat_pki::ca::node_csr(&key).unwrap();
+        let got = e
+            .ctl
+            .seam
+            .server_certificate(role, csr.clone())
+            .await
+            .unwrap();
+        let certs = torngat_pki::pem_certs(got.chain_pem.as_bytes()).unwrap();
+        assert_eq!(certs.len(), 2, "the leaf and the CA");
+        assert_eq!(certs[1], e.ca.cert_der());
+        let leaf = &certs[0];
+        assert!(torngat_pki::issued_by(leaf, e.ca.cert_der()));
+        assert_eq!(
+            torngat_pki::spki_der(leaf).unwrap(),
+            torngat_pki::ca::csr_spki_der(&csr).unwrap(),
+            "the CSR's key"
+        );
+        assert_eq!(
+            torngat_pki::subject(leaf).unwrap(),
+            torngat_pki::subject(&e.ca.issue_server(role).unwrap().cert_der).unwrap()
+        );
+        assert_eq!(
+            torngat_pki::Validity::of(leaf).unwrap().not_after,
+            got.not_after
+        );
+        assert!(!got.chain_pem.contains("PRIVATE KEY"));
+
+        // The function, at a fixed time: today's certificate.
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap()
+            + time::Duration::milliseconds(250);
+        let (signed, log) =
+            logged(|| torngat_controller::signing::server_certificate(&e.ca, role, &csr, now));
+        let signed = signed.unwrap();
+        let v = torngat_pki::Validity::starting(now, torngat_pki::LEAF_LIFETIME);
+        let before = e.ca.reissue_server(role, &key.serialize_pem(), v).unwrap();
+        let leaf = leaf_of(&signed.chain_pem);
+        assert_eq!(
+            tbs_without_serial(&leaf),
+            tbs_without_serial(&before.cert_der)
+        );
+        assert_eq!(signed.not_after, v.not_after);
+        assert!(log.contains("server certificate signed"), "{log}");
+        assert!(log.contains(role.dns_name()), "{log}");
+        assert!(
+            log.contains(&torngat_pki::ca::csr_spki_sha256(&csr).unwrap()),
+            "{log}"
+        );
+        assert!(!log.contains("-----BEGIN"), "{log}");
+        assert_eq!(log.lines().count(), 1, "{log}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The body of `fn <name>(` in `src`, to the end of its block (`\n    }\n` for a method,
+/// `\n}\n` for a free function).
+fn body<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
+    let at = src.find(start).unwrap_or_else(|| panic!("{start}"));
+    let b = &src[at..];
+    &b[..b.find(end).expect("its end")]
+}
+
+/// #144 Q364 c, by design (docs/SECURITY-NOTES.md, **leader-only work**): `Server.Certificate`
+/// confirms no leadership and reads no store, so that a voter that does not lead, a controller
+/// promoted while still a learner and a leader just deposed renew their own server
+/// certificates. While the leadership is not confirmed it signs, and `Node.RenewCertificate`, in
+/// the same state, is refused. A source check of both its bodies: neither names a store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_that_does_not_lead_gets_its_server_certificates() {
+    let e = env_with(Vec::new(), false, false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    e.store.refuse_confirmations(true);
+    let r = e
+        .ctl
+        .seam
+        .renew_certificate(n("n1"), node_uid("n1"), csr_of(&cfg))
+        .await;
+    assert!(
+        matches!(r, Err(OpError::Store(StoreError::NotLeader { .. }))),
+        "{r:?}"
+    );
+    for role in ROLES {
+        let got = e
+            .ctl
+            .seam
+            .server_certificate(role, fresh_csr())
+            .await
+            .unwrap();
+        assert!(torngat_pki::issued_by(
+            &leaf_of(&got.chain_pem),
+            e.ca.cert_der()
+        ));
+    }
+    e.store.refuse_confirmations(false);
+    let src = include_str!("../src/signing.rs");
+    for b in [
+        body(src, "\npub fn server_certificate(", "\n}\n"),
+        body(src, "\n    fn server_certificate(", "\n    }\n"),
+    ] {
+        assert!(b.contains("server_certificate"), "{b}");
+        for word in ["store", "Store", "confirm_leader", "Joins", "joins"] {
+            assert!(!b.contains(word), "names {word}: {b}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// #144 Q364 c: a CSR that does not parse, and one of a key the CA does not sign (Ed25519), are
+/// `Invalid` (`INVALID_ARGUMENT`, as a renewal's CSR): nothing is signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_server_certificate_s_refusals() {
+    let e = env_with(Vec::new(), false, false).await;
+    let ed = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let ed_csr = rcgen::CertificateParams::new(Vec::<String>::new())
+        .unwrap()
+        .serialize_request(&ed)
+        .unwrap()
+        .der()
+        .to_vec();
+    for role in ROLES {
+        for csr in [b"junk".to_vec(), ed_csr.clone(), vec![0u8; 4097]] {
+            let r = e.ctl.seam.server_certificate(role, csr).await;
+            assert!(matches!(r, Err(OpError::Invalid(_))), "{role:?}: {r:?}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// #144 Q364 c, the stated limit (S2-N7): the operation checks the CSR's signature and nothing
+/// else. It keeps no record of the keys it signed for and has no bound: two keys in a row for one
+/// role are both signed, and the first key again for the other role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operation_signs_for_any_key_its_caller_proves() {
+    let e = env_with(Vec::new(), false, false).await;
+    let (first, second) = (fresh_csr(), fresh_csr());
+    let seam = &e.ctl.seam;
+    let role = torngat_pki::ServerRole::Controller;
+    for (role, csr) in [
+        (role, &first),
+        (role, &second),
+        (torngat_pki::ServerRole::Api, &first),
+    ] {
+        let got = seam.server_certificate(role, csr.clone()).await.unwrap();
+        assert_eq!(
+            torngat_pki::spki_der(&leaf_of(&got.chain_pem)).unwrap(),
+            torngat_pki::ca::csr_spki_der(csr).unwrap()
+        );
+    }
+    e.store.shutdown().await.unwrap();
+}
