@@ -2578,7 +2578,8 @@ async fn pasted_key_text_is_never_printed() {
     let ca = std::fs::read_to_string(e.dir.path().join("ca-fingerprint")).unwrap();
     // Where a path goes, by the option a message names it by: those that read first, those that
     // write last (a file named after a line is made there: the stated gap). `@` is the text; an
-    // empty argument list stands for `node list` with the text in TORNGAT_KEY_FILE.
+    // empty argument list stands for `node list` with the text in TORNGAT_KEY_FILE, and a first
+    // element `TORNGAT_…=@` for the rest with the text in that variable.
     let reads: [(&[&str], &str); 8] = [
         (&["--key-file=@", "node", "list"], "--key-file"),
         (&[], "--key-file"),
@@ -2612,7 +2613,7 @@ async fn pasted_key_text_is_never_printed() {
     ];
     // Elsewhere: refused, whatever the message (`--label` may take a bare line: it goes in the
     // certificate, never printed).
-    let others: [&[&str]; 12] = [
+    let others: [&[&str]; 16] = [
         &["trust", "--ca-fingerprint=@"],
         &["admin-key", "add", "x", "@"],
         &["admin-key", "remove", "x", "--fingerprint=@"],
@@ -2628,24 +2629,39 @@ async fn pasted_key_text_is_never_printed() {
         &["boot", "remove-signer", "db", "--sha256=@"],
         &["boot", "add-signer", "db", "--sha256=@"],
         &["trust", "--ca-fingerprint=sha256:@"],
+        // The API's address and the project, as options and as their variables (#257).
+        &["--api=@", "node", "list"],
+        &["TORNGAT_API=@", "node", "list"],
+        &["--project=@", "volume", "list"],
+        &["TORNGAT_PROJECT=@", "volume", "list"],
     ];
     let run = async |pos: &[&str], text: &str| {
         if pos.is_empty() {
             return e.exec(&["node", "list"], text, &e.api).await;
         }
+        if let Some((var, value)) = pos[0].split_once('=')
+            && var.starts_with("TORNGAT_")
+        {
+            let args: Vec<String> = pos[1..].iter().map(|a| (*a).to_owned()).collect();
+            let value = value.replace('@', text);
+            return exec_with(&e, &e.api, &args, Some((var, &value)), b"").await;
+        }
         let args: Vec<String> = pos.iter().map(|a| a.replace('@', text)).collect();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         e.run(&args).await
     };
+    // In any case: a message may change the case of what it repeats.
     let never_printed = |o: &Out, pos: &[&str], text: &str| {
+        let (stdout, stderr) = (o.stdout.to_lowercase(), o.stderr.to_lowercase());
         let parts = text
             .lines()
             .map(str::trim)
             .filter(|l| l.len() >= 8)
-            .chain(["BEGIN", "PRIVATE"]);
+            .chain(["BEGIN", "PRIVATE"])
+            .map(str::to_lowercase);
         for part in parts {
             assert!(
-                !o.stderr.contains(part) && !o.stdout.contains(part),
+                !stderr.contains(&part) && !stdout.contains(&part),
                 "{pos:?} printed {part:?}: {}{}",
                 o.stdout,
                 o.stderr
@@ -2696,6 +2712,17 @@ async fn pasted_key_text_is_never_printed() {
             never_printed(&o, pos, text);
         }
     }
+    // A key in hex already accepted as a boot signer (boot proof not required, so the API takes
+    // the first): the CLI's own refusal of the second does not repeat it (#257).
+    let hex = lines[3];
+    e.ok(&["boot", "set-required", "false"]).await;
+    e.ok(&["boot", "add-signer", "db", &format!("--sha256={hex}")])
+        .await;
+    let pos = ["boot", "add-signer", "db", "--sha256=@"];
+    let o = run(&pos, hex).await;
+    assert_ne!(o.code, 0, "{}", o.stdout);
+    assert!(o.stderr.contains("already accepted"), "{}", o.stderr);
+    never_printed(&o, &pos, hex);
     e.store.shutdown().await.unwrap();
 }
 
@@ -2930,6 +2957,45 @@ async fn a_body_with_a_private_key_is_never_sent() {
         assert_eq!(o.code, 0, "{}", o.stderr);
     }
     assert_eq!(count(&got), 2);
+    e.store.shutdown().await.unwrap();
+}
+
+/// #257: `torngat api` sends only GET, HEAD, POST, PATCH, PUT or DELETE (in any case). Any other
+/// token is refused before anything is sent, and is not repeated: it could be key text pasted by
+/// mistake.
+#[tokio::test(flavor = "multi_thread")]
+async fn torngat_api_sends_only_the_methods_of_the_api() {
+    let e = Env::new().await;
+    let got = counter();
+    let api = counting(e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes(), got.clone()).await;
+    let call = async |method: &str| {
+        let args = ["api", method, "/v1/version"].map(str::to_owned);
+        exec_with(&e, &api, &args, None, b"").await
+    };
+    let hex = "9f86d081884c7d659a2feaa0c55ad015";
+    for method in ["OPTIONS", "TRACE", "CONNECT", "PROPFIND", "FOO", hex] {
+        let o = call(method).await;
+        assert_ne!(o.code, 0, "{method}: {}", o.stdout);
+        assert!(
+            o.stderr.contains("not an HTTP method"),
+            "{method}: {}",
+            o.stderr
+        );
+        assert!(
+            !o.stderr.to_lowercase().contains(&method.to_lowercase()),
+            "{method} repeated: {}",
+            o.stderr
+        );
+    }
+    assert_eq!(count(&got), 0, "sent to the API");
+    for (n, method) in ["get", "HEAD", "Post", "PATCH", "PUT", "delete"]
+        .into_iter()
+        .enumerate()
+    {
+        let o = call(method).await;
+        assert_eq!(o.code, 0, "{method}: {}", o.stderr);
+        assert_eq!(count(&got), n + 1, "{method} not sent");
+    }
     e.store.shutdown().await.unwrap();
 }
 

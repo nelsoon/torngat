@@ -336,9 +336,13 @@ impl Client {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, ApiError> {
-        let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
-            // The method given is not repeated: it could be key text pasted by mistake.
-            .map_err(|_| local("not an HTTP method: GET, POST, PATCH, PUT or DELETE".into()))?;
+        let method = METHODS
+            .into_iter()
+            .find(|m| m.as_str().eq_ignore_ascii_case(method))
+            // The method given is not repeated, nor sent: it could be key text pasted by mistake.
+            .ok_or_else(|| {
+                local("not an HTTP method: GET, HEAD, POST, PATCH, PUT or DELETE".into())
+            })?;
         let body = body.map(Bytes::from);
         // A read changes nothing: any `503` of one is passed over.
         let read = is_read(&method);
@@ -527,6 +531,16 @@ impl Client {
             .map_err(|_| sent("the request timed out".into()))?
     }
 }
+
+/// The methods of the API: the only ones sent (#257).
+const METHODS: [Method; 6] = [
+    Method::GET,
+    Method::HEAD,
+    Method::POST,
+    Method::PATCH,
+    Method::PUT,
+    Method::DELETE,
+];
 
 /// Whether `method` only reads: any `503` to it is passed over to the next address.
 fn is_read(method: &Method) -> bool {
