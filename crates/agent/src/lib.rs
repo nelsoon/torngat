@@ -487,9 +487,12 @@ fn round(
 /// Makes one call of the node (`call`, on a connection of its own) at the leader: the same
 /// function for every call made once (member certificates, the controller keys, the host
 /// target). It tries the candidates of a round in order ([`controllers::Round`], with the list
-/// kept on disk) and follows a hint of a controller that does not lead; it moves on after a
-/// connection that fails or an `UNAVAILABLE` (an earlier release's controller that does not
-/// lead), and returns any other answer as it is. The last error once every candidate was tried.
+/// kept on disk) and follows a hint of a controller that does not lead, unless the hint names a
+/// controller that already answered an `UNAVAILABLE` other than such a refusal in the round
+/// ([`controllers::Round::after_answer`]); it moves on after a connection that fails or an
+/// `UNAVAILABLE` (an earlier release's controller that does not lead, or a leader whose store
+/// does not answer, one cut off from its quorum included, which still takes itself for the
+/// leader), and returns any other answer as it is. The last error once every candidate was tried.
 pub async fn to_leader<T, F, Fut>(cfg: &AgentConfig, mut call: F) -> Result<T, AgentError>
 where
     F: FnMut(ControlClient<Channel>) -> Fut,
@@ -512,9 +515,7 @@ where
         match tried {
             Ok(v) => return Ok(v),
             Err(AgentError::Rpc(s)) => {
-                if let Some(a) = controllers::refusal(&s, loopback).and_then(|r| r.address) {
-                    round.follow(a);
-                } else if s.code() != tonic::Code::Unavailable {
+                if !round.after_answer(&addr, &s, loopback) {
                     return Err(AgentError::Rpc(s));
                 }
                 last = Some(AgentError::Rpc(s));

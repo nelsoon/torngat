@@ -205,6 +205,9 @@ pub struct Round {
     hints: usize,
     /// The hint followed last, and its retries while it is not ready yet.
     hinted: Option<Hinted>,
+    /// The candidates that answered `UNAVAILABLE` in this round, not as the refusal of a
+    /// controller that does not lead ([`Round::after_answer`]): no hint leads back to one of them.
+    answered: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -251,18 +254,44 @@ impl Round {
             hints: queue.len(),
             queue,
             hinted: None,
+            answered: Vec::new(),
         }
     }
 
-    /// Dials `hint` next, at once, if the round may still follow a hint. Whether it will. The hint
-    /// held last, followed again, keeps its waits ([`Round::retry_hinted`]); another hint replaces
-    /// them, so A, then B, then A again starts A's over.
+    /// What a call made once does after `addr` answered `status` (an error). The refusal of a
+    /// controller that does not lead: its hint is followed, if it carries a usable one, and `addr`
+    /// is never noted (it may lead later in the round, or learn the leader). Any other
+    /// `UNAVAILABLE` (a leader whose store does not answer, one cut off from its quorum that still
+    /// takes itself for the leader, a call cut on the way): `addr` is noted, so that a hint back
+    /// to it is not followed in this round (#250): the followers that name it do not send
+    /// the call back there. A connection that cannot be made gives no answer and is not noted.
+    /// Whether the round goes on (`false`: any other answer, the call's).
+    pub fn after_answer(&mut self, addr: &str, status: &tonic::Status, loopback: bool) -> bool {
+        match refusal(status, loopback) {
+            Some(r) => {
+                if let Some(hint) = r.address {
+                    self.follow(hint);
+                }
+                true
+            }
+            None if status.code() == tonic::Code::Unavailable => {
+                self.answered.push(addr.to_owned());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Dials `hint` next, at once, if the round may still follow a hint and `hint` was not noted
+    /// in it ([`Round::after_answer`]). Whether it will. The hint held last, followed again, keeps
+    /// its waits ([`Round::retry_hinted`]); another hint replaces them, so A, then B, then A again
+    /// starts A's over.
     pub fn follow(&mut self, hint: SocketAddr) -> bool {
-        if self.hints == 0 {
+        let addr = hint.to_string();
+        if self.hints == 0 || self.answered.contains(&addr) {
             return false;
         }
         self.hints -= 1;
-        let addr = hint.to_string();
         self.queue.push_front(addr.clone());
         if self.hinted.as_ref().is_none_or(|h| h.addr != addr) {
             self.hinted = Some(Hinted {
