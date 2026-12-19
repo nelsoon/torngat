@@ -417,9 +417,54 @@ pub(crate) struct Memory {
     pub(crate) pause: Pause,
     /// The lead last confirmed: none before the first confirmation and once a lead is lost.
     pub(crate) lead: Option<Lead>,
+    /// What the passes did since the last line of the log (#157).
+    pub(crate) counts: PassCounts,
+    /// When that line was last written.
+    logged: Option<Instant>,
+}
+
+/// What the passes of a leader did since the log last said so (#157): counts and durations only,
+/// never a node, an instance or a project.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PassCounts {
+    /// Passes whose confirmation of the lead succeeded.
+    pub(crate) passes: u64,
+    /// Instances placed (a retried one included).
+    pub(crate) placed: u64,
+    /// Placements refused because the node's record changed since it was read.
+    pub(crate) node_changed: u64,
+    /// Of those, the ones tried again and then placed.
+    pub(crate) retried_placed: u64,
+    /// Placements refused because the instance changed since it was read.
+    pub(crate) instance_changed: u64,
+    /// Placements whose outcome is unknown (their room is kept, the view unsettled).
+    pub(crate) unknown: u64,
+    /// Operations completed.
+    pub(crate) completed: u64,
+    /// The most instances pending at the start of a pass.
+    pub(crate) max_pending: u64,
+    /// The longest pass, from its gate to its end.
+    pub(crate) longest_pass: Duration,
+    /// Time spent in each part of the passes.
+    pub(crate) gate: Duration,
+    pub(crate) confirm: Duration,
+    pub(crate) catch_up: Duration,
+    pub(crate) copy: Duration,
+    pub(crate) decide: Duration,
 }
 
 impl Memory {
+    /// The counts to log at `now`: once `every` has passed since the window began (at the first
+    /// call) or since the last line, and only if any moved; they start again from zero.
+    pub(crate) fn take_counts(&mut self, now: Instant, every: Duration) -> Option<PassCounts> {
+        let began = *self.logged.get_or_insert(now);
+        if now.saturating_duration_since(began) < every || self.counts == PassCounts::default() {
+            return None;
+        }
+        self.logged = Some(now);
+        Some(std::mem::take(&mut self.counts))
+    }
+
     /// The pass confirmed `token` at `now`: a lead other than the one kept starts now, its hold
     /// not over. The same lead keeps its start (also after a failed confirmation between).
     pub(crate) fn confirmed(&mut self, token: &LeadToken, now: Instant) {

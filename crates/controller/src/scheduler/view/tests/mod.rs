@@ -1954,6 +1954,52 @@ fn logged(f: impl FnOnce()) -> String {
     String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
 }
 
+/// #157: the passes' counts reach the log as one line, at most one a minute and only when
+/// something moved, with the counts and durations and nothing else.
+#[test]
+fn the_passes_counts_are_logged_once_a_minute_with_their_fields_only() {
+    let t0 = Instant::now();
+    let every = Duration::from_secs(60);
+    let mut memory = Memory::default();
+    assert!(memory.take_counts(t0, every).is_none(), "the window begins");
+    memory.counts.passes = 3;
+    memory.counts.placed = 2;
+    memory.counts.node_changed = 1;
+    memory.counts.max_pending = 7;
+    memory.counts.decide = Duration::from_millis(40);
+    assert!(memory.take_counts(t0 + every / 2, every).is_none());
+    let counts = memory.take_counts(t0 + every, every).unwrap();
+    assert_eq!(memory.counts, PassCounts::default());
+    // Nothing moved since: no line, however late.
+    assert!(memory.take_counts(t0 + every * 3, every).is_none());
+    memory.counts.passes = 1;
+    assert!(memory.take_counts(t0 + every + every / 2, every).is_none());
+    assert!(memory.take_counts(t0 + every * 3, every).is_some());
+    let text = logged(|| super::super::log_passes(&counts));
+    for field in [
+        "INFO",
+        "window_s=60",
+        "passes=3",
+        "placed=2",
+        "node_changed=1",
+        "retried_placed=0",
+        "instance_changed=0",
+        "unknown=0",
+        "completed=0",
+        "max_pending=7",
+        "longest_pass_ms=0",
+        "gate_ms=0",
+        "confirm_ms=0",
+        "catch_up_ms=0",
+        "copy_ms=0",
+        "decide_ms=40",
+    ] {
+        assert!(text.contains(field), "{field} in {text}");
+    }
+    // Only those fields and the message.
+    assert_eq!(text.matches('=').count(), 15, "{text}");
+}
+
 /// #157 PR B2 (spec 4.7): the paused reason is in the state and in the log lines, for both
 /// reasons: `store_unanswered` (a build that failed) and `waiting_for_nodes` (the hold after a
 /// new lead), whose lines give counts only.
