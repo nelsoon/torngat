@@ -1237,12 +1237,15 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   progress requests waiting per watch; one over is refused at once (`RESOURCE_EXHAUSTED`), and
   the client waits on its side. A call holds its place until its answer is sent, not only until
   it is made; the client's write holds its own until the write ends, also when its caller goes
-  away, so that a client of this version is never refused. The server's HTTP/2 limits are the
-  peer listener's (`torngat_proto::http2`). When the server stops it lets calls end for 30 s,
-  then cuts the connections and removes its socket's file. Its scheduler needs two calls of the store beyond reads, watches and conditional
-  writes (#157 PR B1): a barrier (`Store::barrier`) and a write pinned to the lead it confirmed
-  (`Store::lead_token`, `Store::transact_in`); the seam carries both from S2-5d, under a later
-  protocol number, each with a fence (the scheduling program's run id and the number of the view
+  away, so that a write of a client of this version is never refused. A read is not covered: one
+  its caller cancels gives the client's place back before the server has seen the stream reset,
+  so a call sent in that moment can be refused (`RESOURCE_EXHAUSTED`). The server's HTTP/2
+  limits are the peer listener's (`torngat_proto::http2`). When the server stops it lets calls
+  end for 30 s, then cuts the connections and removes its socket's file. Its scheduler needs two
+  calls of the store beyond reads, watches and conditional writes (#157 PR B1): a barrier
+  (`Store::barrier`) and a write pinned to the lead it confirmed (`Store::lead_token`,
+  `Store::transact_in`); the seam carries both from S2-5d, under a later protocol number, each
+  with a fence (the scheduling program's run id and the number of the view
   a placement was decided from; Q402 a: at a barrier the controller program waits for the placements of an older
   fence and refuses later ones). It must also carry the
   scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program

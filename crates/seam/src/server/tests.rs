@@ -654,42 +654,28 @@ async fn a_call_the_caller_may_not_make_is_refused_before_its_body() {
 
 /// The server's files hold no list and no rule, and call the store only through the handle: its
 /// checks are the handle's (`crates/seam/src/lib.rs`), the same in one process and across the
-/// socket.
+/// socket. No import from `torngat_store` names `Store` either, also in a list over several lines.
 #[test]
 fn the_server_holds_no_list_and_no_rule() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server");
-    let mut files = 0;
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.file_name().is_some_and(|n| n == "tests.rs") {
-            continue;
-        }
-        files += 1;
-        let text = std::fs::read_to_string(&path).unwrap();
-        for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
-            for name in [
-                "SERVING_READS",
-                "SERVING_WRITES",
-                "SERVING_LOCAL_GETS",
-                "holds_key",
-                "holds_prefix",
-                "may_read",
-                "may_write",
-                "reads()",
-                "writes()",
-                "local_gets()",
-                "torngat_store::Store",
-                "Store::",
-                ".raft()",
-            ] {
-                assert!(
-                    !line.contains(name),
-                    "{}: names {name}: {line}",
-                    path.display()
-                );
-            }
-        }
-    }
+    let (files, found) = crate::tests::scan(
+        "src/server",
+        &[
+            "SERVING_READS",
+            "SERVING_WRITES",
+            "SERVING_LOCAL_GETS",
+            "holds_key",
+            "holds_prefix",
+            "may_read",
+            "may_write",
+            "reads()",
+            "writes()",
+            "local_gets()",
+            "torngat_store::Store",
+            "Store::",
+            ".raft()",
+        ],
+    );
+    assert!(found.is_empty(), "{found:#?}");
     assert_eq!(files, 3);
 }
 
@@ -1352,6 +1338,28 @@ async fn a_server_that_stops_cuts_what_its_grace_did_not_end() {
         .unwrap();
     assert!(matches!(cut, Err(StoreError::Unavailable)), "{cut:?}");
     assert!(!s.path.exists(), "the socket's file is still there");
+}
+
+/// A server that stops removes its socket's file only if it is still the one it bound: a new
+/// socket that took the path meanwhile (another server's) stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_stops_leaves_a_socket_that_took_its_place() {
+    use std::os::unix::fs::MetadataExt;
+    let mut s = serve(With::default()).await;
+    let path = s.path.clone();
+    std::fs::remove_file(&path).unwrap();
+    let newer = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let ino = std::fs::symlink_metadata(&path).unwrap().ino();
+    // Stopped by hand: `Served::stop` drops the test's directory, the socket's with it.
+    let _ = s.stop.take().map(|s| s.send(()));
+    tokio::time::timeout(Duration::from_secs(40), &mut s.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let left = std::fs::symlink_metadata(&path).expect("the newer socket was removed");
+    assert_eq!(left.ino(), ino);
+    drop(newer);
 }
 
 /// R5: once the server said Raft stopped, the client says so, also without a connection.

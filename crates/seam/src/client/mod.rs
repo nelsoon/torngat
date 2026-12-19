@@ -15,11 +15,13 @@
 //!   So a write's own change is in each such watch's queue when the write returns, as in one
 //!   process.
 //! - **A write holds its place until it ends**, in a task of its own, also when its caller goes
-//!   away: the client never has more calls in flight than the server's bound, so the server never
-//!   refuses it.
+//!   away, so the server never refuses a write of this client for the calls in flight. A read
+//!   its caller cancels gives its place back before the server has seen the reset: a call sent
+//!   in that moment can be refused (`RESOURCE_EXHAUSTED`, `Unavailable` to its caller).
 //! - **Without a connection** the view fails closed: no leader known, not the leader, not a
 //!   voter. The connection is made again when a call needs it; the view's stream with a back-off.
-//!   A server that hangs is noticed by HTTP/2's keepalive ([`crate::bounds::KEEPALIVE`]).
+//!   A server that hangs is noticed by HTTP/2's keepalive, the one between members
+//!   ([`torngat_proto::http2::KEEPALIVE_INTERVAL`]).
 //! - **Another protocol number** is a fault the program ends on ([`Fault::Version`],
 //!   [`Client::fault`]), to be started again from the file on disk (spec E19).
 
@@ -43,6 +45,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Response, Status};
 use torngat_api::Name;
 use torngat_members::leader::{Answer, Read, ReadIndexed, Records};
+use torngat_proto::http2::{KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT};
 use torngat_proto::seam::{MAX_MESSAGE_BYTES, SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, max_bytes, v1};
 use torngat_store::{
     ClusterUid, GroupView, Key, Kv, Leadership, NodeId, Precondition, Prefix, Rows, StoreError,
@@ -51,7 +54,7 @@ use torngat_store::{
 
 pub use watch::ClientWatch;
 
-use crate::bounds::{CALL_WITHIN, CALLS_IN_FLIGHT, FULL_READINGS, KEEPALIVE, WATCHES};
+use crate::bounds::{CALL_WITHIN, CALLS_IN_FLIGHT, FULL_READINGS, WATCHES};
 use crate::wire::Wire;
 
 /// The least and the most time between two attempts at the view's stream.
@@ -279,8 +282,8 @@ impl Client {
         // The URI is not used: the connector dials the socket.
         let channel = Endpoint::from_static("http://seam.invalid")
             .timeout(CALL_WITHIN + Duration::from_secs(5))
-            .http2_keep_alive_interval(KEEPALIVE.0)
-            .keep_alive_timeout(KEEPALIVE.1)
+            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true)
             .connect_with_connector_lazy(connector);
         let mut rpc = v1::store_client::StoreClient::with_interceptor(channel, Version)
