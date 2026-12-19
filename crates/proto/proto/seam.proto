@@ -1,0 +1,633 @@
+// The seam (#144 step 2, docs/ARCHITECTURE.md "The controller's three programs"): the contract
+// between the controller program (store and keys) and its two clients on the same machine, the
+// serving program and the scheduling program, spoken over a Unix socket that admits one client
+// user each. Nothing in it is true on one machine only: no descriptor, no field that means "this
+// process", so that a service can later be forwarded or dropped alone.
+//
+// Version rule. `torngat_proto::seam::SEAM_PROTOCOL` is the only number accepted: the three
+// programs are one executable, so there is no reading of a previous or a next version. Every call
+// carries the number in its metadata (`torngat_proto::seam::SEAM_PROTOCOL_HEADER`); another
+// number, or none, is refused before the body is decoded. Every change of this file raises the
+// number (`seam.proto.hashes`, `crates/proto/tests/protocol_number.rs`); a change of meaning
+// without a change of the file raises it too.
+//
+// Decoding. Unknown fields are skipped; an enum value, or a `oneof` left unset, that this version
+// does not know is refused (`INVALID_ARGUMENT`), never taken as a default. Each message has a
+// size bound, checked on its encoded bytes before decoding (`torngat_proto::seam::max_bytes`).
+//
+// Answers. A call's own answer is `ok` or a typed failure inside the message (`StoreFailure`,
+// `OpFailure`), so that every error crosses as the variant and the text it had in one process.
+// gRPC's status is kept for what is not the call's answer: the version, a caller not allowed the
+// service, a bound, a message that does not decode, a server that stops. A write or an operation
+// whose answer is lost (a status in its place, a broken connection) is an unknown outcome to the
+// client, never a refusal: it may have been applied. A write or an operation the server began
+// runs to its end even when its caller went away; a read stops.
+//
+// Secrets. Neither the cluster CA's key nor the platform key is a field of any message. What does
+// cross, in clear on the local socket: a volume's key (`VolumeKeyAnswer`), a join token's secret,
+// a renewal token, a TPM's activated secret, and the stored values a caller may read or write.
+syntax = "proto3";
+
+package torngat.seam.v1;
+
+// The store's calls, each under the caller's lists of key prefixes.
+service Store {
+  // Who this controller program is: once per connection.
+  rpc Describe(DescribeRequest) returns (Description);
+  rpc Get(KeyRequest) returns (GetAnswer);
+  // A listing, in pages; the last page says so.
+  rpc List(ListRequest) returns (stream RowsPage);
+  // One read of every key under the prefixes, in pages; the last page carries the index.
+  rpc ReadPrefixes(PrefixesRequest) returns (stream RowsPage);
+  rpc Put(PutRequest) returns (WriteAnswer);
+  rpc Delete(DeleteRequest) returns (WriteAnswer);
+  rpc Transact(TransactRequest) returns (WriteAnswer);
+  rpc ConfirmLeader(ConfirmRequest) returns (ConfirmAnswer);
+  // Whether this replica has applied every entry up to an index, within a time.
+  rpc WaitApplied(WaitAppliedRequest) returns (WaitAppliedAnswer);
+  // The first request subscribes; later ones ask for progress marks.
+  rpc Watch(stream WatchRequest) returns (stream WatchMessage);
+  // This replica's Raft view, sent at each change, coalesced.
+  rpc View(ViewRequest) returns (stream ViewState);
+  // The serving caller only: this replica's applied value of a key, without the leader.
+  rpc LocalGet(KeyRequest) returns (LocalGetAnswer);
+  // The serving caller only: a read index of the leader, applied on this replica.
+  rpc ApplyReadIndex(ApplyReadIndexRequest) returns (ApplyReadIndexAnswer);
+  // The serving caller only: a read behind a read index of the leader, in pages.
+  rpc ReadBehindLeader(ReadBehindLeaderRequest) returns (stream RowsPage);
+  // The scheduling caller only (#144 S2-4, S2-5d): this replica's lead now.
+  rpc LeadToken(LeadTokenRequest) returns (LeadTokenAnswer);
+  // The scheduling caller only: a blank entry behind every placement of an older fence.
+  rpc Barrier(BarrierRequest) returns (WriteAnswer);
+  // The scheduling caller only: a placement, a transaction pinned to a lead and to a fence.
+  rpc TransactIn(TransactInRequest) returns (WriteAnswer);
+}
+
+// The controller program's named operations, for the serving caller only. The scheduling program
+// has none. The list is pinned (`the_seam_s_calls_are_the_pinned_list`).
+service Operations {
+  rpc VolumeDestroyKey(VolumeRequest) returns (OpAnswer);
+  rpc NodeRenewalToken(RenewalTokenRequest) returns (RenewalTokenAnswer);
+  rpc NodeRemove(NodeRequest) returns (OpAnswer);
+  rpc NodeRenewCertificate(RenewCertificateRequest) returns (CertificateAnswer);
+  rpc MemberFirstCertificates(FirstCertificatesRequest) returns (FirstCertificatesAnswer);
+  rpc JoinFileKey(FileKeyJoinRequest) returns (CertificateAnswer);
+  rpc JoinBegin(TpmJoinRequest) returns (ChallengeAnswer);
+  rpc JoinFinish(TpmAnswerRequest) returns (CertificateAnswer);
+  rpc JoinResume(JoinResumeRequest) returns (CertificateAnswer);
+  rpc JoinRenewWithToken(RenewWithTokenRequest) returns (CertificateAnswer);
+  rpc ServerCertificate(ServerCertificateRequest) returns (CertificateAnswer);
+  rpc VolumeKey(VolumeKeyRequest) returns (VolumeKeyAnswer);
+  // The first part says whether a backup comes and its length; chunks follow.
+  rpc BackupMake(BackupRequest) returns (stream BackupPart);
+}
+
+// A variant without data.
+message Unit {}
+
+// ---- Store ----
+
+message DescribeRequest {}
+
+message Description {
+  // This replica's Raft id.
+  uint64 id = 1;
+  // The store's cluster uid: 16 bytes.
+  bytes cluster = 2;
+  // The node this controller runs on, when it has one.
+  optional string node = 3;
+  // The cluster CA's certificate (PEM): never its key.
+  string ca_certificate_pem = 4;
+  uint64 election_timeout_max_ms = 5;
+}
+
+message KeyRequest {
+  string key = 1;
+}
+
+message Versioned {
+  uint64 revision = 1;
+  bytes value = 2;
+}
+
+message Row {
+  string key = 1;
+  Versioned value = 2;
+}
+
+message GetAnswer {
+  oneof answer {
+    Versioned found = 1;
+    Unit absent = 2;
+    StoreFailure failed = 3;
+  }
+}
+
+message ListRequest {
+  string prefix = 1;
+  optional string start_after = 2;
+  uint64 limit = 3;
+}
+
+message PrefixesRequest {
+  repeated string prefixes = 1;
+}
+
+// One page of rows, in key order. A failure ends the stream; so does the last page.
+message RowsPage {
+  repeated Row rows = 1;
+  bool last = 2;
+  // On the last page of a read of prefixes: the index of the last entry applied in its view.
+  optional uint64 index = 3;
+  optional StoreFailure failed = 4;
+}
+
+message Precondition {
+  oneof kind {
+    Unit always = 1;
+    Unit absent = 2;
+    uint64 revision = 3;
+  }
+}
+
+message PutRequest {
+  string key = 1;
+  bytes value = 2;
+  Precondition precondition = 3;
+}
+
+message DeleteRequest {
+  string key = 1;
+  Precondition precondition = 2;
+}
+
+message Condition {
+  string key = 1;
+  oneof kind {
+    Unit exists = 2;
+    Unit absent = 3;
+    uint64 revision = 4;
+  }
+}
+
+message Operation {
+  string key = 1;
+  oneof kind {
+    bytes put = 2;
+    Unit delete = 3;
+  }
+}
+
+message Transaction {
+  // The store's transaction format version, as the caller made it.
+  uint32 version = 1;
+  repeated Condition conditions = 2;
+  repeated Operation operations = 3;
+}
+
+message TransactRequest {
+  Transaction transaction = 1;
+}
+
+message WriteAnswer {
+  oneof answer {
+    uint64 revision = 1;
+    StoreFailure failed = 2;
+  }
+}
+
+message ConfirmRequest {
+  // Without it, a confirmation by the store's own bounds, answering `confirmed`; with it, by
+  // these two, answering the read index or why it was not confirmed.
+  optional ConfirmWithin within = 1;
+}
+
+message ConfirmWithin {
+  uint64 quorum_ms = 1;
+  uint64 apply_ms = 2;
+}
+
+message ConfirmAnswer {
+  oneof answer {
+    Unit confirmed = 1;
+    uint64 index = 2;
+    UnconfirmedFailure unconfirmed = 3;
+    StoreFailure failed = 4;
+  }
+}
+
+message WaitAppliedRequest {
+  uint64 index = 1;
+  uint64 within_ms = 2;
+}
+
+message WaitAppliedAnswer {
+  bool applied = 1;
+}
+
+message WatchRequest {
+  oneof request {
+    // First and once: the prefixes to watch.
+    PrefixesRequest subscribe = 1;
+    // "Tell me when you have sent everything up to entry `index`" (#144, the scheduler's
+    // "caught up" across the socket): answered by a `Progress` on this stream, after the groups.
+    uint64 progress = 2;
+  }
+}
+
+message Event {
+  string key = 1;
+  // Absent for a delete.
+  optional bytes value = 2;
+}
+
+// Every change of one log entry under the watched prefixes, in key order.
+message Group {
+  uint64 revision = 1;
+  repeated Event events = 2;
+}
+
+message WatchMessage {
+  oneof message {
+    // The store's watch exists: a read sent after this is served after it.
+    Unit subscribed = 1;
+    Group group = 2;
+    // Every group up to this entry was sent before this message: the answer to a progress
+    // request, or the mark the server sends after one of this connection's writes.
+    uint64 progress = 3;
+    // The watch ended: fell behind (`watch_lagged`), closed, or refused.
+    StoreFailure ended = 4;
+  }
+}
+
+message ViewRequest {}
+
+message Follower {
+  uint64 id = 1;
+  optional uint64 matched = 2;
+  optional uint64 contact_ms = 3;
+}
+
+message ViewState {
+  uint64 id = 1;
+  bool believes_leader = 2;
+  optional uint64 leader = 3;
+  // The known leader's node and peer address, from this replica's member records.
+  optional string leader_node = 4;
+  optional string leader_address = 5;
+  bool votes = 6;
+  repeated uint64 voters = 7;
+  repeated uint64 learners = 8;
+  uint64 last_log = 9;
+  repeated Follower followers = 10;
+  // Last log index, last applied index, last snapshot's index: for diagnostics only.
+  uint64 progress_log = 11;
+  uint64 progress_applied = 12;
+  uint64 progress_snapshot = 13;
+  // Raft stopped on this replica: no change comes.
+  bool stopped = 14;
+}
+
+message LocalGetAnswer {
+  oneof answer {
+    LocalRead read = 1;
+    StoreFailure failed = 2;
+  }
+}
+
+message LocalRead {
+  optional Versioned value = 1;
+  optional uint64 applied_index = 2;
+}
+
+message ApplyReadIndexRequest {
+  uint64 within_ms = 1;
+}
+
+message ApplyReadIndexAnswer {
+  oneof answer {
+    uint64 index = 1;
+    // Why not: for the log only.
+    string failed = 2;
+  }
+}
+
+message ReadBehindLeaderRequest {
+  repeated string prefixes = 1;
+  uint64 within_ms = 2;
+}
+
+// One lead of one replica: the term and the replica's id.
+message Lead {
+  uint64 term = 1;
+  uint64 node = 2;
+}
+
+message LeadTokenRequest {}
+
+message LeadTokenAnswer {
+  oneof answer {
+    Lead lead = 1;
+    StoreFailure failed = 2;
+  }
+}
+
+// The scheduling program's fence (#144, the scheduler's barrier across the socket): the id it drew
+// at its start (16 bytes) and the number of the view a placement was decided from. At a barrier
+// the controller program waits for the placements of an older fence it is still handling, and
+// refuses those that arrive later.
+message Fence {
+  bytes run = 1;
+  uint64 view = 2;
+}
+
+message BarrierRequest {
+  Fence fence = 1;
+}
+
+message TransactInRequest {
+  Lead lead = 1;
+  Fence fence = 2;
+  Transaction transaction = 3;
+}
+
+message FailedCondition {
+  uint64 position = 1;
+  optional uint64 current = 2;
+}
+
+// `torngat_store::StoreError`, variant by variant.
+message StoreFailure {
+  oneof kind {
+    Unit value_too_large = 1;
+    PreconditionFailed precondition_failed = 2;
+    ConditionFailed condition_failed = 3;
+    string invalid_transaction = 4;
+    Unit transaction_too_large = 5;
+    NotLeader not_leader = 6;
+    Unit watch_lagged = 7;
+    Unit closed = 8;
+    // The unknown outcome: no answer in time; a write may still be committed.
+    Unit unavailable = 9;
+    string raft = 10;
+    // Its text only.
+    string io = 11;
+    string refused = 12;
+  }
+}
+
+message PreconditionFailed {
+  optional uint64 current = 1;
+}
+
+message ConditionFailed {
+  repeated FailedCondition failed = 1;
+}
+
+message NotLeader {
+  optional uint64 leader = 1;
+}
+
+// `torngat_store::Unconfirmed`, variant by variant.
+message UnconfirmedFailure {
+  oneof kind {
+    NotLeader not_leader = 1;
+    string stopped = 2;
+    Unit closed = 3;
+    Unit quorum_late = 4;
+    Unit apply_late = 5;
+  }
+}
+
+// ---- Operations ----
+
+// `torngat_seam::OpError`, variant by variant.
+message OpFailure {
+  oneof kind {
+    string refused = 1;
+    // What is still on a node, each one of the names `torngat_seam::on_node` gives.
+    Holds holds = 2;
+    string conflict = 3;
+    string denied = 4;
+    string invalid = 5;
+    // Ask again: with `store`'s `unavailable`, the unknown outcome.
+    string unavailable = 6;
+    string unimplemented = 7;
+    string exists = 8;
+    string not_found = 9;
+    string exhausted = 10;
+    MemberFailure member = 11;
+    StoreFailure store = 12;
+    string internal = 13;
+    string lost = 14;
+  }
+}
+
+message Holds {
+  repeated string what = 1;
+}
+
+// A member record's error: the store's as itself, any other as its text.
+message MemberFailure {
+  oneof kind {
+    StoreFailure store = 1;
+    string other = 2;
+  }
+}
+
+message OpAnswer {
+  oneof answer {
+    Unit done = 1;
+    OpFailure failed = 2;
+  }
+}
+
+// A scope: the platform, an organization, or a project of one.
+message Scope {
+  oneof kind {
+    Unit platform = 1;
+    string organization = 2;
+    OrgProject project = 3;
+  }
+}
+
+message OrgProject {
+  string org = 1;
+  string project = 2;
+}
+
+message VolumeRequest {
+  Scope scope = 1;
+  string name = 2;
+  // 16 bytes.
+  bytes uid = 3;
+}
+
+message NodeRequest {
+  string node = 1;
+}
+
+message Time {
+  int64 unix_seconds = 1;
+  uint32 nanos = 2;
+}
+
+message RenewalTokenRequest {
+  string node = 1;
+  // The token's record: SHA-256 of its secret (hex), never the secret.
+  string secret_sha256 = 2;
+  Time create_time = 3;
+  Time expire_time = 4;
+}
+
+message RenewalTokenAnswer {
+  oneof answer {
+    // Whether it replaced one.
+    bool replaced = 1;
+    OpFailure failed = 2;
+  }
+}
+
+message Certificate {
+  string chain_pem = 1;
+  Time not_after = 2;
+}
+
+message CertificateAnswer {
+  oneof answer {
+    Certificate certificate = 1;
+    OpFailure failed = 2;
+  }
+}
+
+message RenewCertificateRequest {
+  string node = 1;
+  // The enrollment's id: 16 bytes.
+  bytes caller = 2;
+  bytes csr_der = 3;
+}
+
+message FirstCertificatesRequest {
+  string node = 1;
+  bytes cert_der = 2;
+  bytes peer_csr_der = 3;
+  bytes controller_csr_der = 4;
+}
+
+message FirstCertificatesAnswer {
+  oneof answer {
+    FirstCertificates certificates = 1;
+    OpFailure failed = 2;
+  }
+}
+
+message FirstCertificates {
+  uint64 member = 1;
+  Certificate peer = 2;
+  optional Certificate controller = 3;
+}
+
+message FileKeyJoinRequest {
+  string node = 1;
+  string token_id = 2;
+  bytes token_secret = 3;
+  bytes csr_der = 4;
+  // The node's address as the serving program says it: for the log only.
+  optional string peer = 5;
+}
+
+message TpmJoinRequest {
+  string node = 1;
+  string token_id = 2;
+  bytes token_secret = 3;
+  bytes csr_der = 4;
+  bytes ek_cert_der = 5;
+  bytes ak_public = 6;
+  bytes node_key_public = 7;
+  // As the node sent it: the operation decodes it.
+  int32 root_disk = 8;
+}
+
+message Challenge {
+  string challenge_id = 1;
+  bytes id_object = 2;
+  bytes encrypted_secret = 3;
+  bytes nonce = 4;
+}
+
+message ChallengeAnswer {
+  oneof answer {
+    Challenge challenge = 1;
+    OpFailure failed = 2;
+  }
+}
+
+message BootQuote {
+  bytes quote = 1;
+  bytes signature = 2;
+  bytes pcr7 = 3;
+  bytes pcr11 = 4;
+  bytes event_log = 5;
+}
+
+message TpmAnswerRequest {
+  string challenge_id = 1;
+  bytes activated_secret = 2;
+  bytes certify_attest = 3;
+  bytes certify_signature = 4;
+  optional BootQuote boot = 5;
+  optional string peer = 6;
+}
+
+message JoinResumeRequest {
+  string node = 1;
+  bytes csr_der = 2;
+  optional string peer = 3;
+}
+
+message RenewWithTokenRequest {
+  bytes token = 1;
+  bytes csr_der = 2;
+  optional string peer = 3;
+}
+
+enum ServerRole {
+  SERVER_ROLE_UNSTATED = 0;
+  SERVER_ROLE_CONTROLLER = 1;
+  SERVER_ROLE_API = 2;
+}
+
+message ServerCertificateRequest {
+  ServerRole role = 1;
+  bytes csr_der = 2;
+}
+
+message VolumeKeyRequest {
+  string node = 1;
+  bytes caller = 2;
+  VolumeRequest volume = 3;
+}
+
+message VolumeKeyAnswer {
+  // The store writes proposed for the call (0, 1 or 2), a refusal's too.
+  uint32 writes = 1;
+  oneof answer {
+    bytes key = 2;
+    OpFailure failed = 3;
+  }
+}
+
+message BackupRequest {}
+
+message BackupPart {
+  oneof part {
+    // First: a backup of this many bytes follows, in chunks.
+    uint64 length = 1;
+    // First and last: there is no recovery code, so no backup.
+    Unit no_recovery_code = 2;
+    // First and last: why not.
+    OpFailure failed = 3;
+    // At most `torngat_proto::seam::MAX_BACKUP_CHUNK` bytes of the sealed backup.
+    bytes chunk = 4;
+  }
+}

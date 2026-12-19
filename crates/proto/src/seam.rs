@@ -1,0 +1,359 @@
+//! The seam's protocol (`proto/seam.proto`, #144 step 2): the controller program's local contract
+//! with the serving program and the scheduling program, over a Unix socket. Its version rule, its
+//! bounds and what it carries are said in the file's header.
+//!
+//! Every message has a bound ([`max_bytes`]), checked on its encoded bytes before it is decoded,
+//! by the codec of both services ([`SeamCodec`]). A message type without one is refused whole
+//! (any byte over none), so that a message added without a bound fails closed.
+
+use std::any::TypeId;
+use std::marker::PhantomData;
+
+use prost::Message;
+use tonic::codec::Codec;
+use tonic_prost::{ProstCodec, ProstEncoder};
+
+use crate::codec::BoundedDecoder;
+
+/// The seam's protocol number: the only one a server or a client of the seam accepts. Raised by
+/// every change of `seam.proto` (`seam.proto.hashes`) and by a change of meaning without one.
+///
+/// 1: the first (#144 S2-5a).
+pub const SEAM_PROTOCOL: u32 = 1;
+
+/// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
+pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";
+
+/// Most prefixes in one read or one watch.
+pub const MAX_PREFIXES: usize = 64;
+
+/// Most bytes of the rows of one page of a listing or a read (`RowsPage`).
+pub const MAX_PAGE_BYTES: usize = 4 << 20;
+
+/// Most bytes of the sealed backup in one `BackupPart`.
+pub const MAX_BACKUP_CHUNK: usize = 1 << 20;
+
+/// The store's largest value and its largest transaction's keys and values
+/// (`torngat_store::MAX_VALUE_LEN`, `MAX_TRANSACTION_BYTES`; equal, tested in `torngat_seam`).
+pub const MAX_STORED_BYTES: usize = 1 << 20;
+
+/// What a message adds to the data it carries, at most: keys, numbers, framing.
+const FRAME: usize = 64 << 10;
+
+/// Most bytes of the join's last step on the seam (`TpmAnswerRequest`): a boot log at its
+/// largest (`torngat_attest::boot::MAX_LOG_BYTES`) and the rest of the join endpoint's message
+/// (`MAX_JOIN_REQUEST`), with room for what the serving program adds (tested in
+/// `torngat_controller`).
+pub const MAX_JOIN_FINISH_BYTES: usize = (1 << 20) + 2 * FRAME;
+
+/// One bound per message type of the seam: `(type, its name in seam.proto, most bytes)`.
+macro_rules! bounds {
+    ($($t:ident => $max:expr,)*) => {
+        /// The name of every message type that has a bound, as `seam.proto` names it.
+        pub const BOUNDED: &[&str] = &[$(stringify!($t)),*];
+
+        /// The most bytes a seam message of type `U` may have to be decoded; `None`: not a seam
+        /// message, refused whole.
+        pub fn max_bytes<U: 'static>() -> Option<usize> {
+            let t = TypeId::of::<U>();
+            $(if t == TypeId::of::<v1::$t>() { return Some($max); })*
+            None
+        }
+    };
+}
+
+bounds! {
+    // Requests.
+    DescribeRequest => FRAME,
+    KeyRequest => FRAME,
+    ListRequest => FRAME,
+    PrefixesRequest => FRAME,
+    PutRequest => MAX_STORED_BYTES + FRAME,
+    DeleteRequest => FRAME,
+    TransactRequest => MAX_STORED_BYTES + FRAME,
+    ConfirmRequest => FRAME,
+    WaitAppliedRequest => FRAME,
+    WatchRequest => FRAME,
+    ViewRequest => FRAME,
+    ApplyReadIndexRequest => FRAME,
+    ReadBehindLeaderRequest => FRAME,
+    LeadTokenRequest => FRAME,
+    BarrierRequest => FRAME,
+    TransactInRequest => MAX_STORED_BYTES + FRAME,
+    VolumeRequest => FRAME,
+    RenewalTokenRequest => FRAME,
+    NodeRequest => FRAME,
+    RenewCertificateRequest => FRAME,
+    FirstCertificatesRequest => FRAME,
+    FileKeyJoinRequest => FRAME,
+    TpmJoinRequest => FRAME,
+    TpmAnswerRequest => MAX_JOIN_FINISH_BYTES,
+    JoinResumeRequest => FRAME,
+    RenewWithTokenRequest => FRAME,
+    ServerCertificateRequest => FRAME,
+    VolumeKeyRequest => FRAME,
+    BackupRequest => FRAME,
+    // Answers.
+    Description => FRAME,
+    GetAnswer => MAX_STORED_BYTES + FRAME,
+    RowsPage => MAX_PAGE_BYTES + FRAME,
+    WriteAnswer => FRAME,
+    ConfirmAnswer => FRAME,
+    WaitAppliedAnswer => FRAME,
+    WatchMessage => MAX_STORED_BYTES + FRAME,
+    ViewState => FRAME,
+    LocalGetAnswer => MAX_STORED_BYTES + FRAME,
+    ApplyReadIndexAnswer => FRAME,
+    LeadTokenAnswer => FRAME,
+    OpAnswer => FRAME,
+    RenewalTokenAnswer => FRAME,
+    CertificateAnswer => FRAME,
+    FirstCertificatesAnswer => FRAME,
+    ChallengeAnswer => FRAME,
+    VolumeKeyAnswer => FRAME,
+    BackupPart => MAX_BACKUP_CHUNK + FRAME,
+}
+
+/// prost's codec, with [`max_bytes`] checked before decoding: the codec of the seam's services.
+#[derive(Debug, Clone, Copy)]
+pub struct SeamCodec<T, U>(PhantomData<(T, U)>);
+
+impl<T, U> Default for SeamCodec<T, U> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T, U> Codec for SeamCodec<T, U>
+where
+    T: Message + Send + 'static,
+    U: Message + Default + Send + 'static,
+{
+    type Encode = T;
+    type Decode = U;
+    type Encoder = ProstEncoder<T>;
+    type Decoder = BoundedDecoder<U>;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        ProstCodec::<T, U>::default().encoder()
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        BoundedDecoder::new::<T>(max_bytes::<U>().unwrap_or(0))
+    }
+}
+
+pub mod v1 {
+    tonic::include_proto!("torngat.seam.v1");
+
+    /// Messages that carry a stored value, a secret a node sent, a TPM's challenge, a volume's
+    /// key or a backup's bytes: their `Debug` shows their name only.
+    macro_rules! redacted {
+        ($($t:ty),*) => {$(
+            impl std::fmt::Debug for $t {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str(concat!(stringify!($t), "(<redacted>)"))
+                }
+            }
+        )*};
+    }
+
+    redacted!(
+        Versioned,
+        PutRequest,
+        Operation,
+        operation::Kind,
+        Event,
+        FileKeyJoinRequest,
+        TpmJoinRequest,
+        Challenge,
+        BootQuote,
+        TpmAnswerRequest,
+        RenewWithTokenRequest,
+        VolumeKeyAnswer,
+        volume_key_answer::Answer,
+        BackupPart,
+        backup_part::Part
+    );
+
+    /// Zeroed when dropped: a conversion takes the secret out (`std::mem::take`), and what is left
+    /// of the message's copy is erased here. (The transport's and the kernel's buffers are not:
+    /// see docs/SECURITY-NOTES.md.)
+    macro_rules! erased {
+        ($($t:ty => $field:ident),*) => {$(
+            impl Drop for $t {
+                fn drop(&mut self) {
+                    zeroize::Zeroize::zeroize(&mut self.$field);
+                }
+            }
+        )*};
+    }
+
+    erased!(
+        FileKeyJoinRequest => token_secret,
+        TpmJoinRequest => token_secret,
+        TpmAnswerRequest => activated_secret,
+        RenewWithTokenRequest => token
+    );
+
+    impl Drop for VolumeKeyAnswer {
+        fn drop(&mut self) {
+            if let Some(volume_key_answer::Answer::Key(k)) = &mut self.answer {
+                zeroize::Zeroize::zeroize(k);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A message of a type without a bound is refused whole; an empty one decodes (it is the
+    /// default, whatever its type).
+    #[test]
+    fn a_message_without_a_bound_is_refused() {
+        assert_eq!(max_bytes::<crate::v1::SyncUp>(), None);
+        assert_eq!(max_bytes::<v1::Unit>(), None);
+        assert_eq!(max_bytes::<v1::KeyRequest>(), Some(64 << 10));
+        assert_eq!(max_bytes::<v1::PutRequest>(), Some((1 << 20) + (64 << 10)));
+    }
+
+    /// No message that carries a stored value, a secret a node sent, a TPM's challenge, a
+    /// volume's key or a backup's bytes shows it in its `Debug`, nor one that holds such a
+    /// message.
+    #[test]
+    fn no_seam_message_shows_a_secret() {
+        use v1::*;
+        let s = || b"s3cr3t".to_vec();
+        let versioned = || Versioned {
+            revision: 1,
+            value: s(),
+        };
+        let token = |token_secret| FileKeyJoinRequest {
+            node: "n1".into(),
+            token_id: "t".into(),
+            token_secret,
+            csr_der: vec![],
+            peer: None,
+        };
+        let shown: Vec<String> = vec![
+            format!("{:?}", versioned()),
+            format!(
+                "{:?}",
+                GetAnswer {
+                    answer: Some(get_answer::Answer::Found(versioned()))
+                }
+            ),
+            format!(
+                "{:?}",
+                Row {
+                    key: "a/b".into(),
+                    value: Some(versioned())
+                }
+            ),
+            format!(
+                "{:?}",
+                PutRequest {
+                    key: "a/b".into(),
+                    value: s(),
+                    precondition: None
+                }
+            ),
+            format!("{:?}", operation::Kind::Put(s())),
+            format!(
+                "{:?}",
+                Transaction {
+                    version: 1,
+                    conditions: vec![],
+                    operations: vec![Operation {
+                        key: "a/b".into(),
+                        kind: Some(operation::Kind::Put(s()))
+                    }]
+                }
+            ),
+            format!(
+                "{:?}",
+                Group {
+                    revision: 1,
+                    events: vec![Event {
+                        key: "a/b".into(),
+                        value: Some(s())
+                    }]
+                }
+            ),
+            format!("{:?}", token(s())),
+            format!(
+                "{:?}",
+                TpmJoinRequest {
+                    node: "n1".into(),
+                    token_id: "t".into(),
+                    token_secret: s(),
+                    csr_der: vec![],
+                    ek_cert_der: vec![],
+                    ak_public: vec![],
+                    node_key_public: vec![],
+                    root_disk: 1,
+                }
+            ),
+            format!(
+                "{:?}",
+                ChallengeAnswer {
+                    answer: Some(challenge_answer::Answer::Challenge(Challenge {
+                        challenge_id: "c".into(),
+                        id_object: s(),
+                        encrypted_secret: s(),
+                        nonce: vec![],
+                    }))
+                }
+            ),
+            format!(
+                "{:?}",
+                TpmAnswerRequest {
+                    challenge_id: "c".into(),
+                    activated_secret: s(),
+                    certify_attest: vec![],
+                    certify_signature: vec![],
+                    boot: Some(BootQuote {
+                        event_log: s(),
+                        ..Default::default()
+                    }),
+                    peer: None,
+                }
+            ),
+            format!(
+                "{:?}",
+                RenewWithTokenRequest {
+                    token: s(),
+                    csr_der: vec![],
+                    peer: None,
+                }
+            ),
+            format!(
+                "{:?}",
+                VolumeKeyAnswer {
+                    writes: 1,
+                    answer: Some(volume_key_answer::Answer::Key(s()))
+                }
+            ),
+            format!("{:?}", volume_key_answer::Answer::Key(s())),
+            format!(
+                "{:?}",
+                BackupPart {
+                    part: Some(backup_part::Part::Chunk(s()))
+                }
+            ),
+            format!("{:?}", backup_part::Part::Chunk(s())),
+        ];
+        // The bytes as `Debug` shows a `Vec<u8>`: "[115, 51, 99".
+        let numbers = format!("{:?}", &s()[..3]);
+        for text in shown {
+            assert!(
+                !text.contains("s3cr3t") && !text.contains(numbers.trim_end_matches(']')),
+                "{text}"
+            );
+        }
+        // What is not secret is still shown.
+        assert!(format!("{:?}", token(vec![])).contains("FileKeyJoinRequest"));
+    }
+}

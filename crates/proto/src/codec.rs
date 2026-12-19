@@ -77,10 +77,7 @@ where
     }
 
     fn decoder(&mut self) -> Self::Decoder {
-        BoundedDecoder {
-            inner: ProstCodec::<T, U>::default().decoder(),
-            max: max_bytes::<U>(),
-        }
+        BoundedDecoder::new::<T>(max_bytes::<U>())
     }
 }
 
@@ -89,6 +86,16 @@ where
 pub struct BoundedDecoder<U> {
     inner: ProstDecoder<U>,
     max: usize,
+}
+
+impl<U: Message + Default + Send + 'static> BoundedDecoder<U> {
+    /// prost's decoder of `U` (for a codec that encodes `T`), refusing more than `max` bytes.
+    pub(crate) fn new<T: Message + Send + 'static>(max: usize) -> Self {
+        Self {
+            inner: ProstCodec::<T, U>::default().decoder(),
+            max,
+        }
+    }
 }
 
 impl<U: Message + Default> Decoder for BoundedDecoder<U> {

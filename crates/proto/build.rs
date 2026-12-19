@@ -38,6 +38,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "torngat.peer.v1.ControllerKeysReply",
         ])
         .compile_protos(&["proto/peer.proto"], &["proto"])?;
+    // The seam (#144 step 2), on one machine: a bound per message type, checked before decoding
+    // (`src/seam.rs`), and no `Debug` for what carries a value or a secret (`seam::v1`).
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .codec_path("crate::seam::SeamCodec")
+        .skip_debug([
+            "torngat.seam.v1.Versioned",
+            "torngat.seam.v1.PutRequest",
+            "torngat.seam.v1.Operation",
+            "torngat.seam.v1.Operation.kind",
+            "torngat.seam.v1.Event",
+            "torngat.seam.v1.FileKeyJoinRequest",
+            "torngat.seam.v1.TpmJoinRequest",
+            "torngat.seam.v1.Challenge",
+            "torngat.seam.v1.BootQuote",
+            "torngat.seam.v1.TpmAnswerRequest",
+            "torngat.seam.v1.RenewWithTokenRequest",
+            "torngat.seam.v1.VolumeKeyAnswer",
+            "torngat.seam.v1.VolumeKeyAnswer.answer",
+            "torngat.seam.v1.BackupPart",
+            "torngat.seam.v1.BackupPart.part",
+        ])
+        .compile_protos(&["proto/seam.proto"], &["proto"])?;
     // Last: it replaces what the step above wrote for the imported file.
     tonic_prost_build::configure()
         .build_server(true)

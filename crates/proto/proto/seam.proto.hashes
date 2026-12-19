@@ -1,0 +1,5 @@
+# SHA-256 of seam.proto, one line per change of that file, newest last:
+#   <seam protocol number> <sha256 of the file> number raised: <reason>
+# Every change raises the number: only one number is ever accepted (header of seam.proto).
+# Checked by crates/proto/tests/seam_protocol.rs.
+1 fbf8dcb274f6c6e3123acb58acbd8c036e7c020b8c8918909f5f80a32cdf6cf3 number raised: the number introduced (#144 S2-5a)

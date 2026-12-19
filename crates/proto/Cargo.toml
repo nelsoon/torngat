@@ -1,6 +1,6 @@
 [package]
 name = "torngat-proto"
-description = "Internal control protocol between Torngat controllers and node agents."
+description = "Internal protocols of Torngat: controllers and node agents, the members of the store, and the seam between a controller's programs on one machine."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
