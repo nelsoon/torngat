@@ -1309,8 +1309,14 @@ impl Three {
         let of = consoles(&nodes);
         let consoles = move |id| {
             let c = of(id);
-            let c = close_within.map_or(c.clone(), |d| c.with_close_within(d));
-            send_within.map_or(c.clone(), |d| c.with_send_within(d))
+            let c = match close_within {
+                Some(d) => c.with_close_within(d),
+                None => c,
+            };
+            match send_within {
+                Some(d) => c.with_send_within(d),
+                None => c,
+            }
         };
         let cluster =
             testing::Three::form_with(dir.path(), Listener::Network, consoles, bounds).await;
@@ -1659,6 +1665,7 @@ async fn a_client_that_does_not_read_does_not_hold_the_end_of_a_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_pings_but_does_not_read_does_not_hold_a_session() {
     use futures_util::SinkExt;
+    use tokio::sync::mpsc::error::SendTimeoutError;
     use tokio_tungstenite::tungstenite::Message;
     let (three, nodes) =
         Three::with_consoles_closing(LONG, None, Some(Duration::from_secs(1))).await;
@@ -1666,28 +1673,29 @@ async fn a_client_that_pings_but_does_not_read_does_not_hold_a_session() {
     let mut ws = three.session(three.api(leader), CONSOLE).await.unwrap();
     let (typed, guest) = nodes[&leader].last();
     let mut sent = 0;
-    // The guest writes until a send is blocked (buffers and channel full), the client pinging
-    // meanwhile and never reading.
+    // The guest writes while the client pings and never reads: once the buffers and the channel
+    // are full the relay's send is stuck, and it gives up after 1 s and drops the session, so
+    // the channel closes within the guest's 2 s wait. A `Timeout` would mean the relay still holds
+    // the session after 2 s.
     loop {
-        ws.send(Message::Ping(Vec::new().into())).await.unwrap();
+        // Once the relay has closed the socket, a ping may fail: the session ended.
+        if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+            break;
+        }
         match guest
             .send_timeout(vec![b'x'; 64 * 1024], Duration::from_secs(2))
             .await
         {
             Ok(()) => {}
-            // Full, or already given up by the relay (the bound is short here).
-            Err(_) => break,
+            Err(SendTimeoutError::Closed(_)) => break,
+            Err(SendTimeoutError::Timeout(_)) => {
+                panic!("the relay still held the session 2 s after its send was stuck")
+            }
         }
         sent += 1;
         assert!(sent < 1_000, "the buffers never filled");
     }
-    let stuck = Instant::now();
     released((typed, guest)).await;
-    assert!(
-        stuck.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        stuck.elapsed()
-    );
     three.shutdown().await;
 }
 

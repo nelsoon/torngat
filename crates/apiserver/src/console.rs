@@ -72,8 +72,14 @@ pub struct ConsoleNode {
 pub struct Consoles {
     read: Arc<Read>,
     open: Arc<Open>,
-    close_within: Duration,
-    send_within: Duration,
+    within: Within,
+}
+
+/// How long a session's close frame and one send to its client may take.
+#[derive(Clone, Copy)]
+struct Within {
+    close: Duration,
+    send: Duration,
 }
 
 impl std::fmt::Debug for Consoles {
@@ -94,8 +100,10 @@ impl Consoles {
         Self {
             read: Arc::new(move |n, u, b| Box::pin(read(n, u, b))),
             open: Arc::new(move |n, u, w| Box::pin(open(n, u, w))),
-            close_within: CLOSE_WITHIN,
-            send_within: SEND_WITHIN,
+            within: Within {
+                close: CLOSE_WITHIN,
+                send: SEND_WITHIN,
+            },
         }
     }
 
@@ -103,7 +111,7 @@ impl Consoles {
     #[doc(hidden)]
     #[must_use]
     pub fn with_close_within(mut self, close_within: Duration) -> Self {
-        self.close_within = close_within;
+        self.within.close = close_within;
         self
     }
 
@@ -111,7 +119,7 @@ impl Consoles {
     #[doc(hidden)]
     #[must_use]
     pub fn with_send_within(mut self, send_within: Duration) -> Self {
-        self.send_within = send_within;
+        self.within.send = send_within;
         self
     }
 }
@@ -231,16 +239,10 @@ pub async fn console_session(
         .on_upgrade(move |socket| async move {
             let started = tokio::time::Instant::now();
             let since = started.into_std();
-            let Consoles {
-                close_within,
-                send_within,
-                ..
-            } = st.consoles.clone();
-            let (end, typed, shown) =
-                relay(socket, session, q.mode, (close_within, send_within), || {
-                    leads(&st, since)
-                })
-                .await;
+            let (end, typed, shown) = relay(socket, session, q.mode, st.consoles.within, || {
+                leads(&st, since)
+            })
+            .await;
             // What was typed is never logged: only how much.
             tracing::info!(
                 instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
@@ -316,7 +318,10 @@ async fn relay(
     socket: WebSocket,
     session: Session,
     mode: Mode,
-    (close_within, send_within): (Duration, Duration),
+    Within {
+        close: close_within,
+        send: send_within,
+    }: Within,
     leads: impl Fn() -> bool,
 ) -> (&'static str, usize, usize) {
     let (mut sink, mut stream) = socket.split();
