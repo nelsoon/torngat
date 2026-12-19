@@ -1549,6 +1549,21 @@ mod tests {
             for (name, mem) in BURST_NODES {
                 put_node_of(&ctl, name, mem).await;
             }
+            // The nodes are heard all along, as their agents' heartbeats are: a seed can last
+            // longer than `LIVENESS_TIMEOUT` (the held apply alone is 5 s, and the puts on a busy
+            // disk add seconds), and a node not heard for that long rightly takes nothing, which
+            // left the rest of the burst pending.
+            let heartbeats = tokio::spawn({
+                let live = ctl.live.clone();
+                async move {
+                    loop {
+                        for (name, _) in BURST_NODES {
+                            live.touch(&crate::node_index::tests::caller(name));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+            });
             for i in 0..BURST {
                 let name = format!("i{i:03}");
                 put_instance(&ctl, &name, instance(&name, None, &[])).await;
@@ -1593,6 +1608,7 @@ mod tests {
                 &mut placed,
             )
             .await;
+            heartbeats.abort();
             check_burst(&ctl.store, &placed).await;
             ctl.store.shutdown().await.unwrap();
         }
