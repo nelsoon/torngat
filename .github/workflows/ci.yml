@@ -201,7 +201,7 @@ jobs:
       # as that path. --extract-overwrite: the checkout is not empty (swtpm.sh keeps its state in target/).
       - run: out=$(scripts/swtpm.sh start) && eval "$out" && cargo-nextest nextest run --archive-file nextest-archive.tar.zst --extract-to . --extract-overwrite --workspace-remap . --config-file .config/nextest.toml --partition hash:${{ matrix.shard }}/3
   # The only job that writes the cache and the mtimes manifest. It runs on main (and the weekly run)
-  # after scripts, lint and test succeeded, builds from the entry it restored what the others built
+  # after scripts, lint, build-tests and test succeeded, builds from the entry it restored what the others built
   # in parts (clippy in `lint`, the test programs in `build-tests`), and saves the whole. It builds both
   # itself and `build-tests` is not changed to save: a cache entry is written by one job only, on main,
   # after every other job succeeded, so what `build-tests` built reaches the cache only through this

@@ -275,7 +275,7 @@ belongs to the workflow run, and a re-run of failed jobs keeps the run id (only 
 changes), which is where `actions/download-artifact` looks by default, so the shard downloads the
 archive an earlier attempt of `build-tests` uploaded; this is read from the actions' documentation
 (the default scope is "the current workflow run") and not stated there for re-runs, so the first
-re-run confirms it, and the archive expires after a day. `lint`, `build-tests` and `save` share one prefix, from the checkout to
+re-run confirms it, and the archive expires after a day (after that, re-run all jobs). `lint`, `build-tests` and `save` share one prefix, from the checkout to
 `scripts/ci-mtimes.sh restore`, written out in each job (YAML anchors are not used: not confirmed for
 Actions); `scripts/test-ci-workflow.sh` compares the three copies. `save` is described under "CI
 build cache".
