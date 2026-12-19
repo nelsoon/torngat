@@ -87,3 +87,34 @@ pub fn flush_transient_objects(tcti: &str) -> Result<usize, TpmError> {
 pub fn nv_if_defined(tcti: &str, index: u32) -> Result<Option<Vec<u8>>, TpmError> {
     super::nv_if_defined(&mut super::open(tcti)?, index)
 }
+
+thread_local! {
+    /// Whether [`TpmKey::attest`]'s read of the endorsement certificate fails on this thread
+    /// ([`EkReadFails`]).
+    pub(super) static EK_READ_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, [`TpmKey::attest`]'s read of the endorsement certificate fails on this thread
+/// ("the read failed (test)") without asking the TPM: a software TPM's certificate always reads.
+/// The other reads are not touched.
+#[derive(Debug)]
+pub struct EkReadFails(bool);
+
+impl EkReadFails {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(EK_READ_FAILS.replace(true))
+    }
+}
+
+impl Default for EkReadFails {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for EkReadFails {
+    fn drop(&mut self) {
+        EK_READ_FAILS.set(self.0);
+    }
+}

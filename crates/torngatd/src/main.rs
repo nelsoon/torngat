@@ -6146,7 +6146,8 @@ mod tests {
     /// A controller's run whose store cannot be opened (`open_member` fails, the agent already
     /// running) waits for the agent's running formats before it ends, with the open's error, and
     /// no format starts any more; a stop signal, or the limit, cuts that wait short, as in the
-    /// run's usual stop.
+    /// run's usual stop: the first signal when the stop was not started by one, the second after
+    /// a first.
     #[tokio::test]
     async fn a_run_whose_store_cannot_open_waits_for_running_formats() {
         use torngat_agent::storage::formats::NotStarted;
@@ -6184,6 +6185,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ended.unwrap_err().to_string(), "the stop took too long");
+        // A stop not started by a signal (none counted yet, on a count of its own): the first
+        // signal ends the wait with the open's error (#235).
+        let (unsignalled_count, unsignalled) = tokio::sync::watch::channel(0u32);
+        let unsignalled = Stops(unsignalled);
+        let k = Formats::default();
+        let _running = k.start(volume(5)).unwrap();
+        let stop = stop_after_open_failure(failed(), &unsignalled, &k, STOP_LIMIT);
+        tokio::pin!(stop);
+        assert!(pending(
+            tokio::time::timeout(Duration::from_millis(100), &mut stop).await
+        ));
+        unsignalled_count.send_modify(|n| *n += 1);
+        let ended = tokio::time::timeout(Duration::from_secs(5), &mut stop)
+            .await
+            .unwrap();
+        assert_eq!(ended.unwrap_err().to_string(), "the store cannot be opened");
         // After a first stop signal, a second one ends the wait with the open's error.
         count.send_modify(|n| *n += 1);
         let h = Formats::default();

@@ -672,8 +672,34 @@ fn the_tpm_is_closed_before_the_half_starts() {
     assert!(
         make.starts_with("fn make_key(ident: &Path, cfg: &KeyConfig) -> Res<(KeyMade, String)>")
     );
+    // The endorsement key's pin is taken from the certificate's read before the key is made
+    // (#235), so no other TPM client is open while the key is; the key is dropped before it
+    // returns.
+    // #367: one TPM client at a time. The certificate is read once, through the call that opens
+    // the TPM for it, before the key's own client is opened; never through `node_key::ek_pin`,
+    // which opens the TPM again.
+    assert_eq!(
+        make.matches("ek_certificate").count(),
+        1,
+        "make_key reads the endorsement certificate once (#367: one TPM client at a time)"
+    );
+    assert!(
+        at(make, "ek_certificate") < at(make, "create_or_resume("),
+        "the certificate's TPM session comes before the key's (#367: one TPM client at a time)"
+    );
+    assert!(
+        !make.contains("node_key::ek_pin("),
+        "node_key::ek_pin opens the TPM again (#367: one TPM client at a time)"
+    );
     let dropped = at(make, "drop(key);");
-    assert!(dropped < at(make, "ek_pin(") && dropped < at(make, "Ok("));
+    assert!(
+        at(make, "ek_pin(") < at(make, "create_or_resume("),
+        "the pin taken before the key is made (#235), no TPM client open for it after"
+    );
+    assert!(
+        at(make, "create_or_resume(") < dropped && dropped < at(make, "Ok("),
+        "the key closed before make_key returns (#367: the half never holds the TPM)"
+    );
     assert_eq!(
         make.matches("key.").count(),
         3,
@@ -1087,6 +1113,72 @@ fn make_key_refuses_when_the_endorsement_certificate_cannot_be_read() {
     assert_eq!(made.ek_sha256, None);
     let (made, _) = make_key(&ident, &cfg).unwrap();
     assert_eq!(made.ek_sha256, Some(node_key::ek_pin(&tcti).unwrap()));
+}
+
+/// #235 (fails before the fix: the pin was taken after the node key was made, in `identity/`): a
+/// certificate that `make_key`'s first read gets whole but that does not parse refuses before
+/// anything is made, as a failed read does, and says to run the command again.
+#[cfg(feature = "tpm")]
+#[test]
+fn make_key_refuses_a_malformed_endorsement_certificate_before_anything_is_made() {
+    let _tpm = crate::tests::TPM.blocking_lock();
+    let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ident = dir.path().join("identity");
+    let refused = {
+        let _read = node_key::EkReadAs::malformed();
+        make_key(&ident, &KeyConfig::Tpm { tcti })
+    };
+    let e = refused
+        .expect_err("a malformed certificate refuses")
+        .to_string();
+    assert!(
+        e.contains("the endorsement certificate of this node's TPM: "),
+        "{e}"
+    );
+    assert!(e.contains("nothing was made: run the command again"), "{e}");
+    assert!(!e.contains("remove"), "{e}");
+    assert!(!ident.exists(), "identity/ made");
+}
+
+/// #235 (fails before the fix: the TSS error came up as it was): when the third read of the
+/// endorsement certificate (`TpmKey::attest`'s, for the attestation key's challenge) fails, the
+/// attestation key is refused, and none saved, with the text and the advice of the second read's
+/// failure.
+#[cfg(feature = "tpm")]
+#[test]
+fn the_attestation_key_is_refused_with_advice_when_its_own_read_of_the_certificate_fails() {
+    let _tpm = crate::tests::TPM.blocking_lock();
+    let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ident = dir.path().join("identity");
+    make_key(&ident, &KeyConfig::Tpm { tcti: tcti.clone() }).unwrap();
+    let failed = {
+        let _read = torngat_agent::tpm::test_util::EkReadFails::new();
+        // The second read still works: the refusal comes from `attest`'s own.
+        assert!(node_key::ek_certificate(&tcti).unwrap().is_some());
+        node_key::NewAk::make(&ident, &tcti).map(|_| ())
+    };
+    let e = failed.expect_err("a failed read refuses").to_string();
+    assert!(
+        e.contains(&format!(
+            "cannot read the endorsement certificate of the TPM at {tcti} ("
+        )),
+        "{e}"
+    );
+    assert!(e.contains("the read failed (test)"), "{e}");
+    assert!(
+        e.contains("remove the two directories the next run names and run it again"),
+        "{e}"
+    );
+    assert!(
+        !ident.join(node_key::AK_FILE).exists(),
+        "an attestation key saved"
+    );
 }
 
 /// Q348 b, Q354 a (fails before the fix: a failed read made an attestation key without an
