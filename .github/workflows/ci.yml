@@ -15,9 +15,10 @@ permissions:
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-# scripts, lint and test run in parallel; `check`, the required check on main, passes only when all
-# three succeeded. `save` runs after them, on main only, and is the only job that writes the cache.
-# The prefix of lint, test and save (checkout to `ci-mtimes.sh restore`) is the same in the three:
+# scripts, lint and build-tests run in parallel, and test (three partitions) after build-tests;
+# `check`, the required check on main, passes only when all four succeeded. `save` runs after them, on
+# main only, and is the only job that writes the cache. The prefix of lint, build-tests and save
+# (checkout to `ci-mtimes.sh restore`) is the same in the three:
 # scripts/test-ci-workflow.sh compares them. YAML anchors are not used (not confirmed for Actions).
 jobs:
   # Shell tests and fmt: no cache, no apt, no nextest.
@@ -102,19 +103,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p torngatd --no-default-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked --doc
-  # The tests in three partitions, each restoring the same cache entry. One run shows every failing
-  # partition (fail-fast off), and a re-run of the failed jobs runs one partition.
-  test:
+  # Compiles the test programs once, for every partition. Same setup and cache entry as `lint` and
+  # `save` (same prefix); it restores the cache and writes none. The archive goes to the run's
+  # artifacts, so the three partitions of `test` compile nothing, and neither does a re-run of a
+  # failed partition: the artifact belongs to the run, and a re-run of failed jobs keeps the run id
+  # (only run_attempt changes), so the re-run `test` job downloads what an earlier attempt of
+  # `build-tests` uploaded (docs/adlc-harness.md, "CI build cache"). A re-run of `build-tests` itself
+  # uploads again and replaces it (`overwrite`).
+  build-tests:
     runs-on: ubuntu-26.04
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
     env:
       CARGO_INCREMENTAL: 0
       AWS_LC_SYS_USE_SYSTEM: "0"
-      # A TPM test fails, not skips, when TORNGAT_TEST_TCTI is missing (GitHub also sets CI).
-      TORNGAT_REQUIRE_TPM: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: rust
@@ -146,21 +146,65 @@ jobs:
           key: v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.system.outputs.hash }}-${{ steps.rust.outputs.cachekey }}-${{ steps.system.outputs.lock }}-${{ steps.system.outputs.entry }}
           restore-keys: ${{ github.ref == 'refs/heads/main' && format('v2-{0}-{1}-{2}-{3}-{4}-', runner.os, runner.arch, steps.system.outputs.hash, steps.rust.outputs.cachekey, steps.system.outputs.lock) || format('v2-{0}-{1}-{2}-{3}-', runner.os, runner.arch, steps.system.outputs.hash, steps.rust.outputs.cachekey) }}
       - run: scripts/ci-mtimes.sh restore
-      # cargo-nextest runs the test programs in parallel. It goes to ~/.cargo/bin, which the cache above
-      # does not hold, so it is not part of the cache key. The action is pinned to a commit; the tool
-      # version is fixed and the action checks the download against the checksum in its own manifest.
+      # cargo-nextest goes to ~/.cargo/bin, which the cache does not hold, so it is not part of the cache
+      # key. The action is pinned to a commit; the tool version is fixed and the action checks the
+      # download against the checksum in its own manifest.
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: nextest@0.9.152
           fallback: none
+      - run: cargo nextest archive --workspace --all-features --locked --archive-file nextest-archive.tar.zst
+      # The archive is zstd already: no second compression. One day is enough: only this run's `test`
+      # job reads it, and a re-run within a day finds it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-archive
+          path: nextest-archive.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+  # The tests in three partitions, run from the archive that `build-tests` made: no cache, no
+  # compile. One run shows every failing partition (fail-fast off), and a re-run of a failed partition
+  # downloads the archive of the same run and compiles nothing.
+  test:
+    needs: [build-tests]
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      # A TPM test fails, not skips, when TORNGAT_TEST_TCTI is missing (GitHub also sets CI).
+      TORNGAT_REQUIRE_TPM: "1"
+    steps:
+      # The tests read source files and scripts of the checkout. The archive's paths are the runner's
+      # (/home/runner/work/<repo>/<repo>, the same in every job, so a CARGO_MANIFEST_DIR compiled into
+      # a test program is this checkout); --workspace-remap also sets it at run time.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The test programs link libtss2 and the TPM tests need swtpm. No Rust toolchain: no test runs
+      # cargo or rustc, and `cargo-nextest nextest run` does not need them.
+      - name: TPM libraries and a software TPM for the TPM tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev swtpm swtpm-tools
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: nextest@0.9.152
+          fallback: none
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive
       # Every test runs in exactly one partition (a hash of its name; no filter).
       # Not `eval "$(...)"`: that returns 0 when the start fails, and the TPM tests would skip and pass.
-      - run: out=$(scripts/swtpm.sh start) && eval "$out" && cargo nextest run --workspace --all-features --locked --partition hash:${{ matrix.shard }}/3
+      # The config is the checkout's, named so that the swtpm test group applies.
+      - run: out=$(scripts/swtpm.sh start) && eval "$out" && cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --config-file .config/nextest.toml --partition hash:${{ matrix.shard }}/3
   # The only job that writes the cache and the mtimes manifest. It runs on main (and the weekly run)
   # after scripts, lint and test succeeded, builds from the entry it restored what the others built
-  # in parts (clippy, the test programs), and saves the whole.
+  # in parts (clippy in `lint`, the test programs in `build-tests`), and saves the whole. It builds both
+  # itself and `build-tests` is not changed to save: a cache entry is written by one job only, on main,
+  # after every other job succeeded, so what `build-tests` built reaches the cache only through this
+  # job's own `--no-run` build. The archive is no use to it (a cache holds target/, not an archive).
   save:
-    needs: [scripts, lint, test]
+    needs: [scripts, lint, build-tests, test]
     if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     env:
@@ -226,7 +270,7 @@ jobs:
   # job failed, was cancelled or was skipped: a skipped required job would count as passed. The
   # results come through env, never into the script text.
   check:
-    needs: [scripts, lint, test]
+    needs: [scripts, lint, build-tests, test]
     if: always()
     runs-on: ubuntu-26.04
     steps:
