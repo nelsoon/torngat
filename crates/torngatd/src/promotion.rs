@@ -387,7 +387,7 @@ mod tests {
             std::fs::write(p, "leader-issued").unwrap();
         }
         // None of its own yet, then half of it: kept.
-        crate::certs::issue(&d.join("pki"), &ca, torngat_pki::ServerRole::Controller).unwrap();
+        crate::own_certs::issue(&d.join("pki"), &ca, torngat_pki::ServerRole::Controller).unwrap();
         std::fs::remove_file(d.join("pki/controller.key")).unwrap();
         let e = remove_leader_issued(d).unwrap_err().to_string();
         assert!(e.contains("pki/controller.key"), "{e}");
@@ -396,7 +396,7 @@ mod tests {
         assert!(remove_leader_issued(d).is_err());
         assert!(issued.iter().all(|p| p.exists()));
         // Its own pair in place: both go, its own and the member directory's other files stay.
-        crate::certs::issue(&d.join("pki"), &ca, torngat_pki::ServerRole::Controller).unwrap();
+        crate::own_certs::issue(&d.join("pki"), &ca, torngat_pki::ServerRole::Controller).unwrap();
         std::fs::write(d.join("member/peer.pem"), "kept").unwrap();
         assert_eq!(remove_leader_issued(d).unwrap(), issued.to_vec());
         assert!(issued.iter().all(|p| !p.exists()));
@@ -437,8 +437,8 @@ mod tests {
         }
         // Its own controller pair, and half its own API pair: the controller pair goes, the API's
         // stays, and the call says why.
-        crate::certs::issue(&d.join("pki"), &ca, Controller).unwrap();
-        crate::certs::issue(&d.join("pki"), &ca, Api).unwrap();
+        crate::own_certs::issue(&d.join("pki"), &ca, Controller).unwrap();
+        crate::own_certs::issue(&d.join("pki"), &ca, Api).unwrap();
         std::fs::remove_file(d.join("pki/api.key")).unwrap();
         let e = remove_leader_issued(d).unwrap_err().to_string();
         assert!(
@@ -455,7 +455,7 @@ mod tests {
         );
         // Its own API pair in place, the controller's gone: the API pair goes.
         std::fs::remove_file(d.join("pki/api.pem")).unwrap();
-        crate::certs::issue(&d.join("pki"), &ca, Api).unwrap();
+        crate::own_certs::issue(&d.join("pki"), &ca, Api).unwrap();
         std::fs::remove_file(d.join("pki/controller.pem")).unwrap();
         std::fs::write(&controller[0], "leader-issued").unwrap();
         let e = remove_leader_issued(d).unwrap_err().to_string();

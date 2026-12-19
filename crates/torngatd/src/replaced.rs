@@ -214,9 +214,24 @@ pub(crate) fn list(data: &Path) -> Res<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Refuses a `replaced` in `data` that is a symlink: what it points at is not ours to list or
+/// delete.
+pub(crate) fn refuse_symlink(data: &Path) -> Res<()> {
+    let root = data.join(DIR);
+    match std::fs::symlink_metadata(&root) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(format!("{} is a symlink: refused", root.display()).into())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", root.display()).into()),
+    }
+}
+
 /// Deletes every copy set aside in `data` (`torngatd member reset --replaced`), and the directory
-/// that held them. The copies deleted.
+/// that held them; refused when `replaced` is a symlink ([`refuse_symlink`]). The copies deleted.
 pub(crate) fn remove_all(data: &Path) -> Res<Vec<PathBuf>> {
+    refuse_symlink(data)?;
     let found = list(data)?;
     for p in &found {
         let gone = if p.is_dir() {

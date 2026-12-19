@@ -55,6 +55,7 @@ mod member_key;
 mod node_key;
 mod offline;
 mod own_ak;
+mod own_certs;
 mod program;
 mod promotion;
 mod recover;
@@ -1006,7 +1007,7 @@ fn set_up_controller(
     private_dir(&pki)?;
     ca.save(&pki)?;
     for role in [ServerRole::Controller, ServerRole::Api] {
-        certs::issue(&pki, ca, role)?;
+        own_certs::issue(&pki, ca, role)?;
     }
     let me = ca.sign_node_csr(&key.csr, name)?;
     // The node's unique id, which its node record gets too (#181).
@@ -2298,9 +2299,22 @@ async fn run_void(
          Reset it (`torngatd member reset`) and give it the role again on that cluster");
     let endpoint = async {
         let pki = data.join("pki");
-        let ca = Ca::load(&pki)?;
+        let ca = Arc::new(Ca::load(&pki)?);
         let now = time::OffsetDateTime::now_utc();
-        let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &ca, now)?;
+        // No store, so no handle: the operation's function, with the CA it loaded.
+        let asker = {
+            let ca = ca.clone();
+            certs::Asker::new(
+                ca.cert_der().to_vec(),
+                Arc::new(move |role, csr| {
+                    let at = time::OffsetDateTime::now_utc();
+                    let r = torngat_controller::signing::server_certificate(&ca, role, &csr, at);
+                    Box::pin(async move { r })
+                }),
+            )
+        };
+        let cert =
+            certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?;
         let tls = torngat_controller::TlsConfig {
             cert: cert.slot()?,
             client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
@@ -2778,15 +2792,17 @@ async fn start_services(
         name: node.clone(),
         cluster: *uid,
     });
-    // Renewed first if due (or expired): the CA is here. A missing pair is made with the CA (a
-    // voter's first start, or a pair an operator removed); half a pair or a bad file stops the
-    // start: the API has no plain HTTP to fall back to.
+    // Renewed first if due (or expired), through `Server.Certificate` on the controller's handle:
+    // the serving half makes and keeps the keys and asks with a CSR. A missing pair is made that
+    // way too (a voter's first start, or a pair an operator removed); half a pair or a bad file
+    // stops the start: the API has no plain HTTP to fall back to.
     let now = time::OffsetDateTime::now_utc();
-    let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, ca, now)?;
+    let asker = certs::Asker::on_handle(ctl.seam.clone(), ca.cert_der().to_vec());
+    let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?;
     let slot = cert.slot()?;
-    let api_cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, ca, now)?;
+    let api_cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &asker, now).await?;
     let api_slot = api_cert.slot()?;
-    // It signs its own certificates now: the controller certificate a leader issued it while it
+    // It has its own certificates now: the controller certificate a leader issued it while it
     // did not vote goes (only once its own pair is in place; again at each start until it is gone).
     if let Err(e) = promotion::remove_leader_issued(data) {
         tracing::error!(error = %e,
@@ -2823,10 +2839,13 @@ async fn start_services(
         slot: slot.clone(),
         api: (api_cert, api_slot),
         pki: pki.clone(),
-        ca: ca.clone(),
-        store: store.clone(),
-        node: node.clone(),
-        node_certs: certs::NodeCerts::Agent(agent.clone()),
+        asker,
+        own: own_certs::OwnNode {
+            ca: ca.clone(),
+            store: store.clone(),
+            node: node.clone(),
+            node_certs: own_certs::NodeCerts::Agent(agent.clone()),
+        },
     };
     // The API and the other nodes need not wait for this one: tried again at the next check. A
     // renewed `node.pem` is taken by the agent under its own rule, and read before it connects
@@ -4896,26 +4915,37 @@ mod tests {
         text.split("#[cfg(test)]\nmod tests").next().unwrap_or(text)
     }
 
-    /// The text of the item of this file that starts at `start` (a top-level `fn`), up to the
-    /// next top-level item.
+    /// The text of the item of this file that starts at `start` (a top-level `fn`), up to its
+    /// closing brace: under rustfmt, the first `}` at column 0 after it. Names in comments and
+    /// strings inside it still match a scan.
     fn item<'a>(code: &'a str, start: &str) -> &'a str {
         let from = code.find(start);
         assert!(from.is_some(), "{start} not found");
-        let from = from.unwrap();
-        let rest = &code[from + start.len()..];
-        let end = [
-            "\nasync fn ",
-            "\nfn ",
-            "\npub(crate) fn ",
-            "\nstruct ",
-            "\nenum ",
-            "\nimpl ",
-        ]
-        .iter()
-        .filter_map(|n| rest.find(n))
-        .min()
-        .unwrap_or(rest.len());
-        &rest[..end]
+        let rest = &code[from.unwrap() + start.len()..];
+        &rest[..rest.find("\n}").unwrap_or(rest.len())]
+    }
+
+    #[test]
+    fn an_item_ends_at_its_closing_brace() {
+        for next in [
+            "pub fn",
+            "pub async fn",
+            "const",
+            "static",
+            "type",
+            "mod",
+            "pub(crate) async fn",
+            "#[cfg(test)]\nmod",
+        ] {
+            let code = format!(
+                "\nfn one() {{\n    if a {{\n        b\n    }}\n}}\n{next} two {{\n    c\n}}"
+            );
+            assert_eq!(
+                item(&code, "\nfn one("),
+                ") {\n    if a {\n        b\n    }",
+                "{next}"
+            );
+        }
     }
 
     /// The order a controller member goes through before it may vote: its role is written as the
@@ -5061,6 +5091,55 @@ mod tests {
             !services.contains("Signing"),
             "start_services makes a Signing"
         );
+    }
+
+    /// #144 Q364 c: `start_services` asks its two server certificates through `Server.Certificate`
+    /// on the controller's own handle (`ctl.seam`, which `with_ca` gave the operations), at load
+    /// and at the hourly check, and gives neither load the CA. A scan of the source, so a signal
+    /// (the serving half itself: `certs.rs`'s tests).
+    #[test]
+    fn start_services_asks_its_server_certificates_on_the_controller_s_handle() {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let code = code_of(&text);
+        let services = item(code, "\nasync fn start_services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let ca = at(".with_ca(ca.clone())");
+        let asker =
+            at("let asker = certs::Asker::on_handle(ctl.seam.clone(), ca.cert_der().to_vec());");
+        let loads = [
+            at(
+                "certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?",
+            ),
+            at("certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &asker, now).await?"),
+        ];
+        assert!(ca < asker && loads.iter().all(|l| asker < *l));
+        assert_eq!(services.matches("load_or_issue(").count(), 2);
+        assert!(services.contains("asker,"), "the renewer asks the same way");
+        assert_eq!(services.matches("Asker::").count(), 1);
+    }
+
+    /// #144 Q364 c: a controller that stood down (`run_void`) has no store and so no handle: it
+    /// asks its control endpoint's certificate of `Server.Certificate`'s function directly, with
+    /// the CA it loads, for the controller role only (it serves no API). A scan of the source, so
+    /// a signal (the function itself: `crates/controller/tests/operations.rs`).
+    #[test]
+    fn run_void_asks_the_operation_s_function_for_the_controller_role_only() {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let run = item(code_of(&text), "\nasync fn run_void(");
+        let at = |s: &str| run.find(s).expect(s);
+        let asker = at("certs::Asker::new(");
+        let call = at("torngat_controller::signing::server_certificate(&ca, role, &csr, at)");
+        let load =
+            at("certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now)");
+        assert!(asker < call && call < load);
+        assert_eq!(run.matches("load_or_issue(").count(), 1);
+        assert_eq!(run.matches("server_certificate(").count(), 1);
+        assert!(!run.contains("ServerRole::Api"), "run_void serves no API");
+        assert!(!run.contains("on_handle("), "run_void has no handle");
     }
 
     /// #443 (S1, owner's decisions Q375 a, Q378 a): `start_services` removes the uploads'
