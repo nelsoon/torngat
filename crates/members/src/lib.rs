@@ -512,6 +512,85 @@ pub enum MemberError {
     Store(#[from] StoreError),
 }
 
+impl MemberError {
+    /// Whether this error refuses what was asked by the records' rules: definite, and nothing was
+    /// written. An operation of the controller program answers it as a refusal
+    /// (`OpError::Member`), the rest as the store's error or one that cannot be read or made
+    /// (#144 S2-3c). No catch-all: a new variant is sorted here.
+    pub fn is_refusal(&self) -> bool {
+        match self {
+            Self::AlreadyMember { .. }
+            | Self::NoCounter
+            | Self::NoRecord(_)
+            | Self::Removed(_)
+            | Self::State { .. }
+            | Self::Contended
+            | Self::AddressFixed { .. }
+            | Self::BadAddress
+            | Self::NotMember(_)
+            | Self::Controller(_)
+            | Self::KeysSent(_)
+            | Self::OtherKey(_)
+            | Self::Removal(_)
+            | Self::BadForm { .. }
+            | Self::NotEnded { .. }
+            | Self::NotCleared { .. }
+            | Self::OtherNode { .. }
+            | Self::OtherRole { .. }
+            | Self::StillMember { .. }
+            | Self::ReportAhead { .. }
+            | Self::AlreadyEnded { .. }
+            | Self::NoRemovalRecord(_) => true,
+            Self::Format { .. }
+            | Self::Duplicate(_)
+            | Self::NoPeerAddress
+            | Self::Restore(_)
+            | Self::Recover(_)
+            | Self::Key(_)
+            | Self::Store(_) => false,
+        }
+    }
+
+    /// Whether [`admit::renewable`] says a node cannot be renewed because of this error (the
+    /// grant's checks refused it): the refusals that the API answers `FAILED_PRECONDITION`, and
+    /// [`MemberError::BadAddress`] (`INVALID_ARGUMENT` there). The other refusals of
+    /// [`MemberError::is_refusal`] are steps the grant's checks never meet, passed on as they are
+    /// (#144 S2-3c). No catch-all: a new variant is sorted here.
+    pub fn renewal_refusal(&self) -> bool {
+        match self {
+            Self::NoCounter
+            | Self::Contended
+            | Self::AddressFixed { .. }
+            | Self::BadAddress
+            | Self::NotMember(_)
+            | Self::Controller(_)
+            | Self::State { .. }
+            | Self::NotCleared { .. }
+            | Self::BadForm { .. }
+            | Self::NotEnded { .. }
+            | Self::OtherNode { .. }
+            | Self::OtherRole { .. }
+            | Self::StillMember { .. }
+            | Self::ReportAhead { .. }
+            | Self::AlreadyEnded { .. } => true,
+            Self::AlreadyMember { .. }
+            | Self::NoRecord(_)
+            | Self::Removed(_)
+            | Self::KeysSent(_)
+            | Self::OtherKey(_)
+            | Self::Removal(_)
+            | Self::NoRemovalRecord(_)
+            | Self::Format { .. }
+            | Self::Duplicate(_)
+            | Self::NoPeerAddress
+            | Self::Restore(_)
+            | Self::Recover(_)
+            | Self::Key(_)
+            | Self::Store(_) => false,
+        }
+    }
+}
+
 /// The counter and every record, from one view of the store.
 #[derive(Debug, Clone, Default)]
 pub struct Members {

@@ -127,42 +127,16 @@ pub enum OpError {
 }
 
 impl From<torngat_members::MemberError> for OpError {
-    /// By the error's kind (#144 S2-3c, owner's decision on review round 1): a refusal is
+    /// By the error's kind (#144 S2-3c, owner's decision on review round 1): a refusal
+    /// ([`torngat_members::MemberError::is_refusal`], which sorts every variant) is
     /// [`OpError::Member`], the store's error [`OpError::Store`], and what cannot be read or made
     /// (a record, a key, two current records of one node, a restore's or recovery's input)
-    /// [`OpError::Internal`]. No catch-all: a new variant is sorted here.
+    /// [`OpError::Internal`].
     fn from(e: torngat_members::MemberError) -> Self {
-        use torngat_members::MemberError as E;
         match e {
-            E::Store(e) => OpError::Store(e),
-            e @ (E::Key(_)
-            | E::Format { .. }
-            | E::Duplicate(_)
-            | E::NoPeerAddress
-            | E::Restore(_)
-            | E::Recover(_)) => OpError::Internal(e.to_string()),
-            e @ (E::AlreadyMember { .. }
-            | E::NoCounter
-            | E::NoRecord(_)
-            | E::Removed(_)
-            | E::State { .. }
-            | E::Contended
-            | E::AddressFixed { .. }
-            | E::BadAddress
-            | E::NotMember(_)
-            | E::Controller(_)
-            | E::KeysSent(_)
-            | E::OtherKey(_)
-            | E::Removal(_)
-            | E::BadForm { .. }
-            | E::NotEnded { .. }
-            | E::NotCleared { .. }
-            | E::OtherNode { .. }
-            | E::OtherRole { .. }
-            | E::StillMember { .. }
-            | E::ReportAhead { .. }
-            | E::AlreadyEnded { .. }
-            | E::NoRemovalRecord(_)) => OpError::Member(e),
+            torngat_members::MemberError::Store(e) => OpError::Store(e),
+            e if e.is_refusal() => OpError::Member(e),
+            e => OpError::Internal(e.to_string()),
         }
     }
 }

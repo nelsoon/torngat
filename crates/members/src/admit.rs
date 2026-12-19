@@ -315,23 +315,7 @@ pub async fn renewable(kv: &impl Kv, node: &Node, members: &Members) -> Result<(
         .map(drop)
         .map_err(|e| match e {
             Refusal::Invalid(m) | Refusal::Precondition(m) => refused(&m),
-            Refusal::Member(
-                e @ (MemberError::NoCounter
-                | MemberError::Contended
-                | MemberError::AddressFixed { .. }
-                | MemberError::NotMember(_)
-                | MemberError::Controller(_)
-                | MemberError::State { .. }
-                | MemberError::NotCleared { .. }
-                | MemberError::BadForm { .. }
-                | MemberError::NotEnded { .. }
-                | MemberError::OtherNode { .. }
-                | MemberError::OtherRole { .. }
-                | MemberError::StillMember { .. }
-                | MemberError::ReportAhead { .. }
-                | MemberError::AlreadyEnded { .. }
-                | MemberError::BadAddress),
-            ) => refused(&e),
+            Refusal::Member(e) if e.renewal_refusal() => refused(&e),
             e => e,
         })
 }
