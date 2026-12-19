@@ -31,9 +31,6 @@ use torngat_api::admin::{AdminKeyEntry, AdminKeyList, RemoveAdminKey};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_seam::Seam;
 use torngat_store::{Cached, KeyError, Kv, Versioned};
-// The tests delete the keys to make a replica that holds none.
-#[cfg(test)]
-use torngat_store::Precondition;
 
 use crate::auth::ClientKey;
 use crate::handlers::{body, query};
@@ -298,6 +295,8 @@ pub async fn remove_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The format moved to `torngat_seam` (#144 S2-3c): the code above no longer names it.
+    use torngat_store::Precondition;
 
     fn name(s: &str) -> Name {
         Name::new(s).unwrap_or_else(|e| unreachable!("{e}"))
