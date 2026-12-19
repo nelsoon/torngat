@@ -18,6 +18,8 @@ tokio = { version = "1.35", features = ["net", "rt", "sync", "time"] }
 tracing = "0.1"
 # The seam on a Unix socket (#144 S2-5b): the server, the client, and the client's connector.
 hyper-util = { version = "0.1", features = ["tokio"] }
+# A call's place held by its answer's body until the body is sent.
+http-body = "1"
 prost = "0.14"
 # The server's own user, which the socket's directory must belong to.
 rustix = { version = "1.1", features = ["process"] }
@@ -37,7 +39,7 @@ torngat-store = { path = "../store" }
 
 [dev-dependencies]
 tempfile = "3.4"
-tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "time", "io-util"] }
 torngat-store = { path = "../store", features = ["test-util"] }
 
 [lints]

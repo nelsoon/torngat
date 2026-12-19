@@ -405,6 +405,8 @@ impl Seam {
     /// `ReadBehindLeader`: `source`'s read behind a read index of the leader
     /// ([`ReadIndexed::read_prefixes`]), every prefix checked against the read list first, as
     /// [`Seam::read_prefixes`] does. A refusal is the store's ([`StoreError::Refused`]), boxed.
+    /// Across the seam's socket it crosses as `unavailable`, as every failure of that call
+    /// (`seam.proto`); the reason stays in the server's log.
     pub async fn read_behind_leader(
         &self,
         source: &dyn ReadIndexed,

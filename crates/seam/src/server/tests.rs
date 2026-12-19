@@ -125,6 +125,8 @@ struct With {
     hold: bool,
     calls: Option<&'static [&'static [&'static str]]>,
     client_uid: Option<u32>,
+    grace: Option<Duration>,
+    pause_watch: Option<Arc<Pause>>,
 }
 
 async fn serve(with: With) -> Served {
@@ -152,6 +154,12 @@ async fn serve(with: With) -> Served {
     );
     if let Some(calls) = with.calls {
         server = server.with_calls(calls);
+    }
+    if let Some(grace) = with.grace {
+        server = server.with_grace(grace);
+    }
+    if let Some(pause) = with.pause_watch {
+        server = server.with_pause_watch(pause);
     }
     let conns = server.conns();
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -196,8 +204,9 @@ fn channel(path: &Path) -> Channel {
 
 type Raw = v1::store_client::StoreClient<InterceptedService<Channel, Number>>;
 
-fn raw_with(path: &Path, number: Option<&'static str>) -> Raw {
-    v1::store_client::StoreClient::with_interceptor(channel(path), Number(number))
+/// A client of the generated code on `channel`, sending `number`.
+fn numbered(channel: Channel, number: Option<&'static str>) -> Raw {
+    v1::store_client::StoreClient::with_interceptor(channel, Number(number))
 }
 
 /// The right number, as a string that lives for the test.
@@ -206,7 +215,7 @@ fn number() -> &'static str {
 }
 
 fn raw(path: &Path) -> Raw {
-    raw_with(path, Some(number()))
+    numbered(channel(path), Some(number()))
 }
 
 fn get(k: &str) -> v1::KeyRequest {
@@ -227,6 +236,17 @@ fn over_bound_put() -> v1::PutRequest {
 fn closed(status: &Status) -> bool {
     std::error::Error::source(status)
         .is_some_and(|e| e.downcast_ref::<tonic::transport::Error>().is_some())
+}
+
+/// The free places among the calls in flight of each connection the server has open.
+fn free_calls(s: &Served) -> Vec<usize> {
+    s.conns
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .map(|c| c.calls.available_permits())
+        .collect()
 }
 
 /// Retries `f` until it is true, at most 10 s.
@@ -465,10 +485,17 @@ async fn a_watch_shows_a_write_before_the_write_returns() {
 }
 
 /// Spec 5.3: a read sent after `subscribed` is served after the subscription, so "subscribe,
-/// then read" misses no change, with writes racing both.
+/// then read" misses no change, with writes racing both. While the server's store watch is not
+/// made yet (its making held at a pause), the client has no `subscribed`: no read can come
+/// before it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_after_subscribed_misses_no_change() {
-    let s = serve(With::default()).await;
+    let pause = Arc::new(Pause::default());
+    let s = serve(With {
+        pause_watch: Some(pause.clone()),
+        ..Default::default()
+    })
+    .await;
     let c = s.client().await;
     // Another writer than this client: its writes wait for no mark of this client's watches.
     let writer = {
@@ -488,7 +515,19 @@ async fn a_read_after_subscribed_misses_no_change() {
         })
     };
     tokio::time::sleep(Duration::from_millis(30)).await;
-    let mut watch = c.watch_any(vec![prefix("compute/r")]).await.unwrap();
+    let mut subscribing = {
+        let c = c.clone();
+        tokio::spawn(async move { c.watch_any(vec![prefix("compute/r")]).await })
+    };
+    pause.reached.notified().await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut subscribing)
+            .await
+            .is_err(),
+        "`subscribed` came before the store's watch was made"
+    );
+    pause.go.add_permits(1);
+    let mut watch = subscribing.await.unwrap().unwrap();
     let (rows, index) = Kv::read_prefixes(&c, &[prefix("compute/r")]).await.unwrap();
     let index = index.unwrap();
     writer.await.unwrap();
@@ -531,8 +570,11 @@ async fn a_read_after_subscribed_misses_no_change() {
 #[tokio::test(flavor = "multi_thread")]
 async fn another_protocol_number_is_refused_before_the_body() {
     let s = serve(With::default()).await;
+    // One connection for every number: a connection per call could meet the bound on
+    // connections before the server saw the one before close.
+    let one = channel(&s.path);
     for number in [Some("999"), Some("0"), Some("x"), None] {
-        let status = raw_with(&s.path, number)
+        let status = numbered(one.clone(), number)
             .put(over_bound_put())
             .await
             .unwrap_err();
@@ -545,7 +587,10 @@ async fn another_protocol_number_is_refused_before_the_body() {
         );
     }
     // The right number, the same body: decoded, and refused for its size.
-    let status = raw(&s.path).put(over_bound_put()).await.unwrap_err();
+    let status = numbered(one, Some(number()))
+        .put(over_bound_put())
+        .await
+        .unwrap_err();
     assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
     s.stop().await;
 }
@@ -1016,14 +1061,19 @@ async fn a_write_cut_by_a_lost_connection_is_an_unknown_outcome() {
 }
 
 /// Spec E5, Q413 a: a transaction whose caller went away while it waited is applied whole (or
-/// not at all), and its place among the calls in flight comes back when it ends.
+/// not at all), and it holds its place among the calls in flight until it ends: with the other
+/// places taken, one more call is refused until then. (A caller of the generated code: the
+/// seam's client never goes away from a write.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transaction_whose_caller_went_away_is_applied_whole_or_not() {
-    let s = serve(With::default()).await;
-    let c = s.client().await;
-    s.store
-        .stall_apply_until(tokio::time::Instant::now() + Duration::from_millis(800))
-        .unwrap();
+    let s = serve(With {
+        hold: true,
+        ..Default::default()
+    })
+    .await;
+    let r = raw(&s.path);
+    let stalled_until = tokio::time::Instant::now() + Duration::from_secs(6);
+    s.store.stall_apply_until(stalled_until).unwrap();
     let txn = Transaction::new(
         vec![],
         vec![
@@ -1038,22 +1088,49 @@ async fn a_transaction_whose_caller_went_away_is_applied_whole_or_not() {
         ],
     );
     let gone = {
-        let c = c.clone();
-        tokio::spawn(async move { c.transact(txn).await })
+        let mut r = r.clone();
+        tokio::spawn(async move {
+            r.transact(v1::TransactRequest {
+                transaction: Some(txn.to_wire()),
+            })
+            .await
+        })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    eventually(async || free_calls(&s) == [CALLS_IN_FLIGHT - 1]).await;
     gone.abort();
-    drop(c);
+    let _ = gone.await;
+    // Every other place, on the same connection.
+    let held: Vec<_> = (0..CALLS_IN_FLIGHT - 1)
+        .map(|_| {
+            let mut r = r.clone();
+            tokio::spawn(async move {
+                r.apply_read_index(v1::ApplyReadIndexRequest { within_ms: 30_000 })
+                    .await
+            })
+        })
+        .collect();
+    eventually(async || s.entered() == CALLS_IN_FLIGHT - 1).await;
+    let status = r.clone().get(get("compute/a")).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    assert!(
+        tokio::time::Instant::now() < stalled_until,
+        "the write ended before the check"
+    );
+    // The write ends: its place comes back.
+    eventually(async || r.clone().get(get("compute/a")).await.is_ok()).await;
     let one = |k: &'static str| {
         let store = s.store.clone();
         async move { store.get(&key(k)).await.unwrap() }
     };
-    eventually(async || one("compute/t/1").await.is_some()).await;
     let (a, b) = (
         one("compute/t/1").await.unwrap(),
         one("compute/t/2").await.unwrap(),
     );
     assert_eq!(a.revision, b.revision);
+    s.release();
+    for h in held {
+        assert!(h.await.unwrap().is_ok());
+    }
     s.stop().await;
 }
 
@@ -1074,4 +1151,294 @@ async fn without_a_connection_the_view_knows_no_leader() {
         c.get(&key("compute/a")).await,
         Err(StoreError::Unavailable)
     ));
+}
+
+/// Writes `n` values of 64 KiB under `compute/<dir>/`, one write each.
+async fn burst(s: &Served, dir: &str, n: usize) {
+    for i in 0..n {
+        s.store
+            .put(
+                key(&format!("compute/{dir}/{i}")),
+                vec![1; 64 << 10],
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// H4: an answer the client does not read keeps its place until it is sent: with every full
+/// reading left unread (each more than HTTP/2 holds unread), one more is refused; once they are
+/// dropped, one is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_not_read_keeps_its_place() {
+    let s = serve(With::default()).await;
+    burst(&s, "big", 120).await;
+    let r = raw(&s.path);
+    let read = || {
+        let mut r = r.clone();
+        async move {
+            r.read_prefixes(v1::PrefixesRequest {
+                prefixes: vec!["compute".into()],
+            })
+            .await
+        }
+    };
+    let mut unread = vec![];
+    for _ in 0..FULL_READINGS {
+        unread.extend([read().await.unwrap().into_inner()]);
+    }
+    let status = read().await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    drop(unread);
+    eventually(async || read().await.is_ok()).await;
+    s.stop().await;
+}
+
+fn subscribed(m: Result<Option<v1::WatchMessage>, Status>) -> bool {
+    matches!(
+        m.unwrap().and_then(|m| m.message),
+        Some(v1::watch_message::Message::Subscribed(_))
+    )
+}
+
+/// A burst of groups over the server's queue, to a client that does not read meanwhile (more
+/// than HTTP/2 holds unread too), does not end the watch: the groups wait in the store's watch,
+/// whose buffer is the bound, and all come once the client reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_over_the_watch_queue_does_not_lag() {
+    let s = serve(With::default()).await;
+    let mut r = raw(&s.path);
+    let mut w = r
+        .watch(tokio_stream::once(subscribe("compute/burst")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(subscribed(w.message().await));
+    let groups = 4 * crate::bounds::WATCH_QUEUE;
+    burst(&s, "burst", groups).await;
+    for i in 0..groups {
+        match w.message().await.unwrap().and_then(|m| m.message) {
+            Some(v1::watch_message::Message::Group(_)) => {}
+            other => panic!("after {i} groups: {:?}", other.map(|_| "not a group")),
+        }
+    }
+    s.stop().await;
+}
+
+/// Spec 4.5: a server that stops ends its watches with `watch_lagged` (list again, maybe from
+/// another server), not `closed`; the client's watch says `WatchLagged`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_stops_ends_its_watches_with_watch_lagged() {
+    let s = serve(With::default()).await;
+    let mut r = raw(&s.path);
+    let mut w = r
+        .watch(tokio_stream::once(subscribe("compute")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(subscribed(w.message().await));
+    let c = s.client().await;
+    let mut cw = c.watch_any(vec![prefix("compute")]).await.unwrap();
+    s.stop().await;
+    let last = w.message().await.unwrap().and_then(|m| m.message);
+    assert!(
+        matches!(
+            last.clone(),
+            Some(v1::watch_message::Message::Ended(f))
+                if matches!(StoreError::from_wire(f.clone()), Ok(StoreError::WatchLagged))
+        ),
+        "{last:?}"
+    );
+    assert!(matches!(cw.next().await, Err(StoreError::WatchLagged)));
+}
+
+/// A watch holds at most `WATCH_QUEUE` progress requests unanswered; one more ends it
+/// (`RESOURCE_EXHAUSTED`).
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_requests_past_the_queue_end_the_watch() {
+    let s = serve(With::default()).await;
+    let mut r = raw(&s.path);
+    let (tx, rx) = mpsc::channel(crate::bounds::WATCH_QUEUE + 2);
+    tx.send(subscribe("compute")).await.unwrap();
+    let mut w = r.watch(ReceiverStream::new(rx)).await.unwrap().into_inner();
+    assert!(subscribed(w.message().await));
+    // An entry far ahead: none is answered.
+    for _ in 0..=crate::bounds::WATCH_QUEUE {
+        tx.send(v1::WatchRequest {
+            request: Some(v1::watch_request::Request::Progress(u64::MAX / 2)),
+        })
+        .await
+        .unwrap();
+    }
+    let end = tokio::time::timeout(Duration::from_secs(5), w.message())
+        .await
+        .expect("the watch did not end");
+    assert_eq!(
+        end.unwrap_err().code(),
+        tonic::Code::ResourceExhausted,
+        "a progress request over the bound"
+    );
+    s.stop().await;
+}
+
+/// The seam's client holds a write's place until the write ends, also after its caller went away
+/// (as the server does): it never has more calls in flight than the server's bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_s_write_holds_its_place_until_it_ends() {
+    let s = serve(With::default()).await;
+    let c = s.client().await;
+    s.store
+        .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    let put = {
+        let c = c.clone();
+        tokio::spawn(async move {
+            c.put(key("compute/held"), b"v".to_vec(), Precondition::None)
+                .await
+        })
+    };
+    eventually(async || c.free_calls() == CALLS_IN_FLIGHT - 1).await;
+    put.abort();
+    let _ = put.await;
+    assert_eq!(
+        c.free_calls(),
+        CALLS_IN_FLIGHT - 1,
+        "the place went with its caller"
+    );
+    eventually(async || s.store.get(&key("compute/held")).await.unwrap().is_some()).await;
+    eventually(async || c.free_calls() == CALLS_IN_FLIGHT).await;
+    s.stop().await;
+}
+
+/// A server that stops lets the calls in flight end for its grace, then returns: a call still
+/// held is cut (an unknown outcome to its client), and the socket's file is removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_stops_cuts_what_its_grace_did_not_end() {
+    let grace = Duration::from_secs(1);
+    let mut s = serve(With {
+        grace: Some(grace),
+        ..Default::default()
+    })
+    .await;
+    let c = s.client().await;
+    s.store
+        .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(20))
+        .unwrap();
+    let put = {
+        let c = c.clone();
+        tokio::spawn(async move {
+            c.put(key("compute/cut"), b"v".to_vec(), Precondition::None)
+                .await
+        })
+    };
+    eventually(async || free_calls(&s).contains(&(CALLS_IN_FLIGHT - 1))).await;
+    let stopped_at = tokio::time::Instant::now();
+    let _ = s.stop.take().map(|s| s.send(()));
+    // Serving still, within the grace.
+    assert!(
+        tokio::time::timeout(grace / 2, &mut s.task).await.is_err(),
+        "serve returned before its grace"
+    );
+    tokio::time::timeout(Duration::from_secs(5), &mut s.task)
+        .await
+        .expect("serve did not return after its grace")
+        .unwrap()
+        .unwrap();
+    assert!(stopped_at.elapsed() >= grace);
+    let cut = tokio::time::timeout(Duration::from_secs(5), put)
+        .await
+        .expect("the held write was not cut")
+        .unwrap();
+    assert!(matches!(cut, Err(StoreError::Unavailable)), "{cut:?}");
+    assert!(!s.path.exists(), "the socket's file is still there");
+}
+
+/// R5: once the server said Raft stopped, the client says so, also without a connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_view_stays_stopped() {
+    let s = serve(With::default()).await;
+    let c = s.client().await;
+    assert!(!c.stopped());
+    s.store.shutdown().await.unwrap();
+    eventually(async || c.stopped()).await;
+    eventually(async || !c.viewing()).await;
+    assert!(c.stopped());
+    s.stop().await;
+}
+
+/// Forwards `from` to `to` until `hung`; then holds both open and forwards nothing.
+async fn forward(
+    mut from: tokio::net::unix::OwnedReadHalf,
+    mut to: tokio::net::unix::OwnedWriteHalf,
+    mut hung: tokio::sync::watch::Receiver<bool>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        tokio::select! {
+            n = from.read(&mut buf) => match n {
+                Ok(0) | Err(_) => return,
+                Ok(n) => if to.write_all(&buf[..n]).await.is_err() { return },
+            },
+            () = async { let _ = hung.wait_for(|h| *h).await; } => std::future::pending::<()>().await,
+        }
+    }
+}
+
+/// F10: a server that hangs (here, a proxy in front of it that stops forwarding and keeps the
+/// connection open) ends the client's view by HTTP/2's keepalive: it fails closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_server_ends_the_client_s_view() {
+    let s = serve(With::default()).await;
+    let proxy_dir = tempfile::tempdir().unwrap();
+    let proxy = proxy_dir.path().join("proxy.sock");
+    let listener = tokio::net::UnixListener::bind(&proxy).unwrap();
+    let (hang, hung) = tokio::sync::watch::channel(false);
+    let server = s.path.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(upstream) = UnixStream::connect(&server).await else {
+                return;
+            };
+            let (cr, cw) = client.into_split();
+            let (ur, uw) = upstream.into_split();
+            tokio::spawn(forward(cr, uw, hung.clone()));
+            tokio::spawn(forward(ur, cw, hung.clone()));
+        }
+    });
+    let c = Client::connect(Config {
+        path: proxy,
+        server_uid: me().0,
+    })
+    .await
+    .unwrap();
+    assert_eq!(c.known_leader(), Some(1));
+    hang.send_replace(true);
+    eventually(async || c.known_leader().is_none()).await;
+    assert!(!c.believes_leader());
+    s.stop().await;
+}
+
+/// A point where a server's watch waits, just before its store's watch is made, until the test
+/// lets it go.
+pub(super) struct Pause {
+    reached: tokio::sync::Notify,
+    go: Semaphore,
+}
+
+impl Default for Pause {
+    fn default() -> Self {
+        Self {
+            reached: tokio::sync::Notify::new(),
+            go: Semaphore::new(0),
+        }
+    }
+}
+
+impl Pause {
+    pub(super) async fn wait(&self) {
+        self.reached.notify_one();
+        drop(self.go.acquire().await);
+    }
 }

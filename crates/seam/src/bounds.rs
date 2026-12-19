@@ -29,13 +29,21 @@ pub const FULL_READINGS: usize = 4;
 /// time a call names that is longer (`within_ms`, `ConfirmWithin`) is cut to it.
 pub const CALL_WITHIN: Duration = Duration::from_secs(30);
 
-/// The messages a watch's server holds for a client that reads too slowly; past them the watch
-/// ends with `watch_lagged` (list again), never buffered without bound.
+/// The messages a watch's server queues for its client. When they are all waiting the server
+/// takes no more from the store's watch, so that a client that reads too slowly lags where the
+/// store's own watch lags (`torngat_store::Watch`), never buffered without bound. Also the
+/// progress requests a watch holds unanswered; one more ends it (`RESOURCE_EXHAUSTED`).
 pub const WATCH_QUEUE: usize = 64;
 
 /// The groups of changes a watch's client holds for its reader; past them it ends with
 /// `WatchLagged`, as the store's own watch does past its buffer.
 pub const CLIENT_WATCH_QUEUE: usize = 4096;
+
+/// The client's HTTP/2 keepalive: a ping every second on its connection, and a connection whose
+/// ping is not answered within three is closed, as between members (`torngat_peer`'s, design
+/// §2.8). A server that hangs then ends the client's view within about four seconds, so the view
+/// fails closed (no leader known) about when the hung member would lose its lead, not 30 s later.
+pub const KEEPALIVE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(3));
 
 /// The streams HTTP/2 lets one connection open at once: every bound above, so that it is the
 /// server's refusals that bound a client, not HTTP/2's queue.

@@ -38,6 +38,26 @@ pub struct Socket {
     listener: UnixListener,
     path: PathBuf,
     client_uid: u32,
+    /// The file it was bound as (device, inode), to remove that file only.
+    file: (u64, u64),
+}
+
+/// A socket's file, removed when its server ends if it is still that socket's.
+#[derive(Debug)]
+pub(super) struct Bound {
+    path: PathBuf,
+    file: (u64, u64),
+}
+
+impl Bound {
+    /// Removes the socket's file, unless another one took its place.
+    pub(super) fn remove(&self) {
+        let same =
+            std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.file);
+        if same && let Err(e) = std::fs::remove_file(&self.path) {
+            tracing::warn!(error = %e, socket = %self.path.display(), "seam socket: not removed");
+        }
+    }
 }
 
 fn refused(msg: String) -> std::io::Error {
@@ -112,12 +132,14 @@ impl Socket {
             })
             .and_then(|()| listener.set_nonblocking(true))
             .and_then(|()| UnixListener::from_std(listener))
-            .and_then(|l| std::fs::rename(&tmp, &path).map(|()| l));
+            .and_then(|l| std::fs::rename(&tmp, &path).map(|()| l))
+            .and_then(|l| std::fs::symlink_metadata(&path).map(|m| (l, (m.dev(), m.ino()))));
         match made {
-            Ok(listener) => Ok(Self {
+            Ok((listener, file)) => Ok(Self {
                 listener,
                 path,
                 client_uid,
+                file,
             }),
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
@@ -129,6 +151,14 @@ impl Socket {
     /// The socket's path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Its file, to remove when its server ends.
+    pub(super) fn bound(&self) -> Bound {
+        Bound {
+            path: self.path.clone(),
+            file: self.file,
+        }
     }
 
     /// The connections of the client user, at most [`CONNECTIONS`] at once, each with its state;

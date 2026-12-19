@@ -1219,12 +1219,19 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   going down, in the log's numbering), so that the scheduler can know its view caught up
   (Q403 a). The server also marks each write of a connection on that connection's watches, and
   the client returns a write only once its watches have its mark: a write's own change is in
-  each of its client's watches when it returns, as in one process. A lost connection ends a
-  watch with `WatchLagged` (list again); without a connection the client's view knows no
-  leader. Bounds per caller (`torngat_seam::bounds`; S2-7 sets the values from load runs): 2
-  connections, 1,024 calls in flight and 16 watches and 2 views per connection, 4 full readings
-  per socket; one over is refused at once (`RESOURCE_EXHAUSTED`), and the client waits on its
-  side. When the server stops it lets calls end for 30 s, then cuts the connections. Its scheduler needs two calls of the store beyond reads, watches and conditional
+  each of its client's watches when it returns, as in one process. A watch's server takes a
+  group from the store's watch only once its client's queue has room, so a slow reader lags
+  where a watch in one process lags. A lost connection, or a server that stops, ends a watch
+  with `WatchLagged` (list again); without a connection the client's view knows no leader, and
+  HTTP/2's keepalive (a ping every second, three to answer) notices a server that hangs. Bounds
+  per caller (`torngat_seam::bounds`; S2-7 sets the values from load runs): 2 connections, 1,024
+  calls in flight and 16 watches and 2 views per connection, 4 full readings per socket, 64
+  progress requests waiting per watch; one over is refused at once (`RESOURCE_EXHAUSTED`), and
+  the client waits on its side. A call holds its place until its answer is sent, not only until
+  it is made; the client's write holds its own until the write ends, also when its caller goes
+  away, so that a client of this version is never refused. The server's HTTP/2 limits are the
+  peer listener's (`torngat_proto::http2`). When the server stops it lets calls end for 30 s,
+  then cuts the connections and removes its socket's file. Its scheduler needs two calls of the store beyond reads, watches and conditional
   writes (#157 PR B1): a barrier (`Store::barrier`) and a write pinned to the lead it confirmed
   (`Store::lead_token`, `Store::transact_in`); the seam carries both from S2-5d, under a later
   protocol number, each with a fence (the scheduling program's run id and the number of the view

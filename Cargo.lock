@@ -3648,6 +3648,7 @@ dependencies = [
 name = "torngat-seam"
 version = "2026.1.0"
 dependencies = [
+ "http-body",
  "hyper-util",
  "openraft",
  "prost",

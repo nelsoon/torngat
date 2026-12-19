@@ -14,8 +14,12 @@
 //!   watch this client had open when it sent the write received that revision's mark, or ended.
 //!   So a write's own change is in each such watch's queue when the write returns, as in one
 //!   process.
+//! - **A write holds its place until it ends**, in a task of its own, also when its caller goes
+//!   away: the client never has more calls in flight than the server's bound, so the server never
+//!   refuses it.
 //! - **Without a connection** the view fails closed: no leader known, not the leader, not a
 //!   voter. The connection is made again when a call needs it; the view's stream with a back-off.
+//!   A server that hangs is noticed by HTTP/2's keepalive ([`crate::bounds::KEEPALIVE`]).
 //! - **Another protocol number** is a fault the program ends on ([`Fault::Version`],
 //!   [`Client::fault`]), to be started again from the file on disk (spec E19).
 
@@ -26,6 +30,7 @@ mod tests;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -46,7 +51,7 @@ use torngat_store::{
 
 pub use watch::ClientWatch;
 
-use crate::bounds::{CALL_WITHIN, CALLS_IN_FLIGHT, FULL_READINGS, WATCHES};
+use crate::bounds::{CALL_WITHIN, CALLS_IN_FLIGHT, FULL_READINGS, KEEPALIVE, WATCHES};
 use crate::wire::Wire;
 
 /// The least and the most time between two attempts at the view's stream.
@@ -164,6 +169,8 @@ struct Inner {
     rpc: Rpc,
     described: Described,
     view: tokio::sync::watch::Receiver<Option<Seen>>,
+    /// Whether a view said Raft stopped: it does not start again.
+    stopped: Arc<AtomicBool>,
     fault: Arc<tokio::sync::watch::Sender<Option<Fault>>>,
     /// The watches open, for a write to wait for their marks.
     open: Mutex<Vec<Weak<watch::Marks>>>,
@@ -272,6 +279,9 @@ impl Client {
         // The URI is not used: the connector dials the socket.
         let channel = Endpoint::from_static("http://seam.invalid")
             .timeout(CALL_WITHIN + Duration::from_secs(5))
+            .http2_keep_alive_interval(KEEPALIVE.0)
+            .keep_alive_timeout(KEEPALIVE.1)
+            .keep_alive_while_idle(true)
             .connect_with_connector_lazy(connector);
         let mut rpc = v1::store_client::StoreClient::with_interceptor(channel, Version)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
@@ -292,7 +302,14 @@ impl Client {
             ConnectError::Unavailable("a description this version cannot read".into())
         })?;
         let (seen, view) = tokio::sync::watch::channel(None);
-        let view_task = tokio::spawn(follow_view(rpc.clone(), seen, fault.clone())).abort_handle();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let view_task = tokio::spawn(follow_view(
+            rpc.clone(),
+            seen,
+            stopped.clone(),
+            fault.clone(),
+        ))
+        .abort_handle();
         let mut first = view.clone();
         let viewed = tokio::time::timeout(CALL_WITHIN, async {
             first.wait_for(Option::is_some).await.is_ok()
@@ -309,6 +326,7 @@ impl Client {
             rpc,
             described,
             view,
+            stopped,
             fault,
             open: Mutex::default(),
             calls: Arc::new(Semaphore::new(CALLS_IN_FLIGHT)),
@@ -334,6 +352,18 @@ impl Client {
     /// A place among the calls in flight, waited for.
     async fn call_place(&self) -> Result<OwnedSemaphorePermit, StoreError> {
         place(&self.0.calls).await
+    }
+
+    /// The free places among its calls in flight (tests).
+    #[cfg(test)]
+    pub(crate) fn free_calls(&self) -> usize {
+        self.0.calls.available_permits()
+    }
+
+    /// Whether it has a view now, that is a connection (tests).
+    #[cfg(test)]
+    pub(crate) fn viewing(&self) -> bool {
+        self.0.view.borrow().is_some()
     }
 
     /// The cluster's store uid.
@@ -375,9 +405,9 @@ impl Client {
         self.seen(|s| s.progress, (0, 0, 0))
     }
 
-    /// Whether the server said Raft stopped.
+    /// Whether the server said Raft stopped; once it did, also without a connection.
     pub fn stopped(&self) -> bool {
-        self.seen(|s| s.stopped, false)
+        self.0.stopped.load(Ordering::Acquire)
     }
 
     /// The node and peer address of member `id` as the view names them: the known leader only;
@@ -542,21 +572,32 @@ impl Client {
     }
 
     /// Sends a write and waits for its answer, then for the mark of its revision on every watch
-    /// that was open when it was sent (or for its end). A watch whose mark does not come within
-    /// [`CALL_WITHIN`] is ended (its reader lists again).
+    /// that was open when it was sent (or for its end). The write runs in a task of its own that
+    /// holds its place until the answer came, also if this caller goes away. A watch whose mark
+    /// has not come [`CALL_WITHIN`] after the answer, all watches together, is ended (its reader
+    /// lists again).
     async fn write<F>(&self, send: F) -> Result<u64, StoreError>
     where
-        F: Future<Output = Result<Response<v1::WriteAnswer>, Status>>,
+        F: Future<Output = Result<Response<v1::WriteAnswer>, Status>> + Send + 'static,
     {
+        let place = self.call_place().await?;
         let open = self.open_watches();
-        let revision = match send.await {
+        let sent = tokio::spawn(async move {
+            let answer = send.await;
+            drop(place);
+            answer
+        })
+        .await
+        .map_err(|_| StoreError::Unavailable)?;
+        let revision = match sent {
             Ok(answer) => write_answer(answer.into_inner())?,
             Err(s) => return Err(self.lost(&s)),
         };
+        let deadline = tokio::time::Instant::now() + CALL_WITHIN;
         for marks in open {
             let mut state = marks.state.subscribe();
             let marked = state.wait_for(|&(at, ended)| ended || at >= revision);
-            if tokio::time::timeout(CALL_WITHIN, marked).await.is_err() {
+            if tokio::time::timeout_at(deadline, marked).await.is_err() {
                 marks.end();
             }
         }
@@ -615,6 +656,7 @@ impl Client {
 async fn follow_view(
     mut rpc: Rpc,
     seen: tokio::sync::watch::Sender<Option<Seen>>,
+    stopped: Arc<AtomicBool>,
     fault: Arc<tokio::sync::watch::Sender<Option<Fault>>>,
 ) {
     let mut backoff = BACKOFF.0;
@@ -625,6 +667,9 @@ async fn follow_view(
                 while let Ok(Some(state)) = states.message().await {
                     backoff = BACKOFF.0;
                     let state = Seen::from_wire(state);
+                    if state.as_ref().is_some_and(|s| s.stopped) {
+                        stopped.store(true, Ordering::Release);
+                    }
                     let unreadable = state.is_none();
                     seen.send_replace(state);
                     if unreadable {
@@ -728,19 +773,17 @@ impl Kv for Client {
         if over_bound(&request) {
             return Err(StoreError::ValueTooLarge);
         }
-        let _place = self.call_place().await?;
         let mut rpc = self.rpc();
-        self.write(rpc.put(request)).await
+        self.write(async move { rpc.put(request).await }).await
     }
 
     async fn delete(&self, key: Key, precondition: Precondition) -> Result<u64, StoreError> {
-        let _place = self.call_place().await?;
-        let mut rpc = self.rpc();
-        self.write(rpc.delete(v1::DeleteRequest {
+        let request = v1::DeleteRequest {
             key: key.to_wire(),
             precondition: Some(precondition.to_wire()),
-        }))
-        .await
+        };
+        let mut rpc = self.rpc();
+        self.write(async move { rpc.delete(request).await }).await
     }
 
     async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
@@ -751,9 +794,8 @@ impl Kv for Client {
         if over_bound(&request) {
             return Err(StoreError::TransactionTooLarge);
         }
-        let _place = self.call_place().await?;
         let mut rpc = self.rpc();
-        self.write(rpc.transact(request)).await
+        self.write(async move { rpc.transact(request).await }).await
     }
 
     async fn confirm_leader(&self) -> Result<(), StoreError> {

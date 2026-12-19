@@ -6,9 +6,9 @@
 //! (`the_server_holds_no_list_and_no_rule`). What it adds is the socket's: the caller made at the
 //! edge (the socket, the kernel's credentials: [`Socket`]); the protocol number and the calls the
 //! caller may make, both checked before a body is decoded ([`Gate`]); the bounds per caller
-//! ([`crate::bounds`]); the watch's ordering ([`watch`]); and the rule for a call whose caller
-//! went away (owner's decision Q413 a): a write runs to its end and holds its place until then; a
-//! read stops.
+//! ([`crate::bounds`]), each call's place held until its answer is sent ([`Place`]); the watch's
+//! ordering ([`watch`]); and the rule for a call whose caller went away (owner's decision Q413 a):
+//! a write runs to its end and holds its place until then; a read stops.
 //!
 //! The `Operations` service is S2-5c's; the scheduling caller, its calls and its socket S2-5d's.
 
@@ -26,9 +26,13 @@ use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::codegen::Bytes;
 use tonic::codegen::http;
 use tonic::{Request, Response, Status, Streaming};
 use torngat_members::leader::{ReadIndexed, Records};
+use torngat_proto::http2::{
+    MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS, MAX_PENDING_ACCEPT_RESETS,
+};
 use torngat_proto::seam::{MAX_MESSAGE_BYTES, SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, v1};
 use torngat_store::{ClusterUid, Key, Prefix, StoreError, Unconfirmed};
 
@@ -103,7 +107,8 @@ pub(crate) struct Conn {
     calls: Arc<Semaphore>,
     watches: Arc<Semaphore>,
     views: Arc<Semaphore>,
-    written: tokio::sync::watch::Sender<u64>,
+    /// The revision of its last write answered; a write's task holds it alone, not the connection.
+    written: Arc<tokio::sync::watch::Sender<u64>>,
     /// A second handle on its socket, to cut it.
     socket: std::os::unix::net::UnixStream,
 }
@@ -114,7 +119,7 @@ impl Conn {
             calls: Arc::new(Semaphore::new(CALLS_IN_FLIGHT)),
             watches: Arc::new(Semaphore::new(WATCHES)),
             views: Arc::new(Semaphore::new(VIEWS)),
-            written: tokio::sync::watch::Sender::new(0),
+            written: Arc::new(tokio::sync::watch::Sender::new(0)),
             socket,
         }
     }
@@ -146,6 +151,50 @@ fn place(places: &Arc<Semaphore>, what: &str) -> Result<OwnedSemaphorePermit, St
         .clone()
         .try_acquire_owned()
         .map_err(|_| Status::resource_exhausted(format!("too many {what} at once")))
+}
+
+/// A call's place, held until its answer is sent: a handler puts it in its response's extensions
+/// ([`holding`]) and [`Gated`] moves it into the answer's body ([`Held`]), which drops it when the
+/// body ends or is dropped. So an answer the client does not read keeps its place, and no more
+/// answers than the bounds wait to be sent.
+#[derive(Debug, Clone)]
+struct Place {
+    _held: Arc<OwnedSemaphorePermit>,
+}
+
+/// `message`, its answer holding `place` until it is sent.
+fn holding<T>(message: T, place: OwnedSemaphorePermit) -> Response<T> {
+    let mut response = Response::new(message);
+    response.extensions_mut().insert(Place {
+        _held: Arc::new(place),
+    });
+    response
+}
+
+/// An answer's body and the place it holds.
+struct Held {
+    body: tonic::body::Body,
+    _place: Place,
+}
+
+impl http_body::Body for Held {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Status>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
 }
 
 /// The connection a call came on.
@@ -183,6 +232,11 @@ pub struct Server {
     readings: Arc<Semaphore>,
     stopping: tokio::sync::watch::Sender<bool>,
     conns: Conns,
+    /// How long calls in flight have to end once the server stops: [`CALL_WITHIN`].
+    grace: Duration,
+    /// Tests: each watch waits here just before its store's watch is made.
+    #[cfg(test)]
+    pause_watch: Option<Arc<tests::Pause>>,
 }
 
 impl std::fmt::Debug for Server {
@@ -214,6 +268,9 @@ impl Server {
             readings: Arc::new(Semaphore::new(FULL_READINGS)),
             stopping: tokio::sync::watch::Sender::new(false),
             conns: Conns::default(),
+            grace: CALL_WITHIN,
+            #[cfg(test)]
+            pause_watch: None,
         }
     }
 
@@ -223,6 +280,20 @@ impl Server {
         self.conns.clone()
     }
 
+    /// The same, with `grace` in place of [`CALL_WITHIN`] once it stops (tests).
+    #[cfg(test)]
+    fn with_grace(mut self, grace: Duration) -> Self {
+        self.grace = grace;
+        self
+    }
+
+    /// The same, each watch waiting at `pause` before its store's watch is made (tests).
+    #[cfg(test)]
+    fn with_pause_watch(mut self, pause: Arc<tests::Pause>) -> Self {
+        self.pause_watch = Some(pause);
+        self
+    }
+
     /// The same, serving only `calls` (tests: a socket of the other caller).
     #[cfg(test)]
     fn with_calls(mut self, calls: &'static [&'static [&'static str]]) -> Self {
@@ -230,9 +301,10 @@ impl Server {
         self
     }
 
-    /// Serves `socket` until `stop` completes; then it takes no more calls, ends its watches and
-    /// views, lets the calls in flight end, at most [`CALL_WITHIN`], cuts every connection still
-    /// open, and returns. A write cut then is an unknown outcome to its client.
+    /// Serves `socket` until `stop` completes; then it takes no more calls, ends its watches
+    /// (`watch_lagged`: list again) and views, lets the calls in flight end, at most
+    /// [`CALL_WITHIN`], cuts every connection still open, removes its socket's file (if it is
+    /// still this server's), and returns. A write cut then is an unknown outcome to its client.
     pub async fn serve(
         self,
         socket: Socket,
@@ -240,6 +312,8 @@ impl Server {
     ) -> Result<(), tonic::transport::Error> {
         let mut stopped = self.stopping.subscribe();
         let gate = Gate { calls: self.calls };
+        let grace = self.grace;
+        let bound = socket.bound();
         let shared = Arc::new(self);
         let stopping = shared.clone();
         let conns = shared.conns.clone();
@@ -248,6 +322,9 @@ impl Server {
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
         let incoming = ReceiverStream::new(socket.incoming(conns.clone()));
         let serve = tonic::transport::Server::builder()
+            .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
+            .http2_max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESETS))
+            .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESETS))
             .timeout(CALL_WITHIN)
             .max_concurrent_streams(STREAMS)
             .layer(tower::layer::layer_fn(move |inner| Gated { inner, gate }))
@@ -261,10 +338,11 @@ impl Server {
             r = &mut serve => r,
             () = async {
                 let _ = stopped.wait_for(|s| *s).await;
-                tokio::time::sleep(CALL_WITHIN).await;
+                tokio::time::sleep(grace).await;
             } => Ok(()),
         };
         cut_all(&conns);
+        bound.remove();
         served
     }
 }
@@ -332,7 +410,18 @@ where
         // The service that was made ready, leaving a fresh clone in its place.
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
-        Box::pin(inner.call(request))
+        let answer = inner.call(request);
+        Box::pin(async move {
+            let (mut head, body) = answer.await?.into_parts();
+            let body = match head.extensions.remove::<Place>() {
+                Some(place) => tonic::body::Body::new(Held {
+                    body,
+                    _place: place,
+                }),
+                None => body,
+            };
+            Ok(http::Response::from_parts(head, body))
+        })
     }
 }
 
@@ -341,47 +430,58 @@ struct Handler(Arc<Server>);
 
 type Pages = tokio_stream::Iter<std::vec::IntoIter<Result<v1::RowsPage, Status>>>;
 
-fn stream(pages: Vec<v1::RowsPage>) -> Response<Pages> {
-    Response::new(tokio_stream::iter(
-        pages.into_iter().map(Ok).collect::<Vec<_>>(),
-    ))
+/// `pages`, their answer holding `place` until it is sent.
+fn stream(pages: Vec<v1::RowsPage>, place: OwnedSemaphorePermit) -> Response<Pages> {
+    holding(
+        tokio_stream::iter(pages.into_iter().map(Ok).collect::<Vec<_>>()),
+        place,
+    )
 }
 
 impl Handler {
     /// Runs `write` to its end in a task of its own, its place held until then, also after its
-    /// caller went away (Q413 a); a revision it answers is marked on the connection's watches.
-    async fn write<F>(
-        &self,
-        conn: &Arc<Conn>,
-        write: F,
-    ) -> Result<Response<v1::WriteAnswer>, Status>
+    /// caller went away (Q413 a), and then until its answer is sent; a revision it answers is
+    /// marked on the connection's watches.
+    async fn write<F>(&self, conn: &Conn, write: F) -> Result<Response<v1::WriteAnswer>, Status>
     where
         F: Future<Output = Result<u64, StoreError>> + Send + 'static,
     {
         let place = place(&conn.calls, "calls")?;
-        let marks = conn.clone();
-        let done = tokio::spawn(async move {
+        let written = conn.written.clone();
+        let (done, place) = tokio::spawn(async move {
             let done = write.await;
             if let Ok(revision) = done {
-                marks.written.send_modify(|w| *w = (*w).max(revision));
+                written.send_modify(|w| *w = (*w).max(revision));
             }
-            drop(place);
-            done
+            (done, place)
         })
         .await
         .map_err(|_| Status::internal("a write's task failed"))?;
         use v1::write_answer::Answer;
-        Ok(Response::new(v1::WriteAnswer {
+        let answer = v1::WriteAnswer {
             answer: Some(match done {
                 Ok(revision) => Answer::Revision(revision),
                 Err(e) => Answer::Failed(e.to_wire()),
             }),
-        }))
+        };
+        Ok(holding(answer, place))
     }
 
     fn view(&self) -> View {
         self.0.seam.view()
     }
+}
+
+/// The store's watch of `prefixes` through the handle (tests: once the pause, if any, lets it).
+async fn store_watch(
+    server: &Server,
+    prefixes: Vec<Prefix>,
+) -> Result<torngat_store::Watch, StoreError> {
+    #[cfg(test)]
+    if let Some(p) = &server.pause_watch {
+        p.wait().await;
+    }
+    server.seam.watch_any(prefixes)
 }
 
 /// This replica's view now.
@@ -432,22 +532,26 @@ impl v1::store_server::Store for Handler {
     }
 
     async fn get(&self, r: Request<v1::KeyRequest>) -> Result<Response<v1::GetAnswer>, Status> {
-        let _place = place(&conn(&r)?.calls, "calls")?;
+        let place = place(&conn(&r)?.calls, "calls")?;
         let key = Key::from_wire(r.into_inner().key).map_err(invalid)?;
         use v1::get_answer::Answer;
-        Ok(Response::new(v1::GetAnswer {
-            answer: Some(match self.0.seam.get(&key).await {
-                Ok(Some(v)) => Answer::Found(v.to_wire()),
-                Ok(None) => Answer::Absent(v1::Unit {}),
-                Err(e) => Answer::Failed(e.to_wire()),
-            }),
-        }))
+        let answer = match self.0.seam.get(&key).await {
+            Ok(Some(v)) => Answer::Found(v.to_wire()),
+            Ok(None) => Answer::Absent(v1::Unit {}),
+            Err(e) => Answer::Failed(e.to_wire()),
+        };
+        Ok(holding(
+            v1::GetAnswer {
+                answer: Some(answer),
+            },
+            place,
+        ))
     }
 
     type ListStream = Pages;
 
     async fn list(&self, r: Request<v1::ListRequest>) -> Result<Response<Pages>, Status> {
-        let _place = place(&conn(&r)?.calls, "calls")?;
+        let place = place(&conn(&r)?.calls, "calls")?;
         let m = r.into_inner();
         let prefix = Prefix::from_wire(m.prefix).map_err(invalid)?;
         let after = m
@@ -456,12 +560,11 @@ impl v1::store_server::Store for Handler {
             .transpose()
             .map_err(invalid)?;
         let limit = usize::try_from(m.limit).unwrap_or(usize::MAX);
-        Ok(stream(
-            match self.0.seam.list(&prefix, after.as_ref(), limit).await {
-                Ok(rows) => wire::pages(rows, None),
-                Err(e) => vec![wire::failed_page(e)],
-            },
-        ))
+        let pages = match self.0.seam.list(&prefix, after.as_ref(), limit).await {
+            Ok(rows) => wire::pages(rows, None),
+            Err(e) => vec![wire::failed_page(e)],
+        };
+        Ok(stream(pages, place))
     }
 
     type ReadPrefixesStream = Pages;
@@ -470,12 +573,13 @@ impl v1::store_server::Store for Handler {
         &self,
         r: Request<v1::PrefixesRequest>,
     ) -> Result<Response<Pages>, Status> {
-        let _place = place(&self.0.readings, "full readings")?;
+        let place = place(&self.0.readings, "full readings")?;
         let prefixes = wire::prefixes(r.into_inner().prefixes).map_err(invalid)?;
-        Ok(stream(match self.0.seam.read_prefixes(&prefixes).await {
+        let pages = match self.0.seam.read_prefixes(&prefixes).await {
             Ok((rows, index)) => wire::pages(rows, index),
             Err(e) => vec![wire::failed_page(e)],
-        }))
+        };
+        Ok(stream(pages, place))
     }
 
     async fn put(&self, r: Request<v1::PutRequest>) -> Result<Response<v1::WriteAnswer>, Status> {
@@ -515,7 +619,7 @@ impl v1::store_server::Store for Handler {
         &self,
         r: Request<v1::ConfirmRequest>,
     ) -> Result<Response<v1::ConfirmAnswer>, Status> {
-        let _place = place(&conn(&r)?.calls, "calls")?;
+        let place = place(&conn(&r)?.calls, "calls")?;
         use v1::confirm_answer::Answer;
         let answer = match r.into_inner().within {
             None => match self.0.seam.confirm_leader_index().await {
@@ -534,21 +638,23 @@ impl v1::store_server::Store for Handler {
                 }
             }
         };
-        Ok(Response::new(v1::ConfirmAnswer {
-            answer: Some(answer),
-        }))
+        Ok(holding(
+            v1::ConfirmAnswer {
+                answer: Some(answer),
+            },
+            place,
+        ))
     }
 
     async fn wait_applied(
         &self,
         r: Request<v1::WaitAppliedRequest>,
     ) -> Result<Response<v1::WaitAppliedAnswer>, Status> {
-        let _place = place(&conn(&r)?.calls, "calls")?;
+        let place = place(&conn(&r)?.calls, "calls")?;
         let m = r.into_inner();
         let deadline = tokio::time::Instant::now() + within(m.within_ms);
-        Ok(Response::new(v1::WaitAppliedAnswer {
-            applied: self.view().applied_up_to(m.index, deadline).await,
-        }))
+        let applied = self.view().applied_up_to(m.index, deadline).await;
+        Ok(holding(v1::WaitAppliedAnswer { applied }, place))
     }
 
     type WatchStream = ReceiverStream<Result<v1::WatchMessage, Status>>;
@@ -578,7 +684,7 @@ impl v1::store_server::Store for Handler {
                 message: Some(message),
             })
         };
-        match self.0.seam.watch_any(prefixes) {
+        match store_watch(&self.0, prefixes).await {
             Err(e) => {
                 let _ = tx.try_send(first(Message::Ended(e.to_wire())));
             }
@@ -644,7 +750,7 @@ impl v1::store_server::Store for Handler {
         &self,
         r: Request<v1::KeyRequest>,
     ) -> Result<Response<v1::LocalGetAnswer>, Status> {
-        let _place = place(&conn(&r)?.calls, "calls")?;
+        let place = place(&conn(&r)?.calls, "calls")?;
         let key = Key::from_wire(r.into_inner().key).map_err(invalid)?;
         let seam = self.0.seam.clone();
         // A blocking point read of this replica's database.
@@ -652,33 +758,41 @@ impl v1::store_server::Store for Handler {
             .await
             .map_err(|_| Status::internal("a local read's task failed"))?;
         use v1::local_get_answer::Answer;
-        Ok(Response::new(v1::LocalGetAnswer {
-            answer: Some(match read {
-                Ok(read) => {
-                    let applied_index = read.applied_index();
-                    Answer::Read(v1::LocalRead {
-                        value: read.into_stale_value().map(Wire::to_wire),
-                        applied_index,
-                    })
-                }
-                Err(e) => Answer::Failed(e.to_wire()),
-            }),
-        }))
+        let answer = match read {
+            Ok(read) => {
+                let applied_index = read.applied_index();
+                Answer::Read(v1::LocalRead {
+                    value: read.into_stale_value().map(Wire::to_wire),
+                    applied_index,
+                })
+            }
+            Err(e) => Answer::Failed(e.to_wire()),
+        };
+        Ok(holding(
+            v1::LocalGetAnswer {
+                answer: Some(answer),
+            },
+            place,
+        ))
     }
 
     async fn apply_read_index(
         &self,
         r: Request<v1::ApplyReadIndexRequest>,
     ) -> Result<Response<v1::ApplyReadIndexAnswer>, Status> {
-        let _place = place(&conn(&r)?.calls, "calls")?;
+        let place = place(&conn(&r)?.calls, "calls")?;
         let deadline = tokio::time::Instant::now() + within(r.into_inner().within_ms);
         use v1::apply_read_index_answer::Answer;
-        Ok(Response::new(v1::ApplyReadIndexAnswer {
-            answer: Some(match self.0.source.apply_read_index(deadline).await {
-                Ok(index) => Answer::Index(index),
-                Err(e) => Answer::Failed(e.to_string()),
-            }),
-        }))
+        let answer = match self.0.source.apply_read_index(deadline).await {
+            Ok(index) => Answer::Index(index),
+            Err(e) => Answer::Failed(e.to_string()),
+        };
+        Ok(holding(
+            v1::ApplyReadIndexAnswer {
+                answer: Some(answer),
+            },
+            place,
+        ))
     }
 
     type ReadBehindLeaderStream = Pages;
@@ -687,7 +801,7 @@ impl v1::store_server::Store for Handler {
         &self,
         r: Request<v1::ReadBehindLeaderRequest>,
     ) -> Result<Response<Pages>, Status> {
-        let _place = place(&self.0.readings, "full readings")?;
+        let place = place(&self.0.readings, "full readings")?;
         let m = r.into_inner();
         let prefixes = wire::prefixes(m.prefixes).map_err(invalid)?;
         let deadline = tokio::time::Instant::now() + within(m.within_ms);
@@ -696,13 +810,14 @@ impl v1::store_server::Store for Handler {
             .seam
             .read_behind_leader(&*self.0.source, prefixes, deadline)
             .await;
-        Ok(stream(match read {
+        let pages = match read {
             Ok((rows, index)) => wire::pages(rows, index),
             // Why, for this log only (`seam.proto`).
             Err(e) => {
                 tracing::info!(error = %e, "a read behind the leader for the seam's client failed");
                 vec![wire::failed_page(StoreError::Unavailable)]
             }
-        }))
+        };
+        Ok(stream(pages, place))
     }
 }

@@ -248,14 +248,10 @@ pub const MAX_CONNECTIONS_PER_MEMBER: usize = 8;
 pub const MAX_CONNECTIONS: usize = 64;
 /// HTTP/2 streams at once on one connection to the peer listener (design §2.9).
 pub const MAX_STREAMS_PER_CONNECTION: u32 = 8;
-/// Most bytes of a request's headers (HTTP/2 `SETTINGS_MAX_HEADER_LIST_SIZE`): hyper's default,
-/// set here so that it stays. A gRPC call's headers are well under 1 KiB.
-pub const MAX_HEADER_LIST_BYTES: u32 = 16 << 10;
-/// Streams of a connection that the listener resets for the client's errors before it closes the
-/// connection (h2's default, which tonic would otherwise turn off: RUSTSEC-2024-0003).
-pub const MAX_LOCAL_ERROR_RESETS: usize = 1024;
-/// Streams a client resets before the listener takes them, kept at once (h2's default).
-pub const MAX_PENDING_ACCEPT_RESETS: usize = 20;
+/// HTTP/2's bounds on one connection, the same for the seam's server (`torngat_proto::http2`).
+pub use torngat_proto::http2::{
+    MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS, MAX_PENDING_ACCEPT_RESETS,
+};
 /// How long a leader that a round of `Cluster.Leader` agreed on stays introduced after that round
 /// ([`leader::Introductions`]): a later round that agrees on it again renews it. A member's
 /// sample without a working leader (`torngatd`'s `Watch`) takes at most about 31 s (a read behind

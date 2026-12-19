@@ -33,8 +33,9 @@ impl Marks {
 /// A watch of the store's changes under some prefixes, as the seam's server sends them: the
 /// methods of `torngat_store::Watch`, the same groups in the same order. A lost connection, a
 /// group this version cannot read, or a reader that lets [`CLIENT_WATCH_QUEUE`] groups wait ends
-/// it with [`StoreError::WatchLagged`] (list again), after the groups queued before; the
-/// server's own end comes as itself (`Closed` when it stops).
+/// it with [`StoreError::WatchLagged`] (list again), after the groups queued before, and so does
+/// a server that stops; another end the server sends comes as itself (`Closed` when the store
+/// itself shut down).
 pub struct ClientWatch {
     rx: mpsc::Receiver<Result<Vec<Event>, StoreError>>,
     pending: VecDeque<Event>,
