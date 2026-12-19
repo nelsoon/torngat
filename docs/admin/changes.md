@@ -26,18 +26,21 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
-## A setting for the node write budget
+## The node write budget is enforced, and has a setting
 
-- `torngat node-writes show` and `torngat node-writes set` read and change how many writes to the cluster's store
-  each node may cause: a burst, then a rate, and whether a node over it is only counted or refused (see [Node write
-  budget](cli.md#node-write-budget)). The API takes it at `/v1/platform/settings/nodewrites`.
+- Each node may cause 200 writes to the cluster's store at once, then 5 a second. A node past it now has its write
+  refused and is told when to come back; before, it was only counted. A well-behaved node stays far below it. See
+  [what a refused node shows](troubleshooting.md).
+- `torngat node-writes show` and `torngat node-writes set` read and change the budget: a burst, then a rate, and
+  whether a node over it is refused (`enforce`) or only counted (`count`) (see [Node write
+  budget](cli.md#node-write-budget)). The API takes it at `/v1/platform/settings/nodewrites`. The controllers follow a
+  change within a second or so, with no restart.
 - A cluster that never set it reads 200 writes at once, 5 a second, `enforce`. Only the values you set are stored;
   the others follow the release's defaults (`node-writes show` names them in `defaults`).
-- The controllers do not read it yet: each node is still counted against 200 writes at once and 5 a second, and
-  nothing is refused, whatever the setting says. A later release reads it and enforces the budget; to keep only
-  counting then, run `torngat node-writes set --mode count` beforehand. It stores the mode alone: the rate and the
-  burst stay the defaults, and follow a later release's.
-- Nothing to do on update. A controller of the previous release ignores the setting.
+- To keep only counting, run `torngat node-writes set --mode count` before you update the controllers. It stores the
+  mode alone: the rate and the burst stay the defaults, and follow a later release's.
+- Update the nodes' agents with the controllers: an agent of the previous release whose registration is refused ends
+  its session and connects again after a few seconds, where this release's waits for the time the controller gives.
 
 ## A join that finds no leader says what to do
 
