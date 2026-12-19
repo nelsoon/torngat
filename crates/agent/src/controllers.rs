@@ -205,6 +205,9 @@ pub struct Round {
     hints: usize,
     /// The hint followed last, and its retries while it is not ready yet.
     hinted: Option<Hinted>,
+    /// The candidates that answered in this round ([`Round::answered`]): no hint leads back to
+    /// one of them.
+    answered: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -251,18 +254,31 @@ impl Round {
             hints: queue.len(),
             queue,
             hinted: None,
+            answered: Vec::new(),
         }
     }
 
-    /// Dials `hint` next, at once, if the round may still follow a hint. Whether it will. The hint
-    /// held last, followed again, keeps its waits ([`Round::retry_hinted`]); another hint replaces
-    /// them, so A, then B, then A again starts A's over.
+    /// Notes that `addr` answered in this round (an answer of the controller, not a connection
+    /// that failed): a hint back to it is not followed. A call made once marks every answer it
+    /// moves on from, so a leader that answers `UNAVAILABLE` (its store does not answer, or it is
+    /// cut off from its quorum and still takes itself for the leader) is not dialed again on the
+    /// hint of each follower that names it (#250).
+    pub fn answered(&mut self, addr: &str) {
+        if !self.answered.iter().any(|a| a == addr) {
+            self.answered.push(addr.to_owned());
+        }
+    }
+
+    /// Dials `hint` next, at once, if the round may still follow a hint and `hint` did not answer
+    /// in it ([`Round::answered`]). Whether it will. The hint held last, followed again, keeps its
+    /// waits ([`Round::retry_hinted`]); another hint replaces them, so A, then B, then A again
+    /// starts A's over.
     pub fn follow(&mut self, hint: SocketAddr) -> bool {
-        if self.hints == 0 {
+        let addr = hint.to_string();
+        if self.hints == 0 || self.answered.contains(&addr) {
             return false;
         }
         self.hints -= 1;
-        let addr = hint.to_string();
         self.queue.push_front(addr.clone());
         if self.hinted.as_ref().is_none_or(|h| h.addr != addr) {
             self.hinted = Some(Hinted {

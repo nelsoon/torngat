@@ -104,7 +104,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   yet (a retry hint) is dialed again, after spread waits (0.5 s doubling, each drawn over the
   upper half of its step), within that hint and at most 10 s, before the round goes on. Calls
   made once (member certificates,
-  the host target) go through the same rounds (`to_leader`). The agent keeps a fence on disk (the
+  the host target) go through the same rounds (`to_leader`); they move on after any `UNAVAILABLE`, a leader's own
+  included, and follow no hint back to a controller that already answered in the round. The agent keeps a fence on disk (the
   store history and the highest revision it acted on) and refuses a comparison of that history
   below it. Only a whole round without a session waits. They connect again after a random
   wait under a cap that starts at 1 s and doubles to 20 s, reset only by a session whose stream reached

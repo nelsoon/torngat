@@ -1052,22 +1052,15 @@ async fn a_one_off_call_follows_the_hint_to_the_leader() {
     assert!(err.is_err());
 }
 
-/// A call that reaches the leader and is answered `UNAVAILABLE` by it (its store does not answer)
-/// is returned as it is: no other controller is tried, which would only send the call back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_leader_that_is_unavailable_is_not_left_for_the_others() {
+/// The list of node `name`'s round with `first` where its round starts ([`start_of`]), the
+/// others after it.
+///
+/// [`start_of`]: torngat_agent::controllers::start_of
+fn list_from(three: &Three, name: &str, first: NodeId) -> ControllerList {
     use torngat_api::node::{ListedController, ListedKind};
-    let three = Three::form().await;
-    let dir = TempDir::new().unwrap();
-    let leader = three.leader_id_but(&[]).await;
-    let cfg = three.node("n1", leader, dir.path()).await;
-    // The list, with the leader where the node's round starts.
-    let start = torngat_agent::controllers::start_of("n1", 3);
-    let mut ids: Vec<NodeId> = (1..=3).collect();
-    ids.rotate_left(1);
-    ids.retain(|id| *id != leader);
-    ids.insert((3 - start) % 3, leader);
-    let list = ControllerList {
+    let mut ids: Vec<NodeId> = (1..=3).filter(|id| *id != first).collect();
+    ids.insert(torngat_agent::controllers::start_of(name, 3), first);
+    ControllerList {
         version: ControllerList::VERSION,
         controllers: ids
             .iter()
@@ -1079,14 +1072,31 @@ async fn a_leader_that_is_unavailable_is_not_left_for_the_others() {
                 streams: false,
             })
             .collect(),
-    };
+    }
+}
+
+/// #250 item 3 (Q396 c, owner 2026-12-18): a call made once that the leader answers `UNAVAILABLE`
+/// (here the call itself, after the leader served it) moves on to the other controllers, as
+/// before; each of them names the leader, and that hint is not followed back to the controller
+/// that already answered in the round. Each controller is called once, the leader once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hint_back_to_a_controller_that_answered_is_not_followed() {
+    let three = Three::form().await;
+    let dir = TempDir::new().unwrap();
+    let leader = three.leader_id_but(&[]).await;
+    let cfg = three.node("n1", leader, dir.path()).await;
+    let list = list_from(&three, "n1", leader);
     torngat_agent::controllers::write_list(dir.path(), &serde_json::to_vec(&list).unwrap())
         .unwrap();
     let calls = std::sync::atomic::AtomicUsize::new(0);
+    let at_leader = std::sync::atomic::AtomicUsize::new(0);
     let answered = torngat_agent::to_leader(&cfg, |mut client| {
         calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let at_leader = &at_leader;
         async move {
+            // A follower refuses it with the leader's address; the leader serves it.
             torngat_agent::host::target(&mut client).await?;
+            at_leader.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err::<(), _>(torngat_agent::AgentError::Rpc(tonic::Status::unavailable(
                 "store unavailable, retry",
             )))
@@ -1096,8 +1106,66 @@ async fn a_leader_that_is_unavailable_is_not_left_for_the_others() {
     let Err(torngat_agent::AgentError::Rpc(s)) = answered else {
         panic!("{answered:?}");
     };
-    assert_eq!(s.message(), "store unavailable, retry");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(s.code(), tonic::Code::Unavailable, "{s:?}");
+    assert_eq!(
+        at_leader.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the leader is not called again on a follower's hint"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+/// #250 item 3 (Q396 c): a leader cut off from its quorum still takes itself for the leader
+/// (openraft does not step it down) and answers a call `UNAVAILABLE` without the mark of a
+/// controller that does not lead. A call made once that reaches it first moves on, and the other
+/// controllers' hint takes it to the new leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_made_once_leaves_a_cut_off_leader_for_the_new_one() {
+    let three = Three::form().await;
+    let dir = TempDir::new().unwrap();
+    let old = three.leader_id_but(&[]).await;
+    let cfg = three.node("n1", old, dir.path()).await;
+    let list = list_from(&three, "n1", old);
+    torngat_agent::controllers::write_list(dir.path(), &serde_json::to_vec(&list).unwrap())
+        .unwrap();
+    // Cut from the others only: the node still reaches it.
+    three.net.isolate(old);
+    let new = three.leader_id_but(&[old]).await;
+    assert_ne!(new, old);
+    // Once its last confirmation has run out, the old leader answers unmarked `UNAVAILABLE`,
+    // while it still takes itself for the leader.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let mut c = torngat_agent::connect(&cfg).await.unwrap();
+        match torngat_agent::host::target(&mut c).await {
+            Err(torngat_agent::AgentError::Rpc(s))
+                if s.code() == tonic::Code::Unavailable
+                    && s.metadata().get(NOT_LEADER).is_none() =>
+            {
+                break;
+            }
+            other => assert!(Instant::now() < deadline, "{other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        three.member(old).store.believes_leader(),
+        "not stepped down"
+    );
+    let before = three.member(new).gate.accepted();
+    let target = torngat_agent::to_leader(&cfg, |mut client| async move {
+        torngat_agent::host::target(&mut client).await
+    })
+    .await;
+    assert!(target.is_ok(), "{target:?}");
+    assert!(
+        three.member(new).gate.accepted() > before,
+        "the new leader was called"
+    );
+    assert!(
+        three.member(old).store.believes_leader(),
+        "still, meanwhile"
+    );
 }
 
 /// Case 3: the leader stops (its endpoint gone, cut from the others): the node is served by the

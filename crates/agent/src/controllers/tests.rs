@@ -948,6 +948,36 @@ fn a_hinted_leader_not_ready_yet_is_dialed_again_within_its_retry_hint() {
     }
 }
 
+/// #250 item 3 (Q396 c, owner 2026-12-18): a hint back to a candidate that answered in the round
+/// is not followed (no hint is spent on it); a hint to another controller still is, within the
+/// round's budget.
+#[test]
+fn a_hint_back_to_a_controller_that_answered_is_not_followed() {
+    let list = [
+        a("192.0.2.1:7443"),
+        a("192.0.2.2:7443"),
+        a("192.0.2.3:7443"),
+    ];
+    let mut round = Round::new("n1", None, None, &list, None);
+    let first = round.next().unwrap();
+    round.answered(&first);
+    let back: SocketAddr = first.parse().unwrap();
+    assert!(!round.follow(back), "the controller that answered");
+    let second = round.next().unwrap();
+    assert_ne!(second, first);
+    assert!(!round.follow(back), "again, from the next one");
+    // Another hint is followed, and the whole budget of hints is still there (three).
+    let other = a("198.51.100.9:7443");
+    assert!(round.follow(other));
+    assert_eq!(round.next(), Some(other.to_string()));
+    assert!(round.follow(other));
+    assert!(round.follow(other));
+    assert!(!round.follow(other), "the budget, as before");
+    // Each candidate of the list dialed once: nothing went back to the first.
+    let rest = all(round);
+    assert!(!rest.contains(&first), "{rest:?}");
+}
+
 /// S1 (pre-PR review): a hint named again right after keeps its wait. A hinted leader whose
 /// retries ran out, hinted again by another candidate in the same round, is dialed once more at
 /// once (a hint is followed as before) but not dialed again on its not-ready answer: its wait is
