@@ -2613,7 +2613,7 @@ async fn pasted_key_text_is_never_printed() {
     ];
     // Elsewhere: refused, whatever the message (`--label` may take a bare line: it goes in the
     // certificate, never printed).
-    let others: [&[&str]; 16] = [
+    let others: [&[&str]; 17] = [
         &["trust", "--ca-fingerprint=@"],
         &["admin-key", "add", "x", "@"],
         &["admin-key", "remove", "x", "--fingerprint=@"],
@@ -2631,6 +2631,7 @@ async fn pasted_key_text_is_never_printed() {
         &["trust", "--ca-fingerprint=sha256:@"],
         // The API's address and the project, as options and as their variables (#257).
         &["--api=@", "node", "list"],
+        &["--api=https://@:8443", "node", "list"],
         &["TORNGAT_API=@", "node", "list"],
         &["--project=@", "volume", "list"],
         &["TORNGAT_PROJECT=@", "volume", "list"],
