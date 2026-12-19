@@ -515,7 +515,7 @@ fn keys_in_place(data: &Path, ca: &Ca, platform_key: &PlatformKey) -> Res<()> {
         for f in [chain, key] {
             crate::remove_if_any(&pki.join(f))?;
         }
-        crate::certs::issue(&pki, ca, role)?;
+        crate::own_certs::issue(&pki, ca, role)?;
     }
     private_dir(&data.join("keys"))?;
     let path = platform_key_path(data);

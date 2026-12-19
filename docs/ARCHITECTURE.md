@@ -849,8 +849,9 @@ instance's link cleared (one transaction).
   (`Cluster.IssueApiCertificate`, `crates/peer/src/api_cert.rs`, the handler on the listener's
   `Answers`): a `learner` or `ready` record of either kind, enrolled, the caller's key the pin, the
   CSR's key neither the peer key nor the node key, once a minute per member, by the confirmed
-  leader (`member_certs::issue_api`); nothing is written to the store. A voter signs its own
-  `pki/api.*` and removes the leader-issued pair at each start (`promotion::remove_leader_issued`).
+  leader (`member_certs::issue_api`); nothing is written to the store. A voter has its own
+  `pki/api.*` signed by its own controller program (`Server.Certificate`, from a CSR of the key its
+  serving code keeps) and removes the leader-issued pair at each start (`promotion::remove_leader_issued`).
 - The cluster CA's key (`pki/ca.key`) and the platform key (`keys/platform.key`) are on the first controller, and
   on each controller member once it took them. The member asks the leader on its own peer connection
   (`Cluster.TakeControllerKeys`, `crates/peer/src/keys.rs`; the leader's checks in
@@ -873,7 +874,7 @@ instance's link cleared (one transaction).
   start reads its own record behind the leader's read index, and only definitive evidence that its membership
   is over stops the attempts; a controller already serving when it is removed serves until told to leave or
   restarted), reads its settings and the platform key's record behind
-  the leader's read index, signs its own certificates with the CA it holds (removing the controller certificate a leader issued it), and
+  the leader's read index, has its own control and API certificates signed by its own controller program (`Server.Certificate`, from a CSR of keys its serving code keeps; it asks no leader) and signs its peer certificate with the CA it holds (removing the controller certificate a leader issued it), and
   reports `status.runs_controller`.
   The leader's reconciler (`membership::promotion`) then makes it a voter, one voter per change, once its node
   passes the add's checks and the level gate, reports that it runs the services, is caught up (it matched an
@@ -915,6 +916,18 @@ instance's link cleared (one transaction).
   which relays it from a fresh report only in `status.member_fault`; `Register` stamps `status.member_fault_since`
   when it changes, and the member role's health shows `error`, `cannot_catch_up` (#141 PR 2, Q261). The node's word:
   shown, acted on by nothing.
+- A joining member with no data (#404, Q381 a, Q389 b; `torngat_peer::leader::follow_named`, spawned by
+  `Standby::start`): it holds no record and knows no voter, so it cannot make a round, and its listener takes only
+  the leader its instruction named. If the lead has moved before its first data, it asks that leader alone
+  (`Cluster.Leader`, 10 s after its start and every 10 s, each within 8 s, over a new connection from its own peer
+  address) which leader it follows, while its store knows no voter, holds no `platform/raft` row and has not
+  applied its own addition. The leader it names (never the asker, never the named leader itself) is held in the
+  same slot as a round's introduction, on the same terms (an append or a snapshot under its id, its address taken
+  before TLS, 60 s from the last answer that names it); `LEADS` ends it, and so does the member's own addition
+  applied, where the named leader's rule ends. Once the member knows a voter, nothing more is taken by name and
+  nothing renewed: the one held runs on under #141's terms. A named leader that is down, removed or no longer votes
+  names no one; the member then logs at warn, once a minute after 60 s without data, and its listener logs the
+  connections it closes for their address at warn too (once a minute) while it joins.
 - Removal of a voter: one rule (`torngat_members::voter_removal`), checked by the API when the role is taken
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
   first controller included, but never the last voter, nor when the voters that would remain do not have a
@@ -952,7 +965,7 @@ instance's link cleared (one transaction).
   that does not vote on its peer connection to the leader (`Cluster.RenewPeer`).
   `node.json` holds a member section (version, Raft id, cluster uid, kind, a non-voting member's
   address and, until its store has applied its own addition to the membership, the leader named
-  in its instruction); `run` refuses a
+  in its instruction, which a member with no data also asks which leader it follows, #404); `run` refuses a
   store whose cluster uid is not the section's, and a non-voting member whose store knows no voter
   and whose section names no leader (it lost its store: it is renewed, `torngat member renew`, or made a member again through the role).
   A member whose store cannot start runs on as a plain node, still acting on what it is told, and
@@ -1142,7 +1155,7 @@ index and the leader's passes. Since S2-2 the serving code (the API, the control
 node index and its `Sync` streams, and since S2-3a-2 the join endpoint) reaches the store only
 through the serving program's handle, `torngat_seam::Seam` (`crates/seam`), which checks every
 call against the serving program's lists below, and does the three operations of S2-2, the two
-of S2-3a-1 and the join's five of S2-3a-2 through it; `Members.*`,
+of S2-3a-1, the join's five of S2-3a-2 and a voter's `Server.Certificate` (Q364 c) through it; `Members.*`,
 `AdminKeys.Replace` and `Level.Hold` still take the store, through the handle's one accessor for
 them (`Seam::unbuilt_operation`, each use listed with the pull request that builds its
 operation). The handle is called in process: no socket,
@@ -1239,6 +1252,27 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   TLS (Q290 a), so the tokens pass through it before the operation checks them; a taken-over
   serving program can use a token it sees for a key of its own, and the attempt limit and the
   endpoint's bounds are its own: the operations have none.
+- **The server certificates' operation** (Q364 c; built, in one process): `Server.Certificate`,
+  on the same trait and the same `Signing`, for a voter's own two server certificates
+  (`controller.torngat`, the control and join endpoints'; `api.torngat`, the API's listeners').
+  It takes a role (one of two, by type) and a CSR of the caller's key, and answers a chain and
+  its expiry: `torngat_controller::signing::server_certificate` signs with
+  `Ca::sign_server_csr`, from its own clock, the certificate the CA made from the key itself
+  before (same profile, held to the same bytes by a known answer). The serving half,
+  `crates/torngatd/src/certs.rs`, names no CA: it makes and keeps the keys, asks on the
+  controller's handle (`ctl.seam`) when a pair is missing at start or a certificate is due (two
+  thirds of its life, or expired; at start and hourly), checks the answer's leaf (the key asked
+  for, the cluster CA, exactly one subject-alternative-name entry that is a DNS name equal to the
+  role's, valid now), then writes and presents it as before. A controller that stood down
+  (`run_void`) has no store and so no handle: it calls the same function with the CA it loads.
+  What the controller program still signs outside the handle is in
+  `crates/torngatd/src/own_certs.rs`: `init`'s and a restore's first pair (the CA makes the key)
+  and its own node's certificate. No leader guard, by design: every voter serves both roles, a
+  controller promoted makes its first pair while still a learner, and a leader just deposed
+  must still renew. Limit (S2-N7): the operation checks the CSR and nothing else and has no
+  bound, so a taken-over serving program can have either name signed for a key of its own, as
+  often as it asks; it already holds both keys. The member's form (a member without the CA,
+  which asks the leader on its peer connection) is not an operation of the handle yet (S2-6).
 - **Liveness** lives in the scheduling program; the serving program streams which nodes it
   heard, every 500 ms, on a socket of its own (Q311 a).
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after

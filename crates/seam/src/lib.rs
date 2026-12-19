@@ -17,7 +17,8 @@
 //! ([`Operations`], [`Seam::with_operations`]), the two that sign, `Node.RenewCertificate` and
 //! `Member.FirstCertificates` (S2-3a-1, owner's decisions Q363 a, Q365 c, Q366 a), and the
 //! join's five, `Join.FileKey`, `Join.Begin`, `Join.Finish`, `Join.Resume` and
-//! `Join.RenewWithToken` (S2-3a-2, owner's decisions Q371 a, Q372 a). `Members.*`,
+//! `Join.RenewWithToken` (S2-3a-2, owner's decisions Q371 a, Q372 a), and `Server.Certificate`
+//! (Q364 c: a voter's own server certificates, from a CSR; no leadership asked). `Members.*`,
 //! `AdminKeys.Replace` and `Level.Hold` (S2-3c) still take the store itself, through
 //! [`Seam::unbuilt_operation`] alone; `Volume.Key` (S2-3b) takes no handle.
 //!
@@ -511,6 +512,17 @@ impl Seam {
     ) -> Result<Certificate, OpError> {
         self.signing(operations::NO_JOIN)?
             .join_renew_with_token(token, csr_der, peer)
+            .await
+    }
+
+    /// `Server.Certificate` ([`Operations::server_certificate`]).
+    pub async fn server_certificate(
+        &self,
+        role: torngat_pki::ServerRole,
+        csr_der: Vec<u8>,
+    ) -> Result<Certificate, OpError> {
+        self.signing(operations::NO_SERVER_CERTIFICATES)?
+            .server_certificate(role, csr_der)
             .await
     }
 }
