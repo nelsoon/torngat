@@ -2095,7 +2095,7 @@ fn node_writes_key() -> torngat_store::Key {
 
 /// #158 (`docs/SECURITY-NOTES.md`, **node write budget**): the setting is read and written by
 /// administrators only (no key, another key: `401`); no record reads 5 a second, a burst of 200,
-/// `count`; a `PUT` stores exactly the versioned record of the known answer
+/// `enforce` (the product's defaults, owner's decision of 2026-12-19); a `PUT` stores exactly the versioned record of the known answer
 /// (`the_node_writes_setting_on_the_wire`); with the etag a `GET` gave, the write is made only if
 /// the setting has not changed since (`409`); a stored value that does not decode is a `500`,
 /// never read as a value, and a `PUT` without an etag replaces it.
@@ -2118,7 +2118,7 @@ async fn only_a_platform_administrator_sets_the_node_writes_setting() {
     assert_eq!(
         streams_and_etag(v),
         (
-            json!({"writes_per_second": 5, "burst": 200, "mode": "count"}),
+            json!({"writes_per_second": 5, "burst": 200, "mode": "enforce"}),
             json!(none)
         )
     );
@@ -2183,8 +2183,8 @@ async fn only_a_platform_administrator_sets_the_node_writes_setting() {
 
 /// #158: a rate out of 1 to 50 a second, a burst out of 50 to 5,000, another mode, a field
 /// missing, an unknown field (the format version included: it is set by the server), a bare
-/// string or a body that is not JSON is refused (`400`), and the setting is as it was. Both ends of each
-/// bound are taken.
+/// string, an array of the values, a field given twice or a body that is not JSON is refused
+/// (`400`), and the setting is as it was. Both ends of each bound are taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_node_writes_setting_refuses_values_out_of_bounds() {
     let e = env().await;
@@ -2211,12 +2211,18 @@ async fn the_node_writes_setting_refuses_values_out_of_bounds() {
         json!({"writes_per_second": 5, "burst": 200, "mode": "count", "etag": "nope"}),
         json!({}),
         json!("count"),
+        json!([10, 400, "enforce"]),
     ] {
         let (s, v) = call(&e.app, "PUT", NODE_WRITES, Some(bad.clone()), true).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
     }
-    let (s, v) = call_raw(&e.app, "PUT", NODE_WRITES, b"{not json".to_vec(), true).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{v:?}");
+    for raw in [
+        &b"{not json"[..],
+        br#"{"writes_per_second":5,"burst":200,"mode":"count","mode":"enforce"}"#,
+    ] {
+        let (s, v) = call_raw(&e.app, "PUT", NODE_WRITES, raw.to_vec(), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v:?}");
+    }
     let after = e.store.get(&node_writes_key()).await.unwrap().unwrap();
     assert_eq!(
         (after.revision, after.value),

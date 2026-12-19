@@ -265,11 +265,13 @@ impl NodeWrites {
             burst: u32,
             mode: BudgetMode,
         }
-        // A JSON object only: serde would also read a struct from an array of its fields.
-        let read = |e: serde_json::Error| format!("{:?}", e.classify());
-        let object: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(value).map_err(read)?;
-        let s: Stored = serde_json::from_value(object.into()).map_err(read)?;
+        // A JSON object only: serde would also read a struct from an array of its fields. Read
+        // straight into `Stored`, whose derive refuses a field given twice (a map would keep the
+        // last).
+        if value.trim_ascii_start().first() != Some(&b'{') {
+            return Err("not a JSON object".into());
+        }
+        let s: Stored = serde_json::from_slice(value).map_err(|e| format!("{:?}", e.classify()))?;
         if s.version != Self::VERSION {
             return Err(format!("version {} is not {}", s.version, Self::VERSION));
         }
@@ -277,26 +279,27 @@ impl NodeWrites {
     }
 }
 
-/// No setting stored: 5 writes a second, a burst of 200, counted only. The numbers are those the
-/// budget has used since it was first built. The mode is `count` because that is what the
-/// controllers do today: refusing is turned on by the change that enforces the budget (#158),
-/// not by a missing record.
+/// No setting stored: 5 writes a second, a burst of 200, enforced (owner's decision of
+/// 2026-12-19 on #158); also what the controllers will use for a stored value that does not
+/// decode. The numbers are those the budget has used since it was first built. Product policy,
+/// not part of the stored format: until the controllers read the setting they only count,
+/// whatever it says.
 impl Default for NodeWrites {
     fn default() -> Self {
         Self {
             version: Self::VERSION,
             writes_per_second: 5,
             burst: 200,
-            mode: BudgetMode::Count,
+            mode: BudgetMode::Enforce,
         }
     }
 }
 
 /// Body of `GET` and `PUT /v1/platform/settings/nodewrites` (#158): the node write budget. What is
 /// stored is [`NodeWrites`]; its format version is not part of this body. Every field but `etag`
-/// is required.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// is required. Read from a JSON object only, each field once: an array of the values, or a field
+/// given twice, is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NodeWritesSettings {
     pub writes_per_second: u32,
     pub burst: u32,
@@ -305,6 +308,39 @@ pub struct NodeWritesSettings {
     /// the setting has not changed since (`409` otherwise); left out, it is made whatever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<crate::Etag>,
+}
+
+impl<'de> Deserialize<'de> for NodeWritesSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        /// The fields as sent; its derive refuses a field given twice or unknown.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            writes_per_second: u32,
+            burst: u32,
+            mode: BudgetMode,
+            #[serde(default)]
+            etag: Option<crate::Etag>,
+        }
+        /// Takes a map only: the derive alone would also read the fields from an array.
+        struct ObjectOnly;
+        impl<'de> serde::de::Visitor<'de> for ObjectOnly {
+            type Value = Wire;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Wire, A::Error> {
+                Wire::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        let w = d.deserialize_map(ObjectOnly)?;
+        Ok(Self {
+            writes_per_second: w.writes_per_second,
+            burst: w.burst,
+            mode: w.mode,
+            etag: w.etag,
+        })
+    }
 }
 
 /// The roles a new node receives at its join (#167, automatic setup), as stored at
@@ -562,19 +598,22 @@ mod tests {
         }
     }
 
-    /// #158: no setting stored reads 5 writes a second, a burst of 200, counted only; written, it
-    /// is the first known answer.
+    /// #158: no setting stored reads [`NodeWrites::default`]: 5 writes a second, a burst of 200,
+    /// enforced (owner's decision of 2026-12-19 on #158). The same value stands in for a stored
+    /// one that does not decode. These defaults are product policy, which a later release may
+    /// change; they are not the version-1 known-answer vectors of
+    /// `the_node_writes_setting_on_the_wire`, which pin the stored format only.
     #[test]
-    fn an_absent_node_writes_setting_counts_5_a_second_and_200_at_once() {
+    fn an_absent_node_writes_setting_reads_the_product_defaults() {
         let d = NodeWrites::default();
         assert_eq!(
             (d.writes_per_second(), d.burst(), d.mode()),
-            (5, 200, BudgetMode::Count)
+            (5, 200, BudgetMode::Enforce)
         );
-        assert_eq!(NodeWrites::new(5, 200, BudgetMode::Count), Ok(d));
+        assert_eq!(NodeWrites::new(5, 200, BudgetMode::Enforce), Ok(d));
         assert_eq!(
             serde_json::to_string(&d).ok().as_deref(),
-            Some(r#"{"version":1,"writes_per_second":5,"burst":200,"mode":"count"}"#)
+            Some(r#"{"version":1,"writes_per_second":5,"burst":200,"mode":"enforce"}"#)
         );
     }
 
@@ -598,6 +637,9 @@ mod tests {
             r#"{"version":1,"writes_per_second":5,"burst":4294967296,"mode":"count"}"#,
             r#"[1,5,200,"count"]"#,
             "",
+            r#"{"version":1,"writes_per_second":5,"burst":200,"mode":"count","mode":"enforce"}"#,
+            r#"{"version":1,"writes_per_second":50,"writes_per_second":5,"burst":200,"mode":"count"}"#,
+            r#" [1,5,200,"count"]"#,
         ] {
             assert!(NodeWrites::decode(bad.as_bytes()).is_err(), "{bad}");
         }
@@ -657,6 +699,9 @@ mod tests {
             r#"{"burst":200,"mode":"count"}"#,
             r#"{"writes_per_second":5,"burst":200,"mode":"off"}"#,
             r#"{}"#,
+            r#"[10,400,"enforce"]"#,
+            r#"[10,400,"enforce",null]"#,
+            r#"{"writes_per_second":10,"burst":400,"mode":"enforce","mode":"count"}"#,
         ] {
             assert!(
                 serde_json::from_str::<NodeWritesSettings>(bad).is_err(),

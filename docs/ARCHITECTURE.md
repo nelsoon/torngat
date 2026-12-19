@@ -143,9 +143,11 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   record and its volume's, each made once) are charged after the call, as many as `Volume.Key`
   says it proposed, and are never refused (#144 S2-3b, owner's decision Q367 a). The setting that
   will tune it (`platform/settings/nodewrites`, `torngat_api::settings::NodeWrites`, versioned,
-  strict reader: writes a second 1 to 50, burst 50 to 5,000, mode `count` or `enforce`; absent, 5,
-  200 and `count`; `GET`/`PUT /v1/platform/settings/nodewrites`, `torngat node-writes`) is read by
-  nothing but the API yet: the budget runs on its constants until the enforcing change of #158.
+  strict reader: writes a second 1 to 50, burst 50 to 5,000, mode `count` or `enforce`; absent or
+  undecodable, 5, 200 and `enforce`; `GET`/`PUT /v1/platform/settings/nodewrites`, `torngat
+  node-writes`) is read by nothing but the API yet: the budget runs on its constants, counting
+  only, until the enforcing change of #158 (`the_constants_are_the_settings_defaults` keeps the
+  numbers equal).
 - A node is its name and its unique id (#181): its join makes one id and writes it into the node's identity
   (`NodeIdentity.node_uid`) and its record (`metadata.uid`) in the same write; `torngatd init`, for the first node,
   writes one id into both in two writes (an offline command).

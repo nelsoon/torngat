@@ -31,8 +31,10 @@ node; without them no update can be made.
 - `torngat node-writes show` and `torngat node-writes set` read and change how many writes to the cluster's store
   each node may cause: a burst, then a rate, and whether a node over it is only counted or refused (see [Node write
   budget](cli.md#node-write-budget)). The API takes it at `/v1/platform/settings/nodewrites`.
+- A cluster that never set it reads 200 writes at once, 5 a second, `enforce`.
 - The controllers do not read it yet: each node is still counted against 200 writes at once and 5 a second, and
-  nothing is refused. A later release reads it.
+  nothing is refused, whatever the setting says. A later release reads it and enforces the budget; to keep only
+  counting then, set `--mode count` beforehand.
 - Nothing to do on update. A controller of the previous release ignores the setting.
 
 ## A join that finds no leader says what to do
