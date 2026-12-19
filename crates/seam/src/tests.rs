@@ -1015,6 +1015,28 @@ async fn a_handle_without_operations_refuses_the_join() {
     store.shutdown().await.unwrap();
 }
 
+/// #144 Q364 c: a handle given no operations (a controller without the cluster CA, a test's
+/// handle) refuses `Server.Certificate` for either role, with its own refusal, and reads
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handle_without_operations_refuses_the_server_certificate() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None);
+    for role in [
+        torngat_pki::ServerRole::Controller,
+        torngat_pki::ServerRole::Api,
+    ] {
+        match seam.server_certificate(role, b"csr".to_vec()).await {
+            Err(OpError::Unimplemented(m)) => {
+                assert_eq!(m, "this controller does not sign server certificates");
+            }
+            r => panic!("{role:?}: {r:?}"),
+        }
+    }
+    store.shutdown().await.unwrap();
+}
+
 /// #144 S2-3a-2: the join's arguments and its challenge hide their secrets. The `Debug` of a
 /// join token's secret, a renewal token's text and a TPM's activated secret shows none of their
 /// bytes, alone or in the request that carries them; nor does the challenge's credential (its
