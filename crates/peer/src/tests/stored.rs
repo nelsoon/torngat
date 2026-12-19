@@ -881,6 +881,97 @@ async fn named_leader_replica(
     (wired, Bootstrap { leader })
 }
 
+/// #404 (Q381 a, Q382 a, Q389 b). Member 2 joins as a learner, named to leader c1; the lead has
+/// moved to another controller voter, c3, which adds it and sends its first data. Before c1 names
+/// c3, c3 is refused before TLS (no member's address) and by the gate as no member (the replica's
+/// records are empty); given a record of c3 by another roster (the reading in the issue), as not
+/// allowed. While the replica knows no voter, once c1 has named c3 (its `FOLLOWS` taken), c3's
+/// address reaches the handshake and c3 may make an append or a snapshot under id 3; c1 is still
+/// taken, and c3's name with another key is refused as no member. Once the replica knows voters
+/// that do not include c3 (an earlier membership than the one c3 leads), c1's word takes nothing:
+/// c3 is refused as before, as no member, or with its record as not in the membership.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_replica_takes_only_the_leader_its_named_leader_names() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n2, c3) = (
+        Cred::new(&c.ca, "c1", now),
+        Cred::new(&c.ca, "n2", now),
+        Cred::new(&c.ca, "c3", now),
+    );
+    let other_key = Cred::new(&c.ca, "c3", now);
+    let new_leader = Member {
+        id: 3,
+        node: c3.node.clone(),
+        address: address(3),
+        spki_sha256: c3.spki(),
+        kind: Kind::Controller,
+        removed: false,
+        learns: false,
+        removing: false,
+    };
+    let named_c3 = crate::leader::Said::Follows(crate::leader::Named {
+        id: 3,
+        at: crate::recovered::Recorded {
+            node: c3.node.clone(),
+            address: address(3),
+            spki_sha256: c3.spki(),
+        },
+    });
+    for voters in [&[][..], &[1, 2][..]] {
+        let dir = TempDir::new().unwrap();
+        let (wired, b) = named_leader_replica(&c, &dir, &n2, &c1, voters, false).await;
+        let knows = !voters.is_empty();
+        assert_eq!(crate::knows_voters(&wired.store).await.unwrap(), knows);
+        let gate = wired.authority(Some(b.clone()));
+        assert!(gate.admits_source(ip(1)));
+        assert!(!gate.admits_source(ip(3)), "knows voters: {knows}");
+        let recorded = Authority::new(
+            wired.store.clone(),
+            c.uid,
+            StaticRoster::new(vec![new_leader.clone()]),
+        )
+        .with_bootstrap(b.clone());
+        let with_record = if knows {
+            Refusal::NotInMembership
+        } else {
+            Refusal::NotAllowed
+        };
+        // Before c1 names c3: as before.
+        for call in [Call::Append, Call::Snapshot] {
+            assert_eq!(gate.admit(Some(&certs(&c, &c1)), call).unwrap().id, 1);
+            assert_eq!(
+                gate.admit(Some(&certs(&c, &c3)), call),
+                Err(Refusal::NotMember),
+                "knows voters: {knows}, {call:?}"
+            );
+        }
+        // c1 names c3.
+        wired.take_named(&b.leader, named_c3.clone()).await;
+        assert_eq!(gate.admits_source(ip(3)), !knows, "knows voters: {knows}");
+        for call in [Call::Append, Call::Snapshot] {
+            assert_eq!(gate.admit(Some(&certs(&c, &c1)), call).unwrap().id, 1);
+            let got = gate.admit(Some(&certs(&c, &c3)), call);
+            if knows {
+                assert_eq!(got, Err(Refusal::NotMember), "{call:?}");
+            } else {
+                assert_eq!(got.map(|caller| caller.id), Ok(3), "{call:?}");
+            }
+            assert_eq!(
+                gate.admit(Some(&certs(&c, &other_key)), call),
+                Err(Refusal::NotMember),
+                "knows voters: {knows}, {call:?}"
+            );
+            assert_eq!(
+                recorded.admit(Some(&certs(&c, &c3)), call),
+                Err(with_record.clone()),
+                "knows voters: {knows}, {call:?}"
+            );
+        }
+        wired.store.shutdown().await.unwrap();
+    }
+}
+
 /// Q125 a. A replica that knows a voter but has not applied its own addition (its first data
 /// stopped before the leader's record: here a membership of two voters that it alone cannot
 /// commit) still takes the leader it was named, by its pinned key, for an append or a snapshot,

@@ -549,6 +549,8 @@ pub(crate) struct StandbyCtx {
     /// Its API ([`crate::standby_api`], #144 8c): the node's name and where it listens. `None`:
     /// it serves none (the agent's own tests of a member).
     pub api: Option<(Name, crate::standby_api::At)>,
+    /// When a member with no data asks the leader it was named which leader it follows (#404).
+    pub ask: torngat_peer::leader::AskTiming,
 }
 
 /// How often a member reads the cluster level from its own replica.
@@ -604,6 +606,8 @@ pub(crate) struct Standby {
     promotion: Option<tokio::task::JoinHandle<()>>,
     /// Its API ([`crate::standby_api`]).
     api: Option<crate::standby_api::StandbyApi>,
+    /// Its asks of the leader it was named, while it has no data (#404).
+    asks: Option<tokio::task::JoinHandle<()>>,
     /// Whether its listener takes the leader its section names (tests).
     #[cfg(test)]
     named: bool,
@@ -676,7 +680,9 @@ impl Standby {
             let added = knows && torngat_peer::applied_own_addition_at_open(&wired.store).await?;
             Ok::<_, torngat_store::StoreError>((knows, added))
         };
-        let bootstrap = match (loaded.await, &m.bootstrap) {
+        let loaded = loaded.await;
+        let knows = matches!(loaded, Ok((true, _)));
+        let bootstrap = match (loaded, &m.bootstrap) {
             (Ok((_, true)), Some(_)) => {
                 ctx.reports.voters_known(data, m.id);
                 None
@@ -720,6 +726,17 @@ impl Standby {
                 }
             });
         }
+        // A member with no data asks the leader it was named which leader it follows, and takes
+        // the one it names for its first data (#404): the lead may have moved since the
+        // instruction was made. Not on a start with data; it stops once a voter is known.
+        let asks = bootstrap.as_ref().filter(|_| !knows).map(|b| {
+            tokio::spawn(torngat_peer::leader::follow_named(
+                wired.clone(),
+                b.leader.clone(),
+                address.ip(),
+                ctx.ask,
+            ))
+        });
         tokio::spawn(renew(issuer, key, cert, until, Some(wired.clone())));
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let w = wired.clone();
@@ -771,6 +788,7 @@ impl Standby {
             level,
             promotion,
             api,
+            asks,
         })
     }
 
@@ -782,6 +800,10 @@ impl Standby {
         let _ = self.stop.send(true);
         self.level.abort();
         let _ = self.level.await;
+        if let Some(a) = self.asks {
+            a.abort();
+            let _ = a.await;
+        }
         if let Some(p) = self.promotion {
             p.abort();
             let _ = p.await;
@@ -1320,6 +1342,14 @@ pub(crate) mod tests {
         SocketAddr::from(([192, 0, 2, k], 7445))
     }
 
+    /// The asks of a member with no data, made soon (#404): the tests do not wait 10 s.
+    pub(crate) const ASK_SOON: torngat_peer::leader::AskTiming = torngat_peer::leader::AskTiming {
+        first: Duration::from_millis(200),
+        every: Duration::from_millis(200),
+        wait: Duration::from_secs(2),
+        quiet: Duration::from_secs(60),
+    };
+
     /// The peer protocol's active number follows the stored cluster level, through the one
     /// mapping: no level, or one that cannot be read, leaves it as it is.
     #[tokio::test]
@@ -1515,6 +1545,7 @@ pub(crate) mod tests {
                 reports: crate::program::Reports::default(),
                 failed_starts: Arc::default(),
                 api: None,
+                ask: ASK_SOON,
             }),
             replica,
         }
@@ -2277,6 +2308,97 @@ pub(crate) mod tests {
             standby.wired.bootstrap_ended(),
             "the watcher saw the addition applied and left the rule open"
         );
+        standby.stop().await.unwrap();
+    }
+
+    /// Member 2 of cluster 1 with no data, as [`member`] makes it, its peer address and its
+    /// named leader's (member 1) on loopback: `own` and `leader`.
+    fn member_on_loopback(data: &Path, own: SocketAddr, leader: SocketAddr) {
+        member(data, 2, true);
+        let mut cfg = crate::node_config(data).unwrap();
+        let m = cfg.member.as_mut().unwrap();
+        m.address = Some(own);
+        if let Some(l) = m.bootstrap.as_mut() {
+            l.address = leader;
+        }
+        write_section(data, &cfg, cfg.member.clone()).unwrap();
+    }
+
+    /// A free port on loopback address `127.0.0.<k>`.
+    fn loopback(k: u8) -> SocketAddr {
+        let l = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, k], 0))).unwrap();
+        l.local_addr().unwrap()
+    }
+
+    /// Waits up to `wait` for a connection on `leader`: where it came from.
+    async fn asked(leader: &tokio::net::TcpListener, wait: Duration) -> Option<std::net::IpAddr> {
+        tokio::time::timeout(wait, leader.accept())
+            .await
+            .ok()
+            .map(|a| a.unwrap().1.ip())
+    }
+
+    /// #404 T1. A standby with no data, named to a leader, asks that leader from its section's own
+    /// peer address (here the named leader is a bare socket: the ask fails, and is made again);
+    /// once stopped, it asks no more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_with_no_data_asks_its_named_leader_from_its_own_address_until_stopped() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        let leader = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 11], 0)))
+            .await
+            .unwrap();
+        member_on_loopback(d, loopback(12), leader.local_addr().unwrap());
+        let c = ctx(d, &ca);
+        let m = c.cfg.member.clone().unwrap();
+        let standby = Standby::start(&c.standby, &m).await.unwrap();
+        let from = asked(&leader, Duration::from_secs(10)).await;
+        assert_eq!(from, Some(std::net::IpAddr::from([127, 0, 0, 12])));
+        standby.stop().await.unwrap();
+        // Connections made before the stop may still wait in the backlog.
+        while asked(&leader, Duration::from_millis(50)).await.is_some() {}
+        assert_eq!(asked(&leader, Duration::from_secs(1)).await, None);
+    }
+
+    /// #404 T2 (edges 9 and 10). A standby restarted while it has no data asks its named leader
+    /// again; one that starts with data (it knows a voter) asks no one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_standby_restarted_while_joining_asks_its_named_leader_again() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        let leader = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 13], 0)))
+            .await
+            .unwrap();
+        member_on_loopback(d, loopback(14), leader.local_addr().unwrap());
+        for _ in 0..2 {
+            let c = ctx(d, &ca);
+            let m = c.cfg.member.clone().unwrap();
+            let standby = Standby::start(&c.standby, &m).await.unwrap();
+            assert!(asked(&leader, Duration::from_secs(10)).await.is_some());
+            standby.stop().await.unwrap();
+            while asked(&leader, Duration::from_millis(50)).await.is_some() {}
+        }
+        // With data: a membership of two voters its store alone cannot commit.
+        let s = torngat_store::Store::open(
+            store_dir(d),
+            2,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        let node = torngat_store::Node::default;
+        s.initialize(std::collections::BTreeMap::from([(1, node()), (2, node())]))
+            .await
+            .unwrap();
+        s.shutdown().await.unwrap();
+        let c = ctx(d, &ca);
+        let m = c.cfg.member.clone().unwrap();
+        let standby = Standby::start(&c.standby, &m).await.unwrap();
+        assert!(standby.named);
+        assert_eq!(asked(&leader, Duration::from_secs(1)).await, None);
         standby.stop().await.unwrap();
     }
 

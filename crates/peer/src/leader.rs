@@ -30,6 +30,18 @@
 //!   once the records hold its id, at the end of its life, when a round agrees on another leader,
 //!   and with the process.
 //!
+//! - **A joining replica with no data** (#404, Q381 a, Q389 b; [`follow_named`]): it holds no
+//!   record and knows no voter, so it cannot make a round. While its bootstrap rule has not ended,
+//!   its store knows no voter and it holds no `platform/raft` row ([`Wired::joins_without_data`]),
+//!   it asks the leader its section names, and no one else, over a new connection from its own
+//!   peer address ([`ask_named`]). A `FOLLOWS` that names neither this replica nor the named
+//!   leader itself is held in the same slot, marked as named ([`Wired::take_named`]), on the same
+//!   terms as a round's; `LEADS` ends it; it also ends once the replica has applied its own
+//!   addition, where the named leader's own rule ends. One voter's word is enough only here: while
+//!   the replica knows no voter, the named leader alone may write all its first data, so a leader
+//!   it names can write nothing the named leader could not. Once the replica knows a voter, no
+//!   leader is taken by name and none is renewed.
+//!
 //! It does not change Raft's trust in a voter (docs/SECURITY-NOTES.md): a voter this replica knows
 //! can still send it its own log. What the majority takes away is one voter naming another key.
 
@@ -141,9 +153,34 @@ pub(crate) async fn ask(
     nonce: &[u8; NONCE_LEN],
     deadline: tokio::time::Instant,
 ) -> Result<Said, CallError> {
-    let id = voter.id;
-    let mut client =
-        ClusterClient::new(dialer.channel(voter.id)?).max_decoding_message_size(MAX_REPLY_BYTES);
+    ask_on(dialer, dialer.channel(voter.id)?, voter.id, nonce, deadline).await
+}
+
+/// Asks the joining replica's named leader `leader` (as its section names it, #404) which leader
+/// it follows, with `nonce`, by `deadline`, over a new connection, not kept, verified for its
+/// name and the key it was named with, from `source` (this member's own peer address: it holds no
+/// record of itself yet). Its answer as [`ask`] takes it.
+pub(crate) async fn ask_named(
+    dialer: &Dialer,
+    leader: &Member,
+    source: IpAddr,
+    nonce: &[u8; NONCE_LEN],
+    deadline: tokio::time::Instant,
+) -> Result<Said, CallError> {
+    let channel = dialer.channel_from(leader, source)?;
+    ask_on(dialer, channel, leader.id, nonce, deadline).await
+}
+
+/// `Cluster.Leader` to member `id` on `channel`: its answer, if it comes by `deadline` with this
+/// cluster's envelope from that member and `nonce`.
+async fn ask_on(
+    dialer: &Dialer,
+    channel: tonic::transport::Channel,
+    id: NodeId,
+    nonce: &[u8; NONCE_LEN],
+    deadline: tokio::time::Instant,
+) -> Result<Said, CallError> {
+    let mut client = ClusterClient::new(channel).max_decoding_message_size(MAX_REPLY_BYTES);
     let envelope = dialer.envelope(id);
     let sent = envelope.protocol;
     let mut req = Request::new(LeaderRequest {
@@ -463,11 +500,23 @@ pub enum Taken {
     Dropped(Dropped),
 }
 
+/// The introduction held: its leader, the end of its life, and whether the named leader of a
+/// joining replica introduced it (#404) rather than a round (#141).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    leader: Member,
+    until: Instant,
+    by_name: bool,
+}
+
 /// The leader introduced on one replica, shared by its listeners ([`Wired`]): one at a time, in
-/// memory only.
+/// memory only. A round's (#141) or, on a joining replica with no data, the one its named leader
+/// named (#404, [`follow_named`]); both are judged alike ([`Introductions::current`]), and one
+/// introduced by name also ends once the replica's bootstrap rule ends
+/// ([`Introductions::end_named`]).
 #[derive(Debug)]
 pub struct Introductions {
-    held: Mutex<Option<(Member, Instant)>>,
+    held: Mutex<Option<Held>>,
     life: Duration,
 }
 
@@ -486,18 +535,42 @@ impl Introductions {
         }
     }
 
-    /// Holds `leader` from `now`: renews it when it is the one held (`false`), else replaces
-    /// whatever was held (`true`).
+    /// Holds `leader`, agreed by a round, from `now`: renews it when it is the one held (`false`),
+    /// else replaces whatever was held (`true`).
     pub(crate) fn hold(&self, leader: Member, now: Instant) -> bool {
+        self.hold_as(leader, now, false)
+    }
+
+    /// Holds `leader`, named by a joining replica's named leader (#404), from `now`, as
+    /// [`Introductions::hold`] does.
+    pub(crate) fn hold_named(&self, leader: Member, now: Instant) -> bool {
+        self.hold_as(leader, now, true)
+    }
+
+    fn hold_as(&self, leader: Member, now: Instant, by_name: bool) -> bool {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let renewed = held.as_ref().is_some_and(|(h, _)| *h == leader);
-        *held = Some((leader, now + self.life));
+        let renewed = held.as_ref().is_some_and(|h| h.leader == leader);
+        *held = Some(Held {
+            leader,
+            until: now + self.life,
+            by_name,
+        });
         !renewed
     }
 
     /// Ends the introduction held, if any.
     pub(crate) fn end(&self) {
         *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Ends the introduction held if a named leader introduced it (#404): the named leader's word
+    /// counts no longer than its own rule, which ends once the replica has applied its own
+    /// addition. A round's introduction is kept.
+    pub(crate) fn end_named(&self) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.as_ref().is_some_and(|h| h.by_name) {
+            *held = None;
+        }
     }
 
     /// The leader introduced at `now`, judged on `records` (and what was left out of them), with
@@ -517,26 +590,27 @@ impl Introductions {
         now: Instant,
     ) -> Option<Member> {
         // `votes` reads the store: it is called with the lock released.
-        let (leader, until) = self
+        let judged = self
             .held
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()?;
+        let (leader, until) = (&judged.leader, judged.until);
         if left_out.unreadable && now < until {
             return None;
         }
         let lasts = now < until
-            && crate::auth::takes_named(&leader, records, left_out, votes(leader.id))
-            && !pinned_for_another(&leader, records);
+            && crate::auth::takes_named(leader, records, left_out, votes(leader.id))
+            && !pinned_for_another(leader, records);
         if !lasts {
             // Ends the one judged: an introduction held again meanwhile is judged on its own.
             let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-            if held.as_ref() == Some(&(leader, until)) {
+            if held.as_ref() == Some(&judged) {
                 *held = None;
             }
             return None;
         }
-        Some(leader)
+        Some(judged.leader)
     }
 
     /// Whether `ip` is the address of the leader introduced at `now` ([`Introductions::current`],
@@ -560,6 +634,151 @@ impl Introductions {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|(m, _)| m.clone())
+            .map(|h| h.leader.clone())
+    }
+
+    /// Whether the introduction held was named by a named leader (tests).
+    #[cfg(test)]
+    pub(crate) fn held_by_name(&self) -> Option<bool> {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|h| h.by_name)
+    }
+}
+
+/// When a joining replica with no data asks its named leader which leader it follows (#404,
+/// [`follow_named`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AskTiming {
+    /// From the start to the first ask: a join that gets its first data by then asks no one.
+    pub first: Duration,
+    /// Between two asks.
+    pub every: Duration,
+    /// The bound of one ask.
+    pub wait: Duration,
+    /// How long the replica goes without data before an ask that took nothing is logged at warn
+    /// (then at most once a minute).
+    pub quiet: Duration,
+}
+
+impl AskTiming {
+    /// Proposed starting values (#404 spec §3.2): the first ask 10 s after the start, then every
+    /// 10 s, each within 8 s; 10 s + 8 s stays under [`crate::INTRODUCTION_LIFE`], so a leader
+    /// named again is renewed before its introduction would end.
+    pub const DEFAULT: AskTiming = AskTiming {
+        first: Duration::from_secs(10),
+        every: Duration::from_secs(10),
+        wait: Duration::from_secs(8),
+        quiet: Duration::from_secs(60),
+    };
+}
+
+/// What a joining replica made of its named leader's answer ([`Wired::take_named`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameTaken {
+    /// Held as the replica's introduction: `new` when it replaced none or another one, else it
+    /// renewed the one held.
+    Introduced { leader: Member, new: bool },
+    /// The named leader leads: an introduction it had made ended.
+    Ended,
+    /// Nothing taken, and why.
+    Nothing(Dropped),
+}
+
+/// Asks `leader`, the leader a joining replica's section names, which leader it follows, while
+/// the replica has no data (#404, [`Wired::joins_without_data`]): `timing.first` after the start,
+/// then every `timing.every`, each within `timing.wait`, from `source` (its own peer address), and
+/// takes the answer ([`Wired::take_named`]). Returns once the replica knows a voter, holds a record
+/// or has applied its own addition, and only then: a period whose readings fail is skipped (logged
+/// at warn, once a minute), and the next reads again. Its owner stops it with the replica.
+pub async fn follow_named(wired: Arc<Wired>, leader: Member, source: IpAddr, timing: AskTiming) {
+    let dialer = wired.dialer.clone();
+    let to = leader.clone();
+    run_named(&wired, &leader, timing, move |deadline| {
+        let (dialer, to) = (dialer.clone(), to.clone());
+        async move {
+            let nonce = torngat_pki::random::<NONCE_LEN>()
+                .map_err(|_| "no randomness for a nonce".to_string())?;
+            ask_named(&dialer, &to, source, &nonce, deadline)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    })
+    .await;
+}
+
+/// [`follow_named`], each ask made by `ask` (given its deadline; tests count them).
+pub(crate) async fn run_named<F, Fut>(wired: &Wired, leader: &Member, timing: AskTiming, mut ask: F)
+where
+    F: FnMut(tokio::time::Instant) -> Fut,
+    Fut: std::future::Future<Output = Result<Said, String>>,
+{
+    let started = tokio::time::Instant::now();
+    let log = crate::LogLimit::default();
+    tokio::time::sleep(timing.first).await;
+    loop {
+        match wired.joins_without_data().await {
+            Ok(()) => {}
+            Err(crate::wired::NotJoining::Done(why)) => {
+                tracing::debug!(
+                    named_leader = leader.id,
+                    why,
+                    "no longer asks the leader this member was named which leader it follows"
+                );
+                return;
+            }
+            // Not a reason to stop: this period is skipped, and the next one reads again.
+            Err(crate::wired::NotJoining::Unread(why)) => {
+                if let Some(held) = log.due("cannot read", crate::Who::Member(leader.id)) {
+                    tracing::warn!(
+                        named_leader = leader.id,
+                        why,
+                        held,
+                        "this member cannot tell whether it still has no data: it does not ask \
+                         the leader it was named now, and reads again in a moment"
+                    );
+                }
+                tokio::time::sleep(timing.every).await;
+                continue;
+            }
+        }
+        let deadline = tokio::time::Instant::now() + timing.wait;
+        let why = match ask(deadline).await {
+            Ok(said) => match wired.take_named(leader, said).await {
+                NameTaken::Introduced { leader: l, new } => {
+                    if new {
+                        tracing::info!(
+                            named_leader = leader.id,
+                            leader = l.id,
+                            node = %l.node,
+                            address = %l.address,
+                            "the leader this member was named follows another leader: it may \
+                             send this member appends and a snapshot"
+                        );
+                    }
+                    None
+                }
+                // The named leader leads again (`LEADS`): it sends the data itself, so a member
+                // waiting on it has nothing to warn about and no warn line comes from here.
+                NameTaken::Ended => None,
+                NameTaken::Nothing(why) => Some(why.to_string()),
+            },
+            Err(e) => Some(e),
+        };
+        if let Some(why) = why
+            && started.elapsed() >= timing.quiet
+            && let Some(held) = log.due("no leader named", crate::Who::Member(leader.id))
+        {
+            tracing::warn!(
+                named_leader = leader.id,
+                why,
+                held,
+                "this member has no data yet and the leader it was named introduced no leader; \
+                 if it stays so, renew it (`torngat member renew <node>` on the controller)"
+            );
+        }
+        tokio::time::sleep(timing.every).await;
     }
 }

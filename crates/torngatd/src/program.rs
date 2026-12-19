@@ -654,6 +654,7 @@ async fn standby(
                 retry: crate::standby_api::LISTEN_RETRY,
             },
         )),
+        ask: torngat_peer::leader::AskTiming::DEFAULT,
     };
     standby_loop(&ctx, &m, &guard, crate::stop_signal()).await
 }

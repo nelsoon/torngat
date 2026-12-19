@@ -27,7 +27,8 @@
 //!   leader on the member's own peer connection, for a key the member made for them (#144, 8c).
 //! - [`leader`]: a member with no working leader asks the voters it knows which leader they
 //!   follow (`Cluster.Leader`), and takes one its records do not hold only when a majority of them
-//!   name it (#141).
+//!   name it (#141); a joining member with no data asks only the leader it was named, and takes
+//!   the one that leader names for its first data (#404).
 //!
 //! **Protocol numbers.** A member supports its own number and the previous one
 //! ([`Protocol`]): it accepts a request in either and answers in the request's number, and it
