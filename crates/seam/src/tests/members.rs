@@ -596,6 +596,52 @@ async fn the_wait_is_not_ended_while_a_record_cannot_be_read() {
     store.shutdown().await.unwrap();
 }
 
+/// `Members.EndWait` for a node with two member records that are not removed (rule 3 broken by
+/// something else) is refused (`Refused`, the API's `FAILED_PRECONDITION`), as a record that
+/// cannot be read is, not an internal error: nothing is decided for that node (#144 S2-3c).
+/// Nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wait_is_not_ended_for_a_node_with_two_current_records() {
+    let (_dir, store, seam) = env().await;
+    standby(&store, "n1", "tpm").await;
+    let id = record(&store, "n1", MemberKind::NonVoting, MemberState::Removing).await;
+    // Two copies of it while it is current, then it is removed: two current records remain.
+    let current = record_bytes(&store, id).await;
+    for copy in [98, 99] {
+        store
+            .put(
+                torngat_members::record_key(copy).unwrap(),
+                current.clone(),
+                Precondition::Absent,
+            )
+            .await
+            .unwrap();
+    }
+    torngat_members::set_state(
+        &store,
+        id,
+        &[MemberState::Removing],
+        MemberState::Removed,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let ending = EndWait {
+        how: How::Forgotten,
+        kind: None,
+        by: None,
+        drop_report_time: false,
+    };
+    let r = seam.member_end_wait(&n("n1"), id, ending).await;
+    assert!(
+        matches!(&r, Err(OpError::Refused(m)) if m.contains("more than one member record")),
+        "{r:?}"
+    );
+    let members = torngat_members::read(&store).await.unwrap();
+    assert_eq!(members.cleared(id).unwrap(), None);
+    store.shutdown().await.unwrap();
+}
+
 fn admin(name: &str, b: u8) -> AdminKey {
     AdminKey {
         name: n(name),
