@@ -1,7 +1,7 @@
 //! The write budget of a node (#158): a token bucket per node, spent by the store writes its
 //! control calls cause, so that one node changing its reports in a loop cannot flood the store's
 //! log. The arithmetic is that of the `Sync` stream limit ([`crate::sync_service::SyncLimit`]):
-//! whole tokens, one per [`EVERY`], at most [`MAX_NODES`] nodes remembered, and only a full bucket
+//! whole tokens, one per `every`, at most [`MAX_NODES`] nodes remembered, and only a full bucket
 //! is ever forgotten, so forgetting gives nothing away.
 //!
 //! - **Charged** writes take a token each: one per store write proposed, a lost compare-and-swap
@@ -10,34 +10,45 @@
 //!   a volume or a pool released, a volume closed, a node's first registration, and a
 //!   registration only while the leader holds a removal of the node's controller role, and only
 //!   for the one step that ends its wait, `crate::removals::step_of_removal`; any other change of
-//!   the compute or the membership report is charged). They take a token when there is one.
+//!   the compute or the membership report is charged; and the writes of a key request, made
+//!   before they are counted, [`Spend::made`]). They take a token when there is one.
 //! - The bucket is soft state of the leader: a new leader starts every bucket full.
-//! - The bucket knows two modes. [`Mode::Enforce`] refuses a charge on an empty bucket (with the
-//!   time to the next token); [`Mode::CountOnly`] serves it all the same and counts it. The
-//!   product runs in count-only ([`WriteBudget::count_only`]) with no switch: enforcement is a
-//!   later change of its wiring.
+//! - Its parameters ([`Params`]: the mode, the burst, the time per token) are the platform
+//!   setting `platform/settings/nodewrites` ([`torngat_api::settings::NodeWrites`]), which the
+//!   control service follows through its node index ([`follow_setting`]): until the index has
+//!   read it, and for a stored value that does not decode, the setting's defaults ([`MODE`],
+//!   [`BURST`], [`EVERY`]), never "no limit". [`Mode::Enforce`] refuses a charge on an empty bucket
+//!   (with the time to the next token); [`Mode::CountOnly`] (the setting's `count`) serves it all
+//!   the same and counts it. A change cuts each bucket down to the new burst at once and never
+//!   raises one: it fills at the new rate from the change on ([`WriteBudget::set`]).
 //!
 //! What is counted (never a key, a token or a report's content): writes charged, writes exempt,
 //! charges that found the bucket empty, the nodes in that case, and, in each interval, the lowest
 //! level any bucket reached and the lowest among the nodes that were not over (the margin).
-//! [`WriteBudget::take_summary`] gives what moved since its last call, for one log line a minute; a node over its budget is named in the log at most once a minute.
+//! [`WriteBudget::take_summary`] gives what moved since its last call, for one log line a minute;
+//! a node over its budget is named in the log at most once a minute.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use torngat_api::settings::{BudgetMode, NodeWrites};
 use uuid::Uuid;
 
 use crate::identity::Caller;
 use crate::service::Faults;
 
 /// Writes a node may cause at once before the rate applies (owner's decision of 2026-12-01 on
-/// #158).
+/// #158), while the setting does not say otherwise.
 pub const BURST: u32 = 200;
 
-/// Then, one write per this: 5 a second.
+/// Then, one write per this: 5 a second, while the setting does not say otherwise.
 pub const EVERY: Duration = Duration::from_millis(200);
+
+/// What a charge on an empty bucket does while the setting does not say otherwise: refused
+/// (owner's decision of 2026-12-19 on #158).
+pub const MODE: Mode = Mode::Enforce;
 
 /// Nodes remembered; past it, those whose bucket is full are forgotten.
 pub const MAX_NODES: usize = 65_536;
@@ -55,16 +66,37 @@ pub const MIN_RETRY: Duration = Duration::from_secs(1);
 pub const LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// What a charge on an empty bucket does.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "enforcement is wired by a later change (#158)")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Served, and counted.
+    /// Served, and counted (the setting's `count`).
     CountOnly,
     /// Refused, with the time to the next token.
     Enforce,
+}
+
+/// What the budget runs on: the setting's values in effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Params {
+    pub mode: Mode,
+    /// Tokens of a full bucket: at least one.
+    pub burst: u32,
+    /// The time per token.
+    pub every: Duration,
+}
+
+impl Params {
+    /// The values in effect of `setting`: its fields, or the release's default for those it
+    /// leaves out. A rate of 0 (which the setting's bounds never give) is taken as 1 a second.
+    pub fn of(setting: &NodeWrites) -> Self {
+        Self {
+            mode: match setting.mode() {
+                BudgetMode::Count => Mode::CountOnly,
+                BudgetMode::Enforce => Mode::Enforce,
+            },
+            burst: setting.burst().max(1),
+            every: Duration::from_secs(1) / setting.writes_per_second().max(1),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,8 +106,29 @@ struct Bucket {
     at: Instant,
 }
 
-#[derive(Debug, Default)]
+/// `b` brought up to `now` under `p`: whole tokens, never above the burst.
+fn refill(p: &Params, b: &mut Bucket, now: Instant) {
+    if p.every.is_zero() {
+        b.tokens = p.burst;
+        b.at = now;
+        return;
+    }
+    let n = now.saturating_duration_since(b.at).as_nanos() / p.every.as_nanos();
+    let n = u32::try_from(n).unwrap_or(u32::MAX);
+    if n > 0 {
+        b.tokens = b.tokens.saturating_add(n).min(p.burst);
+        b.at = if b.tokens == p.burst {
+            now
+        } else {
+            b.at + p.every * n
+        };
+    }
+}
+
+#[derive(Debug)]
 struct State {
+    /// The parameters in effect.
+    params: Params,
     nodes: HashMap<Uuid, Bucket>,
     /// The nodes found over their budget since the last summary.
     over: HashSet<Uuid>,
@@ -94,18 +147,16 @@ impl State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
     /// Charged writes served: with [`Mode::CountOnly`] this includes the `over` ones, which are
-    /// served all the same (in [`Mode::Enforce`] they are refused and not counted here;
-    /// `Volume.Key`'s are served and not counted here either, see `over`).
+    /// served all the same (in [`Mode::Enforce`] they are refused and not counted here).
     pub charged: u64,
+    /// Exempt writes, a key request's included ([`Spend::made`]).
     pub exempt: u64,
-    /// Charges that found the bucket empty (refused in [`Mode::Enforce`], served in
-    /// [`Mode::CountOnly`]). `Volume.Key`'s writes are charged after they were made
-    /// ([`Spend::made`]): in [`Mode::Enforce`] those are counted here and not in `charged`, and
-    /// were served all the same.
+    /// Charges that found the bucket empty: refused in [`Mode::Enforce`], served in
+    /// [`Mode::CountOnly`].
     pub over: u64,
     /// Distinct nodes among them.
     pub nodes_over: usize,
-    /// The lowest level any bucket reached since the last summary (of [`BURST`]).
+    /// The lowest level any bucket reached since the last summary (of the burst in effect).
     pub lowest_level: u32,
     /// The lowest level among the nodes that were not over their budget in that time: the margin
     /// of the nodes that behaved. `None` if every node touched was over.
@@ -122,9 +173,6 @@ struct Totals {
 /// The write budget of every node, by the node's id.
 #[derive(Debug)]
 pub struct WriteBudget {
-    mode: Mode,
-    burst: u32,
-    every: Duration,
     max_nodes: usize,
     state: Mutex<State>,
     charged: AtomicU64,
@@ -136,12 +184,15 @@ pub struct WriteBudget {
     named: Faults<u64>,
 }
 
-impl WriteBudget {
-    /// The product's budget: [`BURST`], [`EVERY`], count-only.
-    pub fn count_only() -> Self {
-        Self::with(Mode::CountOnly, BURST, EVERY, MAX_NODES, LOG_EVERY)
+/// The product's budget, until it reads its setting: [`MODE`], [`BURST`], [`EVERY`], which are the
+/// setting's defaults (`the_constants_are_the_settings_defaults`).
+impl Default for WriteBudget {
+    fn default() -> Self {
+        Self::with(MODE, BURST, EVERY, MAX_NODES, LOG_EVERY)
     }
+}
 
+impl WriteBudget {
     /// A budget of its own parameters (the tests').
     pub fn with(
         mode: Mode,
@@ -150,13 +201,19 @@ impl WriteBudget {
         max_nodes: usize,
         name_every: Duration,
     ) -> Self {
-        let burst = burst.max(1);
-        Self {
+        let params = Params {
             mode,
-            burst,
+            burst: burst.max(1),
             every,
+        };
+        Self {
             max_nodes,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                params,
+                nodes: HashMap::new(),
+                over: HashSet::new(),
+                low: HashMap::new(),
+            }),
             charged: AtomicU64::new(0),
             exempt: AtomicU64::new(0),
             over: AtomicU64::new(0),
@@ -165,39 +222,80 @@ impl WriteBudget {
         }
     }
 
-    fn refill(&self, b: &mut Bucket, now: Instant) {
-        if self.every.is_zero() {
-            b.tokens = self.burst;
-            b.at = now;
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The parameters in effect.
+    pub fn params(&self) -> Params {
+        self.lock().params
+    }
+
+    /// Runs on the values in effect of `setting` from now on ([`WriteBudget::set_at`]).
+    pub fn set(&self, setting: &NodeWrites) {
+        self.set_at(Params::of(setting), Instant::now());
+    }
+
+    /// Runs on the values in effect of `setting`, the first the node index read, in place of
+    /// those it was built with. If they differ, every bucket is forgotten: a node's next write
+    /// starts a full bucket of the new burst, as on a new leader. Without it a node that wrote
+    /// while the index was being built would keep the defaults' bucket, and never get a higher
+    /// stored burst until it refilled. At most one burst more per node, once per control service.
+    /// The same parameters change nothing.
+    pub fn start(&self, setting: &NodeWrites) {
+        let params = Params::of(setting);
+        let mut st = self.lock();
+        if st.params == params {
             return;
         }
-        let n = now.saturating_duration_since(b.at).as_nanos() / self.every.as_nanos();
-        let n = u32::try_from(n).unwrap_or(u32::MAX);
-        if n > 0 {
-            b.tokens = b.tokens.saturating_add(n).min(self.burst);
-            b.at = if b.tokens == self.burst {
-                now
-            } else {
-                b.at + self.every * n
-            };
+        st.params = params;
+        st.nodes.clear();
+        // `over` and `low` are kept: they are what happened since the last summary (a node
+        // refused, the lowest level a bucket reached), still true, and the minute's log line must
+        // name them; `set_at` keeps them too. They are emptied by the summary only.
+        drop(st);
+        tracing::info!(mode = ?params.mode, burst = params.burst, every = ?params.every,
+            "node write budget: the stored setting is in effect");
+    }
+
+    /// Runs on `params` from `now` on. A change gives no node more than the new burst: each
+    /// bucket is first brought up to `now` at the old rate, then cut down to the new burst, and
+    /// fills at the new rate from `now` (what it had earned towards its next token is dropped). A
+    /// higher burst raises no bucket at once. A node with no bucket gets a full one of the new
+    /// burst when it first spends, as it would have before. The same parameters change nothing.
+    pub(crate) fn set_at(&self, params: Params, now: Instant) {
+        let mut st = self.lock();
+        let old = st.params;
+        if old == params {
+            return;
         }
+        for b in st.nodes.values_mut() {
+            refill(&old, b, now);
+            b.tokens = b.tokens.min(params.burst);
+            b.at = now;
+        }
+        st.params = params;
+        drop(st);
+        tracing::info!(mode = ?params.mode, burst = params.burst, every = ?params.every,
+            "node write budget: the setting in effect changed");
     }
 
     /// The bucket of `node` as of `now`, a full one if it has none; making room first, by
     /// forgetting full buckets only.
     fn bucket<'a>(&self, st: &'a mut State, node: Uuid, now: Instant) -> &'a mut Bucket {
+        let p = st.params;
         if st.nodes.len() >= self.max_nodes && !st.nodes.contains_key(&node) {
             st.nodes.retain(|_, b| {
                 let mut b = *b;
-                self.refill(&mut b, now);
-                b.tokens < self.burst
+                refill(&p, &mut b, now);
+                b.tokens < p.burst
             });
         }
         let b = st.nodes.entry(node).or_insert(Bucket {
-            tokens: self.burst,
+            tokens: p.burst,
             at: now,
         });
-        self.refill(b, now);
+        refill(&p, b, now);
         b
     }
 
@@ -206,7 +304,8 @@ impl WriteBudget {
     /// counted. The second is true when the node is to be named in the log (over its budget, and
     /// not named within the last [`LOG_EVERY`]).
     fn charge_at(&self, node: Uuid, now: Instant) -> (Result<(), Duration>, bool) {
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.lock();
+        let Params { mode, every, .. } = st.params;
         let b = self.bucket(&mut st, node, now);
         if b.tokens > 0 {
             b.tokens -= 1;
@@ -216,7 +315,7 @@ impl WriteBudget {
             self.charged.fetch_add(1, Ordering::Relaxed);
             return (Ok(()), false);
         }
-        let wait = (b.at + self.every).saturating_duration_since(now);
+        let wait = (b.at + every).saturating_duration_since(now);
         st.over.insert(node);
         st.reached(node, 0);
         drop(st);
@@ -225,7 +324,7 @@ impl WriteBudget {
         let say = self
             .named
             .note_at(node, Some(self.over.load(Ordering::Relaxed)), now);
-        match self.mode {
+        match mode {
             Mode::CountOnly => {
                 self.charged.fetch_add(1, Ordering::Relaxed);
                 (Ok(()), say)
@@ -236,7 +335,7 @@ impl WriteBudget {
 
     /// Takes one token of `node` for a write that is never refused, if there is one.
     fn exempt_at(&self, node: Uuid, now: Instant) {
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.lock();
         let b = self.bucket(&mut st, node, now);
         b.tokens = b.tokens.saturating_sub(1);
         let left = b.tokens;
@@ -270,11 +369,16 @@ impl WriteBudget {
         let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
         let before = std::mem::replace(&mut *logged, now);
         drop(logged);
-        let (over, low) = {
-            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            (std::mem::take(&mut st.over), std::mem::take(&mut st.low))
+        let (over, low, burst) = {
+            let mut st = self.lock();
+            let burst = st.params.burst;
+            (
+                std::mem::take(&mut st.over),
+                std::mem::take(&mut st.low),
+                burst,
+            )
         };
-        let lowest_level = low.values().copied().min().unwrap_or(self.burst);
+        let lowest_level = low.values().copied().min().unwrap_or(burst);
         let lowest_level_not_over = low
             .iter()
             .filter(|(n, _)| !over.contains(n))
@@ -295,11 +399,7 @@ impl WriteBudget {
     /// How many nodes it remembers.
     #[cfg(test)]
     fn remembered(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .nodes
-            .len()
+        self.lock().nodes.len()
     }
 }
 
@@ -370,6 +470,7 @@ pub(crate) fn log_every_minute(budget: &std::sync::Arc<WriteBudget>) {
                 return;
             };
             if let Some(s) = budget.take_summary() {
+                let p = budget.params();
                 tracing::info!(
                     charged = s.charged,
                     exempt = s.exempt,
@@ -377,9 +478,46 @@ pub(crate) fn log_every_minute(budget: &std::sync::Arc<WriteBudget>) {
                     nodes_over = s.nodes_over,
                     lowest_level = s.lowest_level,
                     lowest_level_not_over = s.lowest_level_not_over,
-                    burst = BURST,
-                    "node write budget (count only: nothing is refused)"
+                    burst = p.burst,
+                    every = ?p.every,
+                    mode = match p.mode {
+                        Mode::Enforce => "enforce: `over` were refused",
+                        Mode::CountOnly => "count only: nothing is refused",
+                    },
+                    "node write budget"
                 );
+            }
+        }
+    });
+}
+
+/// Runs `budget` on the setting `setting` gives (`None` until the node index is first built),
+/// until the budget is dropped or the sender is (then on the last values). The first value read
+/// is what the budget starts on ([`WriteBudget::start`]); each later one changes it
+/// ([`WriteBudget::set`]). Needs a runtime.
+pub(crate) fn follow_setting(
+    budget: &std::sync::Arc<WriteBudget>,
+    mut setting: tokio::sync::watch::Receiver<Option<NodeWrites>>,
+) {
+    let budget = std::sync::Arc::downgrade(budget);
+    tokio::spawn(async move {
+        let mut started = false;
+        loop {
+            let s = *setting.borrow_and_update();
+            let Some(b) = budget.upgrade() else {
+                return;
+            };
+            if let Some(s) = s {
+                if started {
+                    b.set(&s);
+                } else {
+                    b.start(&s);
+                    started = true;
+                }
+            }
+            drop(b);
+            if setting.changed().await.is_err() {
+                return;
             }
         }
     });
@@ -395,8 +533,8 @@ pub(crate) struct Spend<'a> {
 impl Spend<'_> {
     /// A charged write is about to be proposed: `RESOURCE_EXHAUSTED` with the time to come back
     /// (`torngat-retry-after-ms`, at least [`MIN_RETRY`]) if the node's bucket is empty and the
-    /// budget enforces. Count-only always answers `Ok`: the caller's refusal paths are in place
-    /// and never taken.
+    /// budget enforces. Count-only always answers `Ok`. A refused call writes nothing: each caller
+    /// spends before the write it proposes and returns the refusal.
     pub fn charged(&self) -> Result<(), tonic::Status> {
         self.budget.charge(self.node).map_err(|wait| {
             crate::sync_service::retry_after(
@@ -408,14 +546,15 @@ impl Spend<'_> {
         })
     }
 
-    /// `writes` charged writes already proposed (`Volume.Key`'s, which the control service charges
-    /// after the call: #144 S2-3b, owner's decision Q367 a): a token for each, as
-    /// [`Spend::charged`] takes it, never refused. One that finds the bucket empty is counted as
-    /// over (and, under [`Mode::Enforce`], not as charged): the write was made all the same.
+    /// `writes` writes already proposed (`Volume.Key`'s, which the control service counts after
+    /// the call: #144 S2-3b, owner's decision Q367 a): exempt, each taking a token when there is
+    /// one, never refused (a refusal would refuse nothing: they were made) and never counted as
+    /// over, so that under [`Mode::Enforce`] `over` means refused and nothing else (#158). Bounded
+    /// apart from the bucket: two per volume whose key is first made for the node, each record
+    /// once.
     pub fn made(&self, writes: u8) {
         for _ in 0..writes {
-            // Already made: a refusal would refuse nothing.
-            let _over = self.budget.charge(self.node);
+            self.exempt();
         }
     }
 
@@ -461,14 +600,159 @@ mod tests {
         assert_eq!(MAX_NODES, 65_536);
     }
 
-    /// #158: the numbers the budget runs on until it reads its setting are the setting's
-    /// defaults, so that the two cannot drift apart. The mode is not compared: the product counts
-    /// only until it reads the setting, whose default is `enforce`.
+    /// #158: what the budget runs on until it reads its setting (and for a stored value that does
+    /// not decode) is the setting's defaults, the mode included, so that the two cannot drift
+    /// apart; and the product's budget is built on them.
     #[test]
     fn the_constants_are_the_settings_defaults() {
         let d = torngat_api::settings::NodeWrites::default();
         assert_eq!(BURST, d.burst());
         assert_eq!(EVERY * d.writes_per_second(), Duration::from_secs(1));
+        assert_eq!(d.mode(), BudgetMode::Enforce);
+        assert_eq!(MODE, Mode::Enforce);
+        let defaults = Params {
+            mode: MODE,
+            burst: BURST,
+            every: EVERY,
+        };
+        assert_eq!(Params::of(&d), defaults);
+        assert_eq!(WriteBudget::default().params(), defaults);
+    }
+
+    /// #158: the values in effect of a setting: `every` is a second over the rate, and `count`
+    /// serves.
+    #[test]
+    fn the_params_are_the_settings_values_in_effect() {
+        let s = NodeWrites::new(Some(4), Some(50), Some(BudgetMode::Count)).unwrap();
+        assert_eq!(
+            Params::of(&s),
+            Params {
+                mode: Mode::CountOnly,
+                burst: 50,
+                every: Duration::from_millis(250),
+            }
+        );
+        let s = NodeWrites::new(Some(50), None, None).unwrap();
+        assert_eq!(Params::of(&s).every, Duration::from_millis(20));
+        assert_eq!(Params::of(&s).burst, BURST);
+        assert_eq!(Params::of(&s).mode, Mode::Enforce);
+    }
+
+    /// #158: a change of the setting gives no node more than the new burst. A lower burst cuts a
+    /// bucket above it at once and leaves one below it as it was; a higher burst raises no bucket
+    /// at once, which then fills at the new rate from the change.
+    #[test]
+    fn a_lower_burst_cuts_a_bucket_and_a_higher_one_fills_at_its_rate() {
+        let b = budget(Mode::Enforce, 10, 10);
+        let (full, spent) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let t = Instant::now();
+        let served = |n: Uuid, at: Instant| (0..100).take_while(|_| ok(b.charge_at(n, at))).count();
+        // 9 left for one, 2 for the other.
+        assert!(ok(b.charge_at(full, t)));
+        for _ in 0..8 {
+            assert!(ok(b.charge_at(spent, t)));
+        }
+        let params = |burst, ms| Params {
+            mode: Mode::Enforce,
+            burst,
+            every: Duration::from_millis(ms),
+        };
+        b.set_at(params(4, 200), t);
+        assert_eq!(b.params(), params(4, 200));
+        assert_eq!(served(full, t), 4, "cut to the new burst");
+        assert_eq!(served(spent, t), 2, "below it: as it was");
+        // A node with no bucket yet: a full one of the burst in effect.
+        assert_eq!(served(Uuid::from_u128(3), t), 4);
+        // Higher, and faster: nothing at once.
+        b.set_at(params(20, 100), t);
+        assert!(b.charge_at(full, t).0.is_err(), "not raised at once");
+        assert_eq!(b.charge_at(full, t).0, Err(Duration::from_millis(100)));
+        // One token per 100 ms from the change.
+        let later = t + Duration::from_millis(100);
+        assert_eq!(served(full, later), 1);
+        // Never more than the new burst, however long it waited.
+        assert_eq!(served(full, later + Duration::from_secs(60)), 20);
+        // Bucket time is the change's: a lower rate set at `t2` counts from `t2`.
+        let t2 = later + Duration::from_secs(60);
+        b.set_at(params(20, 1000), t2);
+        assert_eq!(served(full, t2 + Duration::from_millis(999)), 0);
+        assert_eq!(served(full, t2 + Duration::from_millis(1000)), 1);
+    }
+
+    /// How many charges of `n` at `at` are served (at most 10,000).
+    fn served_at(b: &WriteBudget, n: Uuid, at: Instant) -> usize {
+        (0..10_000).take_while(|_| ok(b.charge_at(n, at))).count()
+    }
+
+    /// Waits until `budget` runs on a burst of `burst`, at most 5 s.
+    async fn burst_becomes(budget: &WriteBudget, burst: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while budget.params().burst != burst {
+            assert!(Instant::now() < deadline, "not {burst} within 5 s");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// #158: a node that wrote before the node index was first built (on the defaults the budget
+    /// starts on) gets the stored setting's burst once it is read: the first value replaces the
+    /// startup buckets. A later change raises no bucket at once, as before. And nothing is read
+    /// until the index is built (`None`): the startup values stay.
+    #[tokio::test]
+    async fn the_first_setting_read_replaces_the_buckets_of_the_startup_window() {
+        let budget = std::sync::Arc::new(budget(Mode::Enforce, 50, 10));
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        follow_setting(&budget, rx);
+        let n = Uuid::from_u128(1);
+        let t = Instant::now();
+        assert_eq!(served_at(&budget, n, t), 50, "the startup burst");
+        // Not built yet: nothing changes.
+        tx.send_modify(|_| {});
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(budget.params().burst, 50);
+        let stored = NodeWrites::new(Some(1), Some(400), None).unwrap();
+        tx.send(Some(stored)).unwrap();
+        burst_becomes(&budget, 400).await;
+        let t = Instant::now();
+        assert_eq!(served_at(&budget, n, t), 400, "the stored burst, full");
+        // A later change cuts and never raises.
+        let higher = NodeWrites::new(Some(1), Some(500), None).unwrap();
+        tx.send(Some(higher)).unwrap();
+        burst_becomes(&budget, 500).await;
+        assert_eq!(
+            served_at(&budget, n, Instant::now()),
+            0,
+            "not raised at once"
+        );
+    }
+
+    /// #158: the first value read that is the defaults the budget started on forgets nothing.
+    #[test]
+    fn a_first_setting_equal_to_the_startup_values_forgets_nothing() {
+        let b = WriteBudget::default();
+        let n = Uuid::from_u128(1);
+        let t = Instant::now();
+        assert_eq!(served_at(&b, n, t), 200);
+        b.start(&NodeWrites::default());
+        assert_eq!(served_at(&b, n, t), 0);
+        assert_eq!(b.remembered(), 1);
+    }
+
+    /// #158: the mode is the setting's (owner's decision of 2026-12-19: a stored `count` is
+    /// honoured): `count` serves a node with an empty bucket, `enforce` refuses it again.
+    #[test]
+    fn the_mode_comes_from_the_setting() {
+        let b = budget(Mode::Enforce, 2, 10);
+        let n = Uuid::from_u128(1);
+        let t = Instant::now();
+        assert!(ok(b.charge_at(n, t)) && ok(b.charge_at(n, t)));
+        assert!(b.charge_at(n, t).0.is_err());
+        let count = NodeWrites::new(Some(5), Some(50), Some(BudgetMode::Count)).unwrap();
+        b.set_at(Params::of(&count), t);
+        assert!(ok(b.charge_at(n, t)), "count serves");
+        b.set_at(Params::of(&NodeWrites::default()), t);
+        assert!(b.charge_at(n, t).0.is_err(), "the default enforces");
+        let s = b.take_summary().unwrap();
+        assert_eq!((s.charged, s.over), (3, 3));
     }
 
     #[test]

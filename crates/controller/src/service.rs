@@ -52,7 +52,8 @@ pub struct ControlService {
     /// The control protocol numbers each node was last refused for, to warn once per pair and at
     /// most once a minute per node.
     protocol_faults: Arc<Faults<Speaks>>,
-    /// The store writes each node's calls cause, counted against its budget (#158: count-only).
+    /// The store writes each node's calls cause, counted against its budget and refused past it
+    /// as the setting says (#158).
     budget: Arc<crate::write_budget::WriteBudget>,
     /// The places of each node's writing calls in flight.
     slots: Arc<crate::write_budget::WriteSlots>,
@@ -267,6 +268,26 @@ impl<K: std::hash::Hash + Eq + Clone> RenewalLimit<K> {
     }
 }
 
+/// The write budget a test fixed ([`Controller::with_enforced_write_budget`]), if any.
+#[cfg(any(test, feature = "test-util"))]
+fn fixed_budget(ctl: &Controller) -> Option<crate::write_budget::WriteBudget> {
+    ctl.enforced_budget.map(|(burst, every)| {
+        crate::write_budget::WriteBudget::with(
+            crate::write_budget::Mode::Enforce,
+            burst,
+            every,
+            crate::write_budget::MAX_NODES,
+            crate::write_budget::LOG_EVERY,
+        )
+    })
+}
+
+/// None in a release build: the product's budget follows the setting (#158).
+#[cfg(not(any(test, feature = "test-util")))]
+fn fixed_budget(_: &Controller) -> Option<crate::write_budget::WriteBudget> {
+    None
+}
+
 impl ControlService {
     /// The service of `ctl`. Starts its node index on the current runtime.
     pub fn new(ctl: Controller) -> Self {
@@ -277,22 +298,14 @@ impl ControlService {
         index.follow_leader(ctl.leader.clone());
         #[cfg(any(test, feature = "test-util"))]
         ctl.note_index(&index);
-        #[cfg(any(test, feature = "test-util"))]
-        let budget = ctl.enforced_budget.map_or_else(
-            crate::write_budget::WriteBudget::count_only,
-            |(burst, every)| {
-                crate::write_budget::WriteBudget::with(
-                    crate::write_budget::Mode::Enforce,
-                    burst,
-                    every,
-                    crate::write_budget::MAX_NODES,
-                    crate::write_budget::LOG_EVERY,
-                )
-            },
-        );
-        #[cfg(not(any(test, feature = "test-util")))]
-        let budget = crate::write_budget::WriteBudget::count_only();
-        let budget = Arc::new(budget);
+        // The product's budget follows the setting through the index (#158); a test may fix
+        // its parameters instead.
+        let fixed = fixed_budget(&ctl);
+        let follows = fixed.is_none();
+        let budget = Arc::new(fixed.unwrap_or_default());
+        if follows {
+            crate::write_budget::follow_setting(&budget, index.node_writes());
+        }
         crate::write_budget::log_every_minute(&budget);
         Self {
             sync: crate::sync_service::SyncCtx::new(index.clone(), ctl.seam.clone())
@@ -2107,6 +2120,56 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// #158: the control service of a release build runs the product's budget, which enforces
+    /// ([`crate::write_budget::WriteBudget::default`]: the setting's defaults, `enforce`, pinned by
+    /// `the_constants_are_the_settings_defaults`) and follows the setting through the node index.
+    /// Only a test build may fix other parameters (`with_enforced_write_budget`), and no build
+    /// makes a count-only budget of its own: `count` comes only from the stored setting. A scan of
+    /// the source, as no test runs a release build; `the_setting_changes_the_budget_once_the_index_applies_it`
+    /// (`tests/write_budget.rs`) runs the same path in a test build.
+    #[test]
+    fn the_product_enforces() {
+        let src = without_comments(before_test_module(include_str!("service.rs")));
+        let new = &src[src
+            .find("pub fn new(ctl: Controller) -> Self {")
+            .expect("ControlService::new")..];
+        let new = &new[..new.find("\n    }\n").expect("its end")];
+        let release = "#[cfg(not(any(test, feature = \"test-util\")))]\nfn fixed_budget(_: &Controller) \
+                       -> Option<crate::write_budget::WriteBudget> {\n    None\n}";
+        assert!(src.contains(release), "a release build fixes nothing");
+        assert_eq!(
+            src.matches("fn fixed_budget(").count(),
+            2,
+            "one for tests, one release"
+        );
+        // The only other branch: the test's note of its index.
+        assert_eq!(new.matches("#[cfg(").count(), 1);
+        assert!(new.contains(
+            "#[cfg(any(test, feature = \"test-util\"))]\n        ctl.note_index(&index);"
+        ));
+        let at = |s: &str| new.find(s).expect(s);
+        assert!(at("let fixed = fixed_budget(&ctl);") < at("let follows = fixed.is_none();"));
+        let built = at("let budget = Arc::new(fixed.unwrap_or_default());");
+        let follows = at("crate::write_budget::follow_setting(&budget, index.node_writes());");
+        assert!(at("let follows = fixed.is_none();") < built && built < follows);
+        // Nothing else builds a budget for the service, and nothing builds one count-only: the
+        // only `CountOnly` value made is the setting's `count`.
+        let budget = without_comments(before_test_module(include_str!("write_budget.rs")));
+        assert!(!src.contains("CountOnly") && !src.contains("count_only("));
+        assert!(!budget.contains("count_only("));
+        assert_eq!(budget.matches("Mode::CountOnly,").count(), 1);
+        assert!(budget.contains("BudgetMode::Count => Mode::CountOnly,"));
+        assert_eq!(
+            src.matches("WriteBudget::with(").count(),
+            1,
+            "the test's only"
+        );
+        assert!(budget.contains(
+            "impl Default for WriteBudget {\n    fn default() -> Self {\n        \
+             Self::with(MODE, BURST, EVERY, MAX_NODES, LOG_EVERY)"
+        ));
     }
 
     /// Every store write that a control handler can reach passes the node's write budget (#158):
