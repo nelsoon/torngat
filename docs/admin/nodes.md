@@ -1024,8 +1024,15 @@ roles can be stored without the membership they ask for. The call is then refuse
   the cluster's boot setting changed so that it no longer passes (the reason follows). The node keeps
   `standby-controller` and its membership. Send the update again once the reason is gone.
 - "node … cannot be made a controller now: …; the roles of node … were stored, and its member record … is still a
-  standby controller's": the same, but another change of the node came in between, so this update was not undone.
-  Send the same update again once the reason is gone, or give the node `standby-controller` back.
+  standby controller's": the same, but another change of the node came in between, or `compute` could not be given
+  back (a force of its removal waits), so this update was not undone. What to do depends on the roles as stored:
+  - they still hold `standby-controller`: the membership stays as it is. Send the same update again once the reason
+    is gone, or take the role `controller` away.
+  - they no longer hold it ("the node no longer holds standby-controller"): the controller may end the standby
+    membership at any moment. To keep it, give the node `standby-controller` back in place of `controller`.
+    Otherwise send the same update again once the reason is gone: while the membership is still a learner or ready
+    it becomes a controller's; once it is being removed, send it again when `torngat member list` no longer lists
+    it, and a new controller membership is made.
 - "node … holds the role, but its member record … is being removed": the role was taken away by another change in the
   meantime. Wait until the membership is removed, then set the roles again.
 
