@@ -151,9 +151,10 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   service follows it through its node index, which watches the key with the rest
   (`NodeIndex::node_writes`): the defaults until the index is first built, then the first value
   read replaces them and, if it differs, forgets every bucket (`WriteBudget::start`); the defaults
-  for a value that does not decode (never "no limit"); the last value while the index is rebuilt. A change cuts each bucket to the new burst
-  and raises none: they fill at the new rate (`WriteBudget::set`). The constants `MODE`, `BURST`,
-  `EVERY` equal the setting's defaults (`the_constants_are_the_settings_defaults`).
+  for a value that does not decode (never "no limit"); the last value while the index is rebuilt.
+  A change cuts each bucket to the new burst and raises none: they fill at the new rate
+  (`WriteBudget::set`). The constants `MODE`, `BURST`, `EVERY` equal the setting's defaults
+  (`the_constants_are_the_settings_defaults`).
 - A node is its name and its unique id (#181): its join makes one id and writes it into the node's identity
   (`NodeIdentity.node_uid`) and its record (`metadata.uid`) in the same write; `torngatd init`, for the first node,
   writes one id into both in two writes (an offline command).
@@ -494,7 +495,8 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
 - One wait that does follow from a held report: a volume's first format starts only once the
   controller stored `format_started` (see the volume rules), and that report costs a write. Held
   back, it delays the format, and so the start of an instance that waits for that new disk, by up
-  to the hint and its spread: about 75 s at most.
+  to the hint and its spread: about a second in this release (the controller's hint is 1 s); at
+  most 75 s if a controller asks for more.
 - Work that writes desired state or uses the CA or the platform key is leader-only: the
   scheduler's rounds, the membership reconciler, node and member certificates, joins, volume
   keys, backups, the keys given to a controller member and its `ready` step each run only once

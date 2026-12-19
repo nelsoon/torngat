@@ -250,6 +250,9 @@ impl WriteBudget {
         }
         st.params = params;
         st.nodes.clear();
+        // `over` and `low` are kept: they are what happened since the last summary (a node
+        // refused, the lowest level a bucket reached), still true, and the minute's log line must
+        // name them; `set_at` keeps them too. They are emptied by the summary only.
         drop(st);
         tracing::info!(mode = ?params.mode, burst = params.burst, every = ?params.every,
             "node write budget: the stored setting is in effect");

@@ -195,9 +195,9 @@ async fn volume_key(c: &mut ControlClient<Channel>, volume: Uuid) -> Vec<u8> {
     .key
 }
 
-/// #144 S2-3b (owner's decision Q367 a): a key request's writes are charged after the call, so a
-/// node over its budget still gets a volume's key (its two writes made by `Volume.Key`, then
-/// counted), and its next charged report is still refused.
+/// #144 S2-3b (owner's decision Q367 a): a key request's writes are counted as exempt after the
+/// call (#158), so a node over its budget still gets a volume's key (its two writes made by
+/// `Volume.Key`, then counted), and its next charged report is still refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_enforcing_budget_gives_a_key_over_an_empty_bucket() {
     let e = enforcing().await;

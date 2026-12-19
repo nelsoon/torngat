@@ -19,7 +19,8 @@
 //!   between: that one is handled as before (it ends the session), so that a controller that cuts
 //!   every call does not keep the node in a session that does nothing.
 //! - Nothing else waits for it: a refused report delays no start and no stop, except a volume's
-//!   first format, which waits for its `format_started` report (up to about 75 s).
+//!   first format, which waits for its `format_started` report (about a second in this release,
+//!   as the controller's hint is 1 s; at most 75 s if a controller asks for more).
 //!
 //! `Register`, refused the same way (`RESOURCE_EXHAUSTED` with the hint; owner's decision of
 //! 2026-12-19), waits as long ([`wait_after`]):

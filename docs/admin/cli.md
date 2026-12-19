@@ -316,8 +316,8 @@ after it starts); then, if the setting differs from the defaults, every node sta
 setting's.
 
 While a node waits after a refusal, it sends nothing that costs a write, its status included: a step of removing its
-controller role that it reports in its status reaches the controller up to that wait later (75 s at most), and the
-removal waits as long.
+controller role that it reports in its status reaches the controller up to that wait later (about a second in this
+release, as the controller's hint is 1 s; at most 75 s if a controller asks for more), and the removal waits as long.
 
 When to raise it: a well-behaved node stays far below the default. Raise the burst if the controller's log names
 nodes as over their budget when many instances start or stop together on them (for example, after a node restarts

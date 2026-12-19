@@ -1325,6 +1325,8 @@ struct KeptState {
     reported_host: std::sync::Mutex<Option<Option<torngat_api::node::HostStatus>>>,
     /// Where the host status is read: `/`, or a made-up tree in tests.
     host_root: std::path::PathBuf,
+    /// Where the disks are read ([`disks::collect`]): `/`, or a made-up tree in tests.
+    disk_root: std::path::PathBuf,
     /// Looks the refresh finished (each: the host status, and the full inventory when due).
     looks: std::sync::atomic::AtomicU64,
     /// The ready marker ([`ready`]), written at the first completed comparison of this run of the
@@ -1426,12 +1428,23 @@ impl Kept {
     /// Like [`Kept::default`], sweeping a node's guests with `sweeper` instead of systemd
     /// ([`sweep`]; tests).
     pub fn with_sweeper(sweeper: std::sync::Arc<dyn Sweeper>) -> Self {
-        Self::with("/".into(), None, sweeper)
+        Self::with("/".into(), "/".into(), None, sweeper)
+    }
+
+    /// Like [`Kept::default`], reading the disks under `disk_root` instead of `/` (tests).
+    pub fn with_disk_root(disk_root: std::path::PathBuf) -> Self {
+        Self::with(
+            "/".into(),
+            disk_root,
+            None,
+            std::sync::Arc::new(qemu::SystemdSweep::default()),
+        )
     }
 
     fn new(host_root: std::path::PathBuf, ready: Option<std::path::PathBuf>) -> Self {
         Self::with(
             host_root,
+            "/".into(),
             ready,
             std::sync::Arc::new(qemu::SystemdSweep::default()),
         )
@@ -1439,6 +1452,7 @@ impl Kept {
 
     fn with(
         host_root: std::path::PathBuf,
+        disk_root: std::path::PathBuf,
         ready: Option<std::path::PathBuf>,
         sweeper: std::sync::Arc<dyn Sweeper>,
     ) -> Self {
@@ -1447,6 +1461,7 @@ impl Kept {
             host: Default::default(),
             reported_host: Default::default(),
             host_root,
+            disk_root,
             looks: Default::default(),
             ready,
             ready_written: Default::default(),
@@ -2004,7 +2019,8 @@ async fn refresh_inventory(
             full_look = tokio::time::Instant::now() + next_look;
             next_look = INVENTORY_EVERY;
             let mut now = inventory::collect(env!("CARGO_PKG_VERSION"));
-            now.inventory.devices = disks::collect(&last.inventory.devices).await;
+            now.inventory.devices =
+                disks::collect(&kept.0.disk_root, &last.inventory.devices).await;
             // A renewed certificate is reported within one look.
             now.held_certificate_expire_time = held_expiry(&cfg);
             now.host = host;

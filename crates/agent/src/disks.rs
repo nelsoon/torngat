@@ -336,9 +336,10 @@ fn keeps(answer: &Answer, prev: &Device) -> bool {
     }
 }
 
-/// The node's disks for its inventory, all asked at once; `last` is what they said before.
-pub async fn collect(last: &[Device]) -> Vec<Device> {
-    let found = disks(Path::new("/sys/block"), Path::new("/dev/disk/by-id"));
+/// The node's disks for its inventory, all asked at once; `last` is what they said before. Read
+/// under `root` (`/`, or a made-up tree in tests): `sys/block` and `dev/disk/by-id`.
+pub async fn collect(root: &Path, last: &[Device]) -> Vec<Device> {
+    let found = disks(&root.join("sys/block"), &root.join("dev/disk/by-id"));
     let mut asks = tokio::task::JoinSet::new();
     for (i, d) in found.iter().enumerate() {
         let name = d.name.clone();

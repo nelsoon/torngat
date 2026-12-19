@@ -37,13 +37,27 @@ struct Refusing {
     register_rule: Arc<Mutex<(usize, tonic::Status)>>,
     /// Registrations let through before the rule applies.
     register_skip: Arc<Mutex<usize>>,
-    /// Each `Register` that arrived: when, whether it was refused, and the node's address (its
-    /// connection).
+    /// Each `Register` that arrived: when, whether it was refused, the node's address (its
+    /// connection), and how many devices its status carries.
     registers: Arc<Mutex<Vec<Arrival>>>,
 }
 
-/// A `Register` that arrived: when, whether it was refused, and from which address.
-type Arrival = (Instant, bool, Option<std::net::SocketAddr>);
+/// A `Register` that arrived: when, whether it was refused, from which address, and the number
+/// of devices in its status (`None`: its body did not read).
+type Arrival = (Instant, bool, Option<std::net::SocketAddr>, Option<usize>);
+
+/// The number of devices in the status a `Register` body carries: one gRPC message, not
+/// compressed (a 5-byte header, then the message).
+fn devices_in(body: &[u8]) -> Option<usize> {
+    use prost::Message as _;
+    let req = torngat_proto::v1::RegisterRequest::decode(body.get(5..)?).ok()?;
+    let status: Value = serde_json::from_slice(&req.node_status_json).ok()?;
+    Some(
+        status["inventory"]["devices"]
+            .as_array()
+            .map_or(0, Vec::len),
+    )
+}
 
 /// The status of `rule` if its count is above zero, which it takes one from.
 fn take(rule: &Mutex<(usize, tonic::Status)>) -> Option<tonic::Status> {
@@ -91,13 +105,26 @@ impl tower::Service<Http<tonic::body::Body>> for Refusing {
                         tonic::transport::server::TcpConnectInfo,
                     >>()
                     .and_then(|i| i.get_ref().remote_addr());
-            self.registers
-                .lock()
-                .unwrap()
-                .push((Instant::now(), refusal.is_some(), peer));
-            if let Some(s) = refusal {
-                return Box::pin(std::future::ready(Ok(s.into_http())));
-            }
+            let at = Instant::now();
+            let registers = self.registers.clone();
+            // The body is read to see what the status carries, then handed on as it was.
+            let mut inner = self.inner.clone();
+            return Box::pin(async move {
+                use http_body_util::BodyExt as _;
+                let (parts, body) = req.into_parts();
+                let body = body.collect().await.map(|b| b.to_bytes()).ok();
+                let devices = body.as_deref().and_then(devices_in);
+                registers
+                    .lock()
+                    .unwrap()
+                    .push((at, refusal.is_some(), peer, devices));
+                if let Some(s) = refusal {
+                    return Ok(s.into_http());
+                }
+                let body =
+                    tonic::body::Body::new(http_body_util::Full::new(body.unwrap_or_default()));
+                tower::ServiceExt::oneshot(&mut inner, Http::from_parts(parts, body)).await
+            });
         }
         if REPORTS.iter().any(|r| req.uri().path().ends_with(r)) {
             let refusal = take(&self.rule);
@@ -195,6 +222,17 @@ fn session_on<D: torngat_agent::storage::Drivers + Send + 'static>(
     drivers: D,
     crypt: FakeCrypt,
 ) -> tokio::task::JoinHandle<torngat_agent::Ended> {
+    session_kept(cfg, runtime, drivers, crypt, torngat_agent::Kept::default())
+}
+
+/// [`session_on`], with `kept` as what the agent keeps between sessions.
+fn session_kept<D: torngat_agent::storage::Drivers + Send + 'static>(
+    cfg: AgentConfig,
+    runtime: &FakeRuntime,
+    drivers: D,
+    crypt: FakeCrypt,
+    kept: torngat_agent::Kept,
+) -> tokio::task::JoinHandle<torngat_agent::Ended> {
     let runtime = runtime.clone();
     tokio::spawn(async move {
         let connector = torngat_agent::Connector::new(&cfg).unwrap();
@@ -212,7 +250,7 @@ fn session_on<D: torngat_agent::storage::Drivers + Send + 'static>(
             &mut storage,
             &mut importer,
             &mut torngat_agent::net::Off,
-            &torngat_agent::Kept::default(),
+            &kept,
         )
         .await
     })
@@ -609,30 +647,56 @@ impl Drop for NoFaultAfter {
     }
 }
 
+/// A made-up sysfs under a new directory with one disk, `vdq` (a disk of a bus, 1 GiB).
+fn one_disk() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let disk = root.path().join("sys/block/vdq");
+    std::fs::create_dir_all(disk.join("device")).unwrap();
+    std::fs::write(disk.join("size"), "2097152\n").unwrap();
+    std::fs::write(disk.join("removable"), "0\n").unwrap();
+    root
+}
+
 /// #158: the status loop's full look (the whole inventory, the disks included) refused for the
 /// budget is looked at again once the hint is over, not a period (up to 30 min) later: its
 /// inventory reaches the store after the hint. The session's own `Register` carries no disks
-/// (a first session knows none yet), so the full look's has something to send.
+/// (a first session knows none yet) and the full look's carries the one disk of a made-up
+/// sysfs, so the refused `Register` is seen to be the full look's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_full_look_reaches_the_store_after_the_hint() {
     let _alone = MEMBER_FAULT.lock().await;
-    assert!(
-        !torngat_agent::disks::collect(&[]).await.is_empty(),
-        "this test needs a disk the agent reports (under /sys/block)"
-    );
+    let disks = one_disk();
     let e = env_with(Vec::new(), false, false).await;
     let (fake, cfg) = refusing(&e).await;
     // The session's own `Register` is taken; the next, the full look's, refused.
     fake.refuse_registers_after(1, 1, exhausted(2000));
     let runtime = FakeRuntime::default();
-    let s = session(cfg, &runtime);
+    let s = session_kept(
+        cfg,
+        &runtime,
+        torngat_agent::storage::NoDriver,
+        FakeCrypt::default(),
+        torngat_agent::Kept::with_disk_root(disks.path().to_path_buf()),
+    );
     until(
         "a registration refused",
         Duration::from_secs(20),
         || async { fake.registers().iter().any(|r| r.1) },
     )
     .await;
-    let refused = fake.registers().into_iter().find(|r| r.1).unwrap().0;
+    let registers = fake.registers();
+    assert_eq!(
+        registers[0].3,
+        Some(0),
+        "the session's own registration has none"
+    );
+    let refused = registers.into_iter().find(|r| r.1).unwrap();
+    assert_eq!(
+        refused.3,
+        Some(1),
+        "the refused registration is the full look's"
+    );
+    let refused = refused.0;
     let devices = || async {
         let v = e
             .store
@@ -651,7 +715,7 @@ async fn a_refused_full_look_reaches_the_store_after_the_hint() {
         "the session's own registration has none"
     );
     until("the disks stored", Duration::from_secs(10), || async {
-        devices().await > 0
+        devices().await == 1
     })
     .await;
     assert!(
