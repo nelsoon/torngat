@@ -21,6 +21,7 @@ use torngat_proto::seam::max_bytes;
 use torngat_store::{Kv, Leadership, MAX_VALUE_LEN, Operation, Precondition, Store, Transaction};
 
 use super::*;
+use crate::OpError;
 use crate::client::{Client, Config, ConnectError, Fault};
 use crate::tests::open;
 
@@ -127,6 +128,8 @@ struct With {
     client_uid: Option<u32>,
     grace: Option<Duration>,
     pause_watch: Option<Arc<Pause>>,
+    /// The controller program's operations, as a test gives them (S2-5c).
+    ops: Option<Arc<Fake>>,
 }
 
 async fn serve(with: With) -> Served {
@@ -145,8 +148,15 @@ async fn serve(with: With) -> Served {
     let records: Records = Arc::new(|id| {
         (id == 1).then(|| (Name::new("n1").unwrap(), "127.0.0.1:7000".parse().unwrap()))
     });
+    let mut seam = Seam::serving(store.clone(), Some(Name::new("n1").unwrap()));
+    if let Some(f) = with.ops {
+        seam = seam
+            .with_operations(f.clone())
+            .with_platform_key_operations(f.clone())
+            .with_backup_operations(f);
+    }
     let mut server = Server::new(
-        Seam::serving(store.clone(), Some(Name::new("n1").unwrap())),
+        seam,
         source.clone(),
         records,
         ClusterUid::from_bytes([7; 16]),
@@ -644,11 +654,14 @@ async fn a_call_the_caller_may_not_make_is_refused_before_its_body() {
         channel(&s.path),
         Number(Some(number())),
     );
-    let status = ops
+    // Served (S2-5c): the operation's own answer (a node not there is removed already), not a
+    // status.
+    let answer = ops
         .node_remove(v1::NodeRequest { node: "n2".into() })
         .await
-        .unwrap_err();
-    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
+        .unwrap()
+        .into_inner();
+    assert!(answer.answer.is_some(), "{answer:?}");
     s.stop().await;
 }
 
@@ -676,7 +689,8 @@ fn the_server_holds_no_list_and_no_rule() {
         ],
     );
     assert!(found.is_empty(), "{found:#?}");
-    assert_eq!(files, 3);
+    // `mod.rs`, `socket.rs`, `watch.rs` and `operations.rs` (S2-5c).
+    assert_eq!(files, 4);
 }
 
 /// H2, H3 across the socket: the handle's refusals come back as themselves, and nothing is
@@ -1448,5 +1462,620 @@ impl Pause {
     pub(super) async fn wait(&self) {
         self.reached.notify_one();
         drop(self.go.acquire().await);
+    }
+}
+// ---- The operations across the socket (#144 S2-5c) ----
+
+/// The controller program's operations as a test gives them: each records what it was asked (a
+/// secret's bytes too: a test's), waits at `hold` when there is one, counts its end, and answers
+/// `refuse`'s error when set, else a fixed answer; the backup is `backup`.
+#[derive(Default)]
+struct Fake {
+    asked: std::sync::Mutex<Vec<String>>,
+    refuse: std::sync::Mutex<Option<fn() -> OpError>>,
+    hold: Option<Arc<Pause>>,
+    ended: AtomicUsize,
+    backup: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+fn n(s: &str) -> Name {
+    Name::new(s).unwrap()
+}
+
+fn certificate() -> crate::Certificate {
+    crate::Certificate {
+        chain_pem: "chain".into(),
+        not_after: time::OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap(),
+    }
+}
+
+impl Fake {
+    async fn answer<T>(&self, asked: String, ok: T) -> Result<T, OpError> {
+        self.asked.lock().unwrap().push(asked);
+        if let Some(h) = &self.hold {
+            h.wait().await;
+        }
+        self.ended.fetch_add(1, Ordering::SeqCst);
+        match *self.refuse.lock().unwrap() {
+            Some(e) => Err(e()),
+            None => Ok(ok),
+        }
+    }
+
+    fn ended(&self) -> usize {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    fn refuse(&self, e: Option<fn() -> OpError>) {
+        *self.refuse.lock().unwrap() = e;
+    }
+}
+
+impl crate::Operations for Fake {
+    fn renew_certificate(
+        &self,
+        node: Name,
+        caller: uuid::Uuid,
+        csr_der: Vec<u8>,
+    ) -> crate::OpFuture<'_, crate::Certificate> {
+        Box::pin(self.answer(format!("renew {node} {caller} {csr_der:?}"), certificate()))
+    }
+
+    fn first_certificates(
+        &self,
+        node: Name,
+        cert_der: Vec<u8>,
+        peer_csr_der: Vec<u8>,
+        controller_csr_der: Vec<u8>,
+    ) -> crate::OpFuture<'_, crate::FirstCertificates> {
+        let first = crate::FirstCertificates {
+            member: 7,
+            peer: certificate(),
+            controller: (!controller_csr_der.is_empty()).then(certificate),
+        };
+        let asked = format!("first {node} {cert_der:?} {peer_csr_der:?} {controller_csr_der:?}");
+        Box::pin(self.answer(asked, first))
+    }
+
+    fn join_file_key(&self, j: crate::FileKeyJoin) -> crate::OpFuture<'_, crate::Certificate> {
+        let asked = format!(
+            "file {} {} {:?} {:?} {:?}",
+            j.node,
+            j.token_id,
+            j.token_secret.expose(),
+            j.csr_der,
+            j.peer
+        );
+        Box::pin(self.answer(asked, certificate()))
+    }
+
+    fn join_begin(&self, j: crate::TpmJoin) -> crate::OpFuture<'_, crate::Challenge> {
+        let asked = format!(
+            "begin {} {} {:?} {:?} {:?} {:?} {:?} {}",
+            j.node,
+            j.token_id,
+            j.token_secret.expose(),
+            j.csr_der,
+            j.ek_cert_der,
+            j.ak_public,
+            j.node_key_public,
+            j.root_disk
+        );
+        let challenge = crate::Challenge {
+            challenge_id: "c1".into(),
+            id_object: vec![1],
+            encrypted_secret: vec![2],
+            nonce: vec![3],
+        };
+        Box::pin(self.answer(asked, challenge))
+    }
+
+    fn join_finish(&self, a: crate::TpmAnswer) -> crate::OpFuture<'_, crate::Certificate> {
+        let boot = a
+            .boot
+            .map(|b| (b.quote, b.signature, b.pcr7, b.pcr11, b.event_log));
+        let asked = format!(
+            "finish {} {:?} {:?} {:?} {boot:?} {:?}",
+            a.challenge_id,
+            a.activated_secret.expose(),
+            a.certify_attest,
+            a.certify_signature,
+            a.peer
+        );
+        Box::pin(self.answer(asked, certificate()))
+    }
+
+    fn join_resume(
+        &self,
+        node: Name,
+        csr_der: Vec<u8>,
+        peer: Option<std::net::SocketAddr>,
+    ) -> crate::OpFuture<'_, crate::Certificate> {
+        Box::pin(self.answer(format!("resume {node} {csr_der:?} {peer:?}"), certificate()))
+    }
+
+    fn join_renew_with_token(
+        &self,
+        token: crate::Secret,
+        csr_der: Vec<u8>,
+        peer: Option<std::net::SocketAddr>,
+    ) -> crate::OpFuture<'_, crate::Certificate> {
+        let asked = format!("token {:?} {csr_der:?} {peer:?}", token.expose());
+        Box::pin(self.answer(asked, certificate()))
+    }
+
+    fn server_certificate(
+        &self,
+        role: torngat_pki::ServerRole,
+        csr_der: Vec<u8>,
+    ) -> crate::OpFuture<'_, crate::Certificate> {
+        Box::pin(self.answer(format!("server {role:?} {csr_der:?}"), certificate()))
+    }
+}
+
+/// The key a test's `Volume.Key` gives.
+const KEY: [u8; 32] = [9; 32];
+
+impl crate::PlatformKeyOperations for Fake {
+    fn volume_key(
+        &self,
+        node: Name,
+        caller: uuid::Uuid,
+        scope: torngat_api::Scope,
+        name: Name,
+        uid: uuid::Uuid,
+    ) -> crate::KeyFuture<'_> {
+        let asked = format!("key {node} {caller} {scope:?} {name} {uid}");
+        Box::pin(async move {
+            crate::VolumeKeyAnswer {
+                writes: 1,
+                key: self
+                    .answer(asked, ())
+                    .await
+                    .map(|()| torngat_keys::Secret::from_bytes(zeroize::Zeroizing::new(KEY))),
+            }
+        })
+    }
+}
+
+impl crate::BackupOperations for Fake {
+    fn make_backup(&self) -> crate::BackupFuture<'_> {
+        let backup = self.backup.lock().unwrap().clone();
+        Box::pin(self.answer("backup".into(), backup))
+    }
+}
+
+/// A handle with `f`'s operations on `s`'s store: what the same call gives in one process.
+fn handle(s: &Served, f: &Arc<Fake>) -> Seam {
+    Seam::serving(s.store.clone(), Some(n("n1")))
+        .with_operations(f.clone())
+        .with_platform_key_operations(f.clone())
+        .with_backup_operations(f.clone())
+}
+
+/// A server of `f`'s operations and a client of it.
+async fn served_with(f: &Arc<Fake>) -> (Served, Client) {
+    let s = serve(With {
+        ops: Some(f.clone()),
+        ..Default::default()
+    })
+    .await;
+    let c = s.client().await;
+    (s, c)
+}
+
+/// The client's answer and the handle's are the same, as `Debug` shows them, and when `f` is
+/// given, the operation was asked the same both times.
+async fn alike<T: std::fmt::Debug>(
+    f: Option<&Fake>,
+    client: impl Future<Output = T>,
+    handle: impl Future<Output = T>,
+) -> String {
+    let client = format!("{:?}", client.await);
+    assert_eq!(client, format!("{:?}", handle.await));
+    if let Some(f) = f {
+        let asked = f.asked.lock().unwrap();
+        assert_eq!(asked[asked.len() - 2], asked[asked.len() - 1]);
+    }
+    client
+}
+
+const PEER: Option<std::net::SocketAddr> = Some(std::net::SocketAddr::new(
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 7)),
+    7445,
+));
+
+fn file_join() -> crate::FileKeyJoin {
+    crate::FileKeyJoin {
+        node: n("n2"),
+        token_id: "t1".into(),
+        token_secret: crate::Secret::new(b"secret".to_vec()),
+        csr_der: vec![1, 2],
+        peer: PEER,
+    }
+}
+
+/// Every operation of the signing and joining, the key and the backup, across the socket, asked
+/// with what it was given and answering what the handle answers (spec test 18), done and
+/// refused: each answer's type carries its failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_operation_crosses_the_socket_with_its_arguments_and_answer() {
+    use crate::{BackupOperations as _, Operations as _, PlatformKeyOperations as _};
+    let f = Arc::new(Fake {
+        backup: std::sync::Mutex::new(Some(vec![5; 3])),
+        ..Default::default()
+    });
+    let (s, c) = served_with(&f).await;
+    let h = handle(&s, &f);
+    let uid = uuid::Uuid::from_u128(5);
+    let project = torngat_api::Scope::Project {
+        org: n("o"),
+        project: n("p"),
+    };
+    for refused in [
+        None,
+        Some((|| OpError::Refused("no".into())) as fn() -> OpError),
+    ] {
+        f.refuse(refused);
+        let shown = alike(
+            Some(&f),
+            c.renew_certificate(n("n2"), uid, vec![1]),
+            h.renew_certificate(n("n2"), uid, vec![1]),
+        )
+        .await;
+        assert_eq!(shown.starts_with("Ok("), refused.is_none(), "{shown}");
+        for controller in [vec![], vec![4]] {
+            alike(
+                Some(&f),
+                c.first_certificates(n("n2"), vec![1], vec![2], controller.clone()),
+                h.first_certificates(n("n2"), vec![1], vec![2], controller),
+            )
+            .await;
+        }
+        alike(
+            Some(&f),
+            c.join_file_key(file_join()),
+            h.join_file_key(file_join()),
+        )
+        .await;
+        let tpm = || crate::TpmJoin {
+            node: n("n3"),
+            token_id: "t2".into(),
+            token_secret: crate::Secret::new(b"s2".to_vec()),
+            csr_der: vec![1],
+            ek_cert_der: vec![2],
+            ak_public: vec![3],
+            node_key_public: vec![4],
+            root_disk: 2,
+        };
+        let challenge = c.join_begin(tpm()).await;
+        alike(Some(&f), async { challenge }, h.join_begin(tpm())).await;
+        if refused.is_none() {
+            let c1 = c.join_begin(tpm()).await.unwrap();
+            assert_eq!(
+                (c1.challenge_id, c1.id_object, c1.encrypted_secret, c1.nonce),
+                ("c1".into(), vec![1], vec![2], vec![3])
+            );
+        }
+        for boot in [true, false] {
+            let answer = || crate::TpmAnswer {
+                challenge_id: "c1".into(),
+                activated_secret: crate::Secret::new(b"act".to_vec()),
+                certify_attest: vec![1],
+                certify_signature: vec![2],
+                boot: boot.then(|| crate::BootQuote {
+                    quote: vec![3],
+                    signature: vec![4],
+                    pcr7: vec![5],
+                    pcr11: vec![6],
+                    event_log: vec![7; 1000],
+                }),
+                peer: PEER,
+            };
+            alike(Some(&f), c.join_finish(answer()), h.join_finish(answer())).await;
+        }
+        alike(
+            Some(&f),
+            c.join_resume(n("n2"), vec![1], PEER),
+            h.join_resume(n("n2"), vec![1], PEER),
+        )
+        .await;
+        alike(
+            Some(&f),
+            c.join_renew_with_token(crate::Secret::new(b"tok".to_vec()), vec![1], None),
+            h.join_renew_with_token(crate::Secret::new(b"tok".to_vec()), vec![1], None),
+        )
+        .await;
+        for role in [
+            torngat_pki::ServerRole::Controller,
+            torngat_pki::ServerRole::Api,
+        ] {
+            alike(
+                Some(&f),
+                c.server_certificate(role, vec![1]),
+                h.server_certificate(role, vec![1]),
+            )
+            .await;
+        }
+        let key = c
+            .volume_key(n("n2"), uid, project.clone(), n("v"), uid)
+            .await;
+        let shown = alike(
+            Some(&f),
+            async { key },
+            h.volume_key(n("n2"), uid, project.clone(), n("v"), uid),
+        )
+        .await;
+        assert!(shown.starts_with("VolumeKeyAnswer { writes: 1"), "{shown}");
+        if refused.is_none() {
+            let key = c
+                .volume_key(n("n2"), uid, project.clone(), n("v"), uid)
+                .await;
+            assert_eq!(*key.key.unwrap().expose(), KEY);
+        }
+        alike(Some(&f), c.make_backup(), h.make_backup()).await;
+        assert_eq!(c.fault(), None);
+    }
+    s.stop().await;
+}
+
+/// Every error an operation gives crosses the socket as itself, as the handle gives it (spec
+/// test 18, each refusal kind; `Volume.Key`'s with its count of writes), and none is a fault the
+/// client ends on: no refusal is a `FAILED_PRECONDITION` status, the protocol number's refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_refusal_of_an_operation_crosses_the_socket_as_itself() {
+    use crate::{Operations as _, PlatformKeyOperations as _};
+    let f = Arc::new(Fake::default());
+    let (s, c) = served_with(&f).await;
+    let h = handle(&s, &f);
+    let uid = uuid::Uuid::from_u128(5);
+    let all: &[fn() -> OpError] = &[
+        || OpError::Refused("refused".into()),
+        || OpError::Holds(crate::on_node::HOLDS.to_vec()),
+        || OpError::Conflict("conflict".into()),
+        || OpError::Denied("denied".into()),
+        || OpError::Invalid("invalid".into()),
+        || OpError::Unavailable("unavailable".into()),
+        || OpError::Unimplemented("unimplemented".into()),
+        || OpError::Exists("exists".into()),
+        || OpError::NotFound("not found".into()),
+        || OpError::Exhausted("exhausted".into()),
+        || OpError::Member(torngat_members::MemberError::Contended),
+        || OpError::Store(StoreError::NotLeader { leader: Some(3) }),
+        || OpError::Store(StoreError::Unavailable),
+        || OpError::Internal("internal".into()),
+        || OpError::Lost("lost".into()),
+    ];
+    for e in all {
+        f.refuse(Some(*e));
+        let shown = alike(
+            Some(&f),
+            c.renew_certificate(n("n2"), uid, vec![1]),
+            h.renew_certificate(n("n2"), uid, vec![1]),
+        )
+        .await;
+        assert_eq!(shown, format!("{:?}", Err::<(), _>(e())));
+        let shown = alike(
+            Some(&f),
+            c.volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid),
+            h.volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid),
+        )
+        .await;
+        assert_eq!(
+            shown,
+            format!("VolumeKeyAnswer {{ writes: 1, key: Err({:?}) }}", e())
+        );
+        assert_eq!(c.fault(), None, "{shown}");
+    }
+    s.stop().await;
+}
+
+/// The three operations of S2-2 across the socket give what the handle gives, on a real store:
+/// a controller's own node refused, a node not there, a volume not there (spec test 18).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_operations_of_s2_2_cross_the_socket_as_the_handle_gives_them() {
+    let s = serve(With::default()).await;
+    let c = s.client().await;
+    let h = Seam::serving(s.store.clone(), Some(n("n1")));
+    let record = || torngat_pki::RenewalTokenRecord {
+        secret_sha256: "ab".repeat(32),
+        create_time: time::OffsetDateTime::from_unix_timestamp(1).unwrap(),
+        expire_time: time::OffsetDateTime::from_unix_timestamp(2).unwrap(),
+    };
+    for node in ["n1", "n2"] {
+        let removed = alike(None, c.remove_node(&n(node)), h.remove_node(&n(node))).await;
+        let token = alike(
+            None,
+            c.renewal_token(&n(node), record()),
+            h.renewal_token(&n(node), record()),
+        )
+        .await;
+        // The controller's own node: both refused.
+        if node == "n1" {
+            assert!(removed.starts_with("Err(Refused("), "{removed}");
+            assert!(token.starts_with("Err(Refused("), "{token}");
+        }
+    }
+    let project = torngat_api::Scope::Project {
+        org: n("o"),
+        project: n("p"),
+    };
+    let uid = uuid::Uuid::now_v7();
+    alike(
+        None,
+        c.destroy_volume_key(&project, &n("v"), uid),
+        h.destroy_volume_key(&project, &n("v"), uid),
+    )
+    .await;
+    assert_eq!(c.fault(), None);
+    s.stop().await;
+}
+
+/// Spec E2 and Q413 a: a join whose answer is lost (the connection cut while it runs) is an
+/// unknown outcome to its caller, never a refusal; the operation runs to its end all the same,
+/// and the node's next call, `Join.Resume`, is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_whose_answer_is_lost_runs_to_its_end_and_is_resumed() {
+    use crate::Operations as _;
+    let pause = Arc::new(Pause::default());
+    let f = Arc::new(Fake {
+        hold: Some(pause.clone()),
+        ..Default::default()
+    });
+    let (s, c) = served_with(&f).await;
+    let join = tokio::spawn({
+        let c = c.clone();
+        async move { c.join_file_key(file_join()).await }
+    });
+    pause.reached.notified().await;
+    cut_all(&s.conns);
+    let lost = join.await.unwrap();
+    assert!(
+        matches!(lost, Err(OpError::Store(StoreError::Unavailable))),
+        "{lost:?}"
+    );
+    assert_eq!(f.ended(), 0);
+    pause.go.add_permits(1);
+    eventually(async || f.ended() == 1).await;
+    let resumed = c.join_resume(n("n2"), vec![1, 2], PEER).await;
+    assert!(resumed.is_ok(), "{resumed:?}");
+    assert_eq!(c.fault(), None);
+    s.stop().await;
+}
+
+/// Q384 a, Q413 a: a `Volume.Key` whose answer is lost counts 2 writes (the most it can have
+/// made, charged to the node), its key an unknown outcome; the operation runs to its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_volume_key_whose_answer_is_lost_is_charged_two_writes() {
+    use crate::PlatformKeyOperations as _;
+    let pause = Arc::new(Pause::default());
+    let f = Arc::new(Fake {
+        hold: Some(pause.clone()),
+        ..Default::default()
+    });
+    let (s, c) = served_with(&f).await;
+    let uid = uuid::Uuid::from_u128(5);
+    let ask = {
+        let c = c.clone();
+        tokio::spawn(async move {
+            c.volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid)
+                .await
+        })
+    };
+    pause.reached.notified().await;
+    cut_all(&s.conns);
+    let lost = ask.await.unwrap();
+    assert_eq!(lost.writes, 2);
+    assert!(
+        matches!(lost.key, Err(OpError::Store(StoreError::Unavailable))),
+        "{lost:?}"
+    );
+    pause.go.add_permits(1);
+    eventually(async || f.ended() == 1).await;
+    // Answered, it counts what the operation counted.
+    let given = c
+        .volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid)
+        .await;
+    assert_eq!((given.writes, *given.key.unwrap().expose()), (1, KEY));
+    s.stop().await;
+}
+
+/// Spec test 20: a backup crosses whole (of more than one chunk), as no backup without a
+/// recovery code, or as its error, as the handle gives each; without the operation it is
+/// refused as the handle refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_crosses_whole_or_not_at_all() {
+    use crate::BackupOperations as _;
+    let sealed: Vec<u8> = (0..torngat_proto::seam::MAX_BACKUP_CHUNK * 2 + 5)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let f = Arc::new(Fake {
+        backup: std::sync::Mutex::new(Some(sealed.clone())),
+        ..Default::default()
+    });
+    let (s, c) = served_with(&f).await;
+    let h = handle(&s, &f);
+    assert_eq!(c.make_backup().await.unwrap(), Some(sealed));
+    *f.backup.lock().unwrap() = None;
+    alike(Some(&f), c.make_backup(), h.make_backup()).await;
+    f.refuse(Some(|| {
+        OpError::Store(StoreError::NotLeader { leader: Some(2) })
+    }));
+    alike(Some(&f), c.make_backup(), h.make_backup()).await;
+    s.stop().await;
+
+    let s = serve(With::default()).await;
+    let c = s.client().await;
+    let h = Seam::serving(s.store.clone(), None);
+    let shown = alike(None, c.make_backup(), h.make_backup()).await;
+    assert!(shown.contains("Unimplemented"), "{shown}");
+    s.stop().await;
+}
+
+/// Spec test 20: one backup at a time on the server too: a second asked while one is made is
+/// answered `conflict` with the API's text (which the API answers `ABORTED`, as before the seam),
+/// and the first ends whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_backup_at_once_is_refused() {
+    use crate::BackupOperations as _;
+    let pause = Arc::new(Pause::default());
+    let f = Arc::new(Fake {
+        hold: Some(pause.clone()),
+        backup: std::sync::Mutex::new(Some(vec![1; 10])),
+        ..Default::default()
+    });
+    let (s, c) = served_with(&f).await;
+    let first = tokio::spawn({
+        let c = c.clone();
+        async move { c.make_backup().await }
+    });
+    pause.reached.notified().await;
+    let second = c.make_backup().await;
+    assert_eq!(
+        format!("{second:?}"),
+        format!("Err(Conflict({:?}))", crate::BACKUP_BUSY)
+    );
+    pause.go.add_permits(1);
+    assert_eq!(first.await.unwrap().unwrap(), Some(vec![1; 10]));
+    // Once it ended, the next is made.
+    assert_eq!(c.make_backup().await.unwrap(), Some(vec![1; 10]));
+    s.stop().await;
+}
+
+/// No operation answers `FAILED_PRECONDITION` as a status: the client takes that code as the
+/// protocol number's refusal and its program ends on it (S2-5b's pre-PR review). The server's
+/// files name it once, in the gate's check of the number; an operation's refusal is inside its
+/// answer (`every_refusal_of_an_operation_crosses_the_socket_as_itself`).
+#[test]
+fn no_operation_answers_failed_precondition_as_a_status() {
+    let (_, found) =
+        crate::tests::scan("src/server", &["failed_precondition", "FailedPrecondition"]);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("mod.rs"), "{found:#?}");
+}
+
+/// Spec test 21, in the way of `no_control_rpc_carries_the_cluster_keys`: the seam's server,
+/// client and wire name neither the CA's key nor the platform key, nor what holds them; a scan
+/// of the source without its tests, not a proof (a key reached under another name would pass).
+#[test]
+fn no_seam_message_carries_the_cluster_keys() {
+    for dir in ["src/server", "src/client", "src/wire"] {
+        let (files, found) = crate::tests::scan(
+            dir,
+            &[
+                "ca_key",
+                "ca.key",
+                "platform_key",
+                "PlatformKey::",
+                "keys::PlatformKey",
+                "Ca::",
+                "pki::Ca",
+                "controller_keys",
+                "ControllerKeys",
+                "ControllerSecrets",
+            ],
+        );
+        assert!(files > 0, "{dir}");
+        assert!(found.is_empty(), "{found:#?}");
     }
 }

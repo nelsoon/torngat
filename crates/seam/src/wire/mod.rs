@@ -14,8 +14,8 @@
 //! ([`WireError`]), never taken as a default: the server answers it `INVALID_ARGUMENT`. A refusal
 //! names no value: not even the segment of a key that is not one.
 //!
-//! The server and the client (S2-5b), the operations' arguments and answers and `Backup.Make`
-//! (S2-5c) use these.
+//! The server and the client (S2-5b) use these; the operations' arguments and answers and
+//! `Backup.Make`'s stream (S2-5c) are in `operations.rs`.
 
 use std::sync::Arc;
 
@@ -31,8 +31,11 @@ use torngat_store::{
 
 use crate::OpError;
 
+mod operations;
 #[cfg(test)]
 mod tests;
+
+pub use operations::{BackupAssembly, BackupFirst, backup_first, backup_parts, node_from_wire};
 
 /// A seam message that does not convert. Its text names no value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

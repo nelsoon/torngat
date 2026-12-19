@@ -23,9 +23,13 @@ pub const WATCHES: usize = 16;
 /// View streams open on one connection.
 pub const VIEWS: usize = 2;
 
-/// Full readings in flight on one socket, all its connections together: `ReadPrefixes` and
-/// `ReadBehindLeader`.
+/// Full readings in flight on one socket, all its connections together: `ReadPrefixes`,
+/// `ReadBehindLeader` and `Backup.Make` (S2-5c).
 pub const FULL_READINGS: usize = 4;
+
+/// Backups in flight on one socket, among its full readings: one at a time, as the API makes
+/// them; a second is answered `conflict` (`torngat_seam::BACKUP_BUSY`), not refused by status.
+pub const BACKUPS: usize = 1;
 
 /// The time a call has to answer, as the control endpoint's (`crates/controller/src/lib.rs`). A
 /// time a call names that is longer (`within_ms`, `ConfirmWithin`) is cut to it.

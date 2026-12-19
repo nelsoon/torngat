@@ -114,6 +114,11 @@ service Store {
 
 // The controller program's named operations, for the serving caller only. The scheduling program
 // has none. The list is pinned (`the_seam_s_calls_are_the_pinned_list`).
+//
+// Each runs to its end once the server began it, also when its caller went away, and holds its
+// place among the calls in flight until its answer is sent. A refusal is inside the answer
+// (`OpFailure`), never a status: no operation answers `FAILED_PRECONDITION`, which is the
+// protocol number's refusal only.
 service Operations {
   rpc VolumeDestroyKey(VolumeRequest) returns (OpAnswer);
   rpc NodeRenewalToken(RenewalTokenRequest) returns (RenewalTokenAnswer);
@@ -127,7 +132,11 @@ service Operations {
   rpc JoinRenewWithToken(RenewWithTokenRequest) returns (CertificateAnswer);
   rpc ServerCertificate(ServerCertificateRequest) returns (CertificateAnswer);
   rpc VolumeKey(VolumeKeyRequest) returns (VolumeKeyAnswer);
-  // The first part says whether a backup comes and its length; chunks follow.
+  // The first part says whether a backup comes and its length; chunks follow, adding up to that
+  // length exactly: a stream that goes past it, or ends before it, is a lost answer. One at a
+  // time on the server: a second asked meanwhile is answered `failed { conflict }`, with the
+  // text the API gives for a backup asked while another is made. It holds a full reading's
+  // place too.
   rpc BackupMake(BackupRequest) returns (stream BackupPart);
 }
 
