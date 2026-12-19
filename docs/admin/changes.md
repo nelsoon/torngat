@@ -26,6 +26,16 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Many requests at once from one address are no longer held back
+
+- More than about ten requests at once from one address, with a valid key, no longer get `429` ("too many failed
+  authentications from this address"): only refused requests count towards that limit.
+- One address may have 128 requests being authenticated at once on a controller's network listener. One more gets
+  `429 RESOURCE_EXHAUSTED`, "too many requests from this address are being authenticated at once: retry", with
+  `Retry-After: 1`. Nothing was done and it counts nothing: send it again (see [Install](install.md)). The
+  loopback listener has no such cap.
+- Nothing to do on update.
+
 ## A setting for the node write budget
 
 - `torngat node-writes show` and `torngat node-writes set` read and change how many writes to the cluster's store
