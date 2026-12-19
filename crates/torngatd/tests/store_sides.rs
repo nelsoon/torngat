@@ -688,6 +688,8 @@ const SERVING_READS: &[&str] = &[
     "platform/settings/level",
     "platform/settings/newnodes",
     "platform/settings/nodestreams",
+    // The node write budget's setting (#158): the API reads and writes it; nothing else yet.
+    "platform/settings/nodewrites",
     "platform/settings/tpm",
     "platform/storagepools",
     "platform/synchistory",
@@ -713,6 +715,8 @@ const SERVING_WRITES: &[&str] = &[
     "platform/settings/images",
     "platform/settings/newnodes",
     "platform/settings/nodestreams",
+    // The node write budget's setting (#158): the API reads and writes it; nothing else yet.
+    "platform/settings/nodewrites",
     "platform/settings/tpm",
     "platform/storagepools",
     "platform/synchistory",
