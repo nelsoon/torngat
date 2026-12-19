@@ -670,10 +670,10 @@ pub(crate) async fn follow_roles(
                     // the record a standby's, and the update says so.
                     Err(e @ (OpError::Refused(_) | OpError::Invalid(_))) => {
                         let why = format!("node {node} cannot be made a controller now: {e}");
-                        let whole = live
+                        let Some((n, u)) = live
                             .zip(undo)
-                            .filter(|(n, u)| u.generation == n.metadata.generation);
-                        let Some((n, u)) = whole else {
+                            .filter(|(n, u)| u.generation == n.metadata.generation)
+                        else {
                             return Err(not_made_controller(node, id, &why));
                         };
                         match write_spec(st, n.clone(), rev, u.before.clone()).await {
