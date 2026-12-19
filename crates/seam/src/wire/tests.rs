@@ -431,8 +431,8 @@ fn an_unset_field_is_refused() {
         precondition: None,
     };
     assert!(super::required::<Precondition>(delete.precondition, "a precondition").is_err());
-    let transact = v1::TransactRequest { transaction: None };
-    assert!(super::required::<Transaction>(transact.transaction, "a transaction").is_err());
+    let request = v1::TransactRequest { transaction: None };
+    assert!(super::required::<Transaction>(request.transaction, "a transaction").is_err());
     // Set, each converts.
     let set = Some(Precondition::Absent.to_wire());
     assert_eq!(
