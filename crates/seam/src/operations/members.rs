@@ -22,7 +22,10 @@
 //! Not covered (S2-N7): the controller program takes the serving program's word for who asked, and
 //! reads node records the serving program writes. A taken-over serving program that writes a
 //! node's roles first has a member made for it (its record's key is the identity's, never the
-//! caller's), or marked `removing`; and it names the administrator of a forced end.
+//! caller's), or marked `removing` (a standby's by `Members.Renew` too); one that writes a node's
+//! `spec.peer_address` first has any address other members can reach set on its member while it is
+//! `adding` (`Members.SetAddress`; the pinned peer key still decides who may answer there); and it
+//! names the administrator of a forced end.
 
 use std::net::SocketAddr;
 

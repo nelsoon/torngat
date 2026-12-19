@@ -1236,7 +1236,9 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   `AdminKeys.Replace` writes only over the revision read. Limit (S2-N7): the controller
   program takes the serving program's word for who asked and reads the node records it writes,
   so a taken-over serving program can have a member made or marked by writing a node's roles
-  first, replace the administrator keys, end a wait under any fingerprint and set the hold
+  first, have any reachable peer address set on a member still `adding` by writing the node's
+  `spec.peer_address` first (its pinned peer key still decides who may answer there), replace
+  the administrator keys, end a wait under any fingerprint and set the hold
   (docs/SECURITY-NOTES.md, the three programs).
 - **The operations that sign** (S2-3a-1, owner's decisions Q363 a, Q365 c, Q366 a; built, in
   one process): `Node.RenewCertificate` and `Member.FirstCertificates`. `crates/seam` defines
@@ -1364,7 +1366,7 @@ removed the accessor), and `the_serving_program_names_no_key_and_no_store_file` 
 no serving function reaches the store itself, the accessor is named nowhere, no method of `Seam`
 answers the store or Raft, and the serving files name no key, key holder, CA or store file but
 what it lists until S2-6: the `Controller` value in the control service and in the clean-up of
-uploads, `OwnNode` in the server certificates' renewer). The handle has no `raft()`: the node index and the `Sync`
+uploads, `OwnNode` and `pki` in the server certificates' renewer). The handle has no `raft()`: the node index and the `Sync`
 streams read Raft's view through `Seam::view` (this replica's id, the leader it knows, whether
 it votes, its group and progress, a wait for an applied index, and the changes). The lists of
 the planned seam are the step 2 spec's; the scan shows where the code differs from them:

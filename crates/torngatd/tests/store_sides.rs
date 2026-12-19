@@ -2033,9 +2033,9 @@ const BUILT_BY: &[(&str, &str)] = &[];
 
 /// S2-2 (spec-144-step2 5.3, test 2's ground): no function of the serving side calls a method of
 /// the store itself or names a store (the type, a field or a binding of one): it reaches the
-/// store through its handle, `torngat_seam::Seam`, whose every call is checked against its lists,
-/// or hands it to an operation not built yet through `Seam::unbuilt_operation`, which names no
-/// store. Functions shared with another side count (they take `&impl Kv`).
+/// store through its handle, `torngat_seam::Seam`, whose every call is checked against its lists
+/// (since S2-3c there is no accessor for an operation not built yet). Functions shared with another
+/// side count (they take `&impl Kv`).
 #[test]
 fn the_serving_side_calls_no_store_but_through_the_seam() {
     let serving = serving_sites();
