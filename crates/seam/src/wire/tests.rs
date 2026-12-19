@@ -401,3 +401,97 @@ fn an_unknown_kind_is_refused() {
     let failure = v1::StoreFailure::decode(&newer[..]).expect("unknown fields are skipped");
     refused(StoreError::from_wire(failure).map(drop));
 }
+
+/// A refusal names no value: the text of a key or a prefix that is not one does not echo it.
+#[test]
+fn a_refused_key_is_not_echoed() {
+    for k in ["compute/Secret-Value", "Secret-Value/a", "compute/se cret"] {
+        for e in [
+            Key::from_wire(k.into()).expect_err("not a key"),
+            Prefix::from_wire(k.into()).expect_err("not a prefix"),
+        ] {
+            let shown = format!("{e} {e:?}");
+            assert!(!shown.contains("ecret"), "{shown}");
+        }
+    }
+}
+
+/// An unset message field is refused, never taken as its default: a `Put` or a `Delete` without
+/// its precondition, a `Transact` without its transaction.
+#[test]
+fn an_unset_field_is_refused() {
+    let put = v1::PutRequest {
+        key: "compute/a".into(),
+        value: vec![1],
+        precondition: None,
+    };
+    assert!(super::required::<Precondition>(put.precondition, "a precondition").is_err());
+    let delete = v1::DeleteRequest {
+        key: "compute/a".into(),
+        precondition: None,
+    };
+    assert!(super::required::<Precondition>(delete.precondition, "a precondition").is_err());
+    let transact = v1::TransactRequest { transaction: None };
+    assert!(super::required::<Transaction>(transact.transaction, "a transaction").is_err());
+    // Set, each converts.
+    let set = Some(Precondition::Absent.to_wire());
+    assert_eq!(
+        super::required::<Precondition>(set, "a precondition"),
+        Ok(Precondition::Absent)
+    );
+}
+
+/// A group is one log entry's changes: a list of several revisions, or none, is not sent as one
+/// (it becomes a group every receiver refuses), and a `Holds` that names nothing is refused (the
+/// operation never gives one).
+#[test]
+fn a_group_of_several_revisions_and_an_empty_holds_are_refused() {
+    let event = |revision| Event {
+        key: key("compute/a"),
+        revision,
+        value: None,
+    };
+    for events in [vec![event(3), event(4)], vec![]] {
+        assert!(Vec::<Event>::from_wire(events.to_wire()).is_err());
+    }
+    let holds = v1::OpFailure {
+        kind: Some(v1::op_failure::Kind::Holds(v1::Holds { what: vec![] })),
+    };
+    assert!(OpError::from_wire(holds).is_err());
+}
+
+/// A read or a watch of the most prefixes, each of the store's longest key, fits its request's
+/// bound: `ReadPrefixes`, `Watch`'s subscription and `ReadBehindLeader`.
+#[test]
+fn the_most_prefixes_of_the_longest_key_fit_their_bounds() {
+    assert_eq!(seam::MAX_KEY_BYTES, MAX_KEY_LEN);
+    let longest = |i: usize| {
+        let mut p = format!("compute/{i:02}");
+        while p.len() < MAX_KEY_LEN {
+            let room = (MAX_KEY_LEN - p.len() - 1).min(63);
+            p = format!("{p}/{}", "k".repeat(room));
+        }
+        p
+    };
+    let all: Vec<String> = (0..seam::MAX_PREFIXES).map(longest).collect();
+    assert!(all.iter().all(|p| p.len() == MAX_KEY_LEN));
+    assert_eq!(
+        prefixes(all.clone()).expect("prefixes").len(),
+        seam::MAX_PREFIXES
+    );
+    let read = v1::PrefixesRequest {
+        prefixes: all.clone(),
+    };
+    assert!(read.encoded_len() <= seam::max_bytes::<v1::PrefixesRequest>().expect("bound"));
+    let watch = v1::WatchRequest {
+        request: Some(v1::watch_request::Request::Subscribe(read)),
+    };
+    assert!(watch.encoded_len() <= seam::max_bytes::<v1::WatchRequest>().expect("bound"));
+    let behind = v1::ReadBehindLeaderRequest {
+        prefixes: all,
+        within_ms: u64::MAX,
+    };
+    assert!(
+        behind.encoded_len() <= seam::max_bytes::<v1::ReadBehindLeaderRequest>().expect("bound")
+    );
+}

@@ -8,8 +8,9 @@
 //! error other than the store's comes back as an [`OpError::Internal`] of the same text.
 //!
 //! A message that does not convert (a key that is not one, a kind this version does not know, a
-//! `oneof` left unset, more prefixes than [`MAX_PREFIXES`]) is refused ([`WireError`]), never
-//! taken as a default: the server answers it `INVALID_ARGUMENT`. A refusal names no value.
+//! `oneof` or a message field left unset, more prefixes than [`MAX_PREFIXES`]) is refused
+//! ([`WireError`]), never taken as a default: the server answers it `INVALID_ARGUMENT`. A refusal
+//! names no value: not even the segment of a key that is not one.
 //!
 //! The server and the client (S2-5b), the operations' arguments and answers and `Backup.Make`
 //! (S2-5c) use these.
@@ -18,7 +19,7 @@ use std::sync::Arc;
 
 use torngat_proto::seam::{MAX_PREFIXES, v1};
 use torngat_store::{
-    Condition, Event, FailedCondition, Key, Operation, Precondition, Prefix, StoreError,
+    Condition, Event, FailedCondition, Key, KeyError, Operation, Precondition, Prefix, StoreError,
     Transaction, Unconfirmed, Versioned,
 };
 
@@ -41,6 +42,23 @@ fn unknown(what: &str) -> WireError {
     refused(format!("{what} of a kind this version does not know"))
 }
 
+/// A message field that must be set (one that is not `optional` in `seam.proto`): unset, it is
+/// refused, never taken as its default.
+pub fn required<T: Wire>(field: Option<T::Message>, what: &str) -> Result<T, WireError> {
+    T::from_wire(field.ok_or_else(|| refused(format!("{what} left unset")))?)
+}
+
+/// A key or a prefix that is not one, said without its text.
+fn not_a_key(what: &str, e: KeyError) -> WireError {
+    let why = match e {
+        KeyError::Empty => "an empty segment",
+        KeyError::BadChar(_) => "a forbidden character",
+        KeyError::SegmentTooLong => "a segment too long",
+        KeyError::TooLong => "too long",
+    };
+    refused(format!("not {what}: {why}"))
+}
+
 /// A type the seam carries, and its message.
 pub trait Wire: Sized {
     type Message;
@@ -54,7 +72,7 @@ impl Wire for Key {
         self.into()
     }
     fn from_wire(key: String) -> Result<Self, WireError> {
-        Key::try_from(key).map_err(|e| refused(format!("not a key: {e}")))
+        Key::try_from(key).map_err(|e| not_a_key("a key", e))
     }
 }
 
@@ -66,7 +84,7 @@ impl Wire for Prefix {
     fn from_wire(prefix: String) -> Result<Self, WireError> {
         let mut segments = prefix.split('/');
         let first = segments.next().unwrap_or_default();
-        Prefix::new(first, segments).map_err(|e| refused(format!("not a prefix: {e}")))
+        Prefix::new(first, segments).map_err(|e| not_a_key("a prefix", e))
     }
 }
 
@@ -125,8 +143,7 @@ impl Wire for (Key, Versioned) {
         }
     }
     fn from_wire(m: v1::Row) -> Result<Self, WireError> {
-        let value = m.value.ok_or_else(|| refused("a row without a value"))?;
-        Ok((Key::from_wire(m.key)?, Versioned::from_wire(value)?))
+        Ok((Key::from_wire(m.key)?, required(m.value, "a row's value")?))
     }
 }
 
@@ -201,7 +218,9 @@ impl Wire for Operation {
 
 /// As the caller made it, its version too: the store's own check refuses what breaks its rules
 /// (a version it does not know, a transaction over its limits), with the error it gives in one
-/// process.
+/// process. `from_wire` is a relay: its literal rebuilds the caller's transaction as it came
+/// and makes none of its own, so it is not among the places the store's tests allow to make one
+/// (`a_transaction_entry_is_made_only_where_allowed`).
 impl Wire for Transaction {
     type Message = v1::Transaction;
     fn to_wire(self) -> v1::Transaction {
@@ -228,13 +247,17 @@ impl Wire for Transaction {
     }
 }
 
-/// The changes of one log entry, as a watch gives them: one revision, never empty.
+/// The changes of one log entry, as a watch gives them: one revision, never empty. A list that is
+/// not one entry's (empty, or of several revisions; the store's watch gives neither) becomes an
+/// empty group, which every receiver refuses: a change is never sent under another's revision.
 impl Wire for Vec<Event> {
     type Message = v1::Group;
     fn to_wire(self) -> v1::Group {
+        let revision = self.first().map_or(0, |e| e.revision);
+        let one_entry = self.iter().all(|e| e.revision == revision);
         v1::Group {
-            revision: self.first().map_or(0, |e| e.revision),
-            events: self
+            revision,
+            events: if one_entry { self } else { vec![] }
                 .into_iter()
                 .map(|e| v1::Event {
                     key: e.key.to_wire(),
@@ -393,6 +416,10 @@ impl Wire for OpError {
         Ok(
             match m.kind.ok_or_else(|| unknown("an operation's error"))? {
                 Kind::Refused(m) => OpError::Refused(m),
+                // Never empty: the operation gives `Holds` only when something keeps the node.
+                Kind::Holds(h) if h.what.is_empty() => {
+                    return Err(refused("a node kept by nothing"));
+                }
                 Kind::Holds(h) => OpError::Holds(
                     h.what
                         .iter()

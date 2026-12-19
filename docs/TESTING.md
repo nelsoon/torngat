@@ -95,7 +95,9 @@ changes `seam.proto` appends to `crates/proto/proto/seam.proto.hashes` a line wi
 the file's SHA-256 and "number raised: …" (no "same number" line is accepted); the test prints the
 line to add. The same file checks that every message of a seam call has a bound in the codec's
 table (`every_seam_message_has_a_bound`), that the calls are the pinned list
-(`the_seam_s_calls_are_the_pinned_list`), and the encoding by known answers.
+(`the_seam_s_calls_are_the_pinned_list`), that no field is a cluster key
+(`no_seam_field_is_a_cluster_key`), and the encoding by known answers, which change only with
+the protocol number.
 
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
 test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).

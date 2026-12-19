@@ -93,7 +93,8 @@ fn every_seam_message_has_a_bound() {
 
 /// The seam's calls are exactly these (spec test 4, H12). None changes Raft's voters, moves the
 /// lead or takes a snapshot. The operations come in the controller program's own names; the
-/// eight of member records, administrator keys and the level hold come with S2-5d.
+/// eight of member records, administrator keys and the level hold, and the scheduling caller's
+/// three (a lead, a barrier, a write pinned to both), come with S2-5d as protocol 2.
 #[test]
 fn the_seam_s_calls_are_the_pinned_list() {
     const STORE: &[&str] = &[
@@ -111,9 +112,6 @@ fn the_seam_s_calls_are_the_pinned_list() {
         "LocalGet",
         "ApplyReadIndex",
         "ReadBehindLeader",
-        "LeadToken",
-        "Barrier",
-        "TransactIn",
     ];
     const OPERATIONS: &[&str] = &[
         "Volume.DestroyKey",
@@ -147,8 +145,8 @@ fn the_seam_s_calls_are_the_pinned_list() {
     }
 }
 
-/// The encoding of two messages, byte by byte: the field numbers and the `oneof`s are the
-/// contract. Never edited: a change is a new protocol number with answers of its own.
+/// The encoding of three messages, byte by byte: the field numbers and the `oneof`s are the
+/// contract. Changed only with the protocol number.
 #[test]
 fn seam_messages_encode_as_known_answers() {
     let put = v1::PutRequest {
@@ -181,4 +179,84 @@ fn seam_messages_encode_as_known_answers() {
         message: Some(v1::watch_message::Message::Progress(9)),
     };
     assert_eq!(mark.encode_to_vec(), [0x18, 9]);
+}
+
+/// Neither the cluster CA's key nor the platform key is a field of any seam message: nothing
+/// outside the comments names one, every field of bytes (the form a raw or DER key would take) is
+/// one of these, and every field of PEM text is a certificate. A check of the file's text: a key
+/// sent under the name of a field listed here would pass it, which the protocol number's review
+/// is for.
+#[test]
+fn no_seam_field_is_a_cluster_key() {
+    let code: String = proto()
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or_default().to_lowercase() + "\n")
+        .collect();
+    for name in [
+        "ca_key",
+        "platform_key",
+        "private",
+        "signing",
+        "controllersecrets",
+        "controllerkeys",
+    ] {
+        assert!(!code.contains(name), "seam.proto names {name}");
+    }
+    let fields = |of: &str| -> BTreeSet<String> {
+        code.lines()
+            .map(|l| {
+                l.trim()
+                    .trim_start_matches("optional ")
+                    .trim_start_matches("repeated ")
+            })
+            .filter_map(|l| l.strip_prefix(of))
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    };
+    let bytes: BTreeSet<String> = [
+        // Store: the cluster's uid, stored values, a volume's uid.
+        "cluster",
+        "value",
+        "put",
+        "uid",
+        // Operations: an enrollment's id, CSRs and certificates, a node's public keys, a TPM's
+        // challenge and its answer, a join token's secret, a renewal token, a boot quote.
+        "caller",
+        "csr_der",
+        "cert_der",
+        "peer_csr_der",
+        "controller_csr_der",
+        "token_secret",
+        "ek_cert_der",
+        "ak_public",
+        "node_key_public",
+        "id_object",
+        "encrypted_secret",
+        "nonce",
+        "quote",
+        "signature",
+        "pcr7",
+        "pcr11",
+        "event_log",
+        "activated_secret",
+        "certify_attest",
+        "certify_signature",
+        "token",
+        // A volume's key, and a backup sealed for the recovery code.
+        "key",
+        "chunk",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(fields("bytes "), bytes);
+    let pem: BTreeSet<String> = fields("string ")
+        .into_iter()
+        .filter(|f| f.contains("pem"))
+        .collect();
+    assert_eq!(
+        pem,
+        BTreeSet::from(["ca_certificate_pem".to_owned(), "chain_pem".to_owned()])
+    );
 }

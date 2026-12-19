@@ -7,25 +7,43 @@
 // Version rule. `torngat_proto::seam::SEAM_PROTOCOL` is the only number accepted: the three
 // programs are one executable, so there is no reading of a previous or a next version. Every call
 // carries the number in its metadata (`torngat_proto::seam::SEAM_PROTOCOL_HEADER`); another
-// number, or none, is refused before the body is decoded. Every change of this file raises the
-// number (`seam.proto.hashes`, `crates/proto/tests/protocol_number.rs`); a change of meaning
-// without a change of the file raises it too.
+// number, or none, is refused before the body is decoded, with `FAILED_PRECONDITION` and the
+// server's number in the status's message. Every change of this file raises the number
+// (`seam.proto.hashes`, `crates/proto/tests/seam_protocol.rs`); a change of meaning without a
+// change of the file raises it too.
 //
-// Decoding. Unknown fields are skipped; an enum value, or a `oneof` left unset, that this version
-// does not know is refused (`INVALID_ARGUMENT`), never taken as a default. Each message has a
-// size bound, checked on its encoded bytes before decoding (`torngat_proto::seam::max_bytes`).
+// Decoding. Unknown fields are skipped. Nothing this version does not know, or the sender left
+// out, is taken as a default: an enum value it does not know, a `oneof` left unset and a message
+// field left unset (`PutRequest.precondition`, `DeleteRequest.precondition`,
+// `TransactRequest.transaction`, `VolumeRequest.scope`, `Certificate.not_after` and the like) are
+// refused (`INVALID_ARGUMENT`). Only a field marked `optional` may be left unset, and its comment
+// says what unset means. Each message has a size bound, checked on its encoded bytes before
+// decoding (`torngat_proto::seam::max_bytes`); the largest, `MAX_MESSAGE_BYTES`, is within
+// tonic's default limit of 4 MiB.
+//
+// Callers. Each call says which caller may make it: the serving program, the scheduling program,
+// or both (no word: both). The split is documented here only: nothing enforces it before S2-5b,
+// whose server holds an allow-list of methods per socket and refuses a method another caller's
+// with `PERMISSION_DENIED`, before its body is decoded.
 //
 // Answers. A call's own answer is `ok` or a typed failure inside the message (`StoreFailure`,
 // `OpFailure`), so that every error crosses as the variant and the text it had in one process.
 // gRPC's status is kept for what is not the call's answer: the version, a caller not allowed the
-// service, a bound, a message that does not decode, a server that stops. A write or an operation
-// whose answer is lost (a status in its place, a broken connection) is an unknown outcome to the
-// client, never a refusal: it may have been applied. A write or an operation the server began
-// runs to its end even when its caller went away; a read stops.
+// method, a bound, a message that does not decode, a server that stops.
 //
-// Secrets. Neither the cluster CA's key nor the platform key is a field of any message. What does
-// cross, in clear on the local socket: a volume's key (`VolumeKeyAnswer`), a join token's secret,
-// a renewal token, a TPM's activated secret, and the stored values a caller may read or write.
+// Unknown outcomes. For a write (`Put`, `Delete`, `Transact`) or an operation, every gRPC status
+// in place of its answer, and a connection lost before it, is an unknown outcome to the client,
+// never a refusal: the write or the operation may have been applied. So are a write's failures
+// `unavailable`, `closed`, `raft` and `io`. So that a refusal given in one process stays that
+// refusal and does not become a status, the client checks the sizes of values, transactions and
+// CSRs before it encodes them, and gives the refusal the store or the operation gives in one
+// process. A write or an operation the server began runs to its end even when its caller went
+// away; a read stops.
+//
+// Secrets. Neither the cluster CA's key nor the platform key is a field of any message
+// (`no_seam_field_is_a_cluster_key`). What does cross, in clear on the local socket: a volume's
+// key (`VolumeKeyAnswer`), a join token's secret, a renewal token, a TPM's activated secret, and
+// the stored values a caller may read or write.
 syntax = "proto3";
 
 package torngat.seam.v1;
@@ -42,10 +60,33 @@ service Store {
   rpc Put(PutRequest) returns (WriteAnswer);
   rpc Delete(DeleteRequest) returns (WriteAnswer);
   rpc Transact(TransactRequest) returns (WriteAnswer);
+  // Whether this replica leads, confirmed by a quorum, answering the read index: this replica has
+  // applied every entry up to it. Without `within`, by the store's own bounds, the answer is
+  // `index` or `failed`; with it, by those two bounds, `index` or `unconfirmed`. The client
+  // refuses the other form's failure (a `WireError`). A lost answer is late (`unavailable`
+  // without `within`, `quorum_late` with it), never `not_leader`.
   rpc ConfirmLeader(ConfirmRequest) returns (ConfirmAnswer);
   // Whether this replica has applied every entry up to an index, within a time.
   rpc WaitApplied(WaitAppliedRequest) returns (WaitAppliedAnswer);
-  // The first request subscribes; later ones ask for progress marks.
+  // A watch of this replica's changes under some prefixes.
+  //
+  // The request stream: its first message is `subscribe`, later ones are `progress`. A second
+  // `subscribe`, a `progress` before `subscribe`, or a request left unset is refused with
+  // `INVALID_ARGUMENT`. Closing the request side does not end the watch.
+  //
+  // The answer stream: `subscribed` first, once the store's watch exists, or `ended` in its place
+  // when the subscription is refused; then groups and marks. `ended` is always the last message:
+  // any other end of the stream (a status, a broken connection) is a lost connection, after
+  // which the client lists again.
+  //
+  // Marks (`WatchMessage.progress`). A mark i says that every group of this watch since
+  // `subscribed` whose revision is at most i was sent before it. It is a lower bound, not a
+  // delimiter: groups after i may have been sent before it too. Marks never go down; a client
+  // that waits for i waits for a mark of at least i. Group revisions and mark indexes are the
+  // same numbering (the store's log index). `progress(i)` is answered once this replica has
+  // applied i and every group of this watch up to i is sent; if i is not applied within a bound,
+  // the watch ends `ended { unavailable }`. The server also sends marks of its own, after this
+  // connection's writes (S2-5b).
   rpc Watch(stream WatchRequest) returns (stream WatchMessage);
   // This replica's Raft view, sent at each change, coalesced.
   rpc View(ViewRequest) returns (stream ViewState);
@@ -53,14 +94,9 @@ service Store {
   rpc LocalGet(KeyRequest) returns (LocalGetAnswer);
   // The serving caller only: a read index of the leader, applied on this replica.
   rpc ApplyReadIndex(ApplyReadIndexRequest) returns (ApplyReadIndexAnswer);
-  // The serving caller only: a read behind a read index of the leader, in pages.
+  // The serving caller only: a read behind a read index of the leader, in pages. Its failure is
+  // always `unavailable` (why it failed is for the server's log only).
   rpc ReadBehindLeader(ReadBehindLeaderRequest) returns (stream RowsPage);
-  // The scheduling caller only (#144 S2-4, S2-5d): this replica's lead now.
-  rpc LeadToken(LeadTokenRequest) returns (LeadTokenAnswer);
-  // The scheduling caller only: a blank entry behind every placement of an older fence.
-  rpc Barrier(BarrierRequest) returns (WriteAnswer);
-  // The scheduling caller only: a placement, a transaction pinned to a lead and to a fence.
-  rpc TransactIn(TransactInRequest) returns (WriteAnswer);
 }
 
 // The controller program's named operations, for the serving caller only. The scheduling program
@@ -133,7 +169,10 @@ message PrefixesRequest {
   repeated string prefixes = 1;
 }
 
-// One page of rows, in key order. A failure ends the stream; so does the last page.
+// One page of rows, in key order: the rows of one page are at most
+// `torngat_proto::seam::MAX_PAGE_BYTES` encoded. A page with `failed` ends the stream, and so
+// does the last page; a stream that ends otherwise, without `last = true`, is a failure (a lost
+// connection), never a complete answer.
 message RowsPage {
   repeated Row rows = 1;
   bool last = 2;
@@ -197,8 +236,7 @@ message WriteAnswer {
 }
 
 message ConfirmRequest {
-  // Without it, a confirmation by the store's own bounds, answering `confirmed`; with it, by
-  // these two, answering the read index or why it was not confirmed.
+  // Unset: a confirmation by the store's own bounds. Set: by these two.
   optional ConfirmWithin within = 1;
 }
 
@@ -209,10 +247,12 @@ message ConfirmWithin {
 
 message ConfirmAnswer {
   oneof answer {
-    Unit confirmed = 1;
-    uint64 index = 2;
-    UnconfirmedFailure unconfirmed = 3;
-    StoreFailure failed = 4;
+    // The read index, in both forms.
+    uint64 index = 1;
+    // With `within` only.
+    UnconfirmedFailure unconfirmed = 2;
+    // Without `within` only.
+    StoreFailure failed = 3;
   }
 }
 
@@ -225,12 +265,13 @@ message WaitAppliedAnswer {
   bool applied = 1;
 }
 
+// The rules of the two streams are at `rpc Watch`.
 message WatchRequest {
   oneof request {
     // First and once: the prefixes to watch.
     PrefixesRequest subscribe = 1;
-    // "Tell me when you have sent everything up to entry `index`" (#144, the scheduler's
-    // "caught up" across the socket): answered by a `Progress` on this stream, after the groups.
+    // "Tell me when you have sent every group up to entry i" (#144, the scheduler's "caught up"
+    // across the socket): answered by a mark of at least i.
     uint64 progress = 2;
   }
 }
@@ -247,15 +288,16 @@ message Group {
   repeated Event events = 2;
 }
 
+// The rules of the two streams are at `rpc Watch`.
 message WatchMessage {
   oneof message {
-    // The store's watch exists: a read sent after this is served after it.
+    // First: the store's watch exists, and a read sent after this is served after it.
     Unit subscribed = 1;
     Group group = 2;
-    // Every group up to this entry was sent before this message: the answer to a progress
-    // request, or the mark the server sends after one of this connection's writes.
+    // A mark: every group of this watch up to this entry was sent before it.
     uint64 progress = 3;
-    // The watch ended: fell behind (`watch_lagged`), closed, or refused.
+    // Last: the watch ended (fell behind, `watch_lagged`; closed; a progress not applied in
+    // time, `unavailable`), or in place of `subscribed`, was refused.
     StoreFailure ended = 4;
   }
 }
@@ -317,40 +359,6 @@ message ReadBehindLeaderRequest {
   uint64 within_ms = 2;
 }
 
-// One lead of one replica: the term and the replica's id.
-message Lead {
-  uint64 term = 1;
-  uint64 node = 2;
-}
-
-message LeadTokenRequest {}
-
-message LeadTokenAnswer {
-  oneof answer {
-    Lead lead = 1;
-    StoreFailure failed = 2;
-  }
-}
-
-// The scheduling program's fence (#144, the scheduler's barrier across the socket): the id it drew
-// at its start (16 bytes) and the number of the view a placement was decided from. At a barrier
-// the controller program waits for the placements of an older fence it is still handling, and
-// refuses those that arrive later.
-message Fence {
-  bytes run = 1;
-  uint64 view = 2;
-}
-
-message BarrierRequest {
-  Fence fence = 1;
-}
-
-message TransactInRequest {
-  Lead lead = 1;
-  Fence fence = 2;
-  Transaction transaction = 3;
-}
-
 message FailedCondition {
   uint64 position = 1;
   optional uint64 current = 2;
@@ -367,7 +375,8 @@ message StoreFailure {
     NotLeader not_leader = 6;
     Unit watch_lagged = 7;
     Unit closed = 8;
-    // The unknown outcome: no answer in time; a write may still be committed.
+    // No answer in time. For a write, an unknown outcome: it may still be committed, as after
+    // `closed`, `raft` or `io` (the header's "Unknown outcomes").
     Unit unavailable = 9;
     string raft = 10;
     // Its text only.

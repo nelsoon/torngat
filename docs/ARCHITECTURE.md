@@ -1196,17 +1196,22 @@ step 2, each of which updates this section. Decided by the owner on #144: Q284 t
   named operations. The scheduling program has no operation. The contract (`seam.proto`, S2-5a):
   two services, `Store` and `Operations`, each answer `ok` or the error it had in one process
   inside the message; one protocol number, raised by every change of the file and refused before
-  the body when another; a bound per message, checked before decoding; at most 64 prefixes in a
-  read or a watch. A write or an operation the server began runs to its end when its caller goes
-  away, and an answer that is lost is an unknown outcome to the client, never a refusal (Q413 a).
-  Its scheduler needs two calls of the store beyond reads, watches and conditional
+  the body when another (`FAILED_PRECONDITION`, with the server's number); a bound per message,
+  checked before decoding, the largest within tonic's default limit; at most 64 prefixes in a
+  read or a watch; nothing unset or unknown taken as a default. Which caller may make which call
+  is written in the file only until S2-5b's server enforces it per method. For a write or an
+  operation, any status in place of the answer, and a write's `unavailable`, `closed`, `raft` or
+  `io`, is an unknown outcome to the client, never a refusal; the client checks sizes before it
+  encodes, so that a refusal of one process stays that refusal. A write or an operation the
+  server began runs to its end when its caller goes away (Q413 a). A watch takes progress
+  requests: a mark i says every group of the watch up to entry i was sent (a lower bound, never
+  going down, in the log's numbering), so that the scheduler can know its view caught up
+  (Q403 a). Its scheduler needs two calls of the store beyond reads, watches and conditional
   writes (#157 PR B1): a barrier (`Store::barrier`) and a write pinned to the lead it confirmed
-  (`Store::lead_token`, `Store::transact_in`); the seam carries both, each with a fence (the
-  scheduling program's run id and the number of the view a placement was decided from; Q402 a:
-  at a barrier the controller program waits for the placements of an older fence and refuses
-  later ones), and a watch takes progress requests, answered in order after the groups ("every
-  change up to entry i was sent", Q403 a), so that the scheduler can know its view caught up.
-  It must also carry the
+  (`Store::lead_token`, `Store::transact_in`); the seam carries both from S2-5d (protocol 2),
+  each with a fence (the scheduling program's run id and the number of the view a placement was
+  decided from; Q402 a: at a barrier the controller program waits for the placements of an older
+  fence and refuses later ones). It must also carry the
   scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program
   for `status.scheduler`: in one process today it is a shared handle in memory
   (`torngat_seam::SchedulerStatusHandle`).

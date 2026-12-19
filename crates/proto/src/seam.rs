@@ -27,8 +27,10 @@ pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";
 /// Most prefixes in one read or one watch.
 pub const MAX_PREFIXES: usize = 64;
 
-/// Most bytes of the rows of one page of a listing or a read (`RowsPage`).
-pub const MAX_PAGE_BYTES: usize = 4 << 20;
+/// Most bytes of the rows of one page of a listing or a read (`RowsPage`), encoded: the sum of
+/// each row's encoded length with its field's tag and length. With the rest of the page it stays
+/// within [`MAX_MESSAGE_BYTES`].
+pub const MAX_PAGE_BYTES: usize = (4 << 20) - FRAME;
 
 /// Most bytes of the sealed backup in one `BackupPart`.
 pub const MAX_BACKUP_CHUNK: usize = 1 << 20;
@@ -37,8 +39,15 @@ pub const MAX_BACKUP_CHUNK: usize = 1 << 20;
 /// (`torngat_store::MAX_VALUE_LEN`, `MAX_TRANSACTION_BYTES`; equal, tested in `torngat_seam`).
 pub const MAX_STORED_BYTES: usize = 1 << 20;
 
+/// The store's longest key (`torngat_store::key::MAX_KEY_LEN`; equal, tested in `torngat_seam`).
+pub const MAX_KEY_BYTES: usize = 1024;
+
 /// What a message adds to the data it carries, at most: keys, numbers, framing.
 const FRAME: usize = 64 << 10;
+
+/// A request that names [`MAX_PREFIXES`] prefixes of [`MAX_KEY_BYTES`] each: each with its tag
+/// and its length (at most 8 bytes), and the rest of the message.
+const PREFIXES: usize = MAX_PREFIXES * (MAX_KEY_BYTES + 8) + FRAME;
 
 /// Most bytes of the join's last step on the seam (`TpmAnswerRequest`): a boot log at its
 /// largest (`torngat_attest::boot::MAX_LOG_BYTES`) and the rest of the join endpoint's message
@@ -59,6 +68,14 @@ macro_rules! bounds {
             $(if t == TypeId::of::<v1::$t>() { return Some($max); })*
             None
         }
+
+        /// The largest bound of [`max_bytes`]: what a transport's own limit must take
+        /// (S2-5b sets it). Within tonic's default of 4 MiB (tested).
+        pub const MAX_MESSAGE_BYTES: usize = {
+            let mut most = 0;
+            $(if $max > most { most = $max; })*
+            most
+        };
     };
 }
 
@@ -67,19 +84,16 @@ bounds! {
     DescribeRequest => FRAME,
     KeyRequest => FRAME,
     ListRequest => FRAME,
-    PrefixesRequest => FRAME,
+    PrefixesRequest => PREFIXES,
     PutRequest => MAX_STORED_BYTES + FRAME,
     DeleteRequest => FRAME,
     TransactRequest => MAX_STORED_BYTES + FRAME,
     ConfirmRequest => FRAME,
     WaitAppliedRequest => FRAME,
-    WatchRequest => FRAME,
+    WatchRequest => PREFIXES,
     ViewRequest => FRAME,
     ApplyReadIndexRequest => FRAME,
-    ReadBehindLeaderRequest => FRAME,
-    LeadTokenRequest => FRAME,
-    BarrierRequest => FRAME,
-    TransactInRequest => MAX_STORED_BYTES + FRAME,
+    ReadBehindLeaderRequest => PREFIXES,
     VolumeRequest => FRAME,
     RenewalTokenRequest => FRAME,
     NodeRequest => FRAME,
@@ -104,7 +118,6 @@ bounds! {
     ViewState => FRAME,
     LocalGetAnswer => MAX_STORED_BYTES + FRAME,
     ApplyReadIndexAnswer => FRAME,
-    LeadTokenAnswer => FRAME,
     OpAnswer => FRAME,
     RenewalTokenAnswer => FRAME,
     CertificateAnswer => FRAME,
@@ -217,6 +230,77 @@ mod tests {
         assert_eq!(max_bytes::<v1::Unit>(), None);
         assert_eq!(max_bytes::<v1::KeyRequest>(), Some(64 << 10));
         assert_eq!(max_bytes::<v1::PutRequest>(), Some((1 << 20) + (64 << 10)));
+    }
+
+    /// Decodes one gRPC frame holding `message` with the seam's codec for `U`, as a server or a
+    /// client of the seam does with each message it receives.
+    fn decode<U: Message + Default + Send + 'static>(
+        message: &[u8],
+    ) -> Result<Option<U>, tonic::Status> {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        // Not compressed, the length (big-endian), the message: ASCII, for the body type below.
+        let mut frame = vec![0];
+        frame.extend_from_slice(&u32::try_from(message.len()).expect("len").to_be_bytes());
+        frame.extend_from_slice(message);
+        let body = String::from_utf8(frame).expect("an ASCII frame");
+        let mut stream = tonic::codec::Streaming::new_request(
+            SeamCodec::<U, U>::default().decoder(),
+            body,
+            None,
+            None,
+        );
+        let mut next = std::pin::pin!(stream.message());
+        match next.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(r) => r,
+            Poll::Pending => panic!("a body in memory is ready at once"),
+        }
+    }
+
+    /// The codec of the seam's services checks the bound of the type it decodes: a message of
+    /// exactly its bound decodes, one byte more is refused before decoding, and a type without a
+    /// bound is refused at its first byte.
+    #[test]
+    fn the_seam_codec_refuses_a_message_over_its_bound() {
+        // Unknown fields, which prost skips: field 2, a varint of 1 (two bytes); field 3, one
+        // byte long (three bytes). All ASCII.
+        let fields = |n: usize, tail: &[u8]| {
+            let mut m = b"\x10\x01".repeat(n);
+            m.extend_from_slice(tail);
+            m
+        };
+        let bound = max_bytes::<v1::KeyRequest>().expect("bound");
+        assert_eq!(bound % 2, 0);
+        let at = fields(bound / 2, b"");
+        assert_eq!(at.len(), bound);
+        assert_eq!(
+            decode::<v1::KeyRequest>(&at).expect("at its bound"),
+            Some(v1::KeyRequest::default())
+        );
+        let over = fields(bound / 2 - 1, b"\x1a\x01a");
+        assert_eq!(over.len(), bound + 1);
+        let refused = |status: tonic::Status, max: usize| {
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                status.message(),
+                format!("a message of more than {max} bytes")
+            );
+        };
+        refused(decode::<v1::KeyRequest>(&over).expect_err("over"), bound);
+        // The same bytes decode as a type without a bound would, were it not refused.
+        assert!(v1::KeyRequest::decode(&over[..]).is_ok());
+        // `Unit` has no bound: refused at one byte, before decoding (a decoding error would have
+        // another text).
+        assert_eq!(max_bytes::<v1::Unit>(), None);
+        refused(decode::<v1::Unit>(b"\x10").expect_err("no bound"), 0);
+    }
+
+    /// The largest bound (a page of rows) is within tonic's default limit (4 MiB), so a
+    /// transport with that limit takes every seam message at its bound.
+    #[test]
+    fn the_largest_seam_message_fits_tonic_s_default_limit() {
+        assert_eq!(max_bytes::<v1::RowsPage>(), Some(MAX_MESSAGE_BYTES));
+        assert!(MAX_MESSAGE_BYTES <= 4 << 20, "{MAX_MESSAGE_BYTES}");
     }
 
     /// No message that carries a stored value, a secret a node sent, a TPM's challenge, a
