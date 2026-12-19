@@ -746,8 +746,6 @@ impl Control for ControlService {
         let (mut reported, sent_host) = serde_json::from_slice::<Report>(&req.node_status_json)
             .map_err(|_| Status::invalid_argument("malformed node status"))?
             .split(now);
-        // Server-set: from the connection (`seen`, in the write below), never from the report.
-        reported.control_address = None;
         // Server-set: from the registration's own field, never from the report ("none": absent).
         reported.control_protocol = (speaks.own != 0).then_some(speaks.own);
         // Untrusted (#240 RR-5, owner's decision Q262 a): a compute report that fails its checks

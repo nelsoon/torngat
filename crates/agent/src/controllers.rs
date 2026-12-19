@@ -264,9 +264,7 @@ impl Round {
     /// cut off from its quorum and still takes itself for the leader) is not dialed again on the
     /// hint of each follower that names it (#250).
     pub fn answered(&mut self, addr: &str) {
-        if !self.answered.iter().any(|a| a == addr) {
-            self.answered.push(addr.to_owned());
-        }
+        self.answered.push(addr.to_owned());
     }
 
     /// Dials `hint` next, at once, if the round may still follow a hint and `hint` did not answer
