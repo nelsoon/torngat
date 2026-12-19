@@ -169,10 +169,10 @@ fn init_without_a_peer_address_is_refused() {
 }
 
 /// `torngatd init` makes the first node the store's first member: Raft id 1, a controller voter,
-/// at the peer address given (`--peer-address`, port 7445 by default). Its status
-/// shows the address its agent's control connection came from (loopback, on the controller
-/// itself), seen by the controller. An address other members cannot reach is refused before
-/// anything is made.
+/// at the peer address given (`--peer-address`, port 7445 by default). Its status shows no
+/// control address: its agent's control connection comes from loopback, on the controller
+/// itself, which the controller does not record (#141 F-8). An address other members
+/// cannot reach is refused before anything is made.
 #[test]
 fn init_makes_the_first_member_record() {
     let dir = tempfile::tempdir().unwrap();
@@ -186,7 +186,10 @@ fn init_makes_the_first_member_record() {
     assert_eq!(member["state"], "voter");
     assert_eq!(member["address"], "192.0.2.10:7445", "{member}");
     assert!(member["since"].is_string());
-    assert_eq!(node["status"]["control_address"], "127.0.0.1");
+    assert!(
+        node["status"].get("control_address").is_none(),
+        "loopback is not recorded: {node}"
+    );
 
     for bad in ["127.0.0.1", "0.0.0.0:7445", "192.0.2.10:0", "host"] {
         let c = dir.path().join("c");

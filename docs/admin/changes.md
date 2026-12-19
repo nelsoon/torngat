@@ -912,7 +912,8 @@ becomes a standby, or stops being one, restarts `torngatd` once (its instances k
 - `node.json` of every controller, and of a node that is a standby controller, holds its membership: the previous
   version does not read it, and does not start there.
 - Node status shows, besides the membership, the address the node's connection to the controller comes from
-  (`status.control_address`).
+  (`status.control_address`). A connection from the node itself (loopback, the agent of a controller's own node) is not
+  recorded: the node keeps the address it had, or shows none.
 - `torngatd restore` brings back the memberships of the backup, with the restored controller as member 1 for its new
   identity (at `--peer-address` if given); the standbys' memberships end, and only the nodes named with
   `--keep-standby` keep the role (the restored controller makes them members again); a backup made before

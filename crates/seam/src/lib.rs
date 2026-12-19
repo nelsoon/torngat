@@ -18,9 +18,11 @@
 //! `Member.FirstCertificates` (S2-3a-1, owner's decisions Q363 a, Q365 c, Q366 a), and the
 //! join's five, `Join.FileKey`, `Join.Begin`, `Join.Finish`, `Join.Resume` and
 //! `Join.RenewWithToken` (S2-3a-2, owner's decisions Q371 a, Q372 a), and `Server.Certificate`
-//! (Q364 c: a voter's own server certificates, from a CSR; no leadership asked). `Members.*`,
-//! `AdminKeys.Replace` and `Level.Hold` (S2-3c) still take the store itself, through
-//! [`Seam::unbuilt_operation`] alone; `Volume.Key` (S2-3b) takes no handle.
+//! (Q364 c: a voter's own server certificates, from a CSR; no leadership asked); and, through the
+//! implementation every controller's handle is given ([`PlatformKeyOperations`],
+//! [`Seam::with_platform_key_operations`]), the one that uses the platform key, `Volume.Key`
+//! (S2-3b, owner's decisions Q363 a, Q365 c, Q367 a). `Members.*`, `AdminKeys.Replace` and
+//! `Level.Hold` (S2-3c) still take the store itself, through [`Seam::unbuilt_operation`] alone.
 //!
 //! In one process until S2-5 puts the seam on a Unix socket: the checks here are the ones the
 //! controller program's server will run for each call that comes in.
@@ -43,8 +45,9 @@ use uuid::Uuid;
 
 pub use on_node::{compute_removal, on_node};
 pub use operations::{
-    BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, OpFuture,
-    Operations, Secret, TpmAnswer, TpmJoin, VolumeKeyRecord,
+    BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, KeyFuture, OpError,
+    OpFuture, Operations, PlatformKeyOperations, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
+    VolumeKeyRecord,
 };
 
 /// Who calls the controller program through a seam.
@@ -186,8 +189,7 @@ pub const SERVING_LOCAL_GETS: &[&str] = &["platform/settings/adminkeys"];
 
 /// A named operation of the controller program not built yet: the serving code still hands the
 /// store to it, through [`Seam::unbuilt_operation`] only, until the pull request that builds it
-/// (`crates/torngatd/tests/store_sides.rs` lists each use with that pull request). `Volume.Key`
-/// (S2-3b) is reached through the `Controller` until S2-6: it is not here.
+/// (`crates/torngatd/tests/store_sides.rs` lists each use with that pull request).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unbuilt {
     /// `Members.*` (S2-3c).
@@ -237,6 +239,9 @@ pub struct Seam {
     /// The controller program's operations that sign, the join's among them ([`Operations`]),
     /// on a controller that holds the CA.
     operations: Option<Arc<dyn Operations>>,
+    /// The controller program's operation that uses the platform key, `Volume.Key`
+    /// ([`PlatformKeyOperations`]), on every controller's handle.
+    platform: Option<Arc<dyn PlatformKeyOperations>>,
 }
 
 impl std::fmt::Debug for Seam {
@@ -256,6 +261,7 @@ impl Seam {
             caller: Caller::Serving,
             node,
             operations: None,
+            platform: None,
         }
     }
 
@@ -264,6 +270,17 @@ impl Seam {
     /// ([`OpError::Unimplemented`]).
     pub fn with_operations(mut self, operations: Arc<dyn Operations>) -> Self {
         self.operations = Some(operations);
+        self
+    }
+
+    /// This handle, with the controller program's operation that uses the platform key
+    /// (`torngat_controller`'s, given by `Controller::new`). Without it, `Volume.Key` is refused
+    /// ([`OpError::Unimplemented`]).
+    pub fn with_platform_key_operations(
+        mut self,
+        platform: Arc<dyn PlatformKeyOperations>,
+    ) -> Self {
+        self.platform = Some(platform);
         self
     }
 
@@ -474,6 +491,26 @@ impl Seam {
         self.signing(operations::NO_MEMBER_CERTIFICATES)?
             .first_certificates(node, cert_der, peer_csr_der, controller_csr_der)
             .await
+    }
+
+    /// `Volume.Key` ([`PlatformKeyOperations::volume_key`]): the key or the refusal, with the
+    /// store writes proposed for the call (0 and [`OpError::Unimplemented`] without the
+    /// operation).
+    pub async fn volume_key(
+        &self,
+        node: Name,
+        caller: Uuid,
+        scope: Scope,
+        name: Name,
+        uid: Uuid,
+    ) -> VolumeKeyAnswer {
+        match &self.platform {
+            Some(p) => p.volume_key(node, caller, scope, name, uid).await,
+            None => VolumeKeyAnswer {
+                writes: 0,
+                key: Err(OpError::Unimplemented(operations::NO_VOLUME_KEYS.into())),
+            },
+        }
     }
 
     /// `Join.FileKey` ([`Operations::join_file_key`]).
