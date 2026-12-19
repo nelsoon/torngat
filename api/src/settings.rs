@@ -1,6 +1,7 @@
 //! Platform settings (`/v1/platform/settings/...`).
 
 use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 
@@ -172,6 +173,134 @@ impl NodeStreams {
 #[serde(deny_unknown_fields)]
 pub struct NodeStreamsSettings {
     pub streams: StreamsFrom,
+    /// The setting's version, as `GET` gives it. Sent back with `PUT`, the change is made only if
+    /// the setting has not changed since (`409` otherwise); left out, it is made whatever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<crate::Etag>,
+}
+
+/// The writes a second of [`NodeWrites`] that are taken (#158): at least one, so that a node is
+/// never stopped for good; at most 50, ten times the default.
+pub const NODE_WRITES_PER_SECOND: RangeInclusive<u32> = 1..=50;
+
+/// The bursts of [`NodeWrites`] that are taken (#158): never 0, so that a value is never "no
+/// write", and bounded, so that a mistake never switches the budget off.
+pub const NODE_WRITES_BURST: RangeInclusive<u32> = 50..=5_000;
+
+/// The node write budget's setting (#158), as stored at `platform/settings/nodewrites`:
+/// `{"version":1,"writes_per_second":5,"burst":200,"mode":"count"}`. Each node may cause `burst`
+/// writes to the store at once, then `writes_per_second`; `mode` says whether a node over it is
+/// only counted or refused. Absent: [`NodeWrites::default`]. A value of another version or shape,
+/// or out of [`NODE_WRITES_PER_SECOND`] or [`NODE_WRITES_BURST`], is refused
+/// ([`NodeWrites::decode`]), never read as something else. Its fields are private: a value is made
+/// only by [`NodeWrites::new`] or [`NodeWrites::decode`], which both check the bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct NodeWrites {
+    /// [`NodeWrites::VERSION`].
+    version: u32,
+    writes_per_second: u32,
+    burst: u32,
+    mode: BudgetMode,
+}
+
+/// What the node write budget does with a node that has no write left (#158).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetMode {
+    /// Serves it and counts it.
+    Count,
+    /// Refuses its write and tells it when to come back.
+    Enforce,
+}
+
+impl NodeWrites {
+    /// The only format version.
+    pub const VERSION: u32 = 1;
+
+    /// The setting, in this version, if both numbers are in their bounds.
+    pub fn new(writes_per_second: u32, burst: u32, mode: BudgetMode) -> Result<Self, String> {
+        if !NODE_WRITES_PER_SECOND.contains(&writes_per_second) {
+            return Err(format!(
+                "writes_per_second must be between {} and {}",
+                NODE_WRITES_PER_SECOND.start(),
+                NODE_WRITES_PER_SECOND.end()
+            ));
+        }
+        if !NODE_WRITES_BURST.contains(&burst) {
+            return Err(format!(
+                "burst must be between {} and {}",
+                NODE_WRITES_BURST.start(),
+                NODE_WRITES_BURST.end()
+            ));
+        }
+        Ok(Self {
+            version: Self::VERSION,
+            writes_per_second,
+            burst,
+            mode,
+        })
+    }
+
+    /// Writes a second a node may cause once its burst is spent.
+    pub fn writes_per_second(&self) -> u32 {
+        self.writes_per_second
+    }
+
+    /// Writes a node may cause at once.
+    pub fn burst(&self) -> u32 {
+        self.burst
+    }
+
+    pub fn mode(&self) -> BudgetMode {
+        self.mode
+    }
+
+    /// A stored value: only of this version and shape, both numbers in their bounds.
+    pub fn decode(value: &[u8]) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Stored {
+            version: u32,
+            writes_per_second: u32,
+            burst: u32,
+            mode: BudgetMode,
+        }
+        // A JSON object only: serde would also read a struct from an array of its fields.
+        let read = |e: serde_json::Error| format!("{:?}", e.classify());
+        let object: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(value).map_err(read)?;
+        let s: Stored = serde_json::from_value(object.into()).map_err(read)?;
+        if s.version != Self::VERSION {
+            return Err(format!("version {} is not {}", s.version, Self::VERSION));
+        }
+        Self::new(s.writes_per_second, s.burst, s.mode)
+    }
+}
+
+/// No setting stored: 5 writes a second, a burst of 200, counted only. The numbers are those the
+/// budget has used since it was first built. The mode is `count` because that is what the
+/// controllers do today: refusing is turned on by the change that enforces the budget (#158),
+/// not by a missing record.
+impl Default for NodeWrites {
+    fn default() -> Self {
+        Self {
+            version: Self::VERSION,
+            writes_per_second: 5,
+            burst: 200,
+            mode: BudgetMode::Count,
+        }
+    }
+}
+
+/// Body of `GET` and `PUT /v1/platform/settings/nodewrites` (#158): the node write budget. What is
+/// stored is [`NodeWrites`]; its format version is not part of this body. Every field but `etag`
+/// is required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeWritesSettings {
+    pub writes_per_second: u32,
+    pub burst: u32,
+    pub mode: BudgetMode,
     /// The setting's version, as `GET` gives it. Sent back with `PUT`, the change is made only if
     /// the setting has not changed since (`409` otherwise); left out, it is made whatever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -385,6 +514,152 @@ mod tests {
         ] {
             assert!(
                 serde_json::from_str::<NodeStreamsSettings>(bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// #158: the stored form of `platform/settings/nodewrites` pinned (known answer, only ever
+    /// added to): both modes and both ends of each bound.
+    #[test]
+    fn the_node_writes_setting_on_the_wire() {
+        for (bytes, rate, burst, mode) in [
+            (
+                r#"{"version":1,"writes_per_second":5,"burst":200,"mode":"count"}"#,
+                5,
+                200,
+                BudgetMode::Count,
+            ),
+            (
+                r#"{"version":1,"writes_per_second":5,"burst":200,"mode":"enforce"}"#,
+                5,
+                200,
+                BudgetMode::Enforce,
+            ),
+            (
+                r#"{"version":1,"writes_per_second":1,"burst":50,"mode":"enforce"}"#,
+                1,
+                50,
+                BudgetMode::Enforce,
+            ),
+            (
+                r#"{"version":1,"writes_per_second":50,"burst":5000,"mode":"count"}"#,
+                50,
+                5000,
+                BudgetMode::Count,
+            ),
+        ] {
+            let setting = NodeWrites::new(rate, burst, mode);
+            assert_eq!(NodeWrites::decode(bytes.as_bytes()), setting, "{bytes}");
+            assert_eq!(
+                setting
+                    .as_ref()
+                    .map(|s| (s.writes_per_second(), s.burst(), s.mode())),
+                Ok((rate, burst, mode))
+            );
+            let stored = setting.ok().and_then(|s| serde_json::to_string(&s).ok());
+            assert_eq!(stored.as_deref(), Some(bytes));
+        }
+    }
+
+    /// #158: no setting stored reads 5 writes a second, a burst of 200, counted only; written, it
+    /// is the first known answer.
+    #[test]
+    fn an_absent_node_writes_setting_counts_5_a_second_and_200_at_once() {
+        let d = NodeWrites::default();
+        assert_eq!(
+            (d.writes_per_second(), d.burst(), d.mode()),
+            (5, 200, BudgetMode::Count)
+        );
+        assert_eq!(NodeWrites::new(5, 200, BudgetMode::Count), Ok(d));
+        assert_eq!(
+            serde_json::to_string(&d).ok().as_deref(),
+            Some(r#"{"version":1,"writes_per_second":5,"burst":200,"mode":"count"}"#)
+        );
+    }
+
+    /// #158: a stored value of another version, or with a field missing, unknown or of another
+    /// type, is refused, never read as something else.
+    #[test]
+    fn a_node_writes_setting_of_another_version_or_shape_is_refused() {
+        for bad in [
+            r#"{"version":2,"writes_per_second":5,"burst":200,"mode":"count"}"#,
+            r#"{"version":0,"writes_per_second":5,"burst":200,"mode":"count"}"#,
+            r#"{"writes_per_second":5,"burst":200,"mode":"count"}"#,
+            r#"{"version":1,"burst":200,"mode":"count"}"#,
+            r#"{"version":1,"writes_per_second":5,"mode":"count"}"#,
+            r#"{"version":1,"writes_per_second":5,"burst":200}"#,
+            r#"{"version":1,"writes_per_second":5,"burst":200,"mode":"off"}"#,
+            r#"{"version":1,"writes_per_second":5,"burst":200,"mode":"Count"}"#,
+            r#"{"version":1,"writes_per_second":5,"burst":200,"mode":"count","every":1}"#,
+            r#"{"version":1,"writes_per_second":5.5,"burst":200,"mode":"count"}"#,
+            r#"{"version":1,"writes_per_second":-5,"burst":200,"mode":"count"}"#,
+            r#"{"version":1,"writes_per_second":"5","burst":200,"mode":"count"}"#,
+            r#"{"version":1,"writes_per_second":5,"burst":4294967296,"mode":"count"}"#,
+            r#"[1,5,200,"count"]"#,
+            "",
+        ] {
+            assert!(NodeWrites::decode(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    /// #158: a rate out of 1 to 50 a second, or a burst out of 50 to 5,000, is refused by the
+    /// constructor and by `decode`; their ends are taken.
+    #[test]
+    fn a_node_writes_setting_out_of_bounds_is_refused() {
+        for (rate, burst) in [
+            (0, 200),
+            (51, 200),
+            (u32::MAX, 200),
+            (5, 0),
+            (5, 49),
+            (5, 5_001),
+        ] {
+            for mode in [BudgetMode::Count, BudgetMode::Enforce] {
+                assert!(
+                    NodeWrites::new(rate, burst, mode).is_err(),
+                    "{rate} {burst}"
+                );
+            }
+            let stored = format!(
+                r#"{{"version":1,"writes_per_second":{rate},"burst":{burst},"mode":"enforce"}}"#
+            );
+            assert!(NodeWrites::decode(stored.as_bytes()).is_err(), "{stored}");
+        }
+        for (rate, burst) in [(1, 50), (50, 5_000), (1, 5_000), (50, 50)] {
+            assert!(
+                NodeWrites::new(rate, burst, BudgetMode::Enforce).is_ok(),
+                "{rate} {burst}"
+            );
+        }
+    }
+
+    /// #158: the API's body of the setting, apart from what is stored: the three fields, all
+    /// required, and an optional etag; no format version, unknown fields refused.
+    #[test]
+    fn node_writes_settings_on_the_wire() {
+        let both = NodeWritesSettings {
+            writes_per_second: 10,
+            burst: 400,
+            mode: BudgetMode::Enforce,
+            etag: Some(crate::Etag(r#""7""#.into())),
+        };
+        let json = r#"{"writes_per_second":10,"burst":400,"mode":"enforce","etag":"\"7\""}"#;
+        assert_eq!(serde_json::to_string(&both).ok().as_deref(), Some(json));
+        assert_eq!(
+            serde_json::from_str::<NodeWritesSettings>(json).ok(),
+            Some(both)
+        );
+        for bad in [
+            r#"{"version":1,"writes_per_second":5,"burst":200,"mode":"count"}"#,
+            r#"{"writes_per_second":5,"burst":200}"#,
+            r#"{"writes_per_second":5,"mode":"count"}"#,
+            r#"{"burst":200,"mode":"count"}"#,
+            r#"{"writes_per_second":5,"burst":200,"mode":"off"}"#,
+            r#"{}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<NodeWritesSettings>(bad).is_err(),
                 "{bad}"
             );
         }

@@ -110,6 +110,9 @@ enum Command {
     /// The roles a new node receives when it joins (the automatic setup)
     #[command(subcommand)]
     NewNodes(NewNodesCmd),
+    /// The node write budget: how many writes to the cluster's store each node may cause
+    #[command(subcommand)]
+    NodeWrites(NodeWritesCmd),
     /// Boot proof: whether nodes must prove what they booted, and the Secure Boot certificates
     /// accepted
     #[command(subcommand)]
@@ -229,6 +232,30 @@ enum NewNodesCmd {
         #[arg(value_parser = parse_roles)]
         roles: Roles,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum NodeWritesCmd {
+    /// Show the node write budget: writes a second, burst and mode
+    Show,
+    /// Change the node write budget; what is not given is kept. Refused if someone else changed
+    /// it meanwhile: run it again
+    Set(NodeWritesSet),
+}
+
+#[derive(Args, Debug)]
+#[group(required = true, multiple = true)]
+struct NodeWritesSet {
+    /// Writes a second each node may cause once its burst is spent: 1 to 50
+    #[arg(long)]
+    writes_per_second: Option<u32>,
+    /// Writes each node may cause at once: 50 to 5000
+    #[arg(long)]
+    burst: Option<u32>,
+    /// `count`: a node over its budget is served and counted; `enforce`: it is refused and told
+    /// when to come back
+    #[arg(long, value_parser = ["count", "enforce"])]
+    mode: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -500,18 +527,27 @@ fn signer_sha256(a: &SignerArgs) -> Result<String, String> {
 
 const BOOT_SETTING: &str = "/v1/platform/settings/boot";
 
-/// The boot setting, read; `change` applied; written back whole with the etag read, so that a
-/// change made by someone else meanwhile is refused (`409`) rather than lost. Prints it, and says
-/// when it refuses every join.
+/// The setting at `path`, read; `change` applied; written back whole with the etag read, so that
+/// a change made by someone else meanwhile is refused (`409`) rather than lost. The setting as
+/// stored after.
+async fn change_setting(
+    c: &Client,
+    path: &str,
+    change: impl FnOnce(&mut Value) -> Result<(), String>,
+) -> Result<Value, String> {
+    let mut setting = parse(&c.request("GET", path, None).await?)?;
+    change(&mut setting)?;
+    let body = serde_json::to_vec(&setting).map_err(|e| e.to_string())?;
+    parse(&c.request("PUT", path, Some(body)).await?)
+}
+
+/// The boot setting, changed by [`change_setting`]. Prints it, and says when it refuses every
+/// join.
 async fn change_boot(
     c: &Client,
     change: impl FnOnce(&mut Value) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut setting = parse(&c.request("GET", BOOT_SETTING, None).await?)?;
-    change(&mut setting)?;
-    let body = serde_json::to_vec(&setting).map_err(|e| e.to_string())?;
-    let written = parse(&c.request("PUT", BOOT_SETTING, Some(body)).await?)?;
-    print_boot(&written);
+    print_boot(&change_setting(c, BOOT_SETTING, change).await?);
     Ok(())
 }
 
@@ -1531,6 +1567,32 @@ async fn new_nodes(c: &Client, cmd: &NewNodesCmd) -> Result<(), String> {
     Ok(())
 }
 
+/// `node-writes show`, `node-writes set`: the answer is the setting as stored after. The bounds
+/// are checked by the API.
+async fn node_writes(c: &Client, cmd: &NodeWritesCmd) -> Result<(), String> {
+    const PATH: &str = "/v1/platform/settings/nodewrites";
+    let out = match cmd {
+        NodeWritesCmd::Show => parse(&c.request("GET", PATH, None).await?)?,
+        NodeWritesCmd::Set(set) => {
+            change_setting(c, PATH, |setting| {
+                if let Some(n) = set.writes_per_second {
+                    setting["writes_per_second"] = json!(n);
+                }
+                if let Some(n) = set.burst {
+                    setting["burst"] = json!(n);
+                }
+                if let Some(m) = &set.mode {
+                    setting["mode"] = json!(m);
+                }
+                Ok(())
+            })
+            .await?
+        }
+    };
+    print_json(&out);
+    Ok(())
+}
+
 /// Prints the client's version and, if the server answers, the server's.
 async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
@@ -1969,6 +2031,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         Command::Level(cmd) => level(c, cmd).await,
         Command::Streams(cmd) => streams(c, cmd).await,
         Command::NewNodes(cmd) => new_nodes(c, cmd).await,
+        Command::NodeWrites(cmd) => node_writes(c, cmd).await,
         Command::Boot(BootCmd::Show) => {
             print_boot(&parse(&c.request("GET", BOOT_SETTING, None).await?)?);
             Ok(())
@@ -3837,6 +3900,54 @@ mod tests {
             &["new-nodes", "set-roles"],
             &["new-nodes", "set-roles", "worker"],
             &["new-nodes", "show", "now"],
+        ] {
+            let mut v = vec!["torngat"];
+            v.extend_from_slice(bad);
+            assert!(Cli::try_parse_from(v).is_err(), "{bad:?}");
+        }
+    }
+
+    /// #158: `node-writes show` and `node-writes set` with at least one of `--writes-per-second`,
+    /// `--burst` and `--mode count|enforce`; the bounds are the API's.
+    #[test]
+    fn node_writes_commands() {
+        assert!(matches!(
+            parsed(&["node-writes", "show"]),
+            Command::NodeWrites(NodeWritesCmd::Show)
+        ));
+        for (args, want) in [
+            (&["--burst", "400"][..], (None, Some(400), None)),
+            (
+                &[
+                    "--writes-per-second",
+                    "10",
+                    "--burst",
+                    "400",
+                    "--mode",
+                    "enforce",
+                ],
+                (Some(10), Some(400), Some("enforce")),
+            ),
+            (&["--mode", "count"], (None, None, Some("count"))),
+        ] {
+            let mut v = vec!["node-writes", "set"];
+            v.extend_from_slice(args);
+            match parsed(&v) {
+                Command::NodeWrites(NodeWritesCmd::Set(s)) => assert_eq!(
+                    (s.writes_per_second, s.burst, s.mode.as_deref()),
+                    want,
+                    "{args:?}"
+                ),
+                c => panic!("{args:?}: {c:?}"),
+            }
+        }
+        for bad in [
+            &["node-writes"][..],
+            &["node-writes", "set"],
+            &["node-writes", "set", "--mode", "off"],
+            &["node-writes", "set", "--burst", "-1"],
+            &["node-writes", "set", "--burst", "many"],
+            &["node-writes", "show", "now"],
         ] {
             let mut v = vec!["torngat"];
             v.extend_from_slice(bad);

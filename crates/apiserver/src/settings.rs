@@ -6,7 +6,7 @@ use axum::extract::rejection::JsonRejection;
 use torngat_api::Etag;
 use torngat_api::settings::{
     BootSettings, ImageSettings, LevelHold, LevelSettings, NewNodes, NewNodesSettings, NodeStreams,
-    NodeStreamsSettings, StreamsFrom, TpmSettings,
+    NodeStreamsSettings, NodeWrites, NodeWritesSettings, StreamsFrom, TpmSettings,
 };
 use torngat_members::level::{self, LevelError, Stored};
 use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_KEY, TpmPolicy};
@@ -269,6 +269,76 @@ pub async fn put_new_nodes(
         roles: setting.roles().clone(),
         etag: Some(etag(st.cluster, rev)),
     }))
+}
+
+/// The node write budget's setting (#158). Nothing reads it yet but this API: the budget of the
+/// control service still runs on its constants, counting only.
+fn node_writes_key() -> Result<Key, ApiError> {
+    Key::new("platform", ["settings", "nodewrites"]).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+fn node_writes_answer(w: NodeWrites, etag: Etag) -> Json<NodeWritesSettings> {
+    Json(NodeWritesSettings {
+        writes_per_second: w.writes_per_second(),
+        burst: w.burst(),
+        mode: w.mode(),
+        etag: Some(etag),
+    })
+}
+
+/// The setting and the etag of its record (that of revision 0: no record yet, which reads
+/// [`NodeWrites::default`]). A stored value that does not decode is an error, never read as a
+/// value.
+pub async fn get_node_writes(
+    State(st): State<AppState>,
+) -> Result<Json<NodeWritesSettings>, ApiError> {
+    let (setting, etag) = match st.seam.get(&node_writes_key()?).await? {
+        Some(v) => (
+            NodeWrites::decode(&v.value).map_err(|e| {
+                ApiError::Internal(format!(
+                    "the stored node write budget setting is unreadable: {e}"
+                ))
+            })?,
+            etag(st.cluster, v.revision),
+        ),
+        None => (NodeWrites::default(), etag(st.cluster, 0)),
+    };
+    Ok(node_writes_answer(setting, etag))
+}
+
+/// Replaces the setting, stored as the versioned record [`NodeWrites`]: both numbers in their
+/// bounds, or `400`. With an `etag` (as `GET` gives it), only if the setting has not changed
+/// since, otherwise `409`; without one, unconditionally (it also replaces a stored value that does
+/// not decode).
+pub async fn put_node_writes(
+    State(st): State<AppState>,
+    b: Result<Json<NodeWritesSettings>, JsonRejection>,
+) -> Result<Json<NodeWritesSettings>, ApiError> {
+    let req = body(b)?;
+    let setting = NodeWrites::new(req.writes_per_second, req.burst, req.mode)
+        .map_err(ApiError::InvalidArgument)?;
+    let precondition = precondition(&st, req.etag.as_ref())?;
+    let rev = st
+        .seam
+        .put(
+            node_writes_key()?,
+            serde_json::to_vec(&setting)?,
+            precondition,
+        )
+        .await
+        .map_err(|e| match e {
+            StoreError::PreconditionFailed { .. } => ApiError::Aborted(
+                "the node write budget setting changed; read it again and retry".into(),
+            ),
+            e => e.into(),
+        })?;
+    tracing::info!(
+        writes_per_second = setting.writes_per_second(),
+        burst = setting.burst(),
+        mode = ?setting.mode(),
+        "the node write budget setting changed"
+    );
+    Ok(node_writes_answer(setting, etag(st.cluster, rev)))
 }
 
 fn images_key() -> Result<Key, ApiError> {
