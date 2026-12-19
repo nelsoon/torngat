@@ -417,18 +417,88 @@ pub(crate) struct Memory {
     pub(crate) pause: Pause,
     /// The lead last confirmed: none before the first confirmation and once a lead is lost.
     pub(crate) lead: Option<Lead>,
+    /// What the passes did since the last line of the log (#157).
+    pub(crate) counts: PassCounts,
+    /// When `counts` began: the last line of the log, or the lead's first confirmation.
+    window: Option<Instant>,
+}
+
+/// What the passes of a leader did since the log last said so (#157): counts and durations only,
+/// never a node, an instance or a project.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PassCounts {
+    /// Passes that confirmed the lead and had a settled view.
+    pub(crate) passes: u64,
+    /// Instances placed, each once (one placed on its second try included).
+    pub(crate) placed: u64,
+    /// Placements whose first write was refused because the node's record changed since it was
+    /// read: each counted once, whatever its second try gave.
+    pub(crate) node_changed: u64,
+    /// Of those, the ones tried a second time and placed.
+    pub(crate) retried_placed: u64,
+    /// Of those, the ones tried a second time and refused again (the node's record changed
+    /// again, or the instance changed). The rest of `node_changed` was not tried again (the node
+    /// gone, replaced or full, its read failed, the pass ending) or its second try answered an
+    /// error.
+    pub(crate) retry_refused: u64,
+    /// Placements whose first write was refused because the instance changed since it was read.
+    pub(crate) instance_changed: u64,
+    /// Placement writes whose outcome is unknown (their room is kept, the view unsettled).
+    pub(crate) unknown: u64,
+    /// Placement writes a pass left in flight when it ended early (an error, or dropped): their
+    /// answers are not taken, so they are in neither `placed` nor a refusal.
+    pub(crate) left_in_flight: u64,
+    /// Operations completed.
+    pub(crate) completed: u64,
+    /// The most instances pending at the start of a pass.
+    pub(crate) max_pending: u64,
+    /// The longest pass, from its gate to its end (a pass that ends with an error included).
+    pub(crate) longest_pass: Duration,
+    /// Time spent in each part of the passes.
+    pub(crate) gate: Duration,
+    pub(crate) confirm: Duration,
+    pub(crate) catch_up: Duration,
+    pub(crate) copy: Duration,
+    pub(crate) decide: Duration,
 }
 
 impl Memory {
+    /// The counts to log at `now`, with the time they cover: once `every` has passed since
+    /// their window began (at the first call, if no lead began it) and only if any moved (else
+    /// the window goes on); they start again from zero, in a window that begins at `now`.
+    pub(crate) fn take_counts(
+        &mut self,
+        now: Instant,
+        every: Duration,
+    ) -> Option<(PassCounts, Duration)> {
+        let began = *self.window.get_or_insert(now);
+        if now.saturating_duration_since(began) < every || self.counts == PassCounts::default() {
+            return None;
+        }
+        self.restart_counts(now)
+    }
+
+    /// The counts so far, if any moved, with the time they cover until `now`; the next start
+    /// from zero, in a window that begins at `now` (a lead lost or begun: each lead's counts are
+    /// its own).
+    pub(crate) fn restart_counts(&mut self, now: Instant) -> Option<(PassCounts, Duration)> {
+        let began = self.window.replace(now).unwrap_or(now);
+        let counts = std::mem::take(&mut self.counts);
+        (counts != PassCounts::default()).then(|| (counts, now.saturating_duration_since(began)))
+    }
+
     /// The pass confirmed `token` at `now`: a lead other than the one kept starts now, its hold
-    /// not over. The same lead keeps its start (also after a failed confirmation between).
-    pub(crate) fn confirmed(&mut self, token: &LeadToken, now: Instant) {
-        if self.lead.as_ref().is_none_or(|l| l.token != *token) {
+    /// not over, and the answer is true. The same lead keeps its start (also after a failed
+    /// confirmation between).
+    pub(crate) fn confirmed(&mut self, token: &LeadToken, now: Instant) -> bool {
+        let new = self.lead.as_ref().is_none_or(|l| l.token != *token);
+        if new {
             self.lead = Some(Lead {
                 token: *token,
                 hold: Hold::new(now),
             });
         }
+        new
     }
 }
 
