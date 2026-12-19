@@ -251,6 +251,9 @@ async fn member_certificates_go_to_current_members_for_their_own_key() {
 /// `Register` keeps, in the node's status, the address its control connection came from as the
 /// controller saw it, and drops what the node reports of it, of its member record, or of its
 /// control protocol number (taken from the request's own field only: none when it is absent).
+/// Here the connection comes from loopback, which is not recorded (#141 F-8): the
+/// address stays absent, the reported one dropped. A real address is recorded: the unit test
+/// `a_loopback_source_is_not_recorded_as_the_control_address`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn register_records_the_connection_s_address_not_the_reported_one() {
     let e = env(Vec::new(), false).await;
@@ -280,10 +283,7 @@ async fn register_records_the_connection_s_address_not_the_reported_one() {
     .await
     .unwrap();
     let node = stored().await;
-    assert_eq!(
-        node.status.control_address,
-        Some("127.0.0.1".parse().unwrap())
-    );
+    assert_eq!(node.status.control_address, None, "loopback, not recorded");
     assert_eq!(node.status.member, None);
     assert_eq!(node.status.agent_version.as_deref(), Some("x"));
     assert_eq!(node.status.control_protocol, None, "absent in the request");
@@ -303,8 +303,54 @@ async fn register_records_the_connection_s_address_not_the_reported_one() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A node that registers again with an unchanged report writes nothing, its control connection's
-/// address included: reports that change nothing cost no Raft write.
+/// #141 F-8: a registration whose connection comes from loopback (the
+/// agent of a controller's own node) leaves the address the node had, and still drops the
+/// reported one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registration_from_loopback_keeps_the_previous_control_address() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let key = torngat_controller::keys::node(&n("n1")).unwrap();
+    let stored = || async {
+        let v = e.store.get(&key).await.unwrap().unwrap();
+        serde_json::from_slice::<Node>(&v.value).unwrap()
+    };
+    let before: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+    let mut node = stored().await;
+    node.status.control_address = Some(before);
+    e.store
+        .put(
+            key.clone(),
+            serde_json::to_vec(&node).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    c.register(RegisterRequest {
+        api_version: API_VERSION.into(),
+        node_status_json: serde_json::to_vec(&serde_json::json!({
+            "agent_version": "x",
+            "control_address": "10.9.9.9",
+        }))
+        .unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let node = stored().await;
+    assert_eq!(
+        node.status.agent_version.as_deref(),
+        Some("x"),
+        "registered"
+    );
+    assert_eq!(node.status.control_address, Some(before));
+    e.store.shutdown().await.unwrap();
+}
+
+/// A node that registers again with an unchanged report writes nothing: reports that change
+/// nothing cost no Raft write. Its connection comes from loopback, so no control address is
+/// recorded (#141 F-8).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unchanged_registration_writes_nothing() {
     let e = common::env_with(Vec::new(), false, false).await;
@@ -319,10 +365,7 @@ async fn an_unchanged_registration_writes_nothing() {
     let key = torngat_controller::keys::node(&n("n1")).unwrap();
     let first = e.store.get(&key).await.unwrap().unwrap();
     let node: Node = serde_json::from_slice(&first.value).unwrap();
-    assert_eq!(
-        node.status.control_address,
-        Some("127.0.0.1".parse().unwrap())
-    );
+    assert_eq!(node.status.control_address, None, "loopback, not recorded");
     // What the controller writes once at its start (the store's history) is done by now.
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let (_, writes) = e.store.op_counts();
