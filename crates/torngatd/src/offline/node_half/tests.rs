@@ -761,12 +761,22 @@ fn init_and_restore_take_only_their_own_frames() {
     let later = |_: &mut PipeReader, o: &mut PipeWriter| {
         wire::send(o, &FromHalf::Later { line: "x".into() }).unwrap();
     };
+    // `init`'s half takes the `--tpm-ca` certificates first, as a real one does: `init` then sends
+    // nothing more before it reads the frame. A half that ended before they were sent would fail
+    // `init`'s write instead, which looks only for a `refused` among the frames left: "ended
+    // without an answer", an error too, but not this frame's refusal (a race, flaky on CI).
+    let init_half = |body: fn(&mut PipeReader, &mut PipeWriter)| {
+        fake(move |i, o| {
+            blob(i);
+            body(i, o);
+        })
+    };
     for (what, launch) in [
-        ("done", fake(done)),
-        ("out", fake(out)),
-        ("later", fake(later)),
-        ("code", fake(code)),
-        ("challenge", fake(challenge)),
+        ("done", init_half(done)),
+        ("out", init_half(out)),
+        ("later", init_half(later)),
+        ("code", init_half(code)),
+        ("challenge", init_half(challenge)),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("torngat");
