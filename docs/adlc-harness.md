@@ -275,7 +275,21 @@ belongs to the workflow run, and a re-run of failed jobs keeps the run id (only 
 changes), which is where `actions/download-artifact` looks by default, so the shard downloads the
 archive an earlier attempt of `build-tests` uploaded; this is read from the actions' documentation
 (the default scope is "the current workflow run") and not stated there for re-runs, so the first
-re-run confirms it, and the archive expires after a day (after that, re-run all jobs). `lint`, `build-tests` and `save` share one prefix, from the checkout to
+re-run confirms it, and the archive expires after a day (after that, re-run all jobs).
+Size against time: the archive is downloaded once per shard, so build-once gains only while that is
+shorter than the compile it replaces. The first run with full debug info (run 50506404958) made a 5.0
+GB archive: 32 s to upload, 3.5 to 5.3 minutes to download per shard (about 17 MB/s), against 4.6
+minutes for `build-tests` and 5 to 6 minutes of tests per shard, so a shard's re-run downloaded for
+about as long as it used to compile. CI therefore builds with debug info cut to line tables
+(`CARGO_PROFILE_DEV_DEBUG: line-tables-only` in the workflow's `env`, for every job; the test
+profile inherits it): a backtrace keeps file and line, and a panic's message has them anyway. On
+torngatd and torngat-cli locally, the archive went from 670.6 MB to 250.4 MB (3.24 GB to 1.26 GB
+unpacked), 63 % less; the expected archive of the workspace is about 1.9 GB, about 2 minutes to
+download per shard. `strip` would remove the line tables from the binaries too, and
+`split-debuginfo = "unpacked"` leaves the debug info in `.dwo` files the archive does not carry while
+`target/` and the cache keep their size; neither was taken. `scripts/ci-local.sh` keeps cargo's
+default (full debug info): the setting changes no test's result, and a local `target/` keeps what a
+debugger needs. `lint`, `build-tests` and `save` share one prefix, from the checkout to
 `scripts/ci-mtimes.sh restore`, written out in each job (YAML anchors are not used: not confirmed for
 Actions); `scripts/test-ci-workflow.sh` compares the three copies. `save` is described under "CI
 build cache".
@@ -307,7 +321,9 @@ The system packages are the ones the build compiles or links with (`libtss2-dev`
 packages `gcc-N`, `g++-N`, `libstdc++-N-dev` and `libgcc-N-dev` that the `gcc` and `g++`
 metapackages point to, `libc6-dev`, `binutils`, `cmake`, `make`, `pkg-config`: the `-sys` crates of
 `Cargo.lock` are `tss-esapi-sys` and `aws-lc-sys`); their versions are read after they are
-installed. The toolchain hash is the `cachekey` output of `dtolnay/rust-toolchain`, so the key
+installed. The same hash also takes every `CARGO_PROFILE_*` variable of the job's environment (today
+only the workflow's `CARGO_PROFILE_DEV_DEBUG`, under "CI jobs"), so a change of the build settings
+starts from a new entry instead of adding objects next to those of the old setting. The toolchain hash is the `cachekey` output of `dtolnay/rust-toolchain`, so the key
 follows the `toolchain:` input. The runner image's own version is not in the key and the runner is
 named (`ubuntu-26.04`), so the move to another Ubuntu is a pull request that changes the label. This
 is narrower than keying on the image: a system library outside the list can change under cached

@@ -185,6 +185,12 @@ sysrun = next((s.get("run", "") for s in sysn), "")
 bad("the weekly run's entry has a name of its own (cold-<run id>), the others the commit",
     "schedule" in sysrun and "cold-$GITHUB_RUN_ID" in sysrun and "entry=$GITHUB_SHA" in sysrun)
 bad("the compiler packages are hashed, not only the gcc and g++ metapackages", "'gcc-[0-9]*'" in sysrun and "'g++-[0-9]*'" in sysrun)
+# Debug info: one setting for every job, since lint, build-tests and save share the cache, and part of the key.
+bad("the workflow's env cuts debug info to line tables, and holds nothing else",
+    w.get("env") == {"CARGO_PROFILE_DEV_DEBUG": "line-tables-only"})
+bad("no job or step sets a CARGO_PROFILE_ variable (the workflow's one setting holds for every job)",
+    not any(k.startswith("CARGO_PROFILE_") for n in J for x in [J[n]] + steps(n) for k in (x.get("env") or {})))
+bad("the key's system hash holds the CARGO_PROFILE_ settings", "; env | grep '^CARGO_PROFILE_' | sort)" in sysrun)
 for n in ("scripts", "test", "check", "deny"):
     bad("the mtimes manifest and the cache are used only in lint, build-tests and save",
         not any("scripts/ci-mtimes.sh" in r for r in runs(n)))
@@ -353,6 +359,12 @@ mutant 'the manifest save without a condition' "mtimes save: exactly the cache s
 mutant 'the manifest save also on pull requests' "mtimes save: exactly the cache save's condition" "s/${ms_if}/      - if: (github.event_name == 'pull_request' || github.event_name == 'push' || /"
 mutant 'the manifest save after the cache save' 'mtimes save: the step right before the cache save' "/${ms_if}/,+1d; s/^  check:\$/      - run: scripts\/ci-mtimes.sh save\n  check:/"
 mutant 'the manifest left out of the cache' 'the manifest is in what the cache keeps' 's|^            !target/\*\*/incremental$|&\n            !target/ci-mtimes|'
+mutant 'the debug setting dropped' "the workflow's env cuts debug info" '/^  CARGO_PROFILE_DEV_DEBUG: line-tables-only$/d'
+mutant 'full debug info' "the workflow's env cuts debug info" 's/^  CARGO_PROFILE_DEV_DEBUG: line-tables-only$/  CARGO_PROFILE_DEV_DEBUG: full/'
+mutant 'a debug setting of its own in lint' 'no job or step sets a CARGO_PROFILE_ variable' "${in_lint}"'s|^      CARGO_INCREMENTAL: 0$|&\n      CARGO_PROFILE_DEV_DEBUG: full|'
+mutant 'a test profile setting on the archive step' 'no job or step sets a CARGO_PROFILE_ variable' 's|^      - run: cargo nextest archive .*|&\n        env:\n          CARGO_PROFILE_TEST_DEBUG: full|'
+mutant 'the profile settings left out of the key' "the key's system hash holds the CARGO_PROFILE_ settings" "s/; env | grep '^CARGO_PROFILE_' | sort)/)/"
+mutant 'the profile settings left out of the key of build-tests' 'the prefix (checkout to the mtimes restore) is the same' "${in_build}s/; env | grep '^CARGO_PROFILE_' | sort)/)/"
 mutant 'test-ci-mtimes.sh not run' 'scripts, lint and test run the commands of ci-local.sh' '/^      - run: scripts\/test-ci-mtimes.sh$/d'
 
 # New with the parallel jobs. The aggregate `check`:

@@ -9,6 +9,12 @@ on:
     - cron: "17 4 * * 1"
 permissions:
   contents: read
+# Debug info cut to line tables for every cargo build in CI (the test profile inherits it from dev):
+# a backtrace keeps file and line (a panic's message has them anyway), and target/ and the test
+# archive shrink (docs/adlc-harness.md, "CI jobs"). Set once here, so that lint, build-tests and save,
+# which share the cache key, build the same objects; their `system` step hashes it into the key.
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 # A new push to a pull request cancels the older run of that pull request. Any other run has a
 # group of its own (its run id), so a run on main or the weekly one is never cancelled or left
 # waiting: a cancelled run on main would save no cache.
@@ -78,7 +84,7 @@ jobs:
         env:
           LOCK: ${{ hashFiles('**/Cargo.lock') }}
         run: |
-          pkgs=$(dpkg-query -W -f='${Package}=${Version}\n' libtss2-dev gcc g++ 'gcc-[0-9]*' 'g++-[0-9]*' 'libstdc++-*-dev' 'libgcc-*-dev' libc6-dev binutils cmake make pkg-config 2>&1 | grep -v '=$' | sort)
+          pkgs=$(dpkg-query -W -f='${Package}=${Version}\n' libtss2-dev gcc g++ 'gcc-[0-9]*' 'g++-[0-9]*' 'libstdc++-*-dev' 'libgcc-*-dev' libc6-dev binutils cmake make pkg-config 2>&1 | grep -v '=$' | sort; env | grep '^CARGO_PROFILE_' | sort)
           echo "$pkgs"
           echo "hash=$(sha256sum <<<"$pkgs" | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "lock=$LOCK" >> "$GITHUB_OUTPUT"
@@ -128,7 +134,7 @@ jobs:
         env:
           LOCK: ${{ hashFiles('**/Cargo.lock') }}
         run: |
-          pkgs=$(dpkg-query -W -f='${Package}=${Version}\n' libtss2-dev gcc g++ 'gcc-[0-9]*' 'g++-[0-9]*' 'libstdc++-*-dev' 'libgcc-*-dev' libc6-dev binutils cmake make pkg-config 2>&1 | grep -v '=$' | sort)
+          pkgs=$(dpkg-query -W -f='${Package}=${Version}\n' libtss2-dev gcc g++ 'gcc-[0-9]*' 'g++-[0-9]*' 'libstdc++-*-dev' 'libgcc-*-dev' libc6-dev binutils cmake make pkg-config 2>&1 | grep -v '=$' | sort; env | grep '^CARGO_PROFILE_' | sort)
           echo "$pkgs"
           echo "hash=$(sha256sum <<<"$pkgs" | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "lock=$LOCK" >> "$GITHUB_OUTPUT"
@@ -226,7 +232,7 @@ jobs:
         env:
           LOCK: ${{ hashFiles('**/Cargo.lock') }}
         run: |
-          pkgs=$(dpkg-query -W -f='${Package}=${Version}\n' libtss2-dev gcc g++ 'gcc-[0-9]*' 'g++-[0-9]*' 'libstdc++-*-dev' 'libgcc-*-dev' libc6-dev binutils cmake make pkg-config 2>&1 | grep -v '=$' | sort)
+          pkgs=$(dpkg-query -W -f='${Package}=${Version}\n' libtss2-dev gcc g++ 'gcc-[0-9]*' 'g++-[0-9]*' 'libstdc++-*-dev' 'libgcc-*-dev' libc6-dev binutils cmake make pkg-config 2>&1 | grep -v '=$' | sort; env | grep '^CARGO_PROFILE_' | sort)
           echo "$pkgs"
           echo "hash=$(sha256sum <<<"$pkgs" | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "lock=$LOCK" >> "$GITHUB_OUTPUT"
