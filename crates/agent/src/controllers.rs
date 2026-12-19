@@ -205,8 +205,8 @@ pub struct Round {
     hints: usize,
     /// The hint followed last, and its retries while it is not ready yet.
     hinted: Option<Hinted>,
-    /// The candidates that answered in this round ([`Round::answered`]): no hint leads back to
-    /// one of them.
+    /// The candidates noted in this round ([`Round::after_answer`]): no hint leads back to one of
+    /// them.
     answered: Vec<String>,
 }
 
@@ -258,18 +258,30 @@ impl Round {
         }
     }
 
-    /// Notes that `addr` answered in this round (an answer of the controller, not a connection
-    /// that failed): a hint back to it is not followed. A call made once marks every answer it
-    /// moves on from, so a leader that answers `UNAVAILABLE` (its store does not answer, or it is
-    /// cut off from its quorum and still takes itself for the leader) is not dialed again on the
-    /// hint of each follower that names it (#250).
-    pub fn answered(&mut self, addr: &str) {
-        self.answered.push(addr.to_owned());
+    /// What a call made once does after `addr` answered `status` (an error): it follows the
+    /// hint of a refusal that carries one; it notes an `UNAVAILABLE` that gives none (a leader
+    /// whose store does not answer, one cut off from its quorum that still takes itself for the
+    /// leader, a refusal without a usable address, or a call cut on the way), so that a hint back
+    /// to `addr` is not followed in this round (#250, Q396 c): the followers that name it do not
+    /// send the call back there. A refusal with a hint is never noted, so a hint back to a
+    /// controller that has since become the leader is still followed. A connection that cannot be
+    /// made gives no answer and is not noted. Whether the round goes on (`false`: the answer is
+    /// the call's).
+    pub fn after_answer(&mut self, addr: &str, status: &tonic::Status, loopback: bool) -> bool {
+        if let Some(hint) = refusal(status, loopback).and_then(|r| r.address) {
+            self.follow(hint);
+            true
+        } else if status.code() == tonic::Code::Unavailable {
+            self.answered.push(addr.to_owned());
+            true
+        } else {
+            false
+        }
     }
 
-    /// Dials `hint` next, at once, if the round may still follow a hint and `hint` did not answer
-    /// in it ([`Round::answered`]). Whether it will. The hint held last, followed again, keeps its
-    /// waits ([`Round::retry_hinted`]); another hint replaces them, so A, then B, then A again
+    /// Dials `hint` next, at once, if the round may still follow a hint and `hint` was not noted
+    /// in it ([`Round::after_answer`]). Whether it will. The hint held last, followed again, keeps
+    /// its waits ([`Round::retry_hinted`]); another hint replaces them, so A, then B, then A again
     /// starts A's over.
     pub fn follow(&mut self, hint: SocketAddr) -> bool {
         let addr = hint.to_string();

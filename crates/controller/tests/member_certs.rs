@@ -348,8 +348,9 @@ async fn a_registration_from_loopback_keeps_the_previous_control_address() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A node that registers again with an unchanged report writes nothing, its control connection's
-/// address included: reports that change nothing cost no Raft write.
+/// A node that registers again with an unchanged report writes nothing: reports that change
+/// nothing cost no Raft write. Its connection comes from loopback, so no control address is
+/// recorded (#141 F-8, Q395 b).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unchanged_registration_writes_nothing() {
     let e = common::env_with(Vec::new(), false, false).await;

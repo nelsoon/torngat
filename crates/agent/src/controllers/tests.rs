@@ -948,9 +948,9 @@ fn a_hinted_leader_not_ready_yet_is_dialed_again_within_its_retry_hint() {
     }
 }
 
-/// #250 item 3 (Q396 c, owner 2026-12-18): a hint back to a candidate that answered in the round
-/// is not followed (no hint is spent on it); a hint to another controller still is, within the
-/// round's budget.
+/// #250 item 3 (Q396 c, owner 2026-12-18): a hint back to a candidate that answered `UNAVAILABLE`
+/// without a hint in the round is not followed (no hint is spent on it); a hint to another
+/// controller still is, within the round's budget.
 #[test]
 fn a_hint_back_to_a_controller_that_answered_is_not_followed() {
     let list = [
@@ -960,7 +960,8 @@ fn a_hint_back_to_a_controller_that_answered_is_not_followed() {
     ];
     let mut round = Round::new("n1", None, None, &list, None);
     let first = round.next().unwrap();
-    round.answered(&first);
+    let unavailable = tonic::Status::unavailable("store unavailable, retry");
+    assert!(round.after_answer(&first, &unavailable, false), "moves on");
     let back: SocketAddr = first.parse().unwrap();
     assert!(!round.follow(back), "the controller that answered");
     let second = round.next().unwrap();
@@ -976,6 +977,27 @@ fn a_hint_back_to_a_controller_that_answered_is_not_followed() {
     // Each candidate of the list dialed once: nothing went back to the first.
     let rest = all(round);
     assert!(!rest.contains(&first), "{rest:?}");
+}
+
+/// Q396 c, round 2: a refusal that carries a hint is never noted, so after a leader change a
+/// hint back to the controller that refused is still followed (it may lead now). Here the first
+/// candidate names L; L, no longer the leader, names the first candidate back. Another answer
+/// than `UNAVAILABLE` ends the round's walk: it is the call's.
+#[test]
+fn a_hint_back_to_a_controller_that_gave_a_hint_is_followed() {
+    let list = [a("192.0.2.1:7443"), a("192.0.2.2:7443")];
+    let mut round = Round::new("n1", None, None, &list, None);
+    let first = round.next().unwrap();
+    let l = "198.51.100.9:7443";
+    assert!(round.after_answer(&first, &refused(Some("ctl-9"), Some(l)), false));
+    assert_eq!(round.next().as_deref(), Some(l), "the hint, at once");
+    assert!(round.after_answer(l, &refused(Some("ctl-1"), Some(&first)), false));
+    assert_eq!(round.next(), Some(first.clone()), "followed back");
+    let denied = tonic::Status::permission_denied("no");
+    assert!(
+        !round.after_answer(&first, &denied, false),
+        "the call's answer"
+    );
 }
 
 /// S1 (pre-PR review): a hint named again right after keeps its wait. A hinted leader whose
