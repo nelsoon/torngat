@@ -948,7 +948,7 @@ fn a_hinted_leader_not_ready_yet_is_dialed_again_within_its_retry_hint() {
     }
 }
 
-/// #250 item 3 (Q396 c, owner 2026-12-18): a hint back to a candidate that answered an
+/// #250 item 3: a hint back to a candidate that answered an
 /// `UNAVAILABLE` other than a refusal in the round is not followed (no hint is spent on it); a
 /// hint to another controller still is, within the round's budget.
 #[test]
@@ -979,7 +979,7 @@ fn a_hint_back_to_a_controller_that_answered_is_not_followed() {
     assert!(!rest.contains(&first), "{rest:?}");
 }
 
-/// Q396 c, round 2: a refusal of a controller that does not lead is never noted, so a hint back
+/// #250, round 2: a refusal of a controller that does not lead is never noted, so a hint back
 /// to the controller that refused is still followed (it may lead now, or have learned the
 /// leader). Both legs of A, then B, then A: A names B, B (no longer the leader) names A back, and
 /// A is followed. The same for a refusal without a usable address (no leader known, or an

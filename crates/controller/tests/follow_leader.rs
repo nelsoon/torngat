@@ -1075,7 +1075,7 @@ fn list_from(three: &Three, name: &str, first: NodeId) -> ControllerList {
     }
 }
 
-/// #250 item 3 (Q396 c, owner 2026-12-18): a call made once that the leader answers `UNAVAILABLE`
+/// #250 item 3: a call made once that the leader answers `UNAVAILABLE`
 /// (here the call itself, after the leader served it) moves on to the other controllers, as
 /// before; each of them names the leader, and that hint is not followed back to the controller
 /// that already answered an `UNAVAILABLE` other than a refusal in the round. Each controller is called
@@ -1116,7 +1116,7 @@ async fn a_hint_back_to_a_controller_that_answered_is_not_followed() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
-/// #250 item 3 (Q396 c): a leader cut off from its quorum still takes itself for the leader
+/// #250 item 3: a leader cut off from its quorum still takes itself for the leader
 /// (openraft does not step it down) and answers a call `UNAVAILABLE` without the mark of a
 /// controller that does not lead. A call made once that reaches it first moves on, and the other
 /// controllers' hint takes it to the new leader.

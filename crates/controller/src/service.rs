@@ -1491,7 +1491,7 @@ pub(crate) async fn heartbeat_check(
 /// The control address a registration records: `seen`, the source of its connection as the
 /// controller sees it, unless it is loopback (the agent of the controller's own node, which no
 /// other member can reach there) or unknown; then the node keeps `kept`, the one it had, or none
-/// (#141 F-8, Q395 b).
+/// (#141 F-8).
 fn control_address(
     seen: Option<std::net::IpAddr>,
     kept: Option<std::net::IpAddr>,
@@ -1584,7 +1584,7 @@ mod tests {
         assert_eq!(s.code(), tonic::Code::Internal);
     }
 
-    /// #141 F-8 (Q395 b, owner 2026-12-18): a registration from a real address records it; one
+    /// #141 F-8: a registration from a real address records it; one
     /// from loopback (IPv4, IPv6, or IPv4 mapped in IPv6 once made canonical as `register` does)
     /// or from no known address leaves the address the node had, or none.
     #[test]

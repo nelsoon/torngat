@@ -251,7 +251,7 @@ async fn member_certificates_go_to_current_members_for_their_own_key() {
 /// `Register` keeps, in the node's status, the address its control connection came from as the
 /// controller saw it, and drops what the node reports of it, of its member record, or of its
 /// control protocol number (taken from the request's own field only: none when it is absent).
-/// Here the connection comes from loopback, which is not recorded (#141 F-8, Q395 b): the
+/// Here the connection comes from loopback, which is not recorded (#141 F-8): the
 /// address stays absent, the reported one dropped. A real address is recorded: the unit test
 /// `a_loopback_source_is_not_recorded_as_the_control_address`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -303,7 +303,7 @@ async fn register_records_the_connection_s_address_not_the_reported_one() {
     e.store.shutdown().await.unwrap();
 }
 
-/// #141 F-8 (Q395 b, owner 2026-12-18): a registration whose connection comes from loopback (the
+/// #141 F-8: a registration whose connection comes from loopback (the
 /// agent of a controller's own node) leaves the address the node had, and still drops the
 /// reported one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -350,7 +350,7 @@ async fn a_registration_from_loopback_keeps_the_previous_control_address() {
 
 /// A node that registers again with an unchanged report writes nothing: reports that change
 /// nothing cost no Raft write. Its connection comes from loopback, so no control address is
-/// recorded (#141 F-8, Q395 b).
+/// recorded (#141 F-8).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unchanged_registration_writes_nothing() {
     let e = common::env_with(Vec::new(), false, false).await;

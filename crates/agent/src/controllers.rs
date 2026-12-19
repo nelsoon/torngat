@@ -263,7 +263,7 @@ impl Round {
     /// is never noted (it may lead later in the round, or learn the leader). Any other
     /// `UNAVAILABLE` (a leader whose store does not answer, one cut off from its quorum that still
     /// takes itself for the leader, a call cut on the way): `addr` is noted, so that a hint back
-    /// to it is not followed in this round (#250, Q396 c): the followers that name it do not send
+    /// to it is not followed in this round (#250): the followers that name it do not send
     /// the call back there. A connection that cannot be made gives no answer and is not noted.
     /// Whether the round goes on (`false`: any other answer, the call's).
     pub fn after_answer(&mut self, addr: &str, status: &tonic::Status, loopback: bool) -> bool {

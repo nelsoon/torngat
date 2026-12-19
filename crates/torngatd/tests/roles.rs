@@ -171,7 +171,7 @@ fn init_without_a_peer_address_is_refused() {
 /// `torngatd init` makes the first node the store's first member: Raft id 1, a controller voter,
 /// at the peer address given (`--peer-address`, port 7445 by default). Its status shows no
 /// control address: its agent's control connection comes from loopback, on the controller
-/// itself, which the controller does not record (#141 F-8, Q395 b). An address other members
+/// itself, which the controller does not record (#141 F-8). An address other members
 /// cannot reach is refused before anything is made.
 #[test]
 fn init_makes_the_first_member_record() {
