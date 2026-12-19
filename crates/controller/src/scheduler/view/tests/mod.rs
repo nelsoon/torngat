@@ -837,11 +837,13 @@ async fn a_dropped_pass_leaves_the_view_unsettled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_barrier_that_fails_places_nothing() {
     let (_dir, s) = store().await;
-    let ctl = controller_of(s.with_timeouts(Duration::from_secs(60), Duration::from_millis(300)));
+    let ctl = controller_of(s.with_timeouts(Duration::from_secs(60), Duration::from_secs(2)));
     put_node(&ctl, "n1", 1024, true).await;
     put_instance(&ctl, "a", instance("a", None, &[])).await;
     let t0 = Instant::now();
-    // 6 s against a barrier timeout of 300 ms.
+    // 6 s against a barrier timeout of 2 s: the first pass's barrier fails, and the next pass's
+    // writes (its barrier, the placement), made once the store applies again, have room for slow
+    // fsyncs under a loaded test run (300 ms had not, on CI).
     ctl.store
         .stall_apply_until(tokio::time::Instant::now() + Duration::from_secs(6))
         .unwrap();
