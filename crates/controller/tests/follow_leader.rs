@@ -2758,9 +2758,25 @@ fn uploads_of(three: &Three, id: NodeId) -> torngat_uploads::Uploads {
 }
 
 /// Whether member `id` holds anything of the upload of image `uid`: a part or the finished file.
+/// For a check while nothing removes it; a wait on its removal takes `holds_nothing`.
 async fn holds(three: &Three, id: NodeId, uid: Uuid) -> bool {
     let uploads = uploads_of(three, id);
     !uploads.parts(uid).await.unwrap().is_empty() || uploads.open(uid, 0).await.is_ok()
+}
+
+/// Whether member `id` holds nothing of the upload of image `uid` any more, for a wait on its
+/// clean-up. The clean-up removes the upload's directory while `parts` may be listing it: a part
+/// listed then gone before it is looked at is `NotFound` (#225), and the wait asks again (`parts`
+/// takes a directory gone for no parts). Any other error fails the test.
+async fn holds_nothing(three: &Three, id: NodeId, uid: Uuid) -> bool {
+    let uploads = uploads_of(three, id);
+    match uploads.parts(uid).await {
+        Ok(parts) => parts.is_empty() && uploads.open(uid, 0).await.is_err(),
+        Err(torngat_uploads::UploadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            false
+        }
+        Err(e) => panic!("the parts cannot be listed: {e}"),
+    }
 }
 
 /// Deletes image `name` at the leader, again while leadership moves (an image with no node is
@@ -2810,7 +2826,7 @@ async fn parts_on_a_former_leader_go_when_the_image_is_deleted() {
     until(
         "the former leader's parts removed",
         Duration::from_secs(20),
-        || async { !holds(&three, a, up.metadata.uid).await },
+        || holds_nothing(&three, a, up.metadata.uid),
     )
     .await;
 }
@@ -2865,7 +2881,7 @@ async fn a_file_on_a_former_leader_goes_when_the_import_fails() {
     until(
         "the former leader's upload removed",
         Duration::from_secs(20),
-        || async { !holds(&three, old, up.metadata.uid).await },
+        || holds_nothing(&three, old, up.metadata.uid),
     )
     .await;
 }
@@ -2885,7 +2901,7 @@ async fn a_control_goes(three: &Three, id: NodeId, name: &str) {
     until(
         &format!("m{id} removed the control {name}"),
         Duration::from_secs(20),
-        || async { !holds(three, id, control.metadata.uid).await },
+        || holds_nothing(three, id, control.metadata.uid),
     )
     .await;
 }
@@ -2961,7 +2977,7 @@ async fn a_pending_upload_survives_a_change_of_leader_both_ways() {
     until(
         "its upload removed once imported",
         Duration::from_secs(20),
-        || async { !holds(&three, a, uid).await },
+        || holds_nothing(&three, a, uid),
     )
     .await;
 }
@@ -2986,7 +3002,7 @@ async fn a_cut_off_controller_removes_nothing_then_cleans_up() {
     until(
         "its parts removed once it reads again",
         Duration::from_secs(30),
-        || async { !holds(&three, a, up.metadata.uid).await },
+        || holds_nothing(&three, a, up.metadata.uid),
     )
     .await;
 }
@@ -3011,7 +3027,7 @@ async fn a_controller_that_was_down_cleans_up_at_its_start() {
     until(
         "its parts removed once it runs again",
         Duration::from_secs(20),
-        || async { !holds(&three, a, up.metadata.uid).await },
+        || holds_nothing(&three, a, up.metadata.uid),
     )
     .await;
 }
