@@ -26,6 +26,15 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A setting for the node write budget
+
+- `torngat node-writes show` and `torngat node-writes set` read and change how many writes to the cluster's store
+  each node may cause: a burst, then a rate, and whether a node over it is only counted or refused (see [Node write
+  budget](cli.md#node-write-budget)). The API takes it at `/v1/platform/settings/nodewrites`.
+- The controllers do not read it yet: each node is still counted against 200 writes at once and 5 a second, and
+  nothing is refused. A later release reads it.
+- Nothing to do on update. A controller of the previous release ignores the setting.
+
 ## A join that finds no leader says what to do
 
 - A join or a renewal with a token that reaches a controller which cannot find a leader, or cannot reach the one it

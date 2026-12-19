@@ -278,6 +278,28 @@ receive them: a node already listed keeps its roles. While it holds `compute`, a
 use these commands. The API takes the same setting at `/v1/platform/settings/newnodes`; send back the `etag` that `GET`
 gave to make the change only if nobody changed it since.
 
+## Node write budget
+
+```sh
+torngat node-writes show
+torngat node-writes set --burst 400                      # what is not given is kept
+torngat node-writes set --writes-per-second 10 --mode enforce
+```
+
+Each node may cause a number of writes to the cluster's store at once (`burst`), then a number each second
+(`writes_per_second`); the reports and registrations a node sends are what writes. `node-writes show` prints the
+setting: `{"writes_per_second": 5, "burst": 200, "mode": "count", "etag": "..."}`, which is also what a cluster that
+never set it has. `writes_per_second` is 1 to 50 and `burst` 50 to 5000; a value out of these bounds is refused.
+With `mode` `count`, a node over its budget is served and counted in the controller's log; with `enforce`, its write
+is refused and the node is told when to come back. `node-writes set` reads the setting, changes what you give and
+writes it back; it is refused if someone else changed the setting meanwhile: run it again. It prints the setting as
+stored afterwards. Only an administrator can use these commands. The API takes the same setting at
+`/v1/platform/settings/nodewrites` (all three values, and the `etag` that `GET` gave to make the change only if
+nobody changed it since).
+
+In this release the controllers do not read the setting yet: every node is counted against 200 writes at once and 5
+a second, and nothing is refused, whatever the setting holds. A later release reads it and enforces the budget.
+
 ## Nodes registered in advance, labels
 
 ```sh
