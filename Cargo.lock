@@ -3649,6 +3649,7 @@ name = "torngat-seam"
 version = "2026.1.0"
 dependencies = [
  "openraft",
+ "prost",
  "serde",
  "serde_json",
  "tempfile",
@@ -3659,6 +3660,7 @@ dependencies = [
  "torngat-keys",
  "torngat-members",
  "torngat-pki",
+ "torngat-proto",
  "torngat-store",
  "tracing",
  "uuid",

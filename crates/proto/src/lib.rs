@@ -1,4 +1,6 @@
-//! Generated gRPC code for the internal control protocol (`proto/control.proto`).
+//! Generated gRPC code for the internal control protocol (`proto/control.proto`), the protocol
+//! between members (`proto/peer.proto`) and the seam between a controller's programs on one
+//! machine (`proto/seam.proto`, [`seam`]).
 
 #![allow(
     missing_debug_implementations,
@@ -12,6 +14,7 @@ pub const API_VERSION: &str = "v1alpha1";
 
 pub mod codec;
 pub mod protocol;
+pub mod seam;
 pub mod sync;
 
 pub use protocol::{CONTROL_PROTOCOL, CONTROL_PROTOCOL_OLDEST, MAX_CONTROL_PROTOCOL};

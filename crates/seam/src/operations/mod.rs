@@ -111,8 +111,9 @@ pub enum OpError {
     Exhausted(String),
     /// A refusal by the rules of the member records (#144 S2-3c): definite, nothing was written.
     /// Only the refusal variants of `torngat_members::MemberError` are carried here (see the
-    /// `From` below); they are the fixed names S2-5 will serialise. Its store errors are
-    /// [`OpError::Store`], its records or keys that cannot be read [`OpError::Internal`].
+    /// `From` below); the seam carries each with its fields (`seam.proto`'s `MemberFailure`).
+    /// Its store errors are [`OpError::Store`], its records or keys that cannot be read
+    /// [`OpError::Internal`] (but `Members.EndWait`'s: [`OpError::Refused`]).
     #[error(transparent)]
     Member(torngat_members::MemberError),
     #[error(transparent)]

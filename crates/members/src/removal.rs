@@ -53,7 +53,7 @@ use crate::cleared::{How, Mark};
 use crate::{ATTEMPTS, FormatError, MemberError, Record, bad_form};
 
 /// What a removal record is called in an error.
-const WHAT: &str = "removal record";
+const WHAT: crate::Form = crate::Form::RemovalRecord;
 
 /// The format version of a removal record, the one written (owner's decision Q247 b).
 pub const REMOVAL_VERSION: u32 = 2;

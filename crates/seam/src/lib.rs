@@ -35,6 +35,7 @@
 
 mod on_node;
 pub mod operations;
+pub mod wire;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
