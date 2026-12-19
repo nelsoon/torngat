@@ -446,9 +446,10 @@ async fn key_charged(
     answer.key.is_ok()
 }
 
-/// #144 S2-3b (owner's decision Q367 a): a key request's writes are charged after the call, as
+/// #144 S2-3b (owner's decision Q367 a): a key request's writes are counted after the call, as
 /// many as `Volume.Key` proposed: 2 for its project's first key, 1 for another volume of it, none
-/// once made, none for a refusal that wrote nothing. On `Spend` and the operation together, not
+/// once made, none for a refusal that wrote nothing. Counted as exempt since #158's enforcement
+/// (owner's decision of 2026-12-19), each taking a token when there is one. On `Spend` and the operation together, not
 /// on the handler: that `get_volume_key` charges as many as the answer counts is pinned over the
 /// endpoint by `a_key_request_takes_from_the_bucket_the_writes_the_operation_counts`
 /// (`tests/write_budget.rs`, for a call of 2 writes); that it names `spend` at all, by
@@ -459,9 +460,9 @@ async fn a_key_request_is_charged_after_for_the_writes_it_proposed() {
     let (me, b) = (caller("n1"), budget(Mode::CountOnly));
     let (ctl, uids) = keyed(&store, &["v1", "v2"]).await;
     assert!(key_charged(&ctl, &b, &me, "v1", uids[0]).await);
-    assert_eq!(taken(&b).charged, 2);
+    assert_eq!(taken(&b).exempt, 2);
     assert!(key_charged(&ctl, &b, &me, "v2", uids[1]).await);
-    assert_eq!(taken(&b).charged, 1);
+    assert_eq!(taken(&b).exempt, 1);
     assert!(key_charged(&ctl, &b, &me, "v1", uids[0]).await);
     assert!(b.take_summary().is_none(), "nothing charged");
     // Refused before any write: another uid.
@@ -470,18 +471,19 @@ async fn a_key_request_is_charged_after_for_the_writes_it_proposed() {
     store.shutdown().await.unwrap();
 }
 
-/// #144 S2-3b, the limit of Q367 a: a charge made after the write cannot refuse it. Under an
-/// enforcing budget with the node's bucket empty, the key is given; its two writes are counted as
-/// over and not as charged, and the node's next charged write is still refused.
+/// #144 S2-3b, the limit of Q367 a: a count made after the write cannot refuse it. #158 (owner's
+/// decision of 2026-12-19): under an enforcing budget with the node's bucket empty, the key is
+/// given; its two writes are counted as exempt, neither as charged nor as over (under enforcement
+/// `over` means refused), and the node's next charged write is still refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_enforcing_budget_never_refuses_a_key_request_and_counts_it_over() {
+async fn a_key_request_under_enforcement_is_served_and_counted_exempt() {
     let (_dir, store) = store().await;
     let (me, b) = (caller("n1"), budget(Mode::Enforce));
     let (ctl, uids) = keyed(&store, &["v1"]).await;
     drain(&b, &me);
     assert!(key_charged(&ctl, &b, &me, "v1", uids[0]).await, "given");
     let s = taken(&b);
-    assert_eq!((s.charged, s.exempt, s.over), (0, 0, 2));
+    assert_eq!((s.charged, s.exempt, s.over), (0, 2, 0));
     assert!(spend(&b, &me).charged().is_err(), "still refused");
     store.shutdown().await.unwrap();
 }
