@@ -55,6 +55,7 @@ mod member_key;
 mod node_key;
 mod offline;
 mod own_ak;
+mod own_certs;
 mod program;
 mod promotion;
 mod recover;
@@ -1006,7 +1007,7 @@ fn set_up_controller(
     private_dir(&pki)?;
     ca.save(&pki)?;
     for role in [ServerRole::Controller, ServerRole::Api] {
-        certs::issue(&pki, ca, role)?;
+        own_certs::issue(&pki, ca, role)?;
     }
     let me = ca.sign_node_csr(&key.csr, name)?;
     // The node's unique id, which its node record gets too (#181).
@@ -2298,9 +2299,22 @@ async fn run_void(
          Reset it (`torngatd member reset`) and give it the role again on that cluster");
     let endpoint = async {
         let pki = data.join("pki");
-        let ca = Ca::load(&pki)?;
+        let ca = Arc::new(Ca::load(&pki)?);
         let now = time::OffsetDateTime::now_utc();
-        let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &ca, now)?;
+        // No store, so no handle: the operation's function, with the CA it loaded.
+        let asker = {
+            let ca = ca.clone();
+            certs::Asker::new(
+                ca.cert_der().to_vec(),
+                Arc::new(move |role, csr| {
+                    let at = time::OffsetDateTime::now_utc();
+                    let r = torngat_controller::signing::server_certificate(&ca, role, &csr, at);
+                    Box::pin(async move { r })
+                }),
+            )
+        };
+        let cert =
+            certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?;
         let tls = torngat_controller::TlsConfig {
             cert: cert.slot()?,
             client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
@@ -2778,15 +2792,17 @@ async fn start_services(
         name: node.clone(),
         cluster: *uid,
     });
-    // Renewed first if due (or expired): the CA is here. A missing pair is made with the CA (a
-    // voter's first start, or a pair an operator removed); half a pair or a bad file stops the
-    // start: the API has no plain HTTP to fall back to.
+    // Renewed first if due (or expired), through `Server.Certificate` on the controller's handle:
+    // the serving half makes and keeps the keys and asks with a CSR. A missing pair is made that
+    // way too (a voter's first start, or a pair an operator removed); half a pair or a bad file
+    // stops the start: the API has no plain HTTP to fall back to.
     let now = time::OffsetDateTime::now_utc();
-    let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, ca, now)?;
+    let asker = certs::Asker::on_handle(ctl.seam.clone(), ca.cert_der().to_vec());
+    let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?;
     let slot = cert.slot()?;
-    let api_cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, ca, now)?;
+    let api_cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &asker, now).await?;
     let api_slot = api_cert.slot()?;
-    // It signs its own certificates now: the controller certificate a leader issued it while it
+    // It has its own certificates now: the controller certificate a leader issued it while it
     // did not vote goes (only once its own pair is in place; again at each start until it is gone).
     if let Err(e) = promotion::remove_leader_issued(data) {
         tracing::error!(error = %e,
@@ -2823,10 +2839,13 @@ async fn start_services(
         slot: slot.clone(),
         api: (api_cert, api_slot),
         pki: pki.clone(),
-        ca: ca.clone(),
-        store: store.clone(),
-        node: node.clone(),
-        node_certs: certs::NodeCerts::Agent(agent.clone()),
+        asker,
+        own: own_certs::OwnNode {
+            ca: ca.clone(),
+            store: store.clone(),
+            node: node.clone(),
+            node_certs: own_certs::NodeCerts::Agent(agent.clone()),
+        },
     };
     // The API and the other nodes need not wait for this one: tried again at the next check. A
     // renewed `node.pem` is taken by the agent under its own rule, and read before it connects
@@ -3868,7 +3887,7 @@ mod tests {
     /// in the software TPM at `tcti` (required), the boot proof required and its signers read
     /// from the boot log in `dir` ([`test_boot`]), `tpm_ca` the vendor roots.
     #[cfg(feature = "tpm")]
-    fn init_with_tpm(data: &Path, dir: &Path, tcti: &str, tpm_ca: Vec<PathBuf>) {
+    fn init_with_tpm(data: &Path, dir: &Path, tcti: &str, tpm_ca: Vec<PathBuf>) -> Res<()> {
         let args = offline::node_half::InitArgs {
             name: "c1".into(),
             admin_key: admin_key(),
@@ -3881,7 +3900,7 @@ mod tests {
             boot_log: dir.join("boot.log"),
         };
         let launch = offline::Launch::in_process(controller_dir(data).unwrap(), false);
-        offline::node_half::init(data, &args, &launch).unwrap();
+        offline::node_half::init(data, &args, &launch)
     }
 
     /// The store of the controller set up in `data` (stopped), opened as its one voter (the
@@ -3962,7 +3981,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = test_boot(dir.path(), &tcti);
         let data = dir.path().join("torngat");
-        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]);
+        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]).unwrap();
         let ident = proves_its_boot(&data, &tcti, &log);
         // The endorsement key whose TPM proved it, and the key's file kept as the node key's.
         assert_eq!(ident.ek_sha256, Some(node_key::ek_pin(&tcti).unwrap()));
@@ -3986,12 +4005,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = test_boot(dir.path(), &tcti);
         let old = dir.path().join("old");
-        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]);
-        // A backup of its store, sealed for a recovery code made here.
+        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+        let (file, code) = backup_of(&old, dir.path());
+        let new = dir.path().join("new");
+        restore_with_tpm(&new, file, code, &tcti).unwrap();
+        proves_its_boot(&new, &tcti, &log);
+    }
+
+    /// A backup of the store of the controller set up in `data` (stopped), sealed for a recovery
+    /// code made here: its file (in `dir`) and the code.
+    #[cfg(feature = "tpm")]
+    fn backup_of(data: &Path, dir: &Path) -> (PathBuf, zeroize::Zeroizing<String>) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (sealed, code) = rt.block_on(async {
-            let store = own_store(&old).await;
-            let cdata = controller_dir(&old).unwrap();
+            let store = own_store(data).await;
+            let cdata = controller_dir(data).unwrap();
             let platform_key = load_platform_key(&store, &cdata).await.unwrap();
             let code = backup::new_code(&store, &platform_key).await.unwrap();
             let backups = backup::Backups {
@@ -4005,28 +4033,126 @@ mod tests {
             store.shutdown().await.unwrap();
             (sealed, code.encode().unwrap())
         });
-        let file = dir.path().join("backup");
+        let file = dir.join("backup");
         std::fs::write(&file, sealed).unwrap();
-        let new = dir.path().join("new");
+        (file, code)
+    }
+
+    /// `torngatd restore` of the backup `file` (sealed for `code`) onto the empty state directory
+    /// `data`, its controller half in this process, its key in the software TPM at `tcti`.
+    #[cfg(feature = "tpm")]
+    fn restore_with_tpm(
+        data: &Path,
+        file: PathBuf,
+        code: zeroize::Zeroizing<String>,
+        tcti: &str,
+    ) -> Res<()> {
         let args = offline::node_half::RestoreArgs {
             backup: file,
-            tpm_device: tcti.clone(),
+            tpm_device: tcti.into(),
             peer_address: Some("192.0.2.11:7445".parse().unwrap()),
             keep: Vec::new(),
             name: None,
             admin_key: admin_key(),
         };
         let mut code = Some(code);
-        let launch = offline::Launch::in_process(controller_dir(&new).unwrap(), false);
+        let launch = offline::Launch::in_process(controller_dir(data).unwrap(), false);
         offline::node_half::restore(
-            &new,
+            data,
             &args,
             &mut || Ok(zeroize::Zeroizing::new("yes".to_owned())),
             &mut move || code.take().ok_or_else(|| "no more codes".into()),
             &launch,
         )
-        .unwrap();
-        proves_its_boot(&new, &tcti, &log);
+    }
+
+    /// Q348 b, Q354 a (fails before the fix: `init` took the node's attestation key on the
+    /// operator's word): `init` refuses when the TPM's endorsement certificate cannot be read,
+    /// and writes no node; run again, it sets the node up.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn init_refuses_when_the_endorsement_certificate_cannot_be_read() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        test_boot(dir.path(), &tcti);
+        let data = dir.path().join("torngat");
+        let e = {
+            let _read = node_key::EkReadAs::failed();
+            init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()])
+                .expect_err("a failed read refuses")
+                .to_string()
+        };
+        assert!(e.contains("endorsement certificate"), "{e}");
+        assert!(!data.join("node.json").exists(), "a node written");
+        assert!(!data.join("join-token").exists(), "a join token written");
+        // The read comes before the key: run again, with nothing to remove, it sets the node up.
+        init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+    }
+
+    /// Q348 b, Q354 a (fails before the fix: the restore took the node's attestation key on the
+    /// operator's word): a restore onto an empty state directory refuses when the TPM's
+    /// endorsement certificate cannot be read, and writes no node; run again, it restores.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn a_restore_onto_a_new_machine_refuses_when_the_endorsement_certificate_cannot_be_read() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        test_boot(dir.path(), &tcti);
+        let old = dir.path().join("old");
+        init_with_tpm(&old, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+        let (file, code) = backup_of(&old, dir.path());
+        let new = dir.path().join("new");
+        let e = {
+            let _read = node_key::EkReadAs::failed();
+            restore_with_tpm(&new, file.clone(), code.clone(), &tcti)
+                .expect_err("a failed read refuses")
+                .to_string()
+        };
+        assert!(e.contains("endorsement certificate"), "{e}");
+        assert!(!new.join("node.json").exists(), "a node written");
+        // The read comes before the key: run again, with nothing to remove, it restores.
+        restore_with_tpm(&new, file, code, &tcti).unwrap();
+    }
+
+    /// `tpm-pin` (its `node_key::ek_pin`) refuses a failed read of the endorsement certificate,
+    /// with none of `init`'s and `restore`'s advice to remove directories: it runs on a node that
+    /// may be set up and working.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn tpm_pin_refuses_a_failed_read_without_advice_to_remove_anything() {
+        let _read = node_key::EkReadAs::failed();
+        let e = node_key::ek_pin("swtpm:host=127.0.0.1,port=1")
+            .expect_err("a failed read refuses")
+            .to_string();
+        assert!(e.contains("cannot read the endorsement certificate"), "{e}");
+        assert!(!e.contains("remove") && !e.contains("director"), "{e}");
+    }
+
+    /// Q348 b, Q354 a: a TPM that has no endorsement certificate is not refused. `init` sets the
+    /// node up as before: its attestation key taken on the operator's word, its identity with no
+    /// endorsement key, and the key proves its boot.
+    #[cfg(feature = "tpm")]
+    #[test]
+    fn init_on_a_tpm_without_an_endorsement_certificate_takes_the_key_on_the_operator_s_word() {
+        let _tpm = TPM.blocking_lock();
+        let Some(tcti) = crate::tpm_env::tcti_or_skip() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = test_boot(dir.path(), &tcti);
+        let data = dir.path().join("torngat");
+        {
+            let _read = node_key::EkReadAs::absent();
+            init_with_tpm(&data, dir.path(), &tcti, vec![ek_ca()]).unwrap();
+        }
+        let ident = proves_its_boot(&data, &tcti, &log);
+        assert_eq!(ident.ek_sha256, None);
     }
 
     #[test]
@@ -4567,6 +4693,40 @@ mod tests {
         );
     }
 
+    /// `set-controller` removes the list of controllers before it writes `node.json` (#250): a run
+    /// cut between the two leaves the old address with no list, which dials that address alone and
+    /// can be run again; the other order could leave the new address behind a list it cannot
+    /// reach. The write of `node.json` is made to fail (its temporary name taken by a directory).
+    #[test]
+    fn set_controller_removes_the_list_before_it_writes_node_json() {
+        let data = tempfile::tempdir().unwrap();
+        let cfg = NodeConfig {
+            role: Role::Agent,
+            name: Name::new("n1").unwrap(),
+            controller: Some("192.0.2.1:7443".into()),
+            key: KeyConfig::default(),
+            member: None,
+            cleared_member: None,
+        };
+        let node_json = data.path().join("node.json");
+        std::fs::write(&node_json, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let list = data.path().join(torngat_agent::controllers::LIST_FILE);
+        std::fs::write(&list, b"{}").unwrap();
+        let before = std::fs::read(&node_json).unwrap();
+        let tmp = data.path().join("node.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(set_controller(data.path(), "192.0.2.9:7443").is_err());
+        assert!(!list.exists());
+        assert_eq!(std::fs::read(&node_json).unwrap(), before);
+        // Run again once the write can be made: done.
+        std::fs::remove_dir(&tmp).unwrap();
+        set_controller(data.path(), "192.0.2.9:7443").unwrap();
+        assert_eq!(
+            node_config(data.path()).unwrap().controller.as_deref(),
+            Some("192.0.2.9:7443")
+        );
+    }
+
     /// A node's state directory (`torngat` in a temporary directory) and its controller's beside
     /// it (`torngat-controller`), as the offline commands find them (#144 step 1, S1-6).
     struct Split {
@@ -4755,26 +4915,37 @@ mod tests {
         text.split("#[cfg(test)]\nmod tests").next().unwrap_or(text)
     }
 
-    /// The text of the item of this file that starts at `start` (a top-level `fn`), up to the
-    /// next top-level item.
+    /// The text of the item of this file that starts at `start` (a top-level `fn`), up to its
+    /// closing brace: under rustfmt, the first `}` at column 0 after it. Names in comments and
+    /// strings inside it still match a scan.
     fn item<'a>(code: &'a str, start: &str) -> &'a str {
         let from = code.find(start);
         assert!(from.is_some(), "{start} not found");
-        let from = from.unwrap();
-        let rest = &code[from + start.len()..];
-        let end = [
-            "\nasync fn ",
-            "\nfn ",
-            "\npub(crate) fn ",
-            "\nstruct ",
-            "\nenum ",
-            "\nimpl ",
-        ]
-        .iter()
-        .filter_map(|n| rest.find(n))
-        .min()
-        .unwrap_or(rest.len());
-        &rest[..end]
+        let rest = &code[from.unwrap() + start.len()..];
+        &rest[..rest.find("\n}").unwrap_or(rest.len())]
+    }
+
+    #[test]
+    fn an_item_ends_at_its_closing_brace() {
+        for next in [
+            "pub fn",
+            "pub async fn",
+            "const",
+            "static",
+            "type",
+            "mod",
+            "pub(crate) async fn",
+            "#[cfg(test)]\nmod",
+        ] {
+            let code = format!(
+                "\nfn one() {{\n    if a {{\n        b\n    }}\n}}\n{next} two {{\n    c\n}}"
+            );
+            assert_eq!(
+                item(&code, "\nfn one("),
+                ") {\n    if a {\n        b\n    }",
+                "{next}"
+            );
+        }
     }
 
     /// The order a controller member goes through before it may vote: its role is written as the
@@ -4920,6 +5091,55 @@ mod tests {
             !services.contains("Signing"),
             "start_services makes a Signing"
         );
+    }
+
+    /// #144 Q364 c: `start_services` asks its two server certificates through `Server.Certificate`
+    /// on the controller's own handle (`ctl.seam`, which `with_ca` gave the operations), at load
+    /// and at the hourly check, and gives neither load the CA. A scan of the source, so a signal
+    /// (the serving half itself: `certs.rs`'s tests).
+    #[test]
+    fn start_services_asks_its_server_certificates_on_the_controller_s_handle() {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let code = code_of(&text);
+        let services = item(code, "\nasync fn start_services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let ca = at(".with_ca(ca.clone())");
+        let asker =
+            at("let asker = certs::Asker::on_handle(ctl.seam.clone(), ca.cert_der().to_vec());");
+        let loads = [
+            at(
+                "certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now).await?",
+            ),
+            at("certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &asker, now).await?"),
+        ];
+        assert!(ca < asker && loads.iter().all(|l| asker < *l));
+        assert_eq!(services.matches("load_or_issue(").count(), 2);
+        assert!(services.contains("asker,"), "the renewer asks the same way");
+        assert_eq!(services.matches("Asker::").count(), 1);
+    }
+
+    /// #144 Q364 c: a controller that stood down (`run_void`) has no store and so no handle: it
+    /// asks its control endpoint's certificate of `Server.Certificate`'s function directly, with
+    /// the CA it loads, for the controller role only (it serves no API). A scan of the source, so
+    /// a signal (the function itself: `crates/controller/tests/operations.rs`).
+    #[test]
+    fn run_void_asks_the_operation_s_function_for_the_controller_role_only() {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let run = item(code_of(&text), "\nasync fn run_void(");
+        let at = |s: &str| run.find(s).expect(s);
+        let asker = at("certs::Asker::new(");
+        let call = at("torngat_controller::signing::server_certificate(&ca, role, &csr, at)");
+        let load =
+            at("certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &asker, now)");
+        assert!(asker < call && call < load);
+        assert_eq!(run.matches("load_or_issue(").count(), 1);
+        assert_eq!(run.matches("server_certificate(").count(), 1);
+        assert!(!run.contains("ServerRole::Api"), "run_void serves no API");
+        assert!(!run.contains("on_handle("), "run_void has no handle");
     }
 
     /// #443 (S1, owner's decisions Q375 a, Q378 a): `start_services` removes the uploads'
@@ -5929,7 +6149,7 @@ mod tests {
     /// run's usual stop.
     #[tokio::test]
     async fn a_run_whose_store_cannot_open_waits_for_running_formats() {
-        use torngat_agent::storage::{Formats, formats::NotStarted};
+        use torngat_agent::storage::formats::NotStarted;
         let volume = |n: u8| {
             serde_json::from_str(&format!("\"0190a0b0-c0d0-7e00-8f00-0000000000{n:02x}\"")).unwrap()
         };

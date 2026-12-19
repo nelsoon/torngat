@@ -322,8 +322,10 @@ impl Ca {
         self.sign(&p, &key, Some(key.serialize_pem()), na)
     }
 
-    /// Issues a server certificate for `role` again for its existing key (PEM, P-256): the
-    /// renewal of the controller's own certificates. The key is not returned.
+    /// Issues a server certificate for `role` again for its existing key (PEM, P-256). The key is
+    /// not returned. No production caller since #144 Q364 c (the controller's own certificates
+    /// are signed from a CSR, [`Ca::sign_server_csr`]): kept as the reference the CSR path is
+    /// compared with, byte for byte (`a_server_certificate_from_a_csr_is_the_one_from_the_key`).
     pub fn reissue_server(
         &self,
         role: ServerRole,
@@ -334,6 +336,23 @@ impl Ca {
         let mut p = leaf_params(role.dns_name(), &[ExtendedKeyUsagePurpose::ServerAuth])?;
         let na = validity(&mut p, v);
         self.sign(&p, &key, None, na)
+    }
+
+    /// Signs a server certificate for `role`, valid for `v`, from a CSR (DER) of its key: the
+    /// certificate [`Ca::reissue_server`] signs for that key. Only the CSR's public key is used
+    /// (its names, subject and extensions are ignored); its signature (proof of key possession)
+    /// is checked. The key is not returned: the CA never had it (`Server.Certificate`, #144
+    /// Q364 c).
+    pub fn sign_server_csr(
+        &self,
+        role: ServerRole,
+        csr_der: &[u8],
+        v: Validity,
+    ) -> Result<Issued, PkiError> {
+        let csr = parse_csr(csr_der)?;
+        let mut p = leaf_params(role.dns_name(), &[ExtendedKeyUsagePurpose::ServerAuth])?;
+        let na = validity(&mut p, v);
+        self.sign(&p, &csr.public_key, None, na)
     }
 
     /// Issues a node client certificate with a new key (for the node running `init`).
@@ -698,6 +717,246 @@ mod tests {
         assert_eq!(dns_sans(&c), vec!["api.node.torngat".to_owned()]);
         let eku = c.extended_key_usage().unwrap().unwrap().value;
         assert!(eku.client_auth && !eku.server_auth);
+    }
+
+    /// The key identifier rcgen writes for a public key (DER SubjectPublicKeyInfo): the first 20
+    /// bytes of its SHA-256.
+    fn key_id(spki: &[u8]) -> String {
+        crate::hex(&sha256(spki)[..20])
+    }
+
+    /// The profile of a server certificate as literal values that can be compared: version,
+    /// signature algorithms, serial's length, issuer and subject (raw), DNS names, lifetime, the
+    /// public key's algorithm and curve, and each extension in order (its OID, whether it is
+    /// critical, and its value in hex), but for the values that depend on a key, which are
+    /// checked against the keys instead: the authority key identifier must be the CA's key's,
+    /// the subject key identifier the certificate's own key's.
+    fn profile(der: &[u8], ca: &Ca) -> Vec<String> {
+        // The authority key identifier: SEQUENCE { [0] keyIdentifier (20 bytes) }.
+        const AKI: &str = "301680";
+        let c = parse(der);
+        let tbs = &c.tbs_certificate;
+        let ca_key = key_id(parse(ca.cert_der()).tbs_certificate.subject_pki.raw);
+        let own_key = key_id(tbs.subject_pki.raw);
+        let serial = tbs.raw_serial();
+        let v = Validity::of(der).unwrap();
+        let curve = c
+            .public_key()
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|p| p.as_oid().ok())
+            .map(|o| o.to_id_string())
+            .unwrap_or_default();
+        let mut out = vec![
+            format!("version {}", c.version().0),
+            format!(
+                "signature {}",
+                c.signature_algorithm.algorithm.to_id_string()
+            ),
+            format!("tbs signature {}", tbs.signature.algorithm.to_id_string()),
+            format!(
+                "serial {} bytes, first {}",
+                serial.len(),
+                if serial[0] & 0x80 == 0 && serial[0] != 0 {
+                    "positive, not zero"
+                } else {
+                    "other"
+                }
+            ),
+            format!("issuer {}", crate::hex(tbs.issuer.as_raw())),
+            format!("subject {}", crate::hex(tbs.subject.as_raw())),
+            format!("dns {}", dns_sans(&c).join(",")),
+            format!(
+                "lifetime {} s",
+                (v.not_after - v.not_before).whole_seconds()
+            ),
+            format!(
+                "key {} {curve}",
+                c.public_key().algorithm.algorithm.to_id_string()
+            ),
+        ];
+        for e in c.extensions() {
+            let value = crate::hex(e.value);
+            let value = match e.oid.to_id_string().as_str() {
+                "2.5.29.35" if value == format!("{AKI}14{ca_key}") => "the CA's key".to_owned(),
+                "2.5.29.14" if value == format!("0414{own_key}") => "its own key".to_owned(),
+                _ => value,
+            };
+            out.push(format!(
+                "extension {} critical {} {value}",
+                e.oid.to_id_string(),
+                e.critical
+            ));
+        }
+        out
+    }
+
+    /// The profile of the controller's server certificate (`controller.torngat`), taken from the
+    /// old path (`Ca::issue_server`, `Ca::reissue_server`) on the base of #144's
+    /// `Server.Certificate` (`913c9f4d`). Never edited.
+    const CONTROLLER_PROFILE: &[&str] = &[
+        "version 2",
+        "signature 1.2.840.10045.4.3.2",
+        "tbs signature 1.2.840.10045.4.3.2",
+        "serial 16 bytes, first positive, not zero",
+        "issuer 301d311b301906035504030c12546f726e67617420636c7573746572204341",
+        "subject 301d311b301906035504030c12636f6e74726f6c6c65722e746f726e676174",
+        "dns controller.torngat",
+        "lifetime 31536300 s",
+        "key 1.2.840.10045.2.1 1.2.840.10045.3.1.7",
+        "extension 2.5.29.35 critical false the CA's key",
+        "extension 2.5.29.17 critical false 30148212636f6e74726f6c6c65722e746f726e676174",
+        "extension 2.5.29.15 critical true 03020780",
+        "extension 2.5.29.37 critical false 300a06082b06010505070301",
+        "extension 2.5.29.14 critical false its own key",
+        "extension 2.5.29.19 critical true 3000",
+    ];
+
+    /// The profile of the API's server certificate (`api.torngat`), taken as
+    /// [`CONTROLLER_PROFILE`]. Never edited.
+    const API_PROFILE: &[&str] = &[
+        "version 2",
+        "signature 1.2.840.10045.4.3.2",
+        "tbs signature 1.2.840.10045.4.3.2",
+        "serial 16 bytes, first positive, not zero",
+        "issuer 301d311b301906035504030c12546f726e67617420636c7573746572204341",
+        "subject 30163114301206035504030c0b6170692e746f726e676174",
+        "dns api.torngat",
+        "lifetime 31536300 s",
+        "key 1.2.840.10045.2.1 1.2.840.10045.3.1.7",
+        "extension 2.5.29.35 critical false the CA's key",
+        "extension 2.5.29.17 critical false 300d820b6170692e746f726e676174",
+        "extension 2.5.29.15 critical true 03020780",
+        "extension 2.5.29.37 critical false 300a06082b06010505070301",
+        "extension 2.5.29.14 critical false its own key",
+        "extension 2.5.29.19 critical true 3000",
+    ];
+
+    /// #144 Q364 c: the profile of the two server certificates is written down, and each path
+    /// that makes one meets it: the CA making the key (`init`, a restore), a renewal for a key
+    /// given as PEM (the old path), and a CSR of the key (`Server.Certificate`).
+    #[test]
+    fn the_server_certificate_profile_known_answer() {
+        let ca = Ca::generate().unwrap();
+        let v = Validity::starting(at(1_700_000_000), LEAF_LIFETIME);
+        for (role, expected) in [
+            (ServerRole::Controller, CONTROLLER_PROFILE),
+            (ServerRole::Api, API_PROFILE),
+        ] {
+            let made = ca.issue_server(role).unwrap();
+            let key_pem = made.key_pem.clone().unwrap();
+            let again = ca.reissue_server(role, &key_pem, v).unwrap();
+            let csr = node_csr(&parse_node_key(&key_pem).unwrap()).unwrap();
+            let from_csr = ca.sign_server_csr(role, &csr, v).unwrap();
+            for (what, issued) in [
+                ("issue_server", &made),
+                ("reissue_server", &again),
+                ("sign_server_csr", &from_csr),
+            ] {
+                assert_eq!(profile(&issued.cert_der, &ca), expected, "{role:?} {what}");
+            }
+        }
+    }
+
+    /// A certificate's to-be-signed part (DER) with its serial's bytes blanked, and the serial.
+    fn tbs_without_serial(der: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let c = parse(der);
+        let serial = c.tbs_certificate.raw_serial().to_vec();
+        let mut tbs = c.tbs_certificate.as_ref().to_vec();
+        assert_eq!(serial.len(), 16);
+        let at = tbs.windows(16).position(|w| w == serial).unwrap();
+        tbs[at..at + 16].fill(0);
+        (tbs, serial)
+    }
+
+    /// #144 Q364 c: a server certificate signed from a CSR of a key is, but for its serial, the
+    /// one signed from the key itself, byte for byte: every field of today's, also those no test
+    /// lists.
+    #[test]
+    fn a_server_certificate_from_a_csr_is_the_one_from_the_key() {
+        let ca = Ca::generate().unwrap();
+        let ca_cert = parse(ca.cert_der());
+        let key = node_key().unwrap();
+        let key_pem = key.serialize_pem();
+        let v = Validity::starting(at(1_700_000_000), LEAF_LIFETIME);
+        for role in [ServerRole::Controller, ServerRole::Api] {
+            let old = ca.reissue_server(role, &key_pem, v).unwrap();
+            let new = ca
+                .sign_server_csr(role, &node_csr(&key).unwrap(), v)
+                .unwrap();
+            let (old_tbs, old_serial) = tbs_without_serial(&old.cert_der);
+            let (new_tbs, new_serial) = tbs_without_serial(&new.cert_der);
+            assert_eq!(new_tbs, old_tbs, "{role:?}");
+            assert_ne!(new_serial, old_serial, "{role:?}");
+            for issued in [&old, &new] {
+                assert!(
+                    parse(&issued.cert_der)
+                        .verify_signature(Some(ca_cert.public_key()))
+                        .is_ok()
+                );
+                assert!(issued.chain_pem.ends_with(ca.cert_pem()));
+                assert!(issued.key_pem.is_none());
+                assert_eq!(issued.not_after, v.not_after);
+            }
+        }
+    }
+
+    /// #144 Q364 c: of a CSR, only its key is used: a request for other names, for a CA and for
+    /// client authentication gives the role's one name, server authentication only, not a CA. A
+    /// CSR whose signature does not hold, of another key type, too long, or junk is refused.
+    #[test]
+    fn a_server_csr_gives_only_its_key() {
+        let ca = Ca::generate().unwrap();
+        let v = Validity::starting(at(1_700_000_000), LEAF_LIFETIME);
+        let key = node_key().unwrap();
+        let mut p =
+            CertificateParams::new(vec!["other.torngat".to_owned(), CONTROLLER_NAME.to_owned()])
+                .unwrap();
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let csr = p.serialize_request(&key).unwrap();
+        for role in [ServerRole::Controller, ServerRole::Api] {
+            let issued = ca.sign_server_csr(role, csr.der(), v).unwrap();
+            let c = parse(&issued.cert_der);
+            assert_eq!(dns_sans(&c), vec![role.dns_name().to_owned()]);
+            assert!(!c.is_ca());
+            let eku = c.extended_key_usage().unwrap().unwrap().value;
+            assert!(eku.server_auth && !eku.client_auth && !eku.any);
+            assert_eq!(
+                c.tbs_certificate.subject_pki.raw,
+                key.subject_public_key_info().as_slice()
+            );
+            assert_eq!(Validity::of(&issued.cert_der).unwrap(), v);
+            assert!(issued.key_pem.is_none());
+        }
+        let role = ServerRole::Api;
+        let mut broken = node_csr(&key).unwrap();
+        let last = broken.len() - 1;
+        broken[last] ^= 1;
+        assert!(matches!(
+            ca.sign_server_csr(role, &broken, v),
+            Err(PkiError::BadCsr)
+        ));
+        assert!(matches!(
+            ca.sign_server_csr(role, b"junk", v),
+            Err(PkiError::BadCsr)
+        ));
+        assert!(matches!(
+            ca.sign_server_csr(role, &vec![0u8; MAX_CSR + 1], v),
+            Err(PkiError::BadCsr)
+        ));
+        for alg in [&rcgen::PKCS_ED25519, &rcgen::PKCS_ECDSA_P384_SHA384] {
+            let other = KeyPair::generate_for(alg).unwrap();
+            let csr = CertificateParams::new(Vec::<String>::new())
+                .unwrap()
+                .serialize_request(&other)
+                .unwrap();
+            assert!(matches!(
+                ca.sign_server_csr(role, csr.der(), v),
+                Err(PkiError::UnsupportedKey)
+            ));
+        }
     }
 
     #[test]

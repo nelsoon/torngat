@@ -7,7 +7,7 @@
 //!   never over anything else. A volume with the record is opened first: only one that does not
 //!   open and whose header has no key slot ([`luks2`]: a format that was cut) is wiped and
 //!   formatted again. A format runs to its end, also when its pass is dropped or the daemon stops
-//!   ([`formats`]), and a deletion or a detach waits for it.
+//!   ([`formats`]), and a deletion, a detach, a creation or a growth of that volume waits for it.
 //! - Nothing writes to a volume (an instance's disk, a fill) before the controller has `formatted`:
 //!   one that may hold data is never formatted again.
 //! - Its decrypted mapping is open only while an instance on this node uses it. Keys are asked for
@@ -496,19 +496,9 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             }
             // Still open: the controller does not give it to another instance yet.
             r.open |= busy.contains(&name);
-            // Sent again until stored: a format waits for its record.
-            if r.format_started && !v.status.format_started {
-                self.volumes_reported.remove(&v.metadata.uid);
-            }
-            let gives_back = volume_gives_back(v, &r);
-            report(
-                &mut self.volumes_reported,
-                v.metadata.uid,
-                r,
-                gives_back,
-                holdback,
-                |r| client.report_volume(r),
-            )
+            report_volume(&mut self.volumes_reported, v, r, holdback, |r| {
+                client.report_volume(r)
+            })
             .await?;
         }
         let changed = self.open != in_use;
@@ -698,6 +688,17 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         report: &mut VolumeReport,
     ) -> Result<(), String> {
         let (pool, uid) = (Some(pool.clone()), v.metadata.uid);
+        // Nothing of it is done while a format of it runs (left by a pass that was dropped): its
+        // device is not created, grown, detached or formatted again under the format (#235); the
+        // only check of it here, as passes run one at a time and a format starts only below.
+        // Until it ends, the report says so and keeps what the controller has: the device exists
+        // (a format runs on it), and its size is not shown smaller than it is.
+        if let Err(why) = no_format_running(uid) {
+            report.created = true;
+            report.size_bytes = v.status.size_bytes;
+            report.formatted = v.status.formatted;
+            return Err(why);
+        }
         let want = v.status.granted_bytes.saturating_add(LUKS_HEADER_BYTES);
         let mut size = self
             .drivers
@@ -730,7 +731,6 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
 
         let Some(open) = use_ else {
             // Its mapping was closed before.
-            no_format_running(uid)?;
             self.drivers
                 .get(kind)
                 .detach_volume(drv::DetachVolumeRequest {
@@ -776,7 +776,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             // stop before the report, a store restored from before `formatted`). One that does not
             // open is wiped and formatted again only if its header, read without writing, has no
             // key slot (a format that was cut: it never held data); anything else is an error on
-            // the volume. Not while a format of it runs (left by a pass that was dropped).
+            // the volume.
             let running = Formats::process()
                 .start(uid)
                 .map_err(|w| w.message().to_owned())?;
@@ -806,9 +806,6 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             }
             self.formatted_here.remove(&uid);
         } else {
-            if Formats::process().running(uid) {
-                return Err(formats::NotStarted::Running.message().into());
-            }
             match self.crypt.header(&dev).await? {
                 crypt::Header::Blank if v.status.formatted => {
                     return Err(
@@ -912,8 +909,8 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
     }
 }
 
-/// A format left running by a pass that was dropped ends before its device is detached: it is not
-/// taken away from under it.
+/// A format left running by a pass that was dropped ends before its device is detached, deleted or
+/// grown: it is not taken away or changed under it.
 fn no_format_running(uid: Uuid) -> Result<(), String> {
     if Formats::process().running(uid) {
         return Err("waits for the format of the volume to end".into());
@@ -973,6 +970,27 @@ fn on_pool(v: &Volume, pool: Uuid) -> bool {
 /// while the controller has it open.
 fn volume_gives_back(v: &Volume, r: &VolumeReport) -> bool {
     r.deleted || (v.status.open && !r.open)
+}
+
+/// Sends the report `r` of volume `v` ([`report`]). While it says that a format started and the
+/// controller does not hold that of `v` yet, it is sent even when it is the last one sent (a
+/// controller that dropped it): a format waits for its record, so the report goes again at each
+/// pass until it is stored.
+async fn report_volume<F>(
+    sent: &mut HashMap<Uuid, VolumeReport>,
+    v: &Volume,
+    r: VolumeReport,
+    holdback: &mut HeldBack,
+    send: impl FnOnce(VolumeReport) -> F,
+) -> Result<(), AgentError>
+where
+    F: std::future::Future<Output = Result<tonic::Response<ReportResponse>, tonic::Status>>,
+{
+    if r.format_started && !v.status.format_started {
+        sent.remove(&v.metadata.uid);
+    }
+    let gives_back = volume_gives_back(v, &r);
+    report(sent, v.metadata.uid, r, gives_back, holdback, send).await
 }
 
 /// Sends `r` unless it was the last one sent for `uid`, or `holdback` holds it back (it does not
@@ -1260,6 +1278,41 @@ mod tests {
         s.metadata_mut()
             .insert(torngat_proto::leader::RETRY_AFTER, v);
         s
+    }
+
+    /// A report that a format started is sent again at each pass until the controller has stored
+    /// it, also when the report is the same as the last one sent (a controller that dropped the
+    /// first one); once stored, it is not sent again.
+    #[tokio::test]
+    async fn format_started_is_sent_again_until_it_is_stored() {
+        let mut v: Volume = object(
+            "v1",
+            serde_json::json!({"volume_type": "fast", "size_gib": 1}),
+            serde_json::json!({"phase": "ready"}),
+        );
+        let r = VolumeReport {
+            format_started: true,
+            ..Default::default()
+        };
+        let mut sent = HashMap::new();
+        let mut holdback = HeldBack::default();
+        // One pass, as `reconcile` sends a volume's report: whether `send` was called.
+        let mut pass = async |v: &Volume| {
+            let called = std::cell::Cell::new(false);
+            report_volume(&mut sent, v, r.clone(), &mut holdback, |_| {
+                called.set(true);
+                std::future::ready(Ok(tonic::Response::new(ReportResponse {})))
+            })
+            .await
+            .unwrap();
+            called.get()
+        };
+        assert!(pass(&v).await, "the first report");
+        // The controller dropped it: its volume still has no record.
+        assert!(pass(&v).await, "sent again");
+        assert!(pass(&v).await, "and again, until stored");
+        v.status.format_started = true;
+        assert!(!pass(&v).await, "stored: not sent again");
     }
 
     /// A pool or volume report refused for the write budget (or cut by the controller's timeout)

@@ -35,7 +35,10 @@
 //!    knows named it in one round, and its records do not hold it), the caller whose certificate
 //!    names its node and carries its key may make an append or a snapshot under its id, and no
 //!    other call: judged before its node's records (never by a key pinned for one of its node's
-//!    removed records, nor while a record here cannot be read), and deciding no other caller;
+//!    removed records, nor while a record here cannot be read), and deciding no other caller. On a
+//!    joining replica with no data, the leader its named leader names (#404,
+//!    [`crate::Wired::take_named`]) is held the same way, and also ends once this replica has
+//!    applied its own addition, where the named leader's own rule ends;
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
 //!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
 //! 7. a unary call's request arrives whole within [`crate::Limits::request_timeout`].
@@ -443,12 +446,22 @@ impl Authority {
         })
     }
 
-    /// The bootstrap leader until this replica has applied its own addition.
+    /// The bootstrap leader until this replica has applied its own addition. Once it has, a
+    /// leader the named leader introduced (#404) ends too: the named leader's word counts no longer
+    /// than its own rule.
     fn bootstrapping(&self, added: bool) -> Option<&Member> {
         if self.ended.ends(added) {
+            self.introductions.end_named();
             return None;
         }
         self.bootstrap.as_ref().map(|b| &b.leader)
+    }
+
+    /// Whether this listener still takes a named leader (its replica is joining: it has not
+    /// applied its own addition, as last seen), for the level of its source refusals' log lines
+    /// (#404).
+    pub(crate) fn joining(&self) -> bool {
+        self.bootstrap.is_some() && !self.ended.ends(false)
     }
 
     /// Whether a connection from `ip` may start a TLS handshake: the address of a member that is
@@ -471,6 +484,12 @@ impl Authority {
         {
             return true;
         }
+        // The latch is read before the introduction: once this replica has applied its own
+        // addition, a leader its named leader introduced is not taken (#404).
+        let view = self.view(None, None);
+        let bootstrap = self
+            .bootstrapping(view.is_some_and(|v| v.added))
+            .map(|b| b.address.ip());
         if self
             .roster
             .members_with_left_out()
@@ -486,14 +505,13 @@ impl Authority {
         {
             return true;
         }
-        let Some(view) = self.view(None, None) else {
+        let Some(view) = view else {
             return false;
         };
         if view.knows_voters {
             self.roster.clone().refresh_soon();
         }
-        self.bootstrapping(view.added)
-            .is_some_and(|b| crate::members::same_ip(b.address.ip(), ip))
+        bootstrap.is_some_and(|b| crate::members::same_ip(b, ip))
     }
 
     /// [`Authority::admit_as`], reading the records again once when the caller has no record and

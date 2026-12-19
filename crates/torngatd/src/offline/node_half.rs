@@ -270,6 +270,25 @@ pub(crate) fn controller_address(s: &str) -> Res<String> {
     Ok(s.to_owned())
 }
 
+/// The confirmation `member reset` asks of the controller whose `node.json` is `cfg`: `what` it
+/// clears, `dials` the address the plain node dials afterwards. The cluster's first controller
+/// (no controller address in `cfg`) is told that every node dials it in this version.
+pub(crate) fn reset_prompt(what: &str, dials: &str, cfg: &NodeConfig) -> String {
+    let every = if cfg.controller.is_none() {
+        " It is the first controller, which every node dials in this version: every node loses \
+         its controller."
+    } else {
+        ""
+    };
+    format!(
+        "This node is a controller: {what}. The reset deletes here its copy of the store, its \
+         member certificates, the cluster CA's key, the platform key and the admin token \
+         files, and makes it a plain node that dials {dials}. If this controller still is \
+         one of its cluster's, the cluster loses it, and if it is the cluster's only one, \
+         the cluster is gone.{every} Type yes: "
+    )
+}
+
 /// `torngatd member reset` on the node whose state directory is `data` (see [`crate::reset`]):
 /// `controller` is `--controller`; `answer` reads the confirmation (asked on a node whose role is
 /// the controller's only). The controller half first says what its directory holds and holds it;
@@ -340,13 +359,7 @@ pub(crate) fn reset(
             Some((id, cluster, _)) => format!("member {id} of the store of cluster {cluster}"),
             None => "a controller without a member section".to_owned(),
         };
-        eprint!(
-            "This node is a controller: {what}. The reset deletes here its copy of the store, its \
-             member certificates, the cluster CA's key, the platform key and the admin token \
-             files, and makes it a plain node that dials {dials}. If this controller still is \
-             one of its cluster's, the cluster loses it, and if it is the cluster's only one, \
-             the cluster is gone. Type yes: "
-        );
+        eprint!("{}", reset_prompt(&what, dials, &cfg));
         if answer()?.trim() != "yes" {
             return Err("this node is a controller, and was not reset (not confirmed)".into());
         }
@@ -407,7 +420,10 @@ pub(crate) fn reset_replaced(
         None,
     ))?;
     let found = found(&mut half, &command)?;
-    eprintln!("Copies of old stores set aside by a restore (they hold wrapped keys):");
+    eprintln!(
+        "Copies of old stores set aside by a restore (they hold wrapped keys; a copy may hold the \
+         only record of changes made after the backup):"
+    );
     for p in &found.replaced {
         eprintln!("    {}", shown(p));
     }
@@ -467,6 +483,16 @@ pub(crate) fn reset_cmd(
 /// closed before this returns: tpm2-tss opens the TPM without close-on-exec, and the controller
 /// half this process starts must never hold it (`the_tpm_is_closed_before_the_half_starts`).
 fn make_key(ident: &Path, cfg: &KeyConfig) -> Res<(KeyMade, String)> {
+    // Read before anything is made, in its own TPM session: a failed read leaves nothing of the
+    // node to remove (Q348 b, Q354 a).
+    let ek_cert = match cfg {
+        KeyConfig::Tpm { tcti } => node_key::ek_certificate(tcti).map_err(|e| {
+            format!(
+                "{e}; nothing was made: run the command again, and if it persists check the TPM"
+            )
+        })?,
+        KeyConfig::File => None,
+    };
     crate::private_dir(ident)?;
     let (key, _) = node_key::create_or_resume(ident, cfg, node_key::SaveTpmKey::Now)?;
     let made = KeyMade {
@@ -477,10 +503,10 @@ fn make_key(ident: &Path, cfg: &KeyConfig) -> Res<(KeyMade, String)> {
     let spki = torngat_pki::hex_sha256(&key.spki()?);
     // Closed first: some TPM transports take one client at a time.
     drop(key);
-    let ek_sha256 = match cfg {
-        KeyConfig::Tpm { tcti } => node_key::ek_pin(tcti).ok(),
-        KeyConfig::File => None,
-    };
+    let ek_sha256 = ek_cert
+        .map(|c| torngat_attest::ek_pin(&c))
+        .transpose()
+        .map_err(|e| format!("the endorsement certificate of this node's TPM: {e}"))?;
     Ok((KeyMade { ek_sha256, ..made }, spki))
 }
 
@@ -518,7 +544,7 @@ fn make_ak(half: &mut Running, command: &Command, ident: &Path, cfg: &KeyConfig)
 enum AkDone {
     /// None made: a file key, or a restore in place.
     NoKey,
-    /// Sent without an endorsement certificate.
+    /// Sent without an endorsement certificate: the TPM has none (a failed read refuses).
     NoCertificate,
     /// Sent with an endorsement certificate, and the half's challenge answered.
     Challenged,
@@ -556,8 +582,7 @@ fn ak_line(proof: Option<AkProof>) -> Option<&'static str> {
              root of the cluster signs its certificate, or it is not valid now)"
         }
         AkProof::OperatorWord => {
-            "taken on your word (no endorsement certificate could be read from this TPM to prove \
-             it with)"
+            "taken on your word (this TPM has no endorsement certificate to prove it with)"
         }
     })
 }

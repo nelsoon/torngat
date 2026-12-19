@@ -26,6 +26,30 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A new member follows a lead that moved before its first data
+
+- A controller or standby being added takes its first copy of the store only from the controller that led when it
+  was added. If the lead moved to another controller before that copy arrived, the new member stayed empty, a
+  `learner` in `torngat member list`, until `torngat member renew`. Now, while it has no data, it asks that controller
+  every 10 seconds which controller leads, and takes its copy from the one named. Nothing changes once it has data.
+- While a new member has no data, its log says at warn, once a minute, why the controller it was named named no
+  leader, and that it closed connections from an address that is not a member's. See
+  [Troubleshooting](troubleshooting.md#controller-members).
+- The controllers already answer this question; no step is needed when updating.
+
+## A volume being formatted is grown only once its format ended
+
+- A volume whose first format still runs (left running by a pass of the node that was cut) is grown on its node only
+  once the format ended, as a deletion or a detach already waited. Meanwhile its `message` says it waits for the
+  format to end, and its size stays as it was.
+
+## A leader being removed prefers a controller that stays
+
+- A controller being removed while it leads hands leadership to a voter that is caught up before one that only
+  answers, as before; within each of the two, a voter that stays now comes before one being removed too. A caught-up
+  voter being removed is still chosen over a staying voter that is behind: it then hands leadership over in turn, so
+  the hand-overs are bounded by the number of caught-up voters being removed.
+
 ## Upload data is removed on every controller
 
 - Every controller now removes the image upload data it holds within two minutes once the image is deleted, imported

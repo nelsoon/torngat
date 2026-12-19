@@ -43,8 +43,19 @@ impl PlatformKey {
         &self.key
     }
 
-    /// Loads the key, or `None` if there is no file. A damaged file is an error.
+    /// Loads the key, or `None` if there is no file. A damaged file is an error. A second copy
+    /// that a crash while saving left is removed ([`PlatformKey::load_read_only`] leaves it).
     pub fn load(path: &Path) -> Result<Option<Self>, KeyError> {
+        Self::read(path, true)
+    }
+
+    /// [`PlatformKey::load`] that deletes nothing: for a check that must leave the directory as it
+    /// is.
+    pub fn load_read_only(path: &Path) -> Result<Option<Self>, KeyError> {
+        Self::read(path, false)
+    }
+
+    fn read(path: &Path, remove_copy: bool) -> Result<Option<Self>, KeyError> {
         let mut f = match File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -58,7 +69,9 @@ impl PlatformKey {
             .into());
         }
         // A crash while saving can leave a second copy.
-        remove_tmp(path)?;
+        if remove_copy {
+            remove_tmp(path)?;
+        }
         // One byte more than a whole file, to notice a longer one.
         let mut text = Zeroizing::new([0; KEY_LEN * 2 + 2]);
         let mut n = 0;
@@ -158,5 +171,27 @@ mod tests {
         set(&good);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(PlatformKey::load(&path).is_err());
+    }
+
+    /// `load_read_only` reads the same key as `load` and leaves a second copy that a crash left,
+    /// which `load` removes; a file others can read is refused by both.
+    #[test]
+    fn a_read_only_load_leaves_the_second_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("platform.key");
+        let tmp = path.with_extension("tmp");
+        assert!(PlatformKey::load_read_only(&path).unwrap().is_none());
+        let k = PlatformKey::generate().unwrap();
+        k.save(&path).unwrap();
+        std::fs::write(&tmp, "half").unwrap();
+        let l = PlatformKey::load_read_only(&path).unwrap().unwrap();
+        assert_eq!(l.id(), k.id());
+        assert_eq!(l.key().expose(), k.key().expose());
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"half", "left as it was");
+        assert_eq!(PlatformKey::load(&path).unwrap().unwrap().id(), k.id());
+        assert!(!tmp.exists(), "load removes it");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(PlatformKey::load_read_only(&path).is_err());
     }
 }

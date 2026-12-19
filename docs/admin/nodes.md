@@ -948,8 +948,9 @@ which ends a removal that waited for it ([A removal waits for its node](#a-remov
 
 On a controller of a cluster that a restore replaced (a former voter, or the old first controller), it shows the
 cluster and member number it clears and asks you to type `yes`: on a controller that still serves its cluster, the
-cluster loses it, and the store is gone if it was the only one. It then also deletes the cluster CA's key and the
-platform key, and makes the node a plain node (`node.json` gets the role `agent`). The node dials the
+cluster loses it, and the store is gone if it was the only one; on the first controller the prompt adds that every
+node dials it, so every node loses its controller. It then also deletes the cluster CA's key and the platform key, and
+makes the node a plain node (`node.json` gets the role `agent`). The node dials the
 controller address its `node.json` has; on the first controller, which has none, give the control endpoint it is to
 dial, and the reset is refused without it:
 
@@ -959,6 +960,8 @@ torngatd member reset --controller 192.0.2.10:7443
 
 Copies of an old store that a [restore in place](backup.md#restore) set aside in `/var/lib/torngat-controller/replaced/` are
 left as they are and listed. `torngatd member reset --replaced` deletes them, after you type `yes`, and nothing else.
+A copy may hold the only record of changes made after the backup, so check that none is needed first. It refuses a
+`replaced` that is a symlink.
 After a `torngatd recover-store`, the controller's member key is in two places until then: in `member/` and in the
 directory set aside under `replaced/`; that copy is as secret as the first.
 
@@ -1215,7 +1218,9 @@ is taken out of the store's group, its membership becomes `removed`, and the nod
 member certificates and the two keys, then restarts `torngatd` as a plain node.
 
 Taking the role away from a controller that votes (`voter`) ends its membership the same way, in more steps: if it
-leads the store, it first hands leadership to the voter of the lowest number that is caught up and answers;
+leads the store, it first hands leadership to a voter that is caught up and answers, or else to one that answers;
+within each of the two, one that stays comes before one being removed too, then the lowest number (so a caught-up
+voter being removed is chosen over a staying one that is behind, and hands leadership over in turn);
 it then stops voting, is taken
 out of the store's group, and its membership becomes `removed`; the node then writes its role back to a plain
 node's in `/var/lib/torngat/node.json` and restarts `torngatd`, which deletes its copy and the keys. It keeps its
