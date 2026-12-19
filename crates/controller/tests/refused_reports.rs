@@ -2,8 +2,10 @@
 //! `RESOURCE_EXHAUSTED` and `torngat-retry-after-ms` (or cut with `CANCELLED`) keeps the session,
 //! is sent again after the hint with the latest state, never holds back a report that gives back,
 //! and never delays a start or a stop. `RESOURCE_EXHAUSTED` without its hint, and the fifth
-//! `CANCELLED` in a row, still end the session. The controller of this release refuses nothing
-//! yet: the refusals come from a service in front of the real one.
+//! `CANCELLED` in a row, still end the session. A `Register` refused the same way waits its hint:
+//! at a session's start it is sent again on the same connection, three times at most; in the
+//! status loop nothing is sent before the hint is over (#158, owner's decision of 2026-12-19). The
+//! refusals come from a service in front of the real one.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -24,13 +26,30 @@ use torngat_proto::v1::control_server::ControlServer;
 const REPORTS: [&str; 3] = ["/ReportInstance", "/ReportPool", "/ReportVolume"];
 
 /// The real control service, whose reports ([`REPORTS`]) are answered with the rule's status while
-/// its count is above zero (each refusal takes one), and timed.
+/// its count is above zero (each refusal takes one), and timed; `Register` likewise, with a rule
+/// of its own.
 #[derive(Clone)]
 struct Refusing {
     inner: ControlServer<ControlService>,
     rule: Arc<Mutex<(usize, tonic::Status)>>,
     /// Each report that arrived: when, and whether it was refused.
     reports: Arc<Mutex<Vec<(Instant, bool)>>>,
+    register_rule: Arc<Mutex<(usize, tonic::Status)>>,
+    /// Each `Register` that arrived: when, whether it was refused, and the node's address (its
+    /// connection).
+    registers: Arc<Mutex<Vec<Arrival>>>,
+}
+
+/// A `Register` that arrived: when, whether it was refused, and from which address.
+type Arrival = (Instant, bool, Option<std::net::SocketAddr>);
+
+/// The status of `rule` if its count is above zero, which it takes one from.
+fn take(rule: &Mutex<(usize, tonic::Status)>) -> Option<tonic::Status> {
+    let mut rule = rule.lock().unwrap();
+    (rule.0 > 0).then(|| {
+        rule.0 -= 1;
+        rule.1.clone()
+    })
 }
 
 impl tonic::server::NamedService for Refusing {
@@ -54,14 +73,24 @@ impl tower::Service<Http<tonic::body::Body>> for Refusing {
     }
 
     fn call(&mut self, req: Http<tonic::body::Body>) -> Self::Future {
+        if req.uri().path().ends_with("/Register") {
+            let refusal = take(&self.register_rule);
+            let peer =
+                req.extensions()
+                    .get::<tonic::transport::server::TlsConnectInfo<
+                        tonic::transport::server::TcpConnectInfo,
+                    >>()
+                    .and_then(|i| i.get_ref().remote_addr());
+            self.registers
+                .lock()
+                .unwrap()
+                .push((Instant::now(), refusal.is_some(), peer));
+            if let Some(s) = refusal {
+                return Box::pin(std::future::ready(Ok(s.into_http())));
+            }
+        }
         if REPORTS.iter().any(|r| req.uri().path().ends_with(r)) {
-            let refusal = {
-                let mut rule = self.rule.lock().unwrap();
-                (rule.0 > 0).then(|| {
-                    rule.0 -= 1;
-                    rule.1.clone()
-                })
-            };
+            let refusal = take(&self.rule);
             self.reports
                 .lock()
                 .unwrap()
@@ -83,6 +112,15 @@ impl Refusing {
     fn reports(&self) -> Vec<(Instant, bool)> {
         self.reports.lock().unwrap().clone()
     }
+
+    /// Refuses the next `count` registrations with `status`.
+    fn refuse_registers(&self, count: usize, status: tonic::Status) {
+        *self.register_rule.lock().unwrap() = (count, status);
+    }
+
+    fn registers(&self) -> Vec<Arrival> {
+        self.registers.lock().unwrap().clone()
+    }
 }
 
 /// `RESOURCE_EXHAUSTED` with a hint of `ms`, as the controller's budget answers.
@@ -100,6 +138,8 @@ async fn refusing(e: &Env) -> (Refusing, AgentConfig) {
         inner: ControlServer::new(ControlService::new(e.ctl.clone())),
         rule: Arc::new(Mutex::new((0, tonic::Status::ok("")))),
         reports: Arc::default(),
+        register_rule: Arc::new(Mutex::new((0, tonic::Status::ok("")))),
+        registers: Arc::default(),
     };
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
@@ -454,6 +494,171 @@ async fn the_fifth_cut_report_in_a_row_ends_the_session() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The gaps between `times`, in order.
+fn gaps(times: &[Instant]) -> Vec<Duration> {
+    times.windows(2).map(|w| w[1] - w[0]).collect()
+}
+
+/// #158 (owner's decision of 2026-12-19): the session's first `Register`, refused twice with a
+/// hint of 1 s, is sent again after each hint on the same connection, and the session goes on (its
+/// instance runs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_register_at_a_sessions_start_waits_its_hint_and_keeps_the_connection() {
+    let e = env_with(Vec::new(), false, false).await;
+    let (fake, cfg) = refusing(&e).await;
+    fake.refuse_registers(2, exhausted(1000));
+    let runtime = FakeRuntime::default();
+    let (_, uid) = placed(&e, "vm-1").await;
+    let s = session(cfg, &runtime);
+    until("the instance started", Duration::from_secs(20), || async {
+        runtime.running().await.contains(&uid)
+    })
+    .await;
+    assert!(
+        !s.is_finished(),
+        "the session ended: {:?}",
+        s.await.unwrap()
+    );
+    let registers = fake.registers();
+    assert!(registers.len() >= 3, "{registers:?}");
+    let first = &registers[..3];
+    assert_eq!(
+        first.iter().map(|r| r.1).collect::<Vec<_>>(),
+        [true, true, false],
+        "twice refused, then taken"
+    );
+    for gap in gaps(&first.iter().map(|r| r.0).collect::<Vec<_>>()) {
+        assert!(gap >= Duration::from_secs(1), "{gap:?}: before the hint");
+        assert!(
+            gap < Duration::from_secs(5),
+            "{gap:?}: the hint and a quarter at most"
+        );
+    }
+    assert!(first[0].2.is_some(), "the connection is known");
+    assert!(
+        first.iter().all(|r| r.2 == first[0].2),
+        "one connection: {first:?}"
+    );
+    s.abort();
+    e.store.shutdown().await.unwrap();
+}
+
+/// #158: a `Register` at a session's start that is still refused after three resends (four
+/// refusals, each with a hint) ends the session, as a refused `Register` did before: the node then
+/// comes back by its backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_register_refused_after_three_resends_ends_the_session() {
+    let e = env_with(Vec::new(), false, false).await;
+    let (fake, cfg) = refusing(&e).await;
+    fake.refuse_registers(usize::MAX, exhausted(1000));
+    let runtime = FakeRuntime::default();
+    placed(&e, "vm-1").await;
+    let ended = tokio::time::timeout(Duration::from_secs(30), session(cfg, &runtime))
+        .await
+        .expect("the session ends")
+        .unwrap();
+    match ended.result {
+        Err(torngat_agent::AgentError::Rpc(s)) => {
+            assert_eq!(s.code(), tonic::Code::ResourceExhausted);
+        }
+        other => panic!("{other:?}"),
+    }
+    let registers = fake.registers();
+    assert_eq!(
+        registers.len(),
+        1 + usize::try_from(torngat_agent::budget::REGISTER_RESENDS).unwrap(),
+        "{registers:?}"
+    );
+    for gap in gaps(&registers.iter().map(|r| r.0).collect::<Vec<_>>()) {
+        assert!(gap >= Duration::from_secs(1), "{gap:?}: before the hint");
+    }
+    assert!(
+        fake.reports().is_empty(),
+        "nothing else of the session started"
+    );
+    assert!(runtime.running().await.is_empty());
+    e.store.shutdown().await.unwrap();
+}
+
+/// #158: a `Register` of the status loop refused with a hint of 3 s: nothing is sent before the
+/// hint is over, though the status keeps changing (the member fault, which is sent at once), and
+/// the latest status is sent once it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_register_in_the_status_loop_sends_nothing_before_the_hint() {
+    let e = env_with(Vec::new(), false, false).await;
+    let (fake, cfg) = refusing(&e).await;
+    let runtime = FakeRuntime::default();
+    let s = session(cfg, &runtime);
+    until("registered", Duration::from_secs(20), || async {
+        !fake.registers().is_empty()
+    })
+    .await;
+    // The status loop's first looks (the host status, the inventory) are over.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    fake.refuse_registers(1, exhausted(3000));
+    // The member fault is global to this process, and a change wakes one session's status loop
+    // (other tests' among them): changed until this one's `Register` is refused.
+    let mut fault = 0u32;
+    let change = |fault: &mut u32| {
+        *fault += 1;
+        torngat_agent::inventory::set_member_fault(Some(format!("budget_test_{fault}")));
+    };
+    let refused = loop {
+        change(&mut fault);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(r) = fake.registers().iter().find(|r| r.1) {
+            break r.0;
+        }
+        assert!(!s.is_finished(), "the session ended");
+        assert!(fault < 200, "no registration refused");
+    };
+    // Changed again and again during the hint: nothing sent.
+    while refused.elapsed() < Duration::from_millis(2900) {
+        change(&mut fault);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after: Vec<_> = fake
+        .registers()
+        .into_iter()
+        .filter(|r| r.0 > refused)
+        .collect();
+    assert!(after.is_empty(), "sent before the hint: {after:?}");
+    // Then the latest status, without another change.
+    let last = format!("budget_test_{fault}");
+    until("sent after the hint", Duration::from_secs(5), || async {
+        fake.registers().iter().any(|r| r.0 > refused)
+    })
+    .await;
+    let sent = fake
+        .registers()
+        .into_iter()
+        .find(|r| r.0 > refused)
+        .unwrap();
+    assert!(
+        sent.0 - refused >= Duration::from_secs(3),
+        "before the hint"
+    );
+    assert!(!sent.1);
+    until(
+        "the latest status stored",
+        Duration::from_secs(5),
+        || async {
+            let v = e
+                .store
+                .get(&torngat_controller::keys::node(&n("n1")).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_slice(&v.value).unwrap();
+            v["status"]["member_fault"] == json!(last)
+        },
+    )
+    .await;
+    assert!(!s.is_finished());
+    torngat_agent::inventory::set_member_fault(None);
+    s.abort();
+    e.store.shutdown().await.unwrap();
+}
 const GIB: u64 = 1 << 30;
 
 fn project() -> torngat_api::Scope {

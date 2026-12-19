@@ -1867,16 +1867,19 @@ fn speaks_of(cfg: &AgentConfig) -> Speaks {
         .map_or(Speaks::THIS_RELEASE, |f| f.speaks)
 }
 
-/// Sends `now` when it differs from what the controller has (`last`), which it then becomes. A
-/// failure is tried again at the next look.
+/// Sends `now` when it differs from what the controller has (`last`), which it then becomes,
+/// unless a refusal for the write budget holds it back (`held`: until when, [`budget`]). A refusal
+/// for the budget holds back what follows until its wait is over; any other failure is tried
+/// again at the next look.
 async fn report(
     client: &mut ControlClient<Channel>,
     last: &mut torngat_api::node::NodeStatus,
     now: torngat_api::node::NodeStatus,
     kept: &Kept,
     speaks: Speaks,
+    held: &mut Option<tokio::time::Instant>,
 ) {
-    if now == *last {
+    if now == *last || holding(*held) {
         return;
     }
     match serde_json::to_vec(&now) {
@@ -1888,9 +1891,54 @@ async fn report(
                     kept.reported(&now);
                     *last = now;
                 }
-                Err(e) => tracing::warn!(error = %e, "cannot send the inventory"),
+                Err(e) => match budget::wait_after(&e, backoff::spread_seed()) {
+                    Some(wait) => {
+                        tracing::info!(
+                            wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                            "the controller refused the node's status: it waits"
+                        );
+                        *held = Some(tokio::time::Instant::now() + wait);
+                    }
+                    None => tracing::warn!(error = %e, "cannot send the inventory"),
+                },
             }
         }
+    }
+}
+
+/// Whether a refusal's wait (`held`) is still running.
+fn holding(held: Option<tokio::time::Instant>) -> bool {
+    held.is_some_and(|until| tokio::time::Instant::now() < until)
+}
+
+/// `Register` of `json` at a session's start: refused for the write budget, sent again on the same
+/// connection once its wait is over, at most [`budget::REGISTER_RESENDS`] times; any other
+/// failure, or one refusal more, is the session's end, as before.
+async fn register_at_start(
+    client: &mut ControlClient<Channel>,
+    json: &[u8],
+    speaks: Speaks,
+) -> Result<torngat_proto::v1::RegisterResponse, tonic::Status> {
+    let mut resent = 0;
+    loop {
+        let refused = match client
+            .register(register_request(json.to_vec(), speaks))
+            .await
+        {
+            Ok(answer) => return Ok(answer.into_inner()),
+            Err(s) => s,
+        };
+        let wait = budget::wait_after(&refused, backoff::spread_seed());
+        let Some(wait) = wait.filter(|_| resent < budget::REGISTER_RESENDS) else {
+            return Err(refused);
+        };
+        resent += 1;
+        tracing::info!(
+            wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            resent,
+            "the controller refused the registration: sent again after the wait"
+        );
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -1911,6 +1959,8 @@ async fn refresh_inventory(
     let mut full_look = tokio::time::Instant::now();
     let mut next_look = backoff::phase(INVENTORY_EVERY, backoff::spread_seed());
     let speaks = speaks_of(&cfg);
+    // Until when a refusal for the write budget holds the status back.
+    let mut held = None;
     loop {
         // First, and alone: it is quick, and a full look waits for the disks. The controller key
         // ids too: they change once, when the daemon has taken the keys.
@@ -1939,9 +1989,10 @@ async fn refresh_inventory(
                 compute: compute.clone(),
                 ..last.clone()
             };
-            report(&mut client, &mut last, now, &kept, speaks).await;
+            report(&mut client, &mut last, now, &kept, speaks, &mut held).await;
         }
-        if tokio::time::Instant::now() >= full_look {
+        // A full look waits for the hold to be over, not for the next period.
+        if tokio::time::Instant::now() >= full_look && !holding(held) {
             full_look = tokio::time::Instant::now() + next_look;
             next_look = INVENTORY_EVERY;
             let mut now = inventory::collect(env!("CARGO_PKG_VERSION"));
@@ -1950,7 +2001,7 @@ async fn refresh_inventory(
             now.held_certificate_expire_time = held_expiry(&cfg);
             now.host = host;
             now.compute = compute;
-            report(&mut client, &mut last, now, &kept, speaks).await;
+            report(&mut client, &mut last, now, &kept, speaks, &mut held).await;
         }
         kept.0
             .looks
@@ -1958,10 +2009,18 @@ async fn refresh_inventory(
         // The membership and the member fault are sent at once when they change
         // (`inventory::set_membership`, `inventory::set_member_fault`), and so is the compute
         // report (`Kept::compute_report`).
+        // The end of a hold sends what was held back.
+        let hold_over = async {
+            match held.filter(|_| holding(held)) {
+                Some(until) => tokio::time::sleep_until(until).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             () = tokio::time::sleep(HOST_EVERY) => {}
             () = inventory::changed() => {}
             () = kept.0.sweeps.changed() => {}
+            () = hold_over => {}
         }
     }
 }
@@ -2164,10 +2223,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 .await
                 .unwrap_or_default(),
         };
-        let answer = client
-            .register(register_request(serde_json::to_vec(&status)?, speaks))
-            .await?
-            .into_inner();
+        let answer =
+            register_at_start(&mut client, &serde_json::to_vec(&status)?, speaks).await?;
         // The controller's control protocol numbers, judged before anything else of the session
         // starts: with none in common (or not of their form) it ends here, before its first
         // heartbeat, its renewal, `Sync` and `Requests`.
