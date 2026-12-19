@@ -33,8 +33,8 @@ pub const MAX_REFUSALS: u32 = 10;
 pub const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
 /// Requests of one source whose key is being checked at once, at most; one more gets `429`
 /// ([`ApiError::TooManyInFlight`]) and counts nothing (#157). With [`MAX_REFUSALS`], it bounds how
-/// many keys of a source are judged before it is held back: `MAX_REFUSALS + MAX_CHECKS_IN_FLIGHT
-/// - 1` a window.
+/// many keys are judged per source's count (its own, or the overflow's) before it is held back:
+/// `MAX_REFUSALS + MAX_CHECKS_IN_FLIGHT - 1` a window.
 pub const MAX_CHECKS_IN_FLIGHT: u32 = 128;
 /// Sources counted one by one at most. Past that, new sources share one count (the overflow), with
 /// the same limits.
