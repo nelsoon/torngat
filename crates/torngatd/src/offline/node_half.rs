@@ -270,6 +270,25 @@ pub(crate) fn controller_address(s: &str) -> Res<String> {
     Ok(s.to_owned())
 }
 
+/// The confirmation `member reset` asks of the controller whose `node.json` is `cfg`: `what` it
+/// clears, `dials` the address the plain node dials afterwards. The cluster's first controller
+/// (no controller address in `cfg`) is told that every node dials it in this version.
+pub(crate) fn reset_prompt(what: &str, dials: &str, cfg: &NodeConfig) -> String {
+    let every = if cfg.controller.is_none() {
+        " It is the first controller, which every node dials in this version: every node loses \
+         its controller."
+    } else {
+        ""
+    };
+    format!(
+        "This node is a controller: {what}. The reset deletes here its copy of the store, its \
+         member certificates, the cluster CA's key, the platform key and the admin token \
+         files, and makes it a plain node that dials {dials}. If this controller still is \
+         one of its cluster's, the cluster loses it, and if it is the cluster's only one, \
+         the cluster is gone.{every} Type yes: "
+    )
+}
+
 /// `torngatd member reset` on the node whose state directory is `data` (see [`crate::reset`]):
 /// `controller` is `--controller`; `answer` reads the confirmation (asked on a node whose role is
 /// the controller's only). The controller half first says what its directory holds and holds it;
@@ -340,13 +359,7 @@ pub(crate) fn reset(
             Some((id, cluster, _)) => format!("member {id} of the store of cluster {cluster}"),
             None => "a controller without a member section".to_owned(),
         };
-        eprint!(
-            "This node is a controller: {what}. The reset deletes here its copy of the store, its \
-             member certificates, the cluster CA's key, the platform key and the admin token \
-             files, and makes it a plain node that dials {dials}. If this controller still is \
-             one of its cluster's, the cluster loses it, and if it is the cluster's only one, \
-             the cluster is gone. Type yes: "
-        );
+        eprint!("{}", reset_prompt(&what, dials, &cfg));
         if answer()?.trim() != "yes" {
             return Err("this node is a controller, and was not reset (not confirmed)".into());
         }
@@ -407,7 +420,10 @@ pub(crate) fn reset_replaced(
         None,
     ))?;
     let found = found(&mut half, &command)?;
-    eprintln!("Copies of old stores set aside by a restore (they hold wrapped keys):");
+    eprintln!(
+        "Copies of old stores set aside by a restore (they hold wrapped keys; a copy may hold the \
+         only record of changes made after the backup):"
+    );
     for p in &found.replaced {
         eprintln!("    {}", shown(p));
     }

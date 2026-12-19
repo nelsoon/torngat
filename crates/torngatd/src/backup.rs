@@ -290,43 +290,82 @@ fn identity_of(key: &Key, value: &[u8], what: (&str, &str)) -> Res<NodeIdentity>
     })
 }
 
-/// The controllers other than node `name` that the stopped store in `store` names (its member
-/// records of kind controller that are not removed), as `node (member id)`: the old cluster's,
-/// which a restore does not reach. Read once the restore is confirmed ([`torngat_store::applied_rows`]
-/// opens the store). An error when the store cannot be read, or one of its records.
-fn old_controllers(store: &Path, name: &Name) -> Res<Vec<String>> {
+/// The controllers other than node `name` that the stopped store in `store` names, as
+/// `node (member id)`: the old cluster's, which a restore does not reach.
+#[derive(Debug, Default, PartialEq)]
+struct OldControllers {
+    /// Member records of kind controller that are not removed.
+    current: Vec<String>,
+    /// Those the store records as removed: one that was away when it was removed (#241) still
+    /// holds the keys.
+    removed: Vec<String>,
+}
+
+/// The [`OldControllers`] of the store in `store`. Read once the restore is confirmed
+/// ([`torngat_store::applied_rows`] opens the store). An error when the store cannot be read, or
+/// one of its records.
+fn old_controllers(store: &Path, name: &Name) -> Res<OldControllers> {
     use torngat_api::node::{MemberKind, MemberState};
     let rows = torngat_store::applied_rows(store, &torngat_members::raft_prefix()?)?;
     let members = torngat_members::Members::from_rows(rows);
     if let Some(id) = members.unreadable().next() {
         return Err(format!("member record {id} cannot be read").into());
     }
-    Ok(members
-        .records()
-        .filter(|(_, r)| {
-            r.kind == MemberKind::Controller && r.state != MemberState::Removed && r.node != *name
-        })
-        .map(|(id, r)| format!("{} (member {id})", r.node))
-        .collect())
+    let mut found = OldControllers::default();
+    for (id, r) in members.records() {
+        if r.kind != MemberKind::Controller || r.node == *name {
+            continue;
+        }
+        let list = if r.state == MemberState::Removed {
+            &mut found.removed
+        } else {
+            &mut found.current
+        };
+        list.push(format!("{} (member {id})", r.node));
+    }
+    Ok(found)
 }
 
 /// What a restore in place tells of the old cluster's other controllers ([`old_controllers`]), if
 /// anything: never a reason to stop the restore.
-fn old_controllers_note(found: Res<Vec<String>>) -> Option<String> {
+fn old_controllers_note(found: Res<OldControllers>) -> Option<String> {
     const RESET: &str = "stop it for good, or reset it (`torngatd member reset`; on the old first \
                          controller, with `--controller <host:port>`, the restored controller's \
                          control endpoint) before it starts again: a restore does not reach it, and \
                          it keeps the old cluster's keys";
-    match found {
-        Ok(found) if found.is_empty() => None,
-        Ok(found) => Some(format!(
-            "The old store names other controllers: {}. On each, {RESET}.",
-            found.join(", ")
+    let found = match found {
+        Ok(found) => found,
+        Err(e) => {
+            return Some(format!(
+                "The old store's controllers cannot be read ({e}). On each old controller, \
+                 {RESET}."
+            ));
+        }
+    };
+    let mut note = Vec::new();
+    match found.current.as_slice() {
+        [] => {}
+        [one] => note.push(format!(
+            "The old store names another controller: {one}. On it, {RESET}."
         )),
-        Err(e) => Some(format!(
-            "The old store's controllers cannot be read ({e}). On each old controller, {RESET}."
+        several => note.push(format!(
+            "The old store names other controllers: {}. On each, {RESET}.",
+            several.join(", ")
         )),
     }
+    if !found.removed.is_empty() {
+        let advice = if found.current.is_empty() {
+            format!("on each, {RESET}")
+        } else {
+            "treat each the same".to_owned()
+        };
+        note.push(format!(
+            "Controllers the old store records as removed: {}. Any that was away when it was \
+             removed may still hold the keys: {advice}.",
+            found.removed.join(", ")
+        ));
+    }
+    (!note.is_empty()).then(|| note.join(" "))
 }
 
 /// What the checks of a restore in place read on the node, before the prompt.
@@ -375,16 +414,22 @@ fn check_in_place(
         .into());
     }
     let pki = data.join("pki");
-    if (pki.join("ca.key").exists() || pki.join("ca.pem").exists())
-        && ca_held(&pki, ca)
-            .map_err(|e| format!("{}: {e}", pki.display()))?
-            .hash()
-            != ca.hash()
+    // A CA file that cannot be read, or whose existence cannot be told, is refused with its own
+    // error; CA files that do not make a pair (with each other, or a lone one with the backup's
+    // other file) are refused as another CA, as one that is not the backup's is.
+    if ca_held(&pki, ca)
+        .map_err(|e| format!("{}: {e}", pki.display()))?
+        .is_none_or(|held| held.hash() != ca.hash())
     {
-        return Err(format!("{} holds another CA than the backup's", pki.display()).into());
+        return Err(format!(
+            "{} holds another CA than the backup's, or CA files that are not a pair",
+            pki.display()
+        )
+        .into());
     }
+    // Read-only: a refusal leaves `keys/` as it was, a leftover temp file included.
     let path = platform_key_path(data);
-    if PlatformKey::load(&path)?.is_some_and(|k| k.id() != platform_key.id()) {
+    if PlatformKey::load_read_only(&path)?.is_some_and(|k| k.id() != platform_key.id()) {
         return Err(format!("{} is not the backup's platform key", path.display()).into());
     }
     let identity = identity_in_place(node_pem, &cfg)?;
@@ -431,12 +476,13 @@ fn record_of_key(
 }
 
 /// The CA that `pki` holds, where a restore in place cut between its two files may have left one
-/// only: a file missing is taken as the backup's `ca`, so that the one there is checked against it
-/// (a key that is not the certificate's is refused by [`Ca::from_pem`]).
-fn ca_held(pki: &Path, ca: &Ca) -> Res<Ca> {
+/// only: a file missing is taken as the backup's `ca`, so that the one there is checked against it.
+/// `None` when the files are not a pair (a key that is not the certificate's, as a lone file of
+/// another CA is). An error when a file cannot be read or its existence cannot be told.
+fn ca_held(pki: &Path, ca: &Ca) -> Res<Option<Ca>> {
     let read = |f: &str, backup: &str| -> Res<zeroize::Zeroizing<String>> {
         let path = pki.join(f);
-        Ok(zeroize::Zeroizing::new(if path.exists() {
+        Ok(zeroize::Zeroizing::new(if path.try_exists()? {
             std::fs::read_to_string(&path)?
         } else {
             backup.to_owned()
@@ -444,7 +490,7 @@ fn ca_held(pki: &Path, ca: &Ca) -> Res<Ca> {
     };
     let cert = read("ca.pem", ca.cert_pem())?;
     let key = read("ca.key", &ca.key_pem())?;
-    Ok(Ca::from_pem(&cert, &key)?)
+    Ok(Ca::from_pem(&cert, &key).ok())
 }
 
 /// Writes the cluster CA and the platform key on the node restored in place where they are not,
@@ -1398,9 +1444,10 @@ mod tests {
     }
 
     /// Once a restore in place is confirmed, it names the old cluster's other controllers that
-    /// the node's store holds (records of kind controller that are not removed, of other nodes),
-    /// to be stopped or reset; nothing when there is none. A store that cannot be read, or one of
-    /// whose records cannot, gives the general advice instead, never an error.
+    /// the node's store holds (records of kind controller of other nodes), to be stopped or reset,
+    /// those it records as removed apart (#241: one removed while away still holds the keys);
+    /// nothing when there is none. A store that cannot be read, or one of whose records cannot,
+    /// gives the general advice instead, never an error.
     #[tokio::test]
     async fn a_confirmed_restore_in_place_names_the_old_controllers_its_store_holds() {
         use torngat_api::node::MemberKind::{Controller, NonVoting};
@@ -1422,20 +1469,70 @@ mod tests {
         )
         .await;
         let found = old_controllers(&dir, &me).unwrap();
-        assert_eq!(found, ["c3 (member 3)", "c4 (member 4)", "c7 (member 7)"]);
+        assert_eq!(
+            found.current,
+            ["c3 (member 3)", "c4 (member 4)", "c7 (member 7)"]
+        );
+        assert_eq!(found.removed, ["c5 (member 5)"]);
         let note = old_controllers_note(Ok(found)).unwrap();
         assert!(
             note.starts_with(
                 "The old store names other controllers: c3 (member 3), c4 (member 4), c7 (member 7)."
             ) && note.contains("`torngatd member reset`")
-                && note.contains("keeps the old cluster's keys"),
+                && note.contains("keeps the old cluster's keys")
+                && note.ends_with(
+                    " Controllers the old store records as removed: c5 (member 5). Any that was \
+                     away when it was removed may still hold the keys: treat each the same."
+                ),
             "{note}"
         );
         // Only itself: nothing to say.
         let alone = data.path().join("alone");
         old_store(&alone, &[(1, "c1", Controller, Voter)], &[]).await;
-        assert_eq!(old_controllers(&alone, &me).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            old_controllers(&alone, &me).unwrap(),
+            OldControllers::default()
+        );
         assert_eq!(old_controllers_note(old_controllers(&alone, &me)), None);
+        // Another controller that the old store records as removed only (removed while away,
+        // #241): named, with the same advice.
+        let removed = data.path().join("removed");
+        old_store(
+            &removed,
+            &[(1, "c1", Controller, Voter), (5, "c5", Controller, Removed)],
+            &[],
+        )
+        .await;
+        let note = old_controllers_note(old_controllers(&removed, &me)).unwrap_or_default();
+        assert!(
+            note.starts_with("Controllers the old store records as removed: c5 (member 5).")
+                && note.contains("may still hold the keys")
+                && note.contains("`torngatd member reset`")
+                && !note.contains("names other controllers"),
+            "{note}"
+        );
+        // A single other controller: named in the singular.
+        let single = data.path().join("single");
+        old_store(
+            &single,
+            &[(1, "c1", Controller, Voter), (3, "c3", Controller, Voter)],
+            &[],
+        )
+        .await;
+        let note = old_controllers_note(old_controllers(&single, &me)).unwrap_or_default();
+        assert!(
+            note.starts_with("The old store names another controller: c3 (member 3). On it, stop"),
+            "{note}"
+        );
+        // Only a removed one, itself not in the store.
+        let only_removed = data.path().join("only-removed");
+        old_store(&only_removed, &[(5, "c5", Controller, Removed)], &[]).await;
+        let note = old_controllers_note(old_controllers(&only_removed, &me)).unwrap_or_default();
+        assert!(
+            note.starts_with("Controllers the old store records as removed: c5 (member 5).")
+                && note.contains("`torngatd member reset`"),
+            "{note}"
+        );
         // Cannot be read: a record that does not decode, or no database at all.
         let damaged = data.path().join("damaged");
         old_store(&damaged, &[(3, "c3", Controller, Voter)], &[8]).await;

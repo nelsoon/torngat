@@ -4915,26 +4915,37 @@ mod tests {
         text.split("#[cfg(test)]\nmod tests").next().unwrap_or(text)
     }
 
-    /// The text of the item of this file that starts at `start` (a top-level `fn`), up to the
-    /// next top-level item.
+    /// The text of the item of this file that starts at `start` (a top-level `fn`), up to its
+    /// closing brace: under rustfmt, the first `}` at column 0 after it. Names in comments and
+    /// strings inside it still match a scan.
     fn item<'a>(code: &'a str, start: &str) -> &'a str {
         let from = code.find(start);
         assert!(from.is_some(), "{start} not found");
-        let from = from.unwrap();
-        let rest = &code[from + start.len()..];
-        let end = [
-            "\nasync fn ",
-            "\nfn ",
-            "\npub(crate) fn ",
-            "\nstruct ",
-            "\nenum ",
-            "\nimpl ",
-        ]
-        .iter()
-        .filter_map(|n| rest.find(n))
-        .min()
-        .unwrap_or(rest.len());
-        &rest[..end]
+        let rest = &code[from.unwrap() + start.len()..];
+        &rest[..rest.find("\n}").unwrap_or(rest.len())]
+    }
+
+    #[test]
+    fn an_item_ends_at_its_closing_brace() {
+        for next in [
+            "pub fn",
+            "pub async fn",
+            "const",
+            "static",
+            "type",
+            "mod",
+            "pub(crate) async fn",
+            "#[cfg(test)]\nmod",
+        ] {
+            let code = format!(
+                "\nfn one() {{\n    if a {{\n        b\n    }}\n}}\n{next} two {{\n    c\n}}"
+            );
+            assert_eq!(
+                item(&code, "\nfn one("),
+                ") {\n    if a {\n        b\n    }",
+                "{next}"
+            );
+        }
     }
 
     /// The order a controller member goes through before it may vote: its role is written as the
@@ -6138,7 +6149,7 @@ mod tests {
     /// run's usual stop.
     #[tokio::test]
     async fn a_run_whose_store_cannot_open_waits_for_running_formats() {
-        use torngat_agent::storage::{Formats, formats::NotStarted};
+        use torngat_agent::storage::formats::NotStarted;
         let volume = |n: u8| {
             serde_json::from_str(&format!("\"0190a0b0-c0d0-7e00-8f00-0000000000{n:02x}\"")).unwrap()
         };
