@@ -353,6 +353,27 @@ async fn the_gate_is_applied_to_a_new_member_only() {
     s.shutdown().await.unwrap();
 }
 
+/// #144 S2-3c: a renewal that the grant's checks refuse with a member error (here a store without
+/// the id counter) says "cannot be renewed" before it, as the API's renewal said before
+/// `admit::renewable` took its checks: one message for every refusal of the grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_refused_by_a_member_error_says_it_cannot_be_renewed() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let n = node("n2", Some(MembershipReport::default()));
+    match admit::renewable(&s, &n, &Members::default()).await {
+        Err(Refusal::Precondition(why)) => assert_eq!(
+            why,
+            format!(
+                "node n2 cannot be renewed: it could not be made a member again: {}",
+                MemberError::NoCounter
+            )
+        ),
+        other => panic!("{other:?}"),
+    }
+    s.shutdown().await.unwrap();
+}
+
 /// `create` checks the gate's first half again in the one view it creates from: a node with a
 /// removed record that has no mark is refused (`NotCleared`), one whose mark cannot be read too
 /// (`BadForm`), and nothing is written; once the mark is there, the record is made.

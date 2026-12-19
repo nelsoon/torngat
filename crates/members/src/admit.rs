@@ -267,3 +267,55 @@ async fn controller_checks(
     }
     Ok(())
 }
+
+/// Whether `node` (its record as read) may have its standby membership renewed now
+/// (`torngat member renew`), on `members`: one function for the API's check and the controller
+/// program's operation `Members.Renew` (#144 S2-3c), so that their refusals cannot drift apart.
+/// Refused, in this order, for a node being removed, one without the role `standby-controller`,
+/// one whose current record is a controller's ([`MemberError::Controller`]), one that does not
+/// report its membership or reports a part this release does not know (it could never pass the
+/// gate of the new member), and one that would not pass the checks of the
+/// role's grant now ([`admissible`], not gated: the node necessarily holds the membership it
+/// renews), so that a renewal never leaves a node with the role and no member it could have.
+pub async fn renewable(kv: &impl Kv, node: &Node, members: &Members) -> Result<(), Refusal> {
+    let n = &node.metadata.name;
+    if node.status.phase == NodePhase::Decommissioned {
+        return Err(Refusal::Precondition(format!("node {n} is being removed")));
+    }
+    if !node.spec.roles.contains(&Role::StandbyController) {
+        return Err(Refusal::Precondition(format!(
+            "node {n} does not hold the role standby-controller: only a standby controller's \
+             membership is renewed"
+        )));
+    }
+    if let Some((id, _, r)) = members.current(n)?
+        && r.kind == MemberKind::Controller
+    {
+        return Err(MemberError::Controller(id).into());
+    }
+    let refused = match &node.status.membership {
+        None => Some("runs a release that does not report its membership: update it first"),
+        Some(m) if m.has_unknown_parts() => {
+            Some("runs a newer release than the controllers: update the controllers first")
+        }
+        Some(_) => None,
+    };
+    if let Some(why) = refused {
+        return Err(Refusal::Precondition(format!("node {n} {why}")));
+    }
+    // Every refusal of the grant says so, a member error's too (the API's renewal said it before
+    // this function took its checks); the store's errors and what cannot be read are passed on.
+    let refused = |m: &dyn std::fmt::Display| {
+        Refusal::Precondition(format!(
+            "node {n} cannot be renewed: it could not be made a member again: {m}"
+        ))
+    };
+    admissible(kv, node, members, Grant::SameMember)
+        .await
+        .map(drop)
+        .map_err(|e| match e {
+            Refusal::Invalid(m) | Refusal::Precondition(m) => refused(&m),
+            Refusal::Member(e) if e.renewal_refusal() => refused(&e),
+            e => e,
+        })
+}

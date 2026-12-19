@@ -278,6 +278,45 @@ receive them: a node already listed keeps its roles. While it holds `compute`, a
 use these commands. The API takes the same setting at `/v1/platform/settings/newnodes`; send back the `etag` that `GET`
 gave to make the change only if nobody changed it since.
 
+## Node write budget
+
+```sh
+torngat node-writes show
+torngat node-writes set --mode count                     # stores the mode only; the rest is kept
+torngat node-writes set --writes-per-second 10 --burst 400
+torngat node-writes set --default-burst                  # the burst back to the release's default
+```
+
+Each node may cause a number of writes to the cluster's store at once (`burst`), then a number each second
+(`writes_per_second`); the reports and registrations a node sends are what writes. With `mode` `count`, a node over
+its budget is served and counted in the controller's log; with `enforce`, its write is refused and the node is told
+when to come back. `writes_per_second` is 1 to 50 and `burst` 50 to 5000; a value out of these bounds is refused.
+
+`node-writes show` prints the values in effect and, in `defaults`, those that are the release's default:
+`{"writes_per_second": 5, "burst": 200, "mode": "enforce", "defaults": ["writes_per_second", "burst", "mode"],
+"etag": "..."}` on a cluster that never set it. A value that is a default is not stored: it follows the default of the
+release the controllers run, so a later release that changes a default changes it on this cluster too. A value you set
+is stored and kept until you change it or return it to the default.
+
+`node-writes set` stores what you give and keeps the other values as they were, stored or default: `--mode count`
+stores the mode alone. `--default-writes-per-second`, `--default-burst` and `--default-mode` return a value to the
+default. It reads the setting and writes it back; it is refused if someone else changed the setting meanwhile: run it
+again. It prints the setting afterwards. Only an administrator can use these commands.
+
+The API takes the same setting at `/v1/platform/settings/nodewrites`. `GET` answers as `node-writes show` prints.
+`PUT` takes the values to store, `writes_per_second`, `burst` and `mode`, each optional, and replaces what is stored:
+a value left out is the default (`{}` returns every value to the default), and `null` is refused. Send the `etag` that
+`GET` gave to make the change only if nobody changed it since. Do not send back `defaults`: it is refused.
+
+In this release the controllers do not read the setting yet: every node is counted against 200 writes at once and 5
+a second, and nothing is refused, whatever the setting holds, `enforce` included. A later release reads it and
+enforces the budget.
+
+If the stored setting cannot be read (for example, written by a later release), `node-writes show` and
+`node-writes set` fail: the API answers `500` to `GET`. To replace it, send a `PUT` to
+`/v1/platform/settings/nodewrites` with the values to store and no `etag`, as an administrator; it is taken whatever
+is stored.
+
 ## Nodes registered in advance, labels
 
 ```sh

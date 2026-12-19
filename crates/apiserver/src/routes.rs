@@ -517,6 +517,18 @@ pub(crate) fn all() -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        "/v1/platform/settings/nodewrites",
+        Security,
+        settings::get_node_writes,
+    )
+    .add(
+        Put,
+        "/v1/platform/settings/nodewrites",
+        Security,
+        settings::put_node_writes,
+    )
+    .add(
+        Get,
         "/v1/platform/settings/images",
         Security,
         settings::get_images,

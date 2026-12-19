@@ -2086,6 +2086,167 @@ async fn the_setup_refuses_member_roles_and_unknown_roles() {
     e.store.shutdown().await.unwrap();
 }
 
+const NODE_WRITES: &str = "/v1/platform/settings/nodewrites";
+
+/// Where the node write budget's setting is stored (#158).
+fn node_writes_key() -> torngat_store::Key {
+    torngat_store::Key::new("platform", ["settings", "nodewrites"]).unwrap()
+}
+
+/// #158 (`docs/SECURITY-NOTES.md`, **node write budget**): the setting is read and written by
+/// administrators only (no key, another key: `401`); no record reads 5 a second, a burst of 200,
+/// `enforce`, each named a default (the product's defaults, owner's decision of 2026-12-19); a
+/// `PUT` stores exactly the versioned record of the known answer
+/// (`the_node_writes_setting_on_the_wire`) with only the fields given, so that `{"mode":"count"}`
+/// leaves the rate and the burst to the release's defaults and `{}` returns every field to its
+/// default; with the etag a `GET` gave, the write is made only if the setting has not changed
+/// since (`409`); a stored value that does not decode is a `500`, never read as a value, and a
+/// `PUT` without an etag replaces it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_platform_administrator_sets_the_node_writes_setting() {
+    let e = env().await;
+    let all = json!({"writes_per_second": 10, "burst": 400, "mode": "enforce"});
+    for (m, body) in [("GET", None), ("PUT", Some(all.clone()))] {
+        let (s, _) = call(&e.app, m, NODE_WRITES, body.clone(), false).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{m}");
+        let (s, _) = call_as(&e.app, m, NODE_WRITES, body, other_key()).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{m}");
+    }
+    assert!(e.store.get(&node_writes_key()).await.unwrap().is_none());
+
+    // No record: the defaults, each named, at the etag of revision 0.
+    let every_default = json!({"writes_per_second": 5, "burst": 200, "mode": "enforce",
+        "defaults": ["writes_per_second", "burst", "mode"]});
+    let (s, v) = call(&e.app, "GET", NODE_WRITES, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let none = revision::etag(testing::cluster(), 0).0;
+    assert_eq!(streams_and_etag(v), (every_default.clone(), json!(none)));
+
+    let (s, v) = call(&e.app, "PUT", NODE_WRITES, Some(all.clone()), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (v, put_etag) = streams_and_etag(v);
+    let enforce = json!({"writes_per_second": 10, "burst": 400, "mode": "enforce", "defaults": []});
+    assert_eq!(v, enforce);
+    let (v, etag) = streams_and_etag(call(&e.app, "GET", NODE_WRITES, None, true).await.1);
+    assert_eq!((v, &etag), (enforce.clone(), &put_etag));
+    let raw = e.store.get(&node_writes_key()).await.unwrap().unwrap();
+    assert_eq!(
+        raw.value,
+        br#"{"version":1,"writes_per_second":10,"burst":400,"mode":"enforce"}"#
+    );
+
+    // With the etag read: taken once, and only the mode is stored; a second change from the same
+    // reading, or the etag of revision 0 once a record exists, is refused and changes nothing.
+    let (s, v) = call(
+        &e.app,
+        "PUT",
+        NODE_WRITES,
+        Some(json!({"mode": "count", "etag": etag.clone()})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let count_only = json!({"writes_per_second": 5, "burst": 200, "mode": "count",
+        "defaults": ["writes_per_second", "burst"]});
+    assert_eq!(streams_and_etag(v).0, count_only);
+    for stale in [etag, json!(none)] {
+        let mut stale_put = all.clone();
+        stale_put["etag"] = stale;
+        let (s, v) = call(&e.app, "PUT", NODE_WRITES, Some(stale_put), true).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    }
+    let raw = e.store.get(&node_writes_key()).await.unwrap().unwrap();
+    assert_eq!(raw.value, br#"{"version":1,"mode":"count"}"#);
+    let (v, _) = streams_and_etag(call(&e.app, "GET", NODE_WRITES, None, true).await.1);
+    assert_eq!(v, count_only);
+
+    // An empty body: every field back to its default.
+    let (s, v) = call(&e.app, "PUT", NODE_WRITES, Some(json!({})), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(streams_and_etag(v).0, every_default);
+    let raw = e.store.get(&node_writes_key()).await.unwrap().unwrap();
+    assert_eq!(raw.value, br#"{"version":1}"#);
+
+    // A stored value that does not decode (another version, out of bounds, a mode not a string)
+    // is never read as a value; a `PUT` without an etag replaces it.
+    for stored in [
+        &br#"{"version":2,"writes_per_second":5,"burst":200,"mode":"enforce"}"#[..],
+        br#"{"version":1,"writes_per_second":0,"burst":200,"mode":"enforce"}"#,
+        br#"{"version":1,"mode":{"count":null}}"#,
+    ] {
+        e.store
+            .put(
+                node_writes_key(),
+                stored.to_vec(),
+                torngat_store::Precondition::None,
+            )
+            .await
+            .unwrap();
+        let (s, _) = call(&e.app, "GET", NODE_WRITES, None, true).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+        let (s, v) = call(&e.app, "PUT", NODE_WRITES, Some(all.clone()), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (v, _) = streams_and_etag(call(&e.app, "GET", NODE_WRITES, None, true).await.1);
+        assert_eq!(v, enforce);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// #158: a rate out of 1 to 50 a second, a burst out of 50 to 5,000 (given alone or with the
+/// others), another mode or a mode not a string, `null` for a field, an unknown field (the format
+/// version included: it is set by the server; `defaults` too: it is the answer's), a bare string,
+/// an array of the values, a field given twice or a body that is not JSON is refused (`400`), and
+/// the setting is as it was. Both ends of each bound are taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_node_writes_setting_refuses_values_out_of_bounds() {
+    let e = env().await;
+    let put = |rate: u64, burst: u64| json!({"writes_per_second": rate, "burst": burst, "mode": "enforce"});
+    for (rate, burst) in [(1, 50), (50, 5_000)] {
+        let (s, v) = call(&e.app, "PUT", NODE_WRITES, Some(put(rate, burst)), true).await;
+        assert_eq!(s, StatusCode::OK, "{rate} {burst}: {v}");
+    }
+    let before = e.store.get(&node_writes_key()).await.unwrap().unwrap();
+    for bad in [
+        put(0, 200),
+        put(51, 200),
+        put(5, 49),
+        put(5, 5_001),
+        put(5, 1 << 32),
+        json!({"writes_per_second": 0}),
+        json!({"burst": 5_001}),
+        json!({"writes_per_second": -1, "burst": 200, "mode": "count"}),
+        json!({"writes_per_second": 5.5, "burst": 200, "mode": "count"}),
+        json!({"writes_per_second": 5, "burst": 200, "mode": "off"}),
+        json!({"mode": {"count": null}}),
+        json!({"writes_per_second": null}),
+        json!({"burst": null, "mode": "count"}),
+        json!({"mode": null}),
+        json!({"writes_per_second": 5, "burst": 200, "mode": "count", "version": 1}),
+        json!({"writes_per_second": 5, "burst": 200, "mode": "count", "extra": 1}),
+        json!({"mode": "count", "defaults": ["writes_per_second", "burst"]}),
+        json!({"writes_per_second": 5, "burst": 200, "mode": "count", "etag": "nope"}),
+        json!("count"),
+        json!([10, 400, "enforce"]),
+    ] {
+        let (s, v) = call(&e.app, "PUT", NODE_WRITES, Some(bad.clone()), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    for raw in [
+        &b"{not json"[..],
+        br#"{"writes_per_second":5,"burst":200,"mode":"count","mode":"enforce"}"#,
+    ] {
+        let (s, v) = call_raw(&e.app, "PUT", NODE_WRITES, raw.to_vec(), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v:?}");
+    }
+    let after = e.store.get(&node_writes_key()).await.unwrap().unwrap();
+    assert_eq!(
+        (after.revision, after.value),
+        (before.revision, before.value),
+        "unchanged"
+    );
+    e.store.shutdown().await.unwrap();
+}
+
 const REGISTRATIONS: &str = "/v1/platform/nodeRegistrations";
 
 /// Where a node's registration in advance is stored: the key the controller's join reads.
