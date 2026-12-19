@@ -2,7 +2,30 @@
 
 Passing results of lab runs, one file per run, kept with the change they checked. They are
 sanitized: no host names, addresses, users, keys or key fingerprints, and no paths outside the
-repository. A run that failed is fixed and run again before its result is added here.
+repository. A functional run that failed is fixed and run again before its result is added
+here.
+
+A measurement run (performance or load, where no unit test can check the result) is recorded
+here whether it meets its target or misses it. Its file names the setup, the commit, the numbers
+and the verdict against the criterion; a miss says so, and what is changed or measured next goes
+to the issue.
+
+Template for a measurement run (`YYYY-MM-DD-<issue>-<what>.md`):
+
+```
+# <issue>: <what was measured>, <date>
+
+Criterion: <the acceptance criterion, as the issue states it>
+Commit: <short hash of the build measured>
+Setup: <number and shape of controllers and nodes, load tool and its parameters, anything
+different from the usual lab; sanitized as above>
+
+| Step | Parameter | Numbers (median, 99th percentile, worst; counts; CPU) |
+|------|-----------|--------------------------------------------------------|
+
+Verdict: <met or missed, against the criterion, with the number that decides>
+Notes: <what the numbers do not show; comparison with an earlier run, if any>
+```
 
 | Run | What it checked |
 |-----|-----------------|

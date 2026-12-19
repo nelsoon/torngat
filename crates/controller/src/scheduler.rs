@@ -156,6 +156,9 @@ fn node_of(key: &torngat_store::Key, value: &[u8], revision: u64) -> Option<(Nod
 /// The lab run of #157 picks the value.
 const WINDOW: usize = 64;
 
+/// How often the passes' counts reach the log, when any moved (#157): as the write budget's.
+const PASS_LOG_EVERY: Duration = crate::write_budget::LOG_EVERY;
+
 /// A controller's placement writes not answered yet, across passes: each holds one of
 /// [`WINDOW`] permits until its store call ends. A pass waits for all of them (the gate) before
 /// it builds or uses its view, so that a barrier is sent only after every earlier placement was
@@ -359,10 +362,12 @@ async fn pass_counted(
     clock: &(dyn Fn() -> Instant + Sync),
 ) -> Result<Passed, ScheduleError> {
     let mut memory = ctl.views.pass().await;
+    let began = Instant::now();
     // The gate first (it makes no store call): the confirmation's read index is then taken after
     // every placement call of this controller ended, so a view that holds every change up to it
     // holds every placement that landed.
     ctl.placing.answered().await;
+    let gated = Instant::now();
     // Nothing before it: no watch, no barrier, no read. On a controller that does not lead it
     // answers at once, from memory; a leader just deposed with placements in flight first waits
     // at the gate for them to end (at most the store's write timeout plus its read timeout), with
@@ -379,8 +384,16 @@ async fn pass_counted(
             return Err(paused(ctl, &mut memory, clock(), e));
         }
     };
-    memory.confirmed(&lead, clock());
+    let confirmed = Instant::now();
+    if memory.confirmed(&lead, clock()) {
+        restart_counts(&mut memory);
+    }
     let number = settled_view(ctl, &lead, index, &mut memory, clock).await?;
+    let counts = &mut memory.counts;
+    counts.passes += 1;
+    counts.gate += gated - began;
+    counts.confirm += confirmed - gated;
+    counts.catch_up += confirmed.elapsed();
     // Not held: a completion places nothing. Taken first, so that they run while it places.
     let due = ctl
         .views
@@ -399,12 +412,26 @@ async fn pass_counted(
         }
         None => {
             ctl.views.set_state(SchedulerState::Placing, clock());
-            place(ctl, lead, number, nodes, lane, max_per_node).await
+            place(
+                ctl,
+                lead,
+                number,
+                nodes,
+                lane,
+                max_per_node,
+                &mut memory.counts,
+            )
+            .await
         }
     };
     let (completed, failed) = completing.end().await;
     if let Some(e) = failed {
         tracing::warn!(error = %e, "an operation's completion failed: tried again at the next pass");
+    }
+    memory.counts.completed += completed as u64;
+    memory.counts.longest_pass = memory.counts.longest_pass.max(began.elapsed());
+    if let Some((counts, window)) = memory.take_counts(Instant::now(), PASS_LOG_EVERY) {
+        log_passes(&counts, window);
     }
     Ok(Passed {
         placed: placed?,
@@ -460,6 +487,7 @@ async fn place(
     nodes: Option<Vec<(Node, u64)>>,
     lane: Lane<'_>,
     max_per_node: usize,
+    counts: &mut view::PassCounts,
 ) -> Result<usize, ScheduleError> {
     let handed;
     let world = match lane {
@@ -470,6 +498,7 @@ async fn place(
         }
     };
     // Changed by its feed since: built again at the next pass.
+    let copying = Instant::now();
     let Some((
         nodes,
         Tally {
@@ -481,9 +510,12 @@ async fn place(
     else {
         return Ok(0);
     };
+    counts.copy += copying.elapsed();
+    counts.max_pending = counts.max_pending.max(pending.len() as u64);
     if pending.is_empty() {
         return Ok(0);
     }
+    let deciding = Instant::now();
     // An instance with disks is decided only from a `World` that lists it (spec 4.6).
     let listed: HashSet<Uuid> = world
         .map(|w| w.instances.iter().map(|i| i.metadata.uid).collect())
@@ -498,6 +530,8 @@ async fn place(
         writes: JoinSet::new(),
         placed: 0,
         failed: None,
+        counts,
+        deciding,
     };
     for (key, rev, inst) in pending {
         while burst.writes.len() >= WINDOW {
@@ -571,6 +605,15 @@ fn lost(ctl: &Controller, memory: &mut Memory) {
     ctl.views.forget();
     memory.pause = view::Pause::default();
     memory.lead = None;
+    restart_counts(memory);
+}
+
+/// A lead lost or begun: the passes' counts so far are logged, if any moved, and the next start
+/// from zero (#157: each lead's counts are its own).
+fn restart_counts(memory: &mut Memory) {
+    if let Some((counts, window)) = memory.restart_counts(Instant::now()) {
+        log_passes(&counts, window);
+    }
 }
 
 /// The pass's own confirmation of the lead: the lead it confirmed, and the confirmation's read
@@ -662,6 +705,31 @@ fn log(line: view::Line, reason: &str, settles: &view::Settles) {
     }
 }
 
+/// Logs what the passes did in `window` (seconds, to the millisecond), as the write budget does:
+/// counts and durations only, never a node, an instance or a project (#157).
+fn log_passes(c: &view::PassCounts, window: Duration) {
+    tracing::info!(
+        window_s = window.as_millis() as f64 / 1000.0,
+        passes = c.passes,
+        placed = c.placed,
+        node_changed = c.node_changed,
+        retried_placed = c.retried_placed,
+        retry_refused = c.retry_refused,
+        instance_changed = c.instance_changed,
+        unknown = c.unknown,
+        left_in_flight = c.left_in_flight,
+        completed = c.completed,
+        max_pending = c.max_pending,
+        longest_pass_ms = c.longest_pass.as_millis() as u64,
+        gate_ms = c.gate.as_millis() as u64,
+        confirm_ms = c.confirm.as_millis() as u64,
+        catch_up_ms = c.catch_up.as_millis() as u64,
+        copy_ms = c.copy.as_millis() as u64,
+        decide_ms = c.decide.as_millis() as u64,
+        "scheduler passes (counts and durations only)"
+    );
+}
+
 /// Logs `line` of the hold after a new lead, of at most `limit`. Counts only, never a node.
 fn log_hold(line: HoldLine, limit: Duration) {
     let reason = view::WAITING_FOR_NODES;
@@ -717,8 +785,9 @@ struct Write {
 enum Answer {
     /// Written.
     Done,
-    /// The instance changed since it was read: nothing was written.
-    Refused,
+    /// The placement was refused, as `Placed` says (a node's record changed and was not read
+    /// again, or the instance changed): nothing was written.
+    Refused(Placed),
     /// The node's record changed: nothing was written, and the record of its name was read
     /// again (none: gone, or it does not decode), or that read failed.
     NodeRead(Result<Option<Box<(Node, u64)>>, ScheduleError>),
@@ -738,15 +807,22 @@ struct Burst<'a> {
     placed: usize,
     /// The first error: nothing more is decided.
     failed: Option<ScheduleError>,
+    /// What the pass counts for the log (#157).
+    counts: &'a mut view::PassCounts,
+    /// When the pass began to decide.
+    deciding: Instant,
 }
 
 /// A pass dropped with writes in flight: they are left to end, and their answers are lost, so
-/// the view is no longer settled.
+/// the view is no longer settled. Its time deciding is counted here, so that a pass that ends
+/// early (an error, or dropped) counts it too.
 impl Drop for Burst<'_> {
     fn drop(&mut self) {
         if !self.writes.is_empty() {
             self.ctl.views.unsettle(self.number, Why::Dropped);
         }
+        self.counts.left_in_flight += self.writes.len() as u64;
+        self.counts.decide += self.deciding.elapsed();
         self.writes.detach_all();
     }
 }
@@ -784,7 +860,7 @@ impl Burst<'_> {
                         .await
                         .map(|read| read.map(Box::new)),
                 )),
-                Ok(_) => Ok(Answer::Refused),
+                Ok(refused) => Ok(Answer::Refused(refused)),
                 Err(e) => Err(e),
             };
             (w, answer)
@@ -804,6 +880,7 @@ impl Burst<'_> {
             Ok(done) => done,
             // Its write may have been sent: unknown, its room unknown too (kept).
             Err(e) => {
+                self.counts.unknown += 1;
                 self.ctl.views.unsettle(self.number, Why::Unknown);
                 self.failed.get_or_insert(e.into());
                 return;
@@ -812,18 +889,36 @@ impl Burst<'_> {
         let read = match answer {
             Ok(Answer::Done) => {
                 self.placed += 1;
+                self.counts.placed += 1;
+                self.counts.retried_placed += u64::from(!w.again);
                 return;
             }
-            Ok(Answer::NodeRead(Ok(read))) => read.map(|b| *b),
-            Ok(Answer::NodeRead(Err(e))) => {
-                self.failed.get_or_insert(e);
+            Ok(Answer::NodeRead(read)) => {
+                self.counts.node_changed += 1;
+                match read {
+                    Ok(read) => read.map(|b| *b),
+                    Err(e) => {
+                        self.failed.get_or_insert(e);
+                        None
+                    }
+                }
+            }
+            Ok(Answer::Refused(refused)) => {
+                let c = &mut *self.counts;
+                *match (w.again, refused) {
+                    // A second try: its placement was counted in `node_changed` at the first.
+                    (false, _) => &mut c.retry_refused,
+                    (true, Placed::ObjectChanged) => &mut c.instance_changed,
+                    // Not answered so: a first try whose node changed is read again (`NodeRead`).
+                    (true, _) => &mut c.node_changed,
+                } += 1;
                 None
             }
-            Ok(Answer::Refused) => None,
             Err(e) => {
                 let unknown = outcome(&e) == Outcome::Unknown;
                 self.failed.get_or_insert(e);
                 if unknown {
+                    self.counts.unknown += 1;
                     self.ctl.views.unsettle(self.number, Why::Unknown);
                     return;
                 }
@@ -1858,6 +1953,212 @@ mod tests {
         ctl.store.shutdown().await.unwrap();
     }
 
+    /// Answers the scheduler's placements with `Placed` values from its queue, writing nothing,
+    /// then lets them through once the queue is empty.
+    #[derive(Debug, Default)]
+    struct Answers(std::sync::Mutex<std::collections::VecDeque<Placed>>);
+
+    impl Answers {
+        fn of(answers: impl IntoIterator<Item = Placed>) -> Arc<Self> {
+            Arc::new(Self(std::sync::Mutex::new(answers.into_iter().collect())))
+        }
+    }
+
+    impl seam::Seam for Answers {
+        fn before_write(&self) -> futures::future::BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+
+        fn place(
+            &self,
+            real: futures::future::BoxFuture<'static, seam::Answer>,
+        ) -> futures::future::BoxFuture<'static, seam::Answer> {
+            match self.0.lock().unwrap().pop_front() {
+                Some(answer) => Box::pin(async move { Ok(answer) }),
+                None => real,
+            }
+        }
+    }
+
+    /// #157: what the passes did is counted, through real passes. The counts are kept from pass
+    /// to pass until the log takes them (once a minute), so each check below is cumulative: the
+    /// second pass's numbers include the first's, the third's both. The first pass: a placement
+    /// refused because its node's record changed, tried again and placed. The second: one
+    /// refused because its instance changed, and an operation completed. The third: the same
+    /// instance refused twice because its node's record changed (the retry refused again),
+    /// which is one placement whose node changed, not two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_scheduler_counts_what_its_passes_did() {
+        let (_dir, ctl) = controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        let read = read_nodes(&ctl).await.unwrap();
+        put_node_reporting(
+            &ctl,
+            "n1",
+            json!({"roles": ["compute"]}),
+            json!({"state": "active", "instances": 0}),
+        )
+        .await;
+        view_built(&ctl).await;
+        assert_eq!(schedule_from(&ctl, read, None, 2).await.unwrap(), 1);
+        let first = ctl.views.pass().await.counts;
+        assert_eq!(
+            (
+                first.passes,
+                first.placed,
+                first.node_changed,
+                first.retried_placed,
+                first.instance_changed,
+                first.unknown,
+                first.completed,
+                first.max_pending
+            ),
+            (1, 1, 1, 1, 0, 0, 0, 1),
+            "{first:?}"
+        );
+        // Each of these waits on the store or the view at least once.
+        for part in [
+            first.longest_pass,
+            first.confirm,
+            first.catch_up,
+            first.decide,
+        ] {
+            assert!(part > Duration::ZERO, "{first:?}");
+        }
+        assert!(first.longest_pass >= first.decide, "{first:?}");
+        // An operation due: placed elsewhere, its link still set.
+        let mut due: serde_json::Value =
+            serde_json::from_slice(&instance("d", Some("elsewhere"), &[])).unwrap();
+        due["status"]["pending_operation"] = json!(Uuid::now_v7());
+        put_instance(&ctl, "d", serde_json::to_vec(&due).unwrap()).await;
+        put_instance(&ctl, "b", instance("b", None, &[])).await;
+        ctl.placing.set_seam(Answers::of([Placed::ObjectChanged]));
+        let passed = pass_counted(&ctl, None, Lane::Given(None), 2, &Instant::now)
+            .await
+            .unwrap();
+        assert_eq!((passed.placed, passed.completed), (0, 1));
+        let second = ctl.views.pass().await.counts;
+        assert_eq!(
+            (
+                second.passes,
+                second.placed,
+                second.node_changed,
+                second.instance_changed,
+                second.unknown,
+                second.completed
+            ),
+            (2, 1, 1, 1, 0, 1),
+            "{second:?}"
+        );
+        // `b` again: refused because its node changed, read again, tried again, refused again.
+        ctl.placing
+            .set_seam(Answers::of([Placed::NodeChanged, Placed::NodeChanged]));
+        assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 0);
+        let third = ctl.views.pass().await.counts;
+        assert_eq!(
+            (
+                third.passes,
+                third.placed,
+                third.node_changed,
+                third.retried_placed,
+                third.retry_refused,
+                third.instance_changed,
+                third.unknown,
+                third.left_in_flight,
+                third.completed
+            ),
+            (3, 1, 2, 1, 1, 1, 0, 0, 1),
+            "{third:?}"
+        );
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// Lets the first [`WINDOW`] placements through, and holds the next one until `release`;
+    /// `has` is told once it holds it.
+    #[derive(Debug, Default)]
+    struct HoldAfterWindow {
+        calls: std::sync::atomic::AtomicUsize,
+        has: tokio::sync::Notify,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl seam::Seam for HoldAfterWindow {
+        fn before_write(&self) -> futures::future::BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+
+        fn place(
+            &self,
+            real: futures::future::BoxFuture<'static, seam::Answer>,
+        ) -> futures::future::BoxFuture<'static, seam::Answer> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < WINDOW {
+                return real;
+            }
+            self.has.notify_one();
+            let release = self.release.clone();
+            Box::pin(async move {
+                release.notified().await;
+                real.await
+            })
+        }
+    }
+
+    /// #157: a pass that ends early, after some of its placements landed and were answered
+    /// (here: dropped, as when the loop is stopped; a store error of `disks::tell` ends it the
+    /// same way), still counts them and the time it spent deciding. One more instance than the
+    /// window: the last is written only once an earlier one was answered, and is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_that_ends_early_counts_what_it_placed() {
+        let (_dir, ctl) = controller().await;
+        put_node(&ctl, "n1", json!({"roles": ["compute"]})).await;
+        for i in 0..=WINDOW {
+            let name = format!("p{i:03}");
+            put_instance(&ctl, &name, instance(&name, None, &[])).await;
+        }
+        let seam = Arc::new(HoldAfterWindow::default());
+        ctl.placing.set_seam(seam.clone());
+        tokio::select! {
+            ended = schedule_with(&ctl, None, WINDOW + 1) => panic!("not held: {ended:?}"),
+            () = seam.has.notified() => {}
+        }
+        let counts = ctl.views.pass().await.counts;
+        assert!(counts.placed >= 1, "{counts:?}");
+        // Every write is answered and taken, or left in flight: the held one at least.
+        assert!(counts.left_in_flight >= 1, "{counts:?}");
+        assert_eq!(
+            counts.placed + counts.left_in_flight,
+            WINDOW as u64 + 1,
+            "{counts:?}"
+        );
+        assert!(counts.decide > Duration::ZERO, "{counts:?}");
+        seam.release.notify_one();
+        // The next pass waits at its gate for the held write.
+        schedule_with(&ctl, None, WINDOW + 1).await.unwrap();
+        for i in 0..=WINDOW {
+            assert_eq!(on(&ctl, &format!("p{i:03}")).await, Some(n("n1")), "{i}");
+        }
+        ctl.store.shutdown().await.unwrap();
+    }
+
+    /// #157: the passes' counts are a lead's own: once the lead is lost they start again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_lead_starts_the_counts_again() {
+        let (_dir, ctl) = controller().await;
+        let mut memory = ctl.views.pass().await;
+        memory.counts.passes = 4;
+        memory.counts.placed = 2;
+        let before = Instant::now();
+        lost(&ctl, &mut memory);
+        assert_eq!(memory.counts, view::PassCounts::default());
+        // The next line's window begins at the loss, not before it.
+        memory.counts.passes = 1;
+        let (_, window) = memory.restart_counts(before).unwrap();
+        assert_eq!(window, Duration::ZERO, "began after {before:?}");
+        drop(memory);
+        ctl.store.shutdown().await.unwrap();
+    }
+
     /// Holds the first placement's write and answers it `Unavailable` at once (as a store that
     /// did not commit it in time); sends it just before the scheduler's next store write, whatever
     /// that write is, and waits for its answer.
@@ -1935,6 +2236,8 @@ mod tests {
             matches!(first, Err(ScheduleError::Store(StoreError::Unavailable))),
             "{first:?}"
         );
+        let counts = ctl.views.pass().await.counts;
+        assert_eq!((counts.placed, counts.unknown), (0, 1), "{counts:?}");
         assert_eq!(on(&ctl, "a").await, None, "held");
         ctl.live.touch(&crate::node_index::tests::caller("n2"));
         schedule_with(&ctl, None, 1000).await.unwrap();

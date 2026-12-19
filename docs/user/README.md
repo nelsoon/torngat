@@ -146,7 +146,7 @@ A session already open runs on until it closes, even if the key it was opened wi
 - A session starts with what the guest writes from then on: for what it wrote before, read the console output.
   Press Enter to get a new prompt.
 - A session closes after 30 minutes without a message from the client (pings count), when the client cannot keep
-  up with the output, when the guest does not take typed input for 5 seconds, or when the instance stops. The close
+  up with the output (30 s for one message), when the guest does not take typed input for 5 seconds, or when the instance stops. The close
   frame says why. Messages are at most 4 KiB; input is limited to 16 KiB/s: a long paste goes slowly.
 - A session also closes, with code 1012 and "open the session again", when the service that holds it moves
   elsewhere in the platform. Open it again: the request may be redirected (above), and for a few seconds just after
