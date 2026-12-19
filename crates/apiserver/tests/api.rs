@@ -2095,10 +2095,10 @@ fn node_writes_key() -> torngat_store::Key {
 
 /// #158 (`docs/SECURITY-NOTES.md`, **node write budget**): the setting is read and written by
 /// administrators only (no key, another key: `401`); no record reads 5 a second, a burst of 200,
-/// `enforce` (the product's defaults, owner's decision of 2026-12-19); a `PUT` stores exactly the versioned record of the known answer
-/// (`the_node_writes_setting_on_the_wire`); with the etag a `GET` gave, the write is made only if
-/// the setting has not changed since (`409`); a stored value that does not decode is a `500`,
-/// never read as a value, and a `PUT` without an etag replaces it.
+/// `enforce` (the product's defaults, owner's decision of 2026-12-19); a `PUT` stores exactly the
+/// versioned record of the known answer (`the_node_writes_setting_on_the_wire`); with the etag a
+/// `GET` gave, the write is made only if the setting has not changed since (`409`); a stored value
+/// that does not decode is a `500`, never read as a value, and a `PUT` without an etag replaces it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_platform_administrator_sets_the_node_writes_setting() {
     let e = env().await;
