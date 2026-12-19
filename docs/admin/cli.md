@@ -218,8 +218,9 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
   key without these is taken as a file name: reading it fails, but an option that writes (`--out`, `--new-key-file`,
   `admin-key new --key-file`) makes a file named after that line in the current folder, readable only by you. Delete
   it. Where a fingerprint, a name, roles, an address or a network goes, the value is refused and the error names the
-  option, never what was typed. An unknown option that is a short lowercase word, such as `--nope`, is still shown, to
-  say what was wrong. A SHA-256 that may be a key in hex (`boot add-signer|remove-signer --sha256`, `trust
+  option, never what was typed (an option given no value at all says that a value is required). An unknown option
+  that is a short lowercase word, such as `--nope`, is still shown, to say what was wrong. A SHA-256 that may be a
+  key in hex (`boot add-signer|remove-signer --sha256`, `trust
   --ca-fingerprint`) is not repeated when it is refused. Free text such as `--description` is otherwise not checked for
   key text: a single line of a key there is sent to the cluster. `torngat api --data` refuses a body, from a file or
   from standard input, that holds a private key (its `-----BEGIN ... PRIVATE KEY-----` line, also inside JSON),
@@ -579,8 +580,9 @@ torngat api GET /v1/platform/nodes
 torngat api POST '/v1/platform/joinTokens' --data token.json
 ```
 
-`--data` is a file, or `-` for standard input. A JSON answer is printed as JSON (pretty, hidden characters escaped);
-any other answer as text, hidden characters shown as `^X` or `\u{...}`.
+The method is `GET`, `HEAD`, `POST`, `PATCH`, `PUT` or `DELETE`, in any case; any other is refused, not sent and not
+repeated. `--data` is a file, or `-` for standard input. A JSON answer is printed as JSON (pretty, hidden characters
+escaped); any other answer as text, hidden characters shown as `^X` or `\u{...}`.
 
 A `PATCH` replaces the whole spec, so read the object first and send back all of its spec with the change, and its etag:
 

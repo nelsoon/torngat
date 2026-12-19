@@ -7,7 +7,7 @@ use serde_json::Value;
 /// A file as a message names it. One the user gave is named by the option it was given to, never
 /// by its path: what was given there could be key text pasted by mistake, which is never printed.
 /// A default one (under HOME, or the node's own copy) is named by its path.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FileArg {
     path: PathBuf,
     /// The option, and its environment variable if any; `None` for a default.
@@ -41,6 +41,15 @@ impl FileArg {
             path,
             given_to: self.given_to,
         }
+    }
+}
+
+/// Without the path, whichever it is (#257).
+impl std::fmt::Debug for FileArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileArg")
+            .field("given_to", &self.given_to)
+            .finish_non_exhaustive()
     }
 }
 
