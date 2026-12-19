@@ -726,14 +726,17 @@ async fn a_key_removed_is_not_passed_by_a_member_cut_off_from_the_leader() {
     three.shutdown().await;
 }
 
-/// A controller taken out of the membership that is still running keeps its API listener but
-/// serves nothing: once its copy is not fresh (the leader no longer answers it: here it is cut
-/// off, as the peer transport's gate cuts off a removed member) it answers every request `503`
-/// with `Retry-After`, the version and a caller without a certificate included, with no address
-/// and no refusal counted; it never serves a handler, as it does not lead. The two controllers
-/// left serve as before.
+/// A controller cut off as a removed one is, still running, keeps its API listener but serves
+/// nothing: once its copy is not fresh it answers every request `503` with `Retry-After`, the
+/// version and a caller without a certificate included, with no address and no refusal counted;
+/// it never serves a handler, as it does not lead. The two controllers left serve as before.
+///
+/// Stand-ins: the voter change keeps it in the group as a learner (`change_voters_if`), and the
+/// peer transport's gate, which refuses a removed member, is stood in for by `net.isolate`. So
+/// the test shows what a controller does once the leader no longer answers it, not that a
+/// removal makes the leader stop answering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_controller_taken_out_of_the_membership_serves_nothing() {
+async fn a_controller_cut_off_as_a_removed_one_serves_nothing() {
     let three = Three::form(Listener::Network).await;
     let leader = three.leader_id().await;
     let removed = three.others(leader)[0];
