@@ -2123,13 +2123,15 @@ fn reaching_the_store(serving: &[(&(String, String), &Site)]) -> Vec<String> {
 /// What the serving files still name until a later pull request of step 2 removes it: (file,
 /// word, that pull request). Until S2-6 takes the serving program out of the controller's process,
 /// the control service holds the `Controller` value (its store, CA and platform key in it) and the
-/// server certificates' renewer the controller program's `OwnNode` (the CA and the store); the
-/// clean-up of the uploads reads the images through the `Controller` value it is given
-/// (docs/SECURITY-NOTES.md, the three programs).
+/// server certificates' renewer the controller program's `OwnNode` (the CA and the store), and
+/// keeps its own keys in `pki/`, beside the CA's, until S2-6 moves them to the serving program's
+/// directory (spec-144-step2 8.2); the clean-up of the uploads reads the images through the
+/// `Controller` value it is given (docs/SECURITY-NOTES.md, the three programs).
 const SERVING_NAMES_UNTIL: &[(&str, &str, &str)] = &[
     ("crates/controller/src/service.rs", "Controller", "S2-6"),
     ("crates/controller/src/uploads.rs", "Controller", "S2-6"),
     ("crates/torngatd/src/certs.rs", "OwnNode", "S2-6"),
+    ("crates/torngatd/src/certs.rs", "pki", "S2-6"),
 ];
 
 /// The words of `t` (code without comments and tests) that name a key, a holder of a key or of the
@@ -2137,9 +2139,13 @@ const SERVING_NAMES_UNTIL: &[(&str, &str, &str)] = &[
 /// the CA's forms (`Ca`, a field or binding `ca` but the module path `torngat_pki::ca::` of the
 /// CSR's helpers, the module `controller_keys::` but a field of that name, a `sign_` method); the
 /// holders
-/// `OwnNode` and the type `Controller` (not a variant: `MemberKind::Controller`, `Role::Controller`
-/// are not it, `crate::Controller` and `torngat_controller::Controller` are); and the literals of
-/// the files and directories: `ca.key`, `platform.key`, `pki`, `keys`, `store`.
+/// `OwnNode`, `Secrets` and the type `Controller` (not a variant: `MemberKind::Controller`,
+/// `Role::Controller` are not it, `crate::Controller` and `torngat_controller::Controller` are);
+/// the module of the key files and its names (`key_files`, `PLATFORM_KEY`, `PKI_DIR`); and, in
+/// each `/`-separated part of a literal, the files and directories `ca.key`, `platform.key`,
+/// `pki`, `keys`, `store`, and any other part that ends in `.key` (said as `.key`) but the serving
+/// program's own server keys, `controller.key` and `api.key` (owner's decision Q364 c: the key is
+/// the serving program's, the controller program signs its CSR; spec-144-step2 8.2).
 fn names_a_key_or_a_store_file(t: &[Tok]) -> BTreeSet<&'static str> {
     const WORDS: &[&str] = &[
         "torngat_keys",
@@ -2147,8 +2153,13 @@ fn names_a_key_or_a_store_file(t: &[Tok]) -> BTreeSet<&'static str> {
         "platform_key",
         "Ca",
         "OwnNode",
+        "Secrets",
+        "key_files",
+        "PLATFORM_KEY",
+        "PKI_DIR",
     ];
     const FILES: &[&str] = &["ca.key", "platform.key", "pki", "keys", "store"];
+    const OWN_KEYS: &[&str] = &["controller.key", "api.key"];
     let mut out = BTreeSet::new();
     for (i, x) in t.iter().enumerate() {
         match x {
@@ -2174,8 +2185,12 @@ fn names_a_key_or_a_store_file(t: &[Tok]) -> BTreeSet<&'static str> {
                 }
             }
             Tok::Str(v) => {
-                if let Some(found) = FILES.iter().find(|k| **k == v.as_str()) {
-                    out.insert(*found);
+                for part in v.split('/') {
+                    if let Some(found) = FILES.iter().find(|k| **k == part) {
+                        out.insert(*found);
+                    } else if part.ends_with(".key") && !OWN_KEYS.contains(&part) {
+                        out.insert(".key");
+                    }
                 }
             }
             _ => {}
@@ -2258,7 +2273,8 @@ fn the_serving_program_names_no_key_and_no_store_file() {
          let C { ca, s } = c; crate::controller_keys::send(); k.sign_peer(p); ctl: OwnNode; \
          use crate::{Controller, x}; torngat_controller::Controller::new(); \
          d.join(\"ca.key\"); d.join(\"platform.key\"); d.join(\"pki\"); d.join(\"keys\"); \
-         d.join(\"store\")",
+         d.join(\"store\"); s: Secrets; d.join(torngat_controller::key_files::PLATFORM_KEY); \
+         d.join(PKI_DIR); d.join(\"node/other.key\")",
     ));
     let all: BTreeSet<&str> = [
         "torngat_keys",
@@ -2270,19 +2286,33 @@ fn the_serving_program_names_no_key_and_no_store_file() {
         "sign_",
         "OwnNode",
         "Controller",
+        "Secrets",
+        "key_files",
+        "PLATFORM_KEY",
+        "PKI_DIR",
         "ca.key",
         "platform.key",
         "pki",
         "keys",
         "store",
+        ".key",
     ]
     .into();
     assert_eq!(seen, all);
+    // A path in one literal: each of its parts.
+    for (path, parts) in [
+        ("keys/platform.key", &["keys", "platform.key"][..]),
+        ("pki/ca.key", &["pki", "ca.key"][..]),
+        ("/var/lib/torngat/store/x", &["store"][..]),
+    ] {
+        let seen = names_a_key_or_a_store_file(&lex(&format!("d.join(\"{path}\")")));
+        assert_eq!(seen, parts.iter().copied().collect(), "{path}");
+    }
     assert!(
         names_a_key_or_a_store_file(&lex(
             "MemberKind::Controller; Role::Controller; CaError; cab; resign(x); my_platform_key; \
              x.store(); \"the store\"; \"cakey\"; storage; torngat_pki::ca::node_key(); \
-             S { controller_keys: None }"
+             S { controller_keys: None }; d.join(\"api.key\"); d.join(\"tls/controller.key\")"
         ))
         .is_empty()
     );
