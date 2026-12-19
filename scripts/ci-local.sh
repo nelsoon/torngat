@@ -24,6 +24,7 @@ scripts/test-release-workflow.sh | grep -v '^ok'
 scripts/test-ci-workflow.sh | grep -v '^ok'
 scripts/test-ci-mtimes.sh | grep -v '^ok'
 scripts/test-notes-map-test.sh | grep -v '^ok'
+scripts/test-integrity-test.sh | grep -v '^ok'
 scripts/test-notes-map.sh --lenient | grep -v '^ok'
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings

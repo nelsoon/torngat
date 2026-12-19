@@ -47,6 +47,7 @@ tempfile = "3.4"
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 tower = { version = "0.5", features = ["util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 torngat-store = { path = "../store", features = ["test-util"] }
 
 [lints]
