@@ -18,7 +18,7 @@ Template for a measurement run (`YYYY-MM-DD-<issue>-<what>.md`):
 Criterion: <the acceptance criterion, as the issue states it>
 Commit: <short hash of the build measured>
 Setup: <number and shape of controllers and nodes, load tool and its parameters, anything
-different from the usual lab>
+different from the usual lab; sanitized as above>
 
 | Step | Parameter | Numbers (median, 99th percentile, worst; counts; CPU) |
 |------|-----------|--------------------------------------------------------|

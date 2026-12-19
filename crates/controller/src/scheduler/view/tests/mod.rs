@@ -1955,7 +1955,8 @@ fn logged(f: impl FnOnce()) -> String {
 }
 
 /// #157: the passes' counts reach the log as one line, at most one a minute and only when
-/// something moved, with the counts and durations and nothing else.
+/// something moved, with the counts and durations and nothing else, and the time they cover as
+/// it was (not the minute).
 #[test]
 fn the_passes_counts_are_logged_once_a_minute_with_their_fields_only() {
     let t0 = Instant::now();
@@ -1968,23 +1969,28 @@ fn the_passes_counts_are_logged_once_a_minute_with_their_fields_only() {
     memory.counts.max_pending = 7;
     memory.counts.decide = Duration::from_millis(40);
     assert!(memory.take_counts(t0 + every / 2, every).is_none());
-    let counts = memory.take_counts(t0 + every, every).unwrap();
+    let late = Duration::from_millis(1500);
+    let (counts, window) = memory.take_counts(t0 + every + late, every).unwrap();
+    assert_eq!(window, every + late);
     assert_eq!(memory.counts, PassCounts::default());
     // Nothing moved since: no line, however late.
     assert!(memory.take_counts(t0 + every * 3, every).is_none());
     memory.counts.passes = 1;
     assert!(memory.take_counts(t0 + every + every / 2, every).is_none());
-    assert!(memory.take_counts(t0 + every * 3, every).is_some());
-    let text = logged(|| super::super::log_passes(&counts));
+    let (_, window) = memory.take_counts(t0 + every * 3, every).unwrap();
+    assert_eq!(window, every * 2 - late, "from the last line");
+    let text = logged(|| super::super::log_passes(&counts, every + late));
     for field in [
         "INFO",
-        "window_s=60",
+        "window_s=61.5",
         "passes=3",
         "placed=2",
         "node_changed=1",
         "retried_placed=0",
+        "retry_refused=0",
         "instance_changed=0",
         "unknown=0",
+        "left_in_flight=0",
         "completed=0",
         "max_pending=7",
         "longest_pass_ms=0",
@@ -1997,7 +2003,28 @@ fn the_passes_counts_are_logged_once_a_minute_with_their_fields_only() {
         assert!(text.contains(field), "{field} in {text}");
     }
     // Only those fields and the message.
-    assert_eq!(text.matches('=').count(), 15, "{text}");
+    assert_eq!(text.matches('=').count(), 17, "{text}");
+}
+
+/// #157: a lead lost or begun ends the counts' window: what moved is given with the time it
+/// covers, and the next window begins then, with nothing in it.
+#[test]
+fn a_new_lead_starts_its_own_counts_and_window() {
+    let t0 = Instant::now();
+    let every = Duration::from_secs(60);
+    let mut memory = Memory::default();
+    assert!(memory.restart_counts(t0).is_none(), "nothing moved");
+    memory.counts.placed = 5;
+    let (counts, window) = memory.restart_counts(t0 + Duration::from_secs(7)).unwrap();
+    assert_eq!((counts.placed, window), (5, Duration::from_secs(7)));
+    assert_eq!(memory.counts, PassCounts::default());
+    memory.counts.placed = 1;
+    // A minute from the restart, not from the first window.
+    assert!(memory.take_counts(t0 + every, every).is_none());
+    let (counts, window) = memory
+        .take_counts(t0 + Duration::from_secs(7) + every, every)
+        .unwrap();
+    assert_eq!((counts.placed, window), (1, every));
 }
 
 /// #157 PR B2 (spec 4.7): the paused reason is in the state and in the log lines, for both
