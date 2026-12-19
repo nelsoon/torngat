@@ -260,11 +260,9 @@ pub use torngat_proto::http2::{
 pub const INTRODUCTION_LIFE: Duration = Duration::from_secs(60);
 /// How long a dialer waits for a TCP connection to a member (design §2.8).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-/// HTTP/2 keepalive of a connection between members: a ping every second, and a connection whose
-/// ping is not answered within three is closed (design §2.8): a dead member is noticed well within
-/// an election timeout.
-pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
-pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// HTTP/2 keepalive of a connection between members, the same as the seam's
+/// (`torngat_proto::http2`): a dead member is noticed well within an election timeout.
+pub use torngat_proto::http2::{KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT};
 
 /// The listener's bounds. [`Limits::DEFAULT`] holds the constants above; tests shorten some.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

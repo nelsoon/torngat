@@ -55,28 +55,16 @@ fn the_version_s_refusal_is_a_fault() {
 }
 
 /// The client's files reach no store: every answer comes from the server, whose handle holds the
-/// lists (the server's side: `the_server_holds_no_list_and_no_rule`).
+/// lists (the server's side: `the_server_holds_no_list_and_no_rule`). Outside comments, no file
+/// names `torngat_store::Store`, `Store::` or `.raft()`, and no import from `torngat_store`
+/// names `Store`, also in a list over several lines.
 #[test]
 fn the_client_holds_no_store() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/client");
-    let mut files = 0;
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.file_name().is_some_and(|n| n == "tests.rs") {
-            continue;
-        }
-        files += 1;
-        let text = std::fs::read_to_string(&path).unwrap();
-        for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
-            for name in ["torngat_store::Store", "Store::", ".raft()"] {
-                assert!(
-                    !line.contains(name),
-                    "{}: names {name}: {line}",
-                    path.display()
-                );
-            }
-        }
-    }
+    let (files, found) = crate::tests::scan(
+        "src/client",
+        &["torngat_store::Store", "Store::", ".raft()"],
+    );
+    assert!(found.is_empty(), "{found:#?}");
     assert_eq!(files, 2);
 }
 
