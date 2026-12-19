@@ -524,6 +524,78 @@ async fn the_wait_is_ended_through_the_operation_with_the_mark_s_by() {
     store.shutdown().await.unwrap();
 }
 
+/// #144 S2-3c, owner's decision on review round 1: a member error becomes an operation's error by
+/// its kind. The store's is `Store`; what cannot be read or made is `Internal`; only a refusal stays
+/// `Member`.
+#[test]
+fn a_member_error_becomes_an_operation_s_error_by_its_kind() {
+    use torngat_members::MemberError as E;
+    assert!(matches!(
+        OpError::from(E::Store(StoreError::Unavailable)),
+        OpError::Store(StoreError::Unavailable)
+    ));
+    for e in [
+        E::Duplicate(n("n1")),
+        E::Key(Key::new("platform", ["a/b"]).unwrap_err()),
+        E::NoPeerAddress,
+    ] {
+        let r = OpError::from(e);
+        assert!(matches!(r, OpError::Internal(_)), "{r:?}");
+    }
+    for e in [
+        E::NoCounter,
+        E::Removed(2),
+        E::NotCleared {
+            node: n("n1"),
+            id: 2,
+        },
+    ] {
+        let r = OpError::from(e);
+        assert!(matches!(r, OpError::Member(_)), "{r:?}");
+    }
+}
+
+/// `Members.EndWait` for a node with a member record that cannot be read (it could be that
+/// node's current one) is refused (`Refused`, the API's `FAILED_PRECONDITION`, as before #144
+/// S2-3c), not an internal error: it decides nothing. Nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wait_is_not_ended_while_a_record_cannot_be_read() {
+    let (_dir, store, seam) = env().await;
+    standby(&store, "n1", "tpm").await;
+    let id = record(&store, "n1", MemberKind::NonVoting, MemberState::Removing).await;
+    torngat_members::set_state(
+        &store,
+        id,
+        &[MemberState::Removing],
+        MemberState::Removed,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    store
+        .put(
+            torngat_members::record_key(99).unwrap(),
+            b"not a record".to_vec(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let ending = EndWait {
+        how: How::Forgotten,
+        kind: None,
+        by: None,
+        drop_report_time: false,
+    };
+    let r = seam.member_end_wait(&n("n1"), id, ending).await;
+    assert!(
+        matches!(&r, Err(OpError::Refused(m)) if m.contains("cannot be read")),
+        "{r:?}"
+    );
+    let members = torngat_members::read(&store).await.unwrap();
+    assert_eq!(members.cleared(id).unwrap(), None);
+    store.shutdown().await.unwrap();
+}
+
 fn admin(name: &str, b: u8) -> AdminKey {
     AdminKey {
         name: n(name),
@@ -577,9 +649,11 @@ async fn the_hold_is_set_through_the_operation_and_keeps_the_level() {
     store.shutdown().await.unwrap();
 }
 
-/// Two creates for one node at once: one record, the other told it is a member already.
+/// A property, not a race: two creates for one node, in whatever order they run, leave one record,
+/// and the other is told it is a member already. `join!` polls both on one task, so they meet
+/// only at their awaits; this does not show that they overlapped in the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_creates_for_one_node_leave_one_current_record() {
+async fn two_creates_for_one_node_in_any_order_leave_one_current_record() {
     let (_dir, store, seam) = env().await;
     standby(&store, "n1", "tpm").await;
     let n1 = n("n1");

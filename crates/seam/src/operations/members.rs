@@ -7,8 +7,12 @@
 //!
 //! "The node" is the record `platform/nodes/<node>`, read linearizably; it is live when present and
 //! not decommissioned. What changed since the API read it is [`OpError::Conflict`]: the API reads
-//! again. No operation confirms leadership: each write is a compare-and-swap through Raft and
-//! fails off the leader. No operation takes a clock: the methods of [`crate::Seam`] stamp the time.
+//! again. The re-check narrows the window between the API's checks and the write; it does not
+//! close it: the node is read again, but the record's write carries no condition on the node
+//! record's revision, so a node written between the operation's read and its write is not seen
+//! (the API's loop reads again after each write and follows what it finds). No operation confirms
+//! leadership: each write is a compare-and-swap through Raft and fails off the leader. No
+//! operation takes a clock: the methods of [`crate::Seam`] stamp the time.
 //!
 //! The rule that a voter is taken out only with a majority of the others in reach
 //! (`torngat_members::voter_removal`) is not checked by `Members.MarkRemoving` (owner's decision
@@ -46,13 +50,13 @@ pub struct EndWait {
 
 impl From<Refusal> for OpError {
     /// A refusal of the grant's checks, by its kind: what the node lacks is the caller's to fix
-    /// (`Invalid`), what the cluster or the node is not ready for is refused, a member error is
-    /// carried whole.
+    /// (`Invalid`), what the cluster or the node is not ready for is refused, a member error by
+    /// its own kind (`From<MemberError>`).
     fn from(e: Refusal) -> Self {
         match e {
             Refusal::Invalid(m) => OpError::Invalid(m),
             Refusal::Precondition(m) => OpError::Refused(m),
-            Refusal::Member(e) => OpError::Member(e),
+            Refusal::Member(e) => e.into(),
         }
     }
 }
@@ -88,10 +92,11 @@ async fn read_record(store: &Store, id: NodeId) -> Result<Record, OpError> {
     let key = torngat_members::record_key(id)?;
     let v = store.get(&key).await?.ok_or(MemberError::NoRecord(id))?;
     torngat_members::decode(&v.value).map_err(|error| {
-        OpError::Member(MemberError::Format {
+        MemberError::Format {
             key: key.as_str().to_owned(),
             error,
-        })
+        }
+        .into()
     })
 }
 
@@ -221,7 +226,9 @@ pub async fn make_member_controller(
 
 /// `Members.EndWait`: an administrator's end of the wait for removed member `id` of `node`
 /// (`torngat_members::cleared::end_wait_as`, which reads the members and the node's report time
-/// itself and refuses from that one view). The record and the mark as stored.
+/// itself and refuses from that one view). A member record of the node that cannot be read, or two
+/// current ones, decide nothing: refused ([`OpError::Refused`], with the error's text), not an
+/// internal error. The record and the mark as stored.
 pub async fn end_member_wait(
     store: &Store,
     node: &Name,
@@ -242,5 +249,12 @@ pub async fn end_member_wait(
         now,
         drop_report_time,
     };
-    Ok(torngat_members::cleared::end_wait_as(store, node, id, ending).await?)
+    torngat_members::cleared::end_wait_as(store, node, id, ending)
+        .await
+        .map_err(|e| match e {
+            e @ (MemberError::Format { .. } | MemberError::Duplicate(_)) => {
+                OpError::Refused(e.to_string())
+            }
+            e => e.into(),
+        })
 }

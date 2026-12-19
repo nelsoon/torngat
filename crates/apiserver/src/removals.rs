@@ -467,10 +467,8 @@ fn ended_err(n: &Name, e: MemberError) -> ApiError {
                  removed membership is ended",
             state.name()
         )),
-        // What the store holds of the node decides nothing: said, not a server error.
-        e @ (MemberError::Duplicate(_) | MemberError::Format { .. }) => {
-            ApiError::FailedPrecondition(e.to_string())
-        }
+        // A record of the node that cannot be read, or two current ones, decide nothing: refused
+        // by the operation (`OpError::Refused`, `FAILED_PRECONDITION`), not a server error.
         e => member_err(e),
     }
 }
