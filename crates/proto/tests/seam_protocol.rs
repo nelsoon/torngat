@@ -94,7 +94,8 @@ fn every_seam_message_has_a_bound() {
 /// The seam's calls are exactly these (spec test 4, H12). None changes Raft's voters, moves the
 /// lead or takes a snapshot. The operations come in the controller program's own names; the
 /// eight of member records, administrator keys and the level hold, and the scheduling caller's
-/// three (a lead, a barrier, a write pinned to both), come with S2-5d as protocol 2.
+/// three (a lead, a barrier, a write pinned to both), come with S2-5d, under a later protocol
+/// number.
 #[test]
 fn the_seam_s_calls_are_the_pinned_list() {
     const STORE: &[&str] = &[

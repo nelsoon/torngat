@@ -521,7 +521,8 @@ wire_enum!(
     Restore,
 );
 
-/// A time, in UTC: the same instant comes back (its offset, when it had another, does not).
+/// A time: the same instant comes back, in UTC (an offset it had is not carried). Every writer of
+/// the times the seam carries stamps UTC today.
 impl Wire for OffsetDateTime {
     type Message = v1::Time;
     fn to_wire(self) -> v1::Time {

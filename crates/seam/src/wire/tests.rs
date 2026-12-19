@@ -319,6 +319,21 @@ fn a_member_error_that_is_no_refusal_crosses_as_the_conversion_gives_it() {
     }
 }
 
+/// #144: a time crosses as the same instant, written in UTC: an offset it had is not carried.
+#[test]
+fn a_time_crosses_as_the_same_instant_in_utc() {
+    let offset = time::UtcOffset::from_hms(-5, 0, 0).expect("offset");
+    for nanos in [0, -1, 1_900_000_000_123_456_789] {
+        let t = time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
+            .expect("a time")
+            .to_offset(offset);
+        let back = round(t);
+        assert_eq!(back, t, "the same instant");
+        assert_eq!(back.offset(), time::UtcOffset::UTC);
+        assert_eq!(back, t.to_offset(time::UtcOffset::UTC));
+    }
+}
+
 /// #144: a member record's refusal this version cannot read is refused, never defaulted: a state,
 /// a kind, a role, a record's form or how a wait ended that it does not know (the unstated 0
 /// among them), a time left unset or of more nanoseconds than a second has, a node's name that is

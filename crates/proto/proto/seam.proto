@@ -40,8 +40,10 @@
 // `unavailable`, `closed`, `raft` and `io`. So that a refusal given in one process stays that
 // refusal and does not become a status, the client checks the sizes of values, transactions and
 // CSRs before it encodes them, and gives the refusal the store or the operation gives in one
-// process. A write or an operation the server began runs to its end even when its caller went
-// away; a read stops.
+// process. An answer that decodes but does not convert into its type (an unstated or unknown
+// enum value, a `Holds` name this version does not know, any `WireError`) is an unknown outcome
+// too: never read as a refusal or as done (S2-5b's client applies it). A write or an operation
+// the server began runs to its end even when its caller went away; a read stops.
 //
 // Secrets. Neither the cluster CA's key nor the platform key is a field of any message
 // (`no_seam_field_is_a_cluster_key`). What does cross, in clear on the local socket: a volume's

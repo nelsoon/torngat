@@ -1216,9 +1216,9 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   going down, in the log's numbering), so that the scheduler can know its view caught up
   (Q403 a). Its scheduler needs two calls of the store beyond reads, watches and conditional
   writes (#157 PR B1): a barrier (`Store::barrier`) and a write pinned to the lead it confirmed
-  (`Store::lead_token`, `Store::transact_in`); the seam carries both from S2-5d (protocol 2),
-  each with a fence (the scheduling program's run id and the number of the view a placement was
-  decided from; Q402 a: at a barrier the controller program waits for the placements of an older
+  (`Store::lead_token`, `Store::transact_in`); the seam carries both from S2-5d, under a later
+  protocol number, each with a fence (the scheduling program's run id and the number of the view
+  a placement was decided from; Q402 a: at a barrier the controller program waits for the placements of an older
   fence and refuses later ones). It must also carry the
   scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program
   for `status.scheduler`: in one process today it is a shared handle in memory
