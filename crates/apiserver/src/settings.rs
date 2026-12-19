@@ -10,7 +10,6 @@ use torngat_api::settings::{
 };
 use torngat_members::level::{self, LevelError, Stored};
 use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_KEY, TpmPolicy};
-use torngat_seam::Unbuilt;
 use torngat_store::{Key, Precondition, StoreError};
 
 use crate::handlers::body;
@@ -330,7 +329,7 @@ pub async fn put_level(
     b: Result<Json<LevelHold>, JsonRejection>,
 ) -> Result<Json<LevelSettings>, ApiError> {
     let req = body(b)?;
-    let stored = level::set_hold(st.seam.unbuilt_operation(Unbuilt::LevelHold), req.hold).await?;
+    let stored = st.seam.set_level_hold(req.hold).await?;
     tracing::info!(level = %stored.level, hold = stored.hold, "cluster level hold changed");
     Ok(level_answer(stored))
 }

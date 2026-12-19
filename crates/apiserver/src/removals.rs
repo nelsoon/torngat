@@ -48,7 +48,7 @@ use torngat_api::node::{
 use torngat_members::cleared::How;
 use torngat_members::removal::Removal;
 use torngat_members::{MemberError, Members, removal};
-use torngat_seam::Unbuilt;
+use torngat_seam::{EndWait, OpError};
 
 use crate::auth::ClientKey;
 use crate::handlers::{body, name, node_key, query};
@@ -427,21 +427,31 @@ async fn end(
     by: ClientKey,
     drop_report_time: bool,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let ending = torngat_members::cleared::Ending {
+    let ending = EndWait {
         how,
         kind,
         by: by.0,
-        now: OffsetDateTime::now_utc(),
         drop_report_time,
     };
-    let (record, mark) = torngat_members::cleared::end_wait_as(
-        st.seam.unbuilt_operation(Unbuilt::Members),
-        n,
-        id,
-        ending,
-    )
-    .await
-    .map_err(|e| match e {
+    let (record, mark) = st
+        .seam
+        .member_end_wait(n, id, ending)
+        .await
+        .map_err(|e| match e {
+            OpError::Member(e) => ended_err(n, e),
+            e => e.into(),
+        })?;
+    let by = by.0.map_or_else(|| "none".to_owned(), |f| f.to_string());
+    tracing::info!(node = %n, member = id, how = how.token(), %by, drop_report_time,
+        "the wait for a removed member was ended by an administrator: nothing was erased on its node");
+    removal::ended(id, &record, &mark, None)
+        .map(Json)
+        .ok_or_else(|| ApiError::Internal(format!("member {id}: an ended removal not shown")))
+}
+
+/// A refusal of `Members.EndWait` for node `n`, by the member error it carries.
+fn ended_err(n: &Name, e: MemberError) -> ApiError {
+    match e {
         MemberError::NoRecord(id) => ApiError::NotFound(format!("member {id}")),
         MemberError::NotEnded {
             id,
@@ -462,13 +472,7 @@ async fn end(
             ApiError::FailedPrecondition(e.to_string())
         }
         e => member_err(e),
-    })?;
-    let by = by.0.map_or_else(|| "none".to_owned(), |f| f.to_string());
-    tracing::info!(node = %n, member = id, how = how.token(), %by, drop_report_time,
-        "the wait for a removed member was ended by an administrator: nothing was erased on its node");
-    removal::ended(id, &record, &mark, None)
-        .map(Json)
-        .ok_or_else(|| ApiError::Internal(format!("member {id}: an ended removal not shown")))
+    }
 }
 
 /// The query of [`list`]: `state`, `running` (the default) or `ended`.
