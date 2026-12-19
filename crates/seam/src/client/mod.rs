@@ -1,0 +1,793 @@
+//! The seam's client (#144 S2-5b): the serving program's side of `seam.proto`'s `Store` service,
+//! over the controller program's Unix socket.
+//!
+//! A type of its own until S2-5d makes it the second form of [`crate::Seam`]. It gives the serving
+//! code the store's calls as the handle gives them (`Kv`, `Leadership`, a watch, the view, the
+//! local read, `ReadIndexed`), each answer converted back into the type it had in one process.
+//!
+//! - **The server is checked** before anything is sent: its user, from the kernel's credentials,
+//!   is the one the client was told ([`Fault::WrongServer`] otherwise).
+//! - **A lost answer is an unknown outcome** (spec E4): a status in place of a write's answer, a
+//!   lost connection, or an answer that decodes but does not convert is
+//!   [`StoreError::Unavailable`], never a refusal and never done. A read's is the same.
+//! - **A write returns after its watches marked it**: only after its answer arrived and every
+//!   watch this client had open when it sent the write received that revision's mark, or ended.
+//!   So a write's own change is in each such watch's queue when the write returns, as in one
+//!   process.
+//! - **Without a connection** the view fails closed: no leader known, not the leader, not a
+//!   voter. The connection is made again when a call needs it; the view's stream with a back-off.
+//! - **Another protocol number** is a fault the program ends on ([`Fault::Version`],
+//!   [`Client::fault`]), to be started again from the file on disk (spec E19).
+
+mod watch;
+
+#[cfg(test)]
+mod tests;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use hyper_util::rt::TokioIo;
+use tokio::net::UnixStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tonic::service::Interceptor;
+use tonic::service::interceptor::InterceptedService;
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Response, Status};
+use torngat_api::Name;
+use torngat_members::leader::{Answer, Read, ReadIndexed, Records};
+use torngat_proto::seam::{MAX_MESSAGE_BYTES, SEAM_PROTOCOL, SEAM_PROTOCOL_HEADER, max_bytes, v1};
+use torngat_store::{
+    ClusterUid, GroupView, Key, Kv, Leadership, NodeId, Precondition, Prefix, Rows, StoreError,
+    Transaction, Unconfirmed, Versioned,
+};
+
+pub use watch::ClientWatch;
+
+use crate::bounds::{CALL_WITHIN, CALLS_IN_FLIGHT, FULL_READINGS, WATCHES};
+use crate::wire::Wire;
+
+/// The least and the most time between two attempts at the view's stream.
+const BACKOFF: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(2));
+
+/// Where the controller program serves the seam, and the user it must run as.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub path: PathBuf,
+    /// The controller program's user, which the socket's server must be.
+    pub server_uid: u32,
+}
+
+/// A fault the client cannot get over: the program ends and is started again.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Fault {
+    /// The server refused this client's protocol number (`FAILED_PRECONDITION`), with its text.
+    #[error("the seam's server speaks another protocol: {0}")]
+    Version(String),
+    /// The socket is served by another user than the one told.
+    #[error("the seam's socket is served by another user than the controller program's")]
+    WrongServer,
+}
+
+/// Why [`Client::connect`] did not connect.
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectError {
+    #[error(transparent)]
+    Fault(Fault),
+    #[error("the seam's server did not answer: {0}")]
+    Unavailable(String),
+}
+
+/// Adds the protocol number to every call.
+#[derive(Debug, Clone, Copy)]
+struct Version;
+
+impl Interceptor for Version {
+    fn call(&mut self, mut request: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
+        request.metadata_mut().insert(
+            SEAM_PROTOCOL_HEADER,
+            tonic::metadata::MetadataValue::from(SEAM_PROTOCOL),
+        );
+        Ok(request)
+    }
+}
+
+type Rpc = v1::store_client::StoreClient<InterceptedService<Channel, Version>>;
+
+/// The view as the last `ViewState` said.
+#[derive(Debug, Clone, Default)]
+struct Seen {
+    believes_leader: bool,
+    leader: Option<NodeId>,
+    record: Option<(Name, SocketAddr)>,
+    votes: bool,
+    group: GroupView,
+    progress: (u64, u64, u64),
+    stopped: bool,
+}
+
+impl Seen {
+    /// The view of `m`, or `None` when it does not convert (as without a connection).
+    fn from_wire(m: v1::ViewState) -> Option<Self> {
+        let record = match (m.leader_node, m.leader_address) {
+            (Some(n), Some(a)) => Some((Name::new(n).ok()?, a.parse().ok()?)),
+            (None, None) => None,
+            _ => return None,
+        };
+        Some(Self {
+            believes_leader: m.believes_leader,
+            leader: m.leader,
+            record,
+            votes: m.votes,
+            group: GroupView {
+                leader: m.leader,
+                voters: m.voters.into_iter().collect(),
+                learners: m.learners.into_iter().collect(),
+                last_log: m.last_log,
+                followers: m
+                    .followers
+                    .into_iter()
+                    .map(|f| (f.id, (f.matched, f.contact_ms.map(Duration::from_millis))))
+                    .collect(),
+            },
+            progress: (m.progress_log, m.progress_applied, m.progress_snapshot),
+            stopped: m.stopped,
+        })
+    }
+}
+
+/// What `Describe` said, once per client.
+#[derive(Debug, Clone)]
+struct Described {
+    id: NodeId,
+    cluster: ClusterUid,
+    node: Option<Name>,
+    ca_certificate_pem: String,
+    election_timeout_max: Duration,
+}
+
+impl Described {
+    fn from_wire(m: v1::Description) -> Option<Self> {
+        Some(Self {
+            id: m.id,
+            cluster: ClusterUid::from_wire(m.cluster).ok()?,
+            node: m.node.map(Name::new).transpose().ok()?,
+            ca_certificate_pem: m.ca_certificate_pem,
+            election_timeout_max: Duration::from_millis(m.election_timeout_max_ms),
+        })
+    }
+}
+
+struct Inner {
+    rpc: Rpc,
+    described: Described,
+    view: tokio::sync::watch::Receiver<Option<Seen>>,
+    fault: Arc<tokio::sync::watch::Sender<Option<Fault>>>,
+    /// The watches open, for a write to wait for their marks.
+    open: Mutex<Vec<Weak<watch::Marks>>>,
+    calls: Arc<Semaphore>,
+    watches: Arc<Semaphore>,
+    readings: Arc<Semaphore>,
+    view_task: tokio::task::AbortHandle,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.view_task.abort();
+    }
+}
+
+/// The serving program's client of the seam. Cheap to clone: clones share one connection.
+#[derive(Clone)]
+pub struct Client(Arc<Inner>);
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("id", &self.0.described.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`Client::local_get`] read: this replica's applied value, possibly stale (as
+/// `torngat_store::LocalRead`, whose rules hold).
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalRead {
+    value: Option<Versioned>,
+    applied_index: Option<u64>,
+}
+
+impl LocalRead {
+    /// The value, as of [`LocalRead::applied_index`]: possibly stale.
+    pub fn into_stale_value(self) -> Option<Versioned> {
+        self.value
+    }
+
+    /// The last entry applied when it read (`None` before the first).
+    pub fn applied_index(&self) -> Option<u64> {
+        self.applied_index
+    }
+}
+
+/// Never the value: it may be secret.
+impl std::fmt::Debug for LocalRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalRead")
+            .field("value_present", &self.value.is_some())
+            .field("applied_index", &self.applied_index)
+            .finish()
+    }
+}
+
+/// A place among `places`, waited for (the client queues where the server would refuse).
+async fn place(places: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, StoreError> {
+    places
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| StoreError::Closed)
+}
+
+/// A status in place of an answer: the version's refusal is a fault; every one is an unknown
+/// outcome to the caller.
+fn lost(fault: &tokio::sync::watch::Sender<Option<Fault>>, status: &Status) -> StoreError {
+    if status.code() == tonic::Code::FailedPrecondition {
+        fault.send_replace(Some(Fault::Version(status.message().to_owned())));
+    }
+    StoreError::Unavailable
+}
+
+/// A write's answer, or the unknown outcome ([`StoreError::Unavailable`]) for a status or an
+/// answer that does not convert.
+fn write_answer(answer: v1::WriteAnswer) -> Result<u64, StoreError> {
+    use v1::write_answer::Answer;
+    match answer.answer {
+        Some(Answer::Revision(r)) => Ok(r),
+        Some(Answer::Failed(f)) => Err(StoreError::from_wire(f).unwrap_or(StoreError::Unavailable)),
+        None => Err(StoreError::Unavailable),
+    }
+}
+
+impl Client {
+    /// Connects to the seam at `config.path`, checks that its server runs as
+    /// `config.server_uid`, and returns once `Describe` and the first view arrived.
+    pub async fn connect(config: Config) -> Result<Self, ConnectError> {
+        let fault = Arc::new(tokio::sync::watch::Sender::new(None));
+        let checked = fault.clone();
+        let Config { path, server_uid } = config;
+        let connector = tower::service_fn(move |_: tonic::codegen::http::Uri| {
+            let path = path.clone();
+            let fault = checked.clone();
+            async move {
+                let stream = UnixStream::connect(&path).await?;
+                if stream.peer_cred()?.uid() != server_uid {
+                    fault.send_replace(Some(Fault::WrongServer));
+                    return Err(std::io::Error::other(Fault::WrongServer));
+                }
+                Ok::<_, std::io::Error>(TokioIo::new(stream))
+            }
+        });
+        // The URI is not used: the connector dials the socket.
+        let channel = Endpoint::from_static("http://seam.invalid")
+            .timeout(CALL_WITHIN + Duration::from_secs(5))
+            .connect_with_connector_lazy(connector);
+        let mut rpc = v1::store_client::StoreClient::with_interceptor(channel, Version)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        let unavailable = |s: &Status, fault: &tokio::sync::watch::Sender<Option<Fault>>| {
+            lost(fault, s);
+            match fault.borrow().clone() {
+                Some(f) => ConnectError::Fault(f),
+                None => ConnectError::Unavailable(s.message().to_owned()),
+            }
+        };
+        let described = rpc
+            .describe(v1::DescribeRequest {})
+            .await
+            .map_err(|s| unavailable(&s, &fault))?
+            .into_inner();
+        let described = Described::from_wire(described).ok_or_else(|| {
+            ConnectError::Unavailable("a description this version cannot read".into())
+        })?;
+        let (seen, view) = tokio::sync::watch::channel(None);
+        let view_task = tokio::spawn(follow_view(rpc.clone(), seen, fault.clone())).abort_handle();
+        let mut first = view.clone();
+        let viewed = tokio::time::timeout(CALL_WITHIN, async {
+            first.wait_for(Option::is_some).await.is_ok()
+        })
+        .await;
+        if viewed != Ok(true) {
+            view_task.abort();
+            return Err(match fault.borrow().clone() {
+                Some(f) => ConnectError::Fault(f),
+                None => ConnectError::Unavailable("no view of the store in time".into()),
+            });
+        }
+        Ok(Self(Arc::new(Inner {
+            rpc,
+            described,
+            view,
+            fault,
+            open: Mutex::default(),
+            calls: Arc::new(Semaphore::new(CALLS_IN_FLIGHT)),
+            watches: Arc::new(Semaphore::new(WATCHES)),
+            readings: Arc::new(Semaphore::new(FULL_READINGS)),
+            view_task,
+        })))
+    }
+
+    /// The fault this client met, if any: the program ends on one.
+    pub fn fault(&self) -> Option<Fault> {
+        self.0.fault.borrow().clone()
+    }
+
+    fn rpc(&self) -> Rpc {
+        self.0.rpc.clone()
+    }
+
+    fn lost(&self, status: &Status) -> StoreError {
+        lost(&self.0.fault, status)
+    }
+
+    /// A place among the calls in flight, waited for.
+    async fn call_place(&self) -> Result<OwnedSemaphorePermit, StoreError> {
+        place(&self.0.calls).await
+    }
+
+    /// The cluster's store uid.
+    pub fn cluster(&self) -> ClusterUid {
+        self.0.described.cluster
+    }
+
+    /// The node of the controller this client is the serving program of.
+    pub fn node(&self) -> Option<&Name> {
+        self.0.described.node.as_ref()
+    }
+
+    /// The cluster CA's certificate (PEM).
+    pub fn ca_certificate_pem(&self) -> &str {
+        &self.0.described.ca_certificate_pem
+    }
+
+    /// The longest election timeout of the store's Raft settings.
+    pub fn election_timeout_max(&self) -> Duration {
+        self.0.described.election_timeout_max
+    }
+
+    fn seen<T>(&self, f: impl FnOnce(&Seen) -> T, without: T) -> T {
+        self.0.view.borrow().as_ref().map_or(without, f)
+    }
+
+    /// Whether it votes; `false` without a connection.
+    pub fn votes(&self) -> bool {
+        self.seen(|s| s.votes, false)
+    }
+
+    /// Its Raft group as it sees it; empty without a connection.
+    pub fn group(&self) -> GroupView {
+        self.seen(|s| s.group.clone(), GroupView::default())
+    }
+
+    /// Its progress, for diagnostics only; zeros without a connection.
+    pub fn progress(&self) -> (u64, u64, u64) {
+        self.seen(|s| s.progress, (0, 0, 0))
+    }
+
+    /// Whether the server said Raft stopped.
+    pub fn stopped(&self) -> bool {
+        self.seen(|s| s.stopped, false)
+    }
+
+    /// The node and peer address of member `id` as the view names them: the known leader only;
+    /// `None` for any other, and without a connection.
+    pub fn records(&self) -> Records {
+        let view = self.0.view.clone();
+        Arc::new(move |id| {
+            view.borrow()
+                .as_ref()
+                .filter(|s| s.leader == Some(id))
+                .and_then(|s| s.record.clone())
+        })
+    }
+
+    /// `WaitApplied`: whether the replica has applied every entry up to `index` by `deadline`;
+    /// `false` for a lost answer.
+    pub async fn applied_up_to(&self, index: u64, deadline: tokio::time::Instant) -> bool {
+        let Ok(_place) = self.call_place().await else {
+            return false;
+        };
+        let within = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match self
+            .rpc()
+            .wait_applied(v1::WaitAppliedRequest {
+                index,
+                within_ms: u64::try_from(within.as_millis()).unwrap_or(u64::MAX),
+            })
+            .await
+        {
+            Ok(r) => r.into_inner().applied,
+            Err(s) => {
+                self.lost(&s);
+                false
+            }
+        }
+    }
+
+    /// `ConfirmLeader` with its two bounds, as `Seam::confirm_leader_index_within`. A lost answer
+    /// is late ([`Unconfirmed::QuorumLate`]), never `NotLeader`.
+    pub async fn confirm_leader_index_within(
+        &self,
+        quorum: Duration,
+        apply: Duration,
+    ) -> Result<u64, Unconfirmed> {
+        let _place = self
+            .call_place()
+            .await
+            .map_err(|_| Unconfirmed::QuorumLate)?;
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let answer = self
+            .rpc()
+            .confirm_leader(v1::ConfirmRequest {
+                within: Some(v1::ConfirmWithin {
+                    quorum_ms: ms(quorum),
+                    apply_ms: ms(apply),
+                }),
+            })
+            .await;
+        use v1::confirm_answer::Answer;
+        match answer.map(Response::into_inner) {
+            Ok(v1::ConfirmAnswer {
+                answer: Some(Answer::Index(i)),
+            }) => Ok(i),
+            Ok(v1::ConfirmAnswer {
+                answer: Some(Answer::Unconfirmed(u)),
+            }) => Err(Unconfirmed::from_wire(u).unwrap_or(Unconfirmed::QuorumLate)),
+            Ok(_) => Err(Unconfirmed::QuorumLate),
+            Err(s) => {
+                self.lost(&s);
+                Err(Unconfirmed::QuorumLate)
+            }
+        }
+    }
+
+    /// `ConfirmLeader` by the store's own bounds: the read index.
+    pub async fn confirm_leader_index(&self) -> Result<u64, StoreError> {
+        let _place = self.call_place().await?;
+        let answer = self
+            .rpc()
+            .confirm_leader(v1::ConfirmRequest { within: None })
+            .await;
+        use v1::confirm_answer::Answer;
+        match answer.map(Response::into_inner) {
+            Ok(v1::ConfirmAnswer {
+                answer: Some(Answer::Index(i)),
+            }) => Ok(i),
+            Ok(v1::ConfirmAnswer {
+                answer: Some(Answer::Failed(f)),
+            }) => Err(StoreError::from_wire(f).unwrap_or(StoreError::Unavailable)),
+            Ok(_) => Err(StoreError::Unavailable),
+            Err(s) => Err(self.lost(&s)),
+        }
+    }
+
+    /// `LocalGet`: the replica's applied value of `key`, for the keys of
+    /// `crate::SERVING_LOCAL_GETS` only (the server's handle refuses the others).
+    pub async fn local_get(&self, key: &Key) -> Result<LocalRead, StoreError> {
+        let _place = self.call_place().await?;
+        let answer = self
+            .rpc()
+            .local_get(v1::KeyRequest {
+                key: key.as_str().to_owned(),
+            })
+            .await
+            .map_err(|s| self.lost(&s))?
+            .into_inner();
+        use v1::local_get_answer::Answer;
+        match answer.answer {
+            Some(Answer::Read(r)) => Ok(LocalRead {
+                value: match r.value {
+                    Some(v) => Some(Versioned::from_wire(v).map_err(|_| StoreError::Unavailable)?),
+                    None => None,
+                },
+                applied_index: r.applied_index,
+            }),
+            Some(Answer::Failed(f)) => {
+                Err(StoreError::from_wire(f).unwrap_or(StoreError::Unavailable))
+            }
+            None => Err(StoreError::Unavailable),
+        }
+    }
+
+    /// `Watch`: the changes under `prefixes`, from the moment the server subscribed; returns once
+    /// it did (`subscribed`), so that a read after it misses no change. A refusal is the
+    /// handle's.
+    pub async fn watch_any(&self, prefixes: Vec<Prefix>) -> Result<ClientWatch, StoreError> {
+        let place = place(&self.0.watches).await?;
+        let subscribe = v1::WatchRequest {
+            request: Some(v1::watch_request::Request::Subscribe(v1::PrefixesRequest {
+                prefixes: prefixes.into_iter().map(Wire::to_wire).collect(),
+            })),
+        };
+        let mut stream = self
+            .rpc()
+            .watch(tokio_stream::once(subscribe))
+            .await
+            .map_err(|s| self.lost(&s))?
+            .into_inner();
+        use v1::watch_message::Message;
+        match stream.message().await {
+            Ok(Some(v1::WatchMessage {
+                message: Some(Message::Subscribed(_)),
+            })) => {}
+            Ok(Some(v1::WatchMessage {
+                message: Some(Message::Ended(f)),
+            })) => return Err(StoreError::from_wire(f).unwrap_or(StoreError::Unavailable)),
+            Ok(_) => return Err(StoreError::Unavailable),
+            Err(s) => return Err(self.lost(&s)),
+        }
+        let watch = ClientWatch::start(stream, place);
+        let mut open = self.0.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.retain(|w| w.strong_count() > 0);
+        open.extend([Arc::downgrade(&watch.marks)]);
+        Ok(watch)
+    }
+
+    /// The watches open now.
+    fn open_watches(&self) -> Vec<Arc<watch::Marks>> {
+        let mut open = self.0.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.retain(|w| w.strong_count() > 0);
+        open.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Sends a write and waits for its answer, then for the mark of its revision on every watch
+    /// that was open when it was sent (or for its end). A watch whose mark does not come within
+    /// [`CALL_WITHIN`] is ended (its reader lists again).
+    async fn write<F>(&self, send: F) -> Result<u64, StoreError>
+    where
+        F: Future<Output = Result<Response<v1::WriteAnswer>, Status>>,
+    {
+        let open = self.open_watches();
+        let revision = match send.await {
+            Ok(answer) => write_answer(answer.into_inner())?,
+            Err(s) => return Err(self.lost(&s)),
+        };
+        for marks in open {
+            let mut state = marks.state.subscribe();
+            let marked = state.wait_for(|&(at, ended)| ended || at >= revision);
+            if tokio::time::timeout(CALL_WITHIN, marked).await.is_err() {
+                marks.end();
+            }
+        }
+        Ok(revision)
+    }
+
+    /// The rows of a stream of pages: every page up to the last, or the failure. A stream that
+    /// ends without its last page is a lost answer.
+    async fn rows(
+        &self,
+        answer: Result<Response<tonic::Streaming<v1::RowsPage>>, Status>,
+    ) -> Result<Read, StoreError> {
+        let mut pages = answer.map_err(|s| self.lost(&s))?.into_inner();
+        let mut rows = vec![];
+        loop {
+            let page = match pages.message().await {
+                Ok(Some(p)) => p,
+                Ok(None) => return Err(StoreError::Unavailable),
+                Err(s) => return Err(self.lost(&s)),
+            };
+            if let Some(f) = page.failed {
+                return Err(StoreError::from_wire(f).unwrap_or(StoreError::Unavailable));
+            }
+            for row in page.rows {
+                rows.extend([
+                    <(Key, Versioned)>::from_wire(row).map_err(|_| StoreError::Unavailable)?
+                ]);
+            }
+            if page.last {
+                return Ok((rows, page.index));
+            }
+        }
+    }
+
+    /// `ReadBehindLeader`, as `ReadIndexed::read_prefixes`; its failure is always `Unavailable`.
+    async fn read_behind_leader(
+        &self,
+        prefixes: Vec<Prefix>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Read, StoreError> {
+        let _place = place(&self.0.readings).await?;
+        let within = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let answer = self
+            .rpc()
+            .read_behind_leader(v1::ReadBehindLeaderRequest {
+                prefixes: prefixes.into_iter().map(Wire::to_wire).collect(),
+                within_ms: u64::try_from(within.as_millis()).unwrap_or(u64::MAX),
+            })
+            .await;
+        self.rows(answer).await
+    }
+}
+
+/// Follows the server's view while the client lives: each state received, or `None` while there
+/// is no connection, made again after a back-off.
+async fn follow_view(
+    mut rpc: Rpc,
+    seen: tokio::sync::watch::Sender<Option<Seen>>,
+    fault: Arc<tokio::sync::watch::Sender<Option<Fault>>>,
+) {
+    let mut backoff = BACKOFF.0;
+    loop {
+        match rpc.view(v1::ViewRequest {}).await {
+            Ok(r) => {
+                let mut states = r.into_inner();
+                while let Ok(Some(state)) = states.message().await {
+                    backoff = BACKOFF.0;
+                    let state = Seen::from_wire(state);
+                    let unreadable = state.is_none();
+                    seen.send_replace(state);
+                    if unreadable {
+                        break;
+                    }
+                }
+            }
+            Err(s) => {
+                lost(&fault, &s);
+            }
+        }
+        seen.send_replace(None);
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(BACKOFF.1);
+    }
+}
+
+impl Leadership for Client {
+    fn id(&self) -> NodeId {
+        self.0.described.id
+    }
+    fn known_leader(&self) -> Option<NodeId> {
+        self.seen(|s| s.leader, None)
+    }
+    /// `false` without a connection.
+    fn believes_leader(&self) -> bool {
+        self.seen(|s| s.believes_leader, false)
+    }
+}
+
+/// Whether `message` is over its bound: what the server would refuse before decoding it.
+fn over_bound<M: prost::Message + 'static>(message: &M) -> bool {
+    max_bytes::<M>().is_none_or(|max| message.encoded_len() > max)
+}
+
+impl Kv for Client {
+    async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
+        let _place = self.call_place().await?;
+        let answer = self
+            .rpc()
+            .get(v1::KeyRequest {
+                key: key.as_str().to_owned(),
+            })
+            .await
+            .map_err(|s| self.lost(&s))?
+            .into_inner();
+        use v1::get_answer::Answer;
+        match answer.answer {
+            Some(Answer::Found(v)) => Versioned::from_wire(v)
+                .map(Some)
+                .map_err(|_| StoreError::Unavailable),
+            Some(Answer::Absent(_)) => Ok(None),
+            Some(Answer::Failed(f)) => {
+                Err(StoreError::from_wire(f).unwrap_or(StoreError::Unavailable))
+            }
+            None => Err(StoreError::Unavailable),
+        }
+    }
+
+    async fn list(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+    ) -> Result<Rows, StoreError> {
+        let _place = self.call_place().await?;
+        let answer = self
+            .rpc()
+            .list(v1::ListRequest {
+                prefix: prefix.as_str().to_owned(),
+                start_after: start_after.map(|k| k.as_str().to_owned()),
+                limit: u64::try_from(limit).unwrap_or(u64::MAX),
+            })
+            .await;
+        Ok(self.rows(answer).await?.0)
+    }
+
+    async fn read_prefixes(&self, prefixes: &[Prefix]) -> Result<Read, StoreError> {
+        let _place = place(&self.0.readings).await?;
+        let answer = self
+            .rpc()
+            .read_prefixes(v1::PrefixesRequest {
+                prefixes: prefixes.iter().cloned().map(Wire::to_wire).collect(),
+            })
+            .await;
+        self.rows(answer).await
+    }
+
+    async fn put(
+        &self,
+        key: Key,
+        value: Vec<u8>,
+        precondition: Precondition,
+    ) -> Result<u64, StoreError> {
+        let request = v1::PutRequest {
+            key: key.to_wire(),
+            value,
+            precondition: Some(precondition.to_wire()),
+        };
+        // A value that large is refused by the store in one process.
+        if over_bound(&request) {
+            return Err(StoreError::ValueTooLarge);
+        }
+        let _place = self.call_place().await?;
+        let mut rpc = self.rpc();
+        self.write(rpc.put(request)).await
+    }
+
+    async fn delete(&self, key: Key, precondition: Precondition) -> Result<u64, StoreError> {
+        let _place = self.call_place().await?;
+        let mut rpc = self.rpc();
+        self.write(rpc.delete(v1::DeleteRequest {
+            key: key.to_wire(),
+            precondition: Some(precondition.to_wire()),
+        }))
+        .await
+    }
+
+    async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
+        let request = v1::TransactRequest {
+            transaction: Some(txn.to_wire()),
+        };
+        // Over its bound, it is over the store's limits, which refuse it in one process.
+        if over_bound(&request) {
+            return Err(StoreError::TransactionTooLarge);
+        }
+        let _place = self.call_place().await?;
+        let mut rpc = self.rpc();
+        self.write(rpc.transact(request)).await
+    }
+
+    async fn confirm_leader(&self) -> Result<(), StoreError> {
+        self.confirm_leader_index().await.map(drop)
+    }
+}
+
+impl ReadIndexed for Client {
+    fn apply_read_index(&self, deadline: tokio::time::Instant) -> Answer<'_, u64> {
+        Box::pin(async move {
+            let _place = self.call_place().await?;
+            let within = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let answer = self
+                .rpc()
+                .apply_read_index(v1::ApplyReadIndexRequest {
+                    within_ms: u64::try_from(within.as_millis()).unwrap_or(u64::MAX),
+                })
+                .await
+                .map_err(|s| self.lost(&s))?
+                .into_inner();
+            use v1::apply_read_index_answer::Answer;
+            match answer.answer {
+                Some(Answer::Index(i)) => Ok(i),
+                Some(Answer::Failed(why)) => Err(why.into()),
+                None => Err(StoreError::Unavailable.into()),
+            }
+        })
+    }
+
+    fn read_prefixes(
+        &self,
+        prefixes: Vec<Prefix>,
+        deadline: tokio::time::Instant,
+    ) -> Answer<'_, Read> {
+        Box::pin(async move { Ok(self.read_behind_leader(prefixes, deadline).await?) })
+    }
+}

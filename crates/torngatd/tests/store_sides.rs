@@ -133,6 +133,9 @@ const SIDES: &[(&str, &[Side])] = &[
     // The seam: its checks are the controller program's (the server's side of each call); each
     // operation is its own; what is on a node is checked by the API and again by `Node.Remove`.
     ("crates/seam/src/lib.rs", &[Controller]),
+    // The seam's server (S2-5b): the controller program's side of the socket; every store call
+    // it makes is a call of the handle it is given (`the_server_holds_no_list_and_no_rule`).
+    ("crates/seam/src/server/", &[Controller]),
     ("crates/seam/src/on_node.rs", &[Serving, Op("Node.Remove")]),
     // The operations of S2-3c (#144): the administrator keys' write; the six on member records.
     // (`Level.Hold`, `crates/seam/src/operations/level.rs`, names no key and calls no store

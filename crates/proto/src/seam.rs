@@ -19,7 +19,9 @@ use crate::codec::BoundedDecoder;
 /// every change of `seam.proto` (`seam.proto.hashes`) and by a change of meaning without one.
 ///
 /// 1: the first (#144 S2-5a).
-pub const SEAM_PROTOCOL: u32 = 1;
+/// 2: zero counts and times as the store takes them, the callers' split enforced per call, the
+/// server's marks after a write (#144 S2-5b).
+pub const SEAM_PROTOCOL: u32 = 2;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";
