@@ -737,7 +737,7 @@ impl Control for ControlService {
         let now = OffsetDateTime::now_utc();
         // Where the node's control connection comes from (the default of its peer address, if it
         // becomes a member): the controller's view of the connection, never the node's report.
-        let control_address = req.remote_addr().map(|a| a.ip().to_canonical());
+        let seen = req.remote_addr().map(|a| a.ip().to_canonical());
         let req = req.into_inner();
         // The control protocol first: refused, nothing of the report is read, nothing written,
         // and the node is not counted live.
@@ -746,7 +746,8 @@ impl Control for ControlService {
         let (mut reported, sent_host) = serde_json::from_slice::<Report>(&req.node_status_json)
             .map_err(|_| Status::invalid_argument("malformed node status"))?
             .split(now);
-        reported.control_address = control_address;
+        // Server-set: from the connection (`seen`, in the write below), never from the report.
+        reported.control_address = None;
         // Server-set: from the registration's own field, never from the report ("none": absent).
         reported.control_protocol = (speaks.own != 0).then_some(speaks.own);
         // Untrusted (#240 RR-5, owner's decision Q262 a): a compute report that fails its checks
@@ -836,6 +837,7 @@ impl Control for ControlService {
                     node.status.reachability.as_ref(),
                     now,
                 )),
+                control_address: control_address(seen, node.status.control_address),
                 ..reported.clone()
             };
             // Nothing new: nothing is written (nor its update time moved). The same report keeps
@@ -1488,6 +1490,17 @@ pub(crate) async fn heartbeat_check(
         .unwrap_or_else(|_| Err(Status::unavailable("retry")))
 }
 
+/// The control address a registration records: `seen`, the source of its connection as the
+/// controller sees it, unless it is loopback (the agent of the controller's own node, which no
+/// other member can reach there) or unknown; then the node keeps `kept`, the one it had, or none
+/// (#141 F-8, Q395 b).
+fn control_address(
+    seen: Option<std::net::IpAddr>,
+    kept: Option<std::net::IpAddr>,
+) -> Option<std::net::IpAddr> {
+    seen.filter(|ip| !ip.is_loopback()).or(kept)
+}
+
 /// How long a heartbeat that the node index cannot answer waits for the store.
 const HEARTBEAT_STORE: Duration = Duration::from_secs(5);
 
@@ -1571,6 +1584,31 @@ mod tests {
         }
         let s = store_err(StoreError::Raft("raft stopped".into()));
         assert_eq!(s.code(), tonic::Code::Internal);
+    }
+
+    /// #141 F-8 (Q395 b, owner 2026-12-18): a registration from a real address records it; one
+    /// from loopback (IPv4, IPv6, or IPv4 mapped in IPv6 once made canonical as `register` does)
+    /// or from no known address leaves the address the node had, or none.
+    #[test]
+    fn a_loopback_source_is_not_recorded_as_the_control_address() {
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+        let kept = ip("192.0.2.7");
+        assert_eq!(control_address(ip("192.0.2.9"), kept), ip("192.0.2.9"));
+        assert_eq!(control_address(ip("2001:db8::9"), None), ip("2001:db8::9"));
+        let mapped = "::ffff:127.0.0.1"
+            .parse::<std::net::IpAddr>()
+            .unwrap()
+            .to_canonical();
+        for seen in [
+            ip("127.0.0.1"),
+            ip("127.0.0.2"),
+            ip("::1"),
+            Some(mapped),
+            None,
+        ] {
+            assert_eq!(control_address(seen, kept), kept, "{seen:?}");
+            assert_eq!(control_address(seen, None), None, "{seen:?}");
+        }
     }
 
     /// RR-5 (#240): the most instances a node may report it keeps is what one kind of the sync

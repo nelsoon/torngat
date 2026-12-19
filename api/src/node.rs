@@ -1138,8 +1138,10 @@ pub struct NodeStatus {
     /// host image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostStatus>,
-    /// The address the node's last registration came from, as the controller saw its control
-    /// connection. Server-set: never taken from the agent.
+    /// The address the node's last registration from an address other than loopback came from,
+    /// as the controller saw its control connection (a registration from loopback, the agent of
+    /// the controller's own node, leaves it as it was, or absent). Server-set: never taken from
+    /// the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_address: Option<std::net::IpAddr>,
     /// The node's member record in the store's Raft group, if it has one that is not removed.
