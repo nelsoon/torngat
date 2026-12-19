@@ -250,8 +250,9 @@ impl NodeWrites {
     /// The burst when the setting leaves it out: the one the budget has used since it was first
     /// built.
     pub const DEFAULT_BURST: u32 = 200;
-    /// The mode when the setting leaves it out (owner's decision of 2026-12-19 on #158). Until
-    /// the controllers read the setting they only count, whatever it says.
+    /// The mode when the setting leaves it out (owner's decision of 2026-12-19 on #158): a node
+    /// over its budget is refused. The controllers also use it, with the other defaults, for a
+    /// stored value that does not decode.
     pub const DEFAULT_MODE: BudgetMode = BudgetMode::Enforce;
 
     /// The setting, in this version, if each number given is in its bounds; one not given is the

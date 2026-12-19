@@ -236,6 +236,25 @@ impl WriteBudget {
         self.set_at(Params::of(setting), Instant::now());
     }
 
+    /// Runs on the values in effect of `setting`, the first the node index read, in place of
+    /// those it was built with. If they differ, every bucket is forgotten: a node's next write
+    /// starts a full bucket of the new burst, as on a new leader. Without it a node that wrote
+    /// while the index was being built would keep the defaults' bucket, and never get a higher
+    /// stored burst until it refilled. At most one burst more per node, once per control service.
+    /// The same parameters change nothing.
+    pub fn start(&self, setting: &NodeWrites) {
+        let params = Params::of(setting);
+        let mut st = self.lock();
+        if st.params == params {
+            return;
+        }
+        st.params = params;
+        st.nodes.clear();
+        drop(st);
+        tracing::info!(mode = ?params.mode, burst = params.burst, every = ?params.every,
+            "node write budget: the stored setting is in effect");
+    }
+
     /// Runs on `params` from `now` on. A change gives no node more than the new burst: each
     /// bucket is first brought up to `now` at the old rate, then cut down to the new burst, and
     /// fills at the new rate from `now` (what it had earned towards its next token is dropped). A
@@ -469,20 +488,30 @@ pub(crate) fn log_every_minute(budget: &std::sync::Arc<WriteBudget>) {
     });
 }
 
-/// Runs `budget` on the setting `setting` gives, now and at each change, until the budget is
-/// dropped or the sender is (then on the last values). Needs a runtime.
+/// Runs `budget` on the setting `setting` gives (`None` until the node index is first built),
+/// until the budget is dropped or the sender is (then on the last values). The first value read
+/// is what the budget starts on ([`WriteBudget::start`]); each later one changes it
+/// ([`WriteBudget::set`]). Needs a runtime.
 pub(crate) fn follow_setting(
     budget: &std::sync::Arc<WriteBudget>,
-    mut setting: tokio::sync::watch::Receiver<NodeWrites>,
+    mut setting: tokio::sync::watch::Receiver<Option<NodeWrites>>,
 ) {
     let budget = std::sync::Arc::downgrade(budget);
     tokio::spawn(async move {
+        let mut started = false;
         loop {
             let s = *setting.borrow_and_update();
             let Some(b) = budget.upgrade() else {
                 return;
             };
-            b.set(&s);
+            if let Some(s) = s {
+                if started {
+                    b.set(&s);
+                } else {
+                    b.start(&s);
+                    started = true;
+                }
+            }
             drop(b);
             if setting.changed().await.is_err() {
                 return;
@@ -645,6 +674,64 @@ mod tests {
         b.set_at(params(20, 1000), t2);
         assert_eq!(served(full, t2 + Duration::from_millis(999)), 0);
         assert_eq!(served(full, t2 + Duration::from_millis(1000)), 1);
+    }
+
+    /// How many charges of `n` at `at` are served (at most 10,000).
+    fn served_at(b: &WriteBudget, n: Uuid, at: Instant) -> usize {
+        (0..10_000).take_while(|_| ok(b.charge_at(n, at))).count()
+    }
+
+    /// Waits until `budget` runs on a burst of `burst`, at most 5 s.
+    async fn burst_becomes(budget: &WriteBudget, burst: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while budget.params().burst != burst {
+            assert!(Instant::now() < deadline, "not {burst} within 5 s");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// #158: a node that wrote before the node index was first built (on the defaults the budget
+    /// starts on) gets the stored setting's burst once it is read: the first value replaces the
+    /// startup buckets. A later change raises no bucket at once, as before. And nothing is read
+    /// until the index is built (`None`): the startup values stay.
+    #[tokio::test]
+    async fn the_first_setting_read_replaces_the_buckets_of_the_startup_window() {
+        let budget = std::sync::Arc::new(budget(Mode::Enforce, 50, 10));
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        follow_setting(&budget, rx);
+        let n = Uuid::from_u128(1);
+        let t = Instant::now();
+        assert_eq!(served_at(&budget, n, t), 50, "the startup burst");
+        // Not built yet: nothing changes.
+        tx.send_modify(|_| {});
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(budget.params().burst, 50);
+        let stored = NodeWrites::new(Some(1), Some(400), None).unwrap();
+        tx.send(Some(stored)).unwrap();
+        burst_becomes(&budget, 400).await;
+        let t = Instant::now();
+        assert_eq!(served_at(&budget, n, t), 400, "the stored burst, full");
+        // A later change cuts and never raises.
+        let higher = NodeWrites::new(Some(1), Some(500), None).unwrap();
+        tx.send(Some(higher)).unwrap();
+        burst_becomes(&budget, 500).await;
+        assert_eq!(
+            served_at(&budget, n, Instant::now()),
+            0,
+            "not raised at once"
+        );
+    }
+
+    /// #158: the first value read that is the defaults the budget started on forgets nothing.
+    #[test]
+    fn a_first_setting_equal_to_the_startup_values_forgets_nothing() {
+        let b = WriteBudget::default();
+        let n = Uuid::from_u128(1);
+        let t = Instant::now();
+        assert_eq!(served_at(&b, n, t), 200);
+        b.start(&NodeWrites::default());
+        assert_eq!(served_at(&b, n, t), 0);
+        assert_eq!(b.remembered(), 1);
     }
 
     /// #158: the mode is the setting's (owner's decision of 2026-12-19: a stored `count` is

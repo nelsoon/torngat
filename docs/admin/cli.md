@@ -311,7 +311,13 @@ a value left out is the default (`{}` returns every value to the default), and `
 The controllers follow a change within a second or so, with no restart. A lower burst takes effect at once: a node
 with more writes left than the new burst keeps only the new burst. A higher burst or rate does not refill anyone at
 once: each node's budget fills at the new rate from the change. A new controller that takes over (or a restart) gives
-every node a full burst.
+every node a full burst. While a controller starts, it counts on the defaults until it has read the setting (a moment
+after it starts); then, if the setting differs from the defaults, every node starts again with a full burst of the
+setting's.
+
+While a node waits after a refusal, it sends nothing that costs a write, its status included: a step of removing its
+controller role that it reports in its status reaches the controller up to that wait later (75 s at most), and the
+removal waits as long.
 
 When to raise it: a well-behaved node stays far below the default. Raise the burst if the controller's log names
 nodes as over their budget when many instances start or stop together on them (for example, after a node restarts
@@ -319,7 +325,7 @@ with many instances), and those nodes behave otherwise. Raise the rate only if s
 refusing while you find out, set `--mode count`: nothing is refused, and the log still names who would have been.
 
 If the stored setting cannot be read (for example, written by a later release), the controllers use the defaults
-(200, 5 a second, `enforce`) and log the error once; `node-writes show` and `node-writes set` fail: the API answers
+(200, 5 a second, `enforce`) and each controller logs the error once for each value stored; `node-writes show` and `node-writes set` fail: the API answers
 `500` to `GET`. To replace it, send a `PUT` to `/v1/platform/settings/nodewrites` with the values to store and no
 `etag`, as an administrator; it is taken whatever is stored.
 

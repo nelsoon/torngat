@@ -1870,7 +1870,8 @@ fn speaks_of(cfg: &AgentConfig) -> Speaks {
 /// Sends `now` when it differs from what the controller has (`last`), which it then becomes,
 /// unless a refusal for the write budget holds it back (`held`: until when, [`budget`]). A refusal
 /// for the budget holds back what follows until its wait is over; any other failure is tried
-/// again at the next look.
+/// again at the next look. Whether `now` is held back, by a wait running or by this refusal: the
+/// caller sends it again once the wait is over.
 async fn report(
     client: &mut ControlClient<Channel>,
     last: &mut torngat_api::node::NodeStatus,
@@ -1878,9 +1879,12 @@ async fn report(
     kept: &Kept,
     speaks: Speaks,
     held: &mut Option<tokio::time::Instant>,
-) {
-    if now == *last || holding(*held) {
-        return;
+) -> bool {
+    if now == *last {
+        return false;
+    }
+    if holding(*held) {
+        return true;
     }
     match serde_json::to_vec(&now) {
         Err(e) => tracing::error!(error = %e, "cannot encode the inventory"),
@@ -1898,12 +1902,14 @@ async fn report(
                             "the controller refused the node's status: it waits"
                         );
                         *held = Some(tokio::time::Instant::now() + wait);
+                        return true;
                     }
                     None => tracing::warn!(error = %e, "cannot send the inventory"),
                 },
             }
         }
     }
+    false
 }
 
 /// Whether a refusal's wait (`held`) is still running.
@@ -1962,6 +1968,8 @@ async fn refresh_inventory(
     // Until when a refusal for the write budget holds the status back.
     let mut held = None;
     loop {
+        // A wait that is over holds nothing back, and wakes no later pass.
+        held = held.filter(|_| holding(held));
         // First, and alone: it is quick, and a full look waits for the disks. The controller key
         // ids too: they change once, when the daemon has taken the keys.
         let host = kept.host().await;
@@ -2001,7 +2009,12 @@ async fn refresh_inventory(
             now.held_certificate_expire_time = held_expiry(&cfg);
             now.host = host;
             now.compute = compute;
-            report(&mut client, &mut last, now, &kept, speaks, &mut held).await;
+            // Refused for the budget: looked at again once the wait is over, not a period later.
+            if report(&mut client, &mut last, now, &kept, speaks, &mut held).await
+                && let Some(until) = held
+            {
+                full_look = until;
+            }
         }
         kept.0
             .looks
@@ -2009,9 +2022,10 @@ async fn refresh_inventory(
         // The membership and the member fault are sent at once when they change
         // (`inventory::set_membership`, `inventory::set_member_fault`), and so is the compute
         // report (`Kept::compute_report`).
-        // The end of a hold sends what was held back.
+        // The end of a hold sends what was held back; one that ended since the top of this pass
+        // ends at once.
         let hold_over = async {
-            match held.filter(|_| holding(held)) {
+            match held {
                 Some(until) => tokio::time::sleep_until(until).await,
                 None => std::future::pending().await,
             }

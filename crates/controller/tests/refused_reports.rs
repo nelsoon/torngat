@@ -35,6 +35,8 @@ struct Refusing {
     /// Each report that arrived: when, and whether it was refused.
     reports: Arc<Mutex<Vec<(Instant, bool)>>>,
     register_rule: Arc<Mutex<(usize, tonic::Status)>>,
+    /// Registrations let through before the rule applies.
+    register_skip: Arc<Mutex<usize>>,
     /// Each `Register` that arrived: when, whether it was refused, and the node's address (its
     /// connection).
     registers: Arc<Mutex<Vec<Arrival>>>,
@@ -74,7 +76,15 @@ impl tower::Service<Http<tonic::body::Body>> for Refusing {
 
     fn call(&mut self, req: Http<tonic::body::Body>) -> Self::Future {
         if req.uri().path().ends_with("/Register") {
-            let refusal = take(&self.register_rule);
+            let refusal = {
+                let mut skip = self.register_skip.lock().unwrap();
+                if *skip > 0 {
+                    *skip -= 1;
+                    None
+                } else {
+                    take(&self.register_rule)
+                }
+            };
             let peer =
                 req.extensions()
                     .get::<tonic::transport::server::TlsConnectInfo<
@@ -115,6 +125,12 @@ impl Refusing {
 
     /// Refuses the next `count` registrations with `status`.
     fn refuse_registers(&self, count: usize, status: tonic::Status) {
+        self.refuse_registers_after(0, count, status);
+    }
+
+    /// Lets the next `skip` registrations through, then refuses `count` with `status`.
+    fn refuse_registers_after(&self, skip: usize, count: usize, status: tonic::Status) {
+        *self.register_skip.lock().unwrap() = skip;
         *self.register_rule.lock().unwrap() = (count, status);
     }
 
@@ -139,6 +155,7 @@ async fn refusing(e: &Env) -> (Refusing, AgentConfig) {
         rule: Arc::new(Mutex::new((0, tonic::Status::ok("")))),
         reports: Arc::default(),
         register_rule: Arc::new(Mutex::new((0, tonic::Status::ok("")))),
+        register_skip: Arc::default(),
         registers: Arc::default(),
     };
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -580,11 +597,79 @@ async fn a_register_refused_after_three_resends_ends_the_session() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The tests whose result the process-global member fault can change: one at a time.
+static MEMBER_FAULT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Sets the member fault back to none when dropped, the test failed or not.
+struct NoFaultAfter;
+
+impl Drop for NoFaultAfter {
+    fn drop(&mut self) {
+        torngat_agent::inventory::set_member_fault(None);
+    }
+}
+
+/// #158: the status loop's full look (the whole inventory, the disks included) refused for the
+/// budget is looked at again once the hint is over, not a period (up to 30 min) later: its
+/// inventory reaches the store after the hint. The session's own `Register` carries no disks
+/// (a first session knows none yet), so the full look's has something to send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_full_look_reaches_the_store_after_the_hint() {
+    let _alone = MEMBER_FAULT.lock().await;
+    assert!(
+        !torngat_agent::disks::collect(&[]).await.is_empty(),
+        "this test needs a disk the agent reports (under /sys/block)"
+    );
+    let e = env_with(Vec::new(), false, false).await;
+    let (fake, cfg) = refusing(&e).await;
+    // The session's own `Register` is taken; the next, the full look's, refused.
+    fake.refuse_registers_after(1, 1, exhausted(2000));
+    let runtime = FakeRuntime::default();
+    let s = session(cfg, &runtime);
+    until(
+        "a registration refused",
+        Duration::from_secs(20),
+        || async { fake.registers().iter().any(|r| r.1) },
+    )
+    .await;
+    let refused = fake.registers().into_iter().find(|r| r.1).unwrap().0;
+    let devices = || async {
+        let v = e
+            .store
+            .get(&torngat_controller::keys::node(&n("n1")).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&v.value).unwrap();
+        v["status"]["inventory"]["devices"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    assert_eq!(
+        devices().await,
+        0,
+        "the session's own registration has none"
+    );
+    until("the disks stored", Duration::from_secs(10), || async {
+        devices().await > 0
+    })
+    .await;
+    assert!(
+        refused.elapsed() >= Duration::from_secs(2),
+        "before the hint"
+    );
+    assert!(!s.is_finished());
+    s.abort();
+    e.store.shutdown().await.unwrap();
+}
+
 /// #158: a `Register` of the status loop refused with a hint of 3 s: nothing is sent before the
 /// hint is over, though the status keeps changing (the member fault, which is sent at once), and
 /// the latest status is sent once it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_register_in_the_status_loop_sends_nothing_before_the_hint() {
+    let _alone = MEMBER_FAULT.lock().await;
+    let _reset = NoFaultAfter;
     let e = env_with(Vec::new(), false, false).await;
     let (fake, cfg) = refusing(&e).await;
     let runtime = FakeRuntime::default();
@@ -655,7 +740,6 @@ async fn a_refused_register_in_the_status_loop_sends_nothing_before_the_hint() {
     )
     .await;
     assert!(!s.is_finished());
-    torngat_agent::inventory::set_member_fault(None);
     s.abort();
     e.store.shutdown().await.unwrap();
 }

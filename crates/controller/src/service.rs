@@ -2127,7 +2127,7 @@ mod tests {
     /// `the_constants_are_the_settings_defaults`) and follows the setting through the node index.
     /// Only a test build may fix other parameters (`with_enforced_write_budget`), and no build
     /// makes a count-only budget of its own: `count` comes only from the stored setting. A scan of
-    /// the source, as no test runs a release build; `the_setting_changes_the_budget_within_its_refresh`
+    /// the source, as no test runs a release build; `the_setting_changes_the_budget_once_the_index_applies_it`
     /// (`tests/write_budget.rs`) runs the same path in a test build.
     #[test]
     fn the_product_enforces() {

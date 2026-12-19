@@ -617,7 +617,7 @@ impl World {
     ) -> Option<Result<T, B>> {
         match row {
             Some(Err((b, class))) => {
-                if self.logged.insert(key.clone(), revision) != Some(revision) {
+                if self.first_noted(key, revision) {
                     tracing::error!(key = key.as_str(), revision, class = ?class,
                         "an object does not decode: what depends on it is held or marked unavailable");
                 }
@@ -628,6 +628,12 @@ impl World {
                 row.map(|r| r.map_err(|(b, _)| b))
             }
         }
+    }
+
+    /// Whether `key` at `revision` that does not decode is noted for the first time (and is from
+    /// now on): what does not decode is logged once per revision.
+    fn first_noted(&mut self, key: &Key, revision: u64) -> bool {
+        self.logged.insert(key.clone(), revision) != Some(revision)
     }
 
     /// Everything up to `index` (a confirmation's read index) is in the index: what was written
@@ -935,10 +941,22 @@ impl World {
                 self.streams = row;
             }
             Kind::Writes => {
-                let row = value.map(|v| NodeWrites::decode(v).map_err(|_| ((), Category::Data)));
-                // Logged once per value that does not decode (its key, never the value). No
-                // stream is woken: it reaches no node.
-                self.writes = self.noted(key, revision, row);
+                // No stream is woken: it reaches no node.
+                self.writes = match value.map(NodeWrites::decode) {
+                    Some(Err(_)) => {
+                        // Once per revision that does not decode: its key, never the value.
+                        if self.first_noted(key, revision) {
+                            tracing::error!(key = key.as_str(), revision, class = ?Category::Data,
+                                "the node write budget's setting does not decode: \
+                                 the defaults are enforced");
+                        }
+                        Some(Err(()))
+                    }
+                    row => {
+                        self.logged.remove(key);
+                        row.map(|r| r.map_err(|_| ()))
+                    }
+                };
             }
         }
         t
@@ -1686,9 +1704,9 @@ struct Shared {
     /// knows then: as before this wait existed, and no stream of that term was ever served (a
     /// stream opens only while the index serves).
     naming: Mutex<Option<watch::Receiver<bool>>>,
-    /// The node write budget's setting in effect, as the index last applied it (#158): the
-    /// defaults until it is first built.
-    writes: watch::Sender<NodeWrites>,
+    /// The node write budget's setting in effect, as the index last applied it (#158): `None`
+    /// until it is first built.
+    writes: watch::Sender<Option<NodeWrites>>,
 }
 
 impl Shared {
@@ -1706,7 +1724,7 @@ impl Shared {
 
     /// Tells the followers of the node write budget's setting what `world` holds, if it changed.
     fn publish_writes(&self, world: &World) {
-        let now = world.node_writes();
+        let now = Some(world.node_writes());
         self.writes.send_if_modified(|w| {
             let changed = *w != now;
             *w = now;
@@ -2072,7 +2090,7 @@ impl NodeIndex {
             started: Instant::now(),
             leader: std::sync::OnceLock::new(),
             naming: Mutex::default(),
-            writes: watch::Sender::new(NodeWrites::default()),
+            writes: watch::Sender::new(None),
         });
         let task = tokio::spawn(supervise(shared.clone(), sync_rx));
         let history = tokio::spawn(sync::make_history(shared.clone()));
@@ -2084,10 +2102,10 @@ impl NodeIndex {
     }
 
     /// The node write budget's setting in effect (#158), changed as the index applies the
-    /// setting's changes: the defaults until the index is first built, or when the setting is
-    /// absent or does not decode. While the index is rebuilt or unavailable it keeps the last
-    /// value.
-    pub(crate) fn node_writes(&self) -> watch::Receiver<NodeWrites> {
+    /// setting's changes: `None` until the index is first built; then the stored setting, or the
+    /// defaults when it is absent or does not decode. While the index is rebuilt or unavailable it
+    /// keeps the last value.
+    pub(crate) fn node_writes(&self) -> watch::Receiver<Option<NodeWrites>> {
         self.shared.writes.subscribe()
     }
 

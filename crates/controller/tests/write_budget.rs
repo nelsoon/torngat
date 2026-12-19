@@ -3,7 +3,7 @@
 //! slowed by it, and that a node's first registration is never refused. Most tests fix a small
 //! budget with the test-only `with_enforced_write_budget`; the product's, which follows the
 //! setting `platform/settings/nodewrites`, is tested by
-//! `the_setting_changes_the_budget_within_its_refresh`.
+//! `the_setting_changes_the_budget_once_the_index_applies_it`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -516,11 +516,11 @@ async fn until_mode(c: &mut ControlClient<Channel>, uid: Uuid, count: bool, with
 
 /// #158: the product's budget (no test override). With no setting stored it enforces the
 /// defaults: a node that changes its reports in a loop makes 200 writes and what refills at 5 a
-/// second, no more. The setting `count`, stored, is followed within its refresh (the node index's
+/// second, no more. The setting `count`, stored, is followed once the node index applies it (its
 /// watch): the same node is served whole. A value that does not decode is the defaults again
 /// (owner's decision of 2026-12-19): refused again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_setting_changes_the_budget_within_its_refresh() {
+async fn the_setting_changes_the_budget_once_the_index_applies_it() {
     let e = env_with(Vec::new(), false, false).await;
     let mut c = client(&e, "n1").await;
     let uid = instance(&e, "vm-1", "n1").await;

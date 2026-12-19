@@ -28,8 +28,12 @@
 //!   most [`REGISTER_RESENDS`] times; refused once more, or failed in any other way, it ends the
 //!   session as before, and the node comes back by its backoff. Nothing else of the session
 //!   (heartbeats, `Sync`, reports) starts meanwhile: the node is not heard for the waits.
-//! - in the status loop, nothing is sent before the wait is over; then the latest status is. Any
-//!   other failure is logged and sent again at the next look, as before.
+//! - in the status loop, nothing is sent before the wait is over; then the latest status is,
+//!   the full inventory included when the refused `Register` was a full look's (it is looked at
+//!   again once the wait is over, not a period later). That wait also delays a `Register` the
+//!   controller would take as exempt, such as the one that ends the wait of a removal of the
+//!   node's controller role, by up to the hint. Any other failure is logged and sent again at the
+//!   next look, as before.
 
 use std::time::Duration;
 
