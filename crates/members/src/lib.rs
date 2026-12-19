@@ -1202,6 +1202,7 @@ pub async fn restore(
     let restorable = members.restorable(node)?;
     members.keepable(keep, node)?;
     let address = restorable.peer_address(address)?;
+    // A backup with no member records and no id counter: reachable by design (#264).
     if !restorable.has_members {
         let first = NewMember {
             node: node.clone(),
