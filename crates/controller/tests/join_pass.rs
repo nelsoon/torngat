@@ -453,7 +453,7 @@ async fn a_follower_behind_passes_to_the_leader_it_last_knew() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, JoinError::Refused(m) if m.contains("retry")),
+        matches!(&err, JoinError::Refused(m) if m == "no controller leads now, or this one cannot reach it: run the command again"),
         "{err}"
     );
     assert_eq!(
@@ -646,9 +646,9 @@ async fn a_renewal_through_a_follower_shares_its_minute() {
     j.shutdown().await;
 }
 
-/// Case 16: the join endpoint of a controller of the version before passes nothing on: off the
-/// leader it answers `UNAVAILABLE "retry"`, as before, and spends nothing; the node joins at
-/// another controller.
+/// Case 16: an endpoint that passes nothing on answers itself off the leader: `UNAVAILABLE`,
+/// today's no-leader answer (a real controller of the version before says "retry"), and spends
+/// nothing; the node joins at another controller.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_endpoint_that_does_not_pass_on_refuses_as_before() {
     let j = Joins::form_with(Options {
@@ -673,7 +673,10 @@ async fn an_endpoint_that_does_not_pass_on_refuses_as_before() {
         .await
         .unwrap_err();
     assert_eq!(s.code(), tonic::Code::Unavailable, "{s:?}");
-    assert_eq!(s.message(), "retry");
+    assert_eq!(
+        s.message(),
+        "no controller leads now, or this one cannot reach it: run the command again"
+    );
     // Its own certificate: nothing was passed on.
     assert_eq!(j.certificate_at(follower).await, j.members[&follower].cert);
     assert_eq!(j.token_revision(&text).await, revision, "nothing spent");
@@ -688,7 +691,7 @@ async fn an_endpoint_that_does_not_pass_on_refuses_as_before() {
 enum Outcome {
     /// Enrolled: the token gone, the identity there.
     Enrolled,
-    /// "retry": nothing written, the token there and no identity.
+    /// "no controller leads now": nothing written, the token there and no identity.
     NotEnrolled,
     /// Not confirmed: either of the two.
     Either,
@@ -697,7 +700,11 @@ enum Outcome {
 fn outcome(r: &Result<Enrolled, JoinError>) -> Outcome {
     match r {
         Ok(_) => Outcome::Enrolled,
-        Err(JoinError::Refused(m)) if m == "retry" => Outcome::NotEnrolled,
+        Err(JoinError::Refused(m))
+            if m == "no controller leads now, or this one cannot reach it: run the command again" =>
+        {
+            Outcome::NotEnrolled
+        }
         Err(JoinError::Refused(m))
             if m == "the join was not confirmed: run `torngatd join` again; the same token \
                     works if the node was not enrolled" =>

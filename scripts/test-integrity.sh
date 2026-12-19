@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Fails if the diff against a base ref weakens tests: fewer tests or asserts, new #[ignore] outside
+# Fails if the diff against a base ref weakens tests: fewer tests or asserts, a test name that is in
+# the base's .rs files the diff touches and no longer in them (a removed or renamed test, even when
+# another is added), new #[ignore] outside
 # crates/agent/tests (also as cfg_attr(…, ignore), on one line or several), new
 # #[should_panic]/todo!/unimplemented!, new cfg(any())/cfg(not(all()))/cfg(false) (code and tests
 # that never compile), deleted test files, changed or deleted known-answer vectors (fixtures,
@@ -19,6 +21,41 @@ for p in '#\[(tokio::)?test' 'assert(_eq|_ne|_matches)?!' 'prop_assert'; do
   r=$(count - "$p"); a=$(count '\+' "$p")
   (( r > a )) && fail+=("net $((r - a)) fewer matches of '$p'")
 done
+# By name: the count above passes a test removed and another added. The names of the `#[test]` and
+# `#[…::test]` fns of every .rs file the diff adds, changes or deletes, at the base and at HEAD, as
+# multisets (a test moved to another touched or a new file, or in a renamed file, is the same name;
+# a name in two modules counts twice). An attribute runs until its brackets balance (escaped
+# characters, string literals and a `//` comment left out); a test attribute may follow another
+# on its line, and the fn may follow it there.
+test_names() { # REF FILE...: one name per line
+  local ref=$1 f; shift
+  for f in "$@"; do
+    git cat-file -e "$ref:$f" 2>/dev/null || continue
+    git show "$ref:$f" | awk '
+      function nesting(s) {
+        gsub(/\\./, "", s); gsub(/"[^"]*"/, "", s); sub(/\/\/.*/, "", s)
+        return gsub(/[[(]/, "", s) - gsub(/[])]/, "", s)
+      }
+      BEGIN { fnre = "(^|[^A-Za-z0-9_])fn [A-Za-z0-9_]+" }
+      { sub(/^[[:space:]]+/, "") }
+      depth > 0 { depth += nesting($0); next }
+      /^\/\// || $0 == "" { next }
+      /^#\[/ {
+        if ($0 ~ /(^|[]][[:space:]]*)#\[([A-Za-z_]+::)*test([](]|$)/) pending = 1
+        depth = nesting($0)
+        if (depth > 0 || $0 !~ fnre) next
+      }
+      pending && match($0, fnre) {
+        n = substr($0, RSTART, RLENGTH); sub(/.*fn /, "", n); print n
+      }
+      { pending = 0 }'
+  done
+}
+mapfile -d '' -t touched < <(git diff -z --no-renames --name-only --diff-filter=AMD "$base" HEAD -- '*.rs')
+if (( ${#touched[@]} )); then
+  gone_tests=$(comm -23 <(test_names "$base" "${touched[@]}" | sort) <(test_names HEAD "${touched[@]}" | sort) | tr '\n' ' ' || true)
+  [[ -n "${gone_tests// /}" ]] && fail+=("removes or renames tests: $gone_tests")
+fi
 for p in '#\[should_panic' 'todo!\(' 'unimplemented!\('; do
   r=$(count - "$p"); a=$(count '\+' "$p")
   (( a > r )) && fail+=("adds '$p'")
