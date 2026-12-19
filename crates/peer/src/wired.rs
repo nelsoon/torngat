@@ -9,12 +9,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use openraft::async_runtime::WatchReceiver;
 use torngat_pki::PeerCert;
 use torngat_store::{ClusterUid, NodeId, Store, StoreError};
 
 use crate::auth::{Authority, Bootstrap};
 use crate::dial::Dialer;
-use crate::leader::{Judged, Named, Taken};
+use crate::leader::{Judged, NameTaken, Named, Said, Taken};
 use crate::listen::PeerListener;
 use crate::members::{Member, Roster};
 use crate::network::PeerNetwork;
@@ -120,6 +121,85 @@ impl Wired {
     /// removal included, cannot reopen it).
     pub fn end_bootstrap(&self) {
         self.latch.end();
+        self.introductions.end_named();
+    }
+
+    /// Whether the bootstrap rule is still open on this replica, its own addition not applied
+    /// (read from Raft's metrics now); once it is not, an introduction a named leader made ends
+    /// (#404: the named leader's word counts no longer than its own rule).
+    fn latch_open(&self) -> bool {
+        let added = applied_own_addition(&self.store.raft().metrics().borrow_watched());
+        if self.latch.ends(added) {
+            self.introductions.end_named();
+            return false;
+        }
+        true
+    }
+
+    /// This replica's `platform/raft` rows (its records, their pins and the id counter) as it
+    /// applied them.
+    fn raft_rows(&self) -> Result<torngat_store::Rows, crate::leader::Dropped> {
+        let prefix = torngat_members::raft_prefix().map_err(|_| "the records' prefix")?;
+        self.store
+            .local_view(&[prefix])
+            .map(|v| v.into_stale_rows())
+            .map_err(|_| "the records cannot be read now")
+    }
+
+    /// Whether this replica, if a leader was named to it, may take a leader on that leader's word
+    /// now (#404, Q381 a, Q389 b): `Ok` while its bootstrap rule has not ended, its store knows no
+    /// voter (read from the state Raft loaded, never from its metrics) and it holds no
+    /// `platform/raft` row (whose a row is cannot be told without a voter); else why not
+    /// ([`may_join`] decides from these readings).
+    pub async fn joins_without_data(&self) -> Result<(), NotJoining> {
+        let ended = !self.latch_open();
+        let knows = knows_voters(&self.store).await.ok();
+        let rows_empty = self.raft_rows().ok().map(|r| r.is_empty());
+        may_join(ended, knows, rows_empty)
+    }
+
+    /// What becomes of `said`, the answer of `named` (the leader this replica's section names) to
+    /// `Cluster.Leader` (#404, Q381 a, Q389 b), checked by the caller as `named`'s own answer
+    /// ([`crate::leader::ask_named`]). Nothing unless the replica joins without data
+    /// ([`Wired::joins_without_data`], checked again here). `FOLLOWS` holds the leader it names
+    /// as the replica's introduction (renewed when it is the one held), unless that leader is
+    /// this replica (its id) or `named` itself (its id, its node or its key); `LEADS` ends an
+    /// introduction `named` made (the bootstrap rule takes `named`); `NONE` takes nothing and
+    /// leaves the one held to its life. Only the owner of the replica's bootstrap section calls it
+    /// (its ask loop, [`crate::leader::follow_named`]), with the leader that section names.
+    pub async fn take_named(&self, named: &Member, said: Said) -> NameTaken {
+        if let Err(not) = self.joins_without_data().await {
+            return NameTaken::Nothing(not.why());
+        }
+        match said {
+            Said::None => NameTaken::Nothing("the named leader names no leader"),
+            Said::Leads => {
+                self.introductions.end_named();
+                NameTaken::Ended
+            }
+            Said::Follows(n) if n.id == self.store.id() => {
+                NameTaken::Nothing("the named leader named this member")
+            }
+            Said::Follows(n)
+                if n.id == named.id
+                    || n.at.node == named.node
+                    || torngat_pki::digest_eq(&n.at.spki_sha256, &named.spki_sha256) =>
+            {
+                NameTaken::Nothing("the named leader named itself as one it follows")
+            }
+            Said::Follows(n) => {
+                // A window (#404): a voter learned between the check above and
+                // this hold leaves one introduction by name. It lasts at most its 60 s, is judged
+                // on #141's terms meanwhile (the records end it once they take or end its leader),
+                // and the latch ends it once this replica's own addition is applied. It is not
+                // renewed: the next answer is checked again.
+                let leader = n.member();
+                let new = self
+                    .introductions
+                    .hold_named(leader.clone(), std::time::Instant::now());
+                NameTaken::Introduced { leader, new }
+            }
+        }
     }
 
     /// Whether the bootstrap rule has ended for good on this replica's listeners (read only: it
@@ -147,14 +227,7 @@ impl Wired {
     /// introduction (renewed when it is the one held) while they do not and it may be; else
     /// dropped. Known or dropped, an introduction held ends (a round agreed on another leader).
     pub fn take_agreed(&self, leader: &Named) -> Taken {
-        let rows = torngat_members::raft_prefix()
-            .map_err(|_| "the records' prefix")
-            .and_then(|p| {
-                self.store
-                    .local_view(&[p])
-                    .map_err(|_| "the records cannot be read now")
-            })
-            .map(|v| v.into_stale_rows());
+        let rows = self.raft_rows();
         let votes = crate::leader::votes_here(&self.store, leader.id);
         let taken = match rows.and_then(|rows| crate::leader::judge(leader, rows, votes)) {
             Ok(Judged::Known) => Taken::Known,
@@ -177,8 +250,10 @@ impl Wired {
     }
 
     /// The leader introduced to this replica now ([`crate::leader::Introductions::current`]; an
-    /// introduction found ended is cleared). `None` too when the records cannot be read.
+    /// introduction found ended is cleared, and one a named leader made once the bootstrap rule
+    /// has ended). `None` too when the records cannot be read.
     pub fn introduced(&self) -> Option<Member> {
+        self.latch_open();
         let (records, left_out) = self.roster.members_with_left_out()?;
         self.introductions.current(
             &records,
@@ -201,6 +276,58 @@ impl Wired {
             .iter()
             .find(|m| m.id == id && !m.removed)
             .cloned()
+    }
+}
+
+/// Why a joining replica takes no leader by name now ([`Wired::joins_without_data`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotJoining {
+    /// For good: its own addition is applied, it knows a voter, or it holds a record. The asks
+    /// of its named leader end.
+    Done(crate::leader::Dropped),
+    /// A reading failed: nothing is taken now, and the next period reads again.
+    Unread(crate::leader::Dropped),
+}
+
+impl NotJoining {
+    /// Why, for a log line.
+    pub fn why(self) -> crate::leader::Dropped {
+        match self {
+            NotJoining::Done(why) | NotJoining::Unread(why) => why,
+        }
+    }
+}
+
+/// Whether a joining replica may take a leader by name, from what was read (a pure function,
+/// [`Wired::joins_without_data`]): `latch_ended`, whether its bootstrap rule has ended; `knows`,
+/// whether its store knows a voter; `rows_empty`, whether it holds no `platform/raft` row; `None`
+/// for a reading that failed. In this order: an ended rule decides over every reading; then a
+/// voter known, or a membership that cannot be read; then a row held, or rows that cannot be read.
+pub(crate) fn may_join(
+    latch_ended: bool,
+    knows: Option<bool>,
+    rows_empty: Option<bool>,
+) -> Result<(), NotJoining> {
+    if latch_ended {
+        return Err(NotJoining::Done(
+            "this replica has applied its own addition",
+        ));
+    }
+    match knows {
+        Some(false) => {}
+        Some(true) => return Err(NotJoining::Done("this replica knows a voter")),
+        None => {
+            return Err(NotJoining::Unread(
+                "this replica's membership cannot be read now",
+            ));
+        }
+    }
+    match rows_empty {
+        Some(true) => Ok(()),
+        Some(false) => Err(NotJoining::Done("this replica holds member records")),
+        None => Err(NotJoining::Unread(
+            "this replica's records cannot be read now",
+        )),
     }
 }
 

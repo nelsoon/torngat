@@ -1264,8 +1264,9 @@ fn check_keys(own_ca: &str, data: &Path, stored: &Stored) -> Res<()> {
         )
         .into());
     }
+    // Read-only: a refusal leaves `keys/` as it was, a temp file a crash left included.
     let path = crate::platform_key_path(data);
-    let key = torngat_keys::PlatformKey::load(&path)?
+    let key = torngat_keys::PlatformKey::load_read_only(&path)?
         .ok_or_else(|| format!("{}: no platform key on this controller", path.display()))?;
     let record: torngat_controller::volume_keys::PlatformKeyRecord = serde_json::from_slice(
         stored

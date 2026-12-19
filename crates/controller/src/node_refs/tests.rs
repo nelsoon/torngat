@@ -573,7 +573,7 @@ const BY_NAME: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/torngatd/src/backup.rs",
-        "r.kind == MemberKind::Controller && r.state != MemberState::Removed && r.node != *name",
+        "if r.kind != MemberKind::Controller || r.node == *name {",
         MEMBER,
     ),
     (

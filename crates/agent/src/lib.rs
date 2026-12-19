@@ -1161,9 +1161,15 @@ fn write_replacing(
         .create_new(true)
         .mode(0o600)
         .open(tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    std::fs::rename(tmp, path)?;
+    // A failed write leaves no temp file behind (key material, in some callers).
+    let written = f
+        .write_all(data)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| std::fs::rename(tmp, path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
     if let Some(dir) = path.parent() {
         std::fs::File::open(dir)?.sync_all()?;
     }
@@ -3977,12 +3983,13 @@ mod tests {
     /// names a storage or unit tool.
     #[test]
     fn no_drop_in_the_agent_runs_a_tool() {
-        const REVIEWED: [&str; 10] = [
+        const REVIEWED: [&str; 11] = [
             "Aborting",      // aborts a task of this process
             "Attached",      // counts a console session
             "Attestation",   // flushes TPM handles
             "Conn",          // ends this process's own tpm-helper child
             "Counted",       // counts metadata requests
+            "EkReadFails",   // tests only: sets a thread-local flag back
             "FileDisk",      // tests only: unlocks its lock file
             "FormatRunning", // ends a volume format's count in `storage::Formats`; runs no tool
             "Hub",           // aborts its console tasks
@@ -4523,6 +4530,18 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The target is a directory with something in it: the rename fails.
+        let path = dir.path().join("node.key");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("x"), b"x").unwrap();
+        let tmp = dir.path().join("node.key.tmp");
+        assert!(write_replacing(&path, b"secret", &tmp).is_err());
+        assert!(!tmp.exists(), "the temp file is removed on failure");
     }
 
     #[test]

@@ -11,7 +11,8 @@
 //! The operations that sign ([`Operations`]) are implemented in `torngat_controller`, which holds
 //! the CA: `Node.RenewCertificate` and `Member.FirstCertificates` (S2-3a-1), and the join's five,
 //! `Join.FileKey`, `Join.Begin`, `Join.Finish`, `Join.Resume` and `Join.RenewWithToken` (S2-3a-2,
-//! their arguments in [`join`]).
+//! their arguments in [`join`]), and `Server.Certificate` (Q364 c), the controller's own two
+//! server certificates from a CSR of a key the serving half keeps.
 //!
 //! The operation that uses the platform key ([`PlatformKeyOperations`]), `Volume.Key` (S2-3b,
 //! owner's decisions Q363 a, Q365 c, Q367 a), is implemented in `torngat_controller` too, which
@@ -41,7 +42,7 @@ pub(crate) use remove::remove_between;
 pub use remove::remove_node;
 pub use renewal::set_renewal_token;
 pub use signing::{Certificate, FirstCertificates, OpFuture, Operations};
-pub(crate) use signing::{NO_MEMBER_CERTIFICATES, NO_RENEWAL};
+pub(crate) use signing::{NO_MEMBER_CERTIFICATES, NO_RENEWAL, NO_SERVER_CERTIFICATES};
 #[cfg(test)]
 pub(crate) use volume::destroy_between;
 pub use volume::{VolumeKeyRecord, destroy_volume_key};
