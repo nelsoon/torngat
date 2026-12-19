@@ -246,35 +246,72 @@ findings as advisory and back them with deterministic checks.
 | OpenSSF Scorecard analysis (weekly, on pushes to main and on branch-protection changes); the Binary-Artifacts alerts for the signed `.efi` files in `crates/hostupdate/tests/vectors-add-only/` and `crates/boottrust/tests/fixtures/` are annotated as test data (an explanation shown beside the result; it does not change the score) | `.github/workflows/scorecard.yml`, `scorecard.yml` |
 | Owner review on harness, crypto, tests, API | `.github/CODEOWNERS` |
 
-CI jobs: `ci.yml` runs five jobs in parallel or in sequence, and `deny` beside them.
+CI jobs: `ci.yml` runs six jobs in parallel or in sequence, and `deny` beside them.
 `scripts` (the shell test scripts and `cargo fmt --check`; no cache, no apt, no nextest), `lint`
-(clippy twice and the doc tests) and `test` (cargo-nextest in three partitions) run at once. `test`
-is a matrix over `shard` 1, 2 and 3 with `fail-fast: false`, and each shard runs
-`cargo nextest run --workspace --all-features --locked --partition hash:<shard>/3`: a test's
-partition depends on its name only, so every test runs in exactly one shard, with no filter, and one
-shard is run locally with the same flag. Each shard restores the same cache entry and builds what
-changed. `lint`, `test` and `save` share one prefix, from the checkout to `scripts/ci-mtimes.sh
-restore`, written out in each job (YAML anchors are not used: not confirmed for Actions);
-`scripts/test-ci-workflow.sh` compares the three copies. `save` is described under "CI build cache".
+(clippy twice and the doc tests) and `build-tests` run at once; `test` runs after `build-tests`.
+`build-tests` has the setup and cache restore of `lint` and compiles the test programs once:
+`cargo nextest archive --workspace --all-features --locked --archive-file nextest-archive.tar.zst`,
+uploaded with `actions/upload-artifact` (pinned to a commit; one-day retention, no second
+compression, `overwrite` so that a re-run of `build-tests` replaces it). `test` is a matrix over
+`shard` 1, 2 and 3 with `fail-fast: false`. A shard checks out the code (the tests read source files
+and scripts), installs `libtss2-dev` and `swtpm` and nextest, downloads the archive and runs
+`cargo-nextest nextest run --archive-file nextest-archive.tar.zst --extract-to . --extract-overwrite
+--workspace-remap . --config-file .config/nextest.toml --partition hash:<shard>/3`. It has no cache,
+no mtimes step and no Rust toolchain: no test runs `cargo` or `rustc`, and `cargo-nextest nextest
+run` (the binary `cargo nextest` calls) needs neither. `--workspace-remap .` sets `CARGO_MANIFEST_DIR`
+and the working directory to the shard's checkout, and `--config-file` names the repository's
+`nextest.toml` (the swtpm test group, the slow timeout) explicitly; the archive carries the binaries,
+not the config. nextest extracts an archive to a temporary directory by default, which would leave a
+path compiled into a test program pointing at nothing: `env!("CARGO_BIN_EXE_torngatd")`, the daemon
+the torngatd tests start, is `<checkout>/target/debug/torngatd` of the `build-tests` job.
+`--extract-to .` puts the archive's `target/` at the shard's `./target` instead, and the runner's
+path of the checkout is the same in every job, so that compiled-in path, and
+`env!("CARGO_MANIFEST_DIR")`, is also the shard's own (`--extract-overwrite`: the checkout is not
+empty, and `swtpm.sh` keeps its state under `target/`). A test's partition
+depends on its name only, so every test runs in exactly one shard, with no filter, and one shard is
+run locally with the same flag (`cargo nextest run --workspace --all-features --locked --partition
+hash:<shard>/3`, which builds first). A re-run of a failed partition compiles nothing: the artifact
+belongs to the workflow run, and a re-run of failed jobs keeps the run id (only `run_attempt`
+changes), which is where `actions/download-artifact` looks by default, so the shard downloads the
+archive an earlier attempt of `build-tests` uploaded; this is read from the actions' documentation
+(the default scope is "the current workflow run") and not stated there for re-runs, so the first
+re-run confirms it, and the archive expires after a day (after that, re-run all jobs).
+Size against time: the archive is downloaded once per shard, so build-once gains only while that is
+shorter than the compile it replaces. The first run with full debug info (run 50506404958) made a 5.0
+GB archive: 32 s to upload, 3.5 to 5.3 minutes to download per shard (about 17 MB/s), against 4.6
+minutes for `build-tests` and 5 to 6 minutes of tests per shard, so a shard's re-run downloaded for
+about as long as it used to compile. CI therefore builds with debug info cut to line tables
+(`CARGO_PROFILE_DEV_DEBUG: line-tables-only` in the workflow's `env`, for every job; the test
+profile inherits it): a backtrace keeps file and line, and a panic's message has them anyway. On
+torngatd and torngat-cli locally, the archive went from 670.6 MB to 250.4 MB (3.24 GB to 1.26 GB
+unpacked), 63 % less; the expected archive of the workspace is about 1.9 GB, about 2 minutes to
+download per shard. `strip` would remove the line tables from the binaries too, and
+`split-debuginfo = "unpacked"` leaves the debug info in `.dwo` files the archive does not carry while
+`target/` and the cache keep their size; neither was taken. `scripts/ci-local.sh` keeps cargo's
+default (full debug info): the setting changes no test's result, and a local `target/` keeps what a
+debugger needs. `lint`, `build-tests` and `save` share one prefix, from the checkout to
+`scripts/ci-mtimes.sh restore`, written out in each job (YAML anchors are not used: not confirmed for
+Actions); `scripts/test-ci-workflow.sh` compares the three copies. `save` is described under "CI
+build cache".
 `check` is the required check, with the name the ruleset has always had: it runs with `if:
-always()`, takes the results of `scripts`, `lint` and `test` through `env`, and fails unless there
+always()`, takes the results of `scripts`, `lint`, `build-tests` and `test` through `env`, and fails unless there
 is at least one and every one is `success`; a failed, cancelled or skipped job fails it (a skipped
 required job would otherwise count as passed). `deny` is not part of `check`. A new push to a pull
 request cancels that pull request's older run (`concurrency`: the group is the pull request number,
 else the run id, and only a pull request run is cancelled), so a run on `main` or the weekly run is
 never cancelled. `scripts/ci-local.sh` runs the same commands one after the other, with no
 partition, and `scripts/test-ci-workflow.sh` checks that each command of `ci-local.sh` is run once
-by `scripts`, `lint` or `test`. The tests that this script and the partitions' arithmetic cannot
+by `scripts`, `lint`, `build-tests` or `test`. The tests that this script and the partitions' arithmetic cannot
 show are read once from a real run: the three `Summary` lines add up to the number of tests in
 `cargo nextest list`. `docs/SECURITY-NOTES.md`, "Required check", holds the rules.
 
-CI build cache: the jobs `lint`, `test` and `save` of `ci.yml` keep the cargo registry index and downloaded crates,
+CI build cache: the jobs `lint`, `build-tests` and `save` of `ci.yml` keep the cargo registry index and downloaded crates,
 the cargo git checkouts and `target/` in a cache (`actions/cache/restore` and `actions/cache/save`,
 GitHub's own, both pinned to one commit SHA). Every run restores, except the weekly one; only a run
 on `main` saves. A pull request reads the cache and writes none, so nothing a pull request built is
 read by another run. Only the job `save` writes the cache and the manifest: it `needs` `scripts`,
-`lint` and `test`, so it runs only when all of them succeeded, and then restores the same entry,
-builds everything again (clippy twice, the test programs with `--no-run`), prints the sizes, runs
+`lint`, `build-tests` and `test`, so it runs only when all of them succeeded, and then restores the same entry,
+builds everything again (clippy twice, the test programs with `--no-run`: `build-tests` leaves nothing in the cache for `save` to keep, since only `save` writes it), prints the sizes, runs
 `ci-mtimes.sh save` and saves, in that order. The save step is its last step and has no `always()`:
 a run in which any job failed saves nothing. A failed `save` on main turns the run red but not `check`, which does not need it. The entry appears a few minutes after `check` is green,
 and a pull request run in between restores the one before it, which the mtimes handle. The key is `v2-<runner OS>-<architecture>-<hash of the system
@@ -284,7 +321,9 @@ The system packages are the ones the build compiles or links with (`libtss2-dev`
 packages `gcc-N`, `g++-N`, `libstdc++-N-dev` and `libgcc-N-dev` that the `gcc` and `g++`
 metapackages point to, `libc6-dev`, `binutils`, `cmake`, `make`, `pkg-config`: the `-sys` crates of
 `Cargo.lock` are `tss-esapi-sys` and `aws-lc-sys`); their versions are read after they are
-installed. The toolchain hash is the `cachekey` output of `dtolnay/rust-toolchain`, so the key
+installed. The same hash also takes every `CARGO_PROFILE_*` variable of the job's environment (today
+only the workflow's `CARGO_PROFILE_DEV_DEBUG`, under "CI jobs"), so a change of the build settings
+starts from a new entry instead of adding objects next to those of the old setting. The toolchain hash is the `cachekey` output of `dtolnay/rust-toolchain`, so the key
 follows the `toolchain:` input. The runner image's own version is not in the key and the runner is
 named (`ubuntu-26.04`), so the move to another Ubuntu is a pull request that changes the label. This
 is narrower than keying on the image: a system library outside the list can change under cached
