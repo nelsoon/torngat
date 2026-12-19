@@ -436,7 +436,7 @@ pub enum MemberError {
     /// A cleared mark or a removal record in a form this version does not read (nothing is decided
     /// from it, and nothing is written over it) or does not write.
     #[error("{what} {key} is not in a form this version reads or writes")]
-    BadForm { what: &'static str, key: String },
+    BadForm { what: Form, key: String },
     /// A cleared mark is not written for that record ([`cleared::mark`]): only for one removed,
     /// or one being removed when a restore writes it.
     #[error(
@@ -878,8 +878,30 @@ fn admin_fingerprint(
         .map_err(|_| FormatError)
 }
 
+/// What a [`MemberError::BadForm`] is about: one of a fixed set, so that the error crosses the
+/// seam by name and comes back as itself (#144).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Form {
+    /// A cleared mark ([`cleared`]).
+    ClearedMark,
+    /// A removal record ([`removal`]).
+    RemovalRecord,
+    /// A node record, as a cleared mark's end of a wait reads it ([`cleared::end_wait`]).
+    NodeRecord,
+}
+
+impl std::fmt::Display for Form {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Form::ClearedMark => "cleared mark",
+            Form::RemovalRecord => "removal record",
+            Form::NodeRecord => "node record",
+        })
+    }
+}
+
 /// A [`MemberError::BadForm`] about `what` at `key`.
-fn bad_form<'a>(what: &'static str, key: &'a str) -> impl FnOnce(FormatError) -> MemberError + 'a {
+fn bad_form<'a>(what: Form, key: &'a str) -> impl FnOnce(FormatError) -> MemberError + 'a {
     move |_| MemberError::BadForm {
         what,
         key: key.to_owned(),

@@ -1181,7 +1181,9 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The handle is called in process: no socket,
-no second program yet (S2-5, S2-6). The scheduling code still calls the store itself (S2-4).
+no second program yet (S2-5, S2-6). The seam's contract exists since S2-5a
+(`crates/proto/proto/seam.proto`, protocol 1, with its conversions in `torngat_seam::wire`);
+nothing speaks it yet. The scheduling code still calls the store itself (S2-4).
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
@@ -1202,13 +1204,30 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
 | Started by | the agent | the controller program's unit | the controller program's unit |
 
 - **The seam.** The serving and scheduling programs reach the store only through the controller
-  program, over gRPC on a Unix socket of their own, made by systemd, the version of the three
-  matched exactly (Q288 a). The controller program knows its caller by the socket and checks the
-  kernel's credentials. It offers reads and watches, writes under the caller's list of key
-  prefixes, and, to the serving program only, named operations. The scheduling program has no
-  operation. Its scheduler needs two calls of the store beyond reads, watches and conditional
+  program, over gRPC on a Unix socket of their own, the version of the three matched exactly
+  (Q288 a). The controller program binds each socket itself, in a directory a root step of its
+  unit makes with that client's group (directory 2750, socket 0660; Q410 b, in S2-6's unit
+  lines), knows its caller by the socket and checks the kernel's credentials. It offers reads and
+  watches, writes under the caller's list of key prefixes, and, to the serving program only,
+  named operations. The scheduling program has no operation. The contract (`seam.proto`, S2-5a):
+  two services, `Store` and `Operations`, each answer `ok` or the error it had in one process
+  inside the message; one protocol number, raised by every change of the file and refused before
+  the body when another (`FAILED_PRECONDITION`, with the server's number); a bound per message,
+  checked before decoding, the largest within tonic's default limit; at most 64 prefixes in a
+  read or a watch; nothing unset or unknown taken as a default. Which caller may make which call
+  is written in the file only until S2-5b's server enforces it per method. For a write or an
+  operation, any status in place of the answer, and a write's `unavailable`, `closed`, `raft` or
+  `io`, is an unknown outcome to the client, never a refusal; the client checks sizes before it
+  encodes, so that a refusal of one process stays that refusal. A write or an operation the
+  server began runs to its end when its caller goes away (Q413 a). A watch takes progress
+  requests: a mark i says every group of the watch up to entry i was sent (a lower bound, never
+  going down, in the log's numbering), so that the scheduler can know its view caught up
+  (Q403 a). Its scheduler needs two calls of the store beyond reads, watches and conditional
   writes (#157 PR B1): a barrier (`Store::barrier`) and a write pinned to the lead it confirmed
-  (`Store::lead_token`, `Store::transact_in`); the seam must carry both. It must also carry the
+  (`Store::lead_token`, `Store::transact_in`); the seam carries both from S2-5d, under a later
+  protocol number, each with a fence (the scheduling program's run id and the number of the view
+  a placement was decided from; Q402 a: at a barrier the controller program waits for the placements of an older
+  fence and refuses later ones). It must also carry the
   scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program
   for `status.scheduler`: in one process today it is a shared handle in memory
   (`torngat_seam::SchedulerStatusHandle`).

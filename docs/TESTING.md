@@ -87,6 +87,18 @@ appends one line to `crates/proto/proto/control.proto.hashes` (the number, the f
 not judge the reason, and does not see the JSON forms. The tests of the rule use numbers injected in tests
 (`Controller::with_control_protocol`): a cluster of one build cannot produce a refusal.
 
+**The seam protocol number** (#144). The seam (`crates/proto/proto/seam.proto`) is spoken between
+the programs of one controller, which are one executable: one number only is accepted
+(`torngat_proto::seam::SEAM_PROTOCOL`), so every change of the file raises it, and so does a
+change of meaning without one. `crates/proto/tests/seam_protocol.rs` enforces it: every PR that
+changes `seam.proto` appends to `crates/proto/proto/seam.proto.hashes` a line with the new number,
+the file's SHA-256 and "number raised: …" (no "same number" line is accepted); the test prints the
+line to add. The same file checks that every message of a seam call has a bound in the codec's
+table (`every_seam_message_has_a_bound`), that the calls are the pinned list
+(`the_seam_s_calls_are_the_pinned_list`), that no field is a cluster key
+(`no_seam_field_is_a_cluster_key`), and the encoding by known answers: a vector is never edited
+or deleted, and a new protocol number adds new ones.
+
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
 test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).
 

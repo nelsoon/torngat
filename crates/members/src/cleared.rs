@@ -45,7 +45,7 @@ use crate::{ATTEMPTS, FormatError, MemberError, bad_form, decode, format_error, 
 pub const MARK_VERSION: u32 = 1;
 
 /// What a mark is called in an error.
-pub(crate) const WHAT: &str = "cleared mark";
+pub(crate) const WHAT: crate::Form = crate::Form::ClearedMark;
 
 /// The mark of member `id`: `platform/raft/cleared/<id>`.
 pub fn mark_key(id: NodeId) -> Result<Key, KeyError> {
@@ -253,7 +253,7 @@ async fn clear_report_time(
     now: OffsetDateTime,
 ) -> Result<Option<OffsetDateTime>, MemberError> {
     let key = node_key(node)?;
-    let unreadable = |_| bad_form("node record", key.as_str())(FormatError);
+    let unreadable = |_| bad_form(crate::Form::NodeRecord, key.as_str())(FormatError);
     for _ in 0..ATTEMPTS {
         let Some(v) = store.get(&key).await? else {
             return Ok(None);
