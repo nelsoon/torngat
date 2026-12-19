@@ -349,6 +349,38 @@ async fn a_record_is_marked_removing_only_when_its_node_no_longer_holds_its_role
     store.shutdown().await.unwrap();
 }
 
+/// #144: whether the node still holds the role is decided by the record's kind, not the kind the
+/// caller asked with. A standby's record whose node still holds `standby-controller`, asked as a
+/// controller's: not released (`Conflict`). A controller's record whose node holds only
+/// `standby-controller`, asked as a standby's: released by its own kind, then refused by the
+/// write's check of the kind asked (`State`). Neither record changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mark_is_decided_by_the_record_s_kind_not_the_kind_asked() {
+    let (_dir, store, seam) = env().await;
+    standby(&store, "n1", "tpm").await;
+    let s = record(&store, "n1", MemberKind::NonVoting, MemberState::Ready).await;
+    let before = record_bytes(&store, s).await;
+    let r = seam.member_mark_removing(s, MemberKind::Controller).await;
+    assert!(conflict(&r), "{r:?}");
+    assert_eq!(record_bytes(&store, s).await, before);
+    standby(&store, "n2", "tpm").await;
+    let c = record(&store, "n2", MemberKind::Controller, MemberState::Learner).await;
+    let before = record_bytes(&store, c).await;
+    let r = seam.member_mark_removing(c, MemberKind::NonVoting).await;
+    assert!(
+        matches!(
+            r,
+            Err(OpError::Member(torngat_members::MemberError::State {
+                state: MemberState::Learner,
+                ..
+            }))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(record_bytes(&store, c).await, before);
+    store.shutdown().await.unwrap();
+}
+
 /// `Members.SetAddress` sets only the address the record's node asks for (`spec.peer_address`),
 /// while the node holds the record's role.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

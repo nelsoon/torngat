@@ -1,0 +1,773 @@
+// The seam (#144 step 2, docs/ARCHITECTURE.md "The controller's three programs"): the contract
+// between the controller program (store and keys) and its two clients on the same machine, the
+// serving program and the scheduling program, spoken over a Unix socket that admits one client
+// user each. Nothing in it is true on one machine only: no descriptor, no field that means "this
+// process", so that a service can later be forwarded or dropped alone.
+//
+// Version rule. `torngat_proto::seam::SEAM_PROTOCOL` is the only number accepted: the three
+// programs are one executable, so there is no reading of a previous or a next version. Every call
+// carries the number in its metadata (`torngat_proto::seam::SEAM_PROTOCOL_HEADER`); another
+// number, or none, is refused before the body is decoded, with `FAILED_PRECONDITION` and the
+// server's number in the status's message. Every change of this file raises the number
+// (`seam.proto.hashes`, `crates/proto/tests/seam_protocol.rs`); a change of meaning without a
+// change of the file raises it too.
+//
+// Decoding. Unknown fields are skipped. Nothing this version does not know, or the sender left
+// out, is taken as a default: an enum value it does not know, a `oneof` left unset and a message
+// field left unset (`PutRequest.precondition`, `DeleteRequest.precondition`,
+// `TransactRequest.transaction`, `VolumeRequest.scope`, `Certificate.not_after` and the like) are
+// refused (`INVALID_ARGUMENT`). Only a field marked `optional` may be left unset, and its comment
+// says what unset means. Each message has a size bound, checked on its encoded bytes before
+// decoding (`torngat_proto::seam::max_bytes`); the largest, `MAX_MESSAGE_BYTES`, is within
+// tonic's default limit of 4 MiB. A zero count or time (`ListRequest.limit`, `ConfirmWithin`'s
+// `quorum_ms` and `apply_ms`, the `within_ms` of `WaitAppliedRequest`, `ApplyReadIndexRequest`
+// and `ReadBehindLeaderRequest`) has no meaning of its own in this protocol yet: S2-5b decides
+// whether it is refused or taken as the store takes it in one process, and says so here.
+//
+// Callers. Each call says which caller may make it: the serving program, the scheduling program,
+// or both (no word: both). The split is documented here only: nothing enforces it before S2-5b,
+// whose server holds an allow-list of methods per socket and refuses a method another caller's
+// with `PERMISSION_DENIED`, before its body is decoded.
+//
+// Answers. A call's own answer is `ok` or a typed failure inside the message (`StoreFailure`,
+// `OpFailure`), so that every error crosses as the variant and the text it had in one process.
+// gRPC's status is kept for what is not the call's answer: the version, a caller not allowed the
+// method, a bound, a message that does not decode, a server that stops.
+//
+// Unknown outcomes. For a write (`Put`, `Delete`, `Transact`) or an operation, every gRPC status
+// in place of its answer, and a connection lost before it, is an unknown outcome to the client,
+// never a refusal: the write or the operation may have been applied. So are a write's failures
+// `unavailable`, `closed`, `raft` and `io`. So that a refusal given in one process stays that
+// refusal and does not become a status, the client checks the sizes of values, transactions and
+// CSRs before it encodes them, and gives the refusal the store or the operation gives in one
+// process. An answer that decodes but does not convert into its type (an unstated or unknown
+// enum value, a `Holds` name this version does not know, any `WireError`) is an unknown outcome
+// too: never read as a refusal or as done (S2-5b's client applies it). A write or an operation
+// the server began runs to its end even when its caller went away; a read stops.
+//
+// Secrets. Neither the cluster CA's key nor the platform key is a field of any message
+// (`no_seam_field_is_a_cluster_key`). What does cross, in clear on the local socket: a volume's
+// key (`VolumeKeyAnswer`), a join token's secret, a renewal token, a TPM's activated secret, and
+// the stored values a caller may read or write.
+syntax = "proto3";
+
+package torngat.seam.v1;
+
+// The store's calls, each under the caller's lists of key prefixes.
+service Store {
+  // Who this controller program is: once per connection.
+  rpc Describe(DescribeRequest) returns (Description);
+  rpc Get(KeyRequest) returns (GetAnswer);
+  // A listing, in pages; the last page says so.
+  rpc List(ListRequest) returns (stream RowsPage);
+  // One read of every key under the prefixes, in pages; the last page carries the index.
+  rpc ReadPrefixes(PrefixesRequest) returns (stream RowsPage);
+  rpc Put(PutRequest) returns (WriteAnswer);
+  rpc Delete(DeleteRequest) returns (WriteAnswer);
+  rpc Transact(TransactRequest) returns (WriteAnswer);
+  // Whether this replica leads, confirmed by a quorum, answering the read index: this replica has
+  // applied every entry up to it. Without `within`, by the store's own bounds, the answer is
+  // `index` or `failed`; with it, by those two bounds, `index` or `unconfirmed`. The client
+  // refuses the other form's failure (a `WireError`). A lost answer is late (`unavailable`
+  // without `within`, `quorum_late` with it), never `not_leader`.
+  rpc ConfirmLeader(ConfirmRequest) returns (ConfirmAnswer);
+  // Whether this replica has applied every entry up to an index, within a time.
+  rpc WaitApplied(WaitAppliedRequest) returns (WaitAppliedAnswer);
+  // A watch of this replica's changes under some prefixes.
+  //
+  // The request stream: its first message is `subscribe`, later ones are `progress`. A second
+  // `subscribe`, a `progress` before `subscribe`, or a request left unset is refused with
+  // `INVALID_ARGUMENT`. Closing the request side does not end the watch.
+  //
+  // The answer stream: `subscribed` first, once the store's watch exists, or `ended` in its place
+  // when the subscription is refused; then groups and marks. `ended` is always the last message:
+  // any other end of the stream (a status, a broken connection) is a lost connection, after
+  // which the client lists again.
+  //
+  // Marks (`WatchMessage.progress`). A mark i says that every group of this watch since
+  // `subscribed` whose revision is at most i was sent before it. It is a lower bound, not a
+  // delimiter: groups after i may have been sent before it too. Marks never go down; a client
+  // that waits for i waits for a mark of at least i. Group revisions and mark indexes are the
+  // same numbering (the store's log index). `progress(i)` is answered once this replica has
+  // applied i and every group of this watch up to i is sent; if i is not applied within a bound,
+  // the watch ends `ended { unavailable }`. The server also sends marks of its own, after this
+  // connection's writes (S2-5b).
+  rpc Watch(stream WatchRequest) returns (stream WatchMessage);
+  // This replica's Raft view, sent at each change, coalesced.
+  rpc View(ViewRequest) returns (stream ViewState);
+  // The serving caller only: this replica's applied value of a key, without the leader.
+  rpc LocalGet(KeyRequest) returns (LocalGetAnswer);
+  // The serving caller only: a read index of the leader, applied on this replica.
+  rpc ApplyReadIndex(ApplyReadIndexRequest) returns (ApplyReadIndexAnswer);
+  // The serving caller only: a read behind a read index of the leader, in pages. Its failure is
+  // always `unavailable` (why it failed is for the server's log only).
+  rpc ReadBehindLeader(ReadBehindLeaderRequest) returns (stream RowsPage);
+}
+
+// The controller program's named operations, for the serving caller only. The scheduling program
+// has none. The list is pinned (`the_seam_s_calls_are_the_pinned_list`).
+service Operations {
+  rpc VolumeDestroyKey(VolumeRequest) returns (OpAnswer);
+  rpc NodeRenewalToken(RenewalTokenRequest) returns (RenewalTokenAnswer);
+  rpc NodeRemove(NodeRequest) returns (OpAnswer);
+  rpc NodeRenewCertificate(RenewCertificateRequest) returns (CertificateAnswer);
+  rpc MemberFirstCertificates(FirstCertificatesRequest) returns (FirstCertificatesAnswer);
+  rpc JoinFileKey(FileKeyJoinRequest) returns (CertificateAnswer);
+  rpc JoinBegin(TpmJoinRequest) returns (ChallengeAnswer);
+  rpc JoinFinish(TpmAnswerRequest) returns (CertificateAnswer);
+  rpc JoinResume(JoinResumeRequest) returns (CertificateAnswer);
+  rpc JoinRenewWithToken(RenewWithTokenRequest) returns (CertificateAnswer);
+  rpc ServerCertificate(ServerCertificateRequest) returns (CertificateAnswer);
+  rpc VolumeKey(VolumeKeyRequest) returns (VolumeKeyAnswer);
+  // The first part says whether a backup comes and its length; chunks follow.
+  rpc BackupMake(BackupRequest) returns (stream BackupPart);
+}
+
+// A variant without data.
+message Unit {}
+
+// ---- Store ----
+
+message DescribeRequest {}
+
+message Description {
+  // This replica's Raft id.
+  uint64 id = 1;
+  // The store's cluster uid: 16 bytes.
+  bytes cluster = 2;
+  // The node this controller runs on, when it has one.
+  optional string node = 3;
+  // The cluster CA's certificate (PEM): never its key.
+  string ca_certificate_pem = 4;
+  uint64 election_timeout_max_ms = 5;
+}
+
+message KeyRequest {
+  string key = 1;
+}
+
+message Versioned {
+  uint64 revision = 1;
+  bytes value = 2;
+}
+
+message Row {
+  string key = 1;
+  Versioned value = 2;
+}
+
+message GetAnswer {
+  oneof answer {
+    Versioned found = 1;
+    Unit absent = 2;
+    StoreFailure failed = 3;
+  }
+}
+
+message ListRequest {
+  string prefix = 1;
+  // The rows after this key. Unset: from the prefix's first.
+  optional string start_after = 2;
+  uint64 limit = 3;
+}
+
+message PrefixesRequest {
+  repeated string prefixes = 1;
+}
+
+// One page of rows, in key order: the rows of one page are at most
+// `torngat_proto::seam::MAX_PAGE_BYTES` encoded. A page with `failed` ends the stream, and so
+// does the last page; a stream that ends otherwise, without `last = true`, is a failure (a lost
+// connection), never a complete answer.
+message RowsPage {
+  repeated Row rows = 1;
+  bool last = 2;
+  // On the last page of a read of prefixes: the index of the last entry applied in its view.
+  // Unset on every other page, and on every page of a listing.
+  optional uint64 index = 3;
+  // Set: the read failed, and this page is the last. Unset: it did not fail.
+  optional StoreFailure failed = 4;
+}
+
+message Precondition {
+  oneof kind {
+    Unit always = 1;
+    Unit absent = 2;
+    uint64 revision = 3;
+  }
+}
+
+message PutRequest {
+  string key = 1;
+  bytes value = 2;
+  Precondition precondition = 3;
+}
+
+message DeleteRequest {
+  string key = 1;
+  Precondition precondition = 2;
+}
+
+message Condition {
+  string key = 1;
+  oneof kind {
+    Unit exists = 2;
+    Unit absent = 3;
+    uint64 revision = 4;
+  }
+}
+
+message Operation {
+  string key = 1;
+  oneof kind {
+    bytes put = 2;
+    Unit delete = 3;
+  }
+}
+
+message Transaction {
+  // The store's transaction format version, as the caller made it.
+  uint32 version = 1;
+  repeated Condition conditions = 2;
+  repeated Operation operations = 3;
+}
+
+message TransactRequest {
+  Transaction transaction = 1;
+}
+
+message WriteAnswer {
+  oneof answer {
+    uint64 revision = 1;
+    StoreFailure failed = 2;
+  }
+}
+
+message ConfirmRequest {
+  // Unset: a confirmation by the store's own bounds. Set: by these two.
+  optional ConfirmWithin within = 1;
+}
+
+message ConfirmWithin {
+  uint64 quorum_ms = 1;
+  uint64 apply_ms = 2;
+}
+
+message ConfirmAnswer {
+  oneof answer {
+    // The read index, in both forms.
+    uint64 index = 1;
+    // With `within` only.
+    UnconfirmedFailure unconfirmed = 2;
+    // Without `within` only.
+    StoreFailure failed = 3;
+  }
+}
+
+message WaitAppliedRequest {
+  uint64 index = 1;
+  uint64 within_ms = 2;
+}
+
+message WaitAppliedAnswer {
+  bool applied = 1;
+}
+
+// The rules of the two streams are at `rpc Watch`.
+message WatchRequest {
+  oneof request {
+    // First and once: the prefixes to watch.
+    PrefixesRequest subscribe = 1;
+    // "Tell me when you have sent every group up to entry i" (#144, the scheduler's "caught up"
+    // across the socket): answered by a mark of at least i.
+    uint64 progress = 2;
+  }
+}
+
+message Event {
+  string key = 1;
+  // Absent for a delete.
+  optional bytes value = 2;
+}
+
+// Every change of one log entry under the watched prefixes, in key order.
+message Group {
+  uint64 revision = 1;
+  repeated Event events = 2;
+}
+
+// The rules of the two streams are at `rpc Watch`.
+message WatchMessage {
+  oneof message {
+    // First: the store's watch exists, and a read sent after this is served after it.
+    Unit subscribed = 1;
+    Group group = 2;
+    // A mark: every group of this watch up to this entry was sent before it.
+    uint64 progress = 3;
+    // Last: the watch ended (fell behind, `watch_lagged`; closed; a progress not applied in
+    // time, `unavailable`), or in place of `subscribed`, was refused.
+    StoreFailure ended = 4;
+  }
+}
+
+message ViewRequest {}
+
+// Another member, as the leader sees it.
+message Follower {
+  uint64 id = 1;
+  // Its last matched log index. Unset: none yet.
+  optional uint64 matched = 2;
+  // The time since it last acknowledged a heartbeat or an append. Unset: never.
+  optional uint64 contact_ms = 3;
+}
+
+message ViewState {
+  uint64 id = 1;
+  bool believes_leader = 2;
+  // The leader this replica knows of. Unset: none.
+  optional uint64 leader = 3;
+  // The known leader's node and peer address, from this replica's member records. Unset: no
+  // leader known, or no record of it says.
+  optional string leader_node = 4;
+  optional string leader_address = 5;
+  bool votes = 6;
+  repeated uint64 voters = 7;
+  repeated uint64 learners = 8;
+  uint64 last_log = 9;
+  repeated Follower followers = 10;
+  // Last log index, last applied index, last snapshot's index: for diagnostics only.
+  uint64 progress_log = 11;
+  uint64 progress_applied = 12;
+  uint64 progress_snapshot = 13;
+  // Raft stopped on this replica: no change comes.
+  bool stopped = 14;
+}
+
+message LocalGetAnswer {
+  oneof answer {
+    LocalRead read = 1;
+    StoreFailure failed = 2;
+  }
+}
+
+message LocalRead {
+  // Unset: no such key.
+  optional Versioned value = 1;
+  // The last entry this replica had applied when it read. Unset: none yet.
+  optional uint64 applied_index = 2;
+}
+
+message ApplyReadIndexRequest {
+  uint64 within_ms = 1;
+}
+
+message ApplyReadIndexAnswer {
+  oneof answer {
+    uint64 index = 1;
+    // Why not: for the log only.
+    string failed = 2;
+  }
+}
+
+message ReadBehindLeaderRequest {
+  repeated string prefixes = 1;
+  uint64 within_ms = 2;
+}
+
+message FailedCondition {
+  uint64 position = 1;
+  // The key's revision just before the transaction. Unset: the key was absent.
+  optional uint64 current = 2;
+}
+
+// `torngat_store::StoreError`, variant by variant.
+message StoreFailure {
+  oneof kind {
+    Unit value_too_large = 1;
+    PreconditionFailed precondition_failed = 2;
+    ConditionFailed condition_failed = 3;
+    string invalid_transaction = 4;
+    Unit transaction_too_large = 5;
+    NotLeader not_leader = 6;
+    Unit watch_lagged = 7;
+    Unit closed = 8;
+    // No answer in time. For a write, an unknown outcome: it may still be committed, as after
+    // `closed`, `raft` or `io` (the header's "Unknown outcomes").
+    Unit unavailable = 9;
+    string raft = 10;
+    // Its text only.
+    string io = 11;
+    string refused = 12;
+  }
+}
+
+message PreconditionFailed {
+  // The key's revision. Unset: the key is absent, or its revision is not known.
+  optional uint64 current = 1;
+}
+
+message ConditionFailed {
+  repeated FailedCondition failed = 1;
+}
+
+message NotLeader {
+  // The leader this replica knows of. Unset: none.
+  optional uint64 leader = 1;
+}
+
+// `torngat_store::Unconfirmed`, variant by variant.
+message UnconfirmedFailure {
+  oneof kind {
+    NotLeader not_leader = 1;
+    string stopped = 2;
+    Unit closed = 3;
+    Unit quorum_late = 4;
+    Unit apply_late = 5;
+  }
+}
+
+// ---- Operations ----
+
+// `torngat_seam::OpError`, variant by variant.
+message OpFailure {
+  oneof kind {
+    string refused = 1;
+    // What is still on a node, each one of the names `torngat_seam::on_node` gives.
+    Holds holds = 2;
+    string conflict = 3;
+    string denied = 4;
+    string invalid = 5;
+    // Ask again: with `store`'s `unavailable`, the unknown outcome.
+    string unavailable = 6;
+    string unimplemented = 7;
+    string exists = 8;
+    string not_found = 9;
+    string exhausted = 10;
+    MemberFailure member = 11;
+    StoreFailure store = 12;
+    string internal = 13;
+    string lost = 14;
+  }
+}
+
+message Holds {
+  repeated string what = 1;
+}
+
+// A refusal by the rules of the member records (`torngat_members::MemberError`, the variants its
+// `is_refusal` names), variant by variant with its fields: it comes back as itself, its text
+// made again from them. `contended` (the records kept changing) is a refusal, as in one process,
+// not `OpFailure.conflict`. A member error that is no refusal is never one of these: the store's
+// crosses as `OpFailure.store`, the rest (a record that cannot be read, two current records of
+// one node, a key that cannot be made, a restore's or a recovery's input) as `OpFailure.internal`
+// with its text, as the operations convert them in one process; but `Members.EndWait` answers a
+// record that cannot be read and two current records of one node as `OpFailure.refused`, with
+// the error's text (its rule in one process).
+message MemberFailure {
+  oneof kind {
+    NodeMember already_member = 1;
+    Unit no_counter = 2;
+    uint64 no_record = 3;
+    uint64 removed = 4;
+    MemberInState state = 5;
+    Unit contended = 6;
+    MemberInState address_fixed = 7;
+    Unit bad_address = 8;
+    // A node's name.
+    string not_member = 9;
+    uint64 controller = 10;
+    uint64 keys_sent = 11;
+    uint64 other_key = 12;
+    // The removal record's key: a step it does not take.
+    string removal = 13;
+    BadForm bad_form = 14;
+    MemberInState not_ended = 15;
+    NodeMember not_cleared = 16;
+    NodeMember other_node = 17;
+    OtherRole other_role = 18;
+    NodeMember still_member = 19;
+    ReportAhead report_ahead = 20;
+    AlreadyEnded already_ended = 21;
+    // A role's name.
+    string no_removal_record = 22;
+  }
+}
+
+message NodeMember {
+  string node = 1;
+  uint64 id = 2;
+}
+
+message MemberInState {
+  uint64 id = 1;
+  MemberState state = 2;
+}
+
+message BadForm {
+  RecordForm what = 1;
+  string key = 2;
+}
+
+message OtherRole {
+  uint64 id = 1;
+  MemberKind kind = 2;
+  NodeRole role = 3;
+}
+
+message ReportAhead {
+  string node = 1;
+  Time reported = 2;
+  Time now = 3;
+}
+
+message AlreadyEnded {
+  uint64 id = 1;
+  EndedHow how = 2;
+  Time time = 3;
+}
+
+enum MemberState {
+  MEMBER_STATE_UNSTATED = 0;
+  MEMBER_STATE_ADDING = 1;
+  MEMBER_STATE_LEARNER = 2;
+  MEMBER_STATE_READY = 3;
+  MEMBER_STATE_VOTER = 4;
+  MEMBER_STATE_REMOVING = 5;
+  MEMBER_STATE_REMOVED = 6;
+}
+
+enum MemberKind {
+  MEMBER_KIND_UNSTATED = 0;
+  MEMBER_KIND_CONTROLLER = 1;
+  MEMBER_KIND_NON_VOTING = 2;
+}
+
+enum NodeRole {
+  NODE_ROLE_UNSTATED = 0;
+  NODE_ROLE_CONTROLLER = 1;
+  NODE_ROLE_COMPUTE = 2;
+  NODE_ROLE_STORAGE = 3;
+  NODE_ROLE_GATEWAY = 4;
+  NODE_ROLE_STANDBY_CONTROLLER = 5;
+}
+
+// What a record that is not in a form this version reads or writes is.
+enum RecordForm {
+  RECORD_FORM_UNSTATED = 0;
+  RECORD_FORM_CLEARED_MARK = 1;
+  RECORD_FORM_REMOVAL_RECORD = 2;
+  RECORD_FORM_NODE_RECORD = 3;
+}
+
+// How the wait for a removed member ended (`torngat_members::cleared::How`).
+enum EndedHow {
+  ENDED_HOW_UNSTATED = 0;
+  ENDED_HOW_REPORTED = 1;
+  ENDED_HOW_NEVER_JOINED = 2;
+  ENDED_HOW_FORGOTTEN = 3;
+  ENDED_HOW_FORCED = 4;
+  ENDED_HOW_RESTORE = 5;
+}
+
+message OpAnswer {
+  oneof answer {
+    Unit done = 1;
+    OpFailure failed = 2;
+  }
+}
+
+// A scope: the platform, an organization, or a project of one.
+message Scope {
+  oneof kind {
+    Unit platform = 1;
+    string organization = 2;
+    OrgProject project = 3;
+  }
+}
+
+message OrgProject {
+  string org = 1;
+  string project = 2;
+}
+
+message VolumeRequest {
+  Scope scope = 1;
+  string name = 2;
+  // 16 bytes.
+  bytes uid = 3;
+}
+
+message NodeRequest {
+  string node = 1;
+}
+
+// A time in UTC: seconds since 1970 and the nanoseconds after them (below 1 000 000 000).
+message Time {
+  int64 unix_seconds = 1;
+  uint32 nanos = 2;
+}
+
+message RenewalTokenRequest {
+  string node = 1;
+  // The token's record: SHA-256 of its secret (hex), never the secret.
+  string secret_sha256 = 2;
+  Time create_time = 3;
+  Time expire_time = 4;
+}
+
+message RenewalTokenAnswer {
+  oneof answer {
+    // Whether it replaced one.
+    bool replaced = 1;
+    OpFailure failed = 2;
+  }
+}
+
+message Certificate {
+  string chain_pem = 1;
+  Time not_after = 2;
+}
+
+message CertificateAnswer {
+  oneof answer {
+    Certificate certificate = 1;
+    OpFailure failed = 2;
+  }
+}
+
+message RenewCertificateRequest {
+  string node = 1;
+  // The enrollment's id: 16 bytes.
+  bytes caller = 2;
+  bytes csr_der = 3;
+}
+
+message FirstCertificatesRequest {
+  string node = 1;
+  bytes cert_der = 2;
+  bytes peer_csr_der = 3;
+  bytes controller_csr_der = 4;
+}
+
+message FirstCertificatesAnswer {
+  oneof answer {
+    FirstCertificates certificates = 1;
+    OpFailure failed = 2;
+  }
+}
+
+message FirstCertificates {
+  uint64 member = 1;
+  Certificate peer = 2;
+  // Unset: not asked for.
+  optional Certificate controller = 3;
+}
+
+message FileKeyJoinRequest {
+  string node = 1;
+  string token_id = 2;
+  bytes token_secret = 3;
+  bytes csr_der = 4;
+  // The node's address as the serving program says it: for the log only. Unset: not known.
+  optional string peer = 5;
+}
+
+message TpmJoinRequest {
+  string node = 1;
+  string token_id = 2;
+  bytes token_secret = 3;
+  bytes csr_der = 4;
+  bytes ek_cert_der = 5;
+  bytes ak_public = 6;
+  bytes node_key_public = 7;
+  // As the node sent it: the operation decodes it.
+  int32 root_disk = 8;
+}
+
+message Challenge {
+  string challenge_id = 1;
+  bytes id_object = 2;
+  bytes encrypted_secret = 3;
+  bytes nonce = 4;
+}
+
+message ChallengeAnswer {
+  oneof answer {
+    Challenge challenge = 1;
+    OpFailure failed = 2;
+  }
+}
+
+message BootQuote {
+  bytes quote = 1;
+  bytes signature = 2;
+  bytes pcr7 = 3;
+  bytes pcr11 = 4;
+  bytes event_log = 5;
+}
+
+message TpmAnswerRequest {
+  string challenge_id = 1;
+  bytes activated_secret = 2;
+  bytes certify_attest = 3;
+  bytes certify_signature = 4;
+  // Unset: the node sent none.
+  optional BootQuote boot = 5;
+  // As `FileKeyJoinRequest.peer`.
+  optional string peer = 6;
+}
+
+message JoinResumeRequest {
+  string node = 1;
+  bytes csr_der = 2;
+  // As `FileKeyJoinRequest.peer`.
+  optional string peer = 3;
+}
+
+message RenewWithTokenRequest {
+  bytes token = 1;
+  bytes csr_der = 2;
+  // As `FileKeyJoinRequest.peer`.
+  optional string peer = 3;
+}
+
+enum ServerRole {
+  SERVER_ROLE_UNSTATED = 0;
+  SERVER_ROLE_CONTROLLER = 1;
+  SERVER_ROLE_API = 2;
+}
+
+message ServerCertificateRequest {
+  ServerRole role = 1;
+  bytes csr_der = 2;
+}
+
+message VolumeKeyRequest {
+  string node = 1;
+  bytes caller = 2;
+  VolumeRequest volume = 3;
+}
+
+message VolumeKeyAnswer {
+  // The store writes proposed for the call (0, 1 or 2), a refusal's too.
+  uint32 writes = 1;
+  oneof answer {
+    bytes key = 2;
+    OpFailure failed = 3;
+  }
+}
+
+message BackupRequest {}
+
+message BackupPart {
+  oneof part {
+    // First: a backup of this many bytes follows, in chunks.
+    uint64 length = 1;
+    // First and last: there is no recovery code, so no backup.
+    Unit no_recovery_code = 2;
+    // First and last: why not.
+    OpFailure failed = 3;
+    // At most `torngat_proto::seam::MAX_BACKUP_CHUNK` bytes of the sealed backup.
+    bytes chunk = 4;
+  }
+}

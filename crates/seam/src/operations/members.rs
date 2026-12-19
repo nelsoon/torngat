@@ -129,10 +129,10 @@ pub async fn create_member(
 
 /// `Members.MarkRemoving`: member record `id`, of `kind`, marked `removing`. Checked on its own
 /// reads: its node is gone or being removed, or no longer holds the record's role (for a
-/// controller's record, the role `controller`; for a standby's, any role that makes a member);
-/// else [`OpError::Conflict`]. A record removed, or in another state or of another kind, is
-/// refused by its compare-and-swap ([`MemberError::Removed`], [`MemberError::State`]). The record
-/// as written.
+/// controller's record, the role `controller`; for a standby's, any role that makes a member: the
+/// record's kind decides, not `kind`); else [`OpError::Conflict`]. A record removed, or in another
+/// state or of another kind than `kind`, is refused by its compare-and-swap
+/// ([`MemberError::Removed`], [`MemberError::State`]). The record as written.
 pub async fn mark_member_removing(
     store: &Store,
     id: NodeId,
@@ -142,7 +142,7 @@ pub async fn mark_member_removing(
     use MemberState::*;
     let record = read_record(store, id).await?;
     let wants = live_node(store, &record.node).await?.map(|n| wanted(&n));
-    let released = match (wants, kind) {
+    let released = match (wants, record.kind) {
         (None, _) => true,
         (Some(w), MemberKind::Controller) => w != Some(MemberKind::Controller),
         (Some(w), MemberKind::NonVoting) => w.is_none(),

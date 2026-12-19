@@ -361,6 +361,13 @@ mod tests {
         Source::of(s.parse().unwrap())
     }
 
+    /// What this endpoint takes of `FinishTpmJoin` crosses the seam's socket as `Join.Finish`
+    /// (#144) with room for what the serving program adds: the seam's bound holds it.
+    #[test]
+    fn the_seam_takes_the_largest_join_finish() {
+        const { assert!(torngat_proto::seam::MAX_JOIN_FINISH_BYTES >= MAX_JOIN_REQUEST + 64 * 1024) };
+    }
+
     #[test]
     fn sources_are_ipv4_addresses_or_ipv6_64s() {
         assert_ne!(ip("192.0.2.1"), ip("192.0.2.2"));

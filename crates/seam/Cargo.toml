@@ -23,9 +23,12 @@ torngat-api = { path = "../../api" }
 torngat-keys = { path = "../keys" }
 torngat-members = { path = "../members" }
 torngat-pki = { path = "../pki" }
+# The seam's protocol (`seam.proto`), whose messages `wire` converts.
+torngat-proto = { path = "../proto" }
 torngat-store = { path = "../store" }
 
 [dev-dependencies]
+prost = "0.14"
 tempfile = "3.4"
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "time"] }
 torngat-store = { path = "../store", features = ["test-util"] }
