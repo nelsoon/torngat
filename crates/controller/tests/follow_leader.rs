@@ -1078,7 +1078,7 @@ fn list_from(three: &Three, name: &str, first: NodeId) -> ControllerList {
 /// #250 item 3 (Q396 c, owner 2026-12-18): a call made once that the leader answers `UNAVAILABLE`
 /// (here the call itself, after the leader served it) moves on to the other controllers, as
 /// before; each of them names the leader, and that hint is not followed back to the controller
-/// that already answered `UNAVAILABLE` without a hint in the round. Each controller is called
+/// that already answered an `UNAVAILABLE` other than a refusal in the round. Each controller is called
 /// once, the leader once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hint_back_to_a_controller_that_answered_is_not_followed() {

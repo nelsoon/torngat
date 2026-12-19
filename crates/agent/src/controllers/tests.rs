@@ -948,9 +948,9 @@ fn a_hinted_leader_not_ready_yet_is_dialed_again_within_its_retry_hint() {
     }
 }
 
-/// #250 item 3 (Q396 c, owner 2026-12-18): a hint back to a candidate that answered `UNAVAILABLE`
-/// without a hint in the round is not followed (no hint is spent on it); a hint to another
-/// controller still is, within the round's budget.
+/// #250 item 3 (Q396 c, owner 2026-12-18): a hint back to a candidate that answered an
+/// `UNAVAILABLE` other than a refusal in the round is not followed (no hint is spent on it); a
+/// hint to another controller still is, within the round's budget.
 #[test]
 fn a_hint_back_to_a_controller_that_answered_is_not_followed() {
     let list = [
@@ -979,10 +979,12 @@ fn a_hint_back_to_a_controller_that_answered_is_not_followed() {
     assert!(!rest.contains(&first), "{rest:?}");
 }
 
-/// Q396 c, round 2: a refusal that carries a hint is never noted, so after a leader change a
-/// hint back to the controller that refused is still followed (it may lead now). Here the first
-/// candidate names L; L, no longer the leader, names the first candidate back. Another answer
-/// than `UNAVAILABLE` ends the round's walk: it is the call's.
+/// Q396 c, round 2: a refusal of a controller that does not lead is never noted, so a hint back
+/// to the controller that refused is still followed (it may lead now, or have learned the
+/// leader). Both legs of A, then B, then A: A names B, B (no longer the leader) names A back, and
+/// A is followed. The same for a refusal without a usable address (no leader known, or an
+/// address left out): a later hint to it is followed. Another answer than `UNAVAILABLE` ends the
+/// round's walk: it is the call's.
 #[test]
 fn a_hint_back_to_a_controller_that_gave_a_hint_is_followed() {
     let list = [a("192.0.2.1:7443"), a("192.0.2.2:7443")];
@@ -997,6 +999,23 @@ fn a_hint_back_to_a_controller_that_gave_a_hint_is_followed() {
     assert!(
         !round.after_answer(&first, &denied, false),
         "the call's answer"
+    );
+
+    // A refusal that names no usable leader: not noted either.
+    let mut round = Round::new("n1", None, None, &list, None);
+    let first = round.next().unwrap();
+    for unknown in [
+        refused(None, None),
+        refused(Some("ctl-9"), Some("127.0.0.1:7443")),
+    ] {
+        assert!(round.after_answer(&first, &unknown, false), "moves on");
+    }
+    let second = round.next().unwrap();
+    assert!(round.after_answer(&second, &refused(Some("ctl-1"), Some(&first)), false));
+    assert_eq!(
+        round.next(),
+        Some(first),
+        "followed: it may know the leader now"
     );
 }
 

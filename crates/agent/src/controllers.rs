@@ -205,8 +205,8 @@ pub struct Round {
     hints: usize,
     /// The hint followed last, and its retries while it is not ready yet.
     hinted: Option<Hinted>,
-    /// The candidates noted in this round ([`Round::after_answer`]): no hint leads back to one of
-    /// them.
+    /// The candidates that answered `UNAVAILABLE` in this round, not as the refusal of a
+    /// controller that does not lead ([`Round::after_answer`]): no hint leads back to one of them.
     answered: Vec<String>,
 }
 
@@ -258,24 +258,27 @@ impl Round {
         }
     }
 
-    /// What a call made once does after `addr` answered `status` (an error): it follows the
-    /// hint of a refusal that carries one; it notes an `UNAVAILABLE` that gives none (a leader
-    /// whose store does not answer, one cut off from its quorum that still takes itself for the
-    /// leader, a refusal without a usable address, or a call cut on the way), so that a hint back
-    /// to `addr` is not followed in this round (#250, Q396 c): the followers that name it do not
-    /// send the call back there. A refusal with a hint is never noted, so a hint back to a
-    /// controller that has since become the leader is still followed. A connection that cannot be
-    /// made gives no answer and is not noted. Whether the round goes on (`false`: the answer is
-    /// the call's).
+    /// What a call made once does after `addr` answered `status` (an error). The refusal of a
+    /// controller that does not lead: its hint is followed, if it carries a usable one, and `addr`
+    /// is never noted (it may lead later in the round, or learn the leader). Any other
+    /// `UNAVAILABLE` (a leader whose store does not answer, one cut off from its quorum that still
+    /// takes itself for the leader, a call cut on the way): `addr` is noted, so that a hint back
+    /// to it is not followed in this round (#250, Q396 c): the followers that name it do not send
+    /// the call back there. A connection that cannot be made gives no answer and is not noted.
+    /// Whether the round goes on (`false`: any other answer, the call's).
     pub fn after_answer(&mut self, addr: &str, status: &tonic::Status, loopback: bool) -> bool {
-        if let Some(hint) = refusal(status, loopback).and_then(|r| r.address) {
-            self.follow(hint);
-            true
-        } else if status.code() == tonic::Code::Unavailable {
-            self.answered.push(addr.to_owned());
-            true
-        } else {
-            false
+        match refusal(status, loopback) {
+            Some(r) => {
+                if let Some(hint) = r.address {
+                    self.follow(hint);
+                }
+                true
+            }
+            None if status.code() == tonic::Code::Unavailable => {
+                self.answered.push(addr.to_owned());
+                true
+            }
+            None => false,
         }
     }
 

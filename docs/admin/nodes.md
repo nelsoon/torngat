@@ -1260,7 +1260,7 @@ controller](#end-a-removals-wait-from-the-controller)): it does not revoke the k
 
 A controller checks that its membership is current each time it starts its services. One that is already running
 when it is removed keeps its API listeners open until it is told to leave or restarts, but it serves nothing: the
-leader no longer answers it, so within 3 s of the leader applying its removal it answers every request `503` with `Retry-After`,
+leader no longer answers it, so within 3 s of its removal's commit it answers every request `503` with `Retry-After`,
 `torngat version` and a request without a key included, and the client tries its next address. It never leads, so it
 makes no change to the cluster; the other controllers serve as before.
 

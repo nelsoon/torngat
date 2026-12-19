@@ -105,8 +105,9 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   upper half of its step), within that hint and at most 10 s, before the round goes on. Calls
   made once (member certificates,
   the host target) go through the same rounds (`to_leader`); they move on after any `UNAVAILABLE`, a leader's own
-  included, and follow no hint back to a controller that answered them `UNAVAILABLE` without a hint in the round
-  (a hint back to one that refused with a hint is followed: it may lead now). The agent keeps a fence on disk (the
+  included, and follow no hint back to a controller that answered them an `UNAVAILABLE` other than the refusal of
+  a controller that does not lead in the round (a hint back to one that refused that way is followed: it may lead
+  now, or know the leader). The agent keeps a fence on disk (the
   store history and the highest revision it acted on) and refuses a comparison of that history
   below it. Only a whole round without a session waits. They connect again after a random
   wait under a cap that starts at 1 s and doubles to 20 s, reset only by a session whose stream reached
@@ -875,7 +876,7 @@ instance's link cleared (one transaction).
   the whole run, then its services once a leader is known (tried again every 30 s, the store voting meanwhile; each
   start reads its own record behind the leader's read index, and only definitive evidence that its membership
   is over stops the attempts; a controller already serving when it is removed keeps its listeners until told to
-  leave or restarted, but its copy cannot catch up with the leader, which refuses it as removed, so within 3 s of the leader applying its removal its API
+  leave or restarted, but its copy cannot catch up with the leader, which refuses it as removed, so within 3 s of its removal's commit its API
   answers every request `503` with `Retry-After`, as a member cut off from the leader does, and it never leads), reads its settings and the
   platform key's record behind the leader's read index, has its own control and API certificates signed by its own controller program (`Server.Certificate`, from a CSR of keys its serving code keeps; it asks no leader) and signs its peer certificate with the CA it holds (removing the controller certificate a leader issued it), and
   reports `status.runs_controller`.
