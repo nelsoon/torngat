@@ -137,19 +137,24 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   (`torngat_local::PROTOCOL`) is matched exactly between one node's agent and controller program.
 - The control endpoint bounds a call at 30 s (a stream only until it starts) and a node's writing
   calls (`Register`, the reports, `GetVolumeKey`) to 16 in flight, by the node's id; more wait.
-  `crates/controller/src/write_budget.rs` counts the store writes each node's calls cause against a
-  bucket of 200, refilled at 5 a second (#158): today it only counts and logs, once a minute when
-  anything moved; nothing is refused. A key request's writes (`GetVolumeKey`: its project's key
-  record and its volume's, each made once) are charged after the call, as many as `Volume.Key`
-  says it proposed, and are never refused (#144 S2-3b, owner's decision Q367 a). The setting that
-  will tune it (`platform/settings/nodewrites`, `torngat_api::settings::NodeWrites`, versioned,
-  strict reader: writes a second 1 to 50, burst 50 to 5,000, mode `count` or `enforce`, each field
-  optional; a field absent, or no record, is the release's default, 5, 200 and `enforce`, and is
-  named in the answer's `defaults`; a value that does not decode is a `500` from the API, and will
-  be the defaults for the controllers (#158, the enforcing change); `GET`/`PUT
-  /v1/platform/settings/nodewrites`, `torngat node-writes`) is read by nothing but the API yet:
-  the budget runs on its constants, counting only, until the enforcing change of #158
-  (`the_constants_are_the_settings_defaults` keeps the numbers equal).
+  `crates/controller/src/write_budget.rs` charges the store writes each node's calls cause against
+  a bucket per node (#158) and, in mode `enforce`, refuses a charged write on an empty bucket
+  (`RESOURCE_EXHAUSTED` with `torngat-retry-after-ms`, at least 1 s; the call writes nothing); it
+  logs once a minute when anything moved. A key request's writes (`GetVolumeKey`: its project's
+  key record and its volume's, each made once) are counted after the call as exempt, as many as
+  `Volume.Key` says it proposed, and are never refused (#144 S2-3b, Q367 a; #158). The budget
+  runs on the setting `platform/settings/nodewrites` (`torngat_api::settings::NodeWrites`,
+  versioned, strict reader: writes a second 1 to 50, burst 50 to 5,000, mode `count` or
+  `enforce`, each field optional; a field absent, or no record, is the release's default, 5, 200
+  and `enforce`, and is named in the answer's `defaults`; a value that does not decode is a `500`
+  from the API; `GET`/`PUT /v1/platform/settings/nodewrites`, `torngat node-writes`). The control
+  service follows it through its node index, which watches the key with the rest
+  (`NodeIndex::node_writes`): the defaults until the index is first built, then the first value
+  read replaces them and, if it differs, forgets every bucket (`WriteBudget::start`); the defaults
+  for a value that does not decode (never "no limit"); the last value while the index is rebuilt.
+  A change cuts each bucket to the new burst and raises none: they fill at the new rate
+  (`WriteBudget::set`). The constants `MODE`, `BURST`, `EVERY` equal the setting's defaults
+  (`the_constants_are_the_settings_defaults`).
 - A node is its name and its unique id (#181): its join makes one id and writes it into the node's identity
   (`NodeIdentity.node_uid`) and its record (`metadata.uid`) in the same write; `torngatd init`, for the first node,
   writes one id into both in two writes (an offline command).
@@ -483,12 +488,15 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   with no hint, up to the fifth in a row with no report taken in between, which ends the session
   as any other error does.
   `RESOURCE_EXHAUSTED` without the header is not the budget's (tonic gives that code itself, for a
-  message too large) and ends the session as before. `Register` keeps its own handling for now.
-  The controller of this release refuses nothing yet.
+  message too large) and ends the session as before. A `Register` refused for the budget waits
+  the same time (`budget::wait_after`): at a session's start it is sent again on the same
+  connection, at most three times (`budget::REGISTER_RESENDS`), then the session ends as before;
+  in the status loop nothing is sent before the wait is over, then the latest status is.
 - One wait that does follow from a held report: a volume's first format starts only once the
   controller stored `format_started` (see the volume rules), and that report costs a write. Held
   back, it delays the format, and so the start of an instance that waits for that new disk, by up
-  to the hint and its spread: about 75 s at most.
+  to the hint and its spread: about a second in this release (the controller's hint is 1 s); at
+  most 75 s if a controller asks for more.
 - Work that writes desired state or uses the CA or the platform key is leader-only: the
   scheduler's rounds, the membership reconciler, node and member certificates, joins, volume
   keys, backups, the keys given to a controller member and its `ready` step each run only once

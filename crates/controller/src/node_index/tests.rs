@@ -3083,3 +3083,62 @@ async fn an_undecodable_node_record_counts_as_registered_on_both_paths() {
     }
     store.shutdown().await.unwrap();
 }
+
+/// #158 (owner's decision of 2026-12-19): the node write budget's setting in effect, as the index
+/// hands it to the control service's budget, is the stored value as soon as the index has it, and
+/// the defaults (`enforce`, 5 a second, 200) with no record and for a value that does not decode
+/// (another version, a shape this release does not read, a value out of bounds): never "no limit",
+/// never the last value read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_setting_enforces_the_defaults() {
+    use torngat_api::settings::BudgetMode;
+    let (_dir, store) = store().await;
+    let key = keys::node_writes().unwrap();
+    let index = NodeIndex::start(store.clone());
+    let writes = index.node_writes();
+    assert!(index.sync().await);
+    assert_eq!(*writes.borrow(), Some(NodeWrites::default()), "no record");
+    let count = NodeWrites::new(Some(1), Some(50), Some(BudgetMode::Count)).unwrap();
+    let put = |value: &str| {
+        let (store, key, value) = (store.clone(), key.clone(), value.as_bytes().to_vec());
+        async move {
+            store.put(key, value, Precondition::None).await.unwrap();
+        }
+    };
+    for bad in [
+        r#"{"version":2,"mode":"count"}"#,
+        r#"{"version":1,"mode":"off"}"#,
+        r#"{"version":1,"burst":0,"mode":"count"}"#,
+        r#"{"version":1,"writes_per_second":1,"mode":"count","extra":1}"#,
+        "{not json",
+    ] {
+        put(r#"{"version":1,"writes_per_second":1,"burst":50,"mode":"count"}"#).await;
+        assert!(index.sync().await);
+        assert_eq!(
+            *writes.borrow(),
+            Some(count),
+            "the stored value, before {bad}"
+        );
+        put(bad).await;
+        assert!(index.sync().await);
+        let now = writes.borrow().unwrap();
+        assert_eq!(now, NodeWrites::default(), "{bad}");
+        assert_eq!(now.mode(), BudgetMode::Enforce, "{bad}");
+    }
+    // Deleted: the defaults too.
+    put(r#"{"version":1,"mode":"count"}"#).await;
+    assert!(index.sync().await);
+    assert_eq!(writes.borrow().map(|w| w.mode()), Some(BudgetMode::Count));
+    store.delete(key.clone(), Precondition::None).await.unwrap();
+    assert!(index.sync().await);
+    assert_eq!(*writes.borrow(), Some(NodeWrites::default()), "deleted");
+    // A new index reads a stored value at its build.
+    put(r#"{"version":1,"mode":"count"}"#).await;
+    let again = NodeIndex::start(store.clone());
+    assert!(again.sync().await);
+    assert_eq!(
+        again.node_writes().borrow().map(|w| w.mode()),
+        Some(BudgetMode::Count)
+    );
+    store.shutdown().await.unwrap();
+}
