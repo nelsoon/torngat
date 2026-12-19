@@ -264,8 +264,8 @@ async fn boot_proof_at_join_and_on_request() {
 
     // Required and accepted, but on a leader just deposed (its store reads and writes, and refuses
     // the confirmation): the boot proof passes, then the confirmation before the signature
-    // refuses the join ("retry"); the token is kept, and neither the identity nor a boot check is
-    // recorded.
+    // refuses the join (no controller leads: run again); the token is kept, and neither the
+    // identity nor a boot check is recorded.
     set_boot_policy(&e.store, &accepted).await;
     let text = e.token(None, HOUR, None).await;
     e.store.refuse_confirmations(true);
@@ -273,7 +273,7 @@ async fn boot_proof_at_join_and_on_request() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, JoinError::Refused(m) if m == "retry"),
+        matches!(&err, JoinError::Refused(m) if m == "no controller leads now, or this one cannot reach it: run the command again"),
         "{err}"
     );
     assert!(e.token_exists(&text).await);
