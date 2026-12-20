@@ -581,8 +581,10 @@ async fn mark_removing(
 ///
 /// A `Members.MakeController` whose answer is lost (an unknown outcome: a store that does not
 /// answer in time, or across the seam's socket a connection or an answer lost) is read again and
-/// asked once more in this request (owner's decision Q450 b on #144), so that a refusal still
-/// undoes the update; a second unknown outcome is answered `503`, roles stored, never undone.
+/// asked once more in this request (owner's decision Q450 b on #144). A refusal then does not
+/// undo the update (Q456 a: the first ask's write may still land): the roles stay as stored and
+/// the answer says the node was not made a controller. A second unknown outcome is answered `503`,
+/// roles stored, never undone.
 pub(crate) async fn follow_roles(
     st: &AppState,
     node: &Name,
@@ -694,6 +696,12 @@ pub(crate) async fn follow_roles(
                         let why = format!("node {node} cannot be made a controller now: {e}");
                         // `live` is the node read this round (its roles want a controller).
                         let Some(n) = live else { continue };
+                        // Asked again after a lost answer (owner's decision Q456 a): the first
+                        // ask's write may still land, so the roles stay as stored (`controller`)
+                        // and nothing is undone: whichever write lands, record and roles agree.
+                        if asked_again {
+                            return Err(not_made_controller(n, id, &why));
+                        }
                         let Some(u) = undo.filter(|u| u.generation == n.metadata.generation) else {
                             return Err(not_made_controller(n, id, &why));
                         };
@@ -724,7 +732,8 @@ pub(crate) async fn follow_roles(
                     }
                     // An unknown outcome (Q450 b): read again, and ask once more if the record is
                     // still a standby's. Made already, the next round finds a controller's; not
-                    // made, the operation answers for good. Never undone on it.
+                    // made, the operation answers for good (a refusal then undoes nothing, Q456
+                    // a). Never undone on it.
                     Err(e) if e.is_lost_answer() && !asked_again => {
                         asked_again = true;
                     }
@@ -2051,7 +2060,6 @@ mod tests {
         _dir: tempfile::TempDir,
         _over: torngat_seam::testing::OverSocket,
         store: torngat_store::Store,
-        old: Node,
         record_key: torngat_store::Key,
         record: Vec<u8>,
         answer: Result<Members, ApiError>,
@@ -2127,7 +2135,6 @@ mod tests {
             _dir: dir,
             _over: over,
             store,
-            old,
             record_key,
             record,
             answer,
@@ -2146,24 +2153,45 @@ mod tests {
         r.store.shutdown().await.unwrap();
     }
 
-    /// S2-5d A2 (ii), Q450 b with Q414 b: the operation refused and its answer was lost: asked
-    /// again, it refuses for good, and the update is undone as after a refusal answered at once.
+    /// S2-5d A2 (ii), Q450 b with Q456 a: the operation refused and its answer was lost: asked
+    /// again, it refuses; the update is not undone (the first ask's write may still land): the
+    /// roles stay as stored, nothing else is written, and the answer says the node was not made a
+    /// controller.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_refusal_after_a_lost_answer_still_undoes_the_update() {
+    async fn a_refusal_after_a_lost_answer_keeps_the_roles() {
         let r = make_controller_over_socket(false, 1).await;
         assert!(
             matches!(&r.answer, Err(ApiError::FailedPrecondition(m))
                 if m.contains("cannot be made a controller now")
-                    && m.contains("nothing of this update")),
+                    && m.contains("the roles of node n1 were stored")),
             "{:?}",
             r.answer.as_ref().err()
         );
-        assert_eq!(
-            r.node().await.spec,
-            r.old.spec,
-            "the roles as before the update"
-        );
+        assert_eq!(r.node().await.spec.roles, [Role::Controller].into());
         assert_eq!(r.record().await, r.record, "the record as it was");
+        r.store.shutdown().await.unwrap();
+    }
+
+    /// S2-5d, owner's decision Q456 a (the race of round 1's review): the first ask's write lands
+    /// after the second ask was refused. Made here once the update answered: holding the write
+    /// inside the controller program's operation would need a hook in the seam's operations. The
+    /// node's roles and its record agree then: a controller's record, the role `controller`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_first_ask_that_lands_after_a_refusal_agrees_with_the_roles() {
+        let r = make_controller_over_socket(false, 1).await;
+        assert!(r.answer.is_err());
+        let members = torngat_members::read(&r.store).await.unwrap();
+        let (id, _, _) = members.current(&Name::new("n1").unwrap()).unwrap().unwrap();
+        // The first ask's write, landing late.
+        torngat_members::make_controller(&r.store, id, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        assert!(record_of(&r.store).await.contains("Controller"));
+        assert_eq!(
+            r.node().await.spec.roles,
+            [Role::Controller].into(),
+            "the roles agree with a controller's record"
+        );
         r.store.shutdown().await.unwrap();
     }
 

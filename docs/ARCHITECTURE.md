@@ -1297,7 +1297,8 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   what `Describe` and the last view said, and fail closed without a connection. Over the second
   form the node index treats a watch it cannot open as a read that failed and tries again; only a
   refusal for its read list, or a store that closed, ends its task. A `Members.MakeController` whose answer is lost is read
-  again and asked once more in the same request (Q450 b); the other operations answer `503` at
+  again and asked once more in the same request (Q450 b), and a refusal then keeps the roles
+  (Q456 a: the first write may still land); the other operations answer `503` at
   their first unknown outcome. After a fault (another protocol number, another store, another
   user), met by the view's stream or by a call, the client no longer follows the view, and the fault can be awaited
   (`Client::faulted`); S2-6's `main` ends on it. The API has one handle, which carries
