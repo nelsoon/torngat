@@ -3234,9 +3234,12 @@ async fn the_node_index_builds_again_after_the_seam_s_connection_was_lost() {
     let index = NodeIndex::start_on(over.seam.clone(), Arc::default());
     assert!(index.sync().await);
     over.stop_server().await;
-    // Rebuilt first (being built), then unavailable while its reads fail.
-    until(|| matches!(index.view(&caller("n1"), b"cert"), View::Unavailable)).await;
-    assert_eq!(index.set_for(&n("n1")), None);
+    // Rebuilt first (being built), then unavailable while its reads fail, with no sets.
+    until(|| {
+        matches!(index.view(&caller("n1"), b"cert"), View::Unavailable)
+            && index.set_for(&n("n1")).is_none()
+    })
+    .await;
     store
         .put(
             ikey("b"),
@@ -3283,4 +3286,32 @@ async fn a_prefix_off_the_list_still_ends_the_node_index_s_task() {
     }
     drop(over);
     store.shutdown().await.unwrap();
+}
+
+/// S2-5d round 1: a store that closed ends the index's task when its watch cannot be opened
+/// again, as when its read fails: a watch refused `Closed`, or one that cannot be opened (over
+/// the seam's socket, a lost connection) once Raft stopped. Not tried again forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_closed_ends_the_node_index_s_task_at_its_watch() {
+    // Refused `Closed`.
+    let (_dir, closed) = store().await;
+    let faults = Arc::new(Faults::default());
+    let index = NodeIndex::start_on(Seam::serving(closed.clone(), None), faults.clone());
+    assert!(index.sync().await);
+    *faults.watch_fails.lock().unwrap() = Some(|| StoreError::Closed);
+    faults.lag();
+    until(|| index._task.0.is_finished()).await;
+    drop(index);
+    closed.shutdown().await.unwrap();
+
+    // Not opened while Raft stopped.
+    let (_dir2, store2) = store().await;
+    let faults = Arc::new(Faults::default());
+    let index = NodeIndex::start_on(Seam::serving(store2.clone(), None), faults.clone());
+    assert!(index.sync().await);
+    *faults.watch_fails.lock().unwrap() = Some(|| StoreError::Unavailable);
+    faults.lag();
+    until(|| matches!(index.view(&caller("n1"), b"cert"), View::Unavailable)).await;
+    store2.shutdown().await.unwrap();
+    until(|| index._task.0.is_finished()).await;
 }

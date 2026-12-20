@@ -2668,7 +2668,8 @@ async fn run(
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Opened before the read, and drained from then on: nothing written after the read is
         // missed, and the store's buffer does not run over while the index reads and builds.
-        let watch = match shared.seam.watch_any(prefixes.clone()).await {
+        let opened = shared.seam.watch_any(prefixes.clone()).await;
+        let watch = match shared.hooks.opened(opened) {
             Ok(w) => w,
             // A prefix off the serving program's read list: a fault of this build, not of the
             // store; nothing the index could serve. The task ends here without a panic, so
@@ -2678,6 +2679,9 @@ async fn run(
                 tracing::error!(error = %e, "the node index cannot watch its keys");
                 return;
             }
+            // A store that closed ends it, as a read does below: nothing will be read again.
+            Err(StoreError::Closed) => return,
+            Err(_) if shared.seam.view().changes().stopped() => return,
             // Any other error is a read that failed (over the seam's socket, a lost connection:
             // the handle's second form, #144 S2-5d): tried again after `RETRY`, as below. In the
             // first form only a refusal comes.
@@ -2942,6 +2946,8 @@ pub(crate) struct Faults {
     /// The task watches a prefix off the serving program's read list besides its own (as a build
     /// whose layout went past the list would).
     pub off_list: std::sync::atomic::AtomicBool,
+    /// The task's watches fail to open with this error, as over the seam's socket they can.
+    pub watch_fails: Mutex<Option<fn() -> StoreError>>,
     /// Makes the next confirmation wait this long before it asks the store.
     pub slow_once: Mutex<Option<Duration>>,
     /// The timing of confirmations, instead of the constants.
@@ -3071,6 +3077,21 @@ impl Hooks {
             return prefixes.into_iter().chain([Prefix::from(&k)]).collect();
         }
         prefixes
+    }
+
+    /// The opening of the task's watch, or the error a test makes it fail with
+    /// ([`Faults::watch_fails`]).
+    fn opened(
+        &self,
+        opened: Result<torngat_seam::Watch, StoreError>,
+    ) -> Result<torngat_seam::Watch, StoreError> {
+        #[cfg(test)]
+        if let Some(f) = &self.0
+            && let Some(e) = *f.watch_fails.lock().unwrap_or_else(PoisonError::into_inner)
+        {
+            return Err(e());
+        }
+        opened
     }
 
     fn hold_pump(&self) -> bool {

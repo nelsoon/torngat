@@ -135,10 +135,16 @@ pub enum OpError {
 }
 
 impl OpError {
-    /// Whether this is an unknown outcome: no answer (a store that does not answer in time;
-    /// across the seam's socket, a connection or an answer lost), so the operation may or may not
-    /// have done what it was asked. Never a refusal, never done.
-    pub fn is_unknown_outcome(&self) -> bool {
+    /// Whether its answer was lost: the store did not answer in time, or, across the seam's
+    /// socket, the connection or the answer was lost ([`StoreError::Unavailable`]). The operation
+    /// may or may not have done what it was asked, and the caller may ask again.
+    ///
+    /// Not the only unknown outcome: [`StoreError::Closed`], [`StoreError::Raft`] and
+    /// [`StoreError::Io`] may leave a write done or not too, and are left out on purpose: the
+    /// store is going away or failing, and nothing is asked again of it. Nor is
+    /// [`OpError::Unavailable`] a definite "nothing written"; it is left out because the one
+    /// caller, `Members.MakeController`'s (Q450 b), never gets it.
+    pub fn is_lost_answer(&self) -> bool {
         matches!(self, OpError::Store(StoreError::Unavailable))
     }
 }

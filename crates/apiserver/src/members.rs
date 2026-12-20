@@ -725,7 +725,7 @@ pub(crate) async fn follow_roles(
                     // An unknown outcome (Q450 b): read again, and ask once more if the record is
                     // still a standby's. Made already, the next round finds a controller's; not
                     // made, the operation answers for good. Never undone on it.
-                    Err(e) if e.is_unknown_outcome() && !asked_again => {
+                    Err(e) if e.is_lost_answer() && !asked_again => {
                         asked_again = true;
                     }
                     Err(e) => return Err(e.into()),

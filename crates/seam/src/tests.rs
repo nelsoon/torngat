@@ -1723,3 +1723,38 @@ async fn a_client_that_finds_another_store_stops_following_it() {
     assert_eq!(seam.view().known_leader(), None);
     store.shutdown().await.unwrap();
 }
+
+/// S2-5d round 1: a fault met by a call, while the view's stream still delivers, ends the view at
+/// once: no leader is believed after it, and the stream is not followed any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_met_by_a_call_ends_the_client_s_view() {
+    use crate::client::Fault;
+    let root = TempDir::new().unwrap();
+    let store = open(root.path()).await;
+    let over = crate::testing::over_socket(
+        Seam::serving(store.clone(), None),
+        std::sync::Arc::new(crate::testing::LeaderReads(store.clone())),
+        std::sync::Arc::new(|_| None),
+        torngat_store::ClusterUid::from_bytes([7; 16]),
+        "the CA's certificate".into(),
+    )
+    .await;
+    let client = over.seam.client().unwrap().clone();
+    let wait = Duration::from_secs(20);
+    tokio::time::timeout(wait, async {
+        while over.seam.view().known_leader().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut changes = over.seam.view().changes();
+    client.raise(Fault::Version("protocol 9".into()));
+    tokio::time::timeout(wait, async { while changes.changed().await {} })
+        .await
+        .unwrap();
+    assert_eq!(over.seam.view().known_leader(), None);
+    assert!(!client.following());
+    drop(over);
+    store.shutdown().await.unwrap();
+}

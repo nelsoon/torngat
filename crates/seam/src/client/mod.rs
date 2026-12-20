@@ -408,6 +408,12 @@ impl Client {
         }
     }
 
+    /// Raises `fault` as a call that met it would (tests).
+    #[cfg(test)]
+    pub(crate) fn raise(&self, fault: Fault) {
+        self.0.fault.send_replace(Some(fault));
+    }
+
     /// Whether its view's stream is still followed (tests).
     #[cfg(test)]
     pub(crate) fn following(&self) -> bool {
@@ -759,8 +765,8 @@ impl Client {
 }
 
 /// Follows the server's view while the client lives: each state received, or `None` while there
-/// is no connection, made again after a back-off; until a fault, after which it is not made
-/// again (the view stays `None` and its changes end).
+/// is no connection, made again after a back-off; until a fault (its own, or one a call met),
+/// after which it is not made again (the view stays `None` and its changes end).
 async fn follow_view(
     mut rpc: Rpc,
     seen: tokio::sync::watch::Sender<Option<Seen>>,
@@ -768,11 +774,18 @@ async fn follow_view(
     fault: Arc<tokio::sync::watch::Sender<Option<Fault>>>,
 ) {
     let mut backoff = BACKOFF.0;
+    // A fault met by a call ends the stream too: no view is believed after it.
+    let mut faulted = fault.subscribe();
     loop {
         match rpc.view(v1::ViewRequest {}).await {
             Ok(r) => {
                 let mut states = r.into_inner();
-                while let Ok(Some(state)) = states.message().await {
+                loop {
+                    let next = tokio::select! {
+                        next = states.message() => next,
+                        _ = faulted.wait_for(Option::is_some) => break,
+                    };
+                    let Ok(Some(state)) = next else { break };
                     backoff = BACKOFF.0;
                     let state = Seen::from_wire(state);
                     if state.as_ref().is_some_and(|s| s.stopped) {

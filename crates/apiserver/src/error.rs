@@ -204,6 +204,15 @@ mod tests {
         assert_eq!(a.parts().0, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
+    /// A local read whose task failed (the handle's `JoinError`, #144 S2-5d) is the store's
+    /// `Io`, here or across the seam's socket (its variant crosses): a definite failure, `500`,
+    /// never "try again".
+    #[test]
+    fn a_local_read_whose_task_failed_is_an_internal_error() {
+        let a = ApiError::from(StoreError::Io(std::io::Error::other("a task failed")));
+        assert_eq!(a.parts(), (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"));
+    }
+
     /// No leader known: `503` with `Retry-After: 1`, and a message that names no controller. The
     /// same for a controller that has not caught up (nothing was done either); any other `503`
     /// has no `Retry-After` (its outcome may be unknown).
