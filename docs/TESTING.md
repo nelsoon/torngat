@@ -184,8 +184,10 @@ the redirect's target; a connection that takes more than 5 s (TCP, TLS) counts a
 not be made. A call served that way is counted and timed as `api.<call>.moved`, apart
 from `api.<call>`, which keeps the timings of a leader's own answers; the calls after it go
 straight to the address that served it. A request whose connection fails once it may have been
-sent is not tried again elsewhere (it may have been done): it counts as an error
-(`api.<call>.err.0`), and the next call starts at the next address. Any other answer ends the
+sent, or whose answer does not come within 60 s, is not tried again elsewhere (it may have been
+done): it counts as an error (`api.<call>.err.0`), and the next call starts at the next address.
+A call that takes more than 120 s in all is ended as `api.<call>.err.0` too, without moving to
+the next address (a backstop above the bounds per address). Any other answer ends the
 call where it was given: during an election a controller that knows no leader answers `503`,
 which is not tried elsewhere and shows as `api.<call>.err.503` until a leader is elected. With
 one `--api` that does not lead, every call fails with the redirect.
@@ -229,7 +231,8 @@ one `--api` that does not lead, every call fails with the redirect.
    and `round.refused` (a refusal in a round, its hint followed or not), `round.again` (a hinted
    leader not ready yet, dialed again after a short wait), `round.unserved` (a round in which no
    controller gave a set), `controllers.list_refused` (a controller list that failed its checks,
-   ignored whole). Unlike the agent, a fake node takes its stream from the leader only,
+   ignored whole), `session.end_waits_for_report` (a stream that ended while a report pass was
+   in flight: the session ends once that pass does, as the agent's). Unlike the agent, a fake node takes its stream from the leader only,
    never from a voter (`platform/settings/nodestreams`).
 3. `torngat-loadtest api --api HOST:8443 --ca-file ca.pem --key-file admin.pem --project
    load/p1 create --prefix i- --count 25000` creates instances (64 GiB, one vCPU) through the
@@ -316,9 +319,8 @@ leader a refusal names, and `controller.recovery` is the time until every node h
 `session.gap` each node's time without one. A change of leader during a burst: start `api ...
 create`, stop the leader's `torngatd` (or its controller program) on its machine while it runs,
 then `SIGUSR2` once it ended; the creates move to the new leader (`api.create.moved` for the
-first after the change, `api.create.err.0` for those in flight at the old leader, `api.create.err.503` while no leader
-is elected), the nodes
-follow it (`leader.followed`, `session.gap`), and the phase's settle check reads the new leader's
+calls served at another address than where they started, `api.create.err.0` for those in flight
+at the old leader, `api.create.err.503` while no leader is elected), the nodes follow it (`leader.followed`, `session.gap`), and the phase's settle check reads the new leader's
 API.
 
 The controller's side is read from its debug log

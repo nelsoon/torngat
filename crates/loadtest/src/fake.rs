@@ -102,6 +102,8 @@ pub enum ApiFake {
     Drop,
     /// Takes the TCP connection and never answers its TLS handshake.
     Hang,
+    /// Reads each request and never answers it, the connection held open.
+    Silent,
 }
 
 /// A fake API on a loopback address, HTTP/1.1 over TLS; the requests it read.
@@ -138,6 +140,7 @@ pub async fn api(pki: &Pki, does: ApiFake) -> (SocketAddr, Arc<AtomicU64>) {
                                 "HTTP/1.1 307 Temporary Redirect\r\nlocation: https://192.0.2.1:8443/\r\ncontent-length: 0\r\n\r\n"
                             }
                             ApiFake::Drop => return,
+                            ApiFake::Silent => continue,
                             _ => "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}",
                         };
                         if tls.write_all(answer.as_bytes()).await.is_err() {
@@ -190,7 +193,6 @@ pub struct Fake {
     reports: Arc<AtomicU64>,
     answered: Arc<AtomicU64>,
     beats_refused: Arc<AtomicU64>,
-    streams_ended: Arc<AtomicU64>,
     compared: Arc<AtomicU64>,
 }
 
@@ -207,7 +209,6 @@ impl Fake {
             reports: Arc::default(),
             answered: Arc::default(),
             beats_refused: Arc::default(),
-            streams_ended: Arc::default(),
             compared: Arc::default(),
         };
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
@@ -271,17 +272,12 @@ impl Fake {
         self.compared.load(Ordering::SeqCst)
     }
 
-    /// `Ok` while it leads; the refusal of its mode otherwise.
     /// Heartbeats it refused naming a leader ([`Mode::BeatMoved`]).
     pub fn beats_refused(&self) -> u64 {
         self.beats_refused.load(Ordering::SeqCst)
     }
 
-    /// Streams it ended with the refusal of its mode.
-    pub fn streams_ended(&self) -> u64 {
-        self.streams_ended.load(Ordering::SeqCst)
-    }
-
+    /// `Ok` while it leads; the refusal of its mode otherwise.
     fn serves(&self) -> Result<(), tonic::Status> {
         refusal_of(*self.mode.borrow())
     }
@@ -354,7 +350,6 @@ where
 {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let mut mode = fake.mode.subscribe();
-    let ended = fake.streams_ended.clone();
     tokio::spawn(async move {
         let moved = async { mode.wait_for(|m| !m.leads()).await.map(|m| *m) };
         tokio::select! {
@@ -362,7 +357,6 @@ where
             m = moved => {
                 if let Ok(m) = m {
                     let _ = tx.send(Err(refusal_of(m).unwrap_err())).await;
-                    ended.fetch_add(1, Ordering::SeqCst);
                 }
             }
         }
@@ -425,11 +419,12 @@ impl Control for Fake {
         })))
     }
 
+    /// Counts the report as it arrives, then refuses it unless the controller leads. A report
+    /// it took in while held ([`Fake::hold_reports`]) is answered once released, whatever the
+    /// controller became meanwhile (a report the old leader accepted before it lost the lead).
     async fn report_instance(&self, _: tonic::Request<InstanceReport>) -> Answer<ReportResponse> {
-        // Counted as it arrives, refused or not.
         self.reports.fetch_add(1, Ordering::SeqCst);
         self.serves()?;
-        // A report taken in is answered once let go, whatever the controller became meanwhile.
         let _ = self.hold.subscribe().wait_for(|h| !h).await;
         self.answered.fetch_add(1, Ordering::SeqCst);
         Ok(tonic::Response::new(ReportResponse {}))

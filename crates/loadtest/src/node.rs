@@ -276,6 +276,10 @@ impl FakeNode {
                     .await;
                 stats.count(&format!("session.end.{}", s.end.label()));
                 kept.down_since.get_or_insert_with(Instant::now);
+                // Ended by `SIGUSR1` before its set: the round ends, and the next waits as usual.
+                if s.first_set.is_none() && matches!(s.end, End::Forced) {
+                    break;
+                }
                 if let Some(t) = s.first_set {
                     served = true;
                     held = Some(t.elapsed());
@@ -520,12 +524,17 @@ impl FakeNode {
             end = &mut reader => {
                 // As the agent: the report pass in flight ends first (its answer, or a
                 // refusal), then the session, with the reader's end.
+                if reporting.load(std::sync::atomic::Ordering::Relaxed) {
+                    stats.count("session.end_waits_for_report");
+                }
                 tokio::select! {
                     _ = &mut worker => {}
                     _ = reconnect.changed() => return End::Forced,
                 }
                 end
             }
+            // The worker returns `None` only once the reader ended, which the arm above takes
+            // first (`biased`): `End::Closed("sync")` is never reached.
             end = &mut worker => end.unwrap_or(End::Closed("sync")),
         }
     }
@@ -996,7 +1005,7 @@ mod tests {
             instance("n1", "a", one),
         );
         a.hold_reports(true);
-        let (node, view, _stats, _keep) = fake_node(&pki, "n1", a.addr);
+        let (node, view, stats, _keep) = fake_node(&pki, "n1", a.addr);
         let _run = Aborting(tokio::spawn(node.run()));
         until("the first report arrives", || a.reports().0 == 1).await;
         a.put(
@@ -1007,9 +1016,10 @@ mod tests {
         );
         until("the change is read", || holds(&view, two)).await;
         a.set_mode(Mode::Moved(closed().await));
-        until("the stream ended", || a.streams_ended() >= 1).await;
-        // The node reads the stream's end.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        until("the node read the stream's end", || {
+            stats.counted("session.end_waits_for_report") == 1
+        })
+        .await;
         a.hold_reports(false);
         until("the report in flight is answered", || a.reports().1 == 1).await;
         tokio::time::sleep(Duration::from_millis(500)).await;

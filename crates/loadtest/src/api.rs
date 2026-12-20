@@ -27,7 +27,17 @@ use uuid::Uuid;
 use crate::check::ApiView;
 use crate::stats::Stats;
 
-const TIMEOUT: Duration = Duration::from_secs(60);
+/// How long an address may take to answer a request sent to it (the whole answer, its body
+/// included): a request at a controller that hangs fails there, and the next call starts at the
+/// next address. Short in this crate's tests.
+const ANSWER_WITHIN: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(60)
+};
+/// The longest a call may take in all, above the bounds per address: a backstop. A call it ends
+/// does not move to the next address.
+const BACKSTOP: Duration = Duration::from_secs(120);
 /// How long a connection to one address may take (TCP, TLS, HTTP): an address that takes it and
 /// never answers (a controller stopped mid-way) is left for the next.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -149,6 +159,13 @@ impl Api {
         Ok(s)
     }
 
+    /// Whether every idle connection to address `at` is closed, none at all included (tests).
+    #[cfg(test)]
+    fn idle_closed(&self, at: usize) -> bool {
+        let idle = self.idle[at].lock().unwrap_or_else(PoisonError::into_inner);
+        idle.iter().all(|s| s.is_closed())
+    }
+
     async fn connect(&self, addr: &str) -> Result<Sender, ApiError> {
         let tcp = tokio::net::TcpStream::connect(addr).await.map_err(local)?;
         let name = ServerName::try_from(torngat_pki::API_NAME).map_err(local)?;
@@ -170,7 +187,7 @@ impl Api {
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, ApiError> {
         let started = Instant::now();
-        let r = tokio::time::timeout(TIMEOUT, self.send_any(method, path, body))
+        let r = tokio::time::timeout(BACKSTOP, self.send_any(method, path, body))
             .await
             .unwrap_or_else(|_| Err(local("timed out")));
         match &r {
@@ -248,9 +265,17 @@ impl Api {
         let pool = &self.idle[at];
         // Nothing sent yet: another address may serve it.
         let mut sender = self.ready(at).await.map_err(Miss::Elsewhere)?;
-        let resp = sender.send_request(req).await.map_err(failed)?;
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await.map_err(failed)?.to_bytes();
+        // Once sent it is never sent again: an answer that does not come in time is a failure
+        // here, and the next call starts at the next address.
+        let answer = async {
+            let resp = sender.send_request(req).await.map_err(failed)?;
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.map_err(failed)?.to_bytes();
+            Ok((status, bytes))
+        };
+        let (status, bytes) = tokio::time::timeout(ANSWER_WITHIN, answer)
+            .await
+            .map_err(|_| failed("timed out"))??;
         if !sender.is_closed() {
             pool.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -490,7 +515,9 @@ mod tests {
     }
 
     /// An idle connection that is no longer ready (the server closed it) is dropped and a new
-    /// one made to the same address: the call stays there.
+    /// one made to the same address: the call stays there. A regression guard for that stay, not
+    /// a test that failed first: the code before the change (`ed34524`, which skipped a closed
+    /// idle connection before `ready()`) passes it too.
     #[tokio::test]
     async fn a_closed_idle_connection_is_made_again_at_the_same_address() {
         let pki = Pki::new();
@@ -498,13 +525,50 @@ mod tests {
         let (other, others) = api(&pki, ApiFake::Serve).await;
         let (api, stats) = client(&pki, &[leader, other]);
         api.call("get", Method::GET, "/x", None).await.unwrap();
-        // The server closed it: the client's connection sees it.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The server closed it; waited for until the client has seen it (no idle connection
+        // there that is still open; the server's own count would not say when the client sees
+        // it). The client may have seen it before keeping the connection: none is kept then.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !api.idle_closed(0) {
+            assert!(
+                Instant::now() < deadline,
+                "the idle connection was not seen closed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         api.call("get", Method::GET, "/x", None).await.unwrap();
         assert_eq!(served.load(Ordering::SeqCst), 2);
         assert_eq!(others.load(Ordering::SeqCst), 0);
         let phase = stats.rotate("next");
         assert_eq!(phase.hists["api.get"].count, 2, "{:?}", phase.counts);
         assert!(phase.counts.is_empty(), "{:?}", phase.counts);
+    }
+
+    /// A controller that takes the request and never answers (a leader that hangs): the call
+    /// fails there within its bound per address, is not sent again, and the next call starts at
+    /// the next address.
+    #[tokio::test]
+    async fn a_leader_that_never_answers_moves_the_next_call() {
+        let pki = Pki::new();
+        let (hung, taken) = api(&pki, ApiFake::Silent).await;
+        let (leader, served) = api(&pki, ApiFake::Serve).await;
+        let (api, stats) = client(&pki, &[hung, leader]);
+        let within = Duration::from_secs(5);
+        let first = tokio::time::timeout(within, api.call("get", Method::GET, "/x", None)).await;
+        assert!(matches!(first, Ok(Err(ApiError(0, _)))), "{first:?}");
+        assert_eq!(taken.load(Ordering::SeqCst), 1);
+        assert_eq!(served.load(Ordering::SeqCst), 0, "not sent again");
+        let second = tokio::time::timeout(within, api.call("get", Method::GET, "/x", None)).await;
+        assert!(matches!(second, Ok(Ok(_))), "{second:?}");
+        assert_eq!(taken.load(Ordering::SeqCst), 1);
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        let phase = stats.rotate("next");
+        assert_eq!(
+            phase.counts.get("api.get.err.0"),
+            Some(&1),
+            "{:?}",
+            phase.counts
+        );
+        assert_eq!(phase.hists["api.get"].count, 1);
     }
 }
