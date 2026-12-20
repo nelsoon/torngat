@@ -4,11 +4,15 @@
 //! - **A lost answer is an unknown outcome**: a status in place of the answer, a lost connection,
 //!   or an answer that decodes but does not convert, is `OpError::Store(StoreError::Unavailable)`,
 //!   never a refusal and never done; `Volume.Key`'s counts 2 writes, the most it can have made
-//!   (Q384 a: the node is charged them).
+//!   (Q384 a: the node is charged them), also when the call never left (a connection lost before
+//!   it was sent): the client cannot tell the two apart.
 //! - **An operation holds its place until it ends**, in a task of its own, also when its caller
 //!   goes away, as a write does.
-//! - **A request over its message's bound** is refused without being sent
-//!   ([`OpError::Invalid`]): the serving program's endpoints bound what they take well below it.
+//! - **A request over its message's bound** is refused without being sent ([`OpError::Invalid`],
+//!   [`TOO_LARGE`]). The join endpoint bounds its messages below it (16 KiB each, the boot event
+//!   log's below its own bound), so a join never meets it; the control service bounds a CSR or a
+//!   certificate's DER only by its transport's 4 MiB, so one over 64 KiB (no real one is) is
+//!   refused here with this text, where in one process the operation would refuse it with its own.
 //! - **`Backup.Make`** takes a full reading's place; its chunks must add up to the length
 //!   announced, or the answer is lost (a backup crosses whole or not at all).
 

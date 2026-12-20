@@ -479,15 +479,12 @@ where
 /// The `Store` service, each call a call of the handle.
 struct Handler(Arc<Server>);
 
-/// An answer of several messages, all made before the first is sent.
-type Messages<T> = tokio_stream::Iter<std::vec::IntoIter<Result<T, Status>>>;
+type Pages = tokio_stream::Iter<std::vec::IntoIter<Result<v1::RowsPage, Status>>>;
 
-type Pages = Messages<v1::RowsPage>;
-
-/// `messages`, their answer holding `place` until the last is sent.
-fn stream<T>(messages: Vec<T>, place: impl Send + Sync + 'static) -> Response<Messages<T>> {
+/// `pages`, their answer holding `place` until it is sent.
+fn stream(pages: Vec<v1::RowsPage>, place: OwnedSemaphorePermit) -> Response<Pages> {
     holding(
-        tokio_stream::iter(messages.into_iter().map(Ok).collect::<Vec<_>>()),
+        tokio_stream::iter(pages.into_iter().map(Ok).collect::<Vec<_>>()),
         place,
     )
 }

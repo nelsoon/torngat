@@ -60,16 +60,6 @@ impl Ops {
 /// `Backup.Make`'s parts, as its task sends them.
 type Parts = ReceiverStream<Result<v1::BackupPart, Status>>;
 
-/// The parts of `made`, queued now: an answer of one part (the queue holds more).
-fn answered(made: Result<Option<crate::SealedBackup>, OpError>) -> Parts {
-    let (tx, rx) = tokio::sync::mpsc::channel(BACKUP_PARTS_QUEUED);
-    for part in wire::backup_parts(made) {
-        // One part: room for it.
-        let _ = tx.try_send(Ok(part));
-    }
-    ReceiverStream::new(rx)
-}
-
 #[tonic::async_trait]
 impl v1::operations_server::Operations for Ops {
     async fn volume_destroy_key(
@@ -211,9 +201,14 @@ impl v1::operations_server::Operations for Ops {
     type BackupMakeStream = Parts;
 
     async fn backup_make(&self, _: Request<v1::BackupRequest>) -> Result<Response<Parts>, Status> {
+        let (tx, rx) = tokio::sync::mpsc::channel(BACKUP_PARTS_QUEUED);
         let Ok(backup) = self.0.backups.clone().try_acquire_owned() else {
+            // One part, which the queue has room for.
             let busy = Err(OpError::Conflict(crate::BACKUP_BUSY.into()));
-            return Ok(Response::new(answered(busy)));
+            for part in wire::backup_parts(busy) {
+                let _ = tx.try_send(Ok(part));
+            }
+            return Ok(Response::new(ReceiverStream::new(rx)));
         };
         let reading = place(&self.0.readings, "full readings")?;
         let running = self.0.running()?;
@@ -221,7 +216,6 @@ impl v1::operations_server::Operations for Ops {
         let places = Arc::new((backup, reading));
         let held = places.clone();
         let seam = self.0.seam.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(BACKUP_PARTS_QUEUED);
         tokio::spawn(async move {
             let made = seam.make_backup().await;
             for part in wire::backup_parts(made) {

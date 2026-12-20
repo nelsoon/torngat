@@ -1228,27 +1228,43 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   going down, in the log's numbering), so that the scheduler can know its view caught up
   (Q403 a). The server also marks each write of a connection on that connection's watches, and
   the client returns a write only once its watches have its mark: a write's own change is in
-  each of its client's watches when it returns, as in one process. A watch's server takes a
+  each of its client's watches when it returns, as in one process. An operation sends no mark:
+  what it wrote may reach a watch after its answer, and a caller that must see it reads (none of
+  the serving program's callers reads its watch after an operation; the node index waits for a
+  read index of the leader, not for a mark). A watch's server takes a
   group from the store's watch only once its client's queue has room, so a slow reader lags
   where a watch in one process lags. A lost connection, or a server that stops, ends a watch
   with `WatchLagged` (list again); without a connection the client's view knows no leader, and
   HTTP/2's keepalive (a ping every second, three to answer) notices a server that hangs. Bounds
   per caller (`torngat_seam::bounds`; S2-7 sets the values from load runs): 2 connections, 1,024
   calls in flight and 16 watches and 2 views per connection, 4 full readings per socket, 64
-  progress requests waiting per watch; one over is refused at once (`RESOURCE_EXHAUSTED`), and
-  the client waits on its side. A call holds its place until its answer is sent, not only until
-  it is made; the client's write holds its own until the write ends, also when its caller goes
-  away, so that a write of a client of this version is never refused; an operation likewise
-  (S2-5c), each refusal inside its answer, never a status (no operation answers
-  `FAILED_PRECONDITION`, the protocol number's refusal, on which the client's program ends). A
-  lost answer of an operation is `OpError::Store(Unavailable)`, `Volume.Key`'s counted 2 writes.
+  progress requests waiting per watch, and 2,048 writes and operations running per socket, every
+  connection together, also those of a connection that was cut (so a client that reconnects
+  gets no room past them); one over is refused at once (`RESOURCE_EXHAUSTED`), and the client
+  waits on its side. A call holds its place until its answer is sent, not only until it is made;
+  the client's write holds its own until the write ends, also when its caller goes away, so that
+  a write of a client of this version is not refused while both sides give their places back
+  together; an operation likewise (S2-5c), each refusal inside its answer, never a status (no
+  operation answers `FAILED_PRECONDITION`, the protocol number's refusal, on which the client's
+  program ends). They do not always: a read its caller cancels gives the client's place back
+  before the server has seen the stream reset; a call the server's 30 s cuts gives the client's
+  place back while the server's task holds its own until the call ends; and the calls of a cut
+  connection run on while the client sends on a new one. A call sent then can be refused
+  (`RESOURCE_EXHAUSTED`, `Unavailable` to its caller). A lost answer of an operation is
+  `OpError::Store(Unavailable)`, `Volume.Key`'s counted 2 writes, also when the call never left
+  (the client cannot tell). A request over its message's bound is refused by the client unsent
+  (`OpError::Invalid`): the join endpoint's bounds are below it, but the control service's CSR
+  or certificate DER over 64 KiB is refused with the client's text, not the operation's.
   `Backup.Make` is a stream: its length, then chunks of at most 1 MiB that must add up to it; one
   at a time on the server, a second answered `conflict` with the API's text, and one of the 4
-  full readings. A read is not covered: one
-  its caller cancels gives the client's place back before the server has seen the stream reset,
-  so a call sent in that moment can be refused (`RESOURCE_EXHAUSTED`). The server's HTTP/2
-  limits are the peer listener's (`torngat_proto::http2`). When the server stops it lets calls
-  end for 30 s, then cuts the connections and removes its socket's file. Its scheduler needs two
+  full readings until its last part is sent. Its head is sent at once and its parts as the
+  backup is made (2 waiting at most), so the call's 30 s does not cut a backup, and the server
+  holds the sealed backup once, not a second copy in parts. The server's HTTP/2 limits are the
+  peer listener's (`torngat_proto::http2`). When the server stops it lets calls end and waits
+  for the writes and operations still running (also those whose caller went away), 30 s in all,
+  then cuts the connections and removes its socket's file; one still running past that is
+  logged and ends on its own, so the store must outlive the server (S2-6 stops the server
+  first; the process's exit cuts it as a crash would). Its scheduler needs two
   calls of the store beyond reads, watches and conditional writes (#157 PR B1): a barrier
   (`Store::barrier`) and a write pinned to the lead it confirmed (`Store::lead_token`,
   `Store::transact_in`); the seam carries both from S2-5d, under a later protocol number, each
