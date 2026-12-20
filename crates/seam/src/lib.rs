@@ -334,6 +334,9 @@ struct Here {
     fence: Option<Arc<fence::Table>>,
     /// What the controller program answers the scheduling caller ([`SchedulingQuestions`]).
     questions: Option<Arc<dyn SchedulingQuestions>>,
+    /// Tests: the next `Members.MakeController` held ([`Seam::with_held_make_controller`]).
+    #[cfg(feature = "test-util")]
+    held: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
 }
 
 /// What a question of [`SchedulingQuestions`] answers, later.
@@ -424,6 +427,8 @@ impl Seam {
                 backup: None,
                 fence,
                 questions: None,
+                #[cfg(feature = "test-util")]
+                held: Arc::default(),
             })),
         }
     }
@@ -502,6 +507,17 @@ impl Seam {
     pub fn with_scheduling_questions(mut self, questions: Arc<dyn SchedulingQuestions>) -> Self {
         if let Some(h) = self.here_mut() {
             h.questions = Some(questions);
+        }
+        self
+    }
+
+    /// Tests: the next `Members.MakeController` of the first form runs later, once `go` has a
+    /// permit, and answers at once that no answer came (`Unavailable`), as a call whose write is
+    /// still on its way when its connection is lost. Never in a release build.
+    #[cfg(feature = "test-util")]
+    pub fn with_held_make_controller(mut self, go: Arc<tokio::sync::Semaphore>) -> Self {
+        if let Some(h) = self.here_mut() {
+            h.held = Arc::new(std::sync::Mutex::new(Some(go)));
         }
         self
     }
@@ -878,6 +894,16 @@ impl Seam {
     pub async fn member_make_controller(&self, id: NodeId) -> Result<Record, OpError> {
         match &self.form {
             Form::Here(h) => {
+                #[cfg(feature = "test-util")]
+                if let Some(go) = h.held.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    let store = h.store.clone();
+                    tokio::spawn(async move {
+                        drop(go.acquire().await);
+                        let now = OffsetDateTime::now_utc();
+                        let _ = operations::make_member_controller(&store, id, now).await;
+                    });
+                    return Err(OpError::Store(StoreError::Unavailable));
+                }
                 operations::make_member_controller(&h.store, id, OffsetDateTime::now_utc()).await
             }
             Form::There(c) => c.member_make_controller(id).await,
