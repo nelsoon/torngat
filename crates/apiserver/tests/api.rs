@@ -1802,6 +1802,7 @@ async fn a_body_that_does_not_read_is_refused_without_repeating_it() {
     // Shaped as a line of a private key; not a real one.
     let secret = "o8hBaJm3nWq7fXr2Kd9LpE5ZsYtU1vGcHx4iMbN6eQ";
     let create = format!("{BASE}?instance_id=v");
+    let pool = format!("{POOLS}?storage_pool_id=p");
     let cases: Vec<(&str, &str, String)> = vec![
         ("POST", &create, format!(r#"{{"spec": "{secret}"}}"#)),
         (
@@ -1813,6 +1814,13 @@ async fn a_body_that_does_not_read_is_refused_without_repeating_it() {
             "POST",
             &create,
             format!(r#"{{"{secret}": 1, "spec": {{}}}}"#),
+        ),
+        // The strict reader of the stored kinds (`crud::known_only`): a valid spec and one key
+        // more.
+        (
+            "POST",
+            &pool,
+            format!(r#"{{"spec": {{"node": "n1", "driver": "lvm", "source": "data", "{secret}": 1}}}}"#),
         ),
         ("POST", &create, format!(r#"{{"spec": {secret}"#)),
         ("PUT", STREAMS, format!(r#"{{"streams": "{secret}"}}"#)),
@@ -1857,6 +1865,74 @@ async fn a_body_that_does_not_read_is_refused_without_repeating_it() {
     }
     e.store.shutdown().await.unwrap();
 }
+
+/// The answer of a body refused with axum's own text (no JSON content type, over the size
+/// limit, `handlers::body`): `400 INVALID_ARGUMENT`, and no part of `secret` in it (#257).
+async fn refused_without(app: &Router, req: Request<Body>, secret: &str) -> String {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let shown = String::from_utf8_lossy(&bytes).into_owned();
+    for part in secret.as_bytes().windows(6) {
+        let part = String::from_utf8_lossy(part);
+        assert!(!shown.contains(&*part), "answered {part:?}: {shown}");
+    }
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT", "{v}");
+    v["error"]["message"].as_str().unwrap().to_owned()
+}
+
+/// #257: the two body refusals that keep axum's text (a body without the JSON content type, a
+/// body over `MAX_BODY`) repeat nothing of the body either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_refused_for_its_type_or_size_is_not_repeated() {
+    let e = env().await;
+    let secret = "o8hBaJm3nWq7fXr2Kd9LpE5ZsYtU1vGcHx4iMbN6eQ";
+    let uri = format!("{BASE}?instance_id=v");
+    let request = |content_type: &str, body: String| {
+        Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .extension(testing::admin())
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let body =
+        format!(r#"{{"spec": {{"vcpus": 2, "memory_mib": 2048}}, "labels": {{"k": "{secret}"}}}}"#);
+    let said = refused_without(&e.app, request("text/plain", body), secret).await;
+    assert!(said.contains("Content-Type"), "{said}");
+    let big = format!(
+        r#"{{"spec": {{"vcpus": 2, "memory_mib": 2048}}, "labels": {{"k": "{}"}}}}"#,
+        secret.repeat(torngat_apiserver::MAX_BODY / secret.len() + 1)
+    );
+    let said = refused_without(&e.app, request("application/json", big), secret).await;
+    assert!(said.starts_with("invalid request body:"), "{said}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// #257: a boot setting that lists a SHA-256 twice is refused, and the answer does not repeat it
+/// (it may be a key in hex sent by mistake).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_boot_signer_listed_twice_is_not_repeated() {
+    let e = env().await;
+    let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    let body = json!({"required": false, "pk": [], "kek": [], "db": [hex, hex], "boot": []});
+    let (s, answer) = call_raw(
+        &e.app,
+        "PUT",
+        "/v1/platform/settings/boot",
+        body.to_string().into_bytes(),
+        true,
+    )
+    .await;
+    let shown = String::from_utf8_lossy(&answer);
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{shown}");
+    assert!(shown.contains("listed twice"), "{shown}");
+    assert!(!shown.contains(&hex[..16]), "{shown}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// Where the setting is stored: the key the controllers' node index reads.
 fn node_streams_key() -> torngat_store::Key {
     torngat_store::Key::new("platform", ["settings", "nodestreams"]).unwrap()
@@ -2897,13 +2973,22 @@ async fn only_an_admin_sets_the_target_host_version() {
     let (s, v) = call(&e.app, "PATCH", uri, Some(body(spec)), true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("invalid request body: it is not the JSON this request takes"),
+    assert_eq!(
+        v["error"]["message"],
+        "invalid request body: it is not the JSON this request takes (what was sent is not \
+         repeated)",
         "{v}"
     );
+    // The control: the same change without `"host_version": null` reads.
+    let (s, v) = call(
+        &e.app,
+        "PATCH",
+        uri,
+        Some(json!({"spec": {"roles": ["compute"]}})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     // Without an etag a change of the target is refused, and the node is as it was.
     let no_etag = |spec: Value| json!({"spec": spec});
     let (s, v) = call(&e.app, "PATCH", uri, Some(no_etag(ok.clone())), true).await;

@@ -602,6 +602,33 @@ async fn nodes_are_registered_and_labelled_through_the_api() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #257: a label refused by the API is not repeated: not its key (a padded base64 line of a key
+/// given as `K=`, its padding taken as the value), and not the key of a value refused (a key in
+/// hex is a valid label key).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_label_is_not_repeated() {
+    let e = Env::new().await;
+    let line = "o8hBaJm3nWq7fXr2Kd9LpE5ZsYtU1vGcHx4iMbN6eQ";
+    let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a";
+    let long = "v".repeat(256);
+    for (label, secret, says) in [
+        (format!("{line}=="), line, "label key"),
+        (format!("{hex}={long}"), hex, "label value"),
+    ] {
+        let o = e.run(&["node", "set-labels", "n1", &label]).await;
+        assert_ne!(o.code, 0, "{}", o.stdout);
+        assert!(o.stderr.contains(says), "{}", o.stderr);
+        let said = format!("{}{}", o.stdout, o.stderr).to_lowercase();
+        for part in secret.as_bytes().windows(8) {
+            let part = String::from_utf8_lossy(part).to_lowercase();
+            assert!(!said.contains(&part), "{label} printed {part:?}: {said}");
+        }
+    }
+    let o = e.ok(&["node", "get", "n1"]).await;
+    assert!(o.json()["metadata"].get("labels").is_none(), "{}", o.stdout);
+    e.store.shutdown().await.unwrap();
+}
+
 /// #167 PR 5: `node ineligible` and `node eligible`, for the node and with `--role compute`, through
 /// the API; `node list` shows the node's own placement. `set-roles`, `set-labels` and
 /// `set-host-version` send the spec back and keep a placement; `set-roles` that takes `compute`
@@ -1513,6 +1540,7 @@ async fn add_signer_takes_only_a_certificate_file() {
     assert_eq!(o.json()["boot"], json!([]), "nothing added");
     e.store.shutdown().await.unwrap();
 }
+
 /// Writes `bytes` to a new private file (0600), as `torngat admin-key new` does.
 fn write_private(path: &Path, bytes: &[u8]) {
     use std::os::unix::fs::PermissionsExt;
@@ -2792,8 +2820,8 @@ async fn pasted_key_text_is_never_printed() {
         }
     }
     // A key in hex that the boot setting holds (put there through the API: `add-signer` takes
-    // none since Q451 c): `add-signer --sha256` with it (an unknown argument) and `remove-signer`
-    // of a certificate not accepted do not repeat it (#257).
+    // none since Q451 c): `add-signer --sha256` with it (an unknown argument), `remove-signer` of
+    // a certificate not accepted and `remove-signer --sha256` of it do not repeat it (#257).
     let hex = lines[3];
     e.ok(&["boot", "set-required", "false"]).await;
     let mut setting = e.ok(&["boot", "show"]).await.json();
@@ -2810,7 +2838,7 @@ async fn pasted_key_text_is_never_printed() {
     .await;
     let pos = ["boot", "add-signer", "db", "--sha256=@"];
     let o = run(&pos, hex).await;
-    assert_eq!(o.code, 2, "{}", o.stdout);
+    assert_eq!(o.code, 2, "{}{}", o.stdout, o.stderr);
     never_printed(&o, &pos, hex);
     let signer = e.dir.path().join("signer.pem");
     std::fs::write(&signer, KNOWN_SIGNER).unwrap();
@@ -2821,6 +2849,12 @@ async fn pasted_key_text_is_never_printed() {
     never_printed(&o, &pos, hex);
     let o = e.ok(&["boot", "show"]).await;
     assert_eq!(o.json()["db"], json!([hex]), "nothing changed");
+    let pos = ["boot", "remove-signer", "db", "--sha256=@"];
+    let o = run(&pos, hex).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    never_printed(&o, &pos, hex);
+    let o = e.ok(&["boot", "show"]).await;
+    assert_eq!(o.json()["db"], json!([]), "removed");
     e.store.shutdown().await.unwrap();
 }
 

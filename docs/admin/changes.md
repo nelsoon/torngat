@@ -39,6 +39,8 @@ node; without them no update can be made.
 - A body that is not JSON, or not of the form the request takes, is refused with `400 INVALID_ARGUMENT` and the one
   message `invalid request body: it is not the JSON this request takes (what was sent is not repeated)`. Before, the
   message repeated the parser's text, which could hold values and field names from the body.
+- A refused label now says "a label key is invalid" or "a label value is invalid", without the key, and a boot
+  setting that lists a certificate twice says "db: a SHA-256 is listed twice", without the value.
 - Find what is wrong by checking the body against the request's form in the documentation.
 - Nothing to do on update.
 
