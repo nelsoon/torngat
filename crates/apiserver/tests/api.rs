@@ -4005,11 +4005,18 @@ async fn the_api_strips_a_node_uid_a_client_sends() {
 async fn a_pool_or_a_host_network_racing_a_removal_is_refused() {
     let e = env().await;
     let (mut removed, mut made, mut refusals) = (0, 0, Vec::new());
-    for round in 0..12 {
+    // The removal's lead (ms) when it starts first, doubled each time it lost with it: on a loaded
+    // machine 30 ms was not enough for it to win a round of 12 (#139). Rounds go on (up to 60)
+    // until each side won one.
+    let mut lead = 30;
+    for round in 0..60 {
+        if round >= 12 && removed > 0 && made > 0 {
+            break;
+        }
         let node = format!("r{round}");
         add_node(&e.store, &node).await;
         // Which side starts first (ms): each wins some rounds, and some rounds race close.
-        let (create_after, remove_after) = [(0, 0), (30, 0), (0, 30), (1, 2)][round % 4];
+        let (create_after, remove_after) = [(0, 0), (lead, 0), (0, 30), (1, 2)][round % 4];
         let mut tasks = Vec::new();
         for j in 0..3 {
             let pool = (
@@ -4043,6 +4050,9 @@ async fn a_pool_or_a_host_network_racing_a_removal_is_refused() {
         assert!(s == StatusCode::OK || s.is_client_error(), "{s}: {v}");
         if s != StatusCode::OK {
             refusals.push(v["error"]["message"].clone());
+            if create_after > remove_after {
+                lead = (lead * 2).min(2000);
+            }
         }
         let gone = e
             .store
