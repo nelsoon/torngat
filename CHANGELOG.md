@@ -40,6 +40,11 @@ matters.
   workflow ([verify a download](docs/admin/changes.md#verify-a-download)). The host image is not
   among them yet: it has no way to log in until first-boot setup exists. Build a lab image from
   source meanwhile ([image/README.md](image/README.md)).
+- A node busy starting, stopping or formatting keeps reading what its controller sends: changes
+  that come meanwhile are taken in at once and acted on together in the next pass, and a busy node
+  is no longer taken for stalled and sent a new comparison. Its storage takes each volume on the
+  controller's newest word, so a deletion withdrawn meanwhile is not carried out
+  ([a busy node keeps up with its controller](docs/admin/changes.md#a-busy-node-keeps-up-with-its-controller)).
 
 ### Upgrade
 

@@ -40,6 +40,29 @@ node; without them no update can be made.
   keeps its old one until its DHCP lease is renewed. Reinstall instead of updating in place when instances use
   provider networks. Private networks are not touched.
 
+## A busy node keeps up with its controller
+
+- A node reads what its controller sends while it starts, stops or formats. Before, a node busy
+  for more than a few seconds read nothing meanwhile: its controller logged "a node and the
+  controller disagree: it compares again" and sent it everything again, and the node then acted on
+  each change it had missed one after the other, which took minutes on a node with many instances
+  or volumes.
+- Changes that come while the node is busy are acted on together, as soon as the work in hand
+  ends. That work is not cut: an instance being stopped is stopped, then started again if it was
+  asked to run meanwhile.
+- When its controller asks it for a new comparison, the node starts it at once, at most once every
+  15 seconds; a repeat sooner is taken after the work in hand. Started at once, also while it is
+  busy, its log says "the controller asked for a new comparison: a new stream in this
+  session". When the leading controller changes, the node connects again once the work in hand
+  ends. When the connection is lost, the node leaves the work in hand where it is, as before (a
+  format goes on), connects again, and takes up the rest then.
+- Storage follows the newest word of the controller volume by volume, also in the middle of
+  its work: a volume deleted, or no longer listed, while the node works on its other volumes is
+  handled from its own turn on. A volume the controller no longer lists is left
+  as it is (its pool's message then counts it among the volumes the platform does not know), not
+  deleted.
+- Nothing to do on update.
+
 ## `torngat boot add-signer` takes a certificate file only
 
 - `torngat boot add-signer` no longer takes `--sha256`: give the certificate with `--cert <file>` (PEM or DER), and the
