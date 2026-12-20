@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use openraft::async_runtime::WatchReceiver;
 use time::OffsetDateTime;
 use tonic::{Code, Request};
 use torngat_proto::peer::v1::ReadIndexRequest;
@@ -572,5 +573,357 @@ async fn a_probe_takes_only_a_refusal_as_removed() {
             "{v}: a connection kept"
         );
     }
+    c.stop_all().await;
+}
+
+/// #205 item 2, on the listener: a vote, a pre-vote, an append, a hand-over and a snapshot's head
+/// whose vote is more than the bound (here 3) above this replica's term are refused before Raft
+/// sees them, and the replica's term is unchanged; at the bound, none is refused for its term.
+/// Member `x`, a voter whose own store is stopped, sends them to a follower.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vote_far_above_this_replicas_term_is_refused() {
+    use openraft::alias::{SnapshotMetaOf, VoteOf};
+    use openraft::raft::{AppendEntriesRequest, TransferLeaderRequest, VoteRequest};
+    use torngat_proto::peer::v1::election_client::ElectionClient;
+    use torngat_proto::peer::v1::replication_client::ReplicationClient;
+    use torngat_proto::peer::v1::snapshot_client::SnapshotClient;
+    use torngat_proto::peer::v1::{RaftReply, RaftRequest};
+    use torngat_store::TypeConfig;
+
+    let mut c = Cluster::new();
+    c.limits.term_jump = 3;
+    form_three(&mut c).await;
+    let all = stores(&c, &[1, 2, 3]);
+    let refs: Vec<&Store> = all.iter().collect();
+    let leader = leader_of(&refs, None).await;
+    let x = (1..=3).find(|i| *i != leader).unwrap();
+    let f = 6 - leader - x;
+    c.nodes.get_mut(&x).unwrap().stop().await;
+    let ch = dial(&c, &peer_config(&c, x, f), f, x as u8);
+    let term = || c.store(f).raft().metrics().borrow_watched().current_term;
+    let body = |v: Vec<u8>| RaftRequest {
+        envelope: Some(envelope(&c.uid, x, f)),
+        body: v,
+    };
+    fn enc<T: serde::Serialize>(v: &T) -> Vec<u8> {
+        crate::service::encode(Form::MsgpackOpenraft0_10, v).unwrap()
+    }
+    // Each call with its vote at `t`, as `x`.
+    let send = |what: &'static str, t: u64| {
+        let ch = ch.clone();
+        let candidate = VoteOf::<TypeConfig>::new(t, x);
+        let leads = VoteOf::<TypeConfig>::new_committed(t, x);
+        let request = match what {
+            "vote" | "pre-vote" => enc(&VoteRequest::<TypeConfig>::new(candidate, None)),
+            "append" => enc(&AppendEntriesRequest::<TypeConfig> {
+                vote: leads,
+                prev_log_id: None,
+                entries: vec![],
+                leader_commit: None,
+            }),
+            "hand-over" => enc(&TransferLeaderRequest::<TypeConfig>::new(leads, f, None)),
+            _ => enc(&(
+                &leads,
+                &SnapshotMetaOf::<TypeConfig> {
+                    last_log_id: None,
+                    last_membership: Default::default(),
+                },
+            )),
+        };
+        let message = body(request);
+        async move {
+            let r: Result<tonic::Response<RaftReply>, tonic::Status> = match what {
+                "vote" => ElectionClient::new(ch).vote(message).await,
+                "pre-vote" => ElectionClient::new(ch).pre_vote(message).await,
+                "hand-over" => ElectionClient::new(ch).transfer_leader(message).await,
+                "append" => ReplicationClient::new(ch).append_entries(message).await,
+                _ => {
+                    // Data that is no snapshot: refused after the head, should the head pass.
+                    let chunks =
+                        crate::network::chunks(message.envelope.unwrap(), message.body, vec![0; 8]);
+                    SnapshotClient::new(ch)
+                        .install_snapshot(tokio_stream::iter(chunks))
+                        .await
+                }
+            };
+            r.err().map(|s| (s.code(), s.message().to_owned()))
+        }
+    };
+    let far = (
+        Code::InvalidArgument,
+        crate::trust::REQUEST_TERM_TOO_FAR.to_owned(),
+    );
+    let calls = ["vote", "pre-vote", "append", "hand-over", "snapshot"];
+    let t = term();
+    assert!(t > 0);
+    for what in calls {
+        assert_eq!(send(what, t + 4).await, Some(far.clone()), "{what}");
+        assert_eq!(term(), t, "{what}: the term moved");
+    }
+    for what in calls {
+        let r = send(what, term() + 3).await;
+        assert_ne!(r, Some(far.clone()), "{what}");
+    }
+    c.stop_all().await;
+}
+
+/// An append at the term `term`, sent as member `from` to member `to` over a connection made with
+/// `config` (another certificate than `from`'s own).
+async fn send_at_with(
+    c: &Cluster,
+    config: &std::sync::Arc<rustls::ClientConfig>,
+    from: NodeId,
+    to: NodeId,
+    term: u64,
+) -> Option<String> {
+    use openraft::alias::VoteOf;
+    use openraft::raft::AppendEntriesRequest;
+    use torngat_proto::peer::v1::RaftRequest;
+    use torngat_proto::peer::v1::replication_client::ReplicationClient;
+    use torngat_store::TypeConfig;
+
+    let rpc = AppendEntriesRequest::<TypeConfig> {
+        vote: VoteOf::<TypeConfig>::new_committed(term, from),
+        prev_log_id: None,
+        entries: vec![],
+        leader_commit: None,
+    };
+    ReplicationClient::new(dial(c, config, to, from as u8))
+        .append_entries(RaftRequest {
+            envelope: Some(envelope(&c.uid, from, to)),
+            body: crate::service::encode(Form::MsgpackOpenraft0_10, &rpc).unwrap(),
+        })
+        .await
+        .err()
+        .map(|s| s.message().to_owned())
+}
+
+/// A vote request (`vote`) or an append at the term `term`, sent by member `from` to member `to`.
+async fn send_at(c: &Cluster, from: NodeId, to: NodeId, term: u64, vote: bool) -> Option<String> {
+    use openraft::alias::VoteOf;
+    use openraft::raft::{AppendEntriesRequest, VoteRequest};
+    use torngat_proto::peer::v1::RaftRequest;
+    use torngat_proto::peer::v1::election_client::ElectionClient;
+    use torngat_proto::peer::v1::replication_client::ReplicationClient;
+    use torngat_store::TypeConfig;
+
+    let ch = dial(c, &peer_config(c, from, to), to, from as u8);
+    let message = |body| RaftRequest {
+        envelope: Some(envelope(&c.uid, from, to)),
+        body,
+    };
+    let r = if vote {
+        let rpc = VoteRequest::<TypeConfig>::new(VoteOf::<TypeConfig>::new(term, from), None);
+        let body = crate::service::encode(Form::MsgpackOpenraft0_10, &rpc).unwrap();
+        ElectionClient::new(ch).vote(message(body)).await
+    } else {
+        let rpc = AppendEntriesRequest::<TypeConfig> {
+            vote: VoteOf::<TypeConfig>::new_committed(term, from),
+            prev_log_id: None,
+            entries: vec![],
+            leader_commit: None,
+        };
+        let body = crate::service::encode(Form::MsgpackOpenraft0_10, &rpc).unwrap();
+        ReplicationClient::new(ch)
+            .append_entries(message(body))
+            .await
+    };
+    r.err().map(|s| s.message().to_owned())
+}
+
+/// #205 item 2, round 2: a joining replica that already knows voters (its first data, from its
+/// named leader 1, is a membership of voters 1 and 3) takes any term from its named leader alone.
+/// Member 3, a voter of that membership the gate admits, is refused a vote and an append at the
+/// term's end, and the replica's term does not move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_replica_bounds_the_term_of_a_voter_that_is_not_its_named_leader() {
+    use std::collections::BTreeSet;
+
+    use openraft::alias::{EntryOf, LogIdOf, MembershipOf, VoteOf};
+    use openraft::impls::leader_id_adv::LeaderId;
+    use openraft::raft::AppendEntriesRequest;
+    use torngat_proto::peer::v1::RaftRequest;
+    use torngat_proto::peer::v1::replication_client::ReplicationClient;
+    use torngat_store::TypeConfig;
+
+    let mut c = Cluster::new();
+    c.limits.term_jump = 3;
+    for id in 1..=3 {
+        c.add(id, Kind::Controller).await;
+    }
+    let first = c.record(1);
+    c.start(2, Some(Bootstrap { leader: first })).await;
+    let membership = MembershipOf::<TypeConfig>::new_with_defaults(
+        vec![BTreeSet::from([1u64, 3])],
+        [] as [u64; 0],
+    );
+    let rpc = AppendEntriesRequest::<TypeConfig> {
+        vote: VoteOf::<TypeConfig>::new_committed(1, 1),
+        prev_log_id: None,
+        entries: vec![EntryOf::<TypeConfig> {
+            log_id: LogIdOf::<TypeConfig>::new(
+                LeaderId {
+                    term: 1,
+                    node_id: 1,
+                },
+                0,
+            ),
+            payload: openraft::EntryPayload::Membership(membership),
+        }],
+        leader_commit: None,
+    };
+    ReplicationClient::new(dial(&c, &peer_config(&c, 1, 2), 2, 1))
+        .append_entries(RaftRequest {
+            envelope: Some(envelope(&c.uid, 1, 2)),
+            body: crate::service::encode(Form::MsgpackOpenraft0_10, &rpc).unwrap(),
+        })
+        .await
+        .unwrap();
+    let store = c.store(2).clone();
+    until("the joining replica knows voters 1 and 3", || {
+        let m = store.raft().metrics().borrow_watched().clone();
+        m.membership_config
+            .membership()
+            .voter_ids()
+            .collect::<Vec<_>>()
+            == [1, 3]
+    })
+    .await;
+    let term = || store.raft().metrics().borrow_watched().current_term;
+    assert_eq!(term(), 1);
+    assert!(
+        !crate::wired::applied_own_addition(&store.raft().metrics().borrow_watched()),
+        "still joining"
+    );
+    let far = Some(crate::trust::REQUEST_TERM_TOO_FAR.to_owned());
+    assert_eq!(send_at(&c, 3, 2, u64::MAX, true).await, far, "a vote");
+    assert_eq!(send_at(&c, 3, 2, u64::MAX, false).await, far, "an append");
+    assert_eq!(term(), 1, "the term moved");
+    // Inside the bound, member 3's vote reaches Raft (the gate admits it), which answers it.
+    assert_eq!(send_at(&c, 3, 2, 4, true).await, None);
+    c.stop_all().await;
+}
+
+/// #205 item 2, round 2 (A1), the listener's wiring of the bound: a replica that is not joining
+/// (no bootstrap), at a small term (its only other voter is off: after the election its
+/// initialization starts, pre-votes fail and its term stays), refuses a vote at 2^40 and its term
+/// does not move; a vote inside the bound reaches Raft. Term 0 itself is not reached here: the
+/// initialization's election makes it 1, and a restart shows 0 only until the core has read its
+/// vote (the pure function's test covers it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_is_not_joining_refuses_a_far_vote_at_a_small_term() {
+    let mut c = Cluster::new();
+    c.limits.term_jump = 3;
+    for id in 1..=2 {
+        c.add(id, Kind::Controller).await;
+    }
+    c.start(2, None).await;
+    init_voters(c.store(2), &[1, 2]).await;
+    let term = || c.store(2).raft().metrics().borrow_watched().current_term;
+    let t = term();
+    assert!(t <= 1, "{t}");
+    let far = Some(crate::trust::REQUEST_TERM_TOO_FAR.to_owned());
+    assert_eq!(send_at(&c, 1, 2, 1 << 40, true).await, far);
+    assert_eq!(term(), t, "the term moved");
+    // Inside the bound the vote reaches Raft, which answers it (granted or not).
+    assert_eq!(send_at(&c, 1, 2, t + 3, true).await, None);
+    c.stop_all().await;
+}
+
+/// #205 item 2, round 3: once a replica has applied its own addition, its named leader's term is
+/// bounded like any voter's: a far append from it is refused and the term does not move. Without
+/// the joining guard of `Authority::leads_joining`, it would be taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_replica_bounds_its_named_leaders_term() {
+    let mut c = Cluster::new();
+    c.limits.term_jump = 3;
+    for id in 1..=2 {
+        c.add(id, Kind::Controller).await;
+    }
+    c.start(1, None).await;
+    lead_alone(c.store(1)).await;
+    let first = c.record(1);
+    c.start(2, Some(Bootstrap { leader: first })).await;
+    c.store(1)
+        .raft()
+        .add_learner(2, Node::default(), true)
+        .await
+        .unwrap();
+    let store = c.store(2).clone();
+    until("the replica applied its own addition", || {
+        crate::wired::applied_own_addition(&store.raft().metrics().borrow_watched())
+    })
+    .await;
+    let term = || store.raft().metrics().borrow_watched().current_term;
+    let t = term();
+    assert_eq!(
+        send_at(&c, 1, 2, 1 << 40, false).await,
+        Some(crate::trust::REQUEST_TERM_TOO_FAR.to_owned())
+    );
+    assert_eq!(term(), t, "the term moved");
+    c.stop_all().await;
+}
+
+/// #205 item 2, round 3: a joining replica takes any term from the leader introduced to it, under
+/// the key it was introduced with: member 3, introduced (its node and key), has its far append
+/// taken. Under another key the same id is refused (here by the gate: no record, no introduction
+/// takes that key) and its term is not taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_replica_takes_any_term_from_its_introduced_leader_under_its_key() {
+    let mut c = Cluster::new();
+    c.limits.term_jump = 3;
+    for id in 1..=3 {
+        c.add(id, Kind::Controller).await;
+    }
+    let first = c.record(1);
+    c.start(2, Some(Bootstrap { leader: first })).await;
+    let store = c.store(2).clone();
+    let term = || store.raft().metrics().borrow_watched().current_term;
+    assert_eq!(term(), 0);
+    assert!(c.introductions.hold(c.record(3), std::time::Instant::now()));
+    // Under another key: a certificate for member 3's node, another key.
+    let other = Cred::new(&c.ca, "m3", OffsetDateTime::now_utc());
+    let config = h2(torngat_pki::member::peer_client_config(
+        c.ca.cert_der(),
+        other.cert(&c.ca),
+        &c.creds[&2].node,
+        &c.creds[&2].spki(),
+    )
+    .unwrap());
+    assert_eq!(
+        send_at_with(&c, &config, 3, 2, 1 << 40).await,
+        Some(Refusal::KeyChanged.to_string())
+    );
+    assert_eq!(term(), 0, "taken under another key");
+    // The rule itself, whatever the gate does first: the introduced id under another key does
+    // not lead this joining replica.
+    let first = c.record(1);
+    let joining = c
+        .authority(&store)
+        .with_bootstrap(Bootstrap { leader: first });
+    let as_3 = |spki_sha256: String| crate::auth::Caller { id: 3, spki_sha256 };
+    assert!(joining.leads_joining(&as_3(c.creds[&3].spki())));
+    assert!(!joining.leads_joining(&as_3(other.spki())));
+    assert_eq!(send_at(&c, 3, 2, 1 << 40, false).await, None);
+    until("the introduced leader's term taken", || term() == 1 << 40).await;
+    c.stop_all().await;
+}
+
+/// A joining replica (bootstrap not ended) takes its named leader's append at any term, here
+/// 2^40 (at term 0: it has heard no leader before its first data).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_replica_takes_its_named_leaders_append_at_any_term() {
+    let mut c = Cluster::new();
+    c.limits.term_jump = 3;
+    c.add(1, Kind::Controller).await;
+    c.add(2, Kind::Controller).await;
+    let first = c.record(1);
+    c.start(2, Some(Bootstrap { leader: first })).await;
+    assert_eq!(c.store(2).raft().metrics().borrow_watched().current_term, 0);
+    assert_eq!(send_at(&c, 1, 2, 1 << 40, false).await, None);
+    until("the joining replica took the term", || {
+        c.store(2).raft().metrics().borrow_watched().current_term == 1 << 40
+    })
+    .await;
     c.stop_all().await;
 }
