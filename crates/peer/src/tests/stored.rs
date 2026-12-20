@@ -972,6 +972,70 @@ async fn a_read_still_running_holds_no_later_miss_for_its_wait() {
     store.shutdown().await.unwrap();
 }
 
+/// #205 C2c, round 2: misses at once are answered by one refresh, however many. The store never
+/// reports its membership applied (each refresh waits its whole bound before it reads) and its
+/// reads return. Four misses at once: the first refresh waits its bound and reads; the others,
+/// which waited on the lock for it, then return at once, decided from the copy it left. Before,
+/// a refresh's time was its start, so each later miss found it more than `MIN_REFRESH` old and
+/// waited the whole bound again in turn (four bounds for the last) and read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn misses_at_once_are_answered_by_one_refresh() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n9) = (Cred::new(&c.ca, "c1", now), Cred::new(&c.ca, "n9", now));
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let real = StoredRoster::local_read(store.clone());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let read: crate::stored::Read = {
+        let reads = reads.clone();
+        Arc::new(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            real()
+        })
+    };
+    let never: crate::stored::CaughtUp = Arc::new(|| Box::pin(futures::future::pending()));
+    let bound = Duration::from_millis(400);
+    let quiet = store.watch(torngat_store::Prefix::new("compute", ["nothing"]).unwrap());
+    let roster = StoredRoster::start_reading_with(
+        Some(quiet),
+        read,
+        crate::stored::MIN_REFRESH,
+        Some((never, bound)),
+    );
+    shows(&roster, "the first member", |m| m.by_id(1).is_some()).await;
+    let gate =
+        Arc::new(Authority::new(store.clone(), c.uid, roster.clone()).with_clock(c.skew.clock()));
+    let n9_certs = certs(&c, &n9);
+    let from = reads.load(Ordering::SeqCst);
+    let started = Instant::now();
+    let misses: Vec<_> = (0..4)
+        .map(|_| {
+            let (g, certs) = (gate.clone(), n9_certs.clone());
+            tokio::spawn(async move {
+                let mut who = crate::Who::Unknown;
+                g.admit_refreshing(Some(&certs), Call::ReadIndex, &mut who)
+                    .await
+            })
+        })
+        .collect();
+    for m in misses {
+        assert_eq!(
+            m.await.unwrap(),
+            Err(Refusal::NotMember),
+            "decided from the copy"
+        );
+    }
+    assert!(
+        started.elapsed() < bound * 2,
+        "the last miss waited {:?}",
+        started.elapsed()
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), from + 1, "one read for all");
+    store.shutdown().await.unwrap();
+}
+
 /// The bootstrap latch is one per replica: a listener made again for a replica whose latch has
 /// closed takes no bootstrap leader, even while the replica knows no voter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

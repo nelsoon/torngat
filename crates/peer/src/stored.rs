@@ -157,9 +157,10 @@ impl Roster for StoredRoster {
 
     /// The read is waited for at most [`REFRESH_READ_WAIT`]: past it the copy stays, the refresh
     /// ends and the read, which cannot be stopped, keeps any other from starting until it returns.
-    /// A later miss waits at most for the refresh in progress (its wait, and its read's bound),
-    /// then decides from the copy: once it holds the lock, it returns at once while that read runs,
-    /// before its own wait for the membership.
+    /// A later miss waits for the refresh in progress (its wait, and its read's bound), then
+    /// decides from the copy: once it holds the lock it returns at once while that read runs, and
+    /// within `every` of that refresh's end (a refresh's end counts as its start does), before its
+    /// own wait for the membership.
     fn refresh(&self) -> futures::future::BoxFuture<'_, ()> {
         Box::pin(async move {
             let Some(read) = self.read.get().cloned() else {
@@ -176,49 +177,59 @@ impl Roster for StoredRoster {
                 return;
             }
             *last = Some(std::time::Instant::now());
-            // Starts no read: the records the membership names are there to read once applied.
-            if let Some(caught_up) = self.caught_up.get() {
-                let _ = tokio::time::timeout(self.catch_up, caught_up()).await;
-            }
-            if self.ended() {
-                return;
-            }
-            let Some(reading) = Busy::start(&self.reading) else {
-                return;
-            };
-            let read = move || {
-                let _reading = reading;
-                read()
-            };
-            let failed =
-                match tokio::time::timeout(REFRESH_READ_WAIT, tokio::task::spawn_blocking(read))
-                    .await
-                {
-                    Ok(Ok(Ok((rows, index)))) => {
-                        self.set_view(rows, index);
-                        return;
-                    }
-                    Ok(Ok(Err(e))) => e,
-                    Ok(Err(e)) => e.to_string(),
-                    Err(_) => {
-                        if let Some(held) = self.log.due("refresh timed out", crate::Who::Unknown) {
-                            tracing::warn!(
-                                held,
-                                "member records could not be read again in time: the copy is kept"
-                            );
-                        }
-                        return;
-                    }
-                };
-            if let Some(held) = self.log.due("refresh failed", crate::Who::Unknown) {
-                tracing::warn!(error = %failed, held,
-                    "member records cannot be read again on a miss: the copy is kept");
-            }
+            self.wait_and_read(read).await;
+            // Its end counts too: a miss that waited on the lock for this refresh is answered by
+            // it (from the copy it left), and does not start another wait and read in turn.
+            *last = Some(std::time::Instant::now());
         })
     }
 }
 
 impl StoredRoster {
+    /// A refresh's wait for the membership (starting no read), then its read, bounded.
+    async fn wait_and_read(&self, read: Read) {
+        // Starts no read: the records the membership names are there to read once applied.
+        if let Some(caught_up) = self.caught_up.get() {
+            let _ = tokio::time::timeout(self.catch_up, caught_up()).await;
+        }
+        if self.ended() {
+            return;
+        }
+        let Some(reading) = Busy::start(&self.reading) else {
+            return;
+        };
+        let read = move || {
+            let _reading = reading;
+            read()
+        };
+        let failed = match tokio::time::timeout(
+            REFRESH_READ_WAIT,
+            tokio::task::spawn_blocking(read),
+        )
+        .await
+        {
+            Ok(Ok(Ok((rows, index)))) => {
+                self.set_view(rows, index);
+                return;
+            }
+            Ok(Ok(Err(e))) => e,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => {
+                if let Some(held) = self.log.due("refresh timed out", crate::Who::Unknown) {
+                    tracing::warn!(
+                        held,
+                        "member records could not be read again in time: the copy is kept"
+                    );
+                }
+                return;
+            }
+        };
+        if let Some(held) = self.log.due("refresh failed", crate::Who::Unknown) {
+            tracing::warn!(error = %failed, held,
+                "member records cannot be read again on a miss: the copy is kept");
+        }
+    }
+
     /// The source filter's miss: a refresh started on a task of its own, never waited for (the
     /// accept loop must not wait), at most one at a time; the connection is decided from the copy
     /// as it is, and a dialer that is refused tries again.
