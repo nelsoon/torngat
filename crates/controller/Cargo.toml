@@ -11,8 +11,9 @@ publish = false
 [features]
 # Enables the TPM end-to-end test (needs the tpm2-tss libraries and a TPM or swtpm).
 tpm-tests = ["torngat-agent/tpm", "torngat-agent/tpm-test-util"]
-# What this crate's integration tests play a node with (`Links::answer_proofs`); never in a
-# release build (`cargo build -p torngatd`).
+# What this crate's integration tests play a node with (`Links::answer_proofs`), and the seam's
+# handle over a socket (`torngat_seam::testing`); never in a release build
+# (`cargo build -p torngatd`).
 test-util = ["torngat-seam/test-util"]
 
 [[test]]

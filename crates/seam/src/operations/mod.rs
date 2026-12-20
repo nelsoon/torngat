@@ -134,6 +134,15 @@ pub enum OpError {
     Lost(String),
 }
 
+impl OpError {
+    /// Whether this is an unknown outcome: no answer (a store that does not answer in time;
+    /// across the seam's socket, a connection or an answer lost), so the operation may or may not
+    /// have done what it was asked. Never a refusal, never done.
+    pub fn is_unknown_outcome(&self) -> bool {
+        matches!(self, OpError::Store(StoreError::Unavailable))
+    }
+}
+
 impl From<torngat_members::MemberError> for OpError {
     /// By the error's kind (#144 S2-3c, owner's decision on review round 1): a refusal
     /// ([`torngat_members::MemberError::is_refusal`], which sorts every variant) is

@@ -256,7 +256,8 @@ pub struct Seam {
 
 #[derive(Clone)]
 enum Form {
-    Here(Here),
+    /// Shared: the handle is cloned for every call the server serves.
+    Here(Arc<Here>),
     There(client::Client),
 }
 
@@ -334,13 +335,13 @@ impl Seam {
     pub fn serving(store: Store, node: Option<Name>) -> Self {
         Self {
             caller: Caller::Serving,
-            form: Form::Here(Here {
+            form: Form::Here(Arc::new(Here {
                 store,
                 node,
                 operations: None,
                 platform: None,
                 backup: None,
-            }),
+            })),
         }
     }
 
@@ -365,7 +366,7 @@ impl Seam {
     /// The first form's own fields, to be given an operation; `None` in the second.
     fn here_mut(&mut self) -> Option<&mut Here> {
         match &mut self.form {
-            Form::Here(h) => Some(h),
+            Form::Here(h) => Some(Arc::make_mut(h)),
             Form::There(_) => None,
         }
     }

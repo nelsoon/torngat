@@ -1185,8 +1185,10 @@ no second program yet (S2-5, S2-6). The seam's contract exists since S2-5a
 (`crates/proto/proto/seam.proto`, protocol 4 since S2-5d, with its conversions in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
-`torngat_seam::client`), that only tests run yet. The scheduling code still calls the store
-itself (S2-4); the scheduling caller's calls and socket come after S2-4.
+`torngat_seam::client`), that only tests run yet. The handle has two forms since S2-5d; the
+running controller uses the first (the store in its own process), and the second, the seam's
+client (`Seam::connected`), is what S2-6's serving program will run on. The scheduling code
+still calls the store itself (S2-4); the scheduling caller's calls and socket come after S2-4.
 What exists of step 2 is this description, the handle, and a test that maps the code onto it
 (`crates/torngatd/tests/store_sides.rs`, below). The rest is built in the pull requests of #144
 step 2, each of which updates this section. Decided by the owner on #144: Q284 to Q292, Q289 e
@@ -1286,6 +1288,20 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program
   for `status.scheduler`: in one process today it is a shared handle in memory
   (`torngat_seam::SchedulerStatusHandle`).
+  Since S2-5d the client is the second form of `Seam`, one type with the first: the serving code
+  compiles against it unchanged and runs over either. The second form holds no store, checks no
+  list and takes no operation of its own (`with_operations` and the two others leave it as it
+  is): the server's handle, of the first form, does both. `watch_any` and `local_get` are
+  asynchronous in both forms (the first makes its blocking local read off the async threads), and
+  give one `Watch` and one `LocalRead` of the seam's crate; the view and its changes come from
+  what `Describe` and the last view said, and fail closed without a connection. Over the second
+  form the node index treats a watch it cannot open as a read that failed and tries again; only a
+  refusal for its read list ends its task. A `Members.MakeController` whose answer is lost is read
+  again and asked once more in the same request (Q450 b); the other operations answer `503` at
+  their first unknown outcome. After a fault (another protocol number, another store, another
+  user) the client no longer follows the view, and the fault can be awaited
+  (`Client::faulted`); S2-6's `main` ends on it. The API has one handle, which carries
+  `Backup.Make` (`Backup::through`).
 - **Named operations** (the only way to the keys): `Join.*` (`Join.FileKey`, `Join.Begin`,
   `Join.Finish`, `Join.Resume`, `Join.RenewWithToken`), `Node.RenewCertificate`, `Member.FirstCertificates`, `Volume.Key`, `Server.Certificate`,
   `Backup.Make`, `Members.*` (`Members.Create`, `Members.MarkRemoving`, `Members.Renew`,

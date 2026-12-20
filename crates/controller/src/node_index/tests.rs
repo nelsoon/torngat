@@ -3145,7 +3145,16 @@ async fn an_unreadable_setting_enforces_the_defaults() {
 // ---------- Over the handle's second form (#144 S2-5d) ----------
 
 /// The handle over a socket of `store` (its second form), the server's handle the first form.
+/// Node `n1`'s record is written first, of the id its instances carry (#181).
 async fn over_socket(store: &Store) -> torngat_seam::testing::OverSocket {
+    store
+        .put(
+            keys::node(&n("n1")).unwrap(),
+            node_record("n1", node_uid("n1")),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
     torngat_seam::testing::over_socket(
         Seam::serving(store.clone(), None),
         Arc::new(torngat_seam::testing::LeaderReads(store.clone())),
@@ -3225,11 +3234,9 @@ async fn the_node_index_builds_again_after_the_seam_s_connection_was_lost() {
     let index = NodeIndex::start_on(over.seam.clone(), Arc::default());
     assert!(index.sync().await);
     over.stop_server().await;
-    until(|| index.set_for(&n("n1")).is_none()).await;
-    assert!(matches!(
-        index.view(&caller("n1"), b"cert"),
-        View::Unavailable
-    ));
+    // Rebuilt first (being built), then unavailable while its reads fail.
+    until(|| matches!(index.view(&caller("n1"), b"cert"), View::Unavailable)).await;
+    assert_eq!(index.set_for(&n("n1")), None);
     store
         .put(
             ikey("b"),

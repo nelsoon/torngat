@@ -725,7 +725,7 @@ pub(crate) async fn follow_roles(
                     // An unknown outcome (Q450 b): read again, and ask once more if the record is
                     // still a standby's. Made already, the next round finds a controller's; not
                     // made, the operation answers for good. Never undone on it.
-                    Err(OpError::Store(torngat_store::StoreError::Unavailable)) if !asked_again => {
+                    Err(e) if e.is_unknown_outcome() && !asked_again => {
                         asked_again = true;
                     }
                     Err(e) => return Err(e.into()),
@@ -1935,6 +1935,21 @@ mod tests {
         }
     }
 
+    /// A state on `store`: its handle the second form when `over` (with the server's socket),
+    /// else the first.
+    async fn state_of(
+        store: &torngat_store::Store,
+        dir: &std::path::Path,
+        over: bool,
+    ) -> (AppState, Option<torngat_seam::testing::OverSocket>) {
+        if over {
+            let (st, s) = crate::testing::state_over_socket(store, dir).await;
+            (st, Some(s))
+        } else {
+            (crate::testing::state(store, dir), None)
+        }
+    }
+
     /// The member updates of the API on a fresh store, through the first form of the handle or,
     /// `over`, the second: what each step answers and what the store holds after it.
     async fn member_updates(over: bool) -> Vec<String> {
@@ -1942,13 +1957,7 @@ mod tests {
         // A role given (a record made), its peer address set, a renewal.
         let dir = tempfile::TempDir::new().unwrap();
         let store = race_env(dir.path(), serde_json::json!(["standby-controller"])).await;
-        let (st, socket) = match over {
-            true => {
-                let (st, s) = crate::testing::state_over_socket(&store, dir.path()).await;
-                (st, Some(s))
-            }
-            false => (crate::testing::state(&store, dir.path()), None),
-        };
+        let (st, socket) = state_of(&store, dir.path(), over).await;
         let n1 = Name::new("n1").unwrap();
         trace.push(format!(
             "{:?}",
@@ -1977,13 +1986,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = race_env(dir.path(), serde_json::json!(["standby-controller"])).await;
         boot_setting(&store, true).await;
-        let (st, socket) = match over {
-            true => {
-                let (st, s) = crate::testing::state_over_socket(&store, dir.path()).await;
-                (st, Some(s))
-            }
-            false => (crate::testing::state(&store, dir.path()), None),
-        };
+        let (st, socket) = state_of(&store, dir.path(), over).await;
         follow_roles(&st, &n1, None).await.unwrap();
         let (id, _, _) = torngat_members::read(&store)
             .await
