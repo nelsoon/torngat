@@ -439,7 +439,7 @@ answer!(FirstCertificates => FirstCertificatesAnswer, first_certificates_answer,
 answer!(Challenge => ChallengeAnswer, challenge_answer, Challenge);
 
 /// `Volume.Key`'s answer: the writes it proposed (0, 1 or 2; any other count is refused) and the
-/// key (32 bytes), moved into a `torngat_keys::Secret`, or the refusal.
+/// key (32 bytes), received whole as a `torngat_keys::Secret`, or the refusal.
 impl Wire for VolumeKeyAnswer {
     type Message = v1::VolumeKeyAnswer;
     fn to_wire(self) -> v1::VolumeKeyAnswer {
@@ -469,7 +469,7 @@ impl Wire for VolumeKeyAnswer {
                 if !whole {
                     return Err(refused("a key that is not 32 bytes"));
                 }
-                Ok(torngat_keys::Secret::from_bytes(key))
+                Ok(torngat_keys::Secret::received(key))
             }
             Answer::Failed(e) => Err(OpError::from_wire(e)?),
         };
