@@ -70,11 +70,11 @@ test_names() { # REF FILE...: one name per line
         return out
       }
       # An `r` at i starts a raw string when it is not the end of a name, or is one after a `b`
-      # or `c` that is not (`br"…"`, `cr"…"`).
+      # or `c` that is not (`br"…"`, `cr"…"`). A byte of 128 or more is part of a name (`ér`).
       function raw_start(s, i,    p) {
         p = i > 1 ? substr(s, i - 1, 1) : ""
         if (p ~ /[bc]/) p = i > 2 ? substr(s, i - 2, 1) : ""
-        return p !~ /[A-Za-z0-9_]/
+        return p !~ /[A-Za-z0-9_]|[^\001-\177]/
       }
       function nesting(s) { return gsub(/[[(]/, "", s) - gsub(/[])]/, "", s) }
       BEGIN { fnre = "(^|[^A-Za-z0-9_])fn [A-Za-z0-9_]+" }
@@ -116,12 +116,21 @@ lab=$(git diff -U0 "$base" HEAD -- 'crates/agent/tests/*.rs' | grep -E '^\+[^+]'
 # Code that never compiles hides a test, or whatever it guards.
 off=$(grep -E '^\+[^+]' <<<"$diff" | grep -cE 'cfg\([[:space:]]*(any\([[:space:]]*\)|false|not\([[:space:]]*all\([[:space:]]*\)[[:space:]]*\))[[:space:]]*\)' || true)
 (( off > 0 )) && fail+=("adds $off cfg(any()), cfg(not(all())) or cfg(false)")
-# Also a `feature = "name"` no Cargo.toml declares under [features] (`feature = "never"`): it is
-# never on. Lines that are only a comment are not looked at. One list for the whole tree, not one
-# per crate: the lines are read as text, and a test that holds another crate's code in a string
+# Also a `feature = "name"` no Cargo.toml declares (`feature = "never"`): it is never on. Declared
+# are the keys under [features] and the optional dependencies (an implicit feature each; one
+# written `{ …, optional = true }` on its line, or as a `[…dependencies.name]` table). Lines that
+# are only a comment are not looked at. One list for the whole tree, not one per crate: the lines
+# are read as text, and a test that holds another crate's code in a string
 # (crates/torngatd/tests/store_sides.rs) names that crate's features.
-if declared=$(git ls-files -z '*Cargo.toml' | xargs -r0 awk '/^\[/ { f = ($0 == "[features]") }
-    f && /^[A-Za-z0-9_-]+[[:space:]]*=/ { sub(/[[:space:]]*=.*/, ""); print }'); then
+if declared=$(git ls-files -z '*Cargo.toml' | xargs -r0 awk '
+    /^\[/ {
+      f = ($0 == "[features]"); d = ($0 ~ /dependencies\]$/); t = ""
+      if (match($0, /dependencies\.[A-Za-z0-9_-]+\]$/)) t = substr($0, RSTART + 13, RLENGTH - 14)
+    }
+    (f || d && /optional[[:space:]]*=[[:space:]]*true/) && /^[A-Za-z0-9_-]+[[:space:]]*=/ {
+      sub(/[[:space:]]*=.*/, ""); print
+    }
+    t != "" && /^optional[[:space:]]*=[[:space:]]*true/ { print t }'); then
   unknown=$(grep -E '^\+[^+]' <<<"$diff" | grep -vE '^\+[[:space:]]*//' \
     | grep -oE 'feature[[:space:]]*=[[:space:]]*"[^"]*"' | sed -E 's/.*"([^"]*)"/\1/' | sort -u \
     | grep -vxFf <(printf '%s\n' "$declared") | tr '\n' ' ' || true)

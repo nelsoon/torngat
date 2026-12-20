@@ -73,7 +73,11 @@ pub struct Consoles {
     read: Arc<Read>,
     open: Arc<Open>,
     within: Within,
+    /// For tests: told why each session ended ([`Consoles::with_ended`]).
+    ended: Option<Arc<Ended>>,
 }
+
+type Ended = dyn Fn(&'static str) + Send + Sync;
 
 /// How long a session's close frame and one send to its client may take.
 #[derive(Clone, Copy)]
@@ -104,6 +108,7 @@ impl Consoles {
                 close: CLOSE_WITHIN,
                 send: SEND_WITHIN,
             },
+            ended: None,
         }
     }
 
@@ -120,6 +125,15 @@ impl Consoles {
     #[must_use]
     pub fn with_send_within(mut self, send_within: Duration) -> Self {
         self.within.send = send_within;
+        self
+    }
+
+    /// For tests: `ended` is told why each session ended, once its socket is closed (what the
+    /// session's log line says).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_ended(mut self, ended: impl Fn(&'static str) + Send + Sync + 'static) -> Self {
+        self.ended = Some(Arc::new(ended));
         self
     }
 }
@@ -250,6 +264,9 @@ pub async fn console_session(
                 instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
                 bytes_in = typed, bytes_out = shown, end, "console session closed"
             );
+            if let Some(ended) = &st.consoles.ended {
+                ended(end);
+            }
         }))
 }
 
@@ -413,14 +430,7 @@ async fn relay(
         code,
         reason: end.into(),
     }));
-    // Flushed once more: a close frame that found the write buffer full waits beside it, and
-    // tungstenite queues it only at a flush that starts with room, so one flush that empties the
-    // buffer can end without it.
-    let _ = tokio::time::timeout(close_within, async {
-        sink.send(close).await?;
-        sink.flush().await
-    })
-    .await;
+    let _ = tokio::time::timeout(close_within, sink.send(close)).await;
     (end, typed, shown)
 }
 

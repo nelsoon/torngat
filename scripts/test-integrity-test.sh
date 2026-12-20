@@ -4,8 +4,9 @@
 # attribute on several lines, on the fn's own line, after another or before a comment, and in a
 # file with a non-ASCII name; a test wrapped in a block comment, also one opened after a raw string
 # ending in a backslash or after the char literal '\"'; a test after a raw string over several
-# lines holding /*, and after char literals and lifetimes; a file that ends inside a comment; a
-# feature no Cargo.toml declares; and an awk that fails.
+# lines holding /*, after char literals and lifetimes, and after a name that ends in a non-ASCII
+# byte and `r` before `#"`; a file that ends inside a comment; a feature no Cargo.toml declares,
+# and features of optional dependencies; and an awk that fails.
 # Usage: scripts/test-integrity-test.sh [SCRIPT] (SCRIPT defaults to scripts/test-integrity.sh;
 # pass the previous copy to see the cases it misses.)
 set -euo pipefail
@@ -75,6 +76,11 @@ mod tests {
     fn hidden_by_char() {}
     // end c
 
+    const _: () = ér#"x";
+
+    #[test]
+    fn after_ident() {}
+
     const RAW: &str = r#"
         a "quoted" path /home/*/.ssh
     "#;
@@ -84,7 +90,7 @@ mod tests {
     const CLOSE: &str = "*/";
 }
 RS
-printf '[package]\nname = "x"\n\n[features]\n# a comment\nreal = []\n\n[dependencies]\nnever = "1"\n' >crates/x/Cargo.toml
+printf '[package]\nname = "x"\n\n[features]\n# a comment\nreal = []\n\n[dependencies]\nnever = "1"\nopt = { version = "1", optional = true }\n\n[dependencies.tbl]\nversion = "1"\noptional = true\n' >crates/x/Cargo.toml
 echo 'fn other() {}' >crates/x/src/other.rs
 printf '#[test]\nfn keeps_utf8() {}\n' >crates/x/src/ünï.rs
 git add -A && git commit -qm base
@@ -137,7 +143,7 @@ check 1 "a renamed test whose attribute follows another on its line" 'removes or
 sed -i 's/fn keeps_utf8/fn renamed_utf8/' crates/x/src/ünï.rs
 check 1 "a renamed test in a file with a non-ASCII name" 'removes or renames tests: keeps_utf8'
 rm crates/x/src/lib.rs
-check 1 "a file with tests deleted" 'removes or renames tests: after_chars after_comment after_glob after_raw after_string commented has_glob hidden_by_char hidden_by_raw keeps_multi_line keeps_one keeps_one_line keeps_two string_holder two_attrs'
+check 1 "a file with tests deleted" 'removes or renames tests: after_chars after_comment after_glob after_ident after_raw after_string commented has_glob hidden_by_char hidden_by_raw keeps_multi_line keeps_one keeps_one_line keeps_two string_holder two_attrs'
 sub 's/fn after_glob/fn renamed_after_glob/'
 check 1 "a renamed test after a string holding /*" 'removes or renames tests: after_glob'
 sub '/^    #\[test\]$/{N;/fn keeps_one()/{s|^|    /*\n|;s|$|\n    */|}}'
@@ -150,6 +156,9 @@ sub 's|^    #\[test\]\( // see (note\)$|    #[test]\1 /* x */|'
 check 0 "a block comment after an attribute that is closed on its line" 'test-integrity: ok'
 sub 's/fn after_raw/fn renamed_after_raw/'
 check 1 "a renamed test after a raw string over several lines holding /*" 'removes or renames tests: after_raw'
+sub 's/fn after_ident/fn renamed_after_ident/'
+check 1 "a renamed test after a name ending in a non-ASCII byte and r before #\"" \
+  'removes or renames tests: after_ident'
 sub 's/fn after_chars/fn renamed_after_chars/'
 check 1 "a renamed test after char literals and lifetimes" 'removes or renames tests: after_chars'
 sub 's|; // r$|; /*|;s|// end r$|*/|'
@@ -164,6 +173,8 @@ sub 's/^}$/    #[cfg(feature = "never")]\n    mod dead {}\n}/'
 check 1 "a cfg on a feature no Cargo.toml declares" 'features no Cargo.toml declares: never'
 sub 's/^}$/    #[cfg(feature = "real")]\n    mod live {}\n}/'
 check 0 "a cfg on a declared feature" 'test-integrity: ok'
+sub 's/^}$/    #[cfg(feature = "opt")]\n    mod opt {}\n    #[cfg(feature = "tbl")]\n    mod tbl {}\n}/'
+check 0 "a cfg on the implicit features of optional dependencies" 'test-integrity: ok'
 sub 's/^}$/    \/\/\/ `#[cfg(feature = "never")]`\n    mod doc {}\n}/'
 check 0 "a feature in a doc comment" 'test-integrity: ok'
 sub 's/fn keeps_one()/fn renamed_one()/'
