@@ -26,11 +26,11 @@ use torngat_api::node::{MemberKind, MemberState, Role};
 use torngat_members::{Form, MemberError, cleared::How, removal::NotAStep};
 use torngat_proto::seam::{MAX_PREFIXES, v1};
 use torngat_store::{
-    Condition, Event, FailedCondition, Key, KeyError, Operation, Precondition, Prefix, StoreError,
-    Transaction, Unconfirmed, Versioned,
+    Condition, Event, FailedCondition, Key, KeyError, LeadToken, Operation, Precondition, Prefix,
+    StoreError, Transaction, Unconfirmed, Versioned,
 };
 
-use crate::OpError;
+use crate::{Fence, OpError, Run};
 
 mod members;
 mod operations;
@@ -526,6 +526,7 @@ wire_enum!(
     RemovalRecord,
     NodeRecord
 );
+wire_enum!(crate::Caller, Caller, "a caller", Serving, Scheduling);
 wire_enum!(
     How,
     EndedHow,
@@ -729,6 +730,50 @@ pub fn delete_from_wire(m: v1::DeleteRequest) -> Result<(Key, Precondition), Wir
 /// `Transact`'s argument from its request: the transaction, which must be set ([`required`]).
 pub fn transact_from_wire(m: v1::TransactRequest) -> Result<Transaction, WireError> {
     required(m.transaction, "a transaction")
+}
+
+// ---- The scheduling caller's calls (#144 S2-5d-3) ----
+
+/// A lead, as its two parts: the whole of it ([`LeadToken::parts`]). Any two numbers make one: a
+/// lead made up only gets a pinned write refused.
+impl Wire for LeadToken {
+    type Message = v1::Lead;
+    fn to_wire(self) -> v1::Lead {
+        let (term, node) = self.parts();
+        v1::Lead { term, node }
+    }
+    fn from_wire(m: v1::Lead) -> Result<Self, WireError> {
+        Ok(LeadToken::from_parts(m.term, m.node))
+    }
+}
+
+/// The fence's pair: the run's 16 bytes and the view's number.
+impl Wire for Fence {
+    type Message = v1::Fence;
+    fn to_wire(self) -> v1::Fence {
+        v1::Fence {
+            run: self.run.uuid().to_wire(),
+            view: self.view,
+        }
+    }
+    fn from_wire(m: v1::Fence) -> Result<Self, WireError> {
+        Ok(Fence {
+            run: Run::from_uuid(uuid::Uuid::from_wire(m.run)?),
+            view: m.view,
+        })
+    }
+}
+
+/// `TransactIn`'s arguments from its request: the lead, the fence and the transaction, each of
+/// which must be set ([`required`]).
+pub fn transact_in_from_wire(
+    m: v1::TransactInRequest,
+) -> Result<(LeadToken, Fence, Transaction), WireError> {
+    Ok((
+        required(m.lead, "a pinned write's lead")?,
+        required(m.fence, "a pinned write's fence")?,
+        required(m.transaction, "a transaction")?,
+    ))
 }
 
 /// `rows`, in key order, as the pages of one answer: each page at most
