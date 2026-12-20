@@ -891,8 +891,8 @@ async fn a_copy_behind_asks_its_store_one_read_index_to_send_on() {
     three.shutdown().await;
 }
 
-/// #144 8d, Q113 a: a member that cannot catch up with the leader looks at no key, and gives the
-/// caller's place in its refusal count back: past the limit of refusals it still answers `503`,
+/// #144 8d, Q113 a: a member that cannot catch up with the leader looks at no key, and takes
+/// nothing from its refusal count: past the limit of refusals it still answers `503`,
 /// never `429`, to the administrator and to callers without a certificate, and once it follows
 /// the leader again the administrator is sent on at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
