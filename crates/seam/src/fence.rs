@@ -201,6 +201,12 @@ impl Table {
     pub(crate) fn in_flight(&self) -> usize {
         self.0.borrow().in_flight.values().sum()
     }
+
+    /// The pair of the last barrier taken (tests).
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> Option<Fence> {
+        self.0.borrow().current
+    }
 }
 
 /// A pinned write let in by the fence, counted until dropped: when the store's call returns, or

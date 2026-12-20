@@ -55,16 +55,16 @@
 //
 // Unknown outcomes. For a write (`Put`, `Delete`, `Transact`, `TransactIn`, `Barrier`) or an
 // operation, every gRPC status in place of its answer, and a connection lost before it, is an
-// unknown outcome to the client, never a refusal: the write or the operation may have been
-// applied. The client never sends a `TransactIn` or a `Barrier` again on its own: the next barrier
-// orders what the lost one did. So are a write's failures
-// `unavailable`, `closed`, `raft` and `io`. So that a refusal given in one process stays that
-// refusal and does not become a status, the client checks the sizes of values, transactions and
-// CSRs before it encodes them, and gives the refusal the store or the operation gives in one
-// process. An answer that decodes but does not convert into its type (an unstated or unknown
-// enum value, a `Holds` name this version does not know, any `WireError`) is an unknown outcome
-// too: never read as a refusal or as done (`torngat_seam::client`). A write or an operation
-// the server began runs to its end even when its caller went away; a read stops.
+// unknown outcome to the client, never a refusal: the write or the operation may have been applied.
+// So are a write's failures `unavailable`, `closed`, `raft` and `io`. The client never sends a
+// `TransactIn` or a `Barrier` again on its own: the next barrier orders what the lost one did. So
+// that a refusal given in one process stays that refusal and does not become a status, the client
+// checks the sizes of values, transactions and CSRs before it encodes them, and gives the refusal
+// the store or the operation gives in one process. An answer that decodes but does not convert into
+// its type (an unstated or unknown enum value, a `Holds` name this version does not know, any
+// `WireError`) is an unknown outcome too: never read as a refusal or as done
+// (`torngat_seam::client`). A write or an operation the server began runs to its end even when its
+// caller went away; a read stops.
 //
 // Secrets. Neither the cluster CA's key nor the platform key is a field of any message
 // (`no_seam_field_is_a_cluster_key`). What does cross, in clear on the local socket: a volume's
@@ -459,8 +459,9 @@ message ReadBehindLeaderRequest {
 message LeadTokenRequest {}
 
 // One lead of one replica, whole: openraft's committed leader id, its term and the replica's Raft
-// id. Not a secret and not a capability: a write pinned to it lands only while the replica's
-// committed leader id is this one, so a lead made up can get a write refused and nothing else.
+// id. Not a secret and not a capability: a write pinned to a lead is refused (`NotLeader`) unless
+// it is the replica's committed leader id, that is, the real lead: a lead from parts is never more
+// than `LeadToken` gives.
 message Lead {
   uint64 term = 1;
   uint64 node = 2;

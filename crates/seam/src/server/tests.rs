@@ -3432,6 +3432,23 @@ async fn the_question_s_answer_is_one_bit_on_the_wire() {
     s.stop().await;
 }
 
+/// The index of a barrier of `fence` asked after a cut, asked again while the client reconnects
+/// or an earlier barrier still runs on the controller program (for at most 10 s).
+async fn barrier_after_a_cut(c: &Seam, fence: Fence) -> u64 {
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match c.barrier(fence).await {
+            Ok(index) => return index,
+            Err(StoreError::Unavailable | StoreError::Refused(_))
+                if tokio::time::Instant::now() < until =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// Spec test 3 (fails first): a placement's connection is cut while the store holds it (its apply
 /// stalled): its client sees an unknown outcome; the write runs to its end on the controller
 /// program; the next view's barrier answers only once the write ended, and the store then holds
@@ -3457,18 +3474,7 @@ async fn a_placement_whose_answer_was_lost_lands_before_the_next_barrier_or_neve
     assert!(matches!(write.await.unwrap(), Err(StoreError::Unavailable)));
     assert_eq!(table.in_flight(), 1, "it runs on");
     // A barrier sent before the client saw the cut is lost too: asked again, the later is taken.
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
-    let index = loop {
-        match c.barrier(v2).await {
-            Ok(index) => break index,
-            Err(StoreError::Unavailable | StoreError::Refused(_))
-                if tokio::time::Instant::now() < until =>
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            other => panic!("{other:?}"),
-        }
-    };
+    let index = barrier_after_a_cut(&c, v2).await;
     assert!(tokio::time::Instant::now() >= stalled, "answered before");
     assert_eq!(table.in_flight(), 0);
     let rev = placed(&s.store, "lost").await.expect("held").revision;
@@ -3842,5 +3848,148 @@ async fn a_client_of_protocol_4_is_refused() {
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
     assert!(status.message().contains("protocol 5"), "{status:?}");
+    s.stop().await;
+}
+/// Review round 1, M1 (spec section 7): a barrier whose answer was lost while it was held may still
+/// make its pair ready on the controller program; the scheduler then takes the next view number,
+/// and once that barrier answered a placement under the lost barrier's pair is refused, and so is
+/// one under the pair before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_barrier_whose_answer_was_lost_is_left_behind_by_the_next_view() {
+    let s = serve_scheduling(Questions::default()).await;
+    let c = Seam::connected(s.client().await);
+    let run = Run::new();
+    let (v1, v2, v3) = (
+        Fence { run, view: 1 },
+        Fence { run, view: 2 },
+        Fence { run, view: 3 },
+    );
+    c.barrier(v1).await.unwrap();
+    c.confirm_leader().await.unwrap();
+    let lead = c.lead_token().await.unwrap();
+    // A placement of view 1 held in the store holds the barrier of view 2.
+    let stalled = tokio::time::Instant::now() + Duration::from_secs(2);
+    s.store.stall_apply_until(stalled).unwrap();
+    let placement_1 = tokio::spawn({
+        let c = c.clone();
+        async move { c.transact_in(&lead, v1, placement("one")).await }
+    });
+    let table = s.here.fence_table().unwrap();
+    eventually(async || table.in_flight() == 1).await;
+    let barrier_2 = tokio::spawn({
+        let c = c.clone();
+        async move { c.barrier(v2).await }
+    });
+    // The barrier of view 2 is taken (the placement of view 1 is refused from then on) and held.
+    eventually(async || table.current() == Some(v2)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!barrier_2.is_finished(), "held by the placement of view 1");
+    cut_all(&s.conns);
+    assert!(matches!(
+        barrier_2.await.unwrap(),
+        Err(StoreError::Unavailable)
+    ));
+    assert!(matches!(
+        placement_1.await.unwrap(),
+        Err(StoreError::Unavailable)
+    ));
+    // The lost barrier runs to its end on the controller program; the scheduler takes view 3.
+    barrier_after_a_cut(&c, v3).await;
+    let writes = s.store.op_counts().1;
+    for (fence, name) in [(v2, "two"), (v1, "late")] {
+        let e = c
+            .transact_in(&lead, fence, placement(name))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::Refused(_)), "{fence:?}: {e:?}");
+        assert_eq!(placed(&s.store, name).await, None);
+    }
+    assert_eq!(s.store.op_counts().1, writes, "nothing written");
+    c.transact_in(&lead, v3, placement("three")).await.unwrap();
+    s.stop().await;
+}
+
+/// Asks `watch` for `index` without waiting: sent, or not when the client's count is full.
+async fn ask(watch: &mut crate::Watch, index: u64, round: u64) {
+    match watch.reached(index, tokio::time::Instant::now()).await {
+        Ok(()) | Err(StoreError::Unavailable) => {}
+        Err(e) => panic!("round {round}: the watch ended: {e:?}"),
+    }
+}
+
+/// Review round 1, L3: the client and the server count a watch's unanswered progress asks by the
+/// same rule (an ask a mark covered is answered, a write's mark included), so a client that keeps
+/// within its count while pinned writes on its connection mark the watch is never refused for
+/// too many asks (`RESOURCE_EXHAUSTED` would end the watch, which the client sees as lagged).
+/// Each round asks a full count of indexes ahead, then lands writes past them at once (the apply
+/// held until they are all sent), and asks the next round's as soon as the client may: the
+/// server holds the earlier asks until it took them off, unless a write's mark took them off.
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_writes_and_progress_asks_never_exhaust_a_watch() {
+    let s = serve_scheduling(Questions::default()).await;
+    let c = Seam::connected(s.client().await);
+    let fence = Fence {
+        run: Run::new(),
+        view: 1,
+    };
+    c.barrier(fence).await.unwrap();
+    c.confirm_leader().await.unwrap();
+    let lead = c.lead_token().await.unwrap();
+    // A watch nothing is written to: only marks come on it.
+    let mut watch = c.watch_any(vec![prefix("compute/quiet")]).await.unwrap();
+    let count = crate::bounds::WATCH_QUEUE as u64;
+    for round in 0..20 {
+        let top = c.confirm_leader_index().await.unwrap();
+        s.store
+            .stall_apply_until(tokio::time::Instant::now() + Duration::from_millis(100))
+            .unwrap();
+        // Writes past both counts of asks, landing at once when the apply goes on.
+        let total = 2 * count + 8;
+        let landed = Arc::new(AtomicUsize::new(0));
+        let mut writes = tokio::task::JoinSet::new();
+        for i in 0..total {
+            let (c, landed) = (c.clone(), landed.clone());
+            writes.spawn(async move {
+                let rev = c
+                    .transact_in(&lead, fence, placement(&format!("r{round}-{i}")))
+                    .await
+                    .unwrap();
+                landed.fetch_add(1, Ordering::SeqCst);
+                rev
+            });
+        }
+        // A full count of asks ahead while the apply is held, then, while the writes land, the
+        // next count as soon as a mark makes room for each.
+        for k in 1..=count {
+            ask(&mut watch, top + k, round).await;
+        }
+        let until = tokio::time::Instant::now() + Duration::from_secs(10);
+        while landed.load(Ordering::SeqCst) < total as usize && tokio::time::Instant::now() < until
+        {
+            for k in count + 1..=2 * count {
+                ask(&mut watch, top + k, round).await;
+            }
+            tokio::task::yield_now().await;
+        }
+        let mut last = 0;
+        while let Some(rev) = writes.join_next().await {
+            last = last.max(rev.unwrap());
+        }
+        assert!(last > top + 2 * count, "round {round}");
+    }
+    // Writes past every ask left, then the watch still answers.
+    let past = c.confirm_leader_index().await.unwrap() + 2 * count;
+    let mut i = 0;
+    while c
+        .transact_in(&lead, fence, placement(&format!("past-{i}")))
+        .await
+        .unwrap()
+        <= past
+    {
+        i += 1;
+    }
+    let index = c.confirm_leader_index().await.unwrap();
+    let by = tokio::time::Instant::now() + Duration::from_secs(5);
+    watch.reached(index, by).await.unwrap();
     s.stop().await;
 }

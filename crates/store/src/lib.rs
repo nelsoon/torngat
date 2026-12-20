@@ -1662,9 +1662,9 @@ impl LeadToken {
     }
 
     /// The token of `term` and `node` ([`LeadToken::parts`]). A token made from parts is no
-    /// capability: it only pins a write ([`Store::transact_in`]), which openraft takes only while
-    /// the replica's committed leader id equals it, so a made-up token can get a write refused
-    /// (`NotLeader`) and nothing else.
+    /// capability: it only pins a write ([`Store::transact_in`]), which is refused (`NotLeader`)
+    /// unless it is the replica's committed leader id, that is, the real lead: a lead from parts is
+    /// never more than [`Store::lead_token`] gives.
     pub fn from_parts(term: u64, node: NodeId) -> Self {
         Self(openraft::impls::leader_id_adv::LeaderId {
             term,

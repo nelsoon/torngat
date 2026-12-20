@@ -1323,17 +1323,18 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   number; `Lead`, the token's two parts, `LeadToken::parts`, which is the whole of it); the
   fence stays behind the server's handle of the first form, so its rules are the same in one
   process and across the socket. A lead made up from parts is no capability: a write pinned to
-  it is refused (`NotLeader`) unless it is the replica's committed leader id. A barrier or a
+  it is refused (`NotLeader`) unless it is the replica's committed leader id, that is, the real
+  lead: a lead from parts is never more than `LeadToken` gives. A barrier or a
   pinned write whose answer is lost is an unknown outcome to the client, never sent again by it;
   on the controller program it runs to its end (Q413 a), and the next barrier waits for it or it
   was refused. A watch's request stream stays open while the watch lives: `reached` sends
   `progress(index)` on it and waits for a mark of at least `index`, which the server sends on
   the watch's own stream only after its replica applied the index and every change of the
   watch up to it was sent, and which the client's one reader takes only after it queued the
-  changes before it (the order etcd's progress notifications came to). It must also carry the
-  scheduler's state (#157 PR B2), told by the scheduling program and read by the serving program
-  for `status.scheduler`: in one process today it is a shared handle in memory
-  (`torngat_seam::SchedulerStatusHandle`).
+  changes before it (the order etcd's progress notifications came to). The seam must also carry
+  the scheduler's state (#157 PR B2), told by the scheduling program and read by the serving
+  program for `status.scheduler`: in one process today it is a shared handle in memory
+  (`torngat_seam::SchedulerStatusHandle`), and no call of either socket carries it yet.
   Since S2-5d the client is the second form of `Seam`, one type with the first: the serving code
   compiles against it unchanged and runs over either. The second form holds no store, checks no
   list of keys and takes no operation of its own (`with_operations` and the two others leave it
@@ -1347,9 +1348,10 @@ operations are: plain functions in `crates/seam`) and Q399 (what the removal's m
   whose answer is lost is read again and asked once more in the same request (Q450 b), and a
   refusal then keeps the roles (Q456 a: the first write may still land); the other operations
   answer `503` at their first unknown outcome. After a fault (another protocol number, another
-  store, another user; a client that finds another caller's socket does not connect), met by the view's
-  stream or by a call, the client no longer follows the view, and the fault can be awaited (`Client::faulted`); S2-6's `main` ends on it. The API has
-  one handle, which carries `Backup.Make` (`Backup::through`).
+  store, another user; a client that finds another caller's socket does not connect), met by
+  the view's stream or by a call, the client no longer follows the view, and the fault can be
+  awaited (`Client::faulted`); S2-6's `main` ends on it. The API has one handle, which carries
+  `Backup.Make` (`Backup::through`).
 - **Named operations** (the only way to the keys): `Join.*` (`Join.FileKey`, `Join.Begin`,
   `Join.Finish`, `Join.Resume`, `Join.RenewWithToken`), `Node.RenewCertificate`, `Member.FirstCertificates`, `Volume.Key`, `Server.Certificate`,
   `Backup.Make`, `Members.*` (`Members.Create`, `Members.MarkRemoving`, `Members.Renew`,

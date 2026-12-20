@@ -4,7 +4,9 @@
 //! The store queues a write's changes for every watch before the write returns
 //! (`torngat_store::Store::watch`). So a mark i is sent only after every group queued for this
 //! watch was sent: after a write of this connection is answered (its revision), and after this
-//! replica has applied an entry a client asked about (`progress`).
+//! replica has applied an entry a client asked about (`progress`). A mark answers every ask it
+//! covers, a write's mark included, as the client counts them: the two sides count a watch's
+//! unanswered asks alike, so a client within [`WATCH_QUEUE`] is never refused for too many.
 //!
 //! A group is taken from the store's watch only once a place in the client's queue
 //! ([`WATCH_QUEUE`]) is free for it: a client that reads too slowly leaves the groups in the
@@ -128,6 +130,12 @@ impl Task {
                         let at = *self.written.borrow_and_update();
                         if at > marked {
                             marked = at;
+                            // The mark answers every ask it covers, as the client counts them.
+                            let front = asked.front().copied();
+                            asked.retain(|&i| i > marked);
+                            if asked.front().copied() != front {
+                                waiting = None;
+                            }
                             self.mark(at).await?;
                         }
                     }
