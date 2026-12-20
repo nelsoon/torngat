@@ -1008,7 +1008,7 @@ mod operations {
             peer: Some(peer.into()),
         };
         assert!(Resume::from_wire(join("10.0.0.7:1", "n1")).is_ok());
-        assert!(Resume::from_wire(join("host", "n1")).is_err());
+        assert!(Resume::from_wire(join("not-an-address", "n1")).is_err());
         assert!(Resume::from_wire(join("10.0.0.7:1", "N/1")).is_err());
         let token = v1::RenewalTokenRequest {
             node: "n1".into(),

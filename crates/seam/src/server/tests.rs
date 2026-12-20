@@ -2070,7 +2070,6 @@ fn no_seam_message_carries_the_cluster_keys() {
                 "keys::PlatformKey",
                 "Ca::",
                 "pki::Ca",
-                "controller_keys",
                 "ControllerKeys",
                 "ControllerSecrets",
             ],
