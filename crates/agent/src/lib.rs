@@ -3141,7 +3141,8 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
 /// node's `compute` is being removed: [`Kept::holds_starts`]), asked right before each start, none
 /// is started, each reported failed with [`crate::runtime::COMPUTE_BEING_REMOVED`], while running
 /// ones are still managed, stopped and reported. Each start begins only through `begin`, which
-/// holds it in the same way or counts it in flight ([`Kept::begin_start`]) until it ends. A report is sent only as `holdback` allows ([`budget`]); one the
+/// holds it in the same way or counts it in flight ([`Kept::begin_start`]) until it ends. A
+/// report is sent only as `holdback` allows ([`budget`]); one the
 /// controller refuses for its write budget is sent again, at its latest state, by a later pass.
 /// Starts and stops never wait for it. Returns whether one should be looked at again soon (it
 /// waits for its disks, failed to start, or the runtime could not tell whether it runs).
