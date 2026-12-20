@@ -42,15 +42,17 @@ done
 # is not listed, so it is gone at HEAD like a deleted one: the item (or the block, for an inner
 # `#![cfg(…)]`) that a `cfg(…)` off covers is skipped up to its closing brace or its `;`.
 # A cfg is off by this table: `feature = "x"` is on only when the crate of the file (the nearest
-# Cargo.toml) declares x; `test`, `unix`, `debug_assertions`, `true` and the `name = "…"` in `on`
-# below are on; any other bare name (`windows`, `never`, `miri`, …) and any other `name = "…"`
-# (`target_arch = "aarch64"`, `panic = "abort"`, `target_has_atomic = "64"`, …) are off; `any`,
-# `all` and `not` combine. A cfg that cannot be read is off. Limits: a `#[path]` on an inline
-# module and a `cfg_attr(…, path = …)` are not followed (the default path is); an item on the line
-# that closes an attribute over several lines is not read (rustfmt puts it on the next). A file
-# that ends inside a comment or a string, or a char literal that cannot be read, fails the scan, as
-# does a failure of git or awk (and so the check): a list that could not be made is never read as
-# an empty one, or a short one.
+# Cargo.toml) declares x; `test`, `unix`, `debug_assertions`, `true`, `overflow_checks`,
+# `target_thread_local` and the `name = "…"` in `on` below are on; any other bare name (`windows`,
+# `never`, `miri`, …) and any other `name = "…"` (`target_arch = "aarch64"`, `panic = "abort"`,
+# `target_has_atomic = "128"`, …) are off; `any`, `all` and `not` combine. A cfg that cannot be
+# read is off. Limits: a `#[path]` on an inline module and a `cfg_attr(…, path = …)` are not
+# followed (the default path is); an item on the line that closes an attribute over several lines
+# is not read (rustfmt puts it on the next); a `cfg_attr(cond, cfg(off))` is read as a `cfg(off)`
+# whatever cond is; only the first `mod` of a line is read (rustfmt puts each on its own line).
+# A file that ends inside a comment or a string, or a char literal that cannot be read, fails the
+# scan, as does a failure of git or awk (and so the check): a list that could not be made is never
+# read as an empty one, or a short one.
 # The scan lists too every `feature = "x"` of the code (not of comments or literals; `cfg!(…)` too)
 # that the crate of the file does not declare.
 feat_awk='
@@ -175,7 +177,8 @@ scan() { # REF FEATS FILE: a line per test name, `+PATH` per file a `mod x;` tha
           if (id == "feature") return index(feats, " " v " ") > 0 ? 1 : 0
           return ((id "=" v) in on) ? 1 : 0
         }
-        return (id == "test" || id == "unix" || id == "debug_assertions" || id == "true") ? 1 : 0
+        return (id == "test" || id == "unix" || id == "debug_assertions" || id == "true" ||
+          id == "overflow_checks" || id == "target_thread_local") ? 1 : 0
       }
       # An attribute (all its text, strings as `"N"`): a `cfg(…)` that is off marks the next item
       # dead (pdead), or for `#![cfg(…)]` the block it is in; a `#[path = "…"]` is the file of
@@ -224,8 +227,13 @@ scan() { # REF FEATS FILE: a line per test name, `+PATH` per file a `mod x;` tha
         # The `name = "…"` cfgs that are on, on the CI runner (x86_64-unknown-linux-gnu).
         n = split("target_os=linux target_family=unix target_pointer_width=64 target_endian=little " \
           "target_arch=x86_64 target_env=gnu target_vendor=unknown panic=unwind " \
-          "target_feature=fxsr target_feature=sse target_feature=sse2", a, " ")
+          "target_feature=fxsr target_feature=sse target_feature=sse2 target_abi=", a, " ")
         for (k = 1; k <= n; k++) on[a[k]] = 1
+        n = split("8 16 32 64 ptr", a, " ")
+        for (k = 1; k <= n; k++) {
+          on["target_has_atomic=" a[k]] = 1; on["target_has_atomic_load_store=" a[k]] = 1
+          on["target_has_atomic_equal_alignment=" a[k]] = 1
+        }
       }
       { $0 = strip($0); sub(/^[[:space:]]+/, ""); refs($0) }
       adepth > 0 { atxt = atxt " " $0; adepth += nesting($0); if (adepth <= 0) attr_check(atxt); next }

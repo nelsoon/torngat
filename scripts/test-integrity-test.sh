@@ -266,11 +266,12 @@ sub 's/^}$/    mod m { fn f() { if cfg!(feature = "zzz") {} } }\n}/'
 check 1 "cfg!(feature = ...) on a feature no Cargo.toml declares" 'features its crate does not declare: zzz'
 # A `name = "…"` cfg is on only for the values of the CI runner (x86_64 Linux, gnu).
 for pred in 'target_arch = "aarch64"' 'target_env = "msvc"' 'target_vendor = "apple"' 'panic = "abort"' \
-  'target_has_atomic = "64"' 'target_feature = "avx512f"'; do
+  'target_has_atomic = "128"' 'target_feature = "avx512f"'; do
   gate "$pred"
   check 1 "a test under cfg($pred)" 'removes or renames tests: keeps_one'
 done
-for pred in 'target_arch = "x86_64"' 'target_env = "gnu"' 'target_vendor = "unknown"' 'panic = "unwind"'; do
+for pred in 'target_arch = "x86_64"' 'target_env = "gnu"' 'target_vendor = "unknown"' 'panic = "unwind"' \
+  'target_has_atomic = "64"' 'overflow_checks'; do
   gate "$pred"
   check 0 "a test under cfg($pred), which is on" 'test-integrity: ok'
 done
