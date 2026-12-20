@@ -134,6 +134,21 @@ pub enum OpError {
     Lost(String),
 }
 
+impl OpError {
+    /// Whether its answer was lost: the store did not answer in time, or, across the seam's
+    /// socket, the connection or the answer was lost ([`StoreError::Unavailable`]). The operation
+    /// may or may not have done what it was asked, and the caller may ask again.
+    ///
+    /// Not the only unknown outcome: [`StoreError::Closed`], [`StoreError::Raft`] and
+    /// [`StoreError::Io`] may leave a write done or not too, and are left out on purpose: the
+    /// store is going away or failing, and nothing is asked again of it. Nor is
+    /// [`OpError::Unavailable`] a definite "nothing written"; it is left out because the one
+    /// caller, `Members.MakeController`'s (Q450 b), never gets it.
+    pub fn is_lost_answer(&self) -> bool {
+        matches!(self, OpError::Store(StoreError::Unavailable))
+    }
+}
+
 impl From<torngat_members::MemberError> for OpError {
     /// By the error's kind (#144 S2-3c, owner's decision on review round 1): a refusal
     /// ([`torngat_members::MemberError::is_refusal`], which sorts every variant) is

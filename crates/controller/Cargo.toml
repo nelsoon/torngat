@@ -11,9 +11,10 @@ publish = false
 [features]
 # Enables the TPM end-to-end test (needs the tpm2-tss libraries and a TPM or swtpm).
 tpm-tests = ["torngat-agent/tpm", "torngat-agent/tpm-test-util"]
-# What this crate's integration tests play a node with (`Links::answer_proofs`); never in a
-# release build (`cargo build -p torngatd`).
-test-util = []
+# What this crate's integration tests play a node with (`Links::answer_proofs`), and the seam's
+# handle over a socket (`torngat_seam::testing`); never in a release build
+# (`cargo build -p torngatd`).
+test-util = ["torngat-seam/test-util"]
 
 [[test]]
 name = "join_tpm"
@@ -64,6 +65,8 @@ tempfile = "3.4"
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "test-util"] }
 torngat-agent = { path = "../agent", features = ["test-util"] }
 torngat-apiserver = { path = "../apiserver", features = ["test-util"] }
+# The handle's second form over a socket, for the node index's tests (`testing::over_socket`).
+torngat-seam = { path = "../seam", features = ["test-util"] }
 torngat-attest = { path = "../attest", features = ["test-util"] }
 # Itself, for its integration tests: `test-util` on whatever features the run names.
 torngat-controller = { path = ".", features = ["test-util"] }

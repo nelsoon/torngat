@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# `testing`: the handle's second form over a real socket, for tests of this crate's clients
+# (`testing::over_socket`), and the client's `lose_answers`; never in a release build.
+test-util = ["dep:tempfile"]
+
 [dependencies]
 openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
 serde.workspace = true
@@ -27,6 +32,8 @@ tokio-stream = "0.1"
 tonic = { version = "0.14", default-features = false, features = ["transport", "server", "router", "channel", "codegen"] }
 tower = { version = "0.5", features = ["util"] }
 uuid.workspace = true
+# The socket's directory of `testing::over_socket` (feature `test-util` only).
+tempfile = { version = "3.4", optional = true }
 # The join's secrets, erased when dropped (the version `crates/pki` uses).
 zeroize = "1.9"
 torngat-api = { path = "../../api" }
@@ -41,6 +48,8 @@ torngat-store = { path = "../store" }
 tempfile = "3.4"
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "time", "io-util"] }
 torngat-store = { path = "../store", features = ["test-util"] }
+# Its own tests run the handle's second form over a socket (`testing`).
+torngat-seam = { path = ".", features = ["test-util"] }
 
 [lints]
 workspace = true

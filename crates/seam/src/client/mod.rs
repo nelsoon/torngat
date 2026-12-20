@@ -1,7 +1,7 @@
 //! The seam's client (#144 S2-5b, S2-5c): the serving program's side of `seam.proto`'s `Store`
 //! and `Operations` services, over the controller program's Unix socket.
 //!
-//! A type of its own until S2-5d-2 makes it the second form of [`crate::Seam`]. It gives the
+//! The second form of [`crate::Seam`] since S2-5d ([`crate::Seam::connected`]). It gives the
 //! serving code the store's calls as the handle gives them (`Kv`, `Leadership`, a watch, the view,
 //! the local read, `ReadIndexed`), and the controller program's operations (`Operations`,
 //! `PlatformKeyOperations`, `BackupOperations`, and the three of S2-2 and the eight of S2-3c as
@@ -27,7 +27,10 @@
 //!   A server that hangs is noticed by HTTP/2's keepalive, the one between members
 //!   ([`torngat_proto::http2::KEEPALIVE_INTERVAL`]).
 //! - **Another protocol number** is a fault the program ends on ([`Fault::Version`],
-//!   [`Client::fault`]), to be started again from the file on disk (spec E19).
+//!   [`Client::fault`], awaited with [`Client::faulted`]), to be started again from the file on
+//!   disk (spec E19). Once a fault is met the view's stream is not made again: the view stays
+//!   without a connection (fails closed) and its changes end. Ending the program on it is the
+//!   serving program's `main`, in S2-6.
 //! - **Another store** is one too ([`Fault::OtherStore`]): every call but `Describe` names the
 //!   store `Describe` gave once, at [`Client::connect`] (the cluster's uid and the replica's id),
 //!   and the server refuses it before the body when it serves another, so that a client never
@@ -216,6 +219,9 @@ struct Inner {
     watches: Arc<Semaphore>,
     readings: Arc<Semaphore>,
     view_task: tokio::task::AbortHandle,
+    /// Tests: the answers of the next operations still to be dropped ([`Client::lose_answers`]).
+    #[cfg(feature = "test-util")]
+    lose: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for Inner {
@@ -236,33 +242,22 @@ impl std::fmt::Debug for Client {
     }
 }
 
-/// What [`Client::local_get`] read: this replica's applied value, possibly stale (as
-/// `torngat_store::LocalRead`, whose rules hold).
-#[derive(Clone, PartialEq, Eq)]
-pub struct LocalRead {
-    value: Option<Versioned>,
-    applied_index: Option<u64>,
+/// The changes of the client's view ([`crate::Changes`] in the second form): one at each view
+/// received or lost; none once the view's stream ended for good (the client gone, or a fault).
+pub(crate) struct ViewChanges {
+    view: tokio::sync::watch::Receiver<Option<Seen>>,
+    stopped: Arc<AtomicBool>,
 }
 
-impl LocalRead {
-    /// The value, as of [`LocalRead::applied_index`]: possibly stale.
-    pub fn into_stale_value(self) -> Option<Versioned> {
-        self.value
+impl ViewChanges {
+    /// Whether the server said Raft stopped.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
-    /// The last entry applied when it read (`None` before the first).
-    pub fn applied_index(&self) -> Option<u64> {
-        self.applied_index
-    }
-}
-
-/// Never the value: it may be secret.
-impl std::fmt::Debug for LocalRead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LocalRead")
-            .field("value_present", &self.value.is_some())
-            .field("applied_index", &self.applied_index)
-            .finish()
+    /// Waits for the next view or its loss: `false` once none can come.
+    pub(crate) async fn changed(&mut self) -> bool {
+        self.view.changed().await.is_ok()
     }
 }
 
@@ -387,12 +382,63 @@ impl Client {
             watches: Arc::new(Semaphore::new(WATCHES)),
             readings: Arc::new(Semaphore::new(FULL_READINGS)),
             view_task,
+            #[cfg(feature = "test-util")]
+            lose: std::sync::atomic::AtomicUsize::new(0),
         })))
     }
 
     /// The fault this client met, if any: the program ends on one.
     pub fn fault(&self) -> Option<Fault> {
         self.0.fault.borrow().clone()
+    }
+
+    /// The fault this client met, to be awaited (`wait_for(Option::is_some)`): the serving
+    /// program ends on one (S2-6 wires its `main` to it).
+    pub fn faulted(&self) -> tokio::sync::watch::Receiver<Option<Fault>> {
+        self.0.fault.subscribe()
+    }
+
+    /// The changes of its view, from now.
+    pub(crate) fn view_changes(&self) -> ViewChanges {
+        let mut view = self.0.view.clone();
+        view.borrow_and_update();
+        ViewChanges {
+            view,
+            stopped: self.0.stopped.clone(),
+        }
+    }
+
+    /// Raises `fault` as a call that met it would (tests).
+    #[cfg(test)]
+    pub(crate) fn raise(&self, fault: Fault) {
+        self.0.fault.send_replace(Some(fault));
+    }
+
+    /// Whether its view's stream is still followed (tests).
+    #[cfg(test)]
+    pub(crate) fn following(&self) -> bool {
+        !self.0.view_task.is_finished()
+    }
+
+    /// Tests: the answers of the next `n` operations are dropped once they arrived, as a
+    /// connection cut then would drop them: each is an unknown outcome to its caller. Never in a
+    /// release build.
+    #[cfg(feature = "test-util")]
+    pub fn lose_answers(&self, n: usize) {
+        self.0.lose.store(n, Ordering::SeqCst);
+    }
+
+    /// Whether this operation's answer is to be dropped ([`Client::lose_answers`]).
+    pub(crate) fn loses_answer(&self) -> bool {
+        #[cfg(feature = "test-util")]
+        {
+            self.0
+                .lose
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        }
+        #[cfg(not(feature = "test-util"))]
+        false
     }
 
     fn rpc(&self) -> Rpc {
@@ -563,7 +609,7 @@ impl Client {
 
     /// `LocalGet`: the replica's applied value of `key`, for the keys of
     /// `crate::SERVING_LOCAL_GETS` only (the server's handle refuses the others).
-    pub async fn local_get(&self, key: &Key) -> Result<LocalRead, StoreError> {
+    pub async fn local_get(&self, key: &Key) -> Result<crate::LocalRead, StoreError> {
         let _place = self.call_place().await?;
         let answer = self
             .rpc()
@@ -575,7 +621,7 @@ impl Client {
             .into_inner();
         use v1::local_get_answer::Answer;
         match answer.answer {
-            Some(Answer::Read(r)) => Ok(LocalRead {
+            Some(Answer::Read(r)) => Ok(crate::LocalRead {
                 value: match r.value {
                     Some(v) => Some(Versioned::from_wire(v).map_err(|_| StoreError::Unavailable)?),
                     None => None,
@@ -719,7 +765,8 @@ impl Client {
 }
 
 /// Follows the server's view while the client lives: each state received, or `None` while there
-/// is no connection, made again after a back-off.
+/// is no connection, made again after a back-off; until a fault (its own, or one a call met),
+/// after which it is not made again (the view stays `None` and its changes end).
 async fn follow_view(
     mut rpc: Rpc,
     seen: tokio::sync::watch::Sender<Option<Seen>>,
@@ -727,11 +774,25 @@ async fn follow_view(
     fault: Arc<tokio::sync::watch::Sender<Option<Fault>>>,
 ) {
     let mut backoff = BACKOFF.0;
+    // A fault met by a call ends the stream too: no view is believed after it.
+    let mut faulted = fault.subscribe();
     loop {
+        // A fault met while it waited to try again: no new stream.
+        if fault.borrow().is_some() {
+            seen.send_replace(None);
+            return;
+        }
         match rpc.view(v1::ViewRequest {}).await {
             Ok(r) => {
                 let mut states = r.into_inner();
-                while let Ok(Some(state)) = states.message().await {
+                loop {
+                    // The fault first: no view is taken once one is met.
+                    let next = tokio::select! {
+                        biased;
+                        _ = faulted.wait_for(Option::is_some) => break,
+                        next = states.message() => next,
+                    };
+                    let Ok(Some(state)) = next else { break };
                     backoff = BACKOFF.0;
                     let state = Seen::from_wire(state);
                     if state.as_ref().is_some_and(|s| s.stopped) {
@@ -749,6 +810,9 @@ async fn follow_view(
             }
         }
         seen.send_replace(None);
+        if fault.borrow().is_some() {
+            return;
+        }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(BACKOFF.1);
     }

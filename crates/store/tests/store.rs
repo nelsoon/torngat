@@ -710,9 +710,31 @@ fn uses(text: &str, ident: &str) -> bool {
     })
 }
 
+/// Whether `text` calls or defines a function named `ident`: the whole word, then `(` after any
+/// white space (a line break included), outside a line comment (`//`, doc comments included). A
+/// word common in prose (`barrier`) is found this way where [`uses`] would find every comment.
+/// It misses a call on a line after a `//` inside a string literal and a function used as a value
+/// (`map(Store::barrier)`), and reads a block comment (`/* */`) and a string literal as code.
+fn calls(text: &str, ident: &str) -> bool {
+    let code: String = text
+        .lines()
+        .flat_map(|line| [line.split("//").next().unwrap_or_default(), "\n"])
+        .collect();
+    code.match_indices(ident).any(|(i, m)| {
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        !word(code[..i].chars().next_back()) && code[i + m.len()..].trim_start().starts_with('(')
+    })
+}
+
 /// The workspace's `.rs` files (under `crates` and `api`) that use `ident` (a call, a path, a
 /// method reference, a comment), relative to the workspace, sorted.
 fn files_using(ident: &str) -> Vec<String> {
+    files_where(|text| uses(text, ident))
+}
+
+/// The workspace's `.rs` files (under `crates` and `api`) whose text `found_in` holds, relative to
+/// the workspace, sorted.
+fn files_where(found_in: impl Fn(&str) -> bool) -> Vec<String> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut found = Vec::new();
     let mut dirs = vec![root.join("crates"), root.join("api")];
@@ -728,7 +750,7 @@ fn files_using(ident: &str) -> Vec<String> {
                 }
             } else if kind.is_file()
                 && path.extension().is_some_and(|e| e == "rs")
-                && uses(&std::fs::read_to_string(&path).unwrap(), ident)
+                && found_in(&std::fs::read_to_string(&path).unwrap())
             {
                 let rel = path.strip_prefix(&root).unwrap();
                 found.push(rel.to_string_lossy().into_owned());
@@ -752,9 +774,10 @@ fn local_get_is_called_only_where_allowed() {
     // The definition, this test file (which tests it), the peer transport's file that reads the
     // stored level, the API's administrator keys, the serving program's handle the API calls
     // it through, with its tests, and the seam's server and client (#144 S2-5b: the handle's
-    // `local_get` spoken over the seam's socket), with the server's tests. A caller is added here
-    // by name in the change that adds it, and nothing else.
-    const ALLOWED: [&str; 9] = [
+    // `local_get` spoken over the seam's socket), with the server's tests, and the scheduling
+    // caller's tests (#144 S2-4a: it has no local get). A caller is added here by name in the
+    // change that adds it, and nothing else.
+    const ALLOWED: [&str; 10] = [
         "crates/store/src/lib.rs",
         "crates/store/tests/store.rs",
         "crates/peer/src/stored.rs",
@@ -764,6 +787,7 @@ fn local_get_is_called_only_where_allowed() {
         "crates/seam/src/server/mod.rs",
         "crates/seam/src/server/tests.rs",
         "crates/seam/src/client/mod.rs",
+        "crates/seam/src/tests/scheduling.rs",
     ];
     let found = files_using("local_get");
     assert!(
@@ -2358,15 +2382,16 @@ fn wait_applied_is_called_only_where_allowed() {
 /// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1: a change of two keys in one
 /// entry reaches the view whole), and the seam's server and client (`crates/seam/src/server/mod.rs`,
 /// `crates/seam/src/client/mod.rs`, #144 S2-5b: the handle's `transact` spoken over the seam's
-/// socket) with the server's tests (`crates/seam/src/server/tests.rs`), and the provider networks'
-/// address allocations (#144 S2-4n): the interface pass (`crates/controller/src/interfaces.rs`, an
-/// address given on the condition that the provider network and its record are as read) and the
-/// API's provider networks (`crates/apiserver/src/networks.rs`, a provider network deleted with
-/// its record, on the condition that both are as read). A change that adds a caller adds its file
-/// here by name.
+/// socket) with the server's tests (`crates/seam/src/server/tests.rs`), the scheduling caller's
+/// tests (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a: its lists hold for a transaction
+/// too), and the provider networks' address allocations (#144 S2-4n): the interface pass
+/// (`crates/controller/src/interfaces.rs`, an address given on the condition that the provider
+/// network and its record are as read) and the API's provider networks
+/// (`crates/apiserver/src/networks.rs`, a provider network deleted with its record, on the
+/// condition that both are as read). A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 19] = [
+    const ALLOWED: [&str; 20] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
@@ -2384,6 +2409,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/seam/src/server/mod.rs",
         "crates/seam/src/client/mod.rs",
         "crates/seam/src/server/tests.rs",
+        "crates/seam/src/tests/scheduling.rs",
         "crates/controller/src/interfaces.rs",
         "crates/apiserver/src/networks.rs",
     ];
@@ -2423,7 +2449,8 @@ fn transact_is_called_only_where_allowed() {
 /// (`crates/controller/src/node_index/tests.rs`), the leader's operation pass
 /// (`crates/controller/src/ops.rs`, #157, likewise), `Node.Remove`
 /// (`crates/seam/src/operations/remove.rs`, #144 S2-2, likewise), the serving program's
-/// handle's tests (`crates/seam/src/tests.rs`), the seam's server's tests
+/// handle's tests (`crates/seam/src/tests.rs`) and the scheduling caller's
+/// (`crates/seam/src/tests/scheduling.rs`, #144 S2-4a), the seam's server's tests
 /// (`crates/seam/src/server/tests.rs`, #144 S2-5b: transactions sent over the socket to the
 /// handle) and the scheduler view's tests
 /// (`crates/controller/src/scheduler/view/tests/mod.rs`, #157 PR B1), the interface pass
@@ -2448,6 +2475,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/controller/src/ops.rs"
             || f == "crates/seam/src/operations/remove.rs"
             || f == "crates/seam/src/tests.rs"
+            || f == "crates/seam/src/tests/scheduling.rs"
             || f == "crates/seam/src/server/tests.rs"
             || f == "crates/controller/src/scheduler/view/tests/mod.rs"
             || f == "crates/controller/src/interfaces.rs"
@@ -2475,14 +2503,18 @@ fn a_transaction_entry_is_made_only_where_allowed() {
 }
 
 /// `transact_in` (#157 PR B1: a transaction pinned to a lead) is `transact` with a lead; its
-/// callers are pinned by file as `transact`'s: its definition, the store's tests and the
-/// scheduler's placements (`crates/controller/src/node_refs.rs`, `place_in`). A change that adds
-/// a caller adds its file here by name.
+/// callers are pinned by file as `transact`'s: its definition, the store's tests, the
+/// scheduler's placements (`crates/controller/src/node_refs.rs`, `place_in`), and the scheduling
+/// caller's handle with its tests (`crates/seam/src/lib.rs`, `crates/seam/src/tests/scheduling.rs`,
+/// #144 S2-4a: the pinned write behind the fence). A change that adds a caller adds its file here
+/// by name.
 #[test]
 fn transact_in_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 2] = [
+    const ALLOWED: [&str; 4] = [
         "crates/store/src/lib.rs",
         "crates/controller/src/node_refs.rs",
+        "crates/seam/src/lib.rs",
+        "crates/seam/src/tests/scheduling.rs",
     ];
     let found = files_using("transact_in");
     assert!(
@@ -2496,6 +2528,70 @@ fn transact_in_is_called_only_where_allowed() {
     }
     assert!(uses("s.transact_in(&t, x)", "transact_in"));
     assert!(!uses("s.transact(t)", "transact_in"));
+}
+
+/// Checks that only the files of `allowed` (and the store's tests) have `ident` as `found_in`
+/// finds it ([`calls`] or [`uses`]), and that each of them still does.
+fn only_found_in(ident: &str, found_in: fn(&str, &str) -> bool, allowed: &[&str]) {
+    let found = files_where(|text| found_in(text, ident));
+    assert!(
+        found
+            .iter()
+            .all(|f| f.starts_with("crates/store/tests/") || allowed.contains(&f.as_str())),
+        "{ident} found where the design does not allow it: {found:?}"
+    );
+    for f in allowed {
+        assert!(found.iter().any(|x| x == f), "{f}: {found:?}");
+    }
+}
+
+/// `barrier` (#157 PR B1) is the scheduler's alone: its callers are pinned by file, as
+/// `transact_in`'s (#144 S2-4a): its definition, the store's tests, the scheduler's view
+/// (`crates/controller/src/scheduler/view.rs`), and the scheduling caller's handle with its tests
+/// (`crates/seam/src/lib.rs`, `crates/seam/src/tests/scheduling.rs`: the barrier behind the
+/// fence). A change that adds a caller adds its file here by name. A call, not a word: `barrier`
+/// is common in comments.
+#[test]
+fn barrier_is_called_only_where_allowed() {
+    only_found_in(
+        "barrier",
+        calls,
+        &[
+            "crates/store/src/lib.rs",
+            "crates/controller/src/scheduler/view.rs",
+            "crates/seam/src/lib.rs",
+            "crates/seam/src/tests/scheduling.rs",
+        ],
+    );
+    assert!(calls("s.barrier().await", "barrier"));
+    assert!(calls("pub async fn barrier(&self)", "barrier"));
+    assert!(calls("s.barrier\n    ().await", "barrier"));
+    assert!(!calls("/// a barrier (the view's)", "barrier"));
+    assert!(!calls("x(); // then s.barrier()", "barrier"));
+    assert!(!calls("s.my_barrier()", "barrier"));
+}
+
+/// `lead_token` (#157 PR B1) is the scheduler's alone: its callers are pinned by file (#144
+/// S2-4a): its definition, the store's tests, the scheduler's confirmation, its view and the
+/// view's tests, the controller's count of how long it has led (`lib.rs`), and the scheduling
+/// caller's handle with its tests (`crates/seam/src/lib.rs`, `crates/seam/src/tests/scheduling.rs`).
+/// A change that adds a caller adds its file here by name. A use of the word, not only a call:
+/// the stricter check, as `transact_in`'s (the word is rare in prose).
+#[test]
+fn lead_token_is_called_only_where_allowed() {
+    only_found_in(
+        "lead_token",
+        uses,
+        &[
+            "crates/store/src/lib.rs",
+            "crates/seam/src/lib.rs",
+            "crates/seam/src/tests/scheduling.rs",
+            "crates/controller/src/lib.rs",
+            "crates/controller/src/scheduler.rs",
+            "crates/controller/src/scheduler/view.rs",
+            "crates/controller/src/scheduler/view/tests/mod.rs",
+        ],
+    );
 }
 
 /// Readers never see part of a transaction (#258): each view of the state (a local view, a

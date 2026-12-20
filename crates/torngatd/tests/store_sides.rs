@@ -349,9 +349,10 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     ),
     // Volume keys: the release is an operation; the platform key's load and the destruction of
     // keys whose volume is gone are the controller program's. The last step of a volume's
-    // deletion destroys its key through `Volume.DestroyKey` (S2-2, `crates/seam`); the placement
-    // of a volume reads whether its key was destroyed (`keys/volumes`, the scheduling side's,
-    // until S2-4).
+    // deletion destroys its key through `Volume.DestroyKey` (S2-2, `crates/seam`). Whether a
+    // volume's key was destroyed is read by the placement of a volume (the scheduling side's, until
+    // it asks the question) and by the controller program, which answers the scheduling caller's
+    // question with it (`VolumeKeyQuestions`, Q459 a, S2-4a).
     (
         "crates/controller/src/volume_keys.rs",
         "destroy_if_gone",
@@ -365,7 +366,7 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     (
         "crates/controller/src/volume_keys.rs",
         "is_destroyed",
-        &[Scheduling],
+        &[Scheduling, Controller],
     ),
     (
         "crates/controller/src/volume_keys.rs",

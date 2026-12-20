@@ -10,7 +10,7 @@ publish = false
 
 [features]
 # `testing`: a store and an `AppState` for tests of this crate and of its clients.
-test-util = ["torngat-store/test-util"]
+test-util = ["torngat-store/test-util", "torngat-seam/test-util"]
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }

@@ -20,6 +20,7 @@ use uuid::Uuid;
 use super::*;
 
 pub(crate) mod members;
+mod scheduling;
 
 /// Whether `text` names `word` as a whole word (not a part of a longer name).
 pub(crate) fn names(text: &str, word: &str) -> bool {
@@ -323,8 +324,11 @@ async fn a_read_of_a_key_record_is_refused() {
             refused(seam.read_prefixes(&[prefix(path)]).await),
             "read_prefixes {path}"
         );
-        assert!(refused(seam.watch_any(vec![prefix(path)])), "watch {path}");
-        assert!(refused(seam.local_get(&k)), "local_get {path}");
+        assert!(
+            refused(seam.watch_any(vec![prefix(path)]).await),
+            "watch {path}"
+        );
+        assert!(refused(seam.local_get(&k).await), "local_get {path}");
     }
     for path in WIDER {
         let p = prefix(path);
@@ -333,7 +337,7 @@ async fn a_read_of_a_key_record_is_refused() {
             refused(seam.read_prefixes(std::slice::from_ref(&p)).await),
             "{path}"
         );
-        assert!(refused(seam.watch_any(vec![p])), "watch {path}");
+        assert!(refused(seam.watch_any(vec![p]).await), "watch {path}");
     }
     // One prefix refused refuses the read of all of them.
     assert!(refused(
@@ -345,9 +349,11 @@ async fn a_read_of_a_key_record_is_refused() {
     seam.read_prefixes(&torngat_members::view_prefixes().unwrap())
         .await
         .unwrap();
-    seam.local_get(&key("platform/settings/adminkeys")).unwrap();
+    seam.local_get(&key("platform/settings/adminkeys"))
+        .await
+        .unwrap();
     // `LocalGet` serves the administrator keys alone, also of what the read list holds.
-    assert!(refused(seam.local_get(&key("platform/nodes/n1"))));
+    assert!(refused(seam.local_get(&key("platform/nodes/n1")).await));
     store.shutdown().await.unwrap();
 }
 
@@ -1258,4 +1264,528 @@ fn the_join_s_arguments_hide_their_secrets() {
     assert!(shown[2].contains("n1") && shown[2].contains("0123456789abcdef"));
     assert!(shown[2].contains("192.0.2.1:4000"), "{}", shown[2]);
     assert!(shown[5].contains("c1"), "{}", shown[5]);
+}
+// ---------- The handle's two forms (#144 S2-5d) ----------
+
+/// A handle of the first form on `store`, for node `n1`, and the same handle over a socket
+/// (`testing::over_socket`): the second form. A value is written at the one key of the local
+/// reads, so that both forms read one.
+async fn two_forms(store: &Store) -> (Seam, crate::testing::OverSocket) {
+    store
+        .put(
+            key("platform/settings/adminkeys"),
+            b"a value not to be shown".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let here = Seam::serving(store.clone(), Some(n("n1")));
+    let records: torngat_members::leader::Records =
+        std::sync::Arc::new(|id| (id == 1).then(|| (n("n1"), "127.0.0.1:7000".parse().unwrap())));
+    let over = crate::testing::over_socket(
+        here.clone(),
+        std::sync::Arc::new(crate::testing::LeaderReads(store.clone())),
+        records,
+        torngat_store::ClusterUid::from_bytes([7; 16]),
+        "the CA's certificate".into(),
+    )
+    .await;
+    (here, over)
+}
+
+/// S2-5d S1: on one store, every store call, a watch and the view give the same answers through
+/// either form of the handle, and so do `node` and `caller`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_two_forms_of_the_handle_give_the_same_answers() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (here, over) = two_forms(&store).await;
+    let there = &over.seam;
+    assert!(here.client().is_none() && there.client().is_some());
+    // A watch through each form, opened before the writes.
+    let mut watches = [
+        here.watch_any(vec![prefix("compute")]).await.unwrap(),
+        there.watch_any(vec![prefix("compute")]).await.unwrap(),
+    ];
+    // Writes through each form, the second form's after the first's.
+    for (i, seam) in [&here, there].into_iter().enumerate() {
+        let a = key(&format!("compute/{i}/a"));
+        let b = key(&format!("compute/{i}/b"));
+        let at = seam
+            .put(a.clone(), b"1".to_vec(), Precondition::Absent)
+            .await
+            .unwrap();
+        // A precondition that fails, the same in both.
+        assert!(matches!(
+            seam.put(a.clone(), b"2".to_vec(), Precondition::Absent)
+                .await,
+            Err(StoreError::PreconditionFailed { .. })
+        ));
+        let txn = Transaction::new(
+            vec![Condition::Revision {
+                key: a.clone(),
+                revision: at,
+            }],
+            vec![
+                Operation::Put {
+                    key: a.clone(),
+                    value: b"3".to_vec(),
+                },
+                Operation::Put {
+                    key: b.clone(),
+                    value: b"4".to_vec(),
+                },
+            ],
+        );
+        seam.transact(txn).await.unwrap();
+        seam.delete(b, Precondition::None).await.unwrap();
+    }
+    // The same groups, in the same order, through both watches.
+    let mut groups = [vec![], vec![]];
+    for (w, g) in watches.iter_mut().zip(groups.iter_mut()) {
+        for _ in 0..6 {
+            g.push(w.next_group().await.unwrap());
+        }
+    }
+    assert!(groups[0] == groups[1]);
+    // The same reads.
+    let k = key("compute/0/a");
+    assert!(here.get(&k).await.unwrap() == there.get(&k).await.unwrap());
+    assert!(
+        here.list(&prefix("compute"), None, 10).await.unwrap()
+            == there.list(&prefix("compute"), None, 10).await.unwrap()
+    );
+    assert!(
+        here.read_prefixes(&[prefix("compute")]).await.unwrap()
+            == there.read_prefixes(&[prefix("compute")]).await.unwrap()
+    );
+    let admin = key("platform/settings/adminkeys");
+    assert_eq!(
+        here.local_get(&admin).await.unwrap(),
+        there.local_get(&admin).await.unwrap()
+    );
+    assert_eq!(
+        here.confirm_leader_index().await.unwrap(),
+        there.confirm_leader_index().await.unwrap()
+    );
+    here.confirm_leader().await.unwrap();
+    there.confirm_leader().await.unwrap();
+    let within = Duration::from_secs(5);
+    assert_eq!(
+        here.confirm_leader_index_within(within, within)
+            .await
+            .unwrap(),
+        there
+            .confirm_leader_index_within(within, within)
+            .await
+            .unwrap()
+    );
+    // The same view.
+    let (v1, v2) = (here.view(), there.view());
+    assert_eq!(v1.id(), v2.id());
+    assert_eq!(v1.known_leader(), Some(1));
+    assert_eq!(v1.known_leader(), v2.known_leader());
+    assert_eq!(v1.believes_leader(), v2.believes_leader());
+    assert_eq!(v1.votes(), v2.votes());
+    assert_eq!(v1.group().leader, v2.group().leader);
+    assert_eq!(v1.group().voters, v2.group().voters);
+    assert_eq!(v1.election_timeout_max(), v2.election_timeout_max());
+    let applied = v1.progress().1;
+    let soon = tokio::time::Instant::now() + Duration::from_secs(5);
+    assert!(v1.applied_up_to(applied, soon).await && v2.applied_up_to(applied, soon).await);
+    assert!(!v1.changes().stopped() && !v2.changes().stopped());
+    assert_eq!(here.node(), there.node());
+    assert_eq!(here.caller(), there.caller());
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// S2-5d S2: the second form checks no list itself, and its server's handle refuses what the
+/// first form refuses, with the first form's text, and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handle_over_the_socket_is_refused_what_the_lists_refuse() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (here, over) = two_forms(&store).await;
+    let there = &over.seam;
+    let text = |r: Result<u64, StoreError>| match r {
+        Err(StoreError::Refused(m)) => m,
+        r => panic!("{r:?}"),
+    };
+    // A write off the list.
+    let off = key("platform/raft/members/9");
+    assert_eq!(
+        text(
+            here.put(off.clone(), b"x".to_vec(), Precondition::None)
+                .await
+        ),
+        text(
+            there
+                .put(off.clone(), b"x".to_vec(), Precondition::None)
+                .await
+        )
+    );
+    // A read of a key record.
+    let record = key("keys/volumes/x");
+    for r in [here.get(&record).await, there.get(&record).await] {
+        assert!(
+            matches!(&r, Err(StoreError::Refused(m)) if m == "Serving may not read keys/volumes/x"),
+            "{r:?}"
+        );
+    }
+    assert!(refused(there.local_get(&key("platform/nodes/n1")).await));
+    assert!(refused(there.watch_any(vec![prefix("keys")]).await));
+    // A mixed transaction: one key off the list refuses the whole of it.
+    let mixed = || {
+        Transaction::new(
+            vec![],
+            vec![
+                Operation::Put {
+                    key: key("compute/x"),
+                    value: b"1".to_vec(),
+                },
+                Operation::Put {
+                    key: key("platform/settings/level"),
+                    value: b"1".to_vec(),
+                },
+            ],
+        )
+    };
+    assert_eq!(
+        text(here.transact(mixed()).await),
+        text(there.transact(mixed()).await)
+    );
+    assert!(store.get(&off).await.unwrap().is_none());
+    assert!(store.get(&key("compute/x")).await.unwrap().is_none());
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+/// Operations that sign, as a test gives them: each answers "a fake".
+struct Signs;
+
+fn a_fake<T>() -> OpFuture<'static, T> {
+    Box::pin(async { Err(OpError::Invalid("a fake".into())) })
+}
+
+impl Operations for Signs {
+    fn renew_certificate(&self, _: Name, _: Uuid, _: Vec<u8>) -> OpFuture<'_, Certificate> {
+        a_fake()
+    }
+    fn first_certificates(
+        &self,
+        _: Name,
+        _: Vec<u8>,
+        _: Vec<u8>,
+        _: Vec<u8>,
+    ) -> OpFuture<'_, FirstCertificates> {
+        a_fake()
+    }
+    fn join_file_key(&self, _: FileKeyJoin) -> OpFuture<'_, Certificate> {
+        a_fake()
+    }
+    fn join_begin(&self, _: TpmJoin) -> OpFuture<'_, Challenge> {
+        a_fake()
+    }
+    fn join_finish(&self, _: TpmAnswer) -> OpFuture<'_, Certificate> {
+        a_fake()
+    }
+    fn join_resume(&self, _: Name, _: Vec<u8>, _: Option<SocketAddr>) -> OpFuture<'_, Certificate> {
+        a_fake()
+    }
+    fn join_renew_with_token(
+        &self,
+        _: Secret,
+        _: Vec<u8>,
+        _: Option<SocketAddr>,
+    ) -> OpFuture<'_, Certificate> {
+        a_fake()
+    }
+    fn server_certificate(
+        &self,
+        _: torngat_pki::ServerRole,
+        _: Vec<u8>,
+    ) -> OpFuture<'_, Certificate> {
+        a_fake()
+    }
+}
+
+impl PlatformKeyOperations for Signs {
+    fn volume_key(&self, _: Name, _: Uuid, _: Scope, _: Name, _: Uuid) -> KeyFuture<'_> {
+        Box::pin(async {
+            VolumeKeyAnswer {
+                writes: 0,
+                key: Err(OpError::Invalid("a fake".into())),
+            }
+        })
+    }
+}
+
+impl BackupOperations for Signs {
+    fn make_backup(&self) -> BackupFuture<'_> {
+        Box::pin(async { Err(OpError::Invalid("a fake".into())) })
+    }
+}
+
+fn is_fake<T>(r: &Result<T, OpError>) -> bool {
+    matches!(r, Err(OpError::Invalid(m)) if m == "a fake")
+}
+
+/// S2-5d S3: the second form takes no operation of its own: `with_operations` and the two others
+/// return it unchanged (its server's handle has none, so each is refused there with the first
+/// form's text), and whether it signs follows what `Describe` said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handle_over_the_socket_takes_no_operations_of_its_own() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (_here, over) = two_forms(&store).await;
+    let signs = std::sync::Arc::new(Signs);
+    let there = over
+        .seam
+        .clone()
+        .with_operations(signs.clone())
+        .with_platform_key_operations(signs.clone())
+        .with_backup_operations(signs.clone());
+    let unimplemented = |r: Result<(), OpError>, text: &str| {
+        assert!(
+            matches!(&r, Err(OpError::Unimplemented(m)) if m == text),
+            "{r:?}"
+        );
+    };
+    unimplemented(there.renews_certificates(), operations::NO_RENEWAL);
+    unimplemented(
+        there.issues_member_certificates(),
+        operations::NO_MEMBER_CERTIFICATES,
+    );
+    let renewed = there
+        .renew_certificate(n("n2"), Uuid::nil(), vec![1])
+        .await
+        .map(drop);
+    unimplemented(renewed, operations::NO_RENEWAL);
+    let key = there
+        .volume_key(n("n2"), Uuid::nil(), Scope::Platform, n("v"), Uuid::nil())
+        .await;
+    assert_eq!(key.writes, 0);
+    unimplemented(key.key.map(drop), operations::NO_VOLUME_KEYS);
+    unimplemented(there.make_backup().await.map(drop), operations::NO_BACKUPS);
+    drop(over);
+    // A server whose handle has them: `Describe` says it signs, and each crosses to it.
+    let here = Seam::serving(store.clone(), Some(n("n1")))
+        .with_operations(signs.clone())
+        .with_platform_key_operations(signs.clone())
+        .with_backup_operations(signs);
+    let signing = crate::testing::over_socket(
+        here,
+        std::sync::Arc::new(crate::testing::LeaderReads(store.clone())),
+        std::sync::Arc::new(|_| None),
+        torngat_store::ClusterUid::from_bytes([7; 16]),
+        "the CA's certificate".into(),
+    )
+    .await;
+    let there = &signing.seam;
+    assert!(there.renews_certificates().is_ok());
+    assert!(there.issues_member_certificates().is_ok());
+    assert!(is_fake(
+        &there.renew_certificate(n("n2"), Uuid::nil(), vec![1]).await
+    ));
+    let key = there
+        .volume_key(n("n2"), Uuid::nil(), Scope::Platform, n("v"), Uuid::nil())
+        .await;
+    assert!(is_fake(&key.key));
+    assert!(is_fake(&there.make_backup().await));
+    drop(signing);
+    store.shutdown().await.unwrap();
+}
+
+/// S2-5d S4: `Debug` of the handle shows its caller only, in both forms; a local read shows no
+/// value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_handle_shows_its_caller_only_in_both_forms() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (here, over) = two_forms(&store).await;
+    for seam in [&here, &over.seam] {
+        assert_eq!(format!("{seam:?}"), "Seam { caller: Serving, .. }");
+    }
+    let admin = key("platform/settings/adminkeys");
+    for read in [
+        here.local_get(&admin).await.unwrap(),
+        over.seam.local_get(&admin).await.unwrap(),
+    ] {
+        let shown = format!("{read:?}");
+        let value = read.into_stale_value().unwrap().value;
+        assert!(shown.contains("value_present: true"), "{shown}");
+        assert!(
+            shown.contains(&format!("value_len: Some({})", value.len())),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains(&*String::from_utf8_lossy(&value)),
+            "{shown}"
+        );
+    }
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// S2-5d S5: through `Seam::view`, the second form without a connection knows no leader, does
+/// not lead and does not vote; its changes wake when the connection is lost and when it is back;
+/// Raft did not stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_connection_the_handle_s_view_knows_no_leader() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (_here, mut over) = two_forms(&store).await;
+    let view = over.seam.view();
+    let mut changes = view.changes();
+    assert_eq!(view.known_leader(), Some(1));
+    over.stop_server().await;
+    let wait = Duration::from_secs(20);
+    tokio::time::timeout(wait, async {
+        while view.known_leader().is_some() {
+            assert!(changes.changed().await);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!view.believes_leader() && !view.votes());
+    assert!(!changes.stopped());
+    over.start_server();
+    tokio::time::timeout(wait, async {
+        while view.known_leader().is_none() {
+            assert!(changes.changed().await);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(view.believes_leader() && view.votes());
+    assert!(!changes.stopped());
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+/// #144 S2-5d-1 review, M1: a client that finds another store behind its socket (the controller
+/// program came back restored, or joined again) meets a fault its program ends on: it can be
+/// awaited (`Client::faulted`), the view's stream is not made again, and the view's changes end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_finds_another_store_stops_following_it() {
+    use crate::client::{Client, Config, Fault};
+    use crate::server::{DIRECTORY_MODE, Server, Socket};
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new().unwrap();
+    std::fs::create_dir(root.path().join("store")).unwrap();
+    let store = open(&root.path().join("store")).await;
+    let dir = root.path().join("seam");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(DIRECTORY_MODE)).unwrap();
+    let (uid, gid) = (
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    );
+    // A server of `store`, named as the cluster `[cluster; 16]`.
+    let serve = |cluster: u8| {
+        let socket = Socket::bind(&dir, gid, uid).unwrap();
+        let server = Server::new(
+            Seam::serving(store.clone(), None),
+            std::sync::Arc::new(crate::testing::LeaderReads(store.clone())),
+            std::sync::Arc::new(|_| None),
+            torngat_store::ClusterUid::from_bytes([cluster; 16]),
+            "the CA's certificate".into(),
+        );
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(server.serve(socket, async {
+            let _ = stopped.await;
+        }));
+        (stop, task)
+    };
+    let (stop, task) = serve(7);
+    let client = Client::connect(Config {
+        path: dir.join(crate::server::SOCKET_NAME),
+        server_uid: uid,
+    })
+    .await
+    .unwrap();
+    let seam = Seam::connected(client.clone());
+    let mut changes = seam.view().changes();
+    let mut faulted = client.faulted();
+    assert_eq!(client.fault(), None);
+    stop.send(()).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(40), task).await;
+    // Another store behind the same socket.
+    let (_stop, _task) = serve(8);
+    let wait = Duration::from_secs(20);
+    tokio::time::timeout(wait, faulted.wait_for(Option::is_some))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(client.fault(), Some(Fault::OtherStore(_))));
+    // No view any more: its changes end, and its stream is not made again.
+    tokio::time::timeout(wait, async { while changes.changed().await {} })
+        .await
+        .unwrap();
+    // Its task ends at its next step after the changes end.
+    tokio::time::timeout(wait, async {
+        while client.following() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(seam.view().known_leader(), None);
+    store.shutdown().await.unwrap();
+}
+
+/// S2-5d round 1: a fault met by a call, while the view's stream still delivers, ends the view at
+/// once: no leader is believed after it, and the stream is not followed any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_met_by_a_call_ends_the_client_s_view() {
+    use crate::client::Fault;
+    let root = TempDir::new().unwrap();
+    let store = open(root.path()).await;
+    let over = crate::testing::over_socket(
+        Seam::serving(store.clone(), None),
+        std::sync::Arc::new(crate::testing::LeaderReads(store.clone())),
+        std::sync::Arc::new(|_| None),
+        torngat_store::ClusterUid::from_bytes([7; 16]),
+        "the CA's certificate".into(),
+    )
+    .await;
+    let client = over.seam.client().unwrap().clone();
+    let wait = Duration::from_secs(20);
+    tokio::time::timeout(wait, async {
+        while over.seam.view().known_leader().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut changes = over.seam.view().changes();
+    client.raise(Fault::Version("protocol 9".into()));
+    tokio::time::timeout(wait, async { while changes.changed().await {} })
+        .await
+        .unwrap();
+    assert_eq!(over.seam.view().known_leader(), None);
+    // Its task ends at its next step after the changes end.
+    tokio::time::timeout(wait, async {
+        while client.following() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// S2-5d round 2: only a lost answer (`Store(Unavailable)`) is asked again (Q450 b). The other
+/// unknown outcomes (`Closed`, `Raft`, `Io`) and `OpError::Unavailable` are not, on purpose.
+#[test]
+fn only_a_store_that_did_not_answer_is_a_lost_answer() {
+    assert!(OpError::Store(StoreError::Unavailable).is_lost_answer());
+    for e in [
+        OpError::Store(StoreError::Closed),
+        OpError::Store(StoreError::Raft("raft stopped".into())),
+        OpError::Store(StoreError::Io(std::io::Error::other("disk"))),
+        OpError::Unavailable("no answer now".into()),
+    ] {
+        assert!(!e.is_lost_answer(), "{e:?}");
+    }
 }

@@ -19,11 +19,11 @@ use tokio::sync::mpsc::OwnedPermit;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tonic::{Status, Streaming};
 use torngat_proto::seam::v1::{self, watch_message::Message, watch_request::Request};
-use torngat_store::{Event, StoreError, Watch};
+use torngat_store::{Event, StoreError};
 
-use crate::View;
 use crate::bounds::{CALL_WITHIN, WATCH_QUEUE};
 use crate::wire::Wire;
+use crate::{View, Watch};
 
 pub(super) type Sent = mpsc::Sender<Result<v1::WatchMessage, Status>>;
 

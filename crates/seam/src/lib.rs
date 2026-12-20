@@ -33,16 +33,29 @@
 //! In one process until S2-6 runs the programs apart. The seam's store calls (S2-5b), its
 //! operations (S2-5c) and the eight of S2-3c (S2-5d) can already be spoken over a Unix socket:
 //! [`server`] answers each call that comes in by a call of this handle, so the checks here are the
-//! server's, and [`client`] gives the serving code the same calls on the other side.
+//! server's, and [`client`] gives the serving code the same calls on the other side. Since S2-5d
+//! the client is the handle's second form ([`Seam::connected`]): the serving code compiles against
+//! one type and runs over either; the running controller keeps the first until S2-6.
+//!
+//! Since S2-4a the handle has its second caller, the scheduling program's ([`Seam::scheduling`],
+//! [`Caller::Scheduling`]): its own lists ([`SCHEDULING_READS`], [`SCHEDULING_WRITES`]), no local
+//! get, no operation that uses a key or signs, one question to the controller program
+//! ([`SchedulingQuestions`], owner's decision Q459 a), and three calls of its own,
+//! [`Seam::lead_token`], [`Seam::barrier`] and [`Seam::transact_in`], the last two behind a fence
+//! ([`Fence`], Q402 a). No production code holds it before S2-4b; its socket is S2-5d-3's.
 
 #![forbid(unsafe_code)]
 
 pub mod allocations;
 pub mod bounds;
 pub mod client;
+mod fence;
 mod on_node;
 pub mod operations;
 pub mod server;
+#[cfg(feature = "test-util")]
+pub mod testing;
+mod watch;
 pub mod wire;
 
 use std::net::SocketAddr;
@@ -58,11 +71,12 @@ use torngat_members::cleared::Mark;
 use torngat_members::leader::{Read, ReadIndexError, ReadIndexed};
 use torngat_members::level::Stored as LevelStored;
 use torngat_store::{
-    GroupView, Key, Kv, Leadership, LocalRead, NodeId, Precondition, Prefix, Rows, Store,
-    StoreError, Transaction, TypeConfig, Unconfirmed, Versioned, Watch,
+    GroupView, Key, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix, Rows, Store,
+    StoreError, Transaction, TypeConfig, Unconfirmed, Versioned,
 };
 use uuid::Uuid;
 
+pub use fence::{Fence, REMEMBERED_RUNS, Run};
 pub use on_node::{compute_removal, on_node};
 pub use operations::{
     AdminKey, AdminKeys, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote, Certificate,
@@ -70,13 +84,16 @@ pub use operations::{
     PlatformKeyOperations, SealedBackup, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
     VolumeKeyRecord,
 };
+pub use watch::Watch;
 
 /// Who calls the controller program through a seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
-    /// The serving program (`torngatd serve`, user `torngat-serving`). The scheduling program
-    /// (`torngatd schedule`) is the second caller, with lists of its own, in S2-4.
+    /// The serving program (`torngatd serve`, user `torngat-serving`).
     Serving,
+    /// The scheduling program (`torngatd schedule`, user `torngat-scheduling`; #144 S2-4): the
+    /// leader's passes over resources.
+    Scheduling,
 }
 
 impl Caller {
@@ -84,6 +101,7 @@ impl Caller {
     pub fn reads(self) -> &'static List {
         match self {
             Caller::Serving => &SERVING_READS,
+            Caller::Scheduling => &SCHEDULING_READS,
         }
     }
 
@@ -91,6 +109,7 @@ impl Caller {
     pub fn writes(self) -> &'static List {
         match self {
             Caller::Serving => &SERVING_WRITES,
+            Caller::Scheduling => &SCHEDULING_WRITES,
         }
     }
 
@@ -99,6 +118,7 @@ impl Caller {
     pub fn local_gets(self) -> &'static [&'static str] {
         match self {
             Caller::Serving => SERVING_LOCAL_GETS,
+            Caller::Scheduling => &[],
         }
     }
 }
@@ -203,6 +223,43 @@ pub const SERVING_WRITES: List = List {
     ],
 };
 
+/// What the scheduling program may read (owner's decisions on #144, final after Q459 a and
+/// Q460 b; spec-144-s2-4 3.5): the resources it places and their nodes, pools, removals, provider
+/// networks and volume types. No `keys/`: whether a volume's key was destroyed is the one question
+/// it asks the controller program ([`Seam::volume_key_destroyed`]).
+pub const SCHEDULING_READS: List = List {
+    allowed: &[
+        "compute",
+        "images",
+        "network",
+        "ops",
+        "platform/nodes",
+        "platform/providernetworks",
+        "platform/roleremovals",
+        "platform/storagepools",
+        "platform/volumetypes",
+        "storage",
+    ],
+    but: &[],
+};
+
+/// What the scheduling program may write: its read list but the provider networks and the volume
+/// types, which it reads only. `network/` holds the provider networks' address allocations, in
+/// records of their own (#144 S2-4n, Q460 b).
+pub const SCHEDULING_WRITES: List = List {
+    allowed: &[
+        "compute",
+        "images",
+        "network",
+        "ops",
+        "platform/nodes",
+        "platform/roleremovals",
+        "platform/storagepools",
+        "storage",
+    ],
+    but: &[],
+};
+
 /// What the serving program may read from its replica's copy without the leader: the
 /// administrator keys, for the API's check on a member that does not lead (SECURITY-NOTES, the
 /// local reads).
@@ -236,11 +293,31 @@ impl SchedulerStatusHandle {
     }
 }
 
-/// The serving program's handle on the store: every call checked against its lists first.
+/// A program's handle on the store, the serving program's or, since S2-4a, the scheduling
+/// program's ([`Seam::scheduling`]): every call checked against its caller's lists first.
+///
+/// One type, two forms (#144 S2-5d): the store in the controller program's process (`Here`,
+/// [`Seam::serving`]), whose calls are checked here; or the seam's client ([`Seam::connected`]),
+/// which holds no store, checks no list itself and is given no operation of its own: each of its
+/// calls is checked by the first form behind the seam's server. The running controller uses the
+/// first form until S2-6.
 #[derive(Clone)]
 pub struct Seam {
-    store: Store,
     caller: Caller,
+    form: Form,
+}
+
+#[derive(Clone)]
+enum Form {
+    /// Shared: the handle is cloned for every call the server serves.
+    Here(Arc<Here>),
+    There(client::Client),
+}
+
+/// The first form: the store, and what the controller program gives the handle beside it.
+#[derive(Clone)]
+struct Here {
+    store: Store,
     /// The node of the controller this handle serves, which [`Seam::remove_node`] and
     /// [`Seam::renewal_token`] refuse; the one source of it for the API ([`Seam::node`]).
     node: Option<Name>,
@@ -253,8 +330,31 @@ pub struct Seam {
     /// The controller program's backup, `Backup.Make` ([`BackupOperations`]), on the handle the
     /// API asks.
     backup: Option<Arc<dyn BackupOperations>>,
+    /// The fence of the scheduling caller's barriers and pinned writes, shared by the clones of
+    /// the handle [`Seam::scheduling`] made; `None` on every other handle.
+    fence: Option<Arc<fence::Table>>,
+    /// What the controller program answers the scheduling caller ([`SchedulingQuestions`]).
+    questions: Option<Arc<dyn SchedulingQuestions>>,
+    /// Tests: the next `Members.MakeController` held ([`Seam::with_held_make_controller`]).
+    #[cfg(feature = "test-util")]
+    held: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
 }
 
+/// What a question of [`SchedulingQuestions`] answers, later.
+pub type QuestionFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + 'a>>;
+
+/// What the controller program answers the scheduling code (owner's decision Q459 a): one
+/// question, answered yes or no. No key crosses it. Implemented in `torngat_controller`
+/// (`volume_keys::VolumeKeyQuestions`), given to the scheduling caller's handle by
+/// [`Seam::with_scheduling_questions`].
+pub trait SchedulingQuestions: Send + Sync {
+    /// Whether the key of the volume of uid `volume` was destroyed (a volume of that uid is then
+    /// never placed again), read behind the leader's confirmation.
+    fn volume_key_destroyed(&self, volume: Uuid) -> QuestionFuture<'_>;
+}
+
+/// The caller only, in both forms: never the store, the client or an operation.
 impl std::fmt::Debug for Seam {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Seam")
@@ -263,68 +363,210 @@ impl std::fmt::Debug for Seam {
     }
 }
 
+/// What [`Seam::local_get`] read: this replica's applied value, possibly stale (as
+/// `torngat_store::LocalRead`, whose rules hold), in both forms.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalRead {
+    pub(crate) value: Option<Versioned>,
+    pub(crate) applied_index: Option<u64>,
+}
+
+impl LocalRead {
+    /// The value, as of [`LocalRead::applied_index`]: possibly stale.
+    pub fn into_stale_value(self) -> Option<Versioned> {
+        self.value
+    }
+
+    /// The last entry applied when it read (`None` before the first).
+    pub fn applied_index(&self) -> Option<u64> {
+        self.applied_index
+    }
+}
+
+impl From<torngat_store::LocalRead> for LocalRead {
+    fn from(read: torngat_store::LocalRead) -> Self {
+        let applied_index = read.applied_index();
+        Self {
+            value: read.into_stale_value(),
+            applied_index,
+        }
+    }
+}
+
+/// Whether a value is present and how long it is, never the value: it may be secret.
+impl std::fmt::Debug for LocalRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalRead")
+            .field("value_present", &self.value.is_some())
+            .field("value_len", &self.value.as_ref().map(|v| v.value.len()))
+            .field("applied_index", &self.applied_index)
+            .finish()
+    }
+}
+
 impl Seam {
     /// The serving program's handle on `store`, for the controller on node `node` (`None`: a
     /// handle that serves no node of its own, such as the controller's internal one or a test's).
     pub fn serving(store: Store, node: Option<Name>) -> Self {
+        Self::here(Caller::Serving, store, node, None)
+    }
+
+    /// A handle of the first form for `caller`, given nothing beside the store.
+    fn here(
+        caller: Caller,
+        store: Store,
+        node: Option<Name>,
+        fence: Option<Arc<fence::Table>>,
+    ) -> Self {
         Self {
-            store,
+            caller,
+            form: Form::Here(Arc::new(Here {
+                store,
+                node,
+                operations: None,
+                platform: None,
+                backup: None,
+                fence,
+                questions: None,
+                #[cfg(feature = "test-util")]
+                held: Arc::default(),
+            })),
+        }
+    }
+
+    /// The scheduling program's handle on `store` (#144 S2-4): its own lists, no local get, no
+    /// operation that uses a key or signs, and three calls of its own, [`Seam::lead_token`],
+    /// [`Seam::barrier`] and [`Seam::transact_in`], behind one fence ([`Fence`]) its clones
+    /// share. One per store per process.
+    pub fn scheduling(store: Store) -> Self {
+        Self::here(Caller::Scheduling, store, None, Some(Arc::default()))
+    }
+
+    /// The second form: the serving program's handle over the seam's `client`. It checks no list
+    /// and holds no operation of its own: the server's handle, the first form, does both.
+    pub fn connected(client: client::Client) -> Self {
+        Self {
             caller: Caller::Serving,
-            node,
-            operations: None,
-            platform: None,
-            backup: None,
+            form: Form::There(client),
+        }
+    }
+
+    /// The seam's client of the second form (its fault, read index source and records); `None`
+    /// in the first.
+    pub fn client(&self) -> Option<&client::Client> {
+        match &self.form {
+            Form::Here(_) => None,
+            Form::There(c) => Some(c),
+        }
+    }
+
+    /// The first form's own fields, to be given an operation; `None` in the second.
+    fn here_mut(&mut self) -> Option<&mut Here> {
+        match &mut self.form {
+            Form::Here(h) => Some(Arc::make_mut(h)),
+            Form::There(_) => None,
         }
     }
 
     /// This handle, with the controller program's operations that sign (`torngat_controller`'s,
     /// on a controller that holds the CA). Without them, each is refused
-    /// ([`OpError::Unimplemented`]).
+    /// ([`OpError::Unimplemented`]). In the second form the handle is returned unchanged: its
+    /// operations are the server's handle's.
     pub fn with_operations(mut self, operations: Arc<dyn Operations>) -> Self {
-        self.operations = Some(operations);
+        if let Some(h) = self.here_mut() {
+            h.operations = Some(operations);
+        }
         self
     }
 
     /// This handle, with the controller program's operation that uses the platform key
     /// (`torngat_controller`'s, given by `Controller::new`). Without it, `Volume.Key` is refused
-    /// ([`OpError::Unimplemented`]).
+    /// ([`OpError::Unimplemented`]). In the second form the handle is returned unchanged.
     pub fn with_platform_key_operations(
         mut self,
         platform: Arc<dyn PlatformKeyOperations>,
     ) -> Self {
-        self.platform = Some(platform);
+        if let Some(h) = self.here_mut() {
+            h.platform = Some(platform);
+        }
         self
     }
 
     /// This handle, with the controller program's backup (`torngatd`'s). Without it,
-    /// `Backup.Make` is refused ([`OpError::Unimplemented`]).
+    /// `Backup.Make` is refused ([`OpError::Unimplemented`]). In the second form the handle is
+    /// returned unchanged.
     pub fn with_backup_operations(mut self, backup: Arc<dyn BackupOperations>) -> Self {
-        self.backup = Some(backup);
+        if let Some(h) = self.here_mut() {
+            h.backup = Some(backup);
+        }
         self
     }
 
-    /// The operations that sign, or the refusal `missing`.
-    fn signing(&self, missing: &str) -> Result<&dyn Operations, OpError> {
-        self.operations
-            .as_deref()
-            .ok_or_else(|| OpError::Unimplemented(missing.into()))
+    /// This handle, with the controller program's answers to the scheduling code
+    /// (`torngat_controller`'s). Without them, [`Seam::volume_key_destroyed`] is refused. In the
+    /// second form the handle is returned unchanged.
+    pub fn with_scheduling_questions(mut self, questions: Arc<dyn SchedulingQuestions>) -> Self {
+        if let Some(h) = self.here_mut() {
+            h.questions = Some(questions);
+        }
+        self
+    }
+
+    /// Tests: the next `Members.MakeController` of the first form runs later, once `go` has a
+    /// permit, and answers at once that no answer came (`Unavailable`), as a call whose write is
+    /// still on its way when its connection is lost. Never in a release build.
+    #[cfg(feature = "test-util")]
+    pub fn with_held_make_controller(mut self, go: Arc<tokio::sync::Semaphore>) -> Self {
+        if let Some(h) = self.here_mut() {
+            h.held = Arc::new(std::sync::Mutex::new(Some(go)));
+        }
+        self
+    }
+
+    /// The operations that sign, for the operation `call` of the caller's list, or the refusal
+    /// `missing`: in the second form the client's, when `Describe` said the controller program has
+    /// them.
+    fn signing(&self, call: &str, missing: &str) -> Result<&dyn Operations, OpError> {
+        self.may_operate(call)?;
+        let signing: Option<&dyn Operations> = match &self.form {
+            Form::Here(h) => h.operations.as_deref(),
+            Form::There(c) => c.signs().then_some(c as &dyn Operations),
+        };
+        signing.ok_or_else(|| OpError::Unimplemented(missing.into()))
     }
 
     /// Whether this handle has `Node.RenewCertificate`: `Ok`, or its refusal. For a caller that
     /// refuses before it counts an attempt.
     pub fn renews_certificates(&self) -> Result<(), OpError> {
-        self.signing(operations::NO_RENEWAL).map(drop)
+        self.signing("NodeRenewCertificate", operations::NO_RENEWAL)
+            .map(drop)
     }
 
     /// Whether this handle has `Member.FirstCertificates`: `Ok`, or its refusal.
     pub fn issues_member_certificates(&self) -> Result<(), OpError> {
-        self.signing(operations::NO_MEMBER_CERTIFICATES).map(drop)
+        self.signing(
+            "MemberFirstCertificates",
+            operations::NO_MEMBER_CERTIFICATES,
+        )
+        .map(drop)
     }
 
     /// The node of the controller this handle serves: the API refuses to remove it or to make a
     /// renewal token for it, and so do the operations.
     pub fn node(&self) -> Option<&Name> {
-        self.node.as_ref()
+        match &self.form {
+            Form::Here(h) => h.node.as_ref(),
+            Form::There(c) => c.node(),
+        }
+    }
+
+    /// The fence's table of a scheduling handle (tests).
+    #[cfg(test)]
+    pub(crate) fn fence_table(&self) -> Option<&fence::Table> {
+        match &self.form {
+            Form::Here(h) => h.fence.as_deref(),
+            Form::There(_) => None,
+        }
     }
 
     pub fn caller(&self) -> Caller {
@@ -336,12 +578,14 @@ impl Seam {
         if allowed {
             return Ok(());
         }
+        Err(self.refusal(what, path))
+    }
+
+    /// The refusal of `what` on `path`, logged.
+    fn refusal(&self, what: &str, path: &str) -> StoreError {
         tracing::error!(caller = ?self.caller, what, key = path,
             "a call outside the caller's list was refused");
-        Err(StoreError::Refused(format!(
-            "{:?} may not {what} {path}",
-            self.caller
-        )))
+        StoreError::Refused(format!("{:?} may not {what} {path}", self.caller))
     }
 
     fn may_read_key(&self, key: &Key) -> Result<(), StoreError> {
@@ -359,10 +603,39 @@ impl Seam {
         self.check(self.caller.writes().holds_key(k), "write", k)
     }
 
+    /// In the first form, `Ok` when the caller's list of calls, the one its socket serves
+    /// ([`server::SERVING_CALLS`], [`server::SCHEDULING_CALLS`]), holds the call `name` of
+    /// `service`; its refusal otherwise, logged. Every named operation and the read behind the
+    /// leader check it, so for them one list rules both forms; the shared calls of `Store` are
+    /// on both callers' lists and check their keys instead. In the second form the
+    /// server checks. The scheduling caller's own calls (lead token, barrier, pinned write,
+    /// question) are not on it yet: [`Seam::scheduling_only`] checks them until S2-5d-3 adds them
+    /// to [`server::SCHEDULING_CALLS`].
+    fn may_call(&self, service: &str, name: &str) -> Result<(), StoreError> {
+        match self.form {
+            Form::Here(_) if !server::may_call(self.caller, service, name) => {
+                Err(self.refusal("call", &format!("{service}{name}")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Seam::may_call`] for the operation `name` (`Operations` service), as an operation's
+    /// refusal.
+    fn may_operate(&self, name: &str) -> Result<(), OpError> {
+        self.may_call(server::OPERATIONS, name)
+            .map_err(OpError::Store)
+    }
+
     /// `Get`: as [`Store::get`].
     pub async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
-        self.may_read_key(key)?;
-        self.store.get(key).await
+        match &self.form {
+            Form::Here(h) => {
+                self.may_read_key(key)?;
+                h.store.get(key).await
+            }
+            Form::There(c) => c.get(key).await,
+        }
     }
 
     /// `List`: as [`Store::list`].
@@ -372,8 +645,13 @@ impl Seam {
         start_after: Option<&Key>,
         limit: usize,
     ) -> Result<Rows, StoreError> {
-        self.may_read_prefix(prefix)?;
-        self.store.list(prefix, start_after, limit).await
+        match &self.form {
+            Form::Here(h) => {
+                self.may_read_prefix(prefix)?;
+                h.store.list(prefix, start_after, limit).await
+            }
+            Form::There(c) => c.list(prefix, start_after, limit).await,
+        }
     }
 
     /// `ReadPrefixes`: as [`Store::read_prefixes`], every prefix checked before any is read.
@@ -381,55 +659,88 @@ impl Seam {
         &self,
         prefixes: &[Prefix],
     ) -> Result<(Rows, Option<u64>), StoreError> {
-        for p in prefixes {
-            self.may_read_prefix(p)?;
+        match &self.form {
+            Form::Here(h) => {
+                for p in prefixes {
+                    self.may_read_prefix(p)?;
+                }
+                h.store.read_prefixes(prefixes).await
+            }
+            Form::There(c) => Kv::read_prefixes(c, prefixes).await,
         }
-        self.store.read_prefixes(prefixes).await
     }
 
-    /// `Watch`: as [`Store::watch_any`], every prefix checked first.
-    pub fn watch_any(&self, prefixes: Vec<Prefix>) -> Result<Watch, StoreError> {
-        for p in &prefixes {
-            self.may_read_prefix(p)?;
+    /// `Watch`: as [`Store::watch_any`], every prefix checked first. Asynchronous: in the second
+    /// form it returns once the server subscribed, so that a read after it misses no change.
+    pub async fn watch_any(&self, prefixes: Vec<Prefix>) -> Result<Watch, StoreError> {
+        match &self.form {
+            Form::Here(h) => {
+                for p in &prefixes {
+                    self.may_read_prefix(p)?;
+                }
+                Ok(h.store.watch_any(prefixes).into())
+            }
+            Form::There(c) => c.watch_any(prefixes).await.map(Watch::from),
         }
-        Ok(self.store.watch_any(prefixes))
     }
 
     /// `LocalGet`: as [`Store::local_get`] (not linearizable), for the keys of
-    /// [`Caller::local_gets`] only.
-    pub fn local_get(&self, key: &Key) -> Result<LocalRead, StoreError> {
-        let k = key.as_str();
-        self.check(
-            self.caller.local_gets().contains(&k),
-            "read from its copy",
-            k,
-        )?;
-        self.store.local_get(key)
+    /// [`Caller::local_gets`] only. In the first form the blocking point read of this replica's
+    /// database is made off the async threads (a task that fails is [`StoreError::Io`]).
+    pub async fn local_get(&self, key: &Key) -> Result<LocalRead, StoreError> {
+        match &self.form {
+            Form::Here(h) => {
+                let k = key.as_str();
+                self.check(
+                    self.caller.local_gets().contains(&k),
+                    "read from its copy",
+                    k,
+                )?;
+                let (store, key) = (h.store.clone(), key.clone());
+                tokio::task::spawn_blocking(move || store.local_get(&key))
+                    .await
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e)))?
+                    .map(LocalRead::from)
+            }
+            Form::There(c) => c.local_get(key).await,
+        }
     }
 
     /// `ConfirmLeader`: as [`Store::confirm_leader`].
     pub async fn confirm_leader(&self) -> Result<(), StoreError> {
-        self.store.confirm_leader().await
+        match &self.form {
+            Form::Here(h) => h.store.confirm_leader().await,
+            Form::There(c) => Kv::confirm_leader(c).await,
+        }
     }
 
     /// `ConfirmLeader`: as [`Store::confirm_leader_index`], the read index of the confirmation.
     pub async fn confirm_leader_index(&self) -> Result<u64, StoreError> {
-        self.store.confirm_leader_index().await
+        match &self.form {
+            Form::Here(h) => h.store.confirm_leader_index().await,
+            Form::There(c) => c.confirm_leader_index().await,
+        }
     }
 
     /// `ReadBehindLeader`: `source`'s read behind a read index of the leader
     /// ([`ReadIndexed::read_prefixes`]), every prefix checked against the read list first, as
     /// [`Seam::read_prefixes`] does. A refusal is the store's ([`StoreError::Refused`]), boxed.
     /// Across the seam's socket it crosses as `unavailable`, as every failure of that call
-    /// (`seam.proto`); the reason stays in the server's log.
+    /// (`seam.proto`); the reason stays in the server's log. In the second form nothing is checked
+    /// here: `source` is the client, whose server checks. That holds only if `source` is that
+    /// client: when S2-6 runs the serving program, the source it is given must be its client,
+    /// never a reader of its own.
     pub async fn read_behind_leader(
         &self,
         source: &dyn ReadIndexed,
         prefixes: Vec<Prefix>,
         deadline: tokio::time::Instant,
     ) -> Result<Read, ReadIndexError> {
-        for p in &prefixes {
-            self.may_read_prefix(p)?;
+        self.may_call(server::STORE, "ReadBehindLeader")?;
+        if let Form::Here(_) = self.form {
+            for p in &prefixes {
+                self.may_read_prefix(p)?;
+            }
         }
         source.read_prefixes(prefixes, deadline).await
     }
@@ -440,14 +751,18 @@ impl Seam {
         quorum: Duration,
         apply: Duration,
     ) -> Result<u64, Unconfirmed> {
-        self.store.confirm_leader_index_within(quorum, apply).await
+        match &self.form {
+            Form::Here(h) => h.store.confirm_leader_index_within(quorum, apply).await,
+            Form::There(c) => c.confirm_leader_index_within(quorum, apply).await,
+        }
     }
 
     /// `View`: Raft's view of this replica ([`View`]).
     pub fn view(&self) -> View {
-        View {
-            store: self.store.clone(),
-        }
+        View(match &self.form {
+            Form::Here(h) => ViewForm::Here(h.store.clone()),
+            Form::There(c) => ViewForm::There(c.clone()),
+        })
     }
 
     /// `Put`: as [`Store::put`], for a key of the write list.
@@ -457,31 +772,130 @@ impl Seam {
         value: Vec<u8>,
         precondition: Precondition,
     ) -> Result<u64, StoreError> {
-        self.may_write(&key)?;
-        self.store.put(key, value, precondition).await
+        match &self.form {
+            Form::Here(h) => {
+                self.may_write(&key)?;
+                h.store.put(key, value, precondition).await
+            }
+            Form::There(c) => c.put(key, value, precondition).await,
+        }
     }
 
     /// `Delete`: as [`Store::delete`], for a key of the write list.
     pub async fn delete(&self, key: Key, precondition: Precondition) -> Result<u64, StoreError> {
-        self.may_write(&key)?;
-        self.store.delete(key, precondition).await
+        match &self.form {
+            Form::Here(h) => {
+                self.may_write(&key)?;
+                h.store.delete(key, precondition).await
+            }
+            Form::There(c) => c.delete(key, precondition).await,
+        }
     }
 
     /// `Transact`: as [`Store::transact`]. Each condition's key must be on the read list and each
     /// operation's on the write list; one that is not refuses the whole of it, before it is sent.
     pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
+        match &self.form {
+            Form::Here(h) => {
+                for c in &txn.conditions {
+                    self.may_read_key(c.key())?;
+                }
+                for o in &txn.operations {
+                    self.may_write(o.key())?;
+                }
+                h.store.transact(txn).await
+            }
+            Form::There(c) => c.transact(txn).await,
+        }
+    }
+
+    /// The first form's fields and the fence of a scheduling handle, for a call that is the
+    /// scheduling caller's alone; the refusal to `what` `thing` otherwise, logged (a serving
+    /// handle in either form; the scheduling caller over the socket comes with S2-5d-3).
+    fn scheduling_only(
+        &self,
+        what: &str,
+        thing: &str,
+    ) -> Result<(&Here, &fence::Table), StoreError> {
+        if let (Caller::Scheduling, Form::Here(h)) = (self.caller, &self.form)
+            && let Some(table) = h.fence.as_deref()
+        {
+            return Ok((h, table));
+        }
+        Err(self.refusal(what, thing))
+    }
+
+    /// `LeadToken`, the scheduling caller's alone: as [`Store::lead_token`], the lead this replica
+    /// holds now. Take it right after a confirmation; pin writes to it ([`Seam::transact_in`]).
+    pub async fn lead_token(&self) -> Result<LeadToken, StoreError> {
+        let (h, _) = self.scheduling_only("take", "a lead token")?;
+        h.store.lead_token()
+    }
+
+    /// `Barrier`, the scheduling caller's alone: [`Store::barrier`] behind the fence (Q402 a).
+    /// A run replaced by a later one, or an older view of the current run, is refused; otherwise
+    /// `fence` becomes the current pair, every pinned write of another pair is refused from then
+    /// on, and the barrier waits until those let in before have ended before it asks the store's.
+    /// The pair's own pinned writes are let in only once the store's barrier answered. Refused
+    /// when a later barrier, of any pair, was asked meanwhile: while it waited (nothing sent) or
+    /// once the store answered (the store's barrier was sent). Answers within one write timeout of the store
+    /// in all, the wait and the store's barrier together ([`StoreError::Unavailable`] past it;
+    /// nothing sent when the wait was the longer).
+    pub async fn barrier(&self, fence: Fence) -> Result<u64, StoreError> {
+        let (h, table) = self.scheduling_only("ask", "a barrier")?;
+        let deadline = tokio::time::Instant::now() + h.store.write_timeout();
+        let number = table.before_barrier(fence, deadline).await?;
+        let index = tokio::time::timeout_at(deadline, h.store.barrier())
+            .await
+            .map_err(|_| StoreError::Unavailable)??;
+        table.taken(fence, number)?;
+        Ok(index)
+    }
+
+    /// `TransactIn`, the scheduling caller's alone: [`Store::transact_in`], its conditions and
+    /// operations checked against the lists as [`Seam::transact`]'s, then the fence: refused
+    /// unless `fence` is the pair of the last barrier taken, before anything is sent. A write let
+    /// in is counted until the store's call returns; a barrier waits for it.
+    pub async fn transact_in(
+        &self,
+        lead: &LeadToken,
+        fence: Fence,
+        txn: Transaction,
+    ) -> Result<u64, StoreError> {
+        let (h, table) = self.scheduling_only("write", "pinned to a lead")?;
         for c in &txn.conditions {
             self.may_read_key(c.key())?;
         }
         for o in &txn.operations {
             self.may_write(o.key())?;
         }
-        self.store.transact(txn).await
+        let _admitted = table.admit(fence)?;
+        h.store.transact_in(lead, txn).await
+    }
+
+    /// `VolumeKeyDestroyed`, the scheduling caller's alone (owner's decision Q459 a): whether the
+    /// key of the volume of uid `volume` was destroyed, the controller program's answer
+    /// ([`SchedulingQuestions`]); refused without it.
+    pub async fn volume_key_destroyed(&self, volume: Uuid) -> Result<bool, StoreError> {
+        let thing = "whether a volume's key was destroyed";
+        let (h, _) = self.scheduling_only("ask", thing)?;
+        match &h.questions {
+            Some(q) => q.volume_key_destroyed(volume).await,
+            None => Err(StoreError::Refused(format!(
+                "this handle is given no answer to {thing}"
+            ))),
+        }
     }
 
     /// `Members.Create` ([`operations::create_member`]): the new record's id.
     pub async fn member_create(&self, node: &Name, kind: MemberKind) -> Result<NodeId, OpError> {
-        operations::create_member(&self.store, node, kind, OffsetDateTime::now_utc()).await
+        self.may_operate("MembersCreate")?;
+        match &self.form {
+            Form::Here(h) => {
+                operations::create_member(&h.store, node, kind, OffsetDateTime::now_utc()).await
+            }
+            Form::There(c) => c.member_create(node, kind).await,
+        }
     }
 
     /// `Members.MarkRemoving` ([`operations::mark_member_removing`]): the record as written.
@@ -490,12 +904,25 @@ impl Seam {
         id: NodeId,
         kind: MemberKind,
     ) -> Result<Record, OpError> {
-        operations::mark_member_removing(&self.store, id, kind, OffsetDateTime::now_utc()).await
+        self.may_operate("MembersMarkRemoving")?;
+        match &self.form {
+            Form::Here(h) => {
+                operations::mark_member_removing(&h.store, id, kind, OffsetDateTime::now_utc())
+                    .await
+            }
+            Form::There(c) => c.member_mark_removing(id, kind).await,
+        }
     }
 
     /// `Members.Renew` ([`operations::renew_member`]): the record's id and the record as written.
     pub async fn member_renew(&self, node: &Name) -> Result<(NodeId, Record), OpError> {
-        operations::renew_member(&self.store, node, OffsetDateTime::now_utc()).await
+        self.may_operate("MembersRenew")?;
+        match &self.form {
+            Form::Here(h) => {
+                operations::renew_member(&h.store, node, OffsetDateTime::now_utc()).await
+            }
+            Form::There(c) => c.member_renew(node).await,
+        }
     }
 
     /// `Members.SetAddress` ([`operations::set_member_address`]): the record as written.
@@ -504,12 +931,32 @@ impl Seam {
         id: NodeId,
         address: SocketAddr,
     ) -> Result<Record, OpError> {
-        operations::set_member_address(&self.store, id, address).await
+        self.may_operate("MembersSetAddress")?;
+        match &self.form {
+            Form::Here(h) => operations::set_member_address(&h.store, id, address).await,
+            Form::There(c) => c.member_set_address(id, address).await,
+        }
     }
 
     /// `Members.MakeController` ([`operations::make_member_controller`]): the record as written.
     pub async fn member_make_controller(&self, id: NodeId) -> Result<Record, OpError> {
-        operations::make_member_controller(&self.store, id, OffsetDateTime::now_utc()).await
+        self.may_operate("MembersMakeController")?;
+        match &self.form {
+            Form::Here(h) => {
+                #[cfg(feature = "test-util")]
+                if let Some(go) = h.held.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    let store = h.store.clone();
+                    tokio::spawn(async move {
+                        drop(go.acquire().await);
+                        let now = OffsetDateTime::now_utc();
+                        let _ = operations::make_member_controller(&store, id, now).await;
+                    });
+                    return Err(OpError::Store(StoreError::Unavailable));
+                }
+                operations::make_member_controller(&h.store, id, OffsetDateTime::now_utc()).await
+            }
+            Form::There(c) => c.member_make_controller(id).await,
+        }
     }
 
     /// `Members.EndWait` ([`operations::end_member_wait`]): the record and the mark as stored.
@@ -519,17 +966,32 @@ impl Seam {
         id: NodeId,
         ending: EndWait,
     ) -> Result<(Record, Mark), OpError> {
-        operations::end_member_wait(&self.store, node, id, ending, OffsetDateTime::now_utc()).await
+        self.may_operate("MembersEndWait")?;
+        match &self.form {
+            Form::Here(h) => {
+                let now = OffsetDateTime::now_utc();
+                operations::end_member_wait(&h.store, node, id, ending, now).await
+            }
+            Form::There(c) => c.member_end_wait(node, id, ending).await,
+        }
     }
 
     /// `AdminKeys.Replace` ([`operations::replace_admin_keys`]).
     pub async fn replace_admin_keys(&self, keys: &AdminKeys, revision: u64) -> Result<(), OpError> {
-        operations::replace_admin_keys(&self.store, keys, revision).await
+        self.may_operate("AdminKeysReplace")?;
+        match &self.form {
+            Form::Here(h) => operations::replace_admin_keys(&h.store, keys, revision).await,
+            Form::There(c) => c.replace_admin_keys(keys, revision).await,
+        }
     }
 
     /// `Level.Hold` ([`operations::set_level_hold`]): what is stored after.
     pub async fn set_level_hold(&self, hold: bool) -> Result<LevelStored, OpError> {
-        operations::set_level_hold(&self.store, hold).await
+        self.may_operate("LevelHold")?;
+        match &self.form {
+            Form::Here(h) => operations::set_level_hold(&h.store, hold).await,
+            Form::There(c) => c.set_level_hold(hold).await,
+        }
     }
 
     /// `Volume.DestroyKey` ([`operations::destroy_volume_key`]).
@@ -539,7 +1001,11 @@ impl Seam {
         name: &Name,
         uid: Uuid,
     ) -> Result<(), OpError> {
-        operations::destroy_volume_key(&self.store, scope, name, uid).await
+        self.may_operate("VolumeDestroyKey")?;
+        match &self.form {
+            Form::Here(h) => operations::destroy_volume_key(&h.store, scope, name, uid).await,
+            Form::There(c) => c.destroy_volume_key(scope, name, uid).await,
+        }
     }
 
     /// `Node.RenewalToken` ([`operations::set_renewal_token`]): whether it replaced one.
@@ -548,12 +1014,22 @@ impl Seam {
         node: &Name,
         record: torngat_pki::RenewalTokenRecord,
     ) -> Result<bool, OpError> {
-        operations::set_renewal_token(&self.store, self.node.as_ref(), node, record).await
+        self.may_operate("NodeRenewalToken")?;
+        match &self.form {
+            Form::Here(h) => {
+                operations::set_renewal_token(&h.store, h.node.as_ref(), node, record).await
+            }
+            Form::There(c) => c.renewal_token(node, record).await,
+        }
     }
 
     /// `Node.Remove` ([`operations::remove_node`]).
     pub async fn remove_node(&self, node: &Name) -> Result<(), OpError> {
-        operations::remove_node(&self.store, self.node.as_ref(), node).await
+        self.may_operate("NodeRemove")?;
+        match &self.form {
+            Form::Here(h) => operations::remove_node(&h.store, h.node.as_ref(), node).await,
+            Form::There(c) => c.remove_node(node).await,
+        }
     }
 
     /// `Node.RenewCertificate` ([`Operations::renew_certificate`]).
@@ -563,7 +1039,7 @@ impl Seam {
         caller: Uuid,
         csr_der: Vec<u8>,
     ) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_RENEWAL)?
+        self.signing("NodeRenewCertificate", operations::NO_RENEWAL)?
             .renew_certificate(node, caller, csr_der)
             .await
     }
@@ -576,14 +1052,17 @@ impl Seam {
         peer_csr_der: Vec<u8>,
         controller_csr_der: Vec<u8>,
     ) -> Result<FirstCertificates, OpError> {
-        self.signing(operations::NO_MEMBER_CERTIFICATES)?
-            .first_certificates(node, cert_der, peer_csr_der, controller_csr_der)
-            .await
+        self.signing(
+            "MemberFirstCertificates",
+            operations::NO_MEMBER_CERTIFICATES,
+        )?
+        .first_certificates(node, cert_der, peer_csr_der, controller_csr_der)
+        .await
     }
 
     /// `Volume.Key` ([`PlatformKeyOperations::volume_key`]): the key or the refusal, with the
     /// store writes proposed for the call (0 and [`OpError::Unimplemented`] without the
-    /// operation).
+    /// operation). In the second form, always the client's: the server's handle refuses.
     pub async fn volume_key(
         &self,
         node: Name,
@@ -592,7 +1071,17 @@ impl Seam {
         name: Name,
         uid: Uuid,
     ) -> VolumeKeyAnswer {
-        match &self.platform {
+        if let Err(e) = self.may_operate("VolumeKey") {
+            return VolumeKeyAnswer {
+                writes: 0,
+                key: Err(e),
+            };
+        }
+        let platform: Option<&dyn PlatformKeyOperations> = match &self.form {
+            Form::Here(h) => h.platform.as_deref(),
+            Form::There(c) => Some(c),
+        };
+        match platform {
             Some(p) => p.volume_key(node, caller, scope, name, uid).await,
             None => VolumeKeyAnswer {
                 writes: 0,
@@ -602,9 +1091,14 @@ impl Seam {
     }
 
     /// `Backup.Make` ([`BackupOperations::make_backup`]): the backup sealed for the recovery code,
-    /// `None` without one.
+    /// `None` without one. In the second form, always the client's: the server's handle refuses.
     pub async fn make_backup(&self) -> Result<Option<SealedBackup>, OpError> {
-        match &self.backup {
+        self.may_operate("BackupMake")?;
+        let backup: Option<&dyn BackupOperations> = match &self.form {
+            Form::Here(h) => h.backup.as_deref(),
+            Form::There(c) => Some(c),
+        };
+        match backup {
             Some(b) => b.make_backup().await,
             None => Err(OpError::Unimplemented(operations::NO_BACKUPS.into())),
         }
@@ -612,17 +1106,23 @@ impl Seam {
 
     /// `Join.FileKey` ([`Operations::join_file_key`]).
     pub async fn join_file_key(&self, join: FileKeyJoin) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_JOIN)?.join_file_key(join).await
+        self.signing("JoinFileKey", operations::NO_JOIN)?
+            .join_file_key(join)
+            .await
     }
 
     /// `Join.Begin` ([`Operations::join_begin`]).
     pub async fn join_begin(&self, join: TpmJoin) -> Result<Challenge, OpError> {
-        self.signing(operations::NO_JOIN)?.join_begin(join).await
+        self.signing("JoinBegin", operations::NO_JOIN)?
+            .join_begin(join)
+            .await
     }
 
     /// `Join.Finish` ([`Operations::join_finish`]).
     pub async fn join_finish(&self, answer: TpmAnswer) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_JOIN)?.join_finish(answer).await
+        self.signing("JoinFinish", operations::NO_JOIN)?
+            .join_finish(answer)
+            .await
     }
 
     /// `Join.Resume` ([`Operations::join_resume`]).
@@ -632,7 +1132,7 @@ impl Seam {
         csr_der: Vec<u8>,
         peer: Option<std::net::SocketAddr>,
     ) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_JOIN)?
+        self.signing("JoinResume", operations::NO_JOIN)?
             .join_resume(node, csr_der, peer)
             .await
     }
@@ -644,7 +1144,7 @@ impl Seam {
         csr_der: Vec<u8>,
         peer: Option<std::net::SocketAddr>,
     ) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_JOIN)?
+        self.signing("JoinRenewWithToken", operations::NO_JOIN)?
             .join_renew_with_token(token, csr_der, peer)
             .await
     }
@@ -655,7 +1155,7 @@ impl Seam {
         role: torngat_pki::ServerRole,
         csr_der: Vec<u8>,
     ) -> Result<Certificate, OpError> {
-        self.signing(operations::NO_SERVER_CERTIFICATES)?
+        self.signing("ServerCertificate", operations::NO_SERVER_CERTIFICATES)?
             .server_certificate(role, csr_der)
             .await
     }
@@ -663,10 +1163,10 @@ impl Seam {
 
 impl Leadership for Seam {
     fn id(&self) -> NodeId {
-        self.store.id()
+        self.view().id()
     }
     fn known_leader(&self) -> Option<NodeId> {
-        self.store.known_leader()
+        self.view().known_leader()
     }
 }
 
@@ -712,22 +1212,34 @@ impl Kv for Seam {
 }
 
 /// Raft's view of one replica, as the serving program may see it: who it is, who leads, whether
-/// it votes, how far it applied. No key and no value; nothing it gives changes Raft.
+/// it votes, how far it applied. No key and no value; nothing it gives changes Raft. In the second
+/// form, what `Describe` and the server's last view said; without a connection it fails closed
+/// (no leader known, not the leader, not a voter).
 #[derive(Clone)]
-pub struct View {
-    store: Store,
+pub struct View(ViewForm);
+
+#[derive(Clone)]
+enum ViewForm {
+    Here(Store),
+    There(client::Client),
 }
 
 impl std::fmt::Debug for View {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("View")
-            .field("id", &self.store.id())
+            .field("id", &self.id())
             .finish_non_exhaustive()
     }
 }
 
 /// The changes of a replica's Raft view ([`View::changes`]).
-pub struct Changes(openraft::alias::WatchReceiverOf<TypeConfig, openraft::RaftMetrics<TypeConfig>>);
+pub struct Changes(ChangesForm);
+
+enum ChangesForm {
+    Here(openraft::alias::WatchReceiverOf<TypeConfig, openraft::RaftMetrics<TypeConfig>>),
+    /// The client's view, and whether the server said Raft stopped.
+    There(client::ViewChanges),
+}
 
 impl std::fmt::Debug for Changes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -736,69 +1248,108 @@ impl std::fmt::Debug for Changes {
 }
 
 impl Changes {
-    /// Whether Raft stopped on this replica (the store closes, or a fault): no change comes.
+    /// Whether Raft stopped on this replica (the store closes, or a fault): no change comes. In
+    /// the second form, whether the server said so.
     pub fn stopped(&self) -> bool {
-        self.0.borrow_watched().running_state.is_err()
+        match &self.0 {
+            ChangesForm::Here(m) => m.borrow_watched().running_state.is_err(),
+            ChangesForm::There(c) => c.stopped(),
+        }
     }
 
-    /// Waits for the next change: `false` once none can come.
+    /// Waits for the next change: `false` once none can come. In the second form a change is
+    /// each view received, and the connection lost; `false` once the client is gone.
     pub async fn changed(&mut self) -> bool {
-        self.0.changed().await.is_ok()
+        match &mut self.0 {
+            ChangesForm::Here(m) => m.changed().await.is_ok(),
+            ChangesForm::There(c) => c.changed().await,
+        }
     }
 }
 
 impl View {
     pub fn id(&self) -> NodeId {
-        self.store.id()
+        match &self.0 {
+            ViewForm::Here(s) => s.id(),
+            ViewForm::There(c) => c.id(),
+        }
     }
 
     /// As [`Store::known_leader`].
     pub fn known_leader(&self) -> Option<NodeId> {
-        self.store.known_leader()
+        match &self.0 {
+            ViewForm::Here(s) => s.known_leader(),
+            ViewForm::There(c) => c.known_leader(),
+        }
     }
 
     /// As [`Store::believes_leader`].
     pub fn believes_leader(&self) -> bool {
-        self.store.believes_leader()
+        match &self.0 {
+            ViewForm::Here(s) => s.believes_leader(),
+            ViewForm::There(c) => c.believes_leader(),
+        }
     }
 
     /// Whether this replica is a voter of the effective membership ([`Store::membership`]).
     pub fn votes(&self) -> bool {
-        self.store.membership().voters.contains(&self.store.id())
+        match &self.0 {
+            ViewForm::Here(s) => s.membership().voters.contains(&s.id()),
+            ViewForm::There(c) => c.votes(),
+        }
     }
 
     /// As [`Store::group`].
     pub fn group(&self) -> GroupView {
-        self.store.group()
+        match &self.0 {
+            ViewForm::Here(s) => s.group(),
+            ViewForm::There(c) => c.group(),
+        }
     }
 
     /// As [`Store::progress`]: for diagnostics only.
     pub fn progress(&self) -> (u64, u64, u64) {
-        self.store.progress()
+        match &self.0 {
+            ViewForm::Here(s) => s.progress(),
+            ViewForm::There(c) => c.progress(),
+        }
     }
 
     /// The longest election timeout of Raft's settings.
     pub fn election_timeout_max(&self) -> Duration {
-        Duration::from_millis(self.store.raft().config().election_timeout_max)
+        match &self.0 {
+            ViewForm::Here(s) => Duration::from_millis(s.raft().config().election_timeout_max),
+            ViewForm::There(c) => c.election_timeout_max(),
+        }
     }
 
     /// The changes of this view, from now.
     pub fn changes(&self) -> Changes {
-        Changes(self.store.raft().metrics())
+        Changes(match &self.0 {
+            ViewForm::Here(s) => ChangesForm::Here(s.raft().metrics()),
+            ViewForm::There(c) => ChangesForm::There(c.view_changes()),
+        })
     }
 
     /// Waits until this replica has applied every entry up to `index`, at most until `deadline`
     /// (Raft's own wait, as the node index waited before S2-2: it reads nothing after it, so it is
     /// not the client's wait before a local read, whose callers the store's tests pin): `false` at
-    /// the deadline or once Raft stops.
+    /// the deadline or once Raft stops. In the second form the server's (`WaitApplied`).
     pub async fn applied_up_to(&self, index: u64, deadline: tokio::time::Instant) -> bool {
-        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
-        self.store
-            .raft()
-            .wait(Some(wait))
-            .applied_index_at_least(Some(index), "the identities' read is queued for the watch")
-            .await
-            .is_ok()
+        match &self.0 {
+            ViewForm::Here(s) => {
+                let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+                s.raft()
+                    .wait(Some(wait))
+                    .applied_index_at_least(
+                        Some(index),
+                        "the identities' read is queued for the watch",
+                    )
+                    .await
+                    .is_ok()
+            }
+            ViewForm::There(c) => c.applied_up_to(index, deadline).await,
+        }
     }
 }
 

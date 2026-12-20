@@ -112,7 +112,23 @@ pub const SCHEDULING_CALLS: &[&[&str]] = &[SHARED_CALLS];
 fn calls(caller: Caller) -> &'static [&'static [&'static str]] {
     match caller {
         Caller::Serving => SERVING_CALLS,
+        Caller::Scheduling => SCHEDULING_CALLS,
     }
+}
+
+/// The start of the gRPC path of each call of the `Store` service (as `store_calls!` makes them).
+pub(crate) const STORE: &str = "/torngat.seam.v1.Store/";
+
+/// The start of the gRPC path of each call of the `Operations` service (as `operations!`).
+pub(crate) const OPERATIONS: &str = "/torngat.seam.v1.Operations/";
+
+/// Whether `caller` may make the call `name` of `service` ([`STORE`] or [`OPERATIONS`]): the
+/// list its socket serves, which the handle's first form checks too.
+pub(crate) fn may_call(caller: Caller, service: &str, name: &str) -> bool {
+    calls(caller)
+        .iter()
+        .flat_map(|list| list.iter())
+        .any(|path| path.strip_prefix(service) == Some(name))
 }
 
 /// One connection's state: its places for calls, watches and views, and the revision of its last
@@ -274,6 +290,9 @@ impl std::fmt::Debug for Server {
 impl Server {
     /// A server of `seam`'s caller, with the controller program's read index `source`, its
     /// member `records`, its store's `cluster` uid and the cluster CA's certificate (PEM).
+    /// `seam` is meant to be the first form (the store in this process): a server of a client
+    /// would check nothing itself. S2-6, which runs the programs, is to make `new` refuse a
+    /// handle of the second form.
     pub fn new(
         seam: Seam,
         source: Arc<dyn ReadIndexed>,
@@ -594,15 +613,12 @@ impl Handler {
 }
 
 /// The store's watch of `prefixes` through the handle (tests: once the pause, if any, lets it).
-async fn store_watch(
-    server: &Server,
-    prefixes: Vec<Prefix>,
-) -> Result<torngat_store::Watch, StoreError> {
+async fn store_watch(server: &Server, prefixes: Vec<Prefix>) -> Result<crate::Watch, StoreError> {
     #[cfg(test)]
     if let Some(p) = &server.pause_watch {
         p.wait().await;
     }
-    server.seam.watch_any(prefixes)
+    server.seam.watch_any(prefixes).await
 }
 
 /// This replica's view now.
@@ -874,13 +890,9 @@ impl v1::store_server::Store for Handler {
     ) -> Result<Response<v1::LocalGetAnswer>, Status> {
         let place = place(&conn(&r)?.calls, "calls")?;
         let key = Key::from_wire(r.into_inner().key).map_err(invalid)?;
-        let seam = self.0.seam.clone();
-        // A blocking point read of this replica's database.
-        let read = tokio::task::spawn_blocking(move || seam.local_get(&key))
-            .await
-            .map_err(|_| Status::internal("a local read's task failed"))?;
         use v1::local_get_answer::Answer;
-        let answer = match read {
+        // The handle makes the blocking point read off the async threads.
+        let answer = match self.0.seam.local_get(&key).await {
             Ok(read) => {
                 let applied_index = read.applied_index();
                 Answer::Read(v1::LocalRead {
