@@ -576,7 +576,10 @@ mod retry_tests {
             "{:?}",
             t.elapsed()
         );
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        // Real time (tokio's clock cannot be paused here): the bound that matters, the longest wait,
+        // is checked on `retry_delay` above; this only says the wait ends, at a size no loaded
+        // machine reaches.
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
     }
 }
 

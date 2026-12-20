@@ -1189,7 +1189,10 @@ async fn enrolled(st: &AppState, n: &Name) -> Result<bool, ApiError> {
 /// it registered, and its heartbeats are refused "register first" until its next `Register` makes
 /// it `active`.
 async fn undecommission(seam: torngat_seam::Seam, key: Key, before: (NodePhase, Placement)) {
-    for _ in 0..5 {
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
         let cur = match seam.get(&key).await {
             Ok(Some(cur)) => cur,
             // Deleted (a removal whose answer was lost, then written): nothing to put back.
