@@ -435,7 +435,13 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         // Pools not released in this pass, and their driver.
         let mut mine = BTreeMap::new();
         let mut after = None;
-        while let Some(a) = newest() {
+        loop {
+            // Ended before its last pool: the pools not stepped are not this pass's, and the
+            // volumes on them would be taken for unknown (their mappings closed). The next pass
+            // walks again.
+            let Some(a) = newest() else {
+                return Ok(false);
+            };
             let Some(p) = next_after(&a.pools, after, |p| p.metadata.uid) else {
                 break;
             };
@@ -1433,6 +1439,73 @@ mod tests {
         let r = sent_with(&mut h, false, Err(tonic::Status::unavailable("x"))).await;
         assert_eq!(r, (false, true, false));
         assert!(h.until().is_none());
+    }
+
+    /// #503 PR 2s: a pool walk that ends early (no view for one of its steps, then a view
+    /// again, as an `assigned` that does not decode and then one that does) ends the pass: no
+    /// volume is stepped and no mapping closed on the pools stepped so far, so the mapping of a
+    /// volume on a pool not stepped, which an instance uses, stays open.
+    #[tokio::test]
+    async fn a_pool_walk_that_ends_early_ends_the_pass() {
+        let pool = |name: &str| -> StoragePool {
+            object(
+                name,
+                serde_json::json!({"node": "n1", "driver": "zfs", "source": name}),
+                serde_json::json!({}),
+            )
+        };
+        let (p1, p2) = (pool("p1"), pool("p2"));
+        assert!(p1.metadata.uid < p2.metadata.uid, "p1 is stepped first");
+        let inst = Uuid::now_v7();
+        let v: Volume = object(
+            "v1",
+            serde_json::json!({"volume_type": "fast", "size_gib": 1}),
+            serde_json::json!({"phase": "ready", "attached_to": inst, "formatted": true,
+                "granted_bytes": GIB, "pool": {"name": "p2", "uid": p2.metadata.uid}}),
+        );
+        let name = mapping(v.metadata.uid);
+        let a = Arc::new(Assigned {
+            pools: vec![p1, p2],
+            volumes: vec![v.clone()],
+            instances: [(
+                inst,
+                (Scope::Platform, BTreeSet::from([v.metadata.name.clone()])),
+            )]
+            .into(),
+            ..Default::default()
+        });
+        let crypt = FakeCrypt::default();
+        crypt
+            .state()
+            .open
+            .insert(name.clone(), PathBuf::from("/nonexistent"));
+        let mut s = Storage::new(NoDriver, crypt.clone(), Uuid::now_v7());
+        // The third view asked for, that of the second pool's step, is none; every other is `a`.
+        let asked = std::cell::Cell::new(0);
+        let newest = || {
+            asked.set(asked.get() + 1);
+            (asked.get() != 3).then(|| a.clone())
+        };
+        let mut client =
+            ControlClient::new(Channel::from_static("http://127.0.0.1:9").connect_lazy());
+        // Reports held back: none is sent (no controller here).
+        let mut holdback = HeldBack::default();
+        assert!(holdback.refused(&exhausted("60000"), tokio::time::Instant::now(), 0));
+        let changed = s
+            .reconcile(
+                &mut client,
+                newest,
+                &BTreeSet::new(),
+                |_| None,
+                &mut holdback,
+            )
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert!(
+            crypt.state().open.contains_key(&name),
+            "the mapping on a pool not stepped stays open"
+        );
     }
 
     /// A volume report gives back once its blocks are gone, or once it is closed while the

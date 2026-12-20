@@ -489,8 +489,14 @@ bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are
   there is no view, or on a view of another stream than its pass's (the worker first sends its
   reports again); its pass then ends and the rest of the pass goes on. What the agent keeps of a
   volume between its steps (a key refusal and when to ask again, the mark of a format of this
-  process, the last report) is one value, lent whole to the volume's step. The images, instances
-  and networks keep the view the pass started with to its end until the dispatcher (D1). The worker takes each new view in the order a message was taken before:
+  process, the last report) is one value, lent whole to the volume's step. A pool walk
+  that ends before its last pool ends the storage part there (no volume stepped, no mapping
+  closed). The images keep the view the pass started with, and none of their work starts once
+  storage would begin no step; the instances and networks keep the view the pass started with
+  to its end until the dispatcher (D1). Storage does not wait for a restart for the roles that a
+  newer view of the same stream makes due (a deviation from the #503 spec's rule 3, for the
+  owner's approval): it runs whatever the roles, and a start reads the roles kept itself.
+  The worker takes each new view in the order a message was taken before:
   a restart for the roles first (decided then, on the instances the node has after the pass in
   flight; it ends the session), then the ready marker, then the member hook, then the pass. Once the reader has ended, the worker still takes its last view up to the
   pass, and begins no pass.

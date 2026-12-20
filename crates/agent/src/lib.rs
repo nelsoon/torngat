@@ -2754,9 +2754,13 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         };
                         storage.image_volume(a, image, &name.ok()?)
                     };
-                    importer
-                        .reconcile(&mut client, &a.images, &a.image_settings, opened, &mut holdback)
-                        .await;
+                    // Images on the pass's view, and only while storage would still begin a step
+                    // (#503): nothing of them starts after "no view" or once the reader ended.
+                    if storage_view(&view, stream_of_view).is_some() {
+                        importer
+                            .reconcile(&mut client, &a.images, &a.image_settings, opened, &mut holdback)
+                            .await;
+                    }
                 }
                 // The guest paths, only on a node that runs them ([`roles`]): without them
                 // nothing is started, stopped or reported.
