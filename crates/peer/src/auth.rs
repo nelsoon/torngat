@@ -496,6 +496,36 @@ impl Authority {
         self.bootstrap.is_some() && !self.ended.ends(false)
     }
 
+    /// Whether `caller` is the leader a joining replica takes any term from ([`Self::joining`]):
+    /// its named leader, or the leader introduced to it, under the key it was named or introduced
+    /// with. Whatever the gate admits: once this replica knows voters, every voter of its
+    /// membership is admitted for its calls while it is still joining.
+    pub(crate) fn leads_joining(&self, caller: &Caller) -> bool {
+        // Joining read from the latch and from Raft's metrics now: no caller once this replica
+        // has applied its own addition, even before any call has ended bootstrap.
+        let added =
+            crate::wired::applied_own_addition(&self.store.raft().metrics().borrow_watched());
+        if self.bootstrap.is_none() || self.ended.ends(added) {
+            return false;
+        }
+        let is = |m: &Member| {
+            m.id == caller.id && torngat_pki::digest_eq(&m.spki_sha256, &caller.spki_sha256)
+        };
+        self.bootstrap.as_ref().is_some_and(|b| is(&b.leader))
+            || self
+                .roster
+                .members_with_left_out()
+                .and_then(|(records, left_out)| {
+                    self.introductions.current(
+                        &records,
+                        &left_out,
+                        |id| crate::leader::votes_here(&self.store, id),
+                        std::time::Instant::now(),
+                    )
+                })
+                .is_some_and(|i| is(&i))
+    }
+
     /// Whether a connection from `ip` may start a TLS handshake: the address of a member that is
     /// not removed (or of the bootstrap leader, until this replica has applied its own addition;
     /// or, on a voter's listener, of a removed record while the roster allows it:

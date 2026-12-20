@@ -18,7 +18,9 @@
 //!   certificate) is valid on this replica's clock, names a member that is not removed, carries
 //!   the key pinned for it and is in this replica's Raft membership with the role the call
 //!   needs; then the call's envelope names this cluster, that member and this replica, and an
-//!   append is checked entry by entry ([`append`]) before Raft sees it.
+//!   append is checked entry by entry ([`append`]) before Raft sees it. A vote's term is
+//!   bounded on both sides, and an append's answer is checked against its request, before Raft
+//!   sees them (`trust`, [`MAX_TERM_JUMP`]).
 //! - [`read::ReadIndexClient`]: one read on this replica behind a read index of the leader.
 //! - [`recovered`]: the meeting rule's call (#234), by which a controller forced to run alone
 //!   tells a voter of the membership it replaced that it was recovered; that voter decides.
@@ -98,6 +100,7 @@ pub mod recovered;
 pub mod renew;
 mod service;
 pub mod stored;
+mod trust;
 pub mod wire;
 pub mod wired;
 
@@ -313,6 +316,14 @@ pub fn jittered(age: Duration, sample: u64) -> Duration {
 pub(crate) fn jitter_sample() -> u64 {
     torngat_pki::random::<8>().map_or(u64::MAX / 2, u64::from_le_bytes)
 }
+/// How far above a replica's own term a vote it is sent may be (and on the dialer, how far above
+/// the term of the request an answer's vote may be): each message accepted moves the term by at
+/// most this, so that bringing it to its end takes 2^44 messages each saved durably, while an
+/// honest member falls outside it only after more than a million elections in its absence (#205
+/// item 2; owner's decision Q464 a (P205-Q2)). A replica that has not applied its own addition
+/// takes any term on its listener from its named or introduced leader alone; every other caller is
+/// bounded.
+pub const MAX_TERM_JUMP: u64 = 1 << 20;
 /// How long a dialer waits for a TCP connection to a member (design §2.8).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// HTTP/2 keepalive of a connection between members, the same as the seam's
@@ -343,6 +354,7 @@ pub struct Limits {
     pub connection_age_grace: Duration,
     /// [`REMOVED_GRACE`].
     pub removed_grace: Duration,
+    pub term_jump: u64,
 }
 
 impl Limits {
@@ -366,6 +378,7 @@ impl Limits {
         connection_age: MAX_CONNECTION_AGE,
         connection_age_grace: CONNECTION_AGE_GRACE,
         removed_grace: REMOVED_GRACE,
+        term_jump: MAX_TERM_JUMP,
     };
 
     /// How long a snapshot transfer of `len` bytes may take in all.

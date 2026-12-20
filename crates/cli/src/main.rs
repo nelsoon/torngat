@@ -472,7 +472,7 @@ enum BootCmd {
     Show,
     /// Accept a Secure Boot certificate in a list (key rotation: add the new certificate before
     /// any node boots with it, remove the old one once none does)
-    AddSigner(SignerArgs),
+    AddSigner(AddSignerArgs),
     /// Stop accepting a Secure Boot certificate in a list
     RemoveSigner(SignerArgs),
     /// Whether nodes must prove their boot to join (`true` or `false`)
@@ -482,6 +482,20 @@ enum BootCmd {
     },
 }
 
+/// `boot add-signer`: the certificate file only, its SHA-256 computed here, so that nothing
+/// typed in is ever taken, kept and shown as a signer (owner's decision Q451 c, #257).
+#[derive(Args, Debug)]
+struct AddSignerArgs {
+    /// pk, kek or db: certificates accepted in the firmware's list of that name; boot:
+    /// certificates accepted to verify boot components (boot loader, kernel image, option ROMs)
+    #[arg(value_enum)]
+    list: SignerList,
+    /// The certificate, a PEM or DER file
+    #[arg(long, value_parser = path_arg())]
+    cert: PathBuf,
+}
+
+/// `boot remove-signer`: the certificate file, or the SHA-256 the setting shows.
 #[derive(Args, Debug)]
 struct SignerArgs {
     /// pk, kek or db: certificates accepted in the firmware's list of that name; boot:
@@ -520,7 +534,7 @@ impl SignerList {
     }
 }
 
-/// The SHA-256 the boot setting lists a certificate by: of its DER encoding.
+/// The SHA-256 the boot setting lists a certificate by, given or of the certificate file given.
 fn signer_sha256(a: &SignerArgs) -> Result<String, String> {
     if let Some(h) = &a.sha256 {
         if !torngat_api::settings::is_sha256_hex(h) {
@@ -531,7 +545,12 @@ fn signer_sha256(a: &SignerArgs) -> Result<String, String> {
     let Some(path) = &a.cert else {
         return Err("give --cert or --sha256".into());
     };
-    let file = FileArg::given(path.clone(), "--cert");
+    cert_sha256(path)
+}
+
+/// The SHA-256 of the DER encoding of the one certificate in the PEM or DER file `path`.
+fn cert_sha256(path: &std::path::Path) -> Result<String, String> {
+    let file = FileArg::given(path.to_path_buf(), "--cert");
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {file}: {e}"))?;
     let der = match torngat_pki::pem_certs(&bytes) {
         Ok(certs) => match <[Vec<u8>; 1]>::try_from(certs) {
@@ -581,10 +600,14 @@ fn print_boot(setting: &Value) {
     }
 }
 
-/// Adds (`add`) or removes the signer of `a` in the boot setting.
-async fn change_signer(c: &Client, a: &SignerArgs, add: bool) -> Result<(), String> {
-    let hash = signer_sha256(a)?;
-    let field = a.list.field();
+/// Adds (`add`) or removes the signer `hash` in the boot setting's `list`.
+async fn change_signer(
+    c: &Client,
+    list: SignerList,
+    hash: String,
+    add: bool,
+) -> Result<(), String> {
+    let field = list.field();
     change_boot(c, |setting| {
         let list = setting
             .get_mut(field)
@@ -596,7 +619,8 @@ async fn change_signer(c: &Client, a: &SignerArgs, add: bool) -> Result<(), Stri
             (false, Some(i)) => {
                 list.remove(i);
             }
-            // The hash given is not repeated: it could be a key in hex pasted by mistake.
+            // Neither message repeats the hash: given to remove-signer, it could be a key in hex
+            // pasted by mistake.
             (true, Some(_)) => {
                 return Err(format!("that certificate is already accepted in {field}"));
             }
@@ -2083,8 +2107,12 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
             })
             .await
         }
-        Command::Boot(BootCmd::AddSigner(a)) => change_signer(c, a, true).await,
-        Command::Boot(BootCmd::RemoveSigner(a)) => change_signer(c, a, false).await,
+        Command::Boot(BootCmd::AddSigner(a)) => {
+            change_signer(c, a.list, cert_sha256(&a.cert)?, true).await
+        }
+        Command::Boot(BootCmd::RemoveSigner(a)) => {
+            change_signer(c, a.list, signer_sha256(a)?, false).await
+        }
         Command::Pool(PoolCmd::Crud(k)) => crud(c, &POOL, cli, k).await,
         Command::Pool(PoolCmd::Create {
             name,

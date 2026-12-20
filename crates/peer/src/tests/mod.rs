@@ -15,6 +15,7 @@ mod renew;
 mod roles;
 mod sockets;
 mod stored;
+mod trust;
 mod unit;
 
 use std::collections::BTreeMap;
@@ -393,7 +394,7 @@ impl Cluster {
     }
 
     /// A dialer of member `id`, with its protocol numbers (another than the one its store uses:
-    /// connections of its own).
+    /// connections of its own) and the term bound of [`Cluster::limits`].
     pub fn dialer(&mut self, id: NodeId) -> Dialer {
         let protocol = self.protocol(id);
         Dialer::new(
@@ -404,6 +405,12 @@ impl Cluster {
             self.roster.clone(),
         )
         .with_protocol(protocol)
+        .with_limits(&self.limits)
+    }
+
+    /// Member `id`'s listening socket (added, not started), for a listener of the test's own.
+    pub fn take_listener(&mut self, id: NodeId) -> tokio::net::TcpListener {
+        self.listeners.remove(&id).unwrap()
     }
 }
 
