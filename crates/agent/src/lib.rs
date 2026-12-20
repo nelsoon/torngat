@@ -1701,6 +1701,15 @@ impl Kept {
         self.roles().holds()
     }
 
+    /// A start of an instance may begin: `None` while the node holds its starts
+    /// ([`KeptRoles::holds`]). Otherwise the start is counted in flight ([`sweep::Starts`]) before
+    /// the roles' lock is let go, so that roles kept after this check, and the sweep they begin
+    /// once kept, see it (owner's decision Q462 a).
+    fn begin_start(&self) -> Option<sweep::Begun<'_>> {
+        let kept = self.roles();
+        (!kept.holds()).then(|| self.0.sweeps.starts().begin())
+    }
+
     fn followed(&self) -> std::sync::MutexGuard<'_, Followed> {
         self.0
             .controllers
@@ -1882,11 +1891,11 @@ impl Kept {
     /// The revision of the object of a kind and id the node holds from its stream, read when
     /// called (tests). `None` while a session holds the stream, as [`Kept::heartbeats`].
     #[cfg(any(test, feature = "test-util"))]
-    pub fn held(
+    pub fn held_revisions(
         &self,
     ) -> Option<impl Fn(torngat_proto::v1::Kind, &str) -> Option<u64> + Send + Sync + 'static + use<>>
     {
-        self.0.synced.try_lock().ok().map(|s| s.held())
+        self.0.synced.try_lock().ok().map(|s| s.held_revisions())
     }
 
     /// How many looks the refresh finished (tests and diagnostics).
@@ -2778,7 +2787,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     // Read at each start, so that roles kept during the pass hold the next one.
                     let restarting = leaving;
                     let held = || restarting || kept.holds_starts();
-                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, held, kept.0.sweeps.starts(), &mut holdback).await?;
+                    let begin = || if restarting { None } else { kept.begin_start() };
+                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, held, begin, &mut holdback).await?;
                     // Its last instance gone (forgotten) on a node without `compute`: the agent
                     // starts again without its guest paths, after the network pass below.
                     restart = cfg.follow.is_some() && kept.must_restart(runtime);
@@ -2815,6 +2825,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             answer_requests(runtime, &cfg.key, &client_for_requests, requests.as_mut(), &answers);
         tokio::pin!(reader, worker, answering);
         tokio::select! {
+            biased;
             r = &mut reader => {
                 let rest = tokio::select! {
                     w = &mut worker => w,
@@ -3106,20 +3117,20 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
 /// (`metadata.delete_time`) is stopped as a stopped one is, never started. While `held` (the
 /// node's `compute` is being removed: [`Kept::holds_starts`]), asked right before each start, none
 /// is started, each reported failed with [`crate::runtime::COMPUTE_BEING_REMOVED`], while running
-/// ones are still managed, stopped and reported. Each start is counted in `starts` while it runs
-/// ([`sweep::Starts`]). A report is sent only as `holdback` allows ([`budget`]); one the
+/// ones are still managed, stopped and reported. Each start begins only through `begin`, which
+/// holds it in the same way or counts it in flight ([`Kept::begin_start`]) until it ends. A report is sent only as `holdback` allows ([`budget`]); one the
 /// controller refuses for its write budget is sent again, at its latest state, by a later pass.
 /// Starts and stops never wait for it. Returns whether one should be looked at again soon (it
 /// waits for its disks, failed to start, or the runtime could not tell whether it runs).
 #[allow(clippy::too_many_arguments)]
-pub async fn reconcile<R: Runtime>(
+pub async fn reconcile<'s, R: Runtime>(
     client: &mut ControlClient<Channel>,
     runtime: &R,
     assigned: &[Instance],
     disks: impl Fn(&Instance) -> Disks,
     reported: &mut Reported,
     held: impl Fn() -> bool,
-    starts: &sweep::Starts,
+    begin: impl Fn() -> Option<sweep::Begun<'s>>,
     holdback: &mut budget::HeldBack,
 ) -> Result<bool, AgentError> {
     let mut waiting = false;
@@ -3181,19 +3192,22 @@ pub async fn reconcile<R: Runtime>(
                     waiting = true;
                     ("starting", e)
                 }
-                Disks { ready: d, .. } => {
-                    let begun = starts.begin();
-                    let started = runtime.start(inst, &d).await;
-                    drop(begun);
-                    match started {
-                        Ok(()) => ("running", String::new()),
-                        Err(e) => {
-                            tracing::warn!(%uid, error = %e, "instance failed to start");
-                            waiting = true;
-                            ("failed", e)
+                Disks { ready: d, .. } => match begin() {
+                    // Held since the check above (roles kept meanwhile).
+                    None => ("failed", crate::runtime::COMPUTE_BEING_REMOVED.to_owned()),
+                    Some(begun) => {
+                        let started = runtime.start(inst, &d).await;
+                        begun.end();
+                        match started {
+                            Ok(()) => ("running", String::new()),
+                            Err(e) => {
+                                tracing::warn!(%uid, error = %e, "instance failed to start");
+                                waiting = true;
+                                ("failed", e)
+                            }
                         }
                     }
-                }
+                },
             },
             PowerState::Stopped => match runtime.stop(uid).await {
                 Ok(()) => ("stopped", String::new()),
@@ -3525,6 +3539,9 @@ mod tests {
         let inst = started(runtime.as_ref().unwrap()).await;
         kept.take_roles(&f, Some(NONE));
         assert!(!roles::compute(dir.path()));
+        // Held as soon as kept, before the restart check decides the guest paths again (Q462 a).
+        assert!(kept.holds_starts(), "roles without `compute` kept: held");
+        assert!(kept.begin_start().is_none());
         assert!(!kept.must_restart(&runtime), "an instance remains");
         assert_eq!(kept.roles().guests, Some(roles::Guests::Held(Some(1))));
         assert!(
@@ -3766,6 +3783,39 @@ mod tests {
             "its state stays: only the controller releases it"
         );
         assert!(runtime.as_ref().unwrap().keeps_state(inst.metadata.uid));
+    }
+
+    /// Owner's decision Q462 a: a start counted by `begin_start` before roles that carry the
+    /// removal forced are kept keeps the sweep those roles begin from being clean while it runs;
+    /// once they are kept, no start begins; the start ended, the next sweep is clean. The check of
+    /// the hold and the count are one step under the roles' lock, which the roles are written
+    /// under before the sweep is noted.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_begun_before_forced_roles_keeps_their_sweep_unclean() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = follow(dir.path());
+        let runtime = Some(FakeRuntime::default());
+        started(runtime.as_ref().unwrap()).await;
+        let fake = FakeSweeper::default();
+        let kept = sweeping(&fake);
+        kept.take_roles(&f, Some(COMPUTE));
+        assert!(!kept.must_restart(&runtime));
+        // `compute`: not held.
+        let begun = kept.begin_start().unwrap();
+        kept.take_roles(&f, Some(FORCED));
+        assert!(kept.begin_start().is_none(), "forced roles kept: held");
+        assert!(!kept.must_restart(&runtime), "an instance remains");
+        sweep_ends(&kept).await;
+        let (_, _, removal, swept, unfinished) = compute_of(&kept);
+        assert_eq!(
+            (removal, swept, unfinished.as_deref()),
+            (Some(3), None, Some("units")),
+            "a start in flight: not swept"
+        );
+        begun.end();
+        sweep_ends(&kept).await;
+        let (_, _, _, swept, unfinished) = compute_of(&kept);
+        assert_eq!((swept, unfinished), (Some(3), None), "swept once it ended");
     }
 
     /// RR-5 (#240, owner's decision Q233 b): every guest is asked first and given 120 s (a pinned

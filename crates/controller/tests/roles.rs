@@ -965,7 +965,6 @@ async fn roles_that_arrive_during_a_start_restart_nothing_once_the_instance_runs
 /// may still make a VM. The next sweep, after the start ended, stops its unit and reports swept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_force_during_a_start_holds_the_next_start_and_the_swept() {
-    use torngat_members::removal::{self, Removal};
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -984,7 +983,7 @@ async fn a_force_during_a_start_holds_the_next_start_and_the_swept() {
         common::host_root(&cfg),
         std::sync::Arc::new(sweeper.clone()),
     );
-    let held = kept.held().unwrap();
+    let held = kept.held_revisions().unwrap();
     let agent = tokio::spawn(torngat_agent::run_kept(
         kept,
         cfg.clone(),
@@ -1026,24 +1025,18 @@ async fn a_force_during_a_start_holds_the_next_start_and_the_swept() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     sweeper.runs("torngat-vm-0.service");
-    // `compute` taken away (its removal 1 opens), and the force of that removal started.
+    // `compute` taken away (its removal 1 opens), and that removal forced with no wait: the
+    // leader's round starts the force.
     let (s, v) = set_roles(&api, "n2", json!([])).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let now = time::OffsetDateTime::now_utc();
-    // One step at a time, as the API (forced, no wait) and then the leader's round write them.
-    removal::change(&e.store, &n("n2"), Role::Compute, |last| {
-        last?.with_force(now, None, time::Duration::ZERO)
-    })
-    .await
-    .unwrap();
-    removal::change(&e.store, &n("n2"), Role::Compute, |last| {
-        Some(Removal {
-            force_started: Some(now),
-            ..last?.clone()
-        })
-    })
-    .await
-    .unwrap();
+    let (s, v) = call(
+        &api,
+        "POST",
+        "/v1/platform/nodes/n2:forceRemoveRole",
+        Some(json!({"role": "compute", "number": 1, "wait_seconds": 0})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     keeps(
         data.path(),
         r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":true}]}"#,

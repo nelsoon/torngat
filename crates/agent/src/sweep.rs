@@ -11,11 +11,12 @@
 //!   then the slice's processes are read from the kernel. The units are listed from systemd, never
 //!   from the node's own list of instance state, and the agent goes through systemd for every
 //!   stop (it has no `CAP_KILL`). Disks, volumes, pools and keys are not touched.
-//! - **Its end:** the slice empty, and no start of an instance in flight when it began nor begun
-//!   until its slice was read ([`Starts`], owner's decision Q462 a), the node reports the removal
-//!   swept (`status.compute.swept`), only while the roles it keeps still carry that removal
-//!   forced; otherwise (processes left, the slice cannot be read, or a start ran) it reports `unfinished: units` and sweeps again after
-//!   [`SWEEP_RETRY`], doubled at each sweep that is not clean up to [`MAX_SWEEP_RETRY`].
+//! - **Its end:** the slice empty, and no start of an instance in flight when it began, begun
+//!   until its slice was read, or cut since the sweep before ([`Starts`], owner's decision
+//!   Q462 a), the node reports the removal swept (`status.compute.swept`), only while the roles it
+//!   keeps still carry that removal forced; otherwise (processes left, the slice cannot be read,
+//!   or a start ran) it reports `unfinished: units` and sweeps again after [`SWEEP_RETRY`],
+//!   doubled at each sweep that is not clean up to [`MAX_SWEEP_RETRY`].
 //! - **Where it runs:** a task owned by what the agent keeps across its sessions, never a wait in
 //!   the session's loop, which must keep reading the stream: a session that ends does not start
 //!   the wait again. It does not depend on the node running its guest paths. The loop is woken
@@ -23,7 +24,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -53,23 +54,41 @@ pub trait Sweeper: std::fmt::Debug + Send + Sync + 'static {
 }
 
 /// The node's starts of instances, counted for its sweeps (owner's decision Q462 a): a sweep is
-/// clean only if no start was in flight when it began and none began until its slice was read, so
-/// that a VM a start makes during a sweep is never taken for swept.
+/// clean only if no start was in flight when it began, none began until its slice was read, and no
+/// start was cut since the sweep before, so that a VM a start makes during a sweep is never taken
+/// for swept.
 #[derive(Debug, Default)]
 pub struct Starts {
     /// Starts begun in this run of the agent.
     begun: AtomicU64,
     /// Starts begun and not ended.
     in_flight: AtomicU64,
+    /// A start was cut (its pass dropped before it ended): what it spawned may still make a unit
+    /// after a sweep listed them. The next sweep that looks is not clean, once.
+    cut: AtomicBool,
 }
 
-/// A start in flight ([`Starts::begin`]), until this goes (also when its pass is dropped).
+/// A start in flight ([`Starts::begin`]) until it ends ([`Begun::end`]); dropped before that (its
+/// pass dropped mid-start), the start is cut.
 #[derive(Debug)]
-pub struct Begun<'a>(&'a Starts);
+pub struct Begun<'a> {
+    starts: &'a Starts,
+    ended: bool,
+}
+
+impl Begun<'_> {
+    /// The start ended: what it made is there to be listed.
+    pub fn end(mut self) {
+        self.ended = true;
+    }
+}
 
 impl Drop for Begun<'_> {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if !self.ended {
+            self.starts.cut.store(true, Ordering::SeqCst);
+        }
+        self.starts.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -78,14 +97,24 @@ impl Starts {
     pub fn begin(&self) -> Begun<'_> {
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         self.begun.fetch_add(1, Ordering::SeqCst);
-        Begun(self)
+        Begun {
+            starts: self,
+            ended: false,
+        }
     }
 
-    /// The starts begun, when none is in flight: the same before a sweep and after it, no start
-    /// ran during it.
+    /// The starts begun, when none is in flight: read when a sweep begins.
     fn quiet(&self) -> Option<u64> {
         let begun = self.begun.load(Ordering::SeqCst);
         (self.in_flight.load(Ordering::SeqCst) == 0).then_some(begun)
+    }
+
+    /// Whether a start may have run during a sweep that read `before` ([`Self::quiet`]) when it
+    /// began: one was in flight then or is now, one began since, or one was cut since the last
+    /// sweep looked (its mark is taken).
+    fn ran_since(&self, before: Option<u64>) -> bool {
+        let cut = self.cut.swap(false, Ordering::SeqCst);
+        cut || before.is_none() || self.quiet() != before
     }
 }
 
@@ -252,10 +281,10 @@ async fn sweep(
             (n, told, log)
         };
         let before = starts.quiet();
-        let failure = once(sweeper.as_ref(), number, log).await.or_else(|| {
-            (before.is_none() || starts.quiet() != before)
-                .then(|| "an instance was starting during the sweep".to_owned())
-        });
+        let failure = once(sweeper.as_ref(), number, log).await;
+        let ran = starts.ran_since(before);
+        let failure =
+            failure.or_else(|| ran.then(|| "an instance was starting during the sweep".to_owned()));
         // At once, later, or no more: decided under the lock that `note` takes.
         let next = {
             let mut st = lock(&state);
@@ -445,5 +474,59 @@ impl Sweeper for FakeSweeper {
                 None => Ok(f.units.len()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Starts;
+
+    /// Owner's decision Q462 a: a sweep that began with no start in flight, and saw none begin
+    /// nor any cut until its slice was read, is clean.
+    #[test]
+    fn a_sweep_with_no_start_is_clean() {
+        let s = Starts::default();
+        s.begin().end();
+        let before = s.quiet();
+        assert!(before.is_some());
+        assert!(!s.ran_since(before));
+    }
+
+    /// A start in flight when the sweep began: not clean, also once it ended.
+    #[test]
+    fn a_start_in_flight_at_the_first_read_is_seen() {
+        let s = Starts::default();
+        let begun = s.begin();
+        let before = s.quiet();
+        assert_eq!(before, None);
+        begun.end();
+        assert!(s.ran_since(before));
+    }
+
+    /// A start begun between the two reads, ended before the second: not clean.
+    #[test]
+    fn a_start_begun_between_the_reads_is_seen() {
+        let s = Starts::default();
+        let before = s.quiet();
+        s.begin().end();
+        assert!(s.ran_since(before));
+        // Still in flight at the second read: not clean either.
+        let before = s.quiet();
+        let begun = s.begin();
+        assert!(s.ran_since(before));
+        begun.end();
+    }
+
+    /// A start cut (its pass dropped mid-start, as a session that ends drops it): what it spawned
+    /// may still make a unit, so the next sweep is not clean, once; the one after is.
+    #[test]
+    fn a_start_cut_makes_the_next_sweep_unclean_once() {
+        let s = Starts::default();
+        drop(s.begin());
+        let before = s.quiet();
+        assert!(before.is_some(), "no start in flight once it is cut");
+        assert!(s.ran_since(before), "the sweep after the cut");
+        let before = s.quiet();
+        assert!(!s.ran_since(before), "only once");
     }
 }

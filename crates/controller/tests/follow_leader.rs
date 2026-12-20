@@ -4047,7 +4047,8 @@ async fn a_join_read_during_a_pass_keeps_a_reopened_stream_at_the_leader() {
     })
     .await;
     until("the instruction read", Duration::from_secs(20), || async {
-        quiet().is_some_and(|q| beat().seq >= q)
+        let b = beat();
+        leader.sync_stream_of(&n(&name)) == Some(b.stream) && quiet().is_some_and(|q| b.seq >= q)
     })
     .await;
     let first = leader.sync_stream_of(&n(&name));

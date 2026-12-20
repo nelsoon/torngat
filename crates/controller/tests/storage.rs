@@ -2523,7 +2523,7 @@ async fn a_stored_format_record_is_honoured_at_the_volumes_next_step() {
     let runtime = torngat_agent::FakeRuntime::default();
     let kept = torngat_agent::Kept::default();
     let beat = kept.heartbeats().unwrap();
-    let held = kept.held().unwrap();
+    let held = kept.held_revisions().unwrap();
     let _agent = tokio::spawn(torngat_agent::run_kept(
         kept,
         node_cfg(&e, "n1", "active").await,

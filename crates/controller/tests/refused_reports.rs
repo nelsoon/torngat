@@ -45,6 +45,9 @@ struct Refusing {
     cut_sync: Arc<tokio::sync::watch::Sender<Option<tonic::Status>>>,
     /// The same for the node's `Requests` stream.
     cut_requests: Arc<tokio::sync::watch::Sender<Option<tonic::Status>>>,
+    /// Set once the node ended what it sends on a `Sync` stream (its reader dropped its side):
+    /// its request body read to its end, apart from what the controller reads of it.
+    sync_up_ended: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// A `Register` that arrived: when, whether it was refused, from which address, and the number
@@ -89,6 +92,30 @@ fn cut_at(
             .0
             .headers;
         Some((Ok(http_body::Frame::trailers(trailers)), (None, cut)))
+    });
+    tonic::body::Body::new(http_body_util::StreamBody::new(frames))
+}
+
+/// `body`, what a node sends on its `Sync` stream, read here to its end whatever the controller
+/// still reads of it, so that `ended` is set when the node ends it, not when the controller lets
+/// it go.
+fn watched(
+    body: tonic::body::Body,
+    ended: Arc<tokio::sync::watch::Sender<bool>>,
+) -> tonic::body::Body {
+    use http_body_util::BodyExt as _;
+    let (to, from) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut body = body;
+        while let Some(frame) = body.frame().await {
+            let Ok(frame) = frame else { return };
+            // The controller may have let it go: read on all the same.
+            let _ = to.send(Ok::<_, tonic::Status>(frame));
+        }
+        ended.send_replace(true);
+    });
+    let frames = futures::stream::unfold(from, |mut from| async move {
+        from.recv().await.map(|f| (f, from))
     });
     tonic::body::Body::new(http_body_util::StreamBody::new(frames))
 }
@@ -169,6 +196,11 @@ impl tower::Service<Http<tonic::body::Body>> for Refusing {
         };
         if let Some(cut) = cut {
             let cut = cut.subscribe();
+            let req = if req.uri().path().ends_with("/Sync") {
+                req.map(|b| watched(b, self.sync_up_ended.clone()))
+            } else {
+                req
+            };
             let answer = self.inner.call(req);
             return Box::pin(async move { Ok(answer.await?.map(|b| cut_at(b, cut))) });
         }
@@ -232,6 +264,7 @@ async fn refusing(e: &Env) -> (Refusing, AgentConfig) {
         registers: Arc::default(),
         cut_sync: Arc::new(tokio::sync::watch::Sender::new(None)),
         cut_requests: Arc::new(tokio::sync::watch::Sender::new(None)),
+        sync_up_ended: Arc::new(tokio::sync::watch::Sender::new(false)),
     };
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
@@ -542,8 +575,13 @@ async fn a_refusal_ending_the_stream_outlives_the_requests_link_ending_during_a_
         .metadata_mut()
         .insert(LEADER_ADDRESS, leader.to_string().parse().unwrap());
     fake.cut_sync.send_replace(Some(refusal));
-    // The reader ends on it; the session waits for the pass, whose start is held.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The reader ends on it (it ends what it sends); the session waits for the pass, whose start
+    // is held.
+    let mut ended = fake.sync_up_ended.subscribe();
+    tokio::time::timeout(Duration::from_secs(20), ended.wait_for(|e| *e))
+        .await
+        .expect("the reader ended its stream")
+        .unwrap();
     assert!(!s.is_finished());
     fake.cut_requests
         .send_replace(Some(tonic::Status::unavailable("connection lost")));
