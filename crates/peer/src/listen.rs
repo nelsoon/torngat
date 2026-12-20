@@ -67,6 +67,7 @@ pub struct Stats {
     pub refused_source: AtomicU64,
     /// Connections closed before TLS: too many handshakes in progress.
     pub shed: AtomicU64,
+    /// Handshakes that failed, counted once [`Stats::last_handshake_error`] holds the error.
     pub handshakes_failed: AtomicU64,
     pub handshakes_timed_out: AtomicU64,
     pub full_handshakes: AtomicU64,
@@ -335,12 +336,14 @@ fn incoming(
                         let _ = tx.send((Counted::new(s, place), permit)).await;
                     }
                     Ok(Err(e)) => {
-                        Stats::count(&stats.handshakes_failed);
                         tracing::debug!(%peer, error = %e, "peer TLS handshake failed");
+                        // The error first, then the count (Release): whoever sees the count
+                        // (Acquire) reads this error, not the one before it (#139).
                         *stats
                             .last_handshake_error
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
+                        stats.handshakes_failed.fetch_add(1, Ordering::Release);
                     }
                     Err(_) => {
                         Stats::count(&stats.handshakes_timed_out);

@@ -1123,3 +1123,350 @@ mod operations {
         assert_eq!(format!("{done:?}"), "BackupFirst(<redacted>)");
     }
 }
+
+// ---- The eight of S2-3c (#144 S2-5d) ----
+
+mod members {
+    use std::net::SocketAddr;
+
+    use time::OffsetDateTime;
+    use torngat_api::Name;
+    use torngat_api::node::{MemberKind, MemberState};
+    use torngat_members::Record;
+    use torngat_members::cleared::{How, Mark};
+    use torngat_members::level::{Level, Stored};
+    use torngat_pki::admin::AdminFingerprint;
+
+    use super::*;
+    use crate::{AdminKey, AdminKeys, EndWait};
+
+    fn n(s: &str) -> Name {
+        Name::new(s).expect("name")
+    }
+
+    fn at(seconds: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(seconds) * 1_000_000_000 + 7)
+            .expect("time")
+    }
+
+    fn record(address: Option<SocketAddr>, keys_sent: Option<OffsetDateTime>) -> Record {
+        Record {
+            node: n("n1"),
+            kind: MemberKind::Controller,
+            state: MemberState::Voter,
+            address,
+            spki_sha256: "cd".repeat(32),
+            since: at(1_700_000_000),
+            keys_sent,
+        }
+    }
+
+    fn key(name: &str, b: u8) -> AdminKey {
+        AdminKey {
+            name: n(name),
+            fingerprint: AdminFingerprint([b; 32]),
+        }
+    }
+
+    const HOWS: [How; 5] = [
+        How::Reported,
+        How::NeverJoined,
+        How::Forgotten,
+        How::Forced,
+        How::Restore,
+    ];
+
+    /// Spec test 5: every argument and answer of the eight crosses as itself: a record with and
+    /// without an address and `keys_sent`, a mark with and without `by`, every end with each kind
+    /// and none, one key and four, a stored level, and each answer, done or refused.
+    #[test]
+    fn every_member_operation_s_arguments_and_answers_cross_as_themselves() {
+        let address: SocketAddr = "10.0.0.5:7445".parse().expect("address");
+        for r in [
+            record(None, None),
+            record(Some(address), Some(at(1_800_000_000))),
+            record(Some("[fd00::1]:7445".parse().expect("v6")), None),
+        ] {
+            assert_eq!(round(r.clone()), r);
+            assert_eq!(round((7u64, r.clone())), (7, r.clone()));
+            let ok = || -> Result<Record, OpError> { Ok(r.clone()) };
+            assert_eq!(format!("{:?}", round(ok())), format!("{:?}", ok()));
+        }
+        for how in HOWS {
+            let mut mark = Mark::new(how, at(1_750_000_000));
+            assert_eq!(round(mark.clone()), mark);
+            if how.by_administrator() {
+                mark.by = Some(AdminFingerprint([9; 32]));
+                assert_eq!(round(mark.clone()), mark);
+            }
+            let ended = (record(None, None), mark);
+            assert_eq!(round(ended.clone()), ended);
+            for kind in [
+                None,
+                Some(MemberKind::Controller),
+                Some(MemberKind::NonVoting),
+            ] {
+                for (by, drop_report_time) in
+                    [(None, false), (Some(AdminFingerprint([4; 32])), true)]
+                {
+                    let ending = EndWait {
+                        how,
+                        kind,
+                        by,
+                        drop_report_time,
+                    };
+                    let (node, id, back) = round((n("n2"), 5u64, ending.clone()));
+                    assert_eq!((node, id), (n("n2"), 5));
+                    assert_eq!(format!("{back:?}"), format!("{ending:?}"));
+                }
+            }
+        }
+        for keys in [
+            AdminKeys::one(n("admin"), AdminFingerprint([1; 32])),
+            AdminKeys::new(vec![key("a", 1), key("b", 2), key("c", 3), key("d", 4)]).expect("four"),
+        ] {
+            assert_eq!(round((keys.clone(), 11u64)), (keys, 11));
+        }
+        for kind in [MemberKind::Controller, MemberKind::NonVoting] {
+            assert_eq!(round((n("n3"), kind)), (n("n3"), kind));
+            assert_eq!(round((4u64, kind)), (4, kind));
+        }
+        assert_eq!(round((4u64, address)), (4, address));
+        for (year, release, hold) in [(2026, 1, false), (0, 999, true), (9999, 1, true)] {
+            let s = Stored {
+                level: Level::new(year, release).expect("level"),
+                hold,
+            };
+            assert_eq!(round(s), s);
+            let ok = || -> Result<Stored, OpError> { Ok(s) };
+            assert_eq!(format!("{:?}", round(ok())), format!("{:?}", ok()));
+        }
+        let ids =
+            || -> [Result<u64, OpError>; 2] { [Ok(12), Err(OpError::Conflict("changed".into()))] };
+        for (id, back) in ids().into_iter().zip(ids().map(round)) {
+            assert_eq!(format!("{back:?}"), format!("{id:?}"));
+        }
+        let refused = || -> Result<(Record, Mark), OpError> {
+            Err(OpError::Member(torngat_members::MemberError::NotEnded {
+                id: 3,
+                state: MemberState::Removing,
+            }))
+        };
+        assert_eq!(
+            format!("{:?}", round(refused())),
+            format!("{:?}", refused())
+        );
+    }
+
+    /// Whether `m` is refused as a `T`.
+    fn refused_as<T: Wire>(m: T::Message) -> bool {
+        T::from_wire(m).is_err()
+    }
+
+    /// Spec test 6: what does not convert is refused, never cut down or defaulted: a kind, a
+    /// state or a how left unstated or unknown, an address that is no socket address, a
+    /// fingerprint that is not 32 bytes, an administrator's key on a mark that is no
+    /// administrator's, a year or a release out of range, a list of keys the format refuses (none,
+    /// five, a name or a fingerprint twice), a time unset, an answer unset, a name that is not one.
+    #[test]
+    fn a_member_operation_s_message_that_does_not_convert_is_refused() {
+        let time = |nanos| {
+            Some(v1::Time {
+                unix_seconds: 1,
+                nanos,
+            })
+        };
+        // Requests.
+        for (node, kind) in [("n1", 0), ("n1", 3), ("Not A Name", 1)] {
+            let m = v1::MemberCreateRequest {
+                node: node.into(),
+                kind,
+            };
+            assert!(refused_as::<(Name, MemberKind)>(m), "{node} {kind}");
+        }
+        for kind in [0, -1, 3] {
+            assert!(refused_as::<(u64, MemberKind)>(v1::MemberKindRequest {
+                id: 1,
+                kind
+            }));
+        }
+        for address in ["", "10.0.0.1", "x:7445", "10.0.0.1:99999"] {
+            let m = v1::MemberAddressRequest {
+                id: 1,
+                address: address.into(),
+            };
+            assert!(refused_as::<(u64, SocketAddr)>(m), "{address}");
+        }
+        let end = v1::MemberEndWaitRequest {
+            node: "n1".into(),
+            id: 2,
+            how: 3,
+            kind: None,
+            by_sha256: None,
+            drop_report_time: false,
+        };
+        assert!(<(Name, u64, EndWait)>::from_wire(end.clone()).is_ok());
+        for wrong in [
+            v1::MemberEndWaitRequest {
+                how: 0,
+                ..end.clone()
+            },
+            v1::MemberEndWaitRequest {
+                how: 6,
+                ..end.clone()
+            },
+            v1::MemberEndWaitRequest {
+                kind: Some(0),
+                ..end.clone()
+            },
+            v1::MemberEndWaitRequest {
+                by_sha256: Some(vec![1; 31]),
+                ..end.clone()
+            },
+            v1::MemberEndWaitRequest {
+                by_sha256: Some(vec![1; 33]),
+                ..end.clone()
+            },
+        ] {
+            assert!(
+                refused_as::<(Name, u64, EndWait)>(wrong.clone()),
+                "{wrong:?}"
+            );
+        }
+        let admin = |name: &str, b: u8| v1::AdminKey {
+            name: name.into(),
+            sha256: vec![b; 32],
+        };
+        for keys in [
+            vec![],
+            (1..=5).map(|i| admin(&format!("k{i}"), i)).collect(),
+            vec![admin("a", 1), admin("a", 2)],
+            vec![admin("a", 1), admin("b", 1)],
+            vec![v1::AdminKey {
+                name: "a".into(),
+                sha256: vec![1; 31],
+            }],
+            vec![admin("Not A Name", 1)],
+        ] {
+            let m = v1::AdminKeysReplaceRequest { keys, revision: 1 };
+            assert!(refused_as::<(AdminKeys, u64)>(m.clone()), "{m:?}");
+        }
+        // Answers.
+        let good = record(Some("10.0.0.5:7445".parse().expect("address")), None).to_wire();
+        for wrong in [
+            v1::MemberRecord {
+                kind: 0,
+                ..good.clone()
+            },
+            v1::MemberRecord {
+                state: 0,
+                ..good.clone()
+            },
+            v1::MemberRecord {
+                state: 7,
+                ..good.clone()
+            },
+            v1::MemberRecord {
+                address: Some("10.0.0.5".into()),
+                ..good.clone()
+            },
+            v1::MemberRecord {
+                since: None,
+                ..good.clone()
+            },
+            v1::MemberRecord {
+                keys_sent: time(1_000_000_000),
+                ..good.clone()
+            },
+            v1::MemberRecord {
+                node: String::new(),
+                ..good.clone()
+            },
+        ] {
+            assert!(refused_as::<Record>(wrong.clone()), "{wrong:?}");
+        }
+        let mark = v1::ClearedMark {
+            how: 4,
+            time: time(0),
+            by_sha256: Some(vec![2; 32]),
+        };
+        assert!(Mark::from_wire(mark.clone()).is_ok());
+        for wrong in [
+            v1::ClearedMark {
+                how: 0,
+                ..mark.clone()
+            },
+            v1::ClearedMark {
+                how: 9,
+                ..mark.clone()
+            },
+            v1::ClearedMark {
+                time: None,
+                ..mark.clone()
+            },
+            v1::ClearedMark {
+                by_sha256: Some(vec![2; 16]),
+                ..mark.clone()
+            },
+            // An administrator's key on the node's own report, on a never-joined end, on a
+            // restore's.
+            v1::ClearedMark {
+                how: 1,
+                ..mark.clone()
+            },
+            v1::ClearedMark {
+                how: 2,
+                ..mark.clone()
+            },
+            v1::ClearedMark {
+                how: 5,
+                ..mark.clone()
+            },
+        ] {
+            assert!(refused_as::<Mark>(wrong.clone()), "{wrong:?}");
+        }
+        for (year, release) in [
+            (10_000, 1),
+            (70_000, 1),
+            (2026, 0),
+            (2026, 1_000),
+            (2026, 65_537),
+        ] {
+            let m = v1::LevelStored {
+                year,
+                release,
+                hold: false,
+            };
+            assert!(refused_as::<Stored>(m), "{year}.{release}");
+        }
+        assert!(refused_as::<Result<u64, OpError>>(v1::MemberIdAnswer {
+            answer: None
+        }));
+        assert!(refused_as::<Result<Record, OpError>>(
+            v1::MemberRecordAnswer { answer: None }
+        ));
+        assert!(refused_as::<Result<(u64, Record), OpError>>(
+            v1::MemberRenewAnswer {
+                answer: Some(v1::member_renew_answer::Answer::Renewed(
+                    v1::MemberRenewed {
+                        id: 1,
+                        record: None,
+                    }
+                )),
+            }
+        ));
+        assert!(refused_as::<Result<(Record, Mark), OpError>>(
+            v1::MemberEndWaitAnswer {
+                answer: Some(v1::member_end_wait_answer::Answer::Ended(
+                    v1::MemberWaitEnded {
+                        record: Some(good.clone()),
+                        mark: None,
+                    }
+                )),
+            }
+        ));
+        assert!(refused_as::<Result<Stored, OpError>>(v1::LevelAnswer {
+            answer: None
+        }));
+    }
+}

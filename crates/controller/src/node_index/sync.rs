@@ -946,6 +946,14 @@ impl NodeIndex {
         self.shared.read().sync.slots.get(node).map(|s| s.stream)
     }
 
+    /// When this replica's last complete read of the node identities (or its build) began: a
+    /// member that does not lead serves no stream once it is [`Timing::identities_for`] old
+    /// (tests in the crate's integration tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn identities_read(&self) -> Option<Instant> {
+        self.shared.read().identities_read
+    }
+
     /// Ends `node`'s open stream on this controller with `status`, as its task would end it
     /// (tests in the crate's integration tests: a stream that ends with a given answer). Whether
     /// it had one.

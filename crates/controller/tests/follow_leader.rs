@@ -3804,15 +3804,28 @@ async fn a_followers_refused_heartbeat_drops_nothing_and_gives_no_hint() {
     let a = node_on_voters(&three, &v, &name, dir.path(), &runtime).await;
     streamed_by(&three, v.follower, &name, Duration::from_secs(20)).await;
     let session = three.session_of(v.leader, &name);
+    // The follower ends its streams once its last complete read of the identities is 10 s old,
+    // and it reads them every 5 s: the window is measured from that read, so the cut comes right
+    // after a new one (#139: measured from the cut, a read made 2 s or more before it ended the
+    // stream inside the window on a slow machine).
+    let ctl = &three.member(v.follower).ctl;
+    let before = ctl.index_identities_read();
+    let fresh = Instant::now() + Duration::from_secs(20);
+    let read = loop {
+        match ctl.index_identities_read() {
+            Some(read) if Some(read) != before => break read,
+            _ => assert!(Instant::now() < fresh, "no identity read within 20 s"),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     // Cut from the others: past 3 s its copy is not fresh, its heartbeats are refused as not
-    // current, and its stream waits until 10 s.
+    // current, and its stream waits until 10 s after the read.
     three.net.isolate(v.follower);
-    let cut = Instant::now();
-    while cut.elapsed() < Duration::from_secs(8) {
+    while read.elapsed() < Duration::from_secs(8) {
         assert!(
             !three.streams(v.leader, &name),
-            "taken from the leader {:?} after the cut",
-            cut.elapsed()
+            "taken from the leader {:?} after the identity read",
+            read.elapsed()
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

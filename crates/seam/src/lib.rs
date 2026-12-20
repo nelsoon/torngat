@@ -30,10 +30,10 @@
 //! the handle for them takes and answers plain data: no store, no closure, no key. No method of
 //! the handle gives the store or Raft itself.
 //!
-//! In one process until S2-6 runs the programs apart. The seam's store calls (S2-5b) and its
-//! operations (S2-5c) can already be spoken over a Unix socket: [`server`] answers each call that
-//! comes in by a call of this handle, so the checks here are the server's, and [`client`] gives
-//! the serving code the same calls on the other side.
+//! In one process until S2-6 runs the programs apart. The seam's store calls (S2-5b), its
+//! operations (S2-5c) and the eight of S2-3c (S2-5d) can already be spoken over a Unix socket:
+//! [`server`] answers each call that comes in by a call of this handle, so the checks here are the
+//! server's, and [`client`] gives the serving code the same calls on the other side.
 
 #![forbid(unsafe_code)]
 
