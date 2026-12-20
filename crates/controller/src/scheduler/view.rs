@@ -257,6 +257,11 @@ pub(crate) enum SchedulerState {
 /// in time.
 pub(crate) const STORE_UNANSWERED: &str = torngat_api::node::SCHEDULER_STORE_UNANSWERED;
 
+/// The reason, in the pause's log lines only, of a view whose barrier the scheduling handle
+/// refused (#144 S2-4b): its fence (this run replaced, or a later barrier asked) or its lists.
+/// The pause itself is counted and shown as any other.
+pub(crate) const FENCE_REFUSED: &str = "fence_refused";
+
 /// The reason of a scheduler that waits, after a new lead, for its nodes to be heard (#157 PR B2,
 /// owner's decision Q299 b).
 pub(crate) const WAITING_FOR_NODES: &str = torngat_api::node::SCHEDULER_WAITING_FOR_NODES;
