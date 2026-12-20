@@ -180,8 +180,8 @@ async fn a_removed_member_that_makes_no_call_loses_its_connection_at_the_grace()
     let stats = c.stats(1);
     let ch = dial(&c, &peer_config(&c, 2, 1), 1, 2);
     authorized(ask(&c, ch.clone()).await);
-    c.change(2, |m| m.removed = true);
     let removed = Instant::now();
+    c.change(2, |m| m.removed = true);
     tokio::time::sleep(grace / 2).await;
     assert_eq!(get(&stats.closed_connections), 0, "closed before the grace");
     until("closed at the grace", || {
@@ -195,6 +195,31 @@ async fn a_removed_member_that_makes_no_call_loses_its_connection_at_the_grace()
         "closed {after:?} after its removal"
     );
     drop(ch);
+}
+
+/// #205 item 3, Q461 c (security review): a snapshot transfer begun before its sender was removed
+/// is refused as removed before it is installed (its connection is kept on this listener, which
+/// takes no former address, and the stream was admitted at its first message).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_begun_before_its_senders_removal_is_not_installed() {
+    let c = solo(Limits {
+        connection_check: ms(100),
+        ..Limits::DEFAULT
+    })
+    .await;
+    let mut client = snapshots(&c);
+    let stream = transfer(&c.uid, &[1; 8], ms(100));
+    let (sent, ()) = tokio::join!(client.install_snapshot(Request::new(stream)), async {
+        tokio::time::sleep(ms(300)).await;
+        c.change(2, |m| m.removed = true);
+    });
+    let s = sent.unwrap_err();
+    let want = Refusal::Removed.status();
+    assert_eq!(
+        (s.code(), s.message()),
+        (want.code(), want.message()),
+        "{s:?}"
+    );
 }
 
 /// #205 item 3 (a): an idle connection is closed at the first check after its certificate's end

@@ -475,11 +475,11 @@ const MIN_CONNECTION_CHECK: std::time::Duration = std::time::Duration::from_mill
 /// Every `every` (at least [`MIN_CONNECTION_CHECK`]), until the server has gone (`tx` closed),
 /// judges each established connection as the gate would judge its calls ([`Authority::keeps`])
 /// and closes those of which none would be taken (a removed member's where it could not connect
-/// again once a call on it was refused as removed at least `every` ago, or `removed_grace` after
-/// it was first judged removed: [`Keeps::ToHearRemoval`], Q461 c); counted, and logged at info
-/// once a minute per cause and member. Also closes, without waiting for its calls, a connection older than `forced`
-/// (its age and grace: the server asked it to close at its age, and a call that has not ended by
-/// then is cut).
+/// again once a call on it was refused as removed about one check ago (at least `every`), or
+/// `removed_grace` after a check first judged it removed: [`Keeps::ToHearRemoval`], Q461 c);
+/// counted, and logged at info once a minute per cause and member. Also closes, without waiting
+/// for its calls, a connection older than `forced` (its age and grace: the server asked it to
+/// close at its age, and a call that has not ended by then is cut).
 async fn check_connections<T>(
     tx: tokio::sync::mpsc::Sender<T>,
     connections: Arc<Connections>,

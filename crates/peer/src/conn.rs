@@ -71,8 +71,9 @@ impl Close {
     }
 
     /// The check judges this connection removed now (on a listener that takes no former address):
-    /// whether to close it, once a call on it was refused as removed at least `answered` ago (its
-    /// answer has had that long to be written), or `grace` after it was first judged removed.
+    /// whether to close it, once a call on it was refused as removed about one check ago (at least
+    /// `answered`: its answer has had that long to be written), or `grace` after the check first
+    /// judged it removed (so up to about one check more after this replica knew).
     pub(crate) fn removed_due(&self, answered: Duration, grace: Duration) -> bool {
         let mut r = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
         let since = *r.since.get_or_insert_with(Instant::now);

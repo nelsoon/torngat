@@ -272,8 +272,8 @@ pub const INTRODUCTION_LIFE: Duration = Duration::from_secs(60);
 /// member whose certificate ended, or a removed member on a listener that takes former addresses,
 /// holds a place at most this long after this replica knows it (#205 item 3, P205-Q4 a). On a
 /// listener that takes none, a removed member's connection is kept until a call on it has been
-/// refused as removed (then closed at a check at least this long after the refusal), or
-/// [`REMOVED_GRACE`] without one (Q461 c).
+/// refused as removed (then closed at a check about one check after the refusal, so 5 to 10 s),
+/// or [`REMOVED_GRACE`] without one (Q461 c).
 pub const CONNECTION_CHECK_EVERY: Duration = Duration::from_secs(5);
 /// The age at which a dialer replaces a connection it keeps, making the new one first and moving
 /// to it once it is up (so that no call waits for a handshake): a renewed certificate is on every
